@@ -250,17 +250,22 @@ impl AiDriverRuntimeState {
         let eff_end = i32::from(self.effective_endurance(base_endurance));
         let roll = ((r_roll % 20) as i32 + 1 + (i32::from(inj_delta) - eff_end)).clamp(1, 20);
         let new_lvl = cfg.lookup_driver_injury(roll);
-        if new_lvl >= self.driver_injury {
-            self.driver_injury = new_lvl;
-            self.driver_injury_duration = match new_lvl {
-                1 => 1,
-                2 => 2,
-                3 => 3,
-                4..=7 => 4,
-                _ => 0,
-            };
+        // Retail `0x005cd706..0x005cd70c`: non-escalating injury returns `false` immediately
+        // without re-rolling withdrawal.
+        if new_lvl < self.driver_injury {
+            return false;
         }
-        new_lvl >= 5 && ((r_withdraw % 100) as i32) < (8 - eff_end) * 10
+        self.driver_injury = new_lvl;
+        self.driver_injury_duration = match new_lvl {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4..=7 => 4,
+            _ => 0,
+        };
+        // Retail `0x005cd762`: re-reads `GetEffectiveEndurance()` AFTER writing `driver_injury`.
+        let post_eff_end = i32::from(self.effective_endurance(base_endurance));
+        new_lvl >= 5 && ((r_withdraw % 100) as i32) < (8 - post_eff_end) * 10
     }
 
     /// Retail `CAIDriver::RollCoDriverInjury` (`rbr_sse_non4gb:0x005cd7b0`): duration map gives
@@ -278,15 +283,17 @@ impl AiDriverRuntimeState {
         let eff_end = i32::from(self.effective_endurance(base_endurance));
         let roll = ((r_roll % 20) as i32 + 1 + (i32::from(inj_delta) - eff_end)).clamp(1, 20);
         let new_lvl = cfg.lookup_codriver_injury(roll);
-        if new_lvl >= self.codriver_injury {
-            self.codriver_injury = new_lvl;
-            self.codriver_injury_duration = match new_lvl {
-                1 => 1,
-                2 | 3 => 3,
-                4..=7 => 4,
-                _ => 0,
-            };
+        // Retail `0x005cd7f6..0x005cd7fc`: non-escalating injury returns `false` immediately.
+        if new_lvl < self.codriver_injury {
+            return false;
         }
+        self.codriver_injury = new_lvl;
+        self.codriver_injury_duration = match new_lvl {
+            1 => 1,
+            2 | 3 => 3,
+            4..=7 => 4,
+            _ => 0,
+        };
         new_lvl >= 5 && ((r_withdraw % 100) as i32) < (8 - eff_end) * 10
     }
 
@@ -462,11 +469,11 @@ pub fn export_stage_times_txt(
 /// Retail AI progressive false-start penalties (`RBR!0x005c95e2`: `10 / 60 / 180 s`; 4th retires).
 pub const AI_FALSE_START_PENALTIES_S: [f32; 3] = [10.0, 60.0, 180.0];
 
-/// Retail Service Park pre-rally budget (minutes, `RBR!0x005c70c0` kind 7).
+/// Retail Service Park pre-rally budget (minutes, `RBR!0x005c70b0` kind 7).
 pub const SERVICE_PRE_RALLY_MINUTES: u32 = 20;
-/// Retail Service Park daytime leg budget (minutes, `RBR!0x005c70c0` kind 5, after SS1 & SS3).
+/// Retail Service Park daytime leg budget (minutes, `RBR!0x005c70b0` kind 5, after SS1 & SS3).
 pub const SERVICE_SHORT_MINUTES: u32 = 20;
-/// Retail Service Park overnight budget (minutes, `RBR!0x005c70c0` kind 6 `OSERVICE`, after SS4).
+/// Retail Service Park overnight budget (minutes, `RBR!0x005c70b0` kind 6 `OSERVICE`, after SS4).
 pub const SERVICE_OVERNIGHT_MINUTES: u32 = 40;
 
 /// Synthesizes a realistic stock/theme-scaled PAR finish time (s) for BTB or non-classic RSF
@@ -517,7 +524,7 @@ pub fn retail_ai_par_multiplier(season_tier: u8, _stage_id: u32, wet: bool) -> f
 }
 
 /// Retail Service Park schedule after `stage_index` (`0`-based) in a multi-stage rally
-/// (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70c0`):
+/// (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70b0`):
 /// - `20 min` after SS1 (`idx == 0`) and SS3 (`idx == 2`)
 /// - `40 min` overnight (`OSERVICE`) after SS4 (`idx == 3`)
 /// - `None` after SS2 (`idx == 1`), SS5 (`idx == 4`), SS6 (`idx == 5`), or the final stage.
@@ -1835,7 +1842,7 @@ pub struct RallyCampaign {
     /// When `true`, player stage retirements continue to the next stage with a Superally time
     /// penalty instead of retiring from the rally (default `false`, retail Championship rule).
     pub superally_enabled: bool,
-    /// Pre-rally Service Park budget in minutes (`20 min` kind 7, `RBR!0x005c70c0`).
+    /// Pre-rally Service Park budget in minutes (`20 min` kind 7, `RBR!0x005c70b0`).
     pub pre_rally_service_minutes: u32,
     /// Active AI Theme Pack identifier (`"stock"`, `"WRC2019"`, `"106Cup"`, etc.).
     pub ai_theme_id: String,
@@ -1929,7 +1936,7 @@ impl RallyCampaign {
                 let synth = synthesize_stage_par_time_s(stage_len_km, &surface_hint, 1.0);
                 (synth, [synth / 3.0; 3], true)
             };
-            // Authentic retail RBR Service Park schedule (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70c0`):
+            // Authentic retail RBR Service Park schedule (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70b0`):
             // 20 min after SS1 (idx 0) & SS3 (idx 2), 40 min overnight after SS4 (idx 3), none after SS2/SS5/SS6.
             let service_after_minutes = retail_service_after_minutes(idx, slots.len());
 
@@ -2353,8 +2360,10 @@ impl RallyCampaign {
                         avg_skill_acc += skill_sum;
                         avg_val_acc += i32::from(eff_check_val);
 
+                        // Retail `0x005c98ae`: `[eax + 4*(5*skill_sum + eff_check_val) - 0x18]`
+                        // = `4*(5*(skill_sum - 1) + (eff_check_val - 1))` — both axes are 1-based.
                         let row_i = usize::from(eff_check_val - 1);
-                        let col_i = skill_sum.clamp(0, 17) as usize;
+                        let col_i = (skill_sum - 1).clamp(0, 17) as usize;
                         let base_pct = f32::from(self.ai_config.mistake_table[row_i][col_i]);
                         let mistake_thresh = (base_pct * temp.accident_chance).max(0.0).trunc() as u32;
                         if (next_rand_u15() % 100) <= mistake_thresh {
@@ -2646,51 +2655,110 @@ impl RallyCampaign {
             let delta = rt.last_stage_par_delta;
             let mut forbid_overtime = false;
             let mut budget_cap = 1_000_000i32;
+            // Retail `0x005ca001..0x005ca3c5` (`delta = ai_time - par_time`, so `delta < 0` is fast).
             match manager_style {
                 0 => {
-                    // Impulsive: pushes aggressive on slow stage, calm on clean fast stage.
-                    if delta > 10.0 {
-                        rt.roll_manager_mood(&self.ai_config, 0, next_u15());
-                    } else if total_dmg_score > 60 {
-                        rt.roll_manager_mood(&self.ai_config, 2, next_u15());
+                    // Style 0 — Impulsive (`0x5ca001..0x5ca0eb`):
+                    let mut coin = 0u32;
+                    let slow_thresh = 0.5 + (next_u15() % 150) as f32 * 0.01;
+                    if delta >= slow_thresh {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    } else {
+                        let fast_thresh = -(5.0 + (next_u15() % 1500) as f32 * 0.01);
+                        if delta <= fast_thresh {
+                            coin = next_u15() % 100;
+                            let target = if coin < 50 { 0 } else { 3 };
+                            rt.roll_manager_mood(&self.ai_config, target, next_u15());
+                        }
+                    }
+                    if total_dmg_score >= 100 {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    } else if total_dmg_score == 0 {
+                        let target = if coin < 50 { 0 } else { 3 };
+                        rt.roll_manager_mood(&self.ai_config, target, next_u15());
                     }
                 }
                 1 => {
-                    // Tactical: forbids overtime on bad delta; balances pace/damage.
-                    if delta > 15.0 {
-                        forbid_overtime = true;
-                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
-                    } else if total_dmg_score > 40 {
-                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
-                    }
-                }
-                2 => {
-                    // Erratic: forbids overtime; swings temperament.
-                    forbid_overtime = true;
-                    let target = (next_u15() % 5) as u8;
+                    // Style 1 — Tactical (`0x5ca0ec..0x5ca18c`): forbids overtime when beating par
+                    // (`delta <= -(5.0 + rand%500 * 0.01)`) to protect a lead without overtime penalty.
+                    let slow_thresh = 2.0 + (next_u15() % 100) as f32 * 0.01;
+                    let fast = if delta >= slow_thresh {
+                        false
+                    } else {
+                        let fast_thresh = -(5.0 + (next_u15() % 500) as f32 * 0.01);
+                        if delta <= fast_thresh {
+                            forbid_overtime = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let target = if total_dmg_score >= 100 || fast { 1 } else { 0 };
                     rt.roll_manager_mood(&self.ai_config, target, next_u15());
                 }
+                2 => {
+                    // Style 2 — Erratic (`0x5ca191..0x5ca1fb`): always forbids overtime;
+                    // 50% chance to roll random mood `0..5`.
+                    let thresh = 1.0 + (next_u15() % 900) as f32 * 0.01;
+                    if delta < thresh {
+                        let _ = next_u15();
+                    }
+                    forbid_overtime = true;
+                    if (next_u15() % 100) < 50 {
+                        let target = (next_u15() % 5) as u8;
+                        rt.roll_manager_mood(&self.ai_config, target, next_u15());
+                    }
+                }
                 3 => {
-                    // Economic: caps spend to `30%` (short) / `40%` (long) of team budget.
+                    // Style 3 — Economic (`0x5ca1fc..0x5ca2b6`): caps spend to `30%` (short) /
+                    // `40%` (long) of team budget; rolls mood `1` if heavy damage or fast.
+                    let slow_thresh = 2.0 + (next_u15() % 300) as f32 * 0.01;
+                    let fast = if delta >= slow_thresh {
+                        false
+                    } else {
+                        let fast_thresh = -(5.0 + (next_u15() % 500) as f32 * 0.01);
+                        delta <= fast_thresh
+                    };
                     budget_cap = (team_budget * if is_long { 40 } else { 30 }) / 100;
-                    if total_dmg_score > 30 {
-                        rt.roll_manager_mood(&self.ai_config, 2, next_u15());
+                    if total_dmg_score >= 100 || fast {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
                     }
                 }
                 4 => {
-                    // Perfectionist: pushes on any delta > 5 s or high damage.
-                    if delta > 5.0 {
-                        rt.roll_manager_mood(&self.ai_config, 3, next_u15());
-                    } else if total_dmg_score == 0 {
-                        rt.roll_manager_mood(&self.ai_config, 4, next_u15());
+                    // Style 4 — Perfectionist (`0x5ca2bb..0x5ca3c5`):
+                    let slow_thresh = 2.0 + (next_u15() % 300) as f32 * 0.01;
+                    if delta >= slow_thresh {
+                        rt.roll_manager_mood(&self.ai_config, 0, next_u15());
+                    } else {
+                        let fast_thresh = -(5.0 + (next_u15() % 500) as f32 * 0.01);
+                        if delta <= fast_thresh {
+                            rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                        }
                     }
-                }
-                _ => {
-                    // Inexperienced: cautious on high damage.
-                    if total_dmg_score > 50 {
+                    if total_dmg_score >= 30 {
                         rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    } else if total_dmg_score == 0 {
+                        rt.roll_manager_mood(&self.ai_config, 0, next_u15());
                     }
                 }
+                5 => {
+                    // Style 5 — Inexperienced (`0x5ca32b..0x5ca3c5`):
+                    let slow_thresh = 1.0 + (next_u15() % 200) as f32 * 0.01;
+                    if delta >= slow_thresh {
+                        rt.roll_manager_mood(&self.ai_config, 0, next_u15());
+                    } else {
+                        let fast_thresh = -(1.0 + (next_u15() % 400) as f32 * 0.01);
+                        if delta <= fast_thresh {
+                            rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                        }
+                    }
+                    if total_dmg_score >= 30 {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    } else if total_dmg_score == 0 {
+                        rt.roll_manager_mood(&self.ai_config, 0, next_u15());
+                    }
+                }
+                _ => {}
             }
 
             if total_dmg_score == 0 {
@@ -2699,60 +2767,68 @@ impl RallyCampaign {
 
             let mut used_min = 0u32;
             let mut spent = 0i32;
-            let mut try_repair = |part_id: usize, rt: &mut AiDriverRuntimeState| -> bool {
-                let (cost, t_min) = compute_ai_part_repair_cost_and_time(
-                    &self.ai_config,
-                    part_id,
-                    eng_skill,
-                    mech_cnt,
-                );
-                if (used_min + t_min <= time_budget || !forbid_overtime)
-                    && spent.saturating_add(cost) <= budget_cap
-                {
-                    used_min = used_min.saturating_add(t_min);
-                    spent = spent.saturating_add(cost);
-                    rt.clear_part(part_id);
-                    true
-                } else {
-                    false
-                }
-            };
+            // Attempts to repair `part_id` and returns `true` when retail's early-exit stop
+            // condition `(used_min >= time_budget && forbid_overtime) || spent >= budget_cap`
+            // (`0x005ca452..0x005ca46c`) is reached.
+            let mut try_repair_and_check_stop =
+                |part_id: usize, rt: &mut AiDriverRuntimeState| -> bool {
+                    let (cost, t_min) = compute_ai_part_repair_cost_and_time(
+                        &self.ai_config,
+                        part_id,
+                        eng_skill,
+                        mech_cnt,
+                    );
+                    if (used_min + t_min <= time_budget || !forbid_overtime)
+                        && spent.saturating_add(cost) <= budget_cap
+                    {
+                        used_min = used_min.saturating_add(t_min);
+                        spent = spent.saturating_add(cost);
+                        rt.clear_part(part_id);
+                    }
+                    (used_min >= time_budget && forbid_overtime) || spent >= budget_cap
+                };
 
+            let mut exited_early = false;
             // Pass 1 (`0x5ca3e3`): Terminal parts (`>= 4`).
             for part_id in 0..8 {
-                if rt.part_damage[part_id] >= 4 {
-                    try_repair(part_id, rt);
+                if rt.part_damage[part_id] >= 4 && try_repair_and_check_stop(part_id, rt) {
+                    exited_early = true;
+                    break;
                 }
             }
             // Pass 2 (`0x5ca480`): Tyres (`part_id == 0`) if damaged.
-            if rt.part_damage[0] != 0 {
-                try_repair(0, rt);
+            if !exited_early && rt.part_damage[0] != 0 && try_repair_and_check_stop(0, rt) {
+                exited_early = true;
             }
             // Pass 3 (`0x5ca511..0x5ca6e0`): Score remaining damaged parts by `dmg + stat`
             // (+20 penalty for light damage `== 1`), picking lowest score iteratively.
-            let eff_tech = rt.effective_technique(base_tech);
-            let mut tried = [false; 8];
-            loop {
-                let mut best: Option<(usize, u32)> = None;
-                for (part_id, &was_tried) in tried.iter().enumerate() {
-                    let dmg = rt.part_damage[part_id];
-                    if dmg == 0 || was_tried {
-                        continue;
+            if !exited_early {
+                let eff_tech = rt.effective_technique(base_tech);
+                let mut tried = [false; 8];
+                loop {
+                    let mut best: Option<(usize, u32)> = None;
+                    for (part_id, &was_tried) in tried.iter().enumerate() {
+                        let dmg = rt.part_damage[part_id];
+                        if dmg == 0 || was_tried {
+                            continue;
+                        }
+                        let stat = if matches!(part_id, 3..=5) { speed } else { eff_tech };
+                        let mut score = u32::from(dmg) + u32::from(stat);
+                        if dmg == 1 {
+                            score += 20;
+                        }
+                        if best.is_none_or(|(_, bs)| score < bs) {
+                            best = Some((part_id, score));
+                        }
                     }
-                    let stat = if matches!(part_id, 3..=5) { speed } else { eff_tech };
-                    let mut score = u32::from(dmg) + u32::from(stat);
-                    if dmg == 1 {
-                        score += 20;
-                    }
-                    if best.is_none_or(|(_, bs)| score < bs) {
-                        best = Some((part_id, score));
+                    let Some((pid, _)) = best else {
+                        break;
+                    };
+                    tried[pid] = true;
+                    if try_repair_and_check_stop(pid, rt) {
+                        break;
                     }
                 }
-                let Some((pid, _)) = best else {
-                    break;
-                };
-                tried[pid] = true;
-                try_repair(pid, rt);
             }
 
             if spent > 0
@@ -4808,5 +4884,224 @@ mod tests {
 
         // `0x005c9ec0`: Engine (pid 4: val=15, time=20), eng=5, mech=6 -> cost=14, time=14 min.
         assert_eq!(compute_ai_part_repair_cost_and_time(&cfg, 4, 5, 6), (14, 14));
+    }
+
+    #[test]
+    fn bundle2_audit_h1_mistake_table_1based_skill_sum_column_0() {
+        let rally = SeasonRally {
+            name: "Britain".to_string(),
+            setup: SeasonRallySetup::default(),
+            stages: vec![SeasonStageSlot {
+                season_tier: 1,
+                stage_index: 0,
+                stage_id: 41,
+                hour: 9,
+                minute: 0,
+                time_of_day: 0,
+                tint_set: 0,
+            }],
+        };
+        let roster = AiDriverRoster {
+            drivers: vec![AiDriverProfile {
+                name: "MinSkill AI".to_string(),
+                codriver: "Co".to_string(),
+                photo_id: 0,
+                technique: 1,
+                temperament: 0,
+                gravel_skill: 1,
+                tarmac_skill: 1,
+                snow_skill: 1,
+                wet_skill: 1,
+                speed: 1,
+                endurance: 5,
+                physical_condition: 9,
+                history_string_id: 0,
+                nationality: 0,
+            }],
+            teams: vec![rbr_formats::season::AiTeamProfile {
+                name: "Test Team".to_string(),
+                budget: 5,
+                manager_style: 1,
+                mechanics_count: 5,
+                engineering_skill: 3,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 3,
+                manager_name: "Manager".to_string(),
+            }],
+            cars: vec![rbr_formats::season::AiCarProfile {
+                car_id: Some(0),
+                name: "Impreza WRC".to_string(),
+                control: 1,
+                power: 1,
+                handling: 1,
+                durability: 5,
+            }],
+        };
+        let mut camp = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        // With mat_mod=-1, eff_tech=1, eff_hand=1, eff_ctrl=1:
+        //   check_type 0 -> skill_sum = 2 (post-fix col 1 = 0%, pre-fix col 2 = 0%)
+        //   check_type 1 -> skill_sum = 1 (post-fix col 0 = 100%, pre-fix col 1 = 0%)
+        camp.ai_config.skill_check_modifiers = [-1; 5];
+        camp.ai_config.mistake_table = [[0u8; 18]; 5];
+        for row in &mut camp.ai_config.mistake_table {
+            row[0] = 100;
+        }
+        let stage = camp.itinerary[0].clone();
+        camp.simulate_ai_for_stage(&stage, 0);
+        let mistake_bulletins = camp
+            .last_stage_bulletins
+            .iter()
+            .filter(|b| b.kind != AiBulletinKind::FalseStart)
+            .count();
+        assert!(
+            mistake_bulletins >= 1,
+            "0x005c98ae: 1-based skill_sum=1 must index mistake_table col 0 (100% * 1.6 = 160%)"
+        );
+    }
+
+    #[test]
+    fn bundle2_audit_m2_tactical_manager_forbids_overtime_when_fast_not_slow() {
+        let rally = SeasonRally {
+            name: "Britain".to_string(),
+            setup: SeasonRallySetup::default(),
+            stages: vec![SeasonStageSlot {
+                season_tier: 1,
+                stage_index: 0,
+                stage_id: 41,
+                hour: 9,
+                minute: 0,
+                time_of_day: 0,
+                tint_set: 0,
+            }],
+        };
+        let mk_drv = |name: &str| AiDriverProfile {
+            name: name.to_string(),
+            codriver: "Co".to_string(),
+            photo_id: 0,
+            technique: 3,
+            temperament: 2,
+            gravel_skill: 3,
+            tarmac_skill: 3,
+            snow_skill: 3,
+            wet_skill: 3,
+            speed: 3,
+            endurance: 4,
+            physical_condition: 9,
+            history_string_id: 0,
+            nationality: 0,
+        };
+        let roster = AiDriverRoster {
+            drivers: vec![mk_drv("Fast AI"), mk_drv("Slow AI")],
+            teams: vec![rbr_formats::season::AiTeamProfile {
+                name: "Tactical Team".to_string(),
+                budget: 5,
+                manager_style: 1,
+                mechanics_count: 1,
+                engineering_skill: 1,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 3,
+                manager_name: "Manager".to_string(),
+            }],
+            cars: vec![rbr_formats::season::AiCarProfile {
+                car_id: Some(0),
+                name: "Impreza WRC".to_string(),
+                control: 4,
+                power: 4,
+                handling: 4,
+                durability: 4,
+            }],
+        };
+        let mut camp = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        for tb in &mut camp.ai_team_budgets {
+            tb.manager_style = 1;
+            tb.budget = 10_000;
+        }
+        for (name, delta) in [("Fast AI", -12.0f32), ("Slow AI", 20.0f32)] {
+            let rt = camp.ai_runtime.entry(name.to_string()).or_default();
+            rt.last_stage_par_delta = delta;
+            rt.part_damage[4] = 4; // Terminal Engine (> 20 min at eng=1, mech=1)
+            rt.part_damage[5] = 4; // Terminal Gearbox
+        }
+        camp.apply_ai_service_park(20);
+
+        let fast_pen = camp
+            .standings
+            .iter()
+            .find(|e| e.driver_name == "Fast AI")
+            .unwrap()
+            .rally_penalty_s;
+        let slow_pen = camp
+            .standings
+            .iter()
+            .find(|e| e.driver_name == "Slow AI")
+            .unwrap()
+            .rally_penalty_s;
+        assert_eq!(
+            fast_pen, 0.0,
+            "0x005ca140: Tactical manager with fast delta=-12.0 must forbid overtime"
+        );
+        assert!(
+            slow_pen > 0.0,
+            "0x005ca116: Tactical manager with slow delta=+20.0 must allow overtime repairs"
+        );
+    }
+
+    #[test]
+    fn bundle2_audit_m4_injury_non_escalating_early_return_and_post_write_endurance() {
+        let cfg = AiSimConfig::default();
+
+        // 1. Non-escalating driver injury (`new_lvl=5 < cur=6`) must return false without withdrawal.
+        let mut rt = AiDriverRuntimeState {
+            driver_injury: 6,
+            driver_injury_duration: 4,
+            ..Default::default()
+        };
+        // base_endurance=4 -> eff_end=3; roll = (18%20)+1 + (0-3) = 16 -> level 5 (< 6).
+        assert!(
+            !rt.roll_driver_injury(&cfg, 4, 0, 18, 0),
+            "0x005cd70c: non-escalating driver injury must not roll withdrawal"
+        );
+        assert_eq!(rt.driver_injury, 6);
+
+        // 2. Non-escalating codriver injury (`new_lvl=5 < cur=6`) must return false without withdrawal.
+        rt.codriver_injury = 6;
+        assert!(
+            !rt.roll_codriver_injury(&cfg, 4, 0, 18, 0),
+            "0x005cd7fc: non-escalating codriver injury must not roll withdrawal"
+        );
+        assert_eq!(rt.codriver_injury, 6);
+
+        // 3. Fresh level-7 driver injury re-reads effective_endurance AFTER writing driver_injury=7:
+        //    base_endurance=4 -> pre eff_end=4 ((8-4)*10 = 40%), post eff_end=2 ((8-2)*10 = 60%).
+        //    At r_withdraw=55: pre-fix (<40) returns false; post-fix (<60) returns true!
+        let mut rt_fresh = AiDriverRuntimeState::default();
+        // roll = (19%20)+1 + (5-4) = 21 clamped to 20 -> level 7!
+        assert!(
+            rt_fresh.roll_driver_injury(&cfg, 4, 5, 19, 55),
+            "0x005cd762: fresh level-7 injury must evaluate withdrawal with post-write effective_endurance"
+        );
+        assert_eq!(rt_fresh.driver_injury, 7);
     }
 }

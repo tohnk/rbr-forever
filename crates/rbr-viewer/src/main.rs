@@ -6337,6 +6337,13 @@ fn run_window_app(
     let width = cli.width;
     let height = cli.height;
     let initial_hud_config = menu.hud_config;
+    let initial_locale_code = menu.locale_code;
+    let initial_gear_settings = menu.gear_settings;
+    let initial_ffb_autocenter = menu.ffb_settings.autocenter;
+    if let Some(rig_ref) = rig.as_mut() {
+        apply_gear_settings_to_rig(rig_ref, initial_gear_settings);
+    }
+    input_mgr.set_ffb_autocenter(initial_ffb_autocenter);
     let mut app = ViewerApp {
         cli,
         config_path,
@@ -6349,6 +6356,9 @@ fn run_window_app(
         menu_audio,
         menu,
         prev_applied_hud_config: initial_hud_config,
+        applied_locale_code: initial_locale_code,
+        prev_applied_gear_settings: initial_gear_settings,
+        applied_ffb_autocenter: initial_ffb_autocenter,
         car_info_db,
         telemetry_dir_picker: None,
         input_mgr,
@@ -7742,6 +7752,18 @@ impl ReplayMusicBannerState {
     }
 }
 
+/// Applies retail `RbrGearSettings` (`DEF_GEARS`, `CS_NEUTRALLOCK`, `CLUTCH_HLP`, `GEAR_PROT`,
+/// `RBR!0x00586a30` / `0x00588f50`) to an active [`DrivingRig`].
+fn apply_gear_settings_to_rig<A>(
+    rig: &mut DrivingRig<A>,
+    gs: rbr_formats::profile::RbrGearSettings,
+) {
+    rig.auto_shift = gs.auto_gears;
+    rig.manual_clutch = !gs.clutch_help;
+    rig.sim.powertrain.neutral_lock = gs.neutral_lock;
+    rig.sim.powertrain.gear_protection = gs.gear_protection;
+}
+
 struct ViewerApp {
     cli: CliArgs,
     config_path: PathBuf,
@@ -7754,6 +7776,9 @@ struct ViewerApp {
     menu_audio: Option<AudioEngine>,
     menu: LauncherMenu,
     prev_applied_hud_config: HudCustomization,
+    applied_locale_code: rbr_formats::locale::LocaleCode,
+    prev_applied_gear_settings: rbr_formats::profile::RbrGearSettings,
+    applied_ffb_autocenter: bool,
     car_info_db: RbrControlsCarInfo,
     telemetry_dir_picker: Option<mpsc::Receiver<folder_picker::FolderPickerOutcome>>,
     input_mgr: InputManager,
@@ -8690,6 +8715,10 @@ impl ViewerApp {
         }
         if let Some(audio) = self.menu_audio.as_ref() {
             audio.set_mixer_gains(gains);
+        }
+        if self.menu.ffb_settings.autocenter != self.applied_ffb_autocenter {
+            self.applied_ffb_autocenter = self.menu.ffb_settings.autocenter;
+            self.input_mgr.set_ffb_autocenter(self.applied_ffb_autocenter);
         }
         if let Some(renderer) = self.renderer.as_mut() {
             let stage_spec = self.cli.stage.as_deref().unwrap_or("");
@@ -10184,6 +10213,10 @@ impl ViewerApp {
         };
         new_menu.status_message = Some(status_line);
         self.prev_applied_hud_config = new_menu.hud_config;
+        self.applied_locale_code = new_menu.locale_code;
+        self.prev_applied_gear_settings = new_menu.gear_settings;
+        self.applied_ffb_autocenter = new_menu.ffb_settings.autocenter;
+        self.input_mgr.set_ffb_autocenter(self.applied_ffb_autocenter);
         self.menu = new_menu;
 
         // 6. Close Setup, refresh `[NGP]` VSync & cubemap quality, and refresh GPU game-root
@@ -11860,7 +11893,25 @@ impl ViewerApp {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.set_ui_locale(self.menu.build_ui_locale_labels());
                 }
+                let locale_changed = self.menu.locale_code != self.applied_locale_code;
+                if locale_changed {
+                    self.applied_locale_code = self.menu.locale_code;
+                    if let Some(audio) = self.menu_audio.as_mut() {
+                        audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
+                    }
+                }
+                let prev_gear = self.prev_applied_gear_settings;
+                let cur_gear = self.menu.gear_settings;
+                self.prev_applied_gear_settings = cur_gear;
                 if let Some(rig) = self.rig.as_mut() {
+                    if cur_gear.auto_gears != prev_gear.auto_gears {
+                        rig.auto_shift = cur_gear.auto_gears;
+                    }
+                    if cur_gear.clutch_help != prev_gear.clutch_help {
+                        rig.manual_clutch = !cur_gear.clutch_help;
+                    }
+                    rig.sim.powertrain.neutral_lock = cur_gear.neutral_lock;
+                    rig.sim.powertrain.gear_protection = cur_gear.gear_protection;
                     rig.sim.ffb_settings = effective_ffb_for_car_slot(
                         ffb,
                         &self.cli.game_root,
@@ -11899,6 +11950,12 @@ impl ViewerApp {
                         }
                         rig.active_pacenote_voice = Some((voice_pack, pacenote_style));
                         rig.pacenote_catalog_reloads += 1;
+                    } else if locale_changed
+                        && let Some(audio) = rig.audio.as_mut()
+                    {
+                        // Retail `0x00593250..0x00593370`: language switch immediately reloads
+                        // localized Broken/Incident/Impact speech audio.
+                        audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
                     }
                     rig.session.pacenotes.set_callout_lead_s(pacenote_lead_s);
                 }
@@ -11914,22 +11971,34 @@ impl ViewerApp {
                     self.menu.ffb_test_stage_label = Some(self.ffb_test.stage().label().to_string());
                 }
                 if let Some(is_codriver) = self.menu.pending_audio_preview.take() {
-                    let sfx = if is_codriver {
-                        UiSfxKind::Confirm
-                    } else {
-                        UiSfxKind::CursorUp
-                    };
+                    let is_polish = self.menu.locale_code == rbr_formats::locale::LocaleCode::Pol;
                     if let Some(audio) = self.rig.as_ref().and_then(|r| r.audio.as_ref()) {
-                        audio.play_ui_sfx(sfx);
+                        if is_codriver {
+                            audio.play_codriver_vol_preview(is_polish);
+                        } else {
+                            audio.play_ui_sfx(UiSfxKind::CursorUp);
+                        }
                     } else if let Some(audio) =
                         self.replay_rig.as_ref().and_then(|r| r.audio.as_ref())
                     {
-                        audio.play_ui_sfx(sfx);
+                        if is_codriver {
+                            audio.play_codriver_vol_preview(is_polish);
+                        } else {
+                            audio.play_ui_sfx(UiSfxKind::CursorUp);
+                        }
                     } else if let Some(audio) = self.menu_audio.as_ref() {
-                        audio.play_ui_sfx(sfx);
+                        if is_codriver {
+                            audio.play_codriver_vol_preview(is_polish);
+                        } else {
+                            audio.play_ui_sfx(UiSfxKind::CursorUp);
+                        }
                     }
                 }
                 if !self.menu.open {
+                    if self.ffb_test.is_active() {
+                        self.ffb_test.stop();
+                        self.menu.ffb_test_stage_label = None;
+                    }
                     self.input_mgr.reset_steering_state();
                     self.last_frame = Instant::now();
                 }
@@ -11948,6 +12017,10 @@ impl ViewerApp {
             } => {
                 if self.active_load.is_some() {
                     return false;
+                }
+                if self.ffb_test.is_active() {
+                    self.ffb_test.stop();
+                    self.menu.ffb_test_stage_label = None;
                 }
                 let sanitized_cli = sanitize_cli_for_menu_launch(&self.cli);
                 let mut next_cli = apply_launch_drive_to_cli(
@@ -11971,6 +12044,7 @@ impl ViewerApp {
                     let car_name = self.resolve_car_loading_name(&car_sgc);
                     let profile_name = self.menu.active_profile_name().to_string();
                     let ffb_settings = self.menu.ffb_settings;
+                    let gear_settings = self.menu.gear_settings;
                     let game_root = self.cli.game_root.clone();
                     let asset_cache = Arc::clone(&self.asset_cache);
                     let vfs_cache = self.vfs_cache.clone();
@@ -12000,6 +12074,7 @@ impl ViewerApp {
                             )?;
                             if let Some(rig) = new_rig.as_mut() {
                                 rig.launching_profile_name = profile_name;
+                                apply_gear_settings_to_rig(rig, gear_settings);
                                 rig.sim.ffb_settings = effective_ffb_for_car_slot(
                                     ffb_settings,
                                     &game_root,
@@ -12095,6 +12170,7 @@ impl ViewerApp {
                         rig.launching_profile_name = self.menu.active_profile_name().to_string();
                         rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
+                        apply_gear_settings_to_rig(rig, self.menu.gear_settings);
                         configure_session_rules_for_menu(&mut rig.session, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
@@ -13099,6 +13175,8 @@ impl ViewerApp {
                         self.input_mgr.stop_ffb();
                         self.menu.ffb_test_stage_label = None;
                     }
+                } else {
+                    self.input_mgr.stop_ffb();
                 }
                 let cmd = self.menu.update_sim_rig_monitor(snap);
                 if !matches!(cmd, MenuCommand::None) {
@@ -13915,10 +13993,18 @@ impl ViewerApp {
         let driving_keys = self.is_driving_controls_active();
         let auto_shift = self.rig.as_ref().is_none_or(|r| r.auto_shift);
         let manual_clutch = self.rig.as_ref().is_some_and(|r| r.manual_clutch);
-        let cur_speed_mps = self
-            .rig
-            .as_ref()
-            .map_or(0.0, |r| r.sim.state.forward_speed_mps.abs());
+        // Retail `RBR!0x0048aa10` (`CCarControlInputFilter::OnCarVelocitySlip`): attenuate effective
+        // steering-filter speed by `1 - clamp(|vx_norm / sin(60°)|, 0, 1)` so high-slip drifts
+        // do not over-damp counter-steer (and zero when reversing or stationary).
+        let cur_speed_mps = self.rig.as_ref().map_or(0.0, |r| {
+            let vel = r.sim.state.linear_vel_phys;
+            let local_vel = r.sim.state.orientation_phys.conjugate() * vel;
+            rbr_formats::ini::InputFilterChannelConfig::slip_attenuated_speed(
+                vel.length(),
+                local_vel.x,
+                -local_vel.y,
+            )
+        });
         let (inputs, pad_actions, pad_used) = self.input_mgr.poll(
             &self.keys_down,
             driving_keys,
@@ -14053,6 +14139,26 @@ impl ViewerApp {
                 } else {
                     rig.gear_shift_timer_s = (rig.gear_shift_timer_s - drive_dt).max(0.0);
                 }
+                // Retail `RBR!0x004e9c1f -> 0x004e7730 -> 0x004e54a0`: provide live `.col` ±10 m
+                // vertical ground contact probe when slow/stopped so `cfh_prompt_active` is
+                // suppressed over bit-15 no-CFH water/bridge/cliff triangles.
+                let cfh_probe = if rig.sim.state.linear_vel_phys.length_squared() <= 4.0 {
+                    let pos = rig.sim.state.cog_pos_phys;
+                    let car_up_world = rig.sim.state.orientation_phys * Vec3::Z;
+                    let hit_flags = rig
+                        .stage_collision
+                        .raycast_segment(pos + Vec3::Z * 10.0, pos - Vec3::Z * 10.0)
+                        .map(|h| h.flags);
+                    Some(rbr_gameplay::CallForHelpGroundProbe {
+                        is_resetting_or_locked: rig.session.control_lock_remaining_s > 0.0,
+                        allow_cfh_anywhere: false,
+                        is_inverted: car_up_world.z < 0.0,
+                        hit_flags,
+                    })
+                } else {
+                    None
+                };
+                rig.session.set_cfh_ground_probe(cfh_probe);
                 rig.session.update(&rig.sim.state, &inputs, drive_dt)
             };
             // Retail `0.5 s` behind-black-fade Call-for-Help car reset (`RBR!0x004e8df0`, `Audit C M11`).
@@ -14865,10 +14971,17 @@ impl ViewerApp {
             } else {
                 needs_free_cam = true;
             }
-            self.input_mgr.update_ffb(
+            let front_bumps = [
+                rig.sim.state.wheels[0].compression_vel.abs(),
+                rig.sim.state.wheels[1].compression_vel.abs(),
+            ];
+            self.input_mgr.update_ffb_with_impact_state(
                 rig.sim.state.ffb_output,
                 rig.sim.state.ffb_di_magnitude,
                 rig.sim.state.last_impact_impulse_ns,
+                rig.sim.config.mass,
+                front_bumps,
+                drive_dt,
             );
             let wiper_stroke = rig.sim.take_wiper_stroke();
             let (newly_detached_panels, newly_detached_count) = take_newly_detached_panels(
@@ -21207,6 +21320,9 @@ mod tests {
         let mut menu = super::LauncherMenu::new(root, saves_dir, None, None, "dry", false, true);
         menu.open = false;
         let initial_hud_config = menu.hud_config;
+        let initial_locale_code = menu.locale_code;
+        let initial_gear_settings = menu.gear_settings;
+        let initial_ffb_autocenter = menu.ffb_settings.autocenter;
         let now = std::time::Instant::now();
         super::ViewerApp {
             cli,
@@ -21220,6 +21336,9 @@ mod tests {
             menu_audio: None,
             menu,
             prev_applied_hud_config: initial_hud_config,
+            applied_locale_code: initial_locale_code,
+            prev_applied_gear_settings: initial_gear_settings,
+            applied_ffb_autocenter: initial_ffb_autocenter,
             car_info_db: rbr_formats::sim_rig::RbrControlsCarInfo::default(),
             telemetry_dir_picker: None,
             input_mgr: crate::input::InputManager::new(false),
@@ -24933,7 +25052,7 @@ mod tests {
         cli.weather = Some(rbr_formats::ini::WeatherPresetKind::Clear);
         let (mut scene, rig) = super::build_scene_and_rig(&cli, None).expect("build rig");
         let mut rig = rig.expect("rig");
-        rig.sim.state.damage.engine_health = 0.05;
+        rig.sim.state.damage.engine_alive = false;
         rig.sim.state.stalled = true;
         rig.sim.state.hydrolocked = false;
         let hud = super::build_hud_state(
@@ -29283,6 +29402,9 @@ mod tests {
             menu_audio: None,
             menu,
             prev_applied_hud_config: rbr_render::HudCustomization::default(),
+            applied_locale_code: rbr_formats::locale::LocaleCode::Eng,
+            prev_applied_gear_settings: rbr_formats::profile::RbrGearSettings::default(),
+            applied_ffb_autocenter: false,
             car_info_db: rbr_formats::sim_rig::RbrControlsCarInfo::default(),
             telemetry_dir_picker: None,
             input_mgr: crate::input::InputManager::new(false),
@@ -32295,5 +32417,121 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             );
             let _ = std::fs::remove_dir_all(&tmp_saves);
         }
+    }
+
+    #[test]
+    fn bundle3_audit_p1_p2_p3_p7_curve_norm_ffb_test_gear_settings_and_speech_locale() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_b3_audit_p1237_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        // 1. P-1 (`0x004910c0` / `0x0055dfa0` / `0x0055ce40` / `0x0055ce80`):
+        //    CURVE1 edits `curve_c2`, CURVE2 edits `curve_c3`, preserves `c1 + c2 + c3 == 1.0`,
+        //    and enables `active` + `parabolic` even on shipped `PC_InputFilter.ini.bak`.
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_M"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        menu.active_tab = super::MenuTab::Controls;
+        menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
+        menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_CURVE1;
+        for _ in 0..30 {
+            let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        }
+        menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_CURVE2;
+        for _ in 0..35 {
+            let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        }
+        let ax = menu.input_filter.steer_axis;
+        assert!(ax.active && ax.parabolic, "P-1: editing CURVE1/CURVE2 must auto-enable active & parabolic");
+        assert!(
+            (ax.curve_c2 - 0.30).abs() < 1e-3 && (ax.curve_c3 - 0.70).abs() < 1e-3 && ax.curve_c1.abs() < 1e-3,
+            "P-1: 0x004910c0 must clamp c2 to 1-c3=0.30 and c1=0.0 (got c1={}, c2={}, c3={})",
+            ax.curve_c1, ax.curve_c2, ax.curve_c3
+        );
+        let full = ax.step(1.0, 0.0, 0.0, 1.0 / 60.0);
+        let half = ax.step(0.5, 0.0, 0.0, 1.0 / 60.0);
+        assert!((full - 1.0).abs() < 1e-4, "P-1: full lock must remain 1.0 (got {full})");
+        assert!(half < 0.45, "P-1: non-linear curve must actually curve mid-steer (got {half})");
+
+        // 2. P-2: `poll_controls_monitor()` must NOT call `stop_ffb()` while `ffb_test` is active!
+        let mut app = make_headless_viewer_app(
+            &root,
+            tmp_saves.clone(),
+            super::CliArgs::desktop_defaults(),
+            None,
+            None,
+        );
+        app.menu.open = true;
+        app.menu.active_tab = super::MenuTab::Controls;
+        app.ffb_test.start();
+        app.input_mgr.reset_stop_ffb_call_count();
+        for _ in 0..10 {
+            let snap = app.input_mgr.poll_controls_monitor();
+            let steer_norm = snap.axes_raw_cal[0].1;
+            if let Some((norm, di_mag)) = app.ffb_test.step(1.0 / 60.0, steer_norm, &app.menu.ffb_settings) {
+                app.input_mgr.update_ffb(norm, di_mag, 0.0);
+            }
+        }
+        assert_eq!(
+            app.input_mgr.stop_ffb_call_count(),
+            0,
+            "P-2: poll_controls_monitor must not kill active FF_TEST with stop_ffb()"
+        );
+
+        // 3. P-3 + P-7: `RbrGearSettings` wired into `DrivingRig` + language switch reloads speech locale!
+        let mut rig_audio = rbr_audio::AudioEngine::new(&root, "Cars/XSARA/XSARA.sgc", true);
+        assert_eq!(rig_audio.speech_locale(), "Eng");
+        rig_audio.set_speech_locale_code(&root, rbr_formats::locale::LocaleCode::Eng);
+        app.menu_audio = Some(rig_audio);
+        app.menu.locale_code = rbr_formats::locale::LocaleCode::Fre;
+        let cmd = app.menu.apply_controls_cmd();
+        app.execute_menu_command_headless(cmd);
+        assert_eq!(
+            app.menu_audio.as_ref().unwrap().speech_locale(),
+            "Fre",
+            "P-7: Options language switch to Fre must reload speech locale to Fre"
+        );
+
+        // Verify `apply_gear_settings_to_rig` plumbs all 4 retail GEAR flags.
+        let gs = rbr_formats::profile::RbrGearSettings {
+            auto_gears: false,
+            neutral_lock: true,
+            clutch_help: false,
+            gear_protection: true,
+        };
+        if let Ok((_, Some(mut rig))) = super::build_scene_and_rig_with_caches(
+            &super::apply_launch_drive_to_cli(
+                &super::CliArgs::desktop_defaults(),
+                "Maps/track-41_M".to_string(),
+                "Cars/XSARA/XSARA.sgc".to_string(),
+                "dry".to_string(),
+                None,
+                false,
+                None,
+            ),
+            None,
+            &app.asset_cache,
+            Some(&app.vfs_cache),
+        ) {
+            super::apply_gear_settings_to_rig(&mut rig, gs);
+            assert!(!rig.auto_shift);
+            assert!(rig.manual_clutch);
+            assert!(rig.sim.powertrain.neutral_lock);
+            assert!(rig.sim.powertrain.gear_protection);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

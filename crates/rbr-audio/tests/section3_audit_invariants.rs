@@ -8956,7 +8956,10 @@ fn heldout_rerbr_wave3_audio_parity() {
             ..VehicleState::default()
         };
         ae.update_vehicle_with_camera(&v_idle, &CarInputs::default(), SurfaceType::Gravel, true, 0.5, 0.0);
-        ae.handle_stage_events(&[StageEvent::SuspensionHit { intensity: 0.9 }]);
+        ae.handle_stage_events(&[StageEvent::SuspensionHit {
+            wheel_idx: 0,
+            intensity: 0.9,
+        }]);
         let sus_rms = rms(&ae.mix_offline(6000));
         assert!(sus_rms > 0.005, "RA-10: StageEvent::SuspensionHit must produce audible suspension hit (rms={sus_rms:.5})");
 

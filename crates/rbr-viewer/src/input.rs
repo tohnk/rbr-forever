@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
-use crate::ffb::{ConstantForceController, DEFAULT_FFB_RATE_HZ, DI_FF_NOMINALMAX};
+use crate::ffb::{ConstantForceController, DEFAULT_FFB_RATE_HZ, DI_FF_NOMINALMAX, ImpactFfbState};
 use rbr_formats::ini::{
     IniDoc, InputFilterConfig, InputSettings, load_ngp_ini_settings, parse_input_filter_ini,
     parse_input_ini,
@@ -937,15 +937,20 @@ struct FfbTargets {
     active: bool,
 }
 
-fn compute_ffb_targets(ffb_output: f32, impact_impulse_ns: f32) -> FfbTargets {
+fn compute_ffb_targets(ffb_output: f32, impact_impulse_ns: f32, rumble_hold_gain: f32) -> FfbTargets {
     let ffb_clean = if ffb_output.is_finite() { ffb_output } else { 0.0 };
     let impact_clean = if impact_impulse_ns.is_finite() {
         impact_impulse_ns.max(0.0)
     } else {
         0.0
     };
+    let hold_clean = if rumble_hold_gain.is_finite() {
+        rumble_hold_gain.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let rack_mag = (ffb_clean.abs() * 0.85).clamp(0.0, 1.0);
-    let impact_mag = (impact_clean / 8_000.0).clamp(0.0, 1.0);
+    let impact_mag = (impact_clean / 8_000.0).clamp(0.0, 1.0).max(hold_clean);
     if rack_mag < 0.06 && impact_mag < 0.12 {
         FfbTargets {
             strong_gain: 0.0,
@@ -1005,6 +1010,7 @@ fn apply_ffb_step<Id, H, F>(
     active_device: Option<Id>,
     ffb_output: f32,
     impact_impulse_ns: f32,
+    rumble_hold_gain: f32,
     mut create_pair: F,
 ) where
     Id: Copy + PartialEq,
@@ -1018,7 +1024,7 @@ fn apply_ffb_step<Id, H, F>(
         return;
     };
 
-    let targets = compute_ffb_targets(ffb_output, impact_impulse_ns);
+    let targets = compute_ffb_targets(ffb_output, impact_impulse_ns, rumble_hold_gain);
     if !targets.active {
         if let Some(st) = state.as_mut() {
             if st.device_id != id {
@@ -1116,6 +1122,11 @@ pub struct InputManager {
     /// High-cadence directional signed constant-force wheel controller (`RBR!0x004c6b40`,
     /// `NGP.dll!0x100646b0`, `NGP.dll!0x1003c410`, `RR-3`).
     constant_force: ConstantForceController,
+    /// Retail `CFFBController` impact jolt & rumble timer state (`RBR!0x00491480` + `0x00491520`).
+    impact_ffb: ImpactFfbState,
+    /// Diagnostic counter of `stop_ffb()` calls (used to guard against `FF_TEST` frame-kill regressions).
+    #[cfg(test)]
+    stop_ffb_calls: usize,
     /// Persistent Strong + Weak `Repeat::Infinitely` gamepad rumble fallback when no constant-force
     /// wheel is attached (updated via `set_gain`/`play`/`stop` without leaking `gilrs` effect IDs).
     ff_state: Option<PersistentFfbEffects<GamepadId, Effect>>,
@@ -1177,6 +1188,9 @@ impl InputManager {
                 hshifter: HShifterGateTracker::default(),
                 window_focused: true,
                 constant_force: ConstantForceController::disconnected(),
+                impact_ffb: ImpactFfbState::default(),
+                #[cfg(test)]
+                stop_ffb_calls: 0,
                 ff_state: None,
                 last_ff_update: now,
                 sim_rig: SimRigConfig::default(),
@@ -1224,6 +1238,9 @@ impl InputManager {
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
                     constant_force,
+                    impact_ffb: ImpactFfbState::default(),
+                    #[cfg(test)]
+                    stop_ffb_calls: 0,
                     ff_state: None,
                     last_ff_update: now,
                     sim_rig: SimRigConfig::default(),
@@ -1250,6 +1267,9 @@ impl InputManager {
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
                     constant_force,
+                    impact_ffb: ImpactFfbState::default(),
+                    #[cfg(test)]
+                    stop_ffb_calls: 0,
                     ff_state: None,
                     last_ff_update: now,
                     sim_rig: SimRigConfig::default(),
@@ -1416,10 +1436,31 @@ impl InputManager {
     /// Immediately silences active force-feedback motors without destroying persistent effect handles
     /// (called on pause, menu open, replay switch, focus loss, minimized resize, and full restart).
     pub fn stop_ffb(&mut self) {
+        #[cfg(test)]
+        {
+            self.stop_ffb_calls = self.stop_ffb_calls.saturating_add(1);
+        }
+        self.impact_ffb.reset();
         self.constant_force.stop();
         if let Some(st) = self.ff_state.as_mut() {
             st.stop_motors();
         }
+    }
+
+    /// Configures hardware wheel autocenter spring (`RBR!0x004cb6f0`, `FF_AUTOCENTER`).
+    pub fn set_ffb_autocenter(&mut self, enabled: bool) {
+        self.constant_force.set_autocenter(enabled);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn stop_ffb_call_count(&self) -> usize {
+        self.stop_ffb_calls
+    }
+
+    #[cfg(test)]
+    pub fn reset_stop_ffb_call_count(&mut self) {
+        self.stop_ffb_calls = 0;
     }
 
     /// Returns `true` when a native signed constant-force steering wheel is active (`RR-3`).
@@ -1442,9 +1483,42 @@ impl InputManager {
     /// `gilrs` Strong+Weak vibration motors for gamepads when no constant-force steering wheel
     /// is attached.
     pub fn update_ffb(&mut self, ffb_output: f32, ffb_di_magnitude: i32, impact_impulse_ns: f32) {
+        self.update_ffb_with_impact_state(
+            ffb_output,
+            ffb_di_magnitude,
+            impact_impulse_ns,
+            1400.0,
+            [0.0; 2],
+            1.0 / 60.0,
+        );
+    }
+
+    /// Drives connected directional constant-force wheels and gamepad rumble fallback with full
+    /// retail `CFFBController::OnCarDamage` (`0x00491480` + NGP mass scaling) and `OnTyreNoise`
+    /// (`0x00491520` front-wheel bump rumble) integration.
+    pub fn update_ffb_with_impact_state(
+        &mut self,
+        ffb_output: f32,
+        ffb_di_magnitude: i32,
+        impact_impulse_ns: f32,
+        car_mass_kg: f32,
+        front_wheel_bumps: [f32; 2],
+        dt_s: f32,
+    ) {
+        self.impact_ffb.on_car_damage(impact_impulse_ns, car_mass_kg);
+        for (wi, &bump) in front_wheel_bumps.iter().enumerate() {
+            self.impact_ffb.on_tyre_bump(wi, bump);
+        }
+        let (heavy_jolt, rumble_hold_gain) = self.impact_ffb.step(dt_s);
+
         // 1. Directional signed constant-force wheel path: honor authoritative signed DI magnitude
-        //    directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`).
-        let di_mag = ffb_di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
+        //    directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`) plus `0x00491480`
+        //    heavy impact jolt along the active torque polarity.
+        let jolt_sign = if ffb_di_magnitude < 0 { -1 } else { 1 };
+        let jolt_di = (heavy_jolt * DI_FF_NOMINALMAX as f32).round() as i32 * jolt_sign;
+        let di_mag = ffb_di_magnitude
+            .saturating_add(jolt_di)
+            .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
         self.constant_force.set_target_magnitude(di_mag);
         if self.constant_force.is_connected() {
             if let Some(st) = self.ff_state.as_mut() {
@@ -1495,6 +1569,7 @@ impl InputManager {
             active_ff_id,
             ffb_output,
             impact_impulse_ns,
+            rumble_hold_gain,
             |id| create_gilrs_ffb_pair(gilrs, id),
         );
     }
@@ -1582,10 +1657,12 @@ impl InputManager {
     }
 
     /// Non-driving HID monitor poll used while `[5] CONTROLS` is open: updates cached raw axes &
-    /// buttons without driving vehicle physics, keeps FFB stopped, and returns live device/axis/gate
-    /// readings for live `[====|====]` calibration bars and anti-false-trigger HID capture.
+    /// buttons without driving vehicle physics and returns live device/axis/gate readings for live
+    /// `[====|====]` calibration bars and anti-false-trigger HID capture.
+    ///
+    /// Does NOT call `stop_ffb()` internally so an active `FF_TEST` sequence (`0x004c5de0`) can
+    /// drive uninterrupted wheel/gamepad forces; callers stop FFB when `!ffb_test.is_active()`.
     pub fn poll_controls_monitor(&mut self) -> SimRigLiveSnapshot {
-        self.stop_ffb();
         if !self.window_focused {
             return SimRigLiveSnapshot::default();
         }
@@ -2294,7 +2371,7 @@ mod tests {
         for i in 0..100 {
             let ffb = 0.25 + 0.5 * ((i as f32) / 100.0);
             let impact = if i % 10 == 0 { 4_000.0 } else { 0.0 };
-            apply_ffb_step(&mut state, Some(1), ffb, impact, &mut make_pair);
+            apply_ffb_step(&mut state, Some(1), ffb, impact, 0.0, &mut make_pair);
         }
         assert_eq!(*create_count.borrow(), 1, "must reuse persistent Strong+Weak effects");
         assert_eq!(logs.borrow()[0].0.borrow().plays, 1);
@@ -2310,20 +2387,20 @@ mod tests {
         );
 
         // Non-finite inputs must stop motors safely without NaN gains or new allocations.
-        apply_ffb_step(&mut state, Some(1), f32::NAN, f32::INFINITY, &mut make_pair);
+        apply_ffb_step(&mut state, Some(1), f32::NAN, f32::INFINITY, 0.0, &mut make_pair);
         assert_eq!(*create_count.borrow(), 1);
         assert_eq!(logs.borrow()[0].0.borrow().stops, 1);
         assert_eq!(*logs.borrow()[0].0.borrow().gains.last().unwrap(), 0.0);
         assert!(!state.as_ref().unwrap().playing);
 
         // Resuming activity on same device reuses the existing handles without recreating.
-        apply_ffb_step(&mut state, Some(1), 0.7, 0.0, &mut make_pair);
+        apply_ffb_step(&mut state, Some(1), 0.7, 0.0, 0.0, &mut make_pair);
         assert_eq!(*create_count.borrow(), 1);
         assert_eq!(logs.borrow()[0].0.borrow().plays, 2);
         assert!(state.as_ref().unwrap().playing);
 
         // Switching FF device stops device 1 and allocates once for device 2.
-        apply_ffb_step(&mut state, Some(2), 0.6, 0.0, &mut make_pair);
+        apply_ffb_step(&mut state, Some(2), 0.6, 0.0, 0.0, &mut make_pair);
         assert_eq!(*create_count.borrow(), 2);
         assert_eq!(logs.borrow()[0].0.borrow().stops, 2);
         assert_eq!(logs.borrow()[1].0.borrow().plays, 1);
@@ -2334,7 +2411,7 @@ mod tests {
         assert!(!state.as_ref().unwrap().playing);
 
         // Disconnect clears state cleanly.
-        apply_ffb_step(&mut state, None, 0.9, 0.0, &mut make_pair);
+        apply_ffb_step(&mut state, None, 0.9, 0.0, 0.0, &mut make_pair);
         assert!(state.is_none());
     }
 

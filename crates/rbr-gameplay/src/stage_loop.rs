@@ -410,9 +410,10 @@ pub enum StageEvent {
     ChassisImpact {
         intensity: f32,
     },
-    /// Suspension bump-stop bottom-out thump (`[CAR::SUSPENSION]` `Sus1..4`,
-    /// `RBR!0x004ae2fe`: normalized strut compression ratio `> 0.80`).
+    /// Suspension bump-stop / strut impact (`[CAR::SUSPENSION]` `Sus1..4` & ranged bump,
+    /// `RBR!0x004ae260` / `0x004d77c0`, per-wheel `wheel_idx` in `0..=3`).
     SuspensionHit {
+        wheel_idx: u8,
         intensity: f32,
     },
 }
@@ -496,8 +497,11 @@ pub struct StageSession {
     offstage_retire_countdown_s: Option<f32>,
     /// Active Champion-tier rescue helicopter retirement countdown (`24.0 s`, `RBR!0x0049c170`).
     rescue_heli_retire_countdown_s: Option<f32>,
-    /// Accumulated seconds spent with terminal engine/hydrolock failure (`RBR!0x0057a49c`).
+    /// Accumulated seconds spent with terminal engine/hydrolock failure (kept for snapshot compat).
     terminal_damage_timer_s: f32,
+    /// Retail `car+0x9ec` deep-water immersion timer (`RBR!0x004ea3ba`: accumulates `dt` while
+    /// `water_depth_m > 0.5 m`, else resets `0.0`; triggers retirement at `stopped_ticks >= 1 && >= 1.0 s`).
+    pub water_stuck_timer_s: f32,
     /// Retail `rbr_car_stopped_tick_counter` (`0x004a0320` + NGP `500/720 s`) sample accumulator.
     stopped_sample_accum_s: f32,
     /// Driveline progress distance (m) captured at the previous stopped-tick sample.
@@ -506,6 +510,9 @@ pub struct StageSession {
     pub stopped_ticks: u32,
     /// Retail `CHUD+0x138 = 4` stopped/inverted Call-for-Help prompt indicator (`0x004e9c02`).
     pub cfh_prompt_active: bool,
+    /// Latest live `.col` ±10 m vertical ground probe (`RBR!0x004e7730` / `0x004e54a0`) used to
+    /// suppress `cfh_prompt_active` over bit-15 no-CFH water/bridge/cliff zones.
+    last_cfh_ground_probe: Option<CallForHelpGroundProbe>,
     /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
     /// `RBR!0x005772e0` / `0x00573900` / `0x00576710`).
     outside_assistance_age_s: f32,
@@ -756,10 +763,12 @@ impl StageSession {
             offstage_retire_countdown_s: None,
             rescue_heli_retire_countdown_s: None,
             terminal_damage_timer_s: 0.0,
+            water_stuck_timer_s: 0.0,
             stopped_sample_accum_s: 0.0,
             stopped_prev_dist_m: start_dist_m,
             stopped_ticks: 0,
             cfh_prompt_active: false,
+            last_cfh_ground_probe: None,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             outside_assistance_charged: true,
             rollover_timer_s: 0.0,
@@ -810,10 +819,12 @@ impl StageSession {
         self.offstage_retire_countdown_s = None;
         self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
+        self.water_stuck_timer_s = 0.0;
         self.stopped_sample_accum_s = 0.0;
         self.stopped_prev_dist_m = self.projection.distance_m;
         self.stopped_ticks = 0;
         self.cfh_prompt_active = false;
+        self.last_cfh_ground_probe = None;
     }
 
     /// Resets the stage run cleanly back to the start line (used on `R` full restart).
@@ -1279,6 +1290,12 @@ impl StageSession {
     /// `ground = None`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0056a620, rbr_sse_non4gb:0x00573920, rbr_sse_non4gb:0x004e7730
+    /// Updates the latest `.col` vertical ground contact probe (`RBR!0x004e7730` / `0x004e54a0`)
+    /// so `StageSession::update` suppresses `cfh_prompt_active` over bit-15 no-CFH zones.
+    pub fn set_cfh_ground_probe(&mut self, probe: Option<CallForHelpGroundProbe>) {
+        self.last_cfh_ground_probe = probe;
+    }
+
     pub fn can_call_for_help(&self, linear_vel_phys: Vec3) -> Result<(), CallForHelpRejectReason> {
         self.can_call_for_help_with_ground(linear_vel_phys, None)
     }
@@ -1666,19 +1683,25 @@ impl StageSession {
             events.push(StageEvent::ChassisImpact { intensity });
         }
 
-        // Retail `RBR!0x004ae2fe..0x004ae392`: `[CAR::SUSPENSION]` bump-stop hit when any
-        // grounded strut compresses past `0.80` (`0x72f610`) of full travel.
+        // Retail `RBR!0x004ae260..0x004ae392`: per-wheel suspension bump-stop / ranged impact
+        // (`[edi+0x08] > 0.01` ranged bump + `> 0.80` `[CAR::SUSPENSION]` thump).
         if self.suspension_hit_cooldown_s <= 0.0 && self.total_steps > 5 {
-            let max_comp_ratio = vehicle
-                .wheels
-                .iter()
-                .filter(|w| w.grounded && w.compression_ratio.is_finite())
-                .map(|w| w.compression_ratio)
-                .fold(0.0f32, f32::max);
+            let mut best_wheel = 0usize;
+            let mut max_comp_ratio = 0.0f32;
+            for (wi, w) in vehicle.wheels.iter().enumerate() {
+                if w.grounded && w.compression_ratio.is_finite() && w.compression_ratio > max_comp_ratio
+                {
+                    max_comp_ratio = w.compression_ratio;
+                    best_wheel = wi;
+                }
+            }
             if max_comp_ratio > 0.80 {
                 let intensity = ((max_comp_ratio - 0.80) / 0.25).clamp(0.15, 1.0);
                 self.suspension_hit_cooldown_s = 0.18;
-                events.push(StageEvent::SuspensionHit { intensity });
+                events.push(StageEvent::SuspensionHit {
+                    wheel_idx: best_wheel as u8,
+                    intensity,
+                });
             }
         }
 
@@ -2135,16 +2158,15 @@ impl StageSession {
                         events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli));
                         events.push(ev);
                     }
-                } else if vehicle.hydrolocked || !vehicle.damage.is_engine_alive() {
-                    self.terminal_damage_timer_s += dt;
-                    if self.terminal_damage_timer_s >= TERMINAL_DAMAGE_RETIRE_DELAY_S
-                        && let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage)
-                    {
-                        events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli));
-                        events.push(ev);
-                    }
                 } else {
                     self.terminal_damage_timer_s = 0.0;
+                    // Retail `RBR!0x004ea3ba..0x004ea3e5`: deep-water immersion timer `car+0x9ec`
+                    // accumulates `dt` while submerged `> 0.5 m` and resets to `0.0` otherwise.
+                    if vehicle.water_depth_m.is_finite() && vehicle.water_depth_m > 0.5 {
+                        self.water_stuck_timer_s += dt;
+                    } else {
+                        self.water_stuck_timer_s = 0.0;
+                    }
 
                     // Retail `rbr_car_stopped_tick_counter` (`0x004a0320`, NGP `500/720 s` sample
                     // interval) + `CCar::CheckRetirementAndCallForHelp` (`0x004e9af0`, NGP `> 25`
@@ -2161,13 +2183,22 @@ impl StageSession {
                         }
                         self.stopped_prev_dist_m = dist;
                     }
+                    let drivable = vehicle.is_mechanically_drivable
+                        && !vehicle.hydrolocked
+                        && vehicle.damage.is_engine_alive();
                     if sampled_this_tick
                         && self.stopped_ticks > 0
                         && self.race_time_s >= STOPPED_MIN_STAGE_TIME_S
                     {
-                        if self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
-                            && !vehicle.is_mechanically_drivable
-                        {
+                        if self.water_stuck_timer_s >= 1.0 {
+                            // Retail `RBR!0x004e9b47..0x004e9bc3`: stuck in > 0.5 m water >= 1.0 s.
+                            if let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage) {
+                                events.push(StageEvent::IncidentSpeech(
+                                    IncidentSpeechKind::SendHeli,
+                                ));
+                                events.push(ev);
+                            }
+                        } else if self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP && !drivable {
                             if let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage) {
                                 events.push(StageEvent::IncidentSpeech(
                                     IncidentSpeechKind::SendHeli,
@@ -2177,8 +2208,12 @@ impl StageSession {
                         } else if self.rollover_timer_s > FEW_WHEELS_CFH_PROMPT_S
                             || self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
                         {
-                            self.cfh_prompt_active =
-                                self.can_call_for_help(vehicle.linear_vel_phys).is_ok();
+                            self.cfh_prompt_active = self
+                                .can_call_for_help_with_ground(
+                                    vehicle.linear_vel_phys,
+                                    self.last_cfh_ground_probe,
+                                )
+                                .is_ok();
                         } else {
                             self.cfh_prompt_active = false;
                         }
@@ -2771,35 +2806,73 @@ mod tests {
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
         ));
 
-        // 3. 5.0 s terminal damage retirement (`RBR!0x0057a49c`)
+        // 3. Retail NGP stopped-tick retirement (`RBR!0x004e9bc6`: > 25 stopped ticks = ~18.06 s
+        //    when non-drivable, NOT 5.0 s while moving!) + deep-water stuck timer (`0x004e9b47`).
+        let mut s_coast = make_sess();
+        let mut dead_coasting = VehicleState {
+            hydrolocked: true,
+            is_mechanically_drivable: false,
+            ..VehicleState::default()
+        };
+        // Coast forward at 15 m/s for 10.0 s with dead engine -> MUST NOT auto-retire while moving!
+        for step in 0..100 {
+            dead_coasting.cog_pos_phys = Vec3::new(0.0, -(step as f32) * 1.5, 0.0);
+            s_coast.update(&dead_coasting, &CarInputs::default(), 0.1);
+        }
+        assert!(
+            matches!(s_coast.phase, StagePhase::Running),
+            "dead engine coasting downhill must NOT retire in 5 s"
+        );
+
+        // Stopped car with dead engine: still running at 6.0 s, retires after > 25 stopped ticks (~18.1 s).
         let mut s_dmg = make_sess();
         let dead = VehicleState {
             hydrolocked: true,
+            is_mechanically_drivable: false,
             ..VehicleState::default()
         };
-        for _ in 0..49 {
+        for _ in 0..60 {
             s_dmg.update(&dead, &CarInputs::default(), 0.1);
         }
         assert!(matches!(s_dmg.phase, StagePhase::Running));
-        s_dmg.update(&dead, &CarInputs::default(), 0.1);
-        s_dmg.update(&dead, &CarInputs::default(), 0.05);
+        for _ in 0..140 {
+            s_dmg.update(&dead, &CarInputs::default(), 0.1);
+        }
         assert!(matches!(
             s_dmg.phase,
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
         ));
-        // Audit R2-L2: `retire_now` clears `terminal_damage_timer_s`, and `jump_to_sector` clears
-        // `total_steps`, `offstage_retire_countdown_s`, and `terminal_damage_timer_s`.
-        assert_eq!(s_dmg.terminal_damage_timer_s, 0.0);
+        assert_eq!(s_dmg.stopped_ticks, 0);
+        // Deep-water > 0.5 m immersion timer (`RBR!0x004ea3ba` + `0x004e9b47`): retires once
+        // `race_time_s >= 5.0`, `stopped_ticks >= 1`, and `water_stuck_timer_s >= 1.0 s`.
+        let mut s_water = make_sess();
+        for _ in 0..50 {
+            s_water.update(&ok_state, &CarInputs::default(), 0.1);
+        }
+        let submerged = VehicleState {
+            water_depth_m: 0.75,
+            ..VehicleState::default()
+        };
+        for _ in 0..20 {
+            s_water.update(&submerged, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(
+            s_water.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
+        ));
+        // Audit R2-L2: `jump_to_sector` clears `total_steps`, `offstage_retire_countdown_s`,
+        // `terminal_damage_timer_s`, and `water_stuck_timer_s`.
         let mut s_jump = make_sess();
-        s_jump.update(&dead, &CarInputs::default(), 0.2);
+        s_jump.update(&submerged, &CarInputs::default(), 0.2);
         s_jump.arm_offstage_retire();
         assert!(s_jump.total_steps > 0);
         assert!(s_jump.offstage_retire_countdown_s.is_some());
-        assert!(s_jump.terminal_damage_timer_s > 0.0);
+        assert!(s_jump.water_stuck_timer_s > 0.0);
         assert!(s_jump.jump_to_sector(PracticeSector::Start, (Vec3::ZERO, Vec3::NEG_Y)).is_some());
         assert_eq!(s_jump.total_steps, 0);
         assert_eq!(s_jump.offstage_retire_countdown_s, None);
         assert_eq!(s_jump.terminal_damage_timer_s, 0.0);
+        assert_eq!(s_jump.water_stuck_timer_s, 0.0);
     }
 
     #[test]
@@ -2922,13 +2995,14 @@ mod tests {
         }
         assert!(saw_wrong_way, "sustained opposite driving must emit WrongWay");
 
-        // SendHeli on TerminalDamage retirement.
+        // SendHeli on TerminalDamage retirement (after > 25 stopped ticks = ~18.06 s).
         let dead = VehicleState {
             hydrolocked: true,
+            is_mechanically_drivable: false,
             ..VehicleState::default()
         };
         let mut saw_send_heli = false;
-        for _ in 0..60 {
+        for _ in 0..200 {
             let evs = sess.update(&dead, &CarInputs::default(), 0.1);
             if evs
                 .iter()
@@ -2950,11 +3024,11 @@ mod tests {
         st_ra10.wheels[0].grounded = true;
         st_ra10.wheels[0].compression_ratio = 0.92;
         st_ra10.damage.starter_health = 0.02;
-        st_ra10.damage.engine_health = 0.05;
+        st_ra10.damage.oil_pump_health = 0.05;
         st_ra10.engine_temp_k = 415.0;
         let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
         assert!(
-            ev_ra10.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity } if *intensity > 0.4)),
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity, .. } if *intensity > 0.4)),
             "RA-10: compression_ratio > 0.80 must emit SuspensionHit, got {ev_ra10:?}"
         );
         assert!(
@@ -3643,6 +3717,26 @@ mod tests {
             ),
             Ok(()),
             "0x005666b0 allow_cfh_anywhere MUST bypass ground raycast flags"
+        );
+
+        // L4: `StageSession::update` honors `set_cfh_ground_probe` bit-15 no-CFH suppression.
+        let mut s_blocked = make_session();
+        s_blocked.set_cfh_ground_probe(Some(CallForHelpGroundProbe {
+            hit_flags: Some((true, false)),
+            ..CallForHelpGroundProbe::default()
+        }));
+        let parked = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, 20.0, 0.5),
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        let idle = CarInputs::default();
+        for _ in 0..220 {
+            let _ = s_blocked.update(&parked, &idle, 0.1);
+        }
+        assert!(
+            !s_blocked.cfh_prompt_active,
+            "L4: StageSession::update must suppress cfh_prompt_active on .col bit-15 no-CFH ground"
         );
     }
 }

@@ -2756,8 +2756,10 @@ impl LauncherMenu {
             .is_some_and(|c| c.player_name == active_name && c.active_service_park.is_some())
     }
 
-    /// Advance active Service Park live repair timer (`rbr_sse_non4gb:0x005b1640`, `30.0x` scale).
-    /// Returns `true` when all ordered repairs and the 3.0 s post-complete hold finish and commit.
+    /// Advance active Service Park live clock (`rbr_sse_non4gb:0x005c560e -> 0x005b1640`,
+    /// `1.0x` real-time during part selection, `30.0x` during active repair).
+    /// Returns `true` when all ordered repairs and the `1.0 s` post-complete hold finish, or when
+    /// the selection timer expires (`remaining_s < 0.0` while idle), committing the Service Park.
     pub fn tick_service_park(&mut self, dt_s: f32) -> bool {
         if self.active_hotseat.is_some() || !dt_s.is_finite() || dt_s <= 0.0 {
             return false;
@@ -2769,14 +2771,22 @@ impl LauncherMenu {
         if camp.player_name != active_name {
             return false;
         }
-        let finished = camp
-            .active_service_park
-            .as_mut()
-            .is_some_and(|sp| sp.repair_in_progress && sp.tick(dt_s));
+        let mut timed_out_idle = false;
+        let finished = camp.active_service_park.as_mut().is_some_and(|sp| {
+            let done = sp.tick(dt_s);
+            if !done && !sp.repair_in_progress && sp.remaining_s < 0.0 {
+                timed_out_idle = true;
+                true
+            } else {
+                done
+            }
+        });
         if finished {
             let pen = camp.commit_service_park();
             let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
-            self.status_message = Some(if pen > 0.0 {
+            self.status_message = Some(if timed_out_idle {
+                "SERVICE TIME EXPIRED — DEPARTING SERVICE PARK".to_string()
+            } else if pen > 0.0 {
                 format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
             } else {
                 "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
@@ -3630,6 +3640,14 @@ impl LauncherMenu {
         // Global tab navigation & escape/resume
         match code {
             KeyCode::Escape => {
+                // Retail `CMenuForceFeedback::OnBack` (`RBR!0x00595c20`): block Back/Escape while
+                // the 6-second 3-stage `FF_TEST` sequence (`0x004c5e20`) is active.
+                if self.active_tab == MenuTab::Controls
+                    && self.controls_sub_page == ControlsSubPage::CameraFfbFilters
+                    && self.ffb_test_stage_label.is_some()
+                {
+                    return MenuCommand::None;
+                }
                 if can_resume {
                     self.open = false;
                     return MenuCommand::CloseResume;
@@ -6307,27 +6325,41 @@ impl LauncherMenu {
                         return MenuCommand::None;
                     }
                     CAM_FFB_ROW_CURVE1 => {
-                        self.input_filter.steer_axis.curve_c1 =
-                            ((self.input_filter.steer_axis.curve_c1 * 50.0).round() + dir)
-                                .clamp(0.0, 50.0)
-                                / 50.0;
+                        // Retail `0x0055dfa0` / `0x0055ce40` -> `0x004910c0`: `CURVE1` edits
+                        // cubic slot `curve_c2` (`+0x10`) and normalizes `c1 = 1 - c2 - c3`.
+                        let next = ((self.input_filter.steer_axis.curve_c2 * 50.0).round() + dir)
+                            .clamp(0.0, 50.0)
+                            / 50.0;
+                        self.input_filter.steer_axis.set_curve_coeff(1, next);
+                        self.input_filter.steer_axis.active = true;
+                        self.input_filter.steer_axis.parabolic =
+                            self.input_filter.steer_axis.curve_c2 > 0.0
+                                || self.input_filter.steer_axis.curve_c3 > 0.0;
                     }
                     CAM_FFB_ROW_CURVE2 => {
-                        self.input_filter.steer_axis.curve_c2 =
-                            ((self.input_filter.steer_axis.curve_c2 * 50.0).round() + dir)
-                                .clamp(0.0, 50.0)
-                                / 50.0;
+                        // Retail `0x0055dfa0` / `0x0055ce80` -> `0x004910c0`: `CURVE2` edits
+                        // quintic slot `curve_c3` (`+0x14`) and normalizes `c1 = 1 - c2 - c3`.
+                        let next = ((self.input_filter.steer_axis.curve_c3 * 50.0).round() + dir)
+                            .clamp(0.0, 50.0)
+                            / 50.0;
+                        self.input_filter.steer_axis.set_curve_coeff(2, next);
+                        self.input_filter.steer_axis.active = true;
+                        self.input_filter.steer_axis.parabolic =
+                            self.input_filter.steer_axis.curve_c2 > 0.0
+                                || self.input_filter.steer_axis.curve_c3 > 0.0;
                     }
                     CAM_FFB_ROW_SPDFADE => {
                         self.input_filter.steer_axis.max_speed_fade =
                             ((self.input_filter.steer_axis.max_speed_fade * 50.0).round() + dir)
                                 .clamp(0.0, 50.0)
                                 / 50.0;
+                        self.input_filter.steer_axis.active = true;
                     }
                     CAM_FFB_ROW_FADESPD => {
                         self.input_filter.steer_axis.max_speed_fade_speed =
                             (self.input_filter.steer_axis.max_speed_fade_speed.round() + dir)
                                 .clamp(0.0, 55.5556);
+                        self.input_filter.steer_axis.active = true;
                     }
                     CAM_FFB_ROW_RISERATE => {
                         self.input_filter.steer_digital.rise_rate =
@@ -10998,8 +11030,8 @@ impl LauncherMenu {
                 Some("TEST"),
                 if self.ffb_test_stage_label.is_some() { MenuTone::Good } else { MenuTone::Accent },
             ),
-            row(&self.tr_ui("CURVE1", "STEER CURVE 1"), format!("{:.2}", flt.steer_axis.curve_c1), Some("FLT"), MenuTone::Normal),
-            row(&self.tr_ui("CURVE2", "STEER CURVE 2"), format!("{:.2}", flt.steer_axis.curve_c2), Some("FLT"), MenuTone::Normal),
+            row(&self.tr_ui("CURVE1", "STEER CURVE 1"), format!("{:.2}", flt.steer_axis.curve_c2), Some("FLT"), MenuTone::Normal),
+            row(&self.tr_ui("CURVE2", "STEER CURVE 2"), format!("{:.2}", flt.steer_axis.curve_c3), Some("FLT"), MenuTone::Normal),
             row(&self.tr_ui("I_SPDFADE", "AXIS SPEED FADE"), format!("{:.2}", flt.steer_axis.max_speed_fade), Some("FLT"), MenuTone::Normal),
             row(
                 &self.tr_ui("I_FADESPD", "AXIS FADE SPEED"),
@@ -11408,6 +11440,17 @@ fn load_saved_controls(
         {
             filter.steer_axis.curve_c2 = v.clamp(0.0, 1.0);
         }
+        if let Some(v) = sec.get_f32("axis_curve_c3")
+            && v.is_finite()
+        {
+            filter.steer_axis.curve_c3 = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_bool("axis_active") {
+            filter.steer_axis.active = v;
+        }
+        if let Some(v) = sec.get_bool("axis_parabolic") {
+            filter.steer_axis.parabolic = v;
+        }
         if let Some(v) = sec.get_f32("axis_speed_fade")
             && v.is_finite()
         {
@@ -11578,7 +11621,7 @@ fn save_controls(
         ai_theme_id.trim()
     };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}",
         locale.ext(),
         safe_theme,
         ai_difficulty_level.min(33),
@@ -11590,6 +11633,9 @@ fn save_controls(
         f.steer_stick.max_speed_fade,
         f.steer_axis.curve_c1,
         f.steer_axis.curve_c2,
+        f.steer_axis.curve_c3,
+        u8::from(f.steer_axis.active),
+        u8::from(f.steer_axis.parabolic),
         f.steer_axis.max_speed_fade,
         f.steer_axis.max_speed_fade_speed,
         u8::from(ffb.enabled),
@@ -14137,6 +14183,54 @@ mod stage_minimap_tests {
             !menu.in_service_park(),
             "second Enter during live repair must fast-forward & commit Service Park"
         );
+
+        // `0x005c560e`: Selection clock must tick at 1.0x BEFORE repairs start and auto-commit on < 0.0 s.
+        let mut camp2 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            0,
+            &menu.catalog,
+            &menu.par_times,
+            menu.ai_roster.clone(),
+            menu.active_profile_name(),
+        );
+        camp2.active_service_park = Some(ServiceParkSession::from_damage(
+            camp2.title.clone(),
+            0,
+            None,
+            &dmg,
+            20,
+            2,
+            3,
+        ));
+        menu.active_campaign = Some(camp2);
+        let before = menu
+            .active_campaign
+            .as_ref()
+            .unwrap()
+            .active_service_park
+            .as_ref()
+            .unwrap()
+            .remaining_s;
+        assert!(!menu.tick_service_park(5.0));
+        let after = menu
+            .active_campaign
+            .as_ref()
+            .unwrap()
+            .active_service_park
+            .as_ref()
+            .unwrap()
+            .remaining_s;
+        assert!(
+            (before - after - 5.0).abs() < 1e-3,
+            "0x005c560e: idle Service Park must count down 1.0x during selection (before={before}, after={after})"
+        );
+        assert!(
+            menu.tick_service_park(after + 1.0),
+            "0x005c561c: Service Park must commit when selection clock drops below 0.0 s"
+        );
+        assert!(!menu.in_service_park());
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 

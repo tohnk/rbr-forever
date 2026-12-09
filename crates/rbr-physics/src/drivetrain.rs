@@ -110,9 +110,10 @@ pub struct VehicleDamageState {
     /// Retail `CEngineDamage.engine_alive` flag (`[+0x3b20]`, `RBR!0x004ef680` catastrophic kill,
     /// `0x004ec0d0` drivability gate).
     pub engine_alive: bool,
-    /// Differential intact flags `[Front, Center, Rear]` (`[CDrive::CDamage+0x3a1c]`, `RBR!0x004ec7b0` case 4).
+    /// Differential intact flags `[Center, Front, Rear]` (`[CDrive::CDamage+0x04/+0x0c/+0x14]`,
+    /// `RBR!0x004ec7b0` case 4, `NGP!0x1004958b..0x100495c9`).
     pub diff_intact: [bool; 3],
-    /// Differential continuous health `[Front, Center, Rear]` in `[0.0, 1.0]` (`+0x3a18/+0x3a20/+0x3a28`, `CDifferentialDamage` `0x00501520`).
+    /// Differential continuous health `[Center, Front, Rear]` in `[0.0, 1.0]` (`+0x3a18/+0x3a20/+0x3a28`, `CDifferentialDamage` `0x00501520`).
     pub diff_health: [f32; 3],
     /// Corner brake caliper intact flags `[LF, RF, LB, RB]` (`+0x3a34 + 12*c`, `CBrakeCaliperDamage` `0x00501890`).
     pub brake_caliper_intact: [bool; 4],
@@ -396,14 +397,13 @@ impl VehicleDamageState {
     }
 
     /// Returns `true` if the engine is mechanically capable of running or cranking
-    /// (`RBR!0x0050ecf0`, `NGP!0x1004b9d0`: `engine_alive`, block health `>= 0.101`,
-    /// `oil_pump_health >= 0.10`, oil `>= 0.10`, not hydrolocked, and fewer than 3 dead cylinders `> 0.7`).
+    /// (`RBR!0x0050ecf0`, `NGP!0x1004b9d0`: `engine_alive`, `oil_pump_health >= 0.10`,
+    /// `oil_level >= 0.10`, not hydrolocked, and fewer than 3 dead cylinders `> 0.7`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0050ecf0, ngp_dll:0x1004b9d0
     #[must_use]
     pub fn is_engine_alive(&self) -> bool {
         self.engine_alive
-            && self.engine_health >= 0.101
             && self.oil_pump_health >= 0.10
             && self.oil_level >= 0.10
             && !self.hydrolocked
@@ -558,7 +558,7 @@ impl VehicleDamageState {
         }
         snap.engine.oil_level = unit(self.oil_level, 1.0);
         let eh = unit(self.engine_health, 1.0);
-        snap.engine.oil_pump_health = unit(self.oil_pump_health, 1.0).min(eh);
+        snap.engine.oil_pump_health = unit(self.oil_pump_health, 1.0);
         snap.engine.aux_health = eh;
         snap.engine.oil_cooler_damage = unit(self.oil_sump_damage.max(self.oil_cooler_damage), 0.0);
         snap.engine.radiator_damage = unit(self.radiator_damage, 0.0);
@@ -731,14 +731,14 @@ impl VehicleDamageState {
         }
         let oil_level = unit(snap.engine.oil_level, 1.0);
         let oil_pump_health = unit(snap.engine.oil_pump_health, 1.0);
-        let engine_health = unit(snap.engine.aux_health, 1.0).min(oil_pump_health);
+        let engine_health = unit(snap.engine.aux_health, 1.0);
         let oil_cooler_damage = unit(snap.engine.oil_cooler_damage, 0.0);
         let oil_sump_damage = oil_cooler_damage;
         let radiator_damage = unit(snap.engine.radiator_damage, 0.0);
         let turbo_hosing_damage = unit(snap.engine.turbo_hosing_damage, 0.0);
         let turbo_oil_damage = unit(snap.engine.turbo_oil_damage, 0.0);
         let turbo_damage = unit(snap.engine.turbo_boost_damage, 0.0);
-        let dead_by_other = engine_health < 0.101
+        let dead_by_other = oil_pump_health < 0.10
             || oil_level < 0.10
             || cylinder_damage.iter().filter(|&&d| d > 0.7).count() >= 3;
         let engine_alive = snap.engine.engine_alive != 0;
@@ -903,7 +903,8 @@ impl VehicleDamageState {
     }
     /// Exact NGP 7.5 engine power multiplier from cylinder & block health (`NGP.dll!0x1004c830`).
     ///
-    /// Native four-term penalty: `(1 - oil_level)*0.05 + radiator*0.10 + oil_sump*0.10 + (1 - engine_health)*0.10`.
+    /// Native four-term penalty: `(1 - oil_level)*0.05 + radiator*0.10 + oil_sump*0.10 + (1 - oil_pump_health)*0.10`
+    /// (`NGP.dll!0x1004c90b..0x1004c965`: `+0x58`, `+0x54`, `+0x60`, `+0x5c`).
     /// Turbocharger damage acts through its separate boost/oil-gallery paths (`RBR!0x0050e9f0`/`0x00518b20`).
     ///
     /// Provenance: ngp_dll:0x1004c830
@@ -922,8 +923,8 @@ impl VehicleDamageState {
         let oil_lvl = unit(self.oil_level, 1.0);
         let rad = unit(self.radiator_damage, 0.0);
         let sump = unit(self.oil_sump_damage, 0.0);
-        let eng = unit(self.engine_health, 1.0);
-        let penalty = (1.0 - oil_lvl) * 0.05 + rad * 0.10 + sump * 0.10 + (1.0 - eng) * 0.10;
+        let oil_pump = unit(self.oil_pump_health, 1.0);
+        let penalty = (1.0 - oil_lvl) * 0.05 + rad * 0.10 + sump * 0.10 + (1.0 - oil_pump) * 0.10;
         (((1.0 - penalty).clamp(0.0, 1.0) * cyl_sum) as f32).clamp(0.0, 1.0)
     }
 
@@ -2697,6 +2698,12 @@ pub struct PowertrainState {
     pub last_crunch_amplitude: f32,
     /// Rolling cylinder firing index (`0..4`) for backfire pulse scheduling.
     backfire_cyl_cursor: u8,
+    /// Retail `SGearSettings::neutral_lock` (`CS_NEUTRALLOCK`, `+0x10`): prevents sequential
+    /// shift-down from 1st into Neutral/Reverse while moving.
+    pub neutral_lock: bool,
+    /// Retail `SGearSettings::gear_protection` (`GEAR_PROT`, `+0x18`): rejects sequential
+    /// downshifts that would over-rev the engine above `1.05 * rpm_limit`.
+    pub gear_protection: bool,
 }
 
 impl PowertrainState {
@@ -2790,6 +2797,8 @@ impl PowertrainState {
             lcg_seed: 0x1234_5678,
             last_crunch_amplitude: 0.0,
             backfire_cyl_cursor: 0,
+            neutral_lock: false,
+            gear_protection: false,
         }
     }
 
@@ -2930,6 +2939,24 @@ impl PowertrainState {
     ) -> bool {
         let max_gear = cfg.drive.gear_ratios.len().saturating_sub(1);
         let req_gear = req_raw.min(max_gear);
+        // Retail `RBR!0x0050858a..0x00508595`: broken sequential gear actuator (`+0x78 == 0`)
+        // skips all gear-change commands, locking the gearbox in its current gear.
+        if !damage.gear_actuator_intact {
+            return false;
+        }
+        // Retail `SGearSettings::gear_protection` (`GEAR_PROT`, `+0x18`): reject downshifts
+        // whose predicted target-gear engine RPM would exceed `1.05 * rpm_limit`.
+        if self.gear_protection
+            && !held_gate
+            && req_gear >= 2
+            && req_gear < self.current_gear
+        {
+            let target_rpm =
+                (omega_driven * cfg.drive.total_ratio(req_gear)).abs() * RPM_PER_RAD_PER_SEC;
+            if target_rpm > cfg.engine.rpm_limit * 1.05 {
+                return false;
+            }
+        }
         let prev_held = self.held_direct_gear;
         if held_gate {
             self.held_direct_gear = Some(req_gear);
@@ -3193,7 +3220,10 @@ pub fn apply_gear_crunch_wear(
         1.0
     };
     let term = impulse * coef * dat_10185468;
-    let delta = (rand01 * term * term).max(0.0);
+    // Retail `RBR!0x004f1000` / `0x00509253`: scale gear-crunch wear by `DamageDifficulty::drive_scale()`.
+    let drive_scale = crate::damage_graph::DamageDifficulty::from_u8(damage.damage_difficulty)
+        .drive_scale();
+    let delta = (rand01 * term * term * drive_scale).max(0.0);
     let g = gear_idx.min(9);
     damage.gear_health[g] = (damage.gear_health[g] - delta).clamp(0.0, 1.0);
     damage.sync_gearbox_health_from_gears();
@@ -3436,6 +3466,36 @@ pub fn step_brakes_and_thermal(
     handbrake_input: f32,
     dt: f32,
 ) -> [f32; 4] {
+    step_brakes_and_thermal_with_damage(
+        cfg,
+        state,
+        wheel_omega,
+        car_speed_mps,
+        ambient_temp_k,
+        brake_input,
+        handbrake_input,
+        true,
+        dt,
+    )
+}
+
+/// Evaluates two-layer brake thermal, pad-wear COF fade, and retail hydraulic front-brake circuit
+/// loss (`NGP.dll!0x100469bf..0x100469ef`: when `!brake_circuit_intact`, footbrake line pressure
+/// is zeroed strictly for front wheels LF/RF while rear footbrakes and handbrake remain active).
+///
+/// Provenance: ngp_dll:0x10046930, ngp_dll:0x100469bf, rbr_sse_non4gb:0x00504060, rbr_sse_non4gb:0x00503f60
+#[allow(clippy::too_many_arguments)]
+pub fn step_brakes_and_thermal_with_damage(
+    cfg: &CarPhysicsConfig,
+    state: &mut PowertrainState,
+    wheel_omega: [f32; 4],
+    car_speed_mps: f32,
+    ambient_temp_k: f32,
+    brake_input: f32,
+    handbrake_input: f32,
+    brake_circuit_intact: bool,
+    dt: f32,
+) -> [f32; 4] {
     if !dt.is_finite() || dt <= 0.0 {
         return [0.0; 4];
     }
@@ -3473,7 +3533,11 @@ pub fn step_brakes_and_thermal(
             0.0
         };
         let foot_pressure = if w.is_front {
-            brake * drv.max_brake_pressure_front.max(0.0)
+            if brake_circuit_intact {
+                brake * drv.max_brake_pressure_front.max(0.0)
+            } else {
+                0.0
+            }
         } else {
             brake * drv.max_brake_pressure_rear.max(0.0)
         };
@@ -4036,13 +4100,24 @@ fn step_engine_intake_thermo(
             };
             state.cyl_charge_mass_kg[c] = dm_cyl;
 
-            // 4. Combustion heat release & ALS/cut unburned fuel (`0x0051845e..0x005185fb`).
+            // 4. Combustion heat release & stochastic misfire (`RBR!0x005184b0..0x005185fb`):
+            //    `p_frac = clamp((cyl_p_in - 500) / 4300, 0, 1)`
+            //    `misfire_prob = (1.0 - 0.995 * p_frac) + (cyl_dmg / 0.7)^2`
+            //    When `rand_u01 <= misfire_prob`, skip combustion and dump unburned fuel to exhaust.
             let m_fuel = 0.1 * dm_cyl;
-            let cyl_intact = damage.cylinder_damage[c] < 0.70;
+            let p_frac = ((cyl_p_in - 500.0) / 4300.0).clamp(0.0, 1.0);
+            let dmg_ratio = damage.cylinder_damage[c].clamp(0.0, 1.0) / 0.70;
+            let misfire_prob = (1.0 - 0.995 * p_frac) + dmg_ratio * dmg_ratio;
+            state.lcg_seed = state
+                .lcg_seed
+                .wrapping_mul(0x0200_0081)
+                .wrapping_sub(0x19dc_0be3);
+            let rand_u01 = (state.lcg_seed % 100_001) as f32 * 1e-5;
+            let cyl_ignited = rand_u01 > misfire_prob;
             let firing = engine_running
                 && state.omega_smooth > firing_min_omega
                 && state.cyl_firing[c]
-                && cyl_intact;
+                && cyl_ignited;
             if firing {
                 state.combustion_heat_accum_j += m_fuel * q_lhv;
                 if cfg.engine.als_enabled && als_fac > 1.0 {
@@ -4127,7 +4202,8 @@ pub fn step_engine_oil_network(
         inv_r_sum += 1.0 / r_i;
     }
     let turbo_r = if cfg.engine.is_turbo {
-        let tdmg = damage.turbo_damage.clamp(0.0, 1.0);
+        // Retail `RBR!0x0050eb1a`: reads `[CEngine::CDamage + 0x70]` (`turbo_oil_damage`).
+        let tdmg = damage.turbo_oil_damage.clamp(0.0, 1.0);
         let r_t = (th.turbo_oil_max_pressure
             + (th.turbo_oil_min_pressure - th.turbo_oil_max_pressure) * tdmg)
             .max(100.0);
@@ -4142,9 +4218,10 @@ pub fn step_engine_oil_network(
         0.0
     };
 
-    // 3. Gallery pressure, per-gallery flows, and sump oil drain (`RBR!0x00518b20`).
-    let engine_health = damage.engine_health.clamp(0.0, 1.0);
-    let effective_flow = pump_flow * engine_health;
+    // 3. Gallery pressure, per-gallery flows, and sump oil drain (`RBR!0x00518b20` / `0x00518b39`).
+    //    `effective_flow = pump_flow * [CEngine::CDamage + 0x5c]` (`oil_pump_health`).
+    let oil_pump_health = damage.oil_pump_health.clamp(0.0, 1.0);
+    let effective_flow = pump_flow * oil_pump_health;
     let oil_pressure = r_eff * effective_flow;
     state.oil_pressure_pa = oil_pressure;
 
@@ -4156,8 +4233,9 @@ pub fn step_engine_oil_network(
         oil_leak += flow_i * damage.cylinder_damage[i].clamp(0.0, 1.0);
     }
     if let Some(r_t) = turbo_r {
+        // Retail `RBR!0x00518c90`: reads `[CEngine::CDamage + 0x70]` (`turbo_oil_damage`).
         let flow_t = oil_pressure / r_t;
-        oil_leak += flow_t * damage.turbo_damage.clamp(0.0, 1.0);
+        oil_leak += flow_t * damage.turbo_oil_damage.clamp(0.0, 1.0);
     }
     if oil_leak > 0.0 && th.oil_capacity_l > 0.0 && dt.is_finite() && dt > 0.0 {
         damage.oil_level = (damage.oil_level - (oil_leak * dt) / th.oil_capacity_l).clamp(0.0, 1.0);
@@ -4349,14 +4427,10 @@ fn step_engine_cooling(
     );
     state.engine_coolant_temp_k = state.engine_coolant_temp_k.clamp(amb_k, 600.0);
     state.radiator_coolant_temp_k = state.radiator_coolant_temp_k.clamp(amb_k, 600.0);
-
-    // 6. Severe overheat mechanical health drain (`RBR!0x00518b20`, gated on `engine_firing` so a
-    //    stalled/parked engine never bleeds `engine_health` — `D2-R3-1`).
-    if engine_firing && (state.engine_coolant_temp_k > 393.15 || state.engine_temp_k > 440.0) {
-        let excess =
-            ((state.engine_coolant_temp_k - 393.15).max(state.engine_temp_k - 440.0)) / 40.0;
-        damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
-    }
+    // Retail `RBR!0x00518890`/`0x00518b20` contain no synthetic `engine_health` overheat drain:
+    // overheating destroys the engine strictly via head-gasket cylinder wear (`0x0050d870`) and
+    // hot oil-starvation friction (`0x0050e660`).
+    let _ = engine_firing;
 }
 
 /// Evaluates retail `RBR!0x0050e520` / `0x0051850b` unburned exhaust fuel reservoir and LCG
@@ -4546,7 +4620,17 @@ pub fn step_powertrain(
         state.last_driven_gear = state.current_gear;
     }
     let cur_held_direct = input.direct_gear.map(|g| g.min(max_gear_idx));
-    if let Some(req_raw) = cur_held_direct {
+    if !damage.gear_actuator_intact {
+        // Retail `RBR!0x0050858a..0x00508595`: broken sequential actuator locks the car in its
+        // current gear, skipping all gear-change commands and actuator progression.
+        state.target_gear = state.current_gear;
+        state.shift_timer_s = 0.0;
+        state.gear_engaged = true;
+        state.sync_match_timer_s = 0.0;
+        state.grind_grace_timer_s = 0.0;
+        state.grind_target_gear = None;
+        state.last_committed_gear = None;
+    } else if let Some(req_raw) = cur_held_direct {
         // `RBRControls.dll!0x1002f2a8..0x1002f2b7` & `0x1002f7ea..0x1002f7f0`: once a shift is
         // committed into the dog-box actuator (`target_gear == last_committed_gear`), never abort
         // it mid-flight on clutch lift, throttle, or the 50 ms shift torque cut.
@@ -4730,7 +4814,11 @@ pub fn step_powertrain(
         state.last_rejected_gear = None;
     }
     state.queued_reverse_rejected_pending_tick = false;
-    if state.current_gear != state.target_gear || !state.gear_engaged {
+    if !damage.gear_actuator_intact {
+        state.target_gear = state.current_gear;
+        state.gear_engaged = true;
+        state.shift_timer_s = 0.0;
+    } else if state.current_gear != state.target_gear || !state.gear_engaged {
         // Settle both queued and held rejected-Reverse drops into Neutral identically (`last_rejected_gear`
         // only latches crunch wear so a held gate doesn't re-charge wear every tick).
         // Index per-gear `gear_health[target_gear]` so stripping one gear (e.g. Reverse) does not
@@ -4788,23 +4876,24 @@ pub fn step_powertrain(
         state.gear_engaged = true;
     }
 
-    // 2. Over-rev engine mechanical damage (`NGP!0x1004b9d0` lines 567-588), deep-water intake
-    //    hydrolock (`RBR!0x004fb110`, `0x00518610`), and oil gallery network.
+    // 2. Over-rev oil drain (`NGP!0x1004ba6a..0x1004baad`: drains `[+0x58]` `oil_level` at
+    //    `0.05 * dt` when `|omega| > 1.05 * rev_limit`, then kills engine `+0x74 = 0` & fires
+    //    `CSigEngineFire(1.0)` when `oil_level < 0.101`), deep-water intake hydrolock, and oil gallery.
     let rev_limit = cfg.engine.rpm_limit * RAD_PER_SEC_PER_RPM;
     if state.engine_omega.abs() > rev_limit * 1.05 {
-        damage.engine_health = (damage.engine_health - 0.05 * dt).clamp(0.0, 1.0);
+        damage.oil_level = (damage.oil_level - 0.05 * dt).clamp(0.0, 1.0);
     }
+    // Exact `NGP.dll!0x1004ac30` (`0x1004b450..0x1004b47a`) -> `RBR!0x0050ecfe`: alive omega
+    // threshold scales as `0.375 * idle_omega` when `EngineType_NGP & 2 != 0`, otherwise
+    // restores vanilla's fixed `40.0 rad/s`.
+    let alive_omega_thresh = if cfg.engine.is_ngp_engine {
+        (0.375 * cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM).clamp(20.0, 80.0)
+    } else {
+        40.0
+    };
     const INTAKE_WATER_DEPTH_M: f32 = 0.48;
     if water_depth_m > INTAKE_WATER_DEPTH_M {
         let excess_depth = (water_depth_m - INTAKE_WATER_DEPTH_M).clamp(0.0, 1.2);
-        // Exact `NGP.dll!0x1004ac30` (`0x1004b450..0x1004b47a`) -> `RBR!0x0050ecfe`: alive omega
-        // threshold scales as `0.375 * idle_omega` when `EngineType_NGP & 2 != 0`, otherwise
-        // restores vanilla's fixed `40.0 rad/s`.
-        let alive_omega_thresh = if cfg.engine.is_ngp_engine {
-            (0.375 * cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM).clamp(20.0, 80.0)
-        } else {
-            40.0
-        };
         let running_factor = if state.engine_omega > alive_omega_thresh && !state.stalled {
             0.35 + 1.45 * throttle
         } else {
@@ -4837,7 +4926,18 @@ pub fn step_powertrain(
     };
 
     let oil_friction_drag_nm = step_engine_oil_network(cfg, state, damage, dt);
-    let engine_alive = damage.is_engine_alive();
+    if damage.oil_level < 0.101 && damage.engine_alive {
+        damage.engine_alive = false;
+        damage.engine_fire_triggered = true;
+    }
+    // Exact retail `CEngine::IsAlive` (`RBR!0x0050ecf0..0x0050ed5d` + NGP `0x0050ecfe`):
+    // spinning engines stay alive above `alive_omega_thresh` unless permanently killed (`!engine_alive`
+    // or `hydrolocked`); stalled engines require `oil_pump >= 0.10`, `oil_level >= 0.10`, `< 3` dead cyls.
+    let blown_cyls = damage.cylinder_damage.iter().filter(|&&d| d > 0.70).count();
+    let engine_alive = damage.engine_alive
+        && !damage.hydrolocked
+        && (state.omega_smooth > alive_omega_thresh
+            || (damage.oil_pump_health >= 0.10 && damage.oil_level >= 0.10 && blown_cyls < 3));
     if damage.hydrolocked {
         state.stalled = true;
         state.low_rpm_steps = state.low_rpm_steps.max(107);
@@ -4875,11 +4975,15 @@ pub fn step_powertrain(
         state.starter_hold_s = 0.0;
     }
     let in_starter_window = state.starter_hold_s > 0.5 && state.starter_hold_s <= 2.5;
-    // Exact `RBR!0x0050a25c` -> `NGP.dll!0x10045770..0x100458e4` (`RP2-2`): starter cranks
-    // whenever ignition is held in `0.5..=2.5 s` and `engine_omega < idle_omega` (NOT gated on
-    // `state.stalled`), so the `0.75..1.0 * idle_omega` linear fade stays active past `0.5 * idle_omega`.
-    let starter_torque =
-        if engine_alive && state.engine_omega < idle_omega && wants_crank && in_starter_window {
+    // Exact `RBR!0x00506cd8` + `0x0050a25c` -> `NGP.dll!0x10045770..0x100458e4`: starter cranks
+    // only when `starter_intact` (`[CDrive::CDamage + 0x7c] != 0`), engine is alive, ignition is
+    // held in `0.5..=2.5 s`, and `engine_omega < idle_omega`.
+    let starter_torque = if engine_alive
+        && damage.starter_intact
+        && state.engine_omega < idle_omega
+        && wants_crank
+        && in_starter_window
+    {
         // Exact `NGP.dll!0x100457ab..0x100458d8` (rev 779):
         // cranks only within `0.5..=2.5 s` hold window, linearly fades from `0.75 * idle_omega`
         // to `0.0` at `idle_omega`, drains `starter_health` at `0.02 * factor * dt`, and caps at `80 N·m`.
@@ -5197,49 +5301,75 @@ pub fn step_powertrain(
     let front_active_gate = (front_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
     let rear_active_gate = (rear_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
     let center_active_gate = (center_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
-    let center_active_lock_nm =
-        if damage.hydraulics_intact && cfg.drive.center_diff.kind == DiffType::Active {
-            let map = if left_foot_braking {
-                cfg.drive
-                    .center_diff
-                    .lf_active_map
-                    .as_ref()
-                    .unwrap_or(&cfg.drive.center_diff.active_map)
-            } else {
-                &cfg.drive.center_diff.active_map
-            };
-            map.evaluate(throttle, brake, car_speed_mps)
-                * center_active_gate
-                * cfg.drive.center_diff.preload_torque
-        } else {
-            0.0
-        };
-    let front_active_lock_nm =
-        if damage.hydraulics_intact && cfg.drive.front_diff.kind == DiffType::Active {
+    // Retail `NGP.dll!0x1004958b..0x100495c9`: broken non-Spool differentials degrade to Open
+    // (`[+0x04]` = `diff_intact[0]` Center, `[+0x0c]` = `diff_intact[1]` Front, `[+0x14]` = `diff_intact[2]` Rear).
+    let mut center_diff_eff = cfg.drive.center_diff;
+    let center_diff_broken = !damage.diff_intact[0] && center_diff_eff.kind != DiffType::Spool;
+    if center_diff_broken {
+        center_diff_eff.kind = DiffType::Open;
+        center_diff_eff.preload_torque = 0.0;
+    }
+    let mut front_diff_eff = cfg.drive.front_diff;
+    let front_diff_broken = !damage.diff_intact[1] && front_diff_eff.kind != DiffType::Spool;
+    if front_diff_broken {
+        front_diff_eff.kind = DiffType::Open;
+        front_diff_eff.preload_torque = 0.0;
+    }
+    let mut rear_diff_eff = cfg.drive.rear_diff;
+    let rear_diff_broken = !damage.diff_intact[2] && rear_diff_eff.kind != DiffType::Spool;
+    if rear_diff_broken {
+        rear_diff_eff.kind = DiffType::Open;
+        rear_diff_eff.preload_torque = 0.0;
+    }
+    let center_active_lock_nm = if !center_diff_broken
+        && damage.hydraulics_intact
+        && center_diff_eff.kind == DiffType::Active
+    {
+        let map = if left_foot_braking {
             cfg.drive
-                .front_diff
-                .active_map
-                .evaluate(throttle, brake, car_speed_mps)
-                * front_active_gate
-                * cfg.drive.front_diff.preload_torque
+                .center_diff
+                .lf_active_map
+                .as_ref()
+                .unwrap_or(&cfg.drive.center_diff.active_map)
         } else {
-            0.0
+            &cfg.drive.center_diff.active_map
         };
-    let rear_active_lock_nm =
-        if damage.hydraulics_intact && cfg.drive.rear_diff.kind == DiffType::Active {
-            cfg.drive
-                .rear_diff
-                .active_map
-                .evaluate(throttle, brake, car_speed_mps)
-                * rear_active_gate
-                * cfg.drive.rear_diff.preload_torque
-        } else {
-            0.0
-        };
+        map.evaluate(throttle, brake, car_speed_mps)
+            * center_active_gate
+            * cfg.drive.center_diff.preload_torque
+    } else {
+        0.0
+    };
+    let front_active_lock_nm = if !front_diff_broken
+        && damage.hydraulics_intact
+        && front_diff_eff.kind == DiffType::Active
+    {
+        cfg.drive
+            .front_diff
+            .active_map
+            .evaluate(throttle, brake, car_speed_mps)
+            * front_active_gate
+            * cfg.drive.front_diff.preload_torque
+    } else {
+        0.0
+    };
+    let rear_active_lock_nm = if !rear_diff_broken
+        && damage.hydraulics_intact
+        && rear_diff_eff.kind == DiffType::Active
+    {
+        cfg.drive
+            .rear_diff
+            .active_map
+            .evaluate(throttle, brake, car_speed_mps)
+            * rear_active_gate
+            * cfg.drive.rear_diff.preload_torque
+    } else {
+        0.0
+    };
 
     // 9. Two-layer brake thermal, temperature COF fade, pad wear, and Spool transfer (evaluated
     //    before differential reaction-torque reconstruction matching `NGP.dll!0x10048e00`).
-    let wheel_brake_torque_max = step_brakes_and_thermal(
+    let wheel_brake_torque_max = step_brakes_and_thermal_with_damage(
         cfg,
         state,
         wheel_omega,
@@ -5247,6 +5377,7 @@ pub fn step_powertrain(
         ambient_temp_k,
         brake,
         handbrake,
+        damage.brake_circuit_intact,
         dt,
     );
 
@@ -5286,6 +5417,9 @@ pub fn step_powertrain(
     };
     let wheel_rx = state.last_wheel_reaction_torque_nm.map(|base| {
         std::array::from_fn::<f32, 4, _>(|i| {
+            if !damage.driveshaft_intact[i] {
+                return 0.0;
+            }
             let b = if base[i].is_finite() { base[i] } else { 0.0 };
             let t_brk = wheel_brake_torque_max[i].max(0.0);
             let w = wheel_omega[i];
@@ -5302,10 +5436,10 @@ pub fn step_powertrain(
     let rear_rx = wheel_rx.map(|r| (r[2], r[3]));
     let center_rx = wheel_rx.map(|r| (r[0] + r[1], r[2] + r[3]));
 
-    let wheel_drive_torque = match cfg.drive.drivetrain {
+    let mut wheel_drive_torque = match cfg.drive.drivetrain {
         DrivetrainType::Fwd => {
             let (lf, rf) = split_axle_torque(
-                cfg.drive.front_diff,
+                front_diff_eff,
                 front_active_lock_nm,
                 gearbox_out_torque,
                 wheel_omega[0],
@@ -5320,7 +5454,7 @@ pub fn step_powertrain(
         }
         DrivetrainType::Rwd => {
             let (lb, rb) = split_axle_torque(
-                cfg.drive.rear_diff,
+                rear_diff_eff,
                 rear_active_lock_nm,
                 gearbox_out_torque,
                 wheel_omega[2],
@@ -5337,7 +5471,7 @@ pub fn step_powertrain(
             // Exact `NGP.dll!0x10049572..0x1004958b` + `0x10045ea0`: handbrake release zeroes only
             // center differential lock torque (leaving an open center diff with normal `(1-split)/split`
             // torque split rather than disconnecting the rear axle).
-            let mut center = cfg.drive.center_diff;
+            let mut center = center_diff_eff;
             if hb_decoupled {
                 center.kind = DiffType::Open;
                 center.preload_torque = 0.0;
@@ -5361,7 +5495,7 @@ pub fn step_powertrain(
                 gearbox_out_torque * rear_share + transfer,
             );
             let (lf, rf) = split_axle_torque(
-                cfg.drive.front_diff,
+                front_diff_eff,
                 front_active_lock_nm,
                 front_t,
                 wheel_omega[0],
@@ -5373,7 +5507,7 @@ pub fn step_powertrain(
                 dt,
             );
             let (lb, rb) = split_axle_torque(
-                cfg.drive.rear_diff,
+                rear_diff_eff,
                 rear_active_lock_nm,
                 rear_t,
                 wheel_omega[2],
@@ -5387,6 +5521,13 @@ pub fn step_powertrain(
             [lf, rf, lb, rb]
         }
     };
+    // Exact `NGP.dll!0x10049145..0x10049171` & `RBR!0x00505f6a`: broken corner halfshaft zeroes
+    // drive torque on that wheel.
+    for (tq, &intact) in wheel_drive_torque.iter_mut().zip(&damage.driveshaft_intact) {
+        if !intact {
+            *tq = 0.0;
+        }
+    }
 
     // 11. Engine block, jacket coolant, thermostat & radiator thermal ODE (`0x00518890`).
     let engine_firing = engine_alive && !state.stalled && state.engine_omega > 10.0;
@@ -6791,5 +6932,270 @@ mod rpl_damage_snapshot_tests {
         assert!((rt.control_arm_damage[1] - 0.6).abs() < 1e-5);
         assert!((rt.rim_axial_quadrant_damage[0][3] - 0.4).abs() < 1e-5);
         assert!(!rt.exhaust_spring_intact);
+    }
+
+    #[test]
+    fn audit_b1_h1_h2_m3_m4_m5_and_p3_drivetrain_parity() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "AuditB1Test".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.engine.is_turbo = true;
+        let dt = 1.0 / 300.0;
+
+        // H1-1: Broken brake circuit zeroes front footbrake torque while keeping rear & handbrake active.
+        let mut pt = PowertrainState::new(&cfg);
+        let mut dmg = VehicleDamageState {
+            brake_circuit_intact: false,
+            ..VehicleDamageState::default()
+        };
+        let out_brk = step_powertrain(
+            &cfg,
+            &mut pt,
+            &mut dmg,
+            PowertrainStepInput {
+                wheel_omega: [40.0; 4],
+                car_speed_mps: 15.0,
+                brake: 1.0,
+                handbrake: 0.5,
+                dt,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out_brk.wheel_brake_torque_max[0], 0.0);
+        assert_eq!(out_brk.wheel_brake_torque_max[1], 0.0);
+        assert!(out_brk.wheel_brake_torque_max[2] > 0.0);
+        assert!(out_brk.wheel_brake_torque_max[3] > 0.0);
+
+        // H1-2: Broken gear actuator locks current gear against all shifts.
+        let mut pt_act = PowertrainState::new(&cfg);
+        pt_act.current_gear = 3;
+        pt_act.target_gear = 3;
+        let mut dmg_act = VehicleDamageState {
+            gear_actuator_intact: false,
+            ..VehicleDamageState::default()
+        };
+        assert!(!pt_act.admit_gear_request(&cfg, &mut dmg_act, 4, 20.0, 60.0, 0.0, true, false));
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_act,
+            &mut dmg_act,
+            PowertrainStepInput {
+                direct_gear: Some(4),
+                dt: 0.05,
+                ..Default::default()
+            },
+        );
+        assert_eq!(pt_act.current_gear, 3);
+        assert_eq!(pt_act.target_gear, 3);
+
+        // H1-3: Broken corner driveshaft zeroes drive torque on that wheel.
+        let mut pt_ds = PowertrainState::new(&cfg);
+        pt_ds.current_gear = 2;
+        pt_ds.target_gear = 2;
+        pt_ds.engine_omega = 450.0;
+        pt_ds.omega_smooth = 450.0;
+        let mut dmg_ds = VehicleDamageState::default();
+        dmg_ds.driveshaft_intact[0] = false;
+        let out_ds = step_powertrain(
+            &cfg,
+            &mut pt_ds,
+            &mut dmg_ds,
+            PowertrainStepInput {
+                wheel_omega: [25.0; 4],
+                car_speed_mps: 8.0,
+                throttle: 1.0,
+                dt,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out_ds.wheel_drive_torque[0], 0.0);
+        assert!(out_ds.wheel_drive_torque[1] > 0.0);
+
+        // H1-4: Broken non-Spool front diff (`diff_intact[1] = false`) degrades to Open (zero active lock).
+        let mut cfg_diff = cfg.clone();
+        cfg_diff.drive.front_diff.kind = DiffType::Active;
+        cfg_diff.drive.front_diff.preload_torque = 400.0;
+        let mut pt_df = PowertrainState::new(&cfg_diff);
+        let mut dmg_df = VehicleDamageState::default();
+        dmg_df.diff_intact[1] = false;
+        let _ = step_powertrain(
+            &cfg_diff,
+            &mut pt_df,
+            &mut dmg_df,
+            PowertrainStepInput {
+                wheel_omega: [30.0, 50.0, 40.0, 40.0],
+                car_speed_mps: 15.0,
+                throttle: 1.0,
+                dt,
+                ..Default::default()
+            },
+        );
+        assert_eq!(pt_df.front_diff_lock_nm, 0.0);
+
+        // H2: Over-rev drains oil_level (+0x58), and oil_level < 0.101 kills engine (+0x74=0) & triggers fire.
+        let mut pt_ov = PowertrainState::new(&cfg);
+        let mut dmg_ov = VehicleDamageState {
+            oil_level: 0.11,
+            ..VehicleDamageState::default()
+        };
+        let over_omega = cfg.engine.rpm_limit * RAD_PER_SEC_PER_RPM * 1.15;
+        for _ in 0..100 {
+            pt_ov.engine_omega = over_omega;
+            pt_ov.omega_smooth = over_omega;
+            let _ = step_powertrain(
+                &cfg,
+                &mut pt_ov,
+                &mut dmg_ov,
+                PowertrainStepInput {
+                    clutch: 1.0,
+                    auto_clutch: false,
+                    dt,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(dmg_ov.oil_level < 0.101);
+        assert!(!dmg_ov.engine_alive);
+        assert!(dmg_ov.engine_fire_triggered);
+        assert!(!dmg_ov.is_car_drivable());
+
+        // H2-b + M5: oil_pump_health scales oil_pressure_pa; turbo_oil_damage (not turbo_damage) leaks oil.
+        let mut pt_oil1 = PowertrainState::new(&cfg);
+        pt_oil1.engine_omega = 400.0;
+        let mut dmg_oil1 = VehicleDamageState {
+            oil_pump_health: 0.25,
+            engine_health: 1.0,
+            ..Default::default()
+        };
+        let _ = step_engine_oil_network(&cfg, &mut pt_oil1, &mut dmg_oil1, 0.01);
+        let mut pt_oil2 = PowertrainState::new(&cfg);
+        pt_oil2.engine_omega = 400.0;
+        let mut dmg_oil2 = VehicleDamageState::default();
+        let _ = step_engine_oil_network(&cfg, &mut pt_oil2, &mut dmg_oil2, 0.01);
+        assert!((pt_oil1.oil_pressure_pa - 0.25 * pt_oil2.oil_pressure_pa).abs() < 1.0);
+
+        let mut pt_t1 = PowertrainState::new(&cfg);
+        pt_t1.engine_omega = 400.0;
+        let mut dmg_t1 = VehicleDamageState {
+            turbo_damage: 0.9,
+            turbo_oil_damage: 0.0,
+            ..Default::default()
+        };
+        let _ = step_engine_oil_network(&cfg, &mut pt_t1, &mut dmg_t1, 1.0);
+        let mut pt_t2 = PowertrainState::new(&cfg);
+        pt_t2.engine_omega = 400.0;
+        let mut dmg_t2 = VehicleDamageState {
+            turbo_damage: 0.0,
+            turbo_oil_damage: 0.9,
+            ..Default::default()
+        };
+        let _ = step_engine_oil_network(&cfg, &mut pt_t2, &mut dmg_t2, 1.0);
+        assert!((dmg_t1.oil_level - 1.0).abs() < 1e-6, "turbo_damage (+0x6c) must not leak sump oil");
+        assert!(dmg_t2.oil_level < 0.999, "turbo_oil_damage (+0x70) must leak sump oil");
+
+        // M3: Spinning engine above alive_omega_thresh keeps firing even with oil_pump_health == 0.
+        let mut pt_m3 = PowertrainState::new(&cfg);
+        pt_m3.engine_omega = 400.0;
+        pt_m3.omega_smooth = 400.0;
+        let mut dmg_m3 = VehicleDamageState {
+            oil_pump_health: 0.0,
+            oil_level: 0.8,
+            engine_alive: true,
+            ..Default::default()
+        };
+        let out_m3 = step_powertrain(
+            &cfg,
+            &mut pt_m3,
+            &mut dmg_m3,
+            PowertrainStepInput {
+                throttle: 1.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                dt,
+                ..Default::default()
+            },
+        );
+        assert!(out_m3.engine_torque_nm > 0.0, "spinning engine with oil_pump=0 must stay alive above omega thresh");
+
+        // M4: Damaged cylinder (0.50 < 0.70) experiences stochastic misfire and dumps unburned fuel.
+        let mut pt_m4 = PowertrainState::new(&cfg);
+        pt_m4.engine_omega = 450.0;
+        pt_m4.omega_smooth = 450.0;
+        let mut dmg_m4 = VehicleDamageState {
+            cylinder_damage: [0.55, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        for _ in 0..200 {
+            step_engine_intake_thermo(
+                &cfg,
+                &mut pt_m4,
+                &mut dmg_m4,
+                1.0,
+                true,
+                101_325.0,
+                293.15,
+                1.225,
+                dt,
+            );
+        }
+        assert!(
+            pt_m4.unburned_exhaust_fuel > 0.0,
+            "stochastic misfire at cylinder_damage=0.55 must dump unburned fuel into exhaust"
+        );
+
+        // P-3: gear_protection rejects over-revving sequential downshift.
+        let mut pt_gp = PowertrainState::new(&cfg);
+        pt_gp.current_gear = 5;
+        pt_gp.target_gear = 5;
+        pt_gp.gear_protection = true;
+        let mut dmg_gp = VehicleDamageState::default();
+        let fast_omega_driven = (cfg.engine.rpm_limit * RAD_PER_SEC_PER_RPM) / cfg.drive.total_ratio(5).abs();
+        assert!(
+            !pt_gp.admit_gear_request(&cfg, &mut dmg_gp, 2, 45.0, fast_omega_driven, 0.0, true, false),
+            "gear_protection must reject downshift to 1st that exceeds 1.05*rpm_limit"
+        );
+
+        // L3: DamageDifficulty::Off (`drive_scale() == 0.0`) inflicts 0 gear-crunch wear,
+        //     and `starter_intact == false` blocks cranking even if `starter_health == 1.0`.
+        let mut dmg_off = VehicleDamageState {
+            damage_difficulty: 0, // Off
+            ..Default::default()
+        };
+        let mut seed = 1u32;
+        let _ = apply_gear_crunch_wear(&cfg, &mut dmg_off, 4, 250.0, 1.0, &mut seed);
+        assert_eq!(
+            dmg_off.gear_health[4], 1.0,
+            "L3: DamageDifficulty::Off (drive_scale=0.0) must inflict zero gear-crunch wear"
+        );
+
+        let mut pt_st = PowertrainState::new(&cfg);
+        pt_st.engine_omega = 0.0;
+        pt_st.starter_hold_s = 1.0;
+        let mut dmg_st = VehicleDamageState {
+            starter_intact: false,
+            starter_health: 1.0,
+            ..Default::default()
+        };
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_st,
+            &mut dmg_st,
+            PowertrainStepInput {
+                ignition_starter: true,
+                dt,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !pt_st.starter_active,
+            "L3 (0x00506cd8): starter_intact=false must block cranking even when starter_health=1.0"
+        );
     }
 }

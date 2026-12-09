@@ -138,6 +138,7 @@ pub(crate) struct WindscreenRenderer {
     last_trail_blade_ang: f32,
     last_viewport_aspect: f32,
     car_windscreen_aspect: Option<f32>,
+    wiper_pivots: [[f32; 2]; 2],
     last_input: WindscreenOverlayInput,
     wiped_count_total: u64,
 }
@@ -366,6 +367,7 @@ impl WindscreenRenderer {
             last_trail_blade_ang: blade_polar_angle(0.0),
             last_viewport_aspect: 16.0 / 9.0,
             car_windscreen_aspect: None,
+            wiper_pivots: [LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT],
             last_input: WindscreenOverlayInput::default(),
             wiped_count_total: 0,
         }
@@ -398,11 +400,23 @@ impl WindscreenRenderer {
         self.rng_state = 0x2004_05f5;
         self.last_viewport_aspect = 16.0 / 9.0;
         self.car_windscreen_aspect = None;
+        self.wiper_pivots = [LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT];
     }
 
     /// Applies the loaded car's geometric `k_windscreen` quad aspect `W / H` (`RBR!0x005f6930`).
     pub(crate) fn set_car_windscreen_aspect(&mut self, aspect: Option<f32>) {
         self.car_windscreen_aspect = aspect.filter(|v| v.is_finite() && (0.5..=4.0).contains(v));
+    }
+
+    /// Applies per-car projected 3D wiper dummy pivots (`LocoMotion.dll!0x1001c340` ->
+    /// `RBR!0x005f8590`), falling back to `0x005f8a50` defaults `(0.30, 1.0)` / `(1.10, 1.0)`.
+    pub(crate) fn set_car_wiper_pivots(&mut self, pivots: Option<[[f32; 2]; 2]>) {
+        self.wiper_pivots = pivots
+            .filter(|p| {
+                p.iter()
+                    .all(|xy| xy[0].is_finite() && xy[1].is_finite() && (-0.5..=1.5).contains(&xy[0]) && (0.4..=1.5).contains(&xy[1]))
+            })
+            .unwrap_or([LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT]);
     }
 
     /// Refreshes the shipped `WS_Broken.dds` / raindrop sprite array in-place without rebuilding pipelines.
@@ -457,11 +471,13 @@ impl WindscreenRenderer {
         // whenever accumulated blade arc since the last trail exceeds `0.02 rad` (preventing
         // high-FPS / park-return sweeps from dropping trails).
         let trail_arc = (cur_blade_ang - self.last_trail_blade_ang).abs();
+        let left_pivot = self.wiper_pivots[0];
+        let right_pivot = self.wiper_pivots[1];
         if trail_arc > 0.02 {
             if input.precip_intensity > 0.05 || !self.drops.is_empty() {
                 for (pivot, r_min, r_max) in [
-                    (LEFT_WIPER_PIVOT, LEFT_WIPER_R_MIN, LEFT_WIPER_R_MAX),
-                    (RIGHT_WIPER_PIVOT, RIGHT_WIPER_R_MIN, RIGHT_WIPER_R_MAX),
+                    (left_pivot, LEFT_WIPER_R_MIN, LEFT_WIPER_R_MAX),
+                    (right_pivot, RIGHT_WIPER_R_MIN, RIGHT_WIPER_R_MAX),
                 ] {
                     if self.trails.len() >= MAX_WIPER_TRAILS {
                         self.trails.remove(0);
@@ -501,8 +517,8 @@ impl WindscreenRenderer {
             let u = 0.03 + self.next_rand() * 0.94;
             let v = 0.03 + self.next_rand() * 0.69;
             let radius = (0.0085 + self.next_rand() * 0.014) * if input.is_snow { 1.35 } else { 1.0 };
-            let side_left = point_blade_side([u, v], LEFT_WIPER_PIVOT, cur_blade_ang, x_scale);
-            let side_right = point_blade_side([u, v], RIGHT_WIPER_PIVOT, cur_blade_ang, x_scale);
+            let side_left = point_blade_side([u, v], left_pivot, cur_blade_ang, x_scale);
+            let side_right = point_blade_side([u, v], right_pivot, cur_blade_ang, x_scale);
             let life_s = 5.5 + self.next_rand() * 5.0;
             self.drops.push(WindscreenDrop {
                 u,
@@ -549,13 +565,13 @@ impl WindscreenRenderer {
             }
 
             // Check both twin wiper arcs (`RBR!0x005f5960` / `0x005f3960`).
-            let new_l = point_blade_side([d.u, d.v], LEFT_WIPER_PIVOT, cur_blade_ang, x_scale);
-            let new_r = point_blade_side([d.u, d.v], RIGHT_WIPER_PIVOT, cur_blade_ang, x_scale);
+            let new_l = point_blade_side([d.u, d.v], left_pivot, cur_blade_ang, x_scale);
+            let new_r = point_blade_side([d.u, d.v], right_pivot, cur_blade_ang, x_scale);
             if blade_moved || input.wipers_active {
                 if new_l != d.side_left
                     && point_in_wiper_band(
                         [d.u, d.v],
-                        LEFT_WIPER_PIVOT,
+                        left_pivot,
                         LEFT_WIPER_R_MIN,
                         LEFT_WIPER_R_MAX,
                         x_scale,
@@ -567,7 +583,7 @@ impl WindscreenRenderer {
                 if new_r != d.side_right
                     && point_in_wiper_band(
                         [d.u, d.v],
-                        RIGHT_WIPER_PIVOT,
+                        right_pivot,
                         RIGHT_WIPER_R_MIN,
                         RIGHT_WIPER_R_MAX,
                         x_scale,

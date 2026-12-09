@@ -544,14 +544,14 @@ pub fn execute_damage_callback(
                 let next = (damage.radiator_damage + (imp - threshold) * slope).min(cap);
                 if next > damage.radiator_damage {
                     damage.radiator_damage = next;
+                    damage.push_damage_ring_event(0x00, part_idx);
                 }
-                damage.push_damage_ring_event(0x00, part_idx);
             }
             0
         }
         DamageCallbackKind::GearboxOil => {
-            if diff_u8 >= 2 && imp > threshold {
-                let floor = if diff_u8 >= 3 { 0.0 } else { 0.4 };
+            let floor = if diff_u8 >= 3 { 0.0 } else { 0.4 };
+            if diff_u8 >= 2 && imp > threshold && damage.gearbox_oil_health > floor {
                 let next = (damage.gearbox_oil_health - (imp - threshold) * slope).max(floor);
                 damage.gearbox_oil_health = next;
                 damage.gearbox_health = damage.gearbox_health.min(next);
@@ -571,9 +571,11 @@ pub fn execute_damage_callback(
         DamageCallbackKind::TurboHosing => {
             if imp > threshold {
                 let next = (damage.turbo_hosing_damage + (imp - threshold) * slope).min(1.0);
-                damage.turbo_hosing_damage = next;
-                damage.turbo_damage = damage.turbo_damage.max(next);
-                damage.push_damage_ring_event(0x03, part_idx);
+                if next > damage.turbo_hosing_damage {
+                    damage.turbo_hosing_damage = next;
+                    damage.turbo_damage = damage.turbo_damage.max(next);
+                    damage.push_damage_ring_event(0x03, part_idx);
+                }
             }
             0
         }
@@ -631,9 +633,11 @@ pub fn execute_damage_callback(
         DamageCallbackKind::WheelTopMount => {
             let p = usize::from(part_idx);
             if p < 4 && imp > threshold {
-                damage.top_mount_damage[p] =
-                    (damage.top_mount_damage[p] + (imp - threshold) * slope).min(1.0);
-                damage.push_damage_ring_event(0x0a, part_idx);
+                let next = (damage.top_mount_damage[p] + (imp - threshold) * slope).min(1.0);
+                if next > damage.top_mount_damage[p] {
+                    damage.top_mount_damage[p] = next;
+                    damage.push_damage_ring_event(0x0a, part_idx);
+                }
             }
             0
         }
@@ -654,10 +658,11 @@ pub fn execute_damage_callback(
         }
         DamageCallbackKind::OilPump => {
             if diff_u8 >= 2 && imp > threshold {
-                damage.oil_pump_health =
-                    (damage.oil_pump_health - (imp - threshold) * slope).max(0.0);
-                damage.engine_health = damage.engine_health.min(damage.oil_pump_health);
-                damage.push_damage_ring_event(0x0e, part_idx);
+                let next = (damage.oil_pump_health - (imp - threshold) * slope).max(0.0);
+                if next < damage.oil_pump_health {
+                    damage.oil_pump_health = next;
+                    damage.push_damage_ring_event(0x0e, part_idx);
+                }
             }
             0
         }
@@ -685,50 +690,57 @@ pub fn execute_damage_callback(
         }
         DamageCallbackKind::LightFrontGlass => {
             let p = usize::from(part_idx);
-            if p < 2 && imp > threshold {
+            if p < 2 && imp > threshold && damage.lamp_banks[1][p] {
                 damage.lamp_banks[1][p] = false;
                 damage.sync_headlight_damage_from_lamps();
+                damage.push_damage_ring_event(0x13, part_idx);
                 return 1;
             }
             0
         }
         DamageCallbackKind::LightFrontBulb => {
             let p = usize::from(part_idx);
-            if p < 2 && imp > threshold {
+            if p < 2 && imp > threshold && damage.lamp_banks[0][p] {
                 damage.lamp_banks[0][p] = false;
                 damage.sync_headlight_damage_from_lamps();
+                damage.push_damage_ring_event(0x14, part_idx);
                 return 1;
             }
             0
         }
         DamageCallbackKind::LightRearTail => {
             let p = usize::from(part_idx);
-            if p < 2 && imp > threshold {
+            if p < 2 && imp > threshold && damage.lamp_banks[2][p] {
                 damage.lamp_banks[2][p] = false;
+                damage.push_damage_ring_event(0x15, part_idx);
                 return 2;
             }
             0
         }
         DamageCallbackKind::LightRearReverse => {
             let p = usize::from(part_idx);
-            if p < 2 && imp > threshold {
+            if p < 2 && imp > threshold && damage.lamp_banks[3][p] {
                 damage.lamp_banks[3][p] = false;
+                // Retail `0x004ecd08` pushes ring event `0x15` (shared with rear tail).
+                damage.push_damage_ring_event(0x15, part_idx);
                 return 2;
             }
             0
         }
         DamageCallbackKind::LightRearBank2 => {
             let p = usize::from(part_idx);
-            if p < 2 && imp > threshold {
+            if p < 2 && imp > threshold && damage.lamp_banks[4][p] {
                 damage.lamp_banks[4][p] = false;
+                damage.push_damage_ring_event(0x16, part_idx);
                 return 2;
             }
             0
         }
         DamageCallbackKind::LightFrontExtra => {
             let p = usize::from(part_idx);
-            if p < 2 && imp > threshold {
+            if p < 2 && imp > threshold && damage.lamp_banks[5][p] {
                 damage.lamp_banks[5][p] = false;
+                damage.push_damage_ring_event(0x18, part_idx);
                 return 1;
             }
             0
@@ -736,9 +748,11 @@ pub fn execute_damage_callback(
         DamageCallbackKind::OilCooler => {
             if diff_u8 >= 2 && imp > threshold {
                 let next = (damage.oil_cooler_damage + (imp - threshold) * slope).min(1.0);
-                damage.oil_cooler_damage = next;
-                damage.oil_sump_damage = damage.oil_sump_damage.max(next);
-                damage.push_damage_ring_event(0x19, part_idx);
+                if next > damage.oil_cooler_damage {
+                    damage.oil_cooler_damage = next;
+                    damage.oil_sump_damage = damage.oil_sump_damage.max(next);
+                    damage.push_damage_ring_event(0x19, part_idx);
+                }
             }
             0
         }
@@ -1082,5 +1096,97 @@ mod tests {
         // Dead engine kills drivability.
         dmg.engine_alive = false;
         assert!(!dmg.is_car_drivable());
+    }
+
+    #[test]
+    fn audit_b1_m2_lamp_and_gearbox_oil_intact_guards_and_ring_events() {
+        let mut dmg = VehicleDamageState {
+            damage_difficulty: DamageDifficulty::Realistic as u8,
+            ..VehicleDamageState::default()
+        };
+        let mut detached = Vec::new();
+
+        // 1st hit on front headlight glass breaks lamp, pushes 0x13, returns 1.
+        let r1 = execute_damage_callback(
+            &mut dmg,
+            DamageCallbackKind::LightFrontGlass,
+            500.0,
+            50.0,
+            1.0,
+            0,
+            &mut detached,
+        );
+        assert_eq!(r1, 1);
+        assert!(!dmg.lamp_banks[1][0]);
+        assert_eq!(dmg.damage_event_ring[0], (0x13, 0));
+        assert_eq!(dmg.damage_event_cursor, 1);
+
+        // 2nd identical hit must return 0 and NOT push a duplicate ring event!
+        let r2 = execute_damage_callback(
+            &mut dmg,
+            DamageCallbackKind::LightFrontGlass,
+            500.0,
+            50.0,
+            1.0,
+            0,
+            &mut detached,
+        );
+        assert_eq!(r2, 0);
+        assert_eq!(dmg.damage_event_cursor, 1);
+
+        // Rear reverse lamp pushes shared retail ring code 0x15 (`RBR!0x004ecd08`).
+        let r_rev = execute_damage_callback(
+            &mut dmg,
+            DamageCallbackKind::LightRearReverse,
+            500.0,
+            50.0,
+            1.0,
+            1,
+            &mut detached,
+        );
+        assert_eq!(r_rev, 2);
+        assert_eq!(dmg.damage_event_ring[1], (0x15, 1));
+        assert_eq!(dmg.damage_event_cursor, 2);
+
+        // GearboxOil depleted to floor 0.0 must return 0 and not push duplicate 0x01.
+        dmg.gearbox_oil_health = 0.0;
+        let r_gb = execute_damage_callback(
+            &mut dmg,
+            DamageCallbackKind::GearboxOil,
+            5000.0,
+            1000.0,
+            0.0002,
+            0,
+            &mut detached,
+        );
+        assert_eq!(r_gb, 0);
+        assert_eq!(dmg.damage_event_cursor, 2);
+    }
+
+    #[test]
+    fn bundle1_audit_l1_saturation_guards_prevent_duplicate_ring_events() {
+        let mut dmg = VehicleDamageState {
+            damage_difficulty: 3, // Realistic
+            radiator_damage: 0.9, // Already at Realistic cap 0.9
+            turbo_hosing_damage: 1.0,
+            top_mount_damage: [1.0, 0.0, 0.0, 0.0],
+            oil_pump_health: 0.0,
+            oil_cooler_damage: 1.0,
+            ..Default::default()
+        };
+        let mut detached = Vec::new();
+        for cb in [
+            DamageCallbackKind::Radiator,
+            DamageCallbackKind::TurboHosing,
+            DamageCallbackKind::WheelTopMount,
+            DamageCallbackKind::OilPump,
+            DamageCallbackKind::OilCooler,
+        ] {
+            let _ = execute_damage_callback(&mut dmg, cb, 9000.0, 100.0, 0.001, 0, &mut detached);
+        }
+        assert_eq!(
+            dmg.damage_event_cursor, 0,
+            "L1: saturated Radiator/TurboHosing/WheelTopMount/OilPump/OilCooler must not append duplicate ring events"
+        );
     }
 }
