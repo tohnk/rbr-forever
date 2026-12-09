@@ -2823,11 +2823,12 @@ pub fn mr_sample_interp_fraction(tick: u32, sample_step_ticks: u32) -> (usize, u
     }
 }
 
-/// Retail `NMrReplay::SBodyState` (`32` bytes, 16-byte aligned; `RBR!0x0060d356`).
+/// Retail `NMrReplay::SBodyState` (`32` bytes, 16-byte aligned; `RBR!0x0060d2b0`, `0x0060d470`).
+/// Wire order verified at `0x0060d3c4..0x0060d3f7` & `0x0060d4a2`: `+0x00 = pos_xyzw`, `+0x10 = quat_xyzw`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MrBodyState {
-    pub quat_xyzw: [f32; 4],
     pub pos_xyzw: [f32; 4],
+    pub quat_xyzw: [f32; 4],
 }
 
 /// Retail `NMrReplay::SDriveData` (`12` bytes; `RBR!0x00615d00`, `0x006140fb`).
@@ -3065,23 +3066,23 @@ fn mr_write_buffer<T>(
 }
 
 fn mr_read_body_state(r: &mut Reader<'_>) -> Result<MrBodyState> {
-    let mut quat_xyzw = [0.0f32; 4];
-    for q in &mut quat_xyzw {
-        *q = r.read_f32()?;
-    }
     let mut pos_xyzw = [0.0f32; 4];
     for p in &mut pos_xyzw {
         *p = r.read_f32()?;
     }
-    Ok(MrBodyState { quat_xyzw, pos_xyzw })
+    let mut quat_xyzw = [0.0f32; 4];
+    for q in &mut quat_xyzw {
+        *q = r.read_f32()?;
+    }
+    Ok(MrBodyState { pos_xyzw, quat_xyzw })
 }
 
 fn mr_write_body_state(out: &mut Vec<u8>, s: &MrBodyState) {
-    for q in s.quat_xyzw {
-        out.extend_from_slice(&q.to_le_bytes());
-    }
     for p in s.pos_xyzw {
         out.extend_from_slice(&p.to_le_bytes());
+    }
+    for q in s.quat_xyzw {
+        out.extend_from_slice(&q.to_le_bytes());
     }
 }
 
@@ -5037,12 +5038,19 @@ mod tests {
     #[test]
     fn bundle4_nmrreplay_v8_typed_codec_roundtrip_and_deform_tiles() {
         let body_state_a = MrBodyState {
-            quat_xyzw: [0.0, 0.0, 0.0, 1.0],
             pos_xyzw: [10.0, 20.0, 3.5, 1.0],
+            quat_xyzw: [0.0, 0.0, 0.0, 1.0],
         };
+        let mut raw_body = Vec::new();
+        mr_write_body_state(&mut raw_body, &body_state_a);
+        assert_eq!(raw_body.len(), 32);
+        // Retail `0x0060d2b0`/`0x0060d470` wire order: +0x00 = pos_xyzw, +0x10 = quat_xyzw.
+        assert_eq!(f32::from_le_bytes(raw_body[0..4].try_into().unwrap()), 10.0);
+        assert_eq!(f32::from_le_bytes(raw_body[16..20].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_le_bytes(raw_body[28..32].try_into().unwrap()), 1.0);
         let body_state_b = MrBodyState {
-            quat_xyzw: [0.0, 0.0, 0.70710677, 0.70710677],
             pos_xyzw: [11.0, 21.0, 3.6, 1.0],
+            quat_xyzw: [0.0, 0.0, 0.70710677, 0.70710677],
         };
         let car = MrReplayCar {
             base: MrReplayBody {

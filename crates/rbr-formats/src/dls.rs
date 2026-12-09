@@ -871,12 +871,15 @@ pub struct DlsCameraTimelinePlayer {
     /// Up to 4 FIFO-queued follow-up events popped automatically when the current one-shot clip
     /// reaches its terminal bound (`RBR!0x00478fb0`, `0x004764c0`).
     pub queued_events: Vec<DlsQueuedEvent>,
+    /// Set to `true` when an activated event carries `flags & 0x8` (`0x00478a6f`: reset driveline
+    /// triggers via `0x004783b0(0)`). Callers consume with `take_reset_driveline_triggers()`.
+    pub reset_driveline_triggers_pending: bool,
 }
 
 impl DlsCameraTimelinePlayer {
     /// Starts playing named event `event_name` inside animation set `set_name` of `dls`
-    /// (`RBR!0x004789b0` + `0x0047af90`). Falls back to the first named event in `set_name` (or
-    /// the first set with named events) if `event_name` is absent.
+    /// (`RBR!0x004789b0` + `0x0047af90` + `0x00478a40`). Falls back to the first named event in
+    /// `set_name` (or the first set with named events) if `event_name` is absent.
     #[must_use]
     pub fn from_dls(dls: &DlsFile, set_name: &str, event_name: &str) -> Option<Self> {
         let set = dls
@@ -892,24 +895,49 @@ impl DlsCameraTimelinePlayer {
         let start_t = ev.start_t();
         let end_t = ev.end_t().max(start_t);
         let speed = ev.speed();
+        let rev_flag = (ev.flags & 0x4) != 0;
+        let direction = if rev_flag { -1.0 } else { 1.0 };
+        let current_t = if rev_flag { end_t } else { start_t };
         Some(Self {
             set_name: set.name.clone(),
             event_name: ev.name.clone(),
             start_t,
             end_t,
-            speed,
+            speed: speed.abs(),
             flags: ev.flags,
-            current_t: start_t,
-            direction: 1.0,
+            current_t,
+            direction,
             queued_events: Vec::new(),
+            reset_driveline_triggers_pending: (ev.flags & 0x8) != 0,
         })
     }
 
+    /// Returns `true` when the player is idle (zero speed or finished a one-shot clip).
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        if !self.speed.is_finite() || self.speed == 0.0 {
+            return true;
+        }
+        if (self.flags & 0x3) == 0 {
+            let vel = self.speed * self.direction;
+            return (vel > 0.0 && self.current_t >= self.end_t)
+                || (vel < 0.0 && self.current_t <= self.start_t)
+                || (self.end_t - self.start_t) <= 1e-6;
+        }
+        false
+    }
+
+    /// Returns and clears the `flags & 0x8` driveline-trigger reset request (`RBR!0x00478a88`).
+    pub fn take_reset_driveline_triggers(&mut self) -> bool {
+        std::mem::take(&mut self.reset_driveline_triggers_pending)
+    }
+
     /// Enqueues a named event onto the retail 4-slot FIFO transition queue (`RBR!0x00478fb0`),
-    /// optionally played in reverse (`direction = -1.0` starting from `end_t`). Returns `false`
-    /// if the queue is full (4 slots) or the event cannot be resolved in `dls`.
+    /// optionally played in reverse (`direction = -1.0` starting from `end_t`). Matches retail
+    /// `0x00478ffd..0x00479012`: when the player is currently idle and the queue is empty, pops
+    /// and activates the event immediately instead of waiting for `advance`.
     ///
-    /// Provenance: rbr_sse_non4gb:0x00478fb0, rbr_sse_non4gb:0x004764c0
+    /// Provenance: rbr_sse_non4gb:0x00478fb0, rbr_sse_non4gb:0x004764c0, rbr_sse_non4gb:0x00478a40
     pub fn enqueue_named_event(
         &mut self,
         dls: &DlsFile,
@@ -936,15 +964,20 @@ impl DlsCameraTimelinePlayer {
         };
         let start_t = ev.start_t();
         let end_t = ev.end_t().max(start_t);
+        let rev = reverse || (ev.flags & 0x4) != 0;
+        let was_empty = self.queued_events.is_empty();
         self.queued_events.push(DlsQueuedEvent {
             set_name: set.name.clone(),
             event_name: ev.name.clone(),
             start_t,
             end_t,
-            speed: ev.speed(),
+            speed: ev.speed().abs(),
             flags: ev.flags,
-            direction: if reverse { -1.0 } else { 1.0 },
+            direction: if rev { -1.0 } else { 1.0 },
         });
+        if was_empty && self.is_idle() {
+            let _ = self.pop_next_queued();
+        }
         true
     }
 
@@ -959,18 +992,18 @@ impl DlsCameraTimelinePlayer {
             return false;
         }
         let next = self.queued_events.remove(0);
+        let rev = next.direction < 0.0 || (next.flags & 0x4) != 0;
         self.set_name = next.set_name;
         self.event_name = next.event_name;
         self.start_t = next.start_t;
         self.end_t = next.end_t;
-        self.speed = next.speed;
+        self.speed = next.speed.abs();
         self.flags = next.flags;
-        self.direction = next.direction;
-        self.current_t = if next.direction < 0.0 {
-            next.end_t
-        } else {
-            next.start_t
-        };
+        self.direction = if rev { -1.0 } else { 1.0 };
+        self.current_t = if rev { next.end_t } else { next.start_t };
+        if (next.flags & 0x8) != 0 {
+            self.reset_driveline_triggers_pending = true;
+        }
         true
     }
 
@@ -994,7 +1027,11 @@ impl DlsCameraTimelinePlayer {
     /// - `flags & 0x1 != 0`: loop wrap (`t = opposite_bound`)
     /// - `flags == 0`: one-shot clamp to `[start_t, end_t]` (or pop next queued clip).
     pub fn advance(&mut self, dt: f32) {
-        if !dt.is_finite() || dt <= 0.0 || !self.speed.is_finite() || self.speed == 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if !self.speed.is_finite() || self.speed == 0.0 {
+            let _ = self.pop_next_queued();
             return;
         }
         let span = self.end_t - self.start_t;
@@ -3365,6 +3402,7 @@ mod tests {
             current_t: 1.0,
             direction: 1.0,
             queued_events: Vec::new(),
+            reset_driveline_triggers_pending: false,
         };
         pl.advance(1.0); // 1.0 + (-2.0) = -1.0 -> bounces to +1.0 with direction = -1.0 (moving +t)
         assert!((pl.current_t - 1.0).abs() < 1e-4);
@@ -3606,6 +3644,26 @@ mod tests {
             pl.advance(10_000.0);
             assert_eq!(pl.queued_len(), 2);
             assert!(pl.direction < 0.0, "second queued event plays in reverse");
+
+            // Idle player (`speed == 0.0`) activates queued event immediately (`0x00478ffd`),
+            // and `flags & 0x4` / `flags & 0x8` trigger reverse start + driveline reset (`0x00478a6f`).
+            let mut d4_mod = d4.clone();
+            if let Some(s) = d4_mod
+                .animation_sets
+                .iter_mut()
+                .find(|s| s.name.eq_ignore_ascii_case("MainMenu"))
+                && let Some(ev) = s.named_events.first_mut()
+            {
+                ev.flags = 0x4 | 0x8;
+            }
+            let mut idle_pl = DlsCameraTimelinePlayer::from_dls(&d4, "MainMenu", "main_menu").unwrap();
+            idle_pl.speed = 0.0;
+            assert!(idle_pl.enqueue_named_event(&d4_mod, "MainMenu", &ev_name, false));
+            assert_eq!(idle_pl.queued_len(), 0, "idle player pops queued event immediately");
+            assert!(idle_pl.direction < 0.0, "flags & 0x4 must start in reverse");
+            assert!((idle_pl.current_t - idle_pl.end_t).abs() < 1e-5);
+            assert!(idle_pl.take_reset_driveline_triggers(), "flags & 0x8 must set reset flag");
+            assert!(!idle_pl.take_reset_driveline_triggers());
         }
     }
 }

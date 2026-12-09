@@ -260,20 +260,35 @@ impl ArpWheelDescriptor {
             vec3_add(vec3_scale(e_x, a), vec3_scale(e_y, b)),
         );
 
-        // Step 2: World kingpin axis `K_world`.
+        // Step 2: World kingpin axis `K_world` and knuckle-local kingpin axis `K_local`
+        // (`RBR!0x005ffc8c..0x005ffe48`: `K_local = (kingpin_x, 0, l_s) / l_eff`).
         let k_world = vec3_norm(vec3_sub(self.strut_top, lbj_vf))?;
+        let k_local = [self.kingpin_x / l_eff, 0.0, l_s / l_eff];
 
-        // Step 3: Tie-rod sphere intersection around `K_world` -> Knuckle Basis `M_knuckle`.
-        let rack_disp = if self.is_steerable { steer_rack_disp } else { 0.0 };
-        let p_rack = vec3_add(self.rack_origin, vec3_scale(self.rack_dir, rack_disp));
-        let r_tie_vec = vec3_sub(p_rack, lbj_vf);
-        let z_t = self.tie_local[2];
-        let r_t = self.tie_local[0].hypot(self.tie_local[1]);
+        // Step 3: Project `tie_local` and knuckle `+X = (1, 0, 0)` perpendicular to `K_local`
+        // (`0x005ffce1..0x005ffe50`), solve tie-rod circle around `K_world`, and reconstruct
+        // true knuckle basis (`0x0060017c..0x006002b8`).
+        let z_t = vec3_dot(self.tie_local, k_local);
+        let t_perp = vec3_sub(self.tie_local, vec3_scale(k_local, z_t));
+        let r_t = vec3_len(t_perp);
         if r_t <= 1e-6 {
             return None;
         }
-        let c_off = self.tie_local[0] / r_t;
-        let s_off = self.tie_local[1] / r_t;
+        let u_tie_loc = vec3_scale(t_perp, 1.0 / r_t);
+        let v_tie_loc = vec3_cross(k_local, u_tie_loc);
+
+        let x_perp = vec3_sub([1.0, 0.0, 0.0], vec3_scale(k_local, k_local[0]));
+        let x_perp_len = vec3_len(x_perp);
+        if x_perp_len <= 1e-6 {
+            return None;
+        }
+        let x_kn_loc = vec3_scale(x_perp, 1.0 / x_perp_len);
+        let c_off = vec3_dot(x_kn_loc, u_tie_loc);
+        let s_off = vec3_dot(x_kn_loc, v_tie_loc);
+
+        let rack_disp = if self.is_steerable { steer_rack_disp } else { 0.0 };
+        let p_rack = vec3_add(self.rack_origin, vec3_scale(self.rack_dir, rack_disp));
+        let r_tie_vec = vec3_sub(p_rack, lbj_vf);
 
         let h_r = vec3_dot(r_tie_vec, k_world);
         let c_r = vec3_sub(r_tie_vec, vec3_scale(k_world, h_r));
@@ -287,15 +302,17 @@ impl ArpWheelDescriptor {
         let cos_a = ((r_t * r_t + d_r * d_r - r_eff2) / (2.0 * r_t * d_r)).clamp(-1.0, 1.0);
         let sgn_tie = if self.sgn_tie < 0.0 { -1.0 } else { 1.0 };
         let sin_a = sgn_tie * (1.0 - cos_a * cos_a).max(0.0).sqrt();
-        let t_dir = vec3_add(vec3_scale(u_r, cos_a), vec3_scale(v_r, sin_a));
 
-        let k_cross_t = vec3_cross(k_world, t_dir);
-        let x_kn = vec3_norm(vec3_sub(
-            vec3_scale(t_dir, c_off),
-            vec3_scale(k_cross_t, s_off),
+        // `0x0060017c..0x006002b8`: compose `(cos_a, sin_a)` with `(c_off, s_off)` around `K_world`.
+        let cos_total = cos_a * c_off - sin_a * s_off;
+        let sin_total = cos_a * s_off + sin_a * c_off;
+        let x_dir_perp = vec3_add(vec3_scale(u_r, cos_total), vec3_scale(v_r, sin_total));
+        let x_kn = vec3_norm(vec3_add(
+            vec3_scale(x_dir_perp, x_perp_len),
+            vec3_scale(k_world, k_local[0]),
         ))?;
-        let z_kn = k_world;
-        let y_kn = vec3_norm(vec3_cross(z_kn, x_kn))?;
+        let y_kn = vec3_norm(vec3_cross(k_world, x_kn))?;
+        let z_kn = vec3_norm(vec3_cross(x_kn, y_kn))?;
         let knuckle_cols = [x_kn, y_kn, z_kn];
 
         let apply_kn = |v: [f32; 3]| -> [f32; 3] {
@@ -1634,6 +1651,14 @@ mod tests {
                 }
             }
             // Front wheels respond to steering rack displacement; rear wheels stay invariant.
+            // Verify `K_local` kingpin tilt (`0x005ffc8c`) produces realistic camber (~6.9 deg front, ~2.1 deg rear vs broken 16.1/14.2 deg).
+            let p_mid = desc.solve_macpherson_3d(0.15, 0.0).unwrap();
+            let max_camber_deg = if desc.is_steerable { 8.0 } else { 3.5 };
+            assert!(
+                p_mid.camber_rad.to_degrees().abs() < max_camber_deg,
+                "wheel {w}: K_local kingpin tilt camber {:.2} deg exceeded {max_camber_deg} deg",
+                p_mid.camber_rad.to_degrees()
+            );
             let p_l = desc.solve_macpherson_3d(0.15, -0.04).unwrap();
             let p_r = desc.solve_macpherson_3d(0.15, 0.04).unwrap();
             if desc.is_steerable {

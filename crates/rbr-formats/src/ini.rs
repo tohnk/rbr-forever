@@ -1221,7 +1221,11 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 if idx >= em_lines.len() {
                     break;
                 }
-                let ftype = em_lines[idx].parse::<i32>().unwrap_or(0);
+                let ftype = em_lines[idx]
+                    .trim()
+                    .parse::<i32>()
+                    .or_else(|_| em_lines[idx].trim().parse::<f32>().map(|v| v as i32))
+                    .unwrap_or(0);
                 idx += 1;
                 if ftype != 0 && idx < em_lines.len() {
                     if ftype == 4 {
@@ -6424,6 +6428,17 @@ AmbientRed = 0.6
             let arctic = parse_particle_system_ini(&std::fs::read(maps.join("PS_Arctic.ini")).unwrap());
             assert_eq!(arctic.fake_smoke_handlers.len(), 1);
             assert_eq!(arctic.fake_smoke_handlers[0].material_id, 103);
+            assert_eq!(
+                arctic.emitters.len(),
+                19,
+                "PS_Arctic.ini float force types ('1.0') must not desync ; Emittors"
+            );
+            let british = parse_particle_system_ini(&std::fs::read(maps.join("PS_British.ini")).unwrap());
+            assert_eq!(
+                british.emitters.len(),
+                60,
+                "PS_British.ini float force types ('1.4'/'1.6') must not desync ; Emittors"
+            );
         }
     }
 }
