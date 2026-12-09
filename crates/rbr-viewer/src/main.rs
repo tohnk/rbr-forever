@@ -6990,7 +6990,7 @@ fn desired_backdrop_for_menu(
         let event_name = if camp
             .active_service_park
             .as_ref()
-            .is_some_and(|sp| sp.items.iter().any(|it| it.selected))
+            .is_some_and(|sp| sp.repair_in_progress || sp.items.iter().any(|it| it.selected))
         {
             "repair_car"
         } else {
@@ -12833,6 +12833,7 @@ impl ViewerApp {
                 self.reset_turntable_drag();
             }
             self.update_turntable_preview();
+            self.menu.tick_service_park(dt);
             self.update_backdrop_scene(dt);
             let music_mode = if self.menu.in_service_park() {
                 MusicMode::ServicePark

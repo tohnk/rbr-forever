@@ -44,10 +44,11 @@ pub use practice::{
 pub use rbr_formats::fidelity::FidelityMode;
 pub use rally::{
     AI_FALSE_START_PENALTIES_S, AiBulletinKind, AiStageBulletin, CHAMPIONSHIP_POINTS,
-    HotseatDriver, HotseatMode, HotseatSession, RallyCampaign, RallyStageEntry,
+    HotseatDriver, HotseatMode, HotseatSession, RallyCampaign, RallyStageEntry, RepairNodePhase,
     SERVICE_OVERNIGHT_MINUTES, SERVICE_OVERTIME_PENALTY_PER_MIN_S, SERVICE_PRE_RALLY_MINUTES,
-    SERVICE_SHORT_MINUTES, ServiceParkSession, ServiceRepairItem, StandingEntry,
-    retail_ai_par_multiplier, retail_service_after_minutes, synthesize_stage_par_time_s,
+    SERVICE_SHORT_MINUTES, ServiceOvertimeRule, ServiceParkSession, ServiceRepairItem,
+    ServiceRepairTreeNode, StandingEntry, retail_ai_par_multiplier, retail_service_after_minutes,
+    synthesize_stage_par_time_s,
 };
 pub use replay_session::{
     ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary,

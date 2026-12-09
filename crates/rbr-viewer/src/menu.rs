@@ -49,13 +49,14 @@ use rbr_formats::vfs::{
     CarPhysicsIdentity, ContentFingerprint, RbrVfs, list_rbz_entries, read_rbz_entry,
 };
 use rbr_gameplay::{
-    BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageBanner,
-    StageResult, StageRetireReason, TelemetryConfig, format_stage_time, synthesize_stage_par_time_s,
+    BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, RepairNodePhase, SchoolMedal,
+    ServiceOvertimeRule, StageBanner, StageResult, StageRetireReason, TelemetryConfig,
+    format_stage_time, synthesize_stage_par_time_s,
 };
 use rbr_physics::{
     CarPhysicsConfig, DrivetrainType, FfbSettings, StageCollision, StageSurface,
     StageSurfaceOutcome, StageWearState, SurfaceDatabase, VehicleDamageState,
-    resolve_physics_for_car,
+    part_severity_bstrings_key, resolve_physics_for_car,
 };
 use rbr_render::{
     CarTurntableOverlay, CockpitPartVisibility, CockpitVisibilityOverrides, HUD_SCALE_MAX,
@@ -2540,6 +2541,36 @@ impl LauncherMenu {
             .is_some_and(|c| c.player_name == active_name && c.active_service_park.is_some())
     }
 
+    /// Advance active Service Park live repair timer (`rbr_sse_non4gb:0x005b1640`, `30.0x` scale).
+    /// Returns `true` when all ordered repairs and the 3.0 s post-complete hold finish and commit.
+    pub fn tick_service_park(&mut self, dt_s: f32) -> bool {
+        if self.active_hotseat.is_some() || !dt_s.is_finite() || dt_s <= 0.0 {
+            return false;
+        }
+        let active_name = self.active_profile_name().to_string();
+        let Some(camp) = self.active_campaign.as_mut() else {
+            return false;
+        };
+        if camp.player_name != active_name {
+            return false;
+        }
+        let finished = camp
+            .active_service_park
+            .as_mut()
+            .is_some_and(|sp| sp.repair_in_progress && sp.tick(dt_s));
+        if finished {
+            let pen = camp.commit_service_park();
+            let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+            self.status_message = Some(if pen > 0.0 {
+                format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+            } else {
+                "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
+            });
+            return true;
+        }
+        false
+    }
+
     fn campaign_visible_for_active_profile(&self) -> bool {
         let active_name = self.active_profile_name();
         self.active_campaign
@@ -3542,27 +3573,82 @@ impl LauncherMenu {
             && camp.player_name == active_profile
             && let Some(sp) = camp.active_service_park.as_mut()
         {
+            let has_advice_row = !sp.items.is_empty() && !sp.repair_in_progress;
+            let row_count = if has_advice_row {
+                sp.items.len() + 1
+            } else {
+                sp.items.len()
+            };
+            let advice_row_idx = sp.items.len();
             match code {
                 KeyCode::ArrowUp | KeyCode::KeyW => {
                     self.selected_service_item = self.selected_service_item.saturating_sub(1);
                 }
                 KeyCode::ArrowDown | KeyCode::KeyS => {
-                    if !sp.items.is_empty() {
+                    if row_count > 0 {
                         self.selected_service_item =
-                            (self.selected_service_item + 1).min(sp.items.len() - 1);
+                            (self.selected_service_item + 1).min(row_count - 1);
+                    }
+                }
+                KeyCode::KeyM => {
+                    if !sp.repair_in_progress {
+                        let chosen = sp.apply_mechanics_advice();
+                        let used_min = sp.selected_repair_time_s() / 60.0;
+                        self.status_message = Some(format!(
+                            "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                        ));
                     }
                 }
                 KeyCode::Space | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
-                    sp.toggle_item(self.selected_service_item);
+                    if !sp.repair_in_progress {
+                        if has_advice_row && self.selected_service_item == advice_row_idx {
+                            let chosen = sp.apply_mechanics_advice();
+                            let used_min = sp.selected_repair_time_s() / 60.0;
+                            self.status_message = Some(format!(
+                                "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                            ));
+                        } else {
+                            sp.toggle_item(self.selected_service_item);
+                        }
+                    }
                 }
                 KeyCode::Enter => {
-                    let pen = camp.commit_service_park();
-                    let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
-                    self.status_message = Some(if pen > 0.0 {
-                        format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                    if sp.repair_in_progress {
+                        // Retail `CServiceParkTimerUI` fast-forward (`0x005c5920` + `0x005b11c0`)
+                        // immediately completes queued work and exits Service Park.
+                        sp.fast_forward();
+                        let pen = camp.commit_service_park();
+                        let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        self.status_message = Some(if pen > 0.0 {
+                            format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                        } else {
+                            "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
+                        });
+                    } else if has_advice_row && self.selected_service_item == advice_row_idx {
+                        let chosen = sp.apply_mechanics_advice();
+                        let used_min = sp.selected_repair_time_s() / 60.0;
+                        self.status_message = Some(format!(
+                            "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                        ));
+                    } else if sp.items.iter().any(|it| it.selected) {
+                        // Retail `SP_REPAIR` (`0x005c5a7b` + `0x005afe30`): launch live 30x repair.
+                        sp.start_repairs();
+                        self.selected_service_item =
+                            self.selected_service_item.min(sp.items.len().saturating_sub(1));
+                        self.status_message = Some(
+                            "REPAIRS IN PROGRESS (30X) - PRESS [ENTER] TO FAST-FORWARD"
+                                .to_string(),
+                        );
                     } else {
-                        "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
-                    });
+                        // Zero-order confirm (`0x005c5a59` -> `0x005c5530`): commit immediately.
+                        let pen = camp.commit_service_park();
+                        let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        self.status_message = Some(if pen > 0.0 {
+                            format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                        } else {
+                            "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -6195,8 +6281,13 @@ impl LauncherMenu {
                     && camp.player_name == active_name
                     && let Some(sp) = camp.active_service_park.as_ref()
                 {
+                    let row_count = if !sp.items.is_empty() && !sp.repair_in_progress {
+                        sp.items.len() + 1
+                    } else {
+                        sp.items.len()
+                    };
                     let prev = self.selected_service_item;
-                    self.selected_service_item = clamp_step(prev, sp.items.len());
+                    self.selected_service_item = clamp_step(prev, row_count);
                     self.selected_service_item != prev
                 } else if self.active_hotseat.is_none()
                     && !self.campaign_visible_for_active_profile()
@@ -6319,8 +6410,24 @@ impl LauncherMenu {
                             && camp.player_name == active_name
                             && let Some(sp) = camp.active_service_park.as_mut()
                         {
-                            self.selected_service_item = idx.min(sp.items.len().saturating_sub(1));
-                            sp.toggle_item(self.selected_service_item);
+                            let has_advice_row = !sp.items.is_empty() && !sp.repair_in_progress;
+                            let row_count = if has_advice_row {
+                                sp.items.len() + 1
+                            } else {
+                                sp.items.len()
+                            };
+                            self.selected_service_item = idx.min(row_count.saturating_sub(1));
+                            if !sp.repair_in_progress {
+                                if has_advice_row && self.selected_service_item == sp.items.len() {
+                                    let chosen = sp.apply_mechanics_advice();
+                                    let used_min = sp.selected_repair_time_s() / 60.0;
+                                    self.status_message = Some(format!(
+                                        "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                                    ));
+                                } else {
+                                    sp.toggle_item(self.selected_service_item);
+                                }
+                            }
                             MenuCommand::None
                         } else if self.active_hotseat.is_some()
                             || self.campaign_visible_for_active_profile()
@@ -6936,22 +7043,31 @@ impl LauncherMenu {
             && camp.player_name == active_name
             && let Some(sp) = &camp.active_service_park
         {
-            let used_s = sp.selected_repair_time_s();
+            let used_s = if sp.repair_in_progress {
+                sp.dynamic_estimated_time_s()
+            } else {
+                sp.selected_repair_time_s()
+            };
             let allowed_s = sp.allowed_seconds();
             let penalty_s = sp.overtime_penalty_s();
-            let fill = (used_s / allowed_s.max(1.0)).clamp(0.0, 1.0);
-            let gauge_tone = if penalty_s > 0.0 {
+            let fill = if sp.repair_in_progress {
+                let elapsed = (allowed_s - sp.remaining_s).max(0.0);
+                (elapsed / allowed_s.max(1.0)).clamp(0.0, 1.0)
+            } else {
+                (used_s / allowed_s.max(1.0)).clamp(0.0, 1.0)
+            };
+            let gauge_tone = if penalty_s > 0.0 || (sp.repair_in_progress && sp.remaining_s < 0.0) {
                 MenuTone::Danger
             } else if fill > 0.75 {
                 MenuTone::Warning
             } else {
                 MenuTone::Good
             };
-            let left_rows: Vec<MenuPanelRow> = if sp.items.is_empty() {
+            let mut left_rows: Vec<MenuPanelRow> = if sp.items.is_empty() {
                 vec![MenuPanelRow {
                     label: "CAR UNDAMAGED - NO REPAIRS NEEDED".to_string(),
                     value_text: "00:00".to_string(),
-                    badge: Some("OK".to_string()),
+                    badge: Some(self.tr_ui("D_FINE", "FINE")),
                     badge_tone: MenuTone::Good,
                     bar_01: None,
                     checked: None,
@@ -6959,21 +7075,56 @@ impl LauncherMenu {
             } else {
                 sp.items
                     .iter()
-                    .map(|it| MenuPanelRow {
-                        label: it.part_name.to_uppercase(),
-                        value_text: format!("{:.0}% | {:.0}S", it.damage_01 * 100.0, it.repair_time_s),
-                        badge: None,
-                        badge_tone: if it.damage_01 > 0.6 {
-                            MenuTone::Danger
+                    .map(|it| {
+                        let indent = "  ".repeat(it.depth.min(3));
+                        let sev_badge = self.tr_ui(
+                            part_severity_bstrings_key(it.severity_tier),
+                            it.severity_label,
+                        );
+                        let badge_tone = match it.severity_tier {
+                            0 => MenuTone::Good,
+                            1..=2 => MenuTone::Warning,
+                            _ => MenuTone::Danger,
+                        };
+                        let value_text = if sp.repair_in_progress {
+                            let phase_tag = match it.phase {
+                                RepairNodePhase::Pending => {
+                                    if it.selected { "QUEUED" } else { "SKIP" }
+                                }
+                                RepairNodePhase::Unmounting => "UNMOUNT",
+                                RepairNodePhase::Mounting => "MOUNT",
+                                RepairNodePhase::Done => "DONE",
+                            };
+                            format!("{phase_tag} | {:.0}S", it.repair_time_s)
                         } else {
-                            MenuTone::Warning
-                        },
-                        bar_01: Some(it.damage_01),
-                        checked: Some(it.selected),
+                            format!("{:.0}S | P{}", it.repair_time_s, it.priority_score)
+                        };
+                        MenuPanelRow {
+                            label: format!("{indent}{}", it.part_name.to_uppercase()),
+                            value_text,
+                            badge: Some(sev_badge),
+                            badge_tone,
+                            bar_01: Some(it.damage_01),
+                            checked: Some(it.selected),
+                        }
                     })
                     .collect()
             };
+            if !sp.items.is_empty() && !sp.repair_in_progress {
+                left_rows.push(MenuPanelRow {
+                    label: format!("[M] {}", self.tr_ui("SP_MANADV", "MANAGER ADVICE")),
+                    value_text: "AUTO-PICK".to_string(),
+                    badge: Some("ADVICE".to_string()),
+                    badge_tone: MenuTone::Heading,
+                    bar_01: None,
+                    checked: None,
+                });
+            }
 
+            let rule_tag = match sp.overtime_rule {
+                ServiceOvertimeRule::NgpFloor => "NGP FLOOR",
+                ServiceOvertimeRule::VanillaCeil => "VANILLA CEIL",
+            };
             let mut right_lines = vec![
                 MenuDetailLine {
                     left: format!("RALLY: {}", camp.title.to_uppercase()),
@@ -6986,12 +7137,27 @@ impl LauncherMenu {
                     tone: MenuTone::Normal,
                 },
                 MenuDetailLine {
-                    left: self.tr_ui("SP_ESTIM", "SELECTED WORKLOAD"),
-                    right: format!("{:.1} MIN ({:.0}S)", used_s / 60.0, used_s),
+                    left: if sp.repair_in_progress {
+                        "LIVE SERVICE CLOCK (30X)".to_string()
+                    } else {
+                        self.tr_ui("SP_ESTIM", "SELECTED WORKLOAD")
+                    },
+                    right: if sp.repair_in_progress {
+                        format!(
+                            "REM {:.1}M | EST {:.1}M",
+                            sp.remaining_s / 60.0,
+                            used_s / 60.0
+                        )
+                    } else {
+                        format!("{:.1} MIN ({:.0}S)", used_s / 60.0, used_s)
+                    },
                     tone: gauge_tone,
                 },
                 MenuDetailLine {
-                    left: self.tr_ui("SP_PEN", "OVERTIME PENALTY (10S/MIN)"),
+                    left: format!(
+                        "{} ({rule_tag})",
+                        self.tr_ui("SP_PEN", "OVERTIME PENALTY")
+                    ),
                     right: if penalty_s > 0.0 {
                         format!("+{penalty_s:.0}S")
                     } else {
@@ -7029,8 +7195,16 @@ impl LauncherMenu {
                 .unwrap_or("JOB LIST")
                 .to_uppercase();
             return MenuPanelView {
-                header_right: format!("{sp_title} // {} MIN", sp.allowed_minutes),
-                left_title: format!("{sp_title} {joblist_title} (SPACE)"),
+                header_right: if sp.repair_in_progress {
+                    format!("{sp_title} // REPAIRING 30X")
+                } else {
+                    format!("{sp_title} // {} MIN", sp.allowed_minutes)
+                },
+                left_title: if sp.repair_in_progress {
+                    format!("{sp_title} {joblist_title} (LIVE)")
+                } else {
+                    format!("{sp_title} {joblist_title} (SPACE / M)")
+                },
                 sub_tabs: Vec::new(),
                 active_sub_tab: 0,
                 left_rows,
@@ -7038,22 +7212,34 @@ impl LauncherMenu {
                 right_title: self.tr_ui("OVERALLSTAND", "SERVICE CLOCK & STANDINGS"),
                 right_lines,
                 right_gauge: Some((
-                    format!(
-                        "SERVICE CLOCK: {:.1} / {} MIN",
-                        used_s / 60.0,
-                        sp.allowed_minutes
-                    ),
+                    if sp.repair_in_progress {
+                        format!(
+                            "REMAINING: {:.1} / {} MIN (EST {:.1}M)",
+                            sp.remaining_s / 60.0,
+                            sp.allowed_minutes,
+                            used_s / 60.0
+                        )
+                    } else {
+                        format!(
+                            "SERVICE CLOCK: {:.1} / {} MIN",
+                            used_s / 60.0,
+                            sp.allowed_minutes
+                        )
+                    },
                     fill,
                     gauge_tone,
                 )),
                 footer_summary: format!(
-                    "SERVICE PARK AFTER SS{}  |  SELECTED: {:.1} MIN  |  PENALTY: +{:.0}S",
+                    "SERVICE PARK AFTER SS{}  |  WORKLOAD: {:.1} MIN  |  PENALTY: +{:.0}S ({rule_tag})",
                     sp.completed_stage_index + 1,
                     used_s / 60.0,
                     penalty_s
                 ),
-                footer_actions: "[SPACE] TOGGLE PART REPAIR   [ENTER] COMPLETE SERVICE & ADVANCE"
-                    .to_string(),
+                footer_actions: if sp.repair_in_progress {
+                    "[ENTER] FAST-FORWARD & COMPLETE SERVICE".to_string()
+                } else {
+                    "[SPACE] TOGGLE PART  [M] MANAGER ADVICE  [ENTER] START REPAIRS".to_string()
+                },
             };
         }
 
@@ -12623,6 +12809,92 @@ mod stage_minimap_tests {
                 .is_some_and(|m| m.contains("DELETED")),
             "MM-L1: status_message must confirm deletion (got {:?})",
             menu.status_message
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn bundle2_service_park_menu_manadv_badges_and_live_repair_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_menu_b2_sp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_M"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            true,
+            true,
+        );
+        menu.active_tab = super::MenuTab::Rally;
+        let rally = menu.season.rallies[0].clone();
+        let mut camp = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            0,
+            &menu.catalog,
+            &menu.par_times,
+            menu.ai_roster.clone(),
+            menu.active_profile_name(),
+        );
+        let mut dmg = VehicleDamageState::default();
+        dmg.radiator_damage = 0.30; // Severe (tier 4)
+        dmg.turbo_damage = 0.50; // Medium (tier 3)
+        camp.active_service_park = Some(ServiceParkSession::from_damage(
+            camp.title.clone(),
+            0,
+            None,
+            &dmg,
+            20,
+            2,
+            3,
+        ));
+        menu.active_campaign = Some(camp);
+
+        // Panel displays discrete retail severity badges + bottom SP_MANADV row.
+        let panel = menu
+            .to_overlay_state()
+            .panel
+            .expect("Service Park panel view");
+        assert!(panel.left_rows.len() >= 3);
+        assert!(panel.left_rows[0].badge.is_some(), "part row must display discrete severity badge");
+        assert!(
+            panel.left_rows.last().unwrap().label.contains("[M]"),
+            "last row must expose SP_MANADV Manager Advice action"
+        );
+
+        // Pressing KeyM runs Manager Advice.
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyM, false);
+        assert!(
+            menu.status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("MANAGER ADVICE"))
+        );
+
+        // Pressing Enter starts live 30x repair; ticking progresses; second Enter fast-forwards & commits!
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(
+            menu.active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+                .is_some_and(|sp| sp.repair_in_progress),
+            "Enter with selected items must start live 30x repair"
+        );
+        let _ = menu.tick_service_park(0.5);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(
+            !menu.in_service_park(),
+            "second Enter during live repair must fast-forward & commit Service Park"
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

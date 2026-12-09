@@ -179,6 +179,64 @@ pub const fn retail_service_after_minutes(stage_index: usize, total_stages: usiz
     }
 }
 
+/// Service Park overtime rounding rule:
+/// - [`Self::NgpFloor`]: NGP 7.5 rev 779 (`ngp_dll:0x100e5780`, `cvttss2si` truncation: `0.001..59.999 s -> 0 s`, `60.0..119.999 s -> 10 s`, unbounded).
+/// - [`Self::VanillaCeil`]: Vanilla offline RBR 1.02 SSE (`rbr_sse_non4gb:0x005cf330`, `ceil(over / 60.0) * 10.0`: `0.001..60.0 s -> 10 s`, unbounded).
+///
+/// Provenance: ngp_dll:0x100e5780, ngp_dll:0x100e5800, ngp_dll:0x100e5870, ngp_dll:0x100adea0, rbr_sse_non4gb:0x005cf330
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceOvertimeRule {
+    #[default]
+    NgpFloor,
+    VanillaCeil,
+}
+
+impl ServiceOvertimeRule {
+    /// Computes the Service Park overtime penalty in seconds for `overtime_s` (`> 0.0`).
+    #[must_use]
+    pub fn compute_penalty_s(self, overtime_s: f32) -> f32 {
+        if !overtime_s.is_finite() || overtime_s <= 0.0 {
+            return 0.0;
+        }
+        let mins = match self {
+            Self::NgpFloor => (overtime_s / 60.0).trunc(),
+            Self::VanillaCeil => (overtime_s / 60.0).ceil(),
+        };
+        let pen = mins * SERVICE_OVERTIME_PENALTY_PER_MIN_S;
+        if pen.is_finite() { pen.max(0.0) } else { f32::MAX }
+    }
+}
+
+/// Retail `CRepairPartTree` live execution phase (`rbr_sse_non4gb:0x005b06f0`, `0x005b0820`, `0x005afbd0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepairNodePhase {
+    #[default]
+    Pending,
+    Unmounting,
+    Mounting,
+    Done,
+}
+
+/// One node in the runtime `CRepairPartTree` hierarchy (`rbr_sse_non4gb:0x005b16f0`, `0x005b0dc0`).
+#[derive(Debug, Clone)]
+pub struct ServiceRepairTreeNode {
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub depth: usize,
+    pub physics_id: i32,
+    pub part_name: String,
+    pub importance: i32,
+    pub nominal_unmount_s: f32,
+    pub nominal_mount_s: f32,
+    pub actual_unmount_s: f32,
+    pub actual_mount_s: f32,
+    pub elapsed_s: f32,
+    pub phase: RepairNodePhase,
+    pub severity_tier: u8,
+    pub damage_01: f32,
+    pub priority_score: u32,
+}
+
 /// One selectable repair item inside a timed Service Park session.
 #[derive(Debug, Clone)]
 pub struct ServiceRepairItem {
@@ -186,23 +244,49 @@ pub struct ServiceRepairItem {
     pub physics_id: i32,
     pub importance: i32,
     pub damage_01: f32,
+    /// Discrete retail `NRepair::*Damage` / NGP 5-tier severity (`0..=5`, clamped `0..=4` for UI).
+    pub severity_tier: u8,
+    /// Retail `CSelectPartsUI::vfn_03` (`0x005c60cd`) English label (`Fine / Light / Medium / Severe / Lost`).
+    pub severity_label: &'static str,
+    /// Retail `CRepairPartTree::GetPriority` (`0x005b0320`) score: `SEVERITY_WEIGHT[tier] * importance`.
+    pub priority_score: u32,
+    pub depth: usize,
+    pub phase: RepairNodePhase,
     pub repair_time_s: f32,
     pub selected: bool,
+    /// Optional index into [`ServiceParkSession::tree_nodes`].
+    pub node_idx: Option<usize>,
     /// Descendant `(physics_id, name)` entries inside this node's `repair.ini` subtree covered when
     /// ordered (`RBR!0x005b0b50`, `D3-10` — preserves child `physics_id` for typo-resilient repair).
     pub covered_descendants: Vec<(i32, String)>,
 }
 
-/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f44`, `0x005cf330`).
+/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f4c`,
+/// `NGP!0x100e5780`, `RBR!0x005cf330`, `0x005b19c0` `SP_MANADV`, `0x005b1640` live repair tick).
 #[derive(Debug, Clone)]
 pub struct ServiceParkSession {
     pub rally_name: String,
     pub completed_stage_index: usize,
     pub allowed_minutes: u32,
     pub skill_tier: usize,
-    /// Team mechanic crew size (`1..=6`; larger crews repair strictly faster per `RBR!0x005b0dc0` + `NGP!0x100f3f44`).
+    /// Team mechanic crew size (`1..=6`; larger crews repair strictly faster per `RBR!0x005b0dc0` + `NGP!0x100f3f4c`).
     pub mechanic_count: usize,
+    pub overtime_rule: ServiceOvertimeRule,
     pub items: Vec<ServiceRepairItem>,
+    /// Full hierarchical `CRepairPartTree` nodes (`RBR!0x005b16f0`, `0x005b13d0`, `0x005b1900`).
+    pub tree_nodes: Vec<ServiceRepairTreeNode>,
+    /// Active top-level ordered roots in `tree_nodes` (`CRepairManager.order_list`).
+    pub order_roots: Vec<usize>,
+    /// Live Service Park countdown clock in seconds (starts at `allowed_seconds()`, goes negative on overtime).
+    pub remaining_s: f32,
+    /// Retail `CServiceParkTimer.time_scale`: `1.0` while choosing parts, `30.0` once repairing (`0x005c5a7b`).
+    pub time_scale: f32,
+    /// `true` once the player starts live repairs (`CRepairManager.repair_in_progress`, `0x005afe30`).
+    pub repair_in_progress: bool,
+    /// Retail `1.0 s` post-completion hold before committing (`CServiceParkTimerUI::vfn_02`, `0x005c5600`).
+    pub post_complete_delay_s: f32,
+    /// `true` once live ticking or `start_repairs()` has advanced `remaining_s`.
+    pub live_clock_used: bool,
 }
 
 impl ServiceParkSession {
@@ -229,9 +313,17 @@ impl ServiceParkSession {
         )
     }
 
+    /// Overrides the Service Park overtime rounding rule ([`ServiceOvertimeRule::NgpFloor`] vs
+    /// [`ServiceOvertimeRule::VanillaCeil`]).
+    #[must_use]
+    pub const fn with_overtime_rule(mut self, rule: ServiceOvertimeRule) -> Self {
+        self.overtime_rule = rule;
+        self
+    }
+
     /// Builds a Service Park job list from live mechanical [`VehicleDamageState`], persistent
     /// 4×8-sector tyre & 4-wheel brake [`StageWearState`], and optional car `repair.ini`
-    /// (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    /// (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`/`0x10063ab0`/`0x10063dc0`).
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn from_damage_and_wear(
@@ -244,145 +336,283 @@ impl ServiceParkSession {
         skill_tier: usize,
         mechanic_count: usize,
     ) -> Self {
-        let mechanic_count = mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
+        let mechanic_count =
+            mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
         let clean_wear = wear.sanitized();
+        let mut tree_nodes: Vec<ServiceRepairTreeNode> = Vec::new();
         let mut items = Vec::new();
+        let mut order_roots = Vec::new();
         let mut covered_channels = Vec::new();
         let mut covered_tyre_corners = [false; 4];
         let mut covered_brake_corners = [false; 4];
         let mut tree_has_tyres = false;
         let mut tree_has_brakes = false;
-        if let Some(t) = tree {
-            // Walk hierarchical `repair.ini` tree pre-order (`RBR!0x005b0b50` + `0x005b0dc0` +
-            // `0x004f22b0` + `NGP!0x10062fa0`):
-            // - Resolve per-corner tyre (`106/126/146/166`) and brake-pad (`109/129/149/169`) wear
-            //   using real `repair.ini` durations (`75 s` NGP wheel/tyre, `480 s` brake pad).
-            // - Resolve mechanical channels by authoritative `physics_id` first (fixing copy-paste
-            //   typos like `TopMountLF` on `pid=130`), billing the parent subtree once and covering
-            //   descendant mechanical and per-corner brake channels.
-            for part in t.all_parts() {
-                if let Some(wi) = Self::tyre_corner_from_node(part.physics_id, &part.name) {
-                    tree_has_tyres = true;
-                    if covered_tyre_corners[wi] {
-                        continue;
-                    }
-                    let d = clean_wear.tyre_sector_wear[wi]
-                        .iter()
-                        .copied()
-                        .fold(0.0f32, f32::max);
-                    if d.is_finite() && d > 0.01 {
-                        let d = d.clamp(0.0, 1.0);
-                        let raw_time = part.scaled_repair_time_s(d, skill_tier, mechanic_count);
-                        let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
-                            raw_time
-                        } else {
-                            0.0
-                        };
-                        covered_tyre_corners[wi] = true;
-                        items.push(ServiceRepairItem {
-                            part_name: part.name.clone(),
-                            physics_id: part.physics_id,
-                            importance: part.importance,
-                            damage_01: d,
-                            repair_time_s: time_s,
-                            selected: true,
-                            covered_descendants: Vec::new(),
-                        });
-                    }
-                    continue;
-                }
-                if let Some(wi) = Self::brake_pad_corner_from_node(part.physics_id, &part.name) {
-                    tree_has_brakes = true;
-                    if covered_brake_corners[wi] {
-                        continue;
-                    }
-                    let d = clean_wear.brake_wear[wi];
-                    if d.is_finite() && d > 0.01 {
-                        let d = d.clamp(0.0, 1.0);
-                        let raw_time = part.scaled_repair_time_s(d, skill_tier, mechanic_count);
-                        let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
-                            raw_time
-                        } else {
-                            0.0
-                        };
-                        covered_brake_corners[wi] = true;
-                        items.push(ServiceRepairItem {
-                            part_name: part.name.clone(),
-                            physics_id: part.physics_id,
-                            importance: part.importance,
-                            damage_01: d,
-                            repair_time_s: time_s,
-                            selected: true,
-                            covered_descendants: Vec::new(),
-                        });
-                    }
-                    continue;
-                }
-                let Some(ch) =
-                    VehicleDamageState::repair_channel_for_node(part.physics_id, &part.name)
-                else {
-                    continue;
-                };
-                if covered_channels.contains(&ch) {
-                    continue;
-                }
-                let d = damage.channel_damage_01(ch);
+        // Deterministic MSVC-style LCG for `0x005b0dc0` unmount/mount variance sampling.
+        let mut var_seed: u32 = (completed_stage_index as u32)
+            .wrapping_mul(0x9e37_79b9)
+            .wrapping_add(damage.damage_rng_seed.max(1));
+        let mut next_u15 = || -> u16 {
+            var_seed = var_seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+            ((var_seed >> 16) & 0x7fff) as u16
+        };
+
+        // Helper computing discrete `(severity_tier, damage_01)` for any tree node.
+        let eval_node_severity = |physics_id: i32, part_name: &str| -> (u8, f32) {
+            if let Some(wi) = Self::tyre_corner_from_node(physics_id, part_name) {
+                let tier = clean_wear.tyre_severity_tier(wi);
+                let mean = clean_wear.tyre_mean_wear_01(wi);
+                return (tier, mean);
+            }
+            if let Some(wi) = Self::brake_pad_corner_from_node(physics_id, part_name) {
+                let d = clean_wear.brake_wear[wi];
                 if d.is_finite() && d > 0.01 {
-                    let d = d.clamp(0.0, 1.0);
-                    let raw_time = part.subtree_scaled_repair_time_s(d, skill_tier, mechanic_count);
-                    let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
-                        raw_time
-                    } else {
-                        0.0
-                    };
-                    covered_channels.push(ch);
-                    let mut covered_descendants = Vec::new();
-                    let mut stack: Vec<&rbr_formats::season::RepairPartNode> =
-                        part.children.iter().collect();
-                    while let Some(child) = stack.pop() {
-                        covered_descendants.push((child.physics_id, child.name.clone()));
-                        if let Some(child_ch) = VehicleDamageState::repair_channel_for_node(
-                            child.physics_id,
-                            &child.name,
-                        ) && !covered_channels.contains(&child_ch)
-                        {
-                            covered_channels.push(child_ch);
-                        }
-                        if let Some(bwi) =
-                            Self::brake_corner_from_node(child.physics_id, &child.name)
-                        {
-                            covered_brake_corners[bwi] = true;
-                            tree_has_brakes = true;
-                        }
-                        stack.extend(child.children.iter());
+                    let tier = rbr_physics::ngp_classify_5tier(d).max(1);
+                    return (tier, d.clamp(0.0, 1.0));
+                }
+                return (0, 0.0);
+            }
+            let Some(ch) = VehicleDamageState::repair_channel_for_node(physics_id, part_name) else {
+                return (0, 0.0);
+            };
+            let tier = damage.channel_severity_tier(ch);
+            let d = damage.channel_damage_01(ch).clamp(0.0, 1.0);
+            (tier, d)
+        };
+
+        if let Some(t) = tree {
+            // 1. Instantiate full runtime `CRepairPartTree` hierarchy (`0x005b16f0` + `0x005b0dc0`).
+            fn build_runtime_subtree(
+                node: &rbr_formats::season::RepairPartNode,
+                parent: Option<usize>,
+                depth: usize,
+                skill_tier: usize,
+                mechanic_count: usize,
+                eval: &impl Fn(i32, &str) -> (u8, f32),
+                next_u15: &mut impl FnMut() -> u16,
+                out: &mut Vec<ServiceRepairTreeNode>,
+            ) -> usize {
+                let idx = out.len();
+                let (nom_u, nom_m) = node.scaled_nominal_unmount_mount_s(skill_tier, mechanic_count);
+                let (act_u, act_m) = node.sample_actual_durations_s(
+                    skill_tier,
+                    mechanic_count,
+                    next_u15(),
+                    next_u15(),
+                );
+                let (severity_tier, damage_01) = eval(node.physics_id, &node.name);
+                let w = rbr_physics::NREPAIR_SEVERITY_WEIGHTS[usize::from(severity_tier.min(5))];
+                let priority_score = w.saturating_mul(node.importance.max(0) as u32);
+                out.push(ServiceRepairTreeNode {
+                    parent,
+                    children: Vec::new(),
+                    depth,
+                    physics_id: node.physics_id,
+                    part_name: node.name.clone(),
+                    importance: node.importance,
+                    nominal_unmount_s: nom_u,
+                    nominal_mount_s: nom_m,
+                    actual_unmount_s: act_u,
+                    actual_mount_s: act_m,
+                    elapsed_s: 0.0,
+                    phase: RepairNodePhase::Pending,
+                    severity_tier,
+                    damage_01,
+                    priority_score,
+                });
+                let mut child_indices = Vec::with_capacity(node.children.len());
+                for ch in &node.children {
+                    let cidx = build_runtime_subtree(
+                        ch,
+                        Some(idx),
+                        depth + 1,
+                        skill_tier,
+                        mechanic_count,
+                        eval,
+                        next_u15,
+                        out,
+                    );
+                    child_indices.push(cidx);
+                }
+                out[idx].children = child_indices;
+                idx
+            }
+
+            for root in &t.roots {
+                build_runtime_subtree(
+                    root,
+                    None,
+                    0,
+                    skill_tier,
+                    mechanic_count,
+                    &eval_node_severity,
+                    &mut next_u15,
+                    &mut tree_nodes,
+                );
+            }
+
+            // 2. Walk pre-order across `tree_nodes` to build initial deduplicated top-level orders
+            //    (`RBR!0x005b0b50` + `0x005b13d0` + `NGP!0x10063ab0`/`0x10063dc0`).
+            for idx in 0..tree_nodes.len() {
+                let pid = tree_nodes[idx].physics_id;
+                let pname = tree_nodes[idx].part_name.clone();
+                let imp = tree_nodes[idx].importance;
+                let depth = tree_nodes[idx].depth;
+                let tier = tree_nodes[idx].severity_tier;
+                let d = tree_nodes[idx].damage_01;
+                let prio = tree_nodes[idx].priority_score;
+
+                if let Some(wi) = Self::tyre_corner_from_node(pid, &pname) {
+                    tree_has_tyres = true;
+                    if covered_tyre_corners[wi] || tier == 0 {
+                        continue;
                     }
+                    covered_tyre_corners[wi] = true;
+                    let time_s = Self::subtree_nominal_time_s_static(&tree_nodes, idx);
+                    order_roots.push(idx);
                     items.push(ServiceRepairItem {
-                        part_name: part.name.clone(),
-                        physics_id: part.physics_id,
-                        importance: part.importance,
+                        part_name: pname,
+                        physics_id: pid,
+                        importance: imp,
                         damage_01: d,
+                        severity_tier: tier,
+                        severity_label: rbr_physics::part_severity_label(tier),
+                        priority_score: prio,
+                        depth,
+                        phase: RepairNodePhase::Pending,
                         repair_time_s: time_s,
                         selected: true,
-                        covered_descendants,
+                        node_idx: Some(idx),
+                        covered_descendants: Vec::new(),
                     });
+                    continue;
                 }
+                if let Some(wi) = Self::brake_pad_corner_from_node(pid, &pname) {
+                    tree_has_brakes = true;
+                    if covered_brake_corners[wi] || tier == 0 {
+                        continue;
+                    }
+                    covered_brake_corners[wi] = true;
+                    let time_s = Self::subtree_nominal_time_s_static(&tree_nodes, idx);
+                    order_roots.push(idx);
+                    items.push(ServiceRepairItem {
+                        part_name: pname,
+                        physics_id: pid,
+                        importance: imp,
+                        damage_01: d,
+                        severity_tier: tier,
+                        severity_label: rbr_physics::part_severity_label(tier),
+                        priority_score: prio,
+                        depth,
+                        phase: RepairNodePhase::Pending,
+                        repair_time_s: time_s,
+                        selected: true,
+                        node_idx: Some(idx),
+                        covered_descendants: Vec::new(),
+                    });
+                    continue;
+                }
+                let Some(ch) = VehicleDamageState::repair_channel_for_node(pid, &pname) else {
+                    continue;
+                };
+                if covered_channels.contains(&ch) || tier == 0 {
+                    continue;
+                }
+                let time_s = Self::subtree_nominal_time_s_static(&tree_nodes, idx);
+                covered_channels.push(ch);
+                let mut covered_descendants = Vec::new();
+                let mut stack: Vec<usize> = tree_nodes[idx].children.clone();
+                while let Some(cidx) = stack.pop() {
+                    let cnode = &tree_nodes[cidx];
+                    covered_descendants.push((cnode.physics_id, cnode.part_name.clone()));
+                    if let Some(child_ch) = VehicleDamageState::repair_channel_for_node(
+                        cnode.physics_id,
+                        &cnode.part_name,
+                    ) && !covered_channels.contains(&child_ch)
+                    {
+                        covered_channels.push(child_ch);
+                    }
+                    if let Some(bwi) =
+                        Self::brake_corner_from_node(cnode.physics_id, &cnode.part_name)
+                    {
+                        covered_brake_corners[bwi] = true;
+                        tree_has_brakes = true;
+                    }
+                    if let Some(twi) =
+                        Self::tyre_corner_from_node(cnode.physics_id, &cnode.part_name)
+                    {
+                        covered_tyre_corners[twi] = true;
+                        tree_has_tyres = true;
+                    }
+                    stack.extend(cnode.children.iter().copied());
+                }
+                order_roots.push(idx);
+                items.push(ServiceRepairItem {
+                    part_name: pname,
+                    physics_id: pid,
+                    importance: imp,
+                    damage_01: d,
+                    severity_tier: tier,
+                    severity_label: rbr_physics::part_severity_label(tier),
+                    priority_score: prio,
+                    depth,
+                    phase: RepairNodePhase::Pending,
+                    repair_time_s: time_s,
+                    selected: true,
+                    node_idx: Some(idx),
+                    covered_descendants,
+                });
             }
         }
+
         // Fallback standard subsystem list for any modeled damaged channel not covered by
         // `repair.ini` (or when no `repair.ini` is available). Deduplicated by canonical
         // `RepairChannel` so no modeled channel is ever billed twice.
+        let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
+            [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
         let fallback_parts = [
             ("EngineBlock", 23, 10, 320.0f32),
             ("Radiator", 10, 9, 150.0),
-            ("Turbo", 20, 8, 220.0),
+            ("WaterPump", 11, 8, 120.0),
+            ("OilPump", 12, 8, 120.0),
             ("OilSump", 13, 9, 180.0),
+            ("Turbo", 20, 8, 220.0),
+            ("TurboHosing", 21, 6, 100.0),
+            ("Intercooler", 22, 6, 120.0),
             ("Gearbox", 30, 8, 280.0),
+            ("GearActuator", 31, 7, 140.0),
             ("Clutch", 32, 7, 240.0),
             ("Starter", 33, 8, 220.0),
+            ("Battery", 34, 7, 120.0),
+            ("Hydraulics", 35, 7, 160.0),
+            ("Electrical", 36, 7, 160.0),
+            ("BrakeCircuit", 37, 9, 180.0),
+            ("FrontDiff", 90, 7, 200.0),
+            ("CenterDiff", 91, 7, 200.0),
+            ("RearDiff", 92, 7, 200.0),
             ("DamperLF", 101, 7, 130.0),
             ("DamperRF", 121, 7, 130.0),
             ("DamperLB", 141, 7, 130.0),
             ("DamperRB", 161, 7, 130.0),
+            ("DriveShaftLF", 102, 8, 150.0),
+            ("DriveShaftRF", 122, 8, 150.0),
+            ("DriveShaftLB", 142, 8, 150.0),
+            ("DriveShaftRB", 162, 8, 150.0),
+            ("ControlArmLF", 103, 6, 130.0),
+            ("ControlArmRF", 123, 6, 130.0),
+            ("ControlArmLB", 143, 6, 130.0),
+            ("ControlArmRB", 163, 6, 130.0),
+            ("SteeringRodLF", 104, 6, 120.0),
+            ("SteeringRodRF", 124, 6, 120.0),
+            ("SteeringRodLB", 144, 6, 120.0),
+            ("SteeringRodRB", 164, 6, 120.0),
+            ("BrakeCaliperLF", 108, 7, 120.0),
+            ("BrakeCaliperRF", 128, 7, 120.0),
+            ("BrakeCaliperLB", 148, 7, 120.0),
+            ("BrakeCaliperRB", 168, 7, 120.0),
             ("TopMount_LF", 110, 6, 120.0),
             ("TopMount_RF", 130, 6, 120.0),
             ("TopMount_LR", 150, 6, 120.0),
@@ -398,14 +628,60 @@ impl ServiceParkSession {
             ("FrontBumper", 50, 2, 110.0),
             ("RearBumper", 51, 2, 110.0),
             ("Bonnet", 44, 3, 120.0),
+            ("BonnetLock", 45, 3, 60.0),
             ("RearWing", 52, 4, 120.0),
             ("LeftDoor", 40, 2, 110.0),
+            ("LDoorLock", 41, 2, 50.0),
             ("RightDoor", 42, 2, 110.0),
+            ("RDoorLock", 43, 2, 50.0),
             ("Exhaust", 46, 2, 100.0),
+            ("ExhaustMount", 47, 2, 60.0),
             ("Windshield", 28, 5, 110.0),
             ("Headlights", 53, 3, 90.0),
             ("Bodywork", 29, 3, 210.0),
         ];
+        // When `tree` is present, avoid duplicating shared `+0x3b10` (`TurboHosing`/`Intercooler`)
+        // in fallback if either node was already offered by the tree.
+        let mut add_flat_node = |name: &str, pid: i32, imp: i32, tier: u8, d: f32, time_s: f32| {
+            let nidx = tree_nodes.len();
+            let half = time_s * 0.5;
+            let w = rbr_physics::NREPAIR_SEVERITY_WEIGHTS[usize::from(tier.min(5))];
+            let prio = w.saturating_mul(imp.max(0) as u32);
+            tree_nodes.push(ServiceRepairTreeNode {
+                parent: None,
+                children: Vec::new(),
+                depth: 0,
+                physics_id: pid,
+                part_name: name.to_string(),
+                importance: imp,
+                nominal_unmount_s: half,
+                nominal_mount_s: half,
+                actual_unmount_s: half,
+                actual_mount_s: half,
+                elapsed_s: 0.0,
+                phase: RepairNodePhase::Pending,
+                severity_tier: tier,
+                damage_01: d,
+                priority_score: prio,
+            });
+            order_roots.push(nidx);
+            items.push(ServiceRepairItem {
+                part_name: name.to_string(),
+                physics_id: pid,
+                importance: imp,
+                damage_01: d,
+                severity_tier: tier,
+                severity_label: rbr_physics::part_severity_label(tier),
+                priority_score: prio,
+                depth: 0,
+                phase: RepairNodePhase::Pending,
+                repair_time_s: time_s,
+                selected: true,
+                node_idx: Some(nidx),
+                covered_descendants: Vec::new(),
+            });
+        };
+
         for (name, pid, imp, base_s) in fallback_parts {
             let Some(ch) = VehicleDamageState::repair_channel_for_node(pid, name) else {
                 continue;
@@ -413,70 +689,556 @@ impl ServiceParkSession {
             if covered_channels.contains(&ch) {
                 continue;
             }
-            let d = damage.channel_damage_01(ch);
-            if d.is_finite() && d > 0.01 {
-                let d = d.clamp(0.0, 1.0);
-                let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
-                    [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
-                let crew_idx = mechanic_count
-                    .saturating_sub(1)
-                    .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
-                let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+            if matches!(
+                ch,
+                rbr_physics::RepairChannel::TurboHosing
+                    | rbr_physics::RepairChannel::TurboIntercooler
+            ) && (covered_channels.contains(&rbr_physics::RepairChannel::TurboHosing)
+                || covered_channels.contains(&rbr_physics::RepairChannel::TurboIntercooler))
+            {
+                continue;
+            }
+            let tier = damage.channel_severity_tier(ch);
+            if tier > 0 {
+                let d = damage.channel_damage_01(ch).clamp(0.0, 1.0);
                 covered_channels.push(ch);
-                items.push(ServiceRepairItem {
-                    part_name: name.to_string(),
-                    physics_id: pid,
-                    importance: imp,
-                    damage_01: d,
-                    repair_time_s: base_s * skill_mul * crew_mul,
-                    selected: true,
-                    covered_descendants: Vec::new(),
-                });
+                add_flat_node(name, pid, imp, tier, d, base_s * skill_mul * crew_mul);
             }
         }
-        let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
-            [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
-        let crew_idx = mechanic_count
-            .saturating_sub(1)
-            .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
-        let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
-        let tyre_wear = clean_wear.max_tyre_wear_01();
-        if !tree_has_tyres && tyre_wear > 0.01 {
-            items.push(ServiceRepairItem {
-                part_name: "Tyres".to_string(),
-                physics_id: 900,
-                importance: 7,
-                damage_01: tyre_wear,
-                repair_time_s: 120.0 * skill_mul * crew_mul,
-                selected: true,
-                covered_descendants: Vec::new(),
-            });
+        let max_tyre_tier = (0..4)
+            .map(|c| clean_wear.tyre_severity_tier(c))
+            .max()
+            .unwrap_or(0);
+        if !tree_has_tyres && max_tyre_tier > 0 {
+            let tyre_wear = clean_wear.max_tyre_wear_01();
+            add_flat_node(
+                "Tyres",
+                900,
+                7,
+                max_tyre_tier,
+                tyre_wear,
+                120.0 * skill_mul * crew_mul,
+            );
         }
         let brake_wear = clean_wear.max_brake_wear_01();
         if !tree_has_brakes && brake_wear > 0.01 {
-            items.push(ServiceRepairItem {
-                part_name: "Brakes".to_string(),
-                physics_id: 901,
-                importance: 6,
-                damage_01: brake_wear,
-                repair_time_s: 150.0 * skill_mul * crew_mul,
-                selected: true,
-                covered_descendants: Vec::new(),
-            });
+            let b_tier = rbr_physics::ngp_classify_5tier(brake_wear).max(1);
+            add_flat_node(
+                "Brakes",
+                901,
+                6,
+                b_tier,
+                brake_wear,
+                150.0 * skill_mul * crew_mul,
+            );
         }
         items.sort_by(|a, b| {
-            b.importance
-                .cmp(&a.importance)
+            b.priority_score
+                .cmp(&a.priority_score)
+                .then_with(|| b.importance.cmp(&a.importance))
                 .then_with(|| b.damage_01.total_cmp(&a.damage_01))
         });
+        let allowed_s = (u64::from(allowed_minutes) * 60) as f32;
         Self {
             rally_name,
             completed_stage_index,
             allowed_minutes,
             skill_tier,
             mechanic_count,
+            overtime_rule: ServiceOvertimeRule::NgpFloor,
             items,
+            tree_nodes,
+            order_roots,
+            remaining_s: allowed_s,
+            time_scale: 1.0,
+            repair_in_progress: false,
+            post_complete_delay_s: 0.0,
+            live_clock_used: false,
         }
+    }
+
+    fn subtree_nominal_time_s_static(nodes: &[ServiceRepairTreeNode], root_idx: usize) -> f32 {
+        let mut total = 0.0f32;
+        let mut stack = vec![root_idx];
+        while let Some(idx) = stack.pop() {
+            if let Some(n) = nodes.get(idx) {
+                let u = if n.nominal_unmount_s.is_finite() {
+                    n.nominal_unmount_s.max(0.0)
+                } else {
+                    0.0
+                };
+                let m = if n.nominal_mount_s.is_finite() {
+                    n.nominal_mount_s.max(0.0)
+                } else {
+                    0.0
+                };
+                let next = total + u + m;
+                total = if next.is_finite() { next } else { f32::MAX };
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        total
+    }
+
+    /// Returns `true` if `node_idx` or any of its ancestors is directly in `order_roots`
+    /// (`rbr_sse_non4gb:0x005b09e0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b09e0
+    #[must_use]
+    pub fn is_node_covered_by_order(&self, node_idx: usize) -> bool {
+        let mut cur = Some(node_idx);
+        while let Some(i) = cur {
+            if self.order_roots.contains(&i) {
+                return true;
+            }
+            cur = self.tree_nodes.get(i).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    /// Hierarchical `CRepairManager::AddOrderAndPruneChildren` (`rbr_sse_non4gb:0x005b13d0`):
+    /// appends `node_idx` to `order_roots` if not already covered, then removes any existing order
+    /// that is a descendant of `node_idx`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b13d0, rbr_sse_non4gb:0x005b18c0
+    pub fn add_order_and_prune(&mut self, node_idx: usize) {
+        if self.repair_in_progress
+            || node_idx >= self.tree_nodes.len()
+            || self.is_node_covered_by_order(node_idx)
+        {
+            return;
+        }
+        self.order_roots.push(node_idx);
+        let nodes = &self.tree_nodes;
+        self.order_roots.retain(|&other| {
+            if other == node_idx {
+                return true;
+            }
+            let mut cur = nodes.get(other).and_then(|n| n.parent);
+            while let Some(p) = cur {
+                if p == node_idx {
+                    return false;
+                }
+                cur = nodes.get(p).and_then(|n| n.parent);
+            }
+            true
+        });
+        self.sync_items_from_order_roots();
+    }
+
+    /// Helper `0x005b1460`: recursively enqueues the topmost damaged descendants of `node_idx`.
+    fn add_topmost_damaged_in_subtree(&mut self, node_idx: usize) {
+        let Some(node) = self.tree_nodes.get(node_idx) else {
+            return;
+        };
+        if node.severity_tier > 0 {
+            self.add_order_and_prune(node_idx);
+        } else {
+            let children = node.children.clone();
+            for ch in children {
+                self.add_topmost_damaged_in_subtree(ch);
+            }
+        }
+    }
+
+    /// Hierarchical `CRepairManager::RemoveOrSplitParentOrder` (`rbr_sse_non4gb:0x005b1900` +
+    /// `0x005b1460`): finds the covering top-level order for `node_idx`, removes it from
+    /// `order_roots`, and re-inserts its topmost damaged descendants individually.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b1900, rbr_sse_non4gb:0x005b1460, rbr_sse_non4gb:0x005b1ae0
+    pub fn remove_or_split_order(&mut self, node_idx: usize) {
+        if self.repair_in_progress || !self.is_node_covered_by_order(node_idx) {
+            return;
+        }
+        let mut cur = Some(node_idx);
+        while let Some(i) = cur {
+            if let Some(pos) = self.order_roots.iter().position(|&r| r == i) {
+                self.order_roots.remove(pos);
+                let children = self.tree_nodes[i].children.clone();
+                for ch in children {
+                    self.add_topmost_damaged_in_subtree(ch);
+                }
+                self.sync_items_from_order_roots();
+                return;
+            }
+            cur = self.tree_nodes.get(i).and_then(|n| n.parent);
+        }
+    }
+
+    /// Dynamic live estimate for one node (`rbr_sse_non4gb:0x005b01b0`, `0x005b0200`):
+    /// linearly interpolates from nominal toward randomized actual duration during active phases.
+    #[must_use]
+    pub fn dynamic_single_node_estimate_s(&self, node_idx: usize) -> f32 {
+        let Some(n) = self.tree_nodes.get(node_idx) else {
+            return 0.0;
+        };
+        let interp = |nom: f32, act: f32, elapsed: f32| -> f32 {
+            let nom = if nom.is_finite() { nom.max(0.0) } else { 0.0 };
+            let act = if act.is_finite() { act.max(0.0) } else { 0.0 };
+            if act <= 1e-6 {
+                act
+            } else {
+                let p = (elapsed / act).clamp(0.0, 1.0);
+                (nom + (act - nom) * p).max(0.0)
+            }
+        };
+        let u = match n.phase {
+            RepairNodePhase::Pending => n.nominal_unmount_s.max(0.0),
+            RepairNodePhase::Unmounting => {
+                interp(n.nominal_unmount_s, n.actual_unmount_s, n.elapsed_s)
+            }
+            RepairNodePhase::Mounting | RepairNodePhase::Done => n.actual_unmount_s.max(0.0),
+        };
+        let m = match n.phase {
+            RepairNodePhase::Pending | RepairNodePhase::Unmounting => n.nominal_mount_s.max(0.0),
+            RepairNodePhase::Mounting => interp(n.nominal_mount_s, n.actual_mount_s, n.elapsed_s),
+            RepairNodePhase::Done => n.actual_mount_s.max(0.0),
+        };
+        let sum = u + m;
+        if sum.is_finite() { sum } else { f32::MAX }
+    }
+
+    /// Recursive dynamic live estimate across a subtree (`rbr_sse_non4gb:0x005b0a50`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0a50
+    #[must_use]
+    pub fn dynamic_subtree_estimate_s(&self, root_idx: usize) -> f32 {
+        let mut total = 0.0f32;
+        let mut stack = vec![root_idx];
+        while let Some(i) = stack.pop() {
+            let next = total + self.dynamic_single_node_estimate_s(i);
+            total = if next.is_finite() { next } else { f32::MAX };
+            if let Some(n) = self.tree_nodes.get(i) {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        total
+    }
+
+    /// Total dynamic live estimate across all active `order_roots` (`rbr_sse_non4gb:0x005b14f0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b14f0
+    #[must_use]
+    pub fn dynamic_estimated_time_s(&self) -> f32 {
+        self.order_roots.iter().copied().fold(0.0f32, |acc, r| {
+            let next = acc + self.dynamic_subtree_estimate_s(r);
+            if next.is_finite() { next } else { f32::MAX }
+        })
+    }
+
+    /// Retail Manager's / Mechanic's Advice (`SP_MANADV`, `rbr_sse_non4gb:0x005b19c0` + `0x005b0320`
+    /// + NGP-fixed `qsort` comparator `0x005b0c90` / `ngp_dll:0x100f3e86`):
+    /// 1. Collects all damaged nodes (`severity_tier > 0`) sorted ascending by
+    ///    `priority_score = NREPAIR_SEVERITY_WEIGHTS[tier] * importance`.
+    /// 2. Enqueues all damaged nodes via hierarchical [`Self::add_order_and_prune`].
+    /// 3. Iteratively drops direct top-level orders with `priority_score < 80` via
+    ///    [`Self::remove_or_split_order`] until `dynamic_estimated_time_s() <= remaining_s`
+    ///    (or only `priority_score >= 80` parts remain — critical parts are never dropped!).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b19c0, rbr_sse_non4gb:0x005b0320, rbr_sse_non4gb:0x005b0c90, ngp_dll:0x100f3e86
+    pub fn apply_mechanics_advice(&mut self) -> usize {
+        if self.repair_in_progress || self.tree_nodes.is_empty() {
+            return self.order_roots.len();
+        }
+        self.order_roots.clear();
+        let mut damaged: Vec<usize> = (0..self.tree_nodes.len())
+            .filter(|&i| self.tree_nodes[i].severity_tier > 0)
+            .collect();
+        damaged.sort_by(|&a, &b| {
+            self.tree_nodes[a]
+                .priority_score
+                .cmp(&self.tree_nodes[b].priority_score)
+                .then_with(|| a.cmp(&b))
+        });
+        for &idx in &damaged {
+            self.add_order_and_prune(idx);
+        }
+        let budget_s = self.remaining_s.max(0.0);
+        loop {
+            let mut removed_any = false;
+            for &idx in &damaged {
+                if self.dynamic_estimated_time_s() <= budget_s {
+                    self.sync_items_from_order_roots();
+                    return self.order_roots.len();
+                }
+                if self.order_roots.contains(&idx) && self.tree_nodes[idx].priority_score < 80 {
+                    self.remove_or_split_order(idx);
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                break;
+            }
+        }
+        self.sync_items_from_order_roots();
+        self.order_roots.len()
+    }
+
+    fn sync_items_from_order_roots(&mut self) {
+        // Mark existing items selected iff their node is covered by `order_roots`.
+        for item in &mut self.items {
+            if let Some(nidx) = item.node_idx {
+                item.selected = self.order_roots.contains(&nidx);
+                if let Some(n) = self.tree_nodes.get(nidx) {
+                    item.phase = n.phase;
+                }
+            }
+        }
+        // Append any newly exposed split-child order roots that were not previously in `items`.
+        for &ridx in &self.order_roots {
+            if self.items.iter().any(|it| it.node_idx == Some(ridx)) {
+                continue;
+            }
+            let Some(n) = self.tree_nodes.get(ridx) else {
+                continue;
+            };
+            let mut covered_descendants = Vec::new();
+            let mut stack = n.children.clone();
+            while let Some(cidx) = stack.pop() {
+                if let Some(cn) = self.tree_nodes.get(cidx) {
+                    covered_descendants.push((cn.physics_id, cn.part_name.clone()));
+                    stack.extend(cn.children.iter().copied());
+                }
+            }
+            self.items.push(ServiceRepairItem {
+                part_name: n.part_name.clone(),
+                physics_id: n.physics_id,
+                importance: n.importance,
+                damage_01: n.damage_01,
+                severity_tier: n.severity_tier,
+                severity_label: rbr_physics::part_severity_label(n.severity_tier),
+                priority_score: n.priority_score,
+                depth: n.depth,
+                phase: n.phase,
+                repair_time_s: Self::subtree_nominal_time_s_static(&self.tree_nodes, ridx),
+                selected: true,
+                node_idx: Some(ridx),
+                covered_descendants,
+            });
+        }
+    }
+
+    fn sync_order_roots_from_items(&mut self) {
+        self.order_roots.clear();
+        for item in &self.items {
+            if item.selected
+                && let Some(nidx) = item.node_idx
+                && nidx < self.tree_nodes.len()
+                && !self.order_roots.contains(&nidx)
+            {
+                self.order_roots.push(nidx);
+            }
+        }
+    }
+
+    /// Starts live repair execution (`rbr_sse_non4gb:0x005afe30` + `0x005c5a7b`:
+    /// `repair_in_progress = true`, `time_scale = 30.0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005afe30, rbr_sse_non4gb:0x005c5a7b
+    pub fn start_repairs(&mut self) {
+        if self.repair_in_progress {
+            return;
+        }
+        self.sync_order_roots_from_items();
+        self.repair_in_progress = true;
+        self.time_scale = 30.0;
+        self.live_clock_used = true;
+        self.post_complete_delay_s = 0.0;
+    }
+
+    fn is_subtree_done(&self, root_idx: usize) -> bool {
+        let mut stack = vec![root_idx];
+        while let Some(i) = stack.pop() {
+            if let Some(n) = self.tree_nodes.get(i) {
+                if n.phase != RepairNodePhase::Done {
+                    return false;
+                }
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when `repair_in_progress` is active and every ordered subtree has reached
+    /// [`RepairNodePhase::Done`] (`rbr_sse_non4gb:0x005b1360`, `0x005b0970`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b1360, rbr_sse_non4gb:0x005b0970
+    #[must_use]
+    pub fn all_orders_done(&self) -> bool {
+        self.repair_in_progress && self.order_roots.iter().all(|&r| self.is_subtree_done(r))
+    }
+
+    /// Advances one node's unmount/mount timer (`rbr_sse_non4gb:0x005afbd0`), returning leftover `dt`.
+    fn advance_node_timer(elapsed: &mut f32, target: f32, dt: f32) -> (f32, bool) {
+        let target = if target.is_finite() { target.max(0.0) } else { 0.0 };
+        let rem_needed = (target - *elapsed).max(0.0);
+        if dt >= rem_needed {
+            *elapsed = target;
+            (dt - rem_needed, true)
+        } else {
+            *elapsed += dt;
+            (0.0, false)
+        }
+    }
+
+    /// Phase 1 POST-ORDER unmount (`rbr_sse_non4gb:0x005b06f0`): children unmount before parent.
+    fn advance_unmount_postorder(&mut self, node_idx: usize, mut dt: f32) -> (f32, bool) {
+        if dt <= 0.0 {
+            let phase = self.tree_nodes[node_idx].phase;
+            return (0.0, matches!(phase, RepairNodePhase::Mounting | RepairNodePhase::Done));
+        }
+        let children = self.tree_nodes[node_idx].children.clone();
+        for ch in children {
+            let (left, ch_done) = self.advance_unmount_postorder(ch, dt);
+            dt = left;
+            if !ch_done {
+                return (0.0, false);
+            }
+        }
+        let n = &mut self.tree_nodes[node_idx];
+        match n.phase {
+            RepairNodePhase::Mounting | RepairNodePhase::Done => (dt, true),
+            RepairNodePhase::Pending => {
+                n.phase = RepairNodePhase::Unmounting;
+                n.elapsed_s = 0.0;
+                let (left, done) = Self::advance_node_timer(&mut n.elapsed_s, n.actual_unmount_s, dt);
+                if done {
+                    n.phase = RepairNodePhase::Mounting;
+                    n.elapsed_s = 0.0;
+                    (left, true)
+                } else {
+                    (0.0, false)
+                }
+            }
+            RepairNodePhase::Unmounting => {
+                let (left, done) = Self::advance_node_timer(&mut n.elapsed_s, n.actual_unmount_s, dt);
+                if done {
+                    n.phase = RepairNodePhase::Mounting;
+                    n.elapsed_s = 0.0;
+                    (left, true)
+                } else {
+                    (0.0, false)
+                }
+            }
+        }
+    }
+
+    /// Phase 2 PRE-ORDER mount/repair (`rbr_sse_non4gb:0x005b0820`): parent mounts before children.
+    fn advance_mount_preorder(&mut self, node_idx: usize, mut dt: f32) -> (f32, bool) {
+        if dt <= 0.0 {
+            return (0.0, self.tree_nodes[node_idx].phase == RepairNodePhase::Done);
+        }
+        let n = &mut self.tree_nodes[node_idx];
+        match n.phase {
+            RepairNodePhase::Done => {}
+            RepairNodePhase::Mounting => {
+                let (left, done) = Self::advance_node_timer(&mut n.elapsed_s, n.actual_mount_s, dt);
+                if done {
+                    n.phase = RepairNodePhase::Done;
+                    n.elapsed_s = 0.0;
+                    dt = left;
+                } else {
+                    return (0.0, false);
+                }
+            }
+            RepairNodePhase::Pending | RepairNodePhase::Unmounting => return (0.0, false),
+        }
+        let children = self.tree_nodes[node_idx].children.clone();
+        for ch in children {
+            let (left, ch_done) = self.advance_mount_preorder(ch, dt);
+            dt = left;
+            if !ch_done {
+                return (0.0, false);
+            }
+        }
+        (dt, true)
+    }
+
+    /// Advances the Service Park live clock & repair queue by wall-clock `dt_s`
+    /// (`rbr_sse_non4gb:0x005b1640`, `0x005b12b0`, `0x005b06f0`, `0x005b0820`, `0x005afbd0`).
+    ///
+    /// Returns `true` once all live repairs have finished AND the retail `1.0 s` post-complete
+    /// hold (`0x005c5600`) has elapsed.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b1640, rbr_sse_non4gb:0x005b12b0, rbr_sse_non4gb:0x005b06f0,
+    /// rbr_sse_non4gb:0x005b0820, rbr_sse_non4gb:0x005afbd0, rbr_sse_non4gb:0x005c5600
+    pub fn tick(&mut self, dt_s: f32) -> bool {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return false;
+        }
+        self.live_clock_used = true;
+        if self.all_orders_done() {
+            self.post_complete_delay_s += dt_s;
+            return self.post_complete_delay_s >= 1.0;
+        }
+        let scaled_dt = self.time_scale * dt_s;
+        self.remaining_s -= scaled_dt;
+        if self.repair_in_progress {
+            let mut rem_dt = scaled_dt;
+            let roots = self.order_roots.clone();
+            for ridx in roots {
+                if rem_dt <= 0.0 {
+                    break;
+                }
+                let (after_u, unmounted) = self.advance_unmount_postorder(ridx, rem_dt);
+                if !unmounted {
+                    break;
+                }
+                let (after_m, mounted) = self.advance_mount_preorder(ridx, after_u);
+                rem_dt = after_m;
+                if !mounted {
+                    break;
+                }
+            }
+            for item in &mut self.items {
+                if let Some(nidx) = item.node_idx
+                    && let Some(n) = self.tree_nodes.get(nidx)
+                {
+                    item.phase = n.phase;
+                }
+            }
+        }
+        false
+    }
+
+    /// Fast-forwards all remaining live repair orders immediately (`rbr_sse_non4gb:0x005c5920` ->
+    /// `0x005b11c0` -> `0x005b0620`), deducting exact remaining actual unmount+mount time from
+    /// `remaining_s` and marking every ordered node [`RepairNodePhase::Done`].
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c5920, rbr_sse_non4gb:0x005b11c0, rbr_sse_non4gb:0x005b0620
+    pub fn fast_forward(&mut self) -> f32 {
+        if !self.repair_in_progress {
+            self.start_repairs();
+        }
+        let mut deducted = 0.0f32;
+        let mut stack = self.order_roots.clone();
+        while let Some(idx) = stack.pop() {
+            if let Some(n) = self.tree_nodes.get_mut(idx) {
+                let rem = match n.phase {
+                    RepairNodePhase::Pending => n.actual_unmount_s.max(0.0) + n.actual_mount_s.max(0.0),
+                    RepairNodePhase::Unmounting => {
+                        (n.actual_unmount_s.max(0.0) - n.elapsed_s).max(0.0)
+                            + n.actual_mount_s.max(0.0)
+                    }
+                    RepairNodePhase::Mounting => (n.actual_mount_s.max(0.0) - n.elapsed_s).max(0.0),
+                    RepairNodePhase::Done => 0.0,
+                };
+                if rem.is_finite() {
+                    deducted += rem;
+                }
+                n.phase = RepairNodePhase::Done;
+                n.elapsed_s = 0.0;
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        self.remaining_s -= deducted;
+        self.live_clock_used = true;
+        for item in &mut self.items {
+            if item.selected {
+                item.phase = RepairNodePhase::Done;
+            }
+        }
+        deducted
     }
 
     /// Total repair duration in seconds for all currently checked items.
@@ -504,7 +1266,15 @@ impl ServiceParkSession {
     /// Overtime duration beyond allowed service window (0 if within limit).
     #[must_use]
     pub fn overtime_seconds(&self) -> f32 {
-        let diff = self.selected_repair_time_s() - self.allowed_seconds();
+        let diff = if self.live_clock_used {
+            if self.repair_in_progress {
+                -self.remaining_s
+            } else {
+                self.selected_repair_time_s() - self.remaining_s
+            }
+        } else {
+            self.selected_repair_time_s() - self.allowed_seconds()
+        };
         if diff.is_finite() && diff > 0.0 {
             diff
         } else {
@@ -512,24 +1282,39 @@ impl ServiceParkSession {
         }
     }
 
-    /// Authentic RBR overtime penalty in seconds (`10 s` per started minute over allowed window,
-    /// `RBR!0x005cf330`; formatted in UI as `MSG_REPAIR_PEN` by `0x0058d790`).
+    /// Service Park overtime penalty in seconds (`10 s` per minute over allowed window) under
+    /// [`Self::overtime_rule`] (default [`ServiceOvertimeRule::NgpFloor`] `ngp_dll:0x100e5780`;
+    /// optional [`ServiceOvertimeRule::VanillaCeil`] `rbr_sse_non4gb:0x005cf330`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x005cf330
+    /// Provenance: ngp_dll:0x100e5780, rbr_sse_non4gb:0x005cf330
     #[must_use]
     pub fn overtime_penalty_s(&self) -> f32 {
-        let over = self.overtime_seconds();
-        if !over.is_finite() || over <= 0.0 {
-            0.0
-        } else {
-            let pen = (over / 60.0).ceil() * SERVICE_OVERTIME_PENALTY_PER_MIN_S;
-            if pen.is_finite() { pen } else { f32::MAX }
-        }
+        self.overtime_rule.compute_penalty_s(self.overtime_seconds())
     }
 
-    /// Toggles repair checkbox at `index`.
+    /// Toggles repair checkbox at `index` (hierarchical split/prune when backed by `tree_nodes`,
+    /// `0x005c59c5`).
     pub fn toggle_item(&mut self, index: usize) {
-        if let Some(item) = self.items.get_mut(index) {
+        if self.repair_in_progress {
+            return;
+        }
+        let Some((was_selected, node_idx)) = self
+            .items
+            .get(index)
+            .map(|it| (it.selected, it.node_idx))
+        else {
+            return;
+        };
+        if let Some(nidx) = node_idx
+            && nidx < self.tree_nodes.len()
+        {
+            if was_selected {
+                self.remove_or_split_order(nidx);
+            } else {
+                self.add_order_and_prune(nidx);
+            }
+            self.sync_items_from_order_roots();
+        } else if let Some(item) = self.items.get_mut(index) {
             item.selected = !item.selected;
         }
     }
@@ -2594,7 +3379,7 @@ mod tests {
     #[test]
     fn service_park_repairs_starter_rims_topmount_rf_by_pid_and_per_corner_tyre_brake_wear() {
         // Synthetic repair.ini reproducing shipped retail quirks:
-        // - `battery` (`34`) and `starter` (`33`) for `RepairChannel::Starter` (billed once)
+        // - `battery` (`34`, CBatteryDamage) and `starter` (`33`, CStarterDamage) as distinct retail channels
         // - `wheel_RF` (`115 -> 125`) and `tyre_RF` (`116 -> 126`) with `0.0/0.0` durations (`-> 75 s`)
         // - `TopMountLF` typo name on `pid=130` (RF!) resolved authoritatively by `physics_id`
         // - `brakepadLF` (`109`) & `brakepadRF` (`129`) per-corner brake pad items
@@ -2616,7 +3401,8 @@ mod tests {
             starter_health: 0.35,
             ..VehicleDamageState::default()
         };
-        dmg.rim_quadrant_damage[1][2] = 0.60; // RF bent rim
+        // NGP `0x1005fc10` averages all 8 rim floats (4 radial + 4 axial); mean = 4*0.60/8 = 0.30 -> tier 1!
+        dmg.rim_quadrant_damage[1] = [0.60; 4]; // RF bent rim
         dmg.top_mount_damage[1] = 0.55; // RF top mount (despite typo name `TopMountLF` on pid 130!)
 
         let mut wear = StageWearState::default();
@@ -2808,5 +3594,148 @@ mod tests {
             mistake_count >= 15,
             "M10: retail direct mistake_table wet lookup across 60 drivers should yield >=15 mistakes, got {mistake_count}"
         );
+    }
+
+    #[test]
+    fn bundle2_service_park_ngp_floor_vs_vanilla_ceil_boundaries() {
+        let cases = [
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            (1.0, 0.0, 10.0),
+            (59.9, 0.0, 10.0),
+            (60.0, 10.0, 10.0),
+            (60.1, 10.0, 20.0),
+            (120.0, 20.0, 20.0),
+            (120.1, 20.0, 30.0),
+        ];
+        for (overtime_s, expected_ngp, expected_vanilla) in cases {
+            assert_eq!(
+                ServiceOvertimeRule::NgpFloor.compute_penalty_s(overtime_s),
+                expected_ngp,
+                "NGP floor (`0x100e5780`) mismatch at overtime={overtime_s}s"
+            );
+            assert_eq!(
+                ServiceOvertimeRule::VanillaCeil.compute_penalty_s(overtime_s),
+                expected_vanilla,
+                "Vanilla ceil (`0x005cf330`) mismatch at overtime={overtime_s}s"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle2_service_park_order_pruning_manadv_and_live_30x_progression() {
+        let tree_src = br#"
+        2
+        {
+            -1
+            5
+            root_engine
+            60.0
+            0.0
+            0.0
+            60.0
+            0.0
+            0.0
+            {
+                10
+                9
+                radiator
+                100.0
+                0.0
+                0.0
+                100.0
+                0.0
+                0.0
+            }
+            {
+                20
+                8
+                turbo
+                80.0
+                0.0
+                0.0
+                80.0
+                0.0
+                0.0
+            }
+        }
+        {
+            29
+            2
+            bodywork
+            40.0
+            0.0
+            0.0
+            40.0
+            0.0
+            0.0
+        }
+        "#;
+        let tree = rbr_formats::season::RepairPartTree::parse_bytes(tree_src).unwrap();
+        let mut dmg = VehicleDamageState::default();
+        dmg.radiator_damage = 0.30; // tier 4 -> priority = 10 * 9 = 90 (>= 80, kept by SP_MANADV)
+        dmg.turbo_damage = 0.50; // tier 3 -> priority = 6 * 8 = 48 (< 80, dropped by SP_MANADV)
+        dmg.deform_zones = [0.60; 64]; // tier 3 -> priority = 6 * 2 = 12 (< 80, dropped by SP_MANADV)
+
+        let mut sp = ServiceParkSession::from_damage_and_wear(
+            "Service Park Live".into(),
+            1,
+            Some(&tree),
+            &dmg,
+            &StageWearState::default(),
+            5, // 300 s allowed
+            2, // `1.50x` skill (`REPAIR_SKILL_MULTIPLIERS[2]`)
+            1, // NGP `crew-1=0 -> 0.525x`; total mult = `0.7875`
+        );
+        // `SP_MANADV` (`0x005b19c0` + `0x005b0320` + NGP-fixed `0x005b0c90`):
+        // Radiator = `200 * 0.7875 = 157.5 s`, turbo = `160 * 0.7875 = 126.0 s`, bodywork = `63.0 s`.
+        // With 180 s budget, `turbo` (P48) and `bodywork` (P12) are dropped while `radiator` (P90 >= 80) stays!
+        sp.allowed_minutes = 3; // 180 s budget
+        sp.remaining_s = 180.0;
+        let kept = sp.apply_mechanics_advice();
+        assert_eq!(kept, 1, "SP_MANADV must drop low-priority (<80) parts exceeding budget");
+        let rad_item = sp.items.iter().find(|it| it.part_name == "radiator").unwrap();
+        let turbo_item = sp.items.iter().find(|it| it.part_name == "turbo").unwrap();
+        let body_item = sp.items.iter().find(|it| it.part_name == "bodywork").unwrap();
+        assert!(rad_item.selected);
+        assert_eq!(rad_item.priority_score, 90);
+        assert!(!turbo_item.selected);
+        assert_eq!(turbo_item.priority_score, 48);
+        assert!(!body_item.selected);
+        assert_eq!(body_item.priority_score, 12);
+
+        // Order pruning (`0x005b13d0`) + split-on-deselect (`0x005b1900`):
+        // 1st `remove_or_split_order(turbo)` splits parent `root_engine` into `[radiator, turbo]`;
+        // 2nd `remove_or_split_order(turbo)` removes leaf `turbo`, leaving `[radiator]`.
+        let root_idx = sp.tree_nodes.iter().position(|n| n.part_name == "root_engine").unwrap();
+        let rad_idx = sp.tree_nodes.iter().position(|n| n.part_name == "radiator").unwrap();
+        let turbo_idx = sp.tree_nodes.iter().position(|n| n.part_name == "turbo").unwrap();
+        sp.add_order_and_prune(root_idx);
+        assert!(sp.order_roots.contains(&root_idx));
+        assert!(!sp.order_roots.contains(&rad_idx), "parent order must prune covered child");
+        sp.remove_or_split_order(turbo_idx);
+        assert!(!sp.order_roots.contains(&root_idx), "1st remove splits covering parent order");
+        assert!(sp.order_roots.contains(&rad_idx) && sp.order_roots.contains(&turbo_idx));
+        sp.remove_or_split_order(turbo_idx);
+        assert!(!sp.order_roots.contains(&turbo_idx), "2nd remove deselects leaf turbo");
+        assert!(sp.order_roots.contains(&rad_idx));
+
+        // Live 30x progression (`0x005afe30` + `0x005b1640` + `0x005b06f0`/`0x005b0820`):
+        // Radiator actual unmount = 78.75 s, actual mount = 78.75 s (total 157.5 s).
+        sp.start_repairs();
+        assert!(sp.repair_in_progress);
+        assert_eq!(sp.time_scale, 30.0);
+        // Step 1.0 real s (= 30.0 service s < 78.75 s): Unmounting!
+        assert!(!sp.tick(1.0));
+        assert_eq!(sp.tree_nodes[rad_idx].phase, RepairNodePhase::Unmounting);
+        assert!((sp.remaining_s - 150.0).abs() < 1e-3);
+        // Step 2.0 more real s (= 60.0 service s, total 90.0 s > 78.75 s): Mounting!
+        assert!(!sp.tick(2.0));
+        assert_eq!(sp.tree_nodes[rad_idx].phase, RepairNodePhase::Mounting);
+        // Fast-forward (`0x005c5920` + `0x005b11c0`) finishes remaining `157.5 - 90.0 = 67.5 s` -> Done!
+        let rem_ff = sp.fast_forward();
+        assert!((rem_ff - 67.5).abs() < 1e-2);
+        assert_eq!(sp.tree_nodes[rad_idx].phase, RepairNodePhase::Done);
+        assert!(sp.all_orders_done());
+        assert_eq!(sp.overtime_penalty_s(), 0.0, "157.5 s <= 180 s allowed -> zero overtime");
     }
 }

@@ -57,14 +57,16 @@ pub use damage_graph::{
 pub use drivetrain::{
     COOLANT_BOIL_TEMP_K, COOLANT_CP_J_KG_K, COOLANT_LATENT_HEAT_J_KG, ClutchBiteMode,
     DrivetrainOutput, DrivetrainStepInput, ENGINE_BLOCK_CP_J_KG_K, GAS_R_AIR, GasChamber,
-    NGP_REF_AIR_DENSITY, PowertrainState, PowertrainStepInput, RepairChannel, VehicleDamageState,
-    advance_crank_angle, apply_gear_crunch_wear, compute_gear_grind_pitch, coolant_boiloff,
-    coolant_fluid_mix, engine_throttle_opening, eval_compressor_map, eval_lut16, eval_turbine_map,
+    NGP_REF_AIR_DENSITY, NREPAIR_SEVERITY_WEIGHTS, PowertrainState, PowertrainStepInput,
+    RepairChannel, VehicleDamageState, advance_crank_angle, apply_gear_crunch_wear,
+    compute_gear_grind_pitch, coolant_boiloff, coolant_fluid_mix, engine_throttle_opening,
+    eval_compressor_map, eval_lut16, eval_nrepair_threshold_table, eval_turbine_map,
     eval_uniform_lut, evaluate_als_afterburn_factor, evaluate_brake_temp_cof,
     evaluate_engine_torque, evaluate_engine_torque_full, evaluate_engine_torque_ngp,
     evaluate_rev_limiter_cylinder_mask, fast_pow_1_5, fast_pow_5_7, fast_pow_quarter,
-    gas_enthalpy_proxy, isa_atmosphere, step_brakes_and_thermal, step_cylinder_gasket_wear,
-    step_drivetrain, step_powertrain, step_thermostat_circulation, turbo_map_speed_bracket,
+    gas_enthalpy_proxy, isa_atmosphere, ngp_classify_5tier, part_severity_bstrings_key,
+    part_severity_label, step_brakes_and_thermal, step_cylinder_gasket_wear, step_drivetrain,
+    step_powertrain, step_thermostat_circulation, turbo_map_speed_bracket,
 };
 pub use surface::{
     StageSurface, SurfaceDatabase, SurfaceMaterial, SurfaceType, TyreCompound, WheelTyreOverride,

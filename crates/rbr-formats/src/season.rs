@@ -1634,6 +1634,87 @@ impl RepairPartNode {
         if scaled.is_finite() { scaled } else { f32::MAX }
     }
 
+    /// Returns scaled nominal `(unmount_s, mount_s)` for this node using RBR/NGP's exact
+    /// mechanic skill (`0..=4`) and crew-size (`1..=6`, `NGP!0x100f3f4c` `crew - 1`) tables
+    /// (`rbr_sse_non4gb:0x005b0dc0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0dc0, ngp_dll:0x100f3f4c
+    #[must_use]
+    pub fn scaled_nominal_unmount_mount_s(
+        &self,
+        skill_tier: usize,
+        mechanic_count: usize,
+    ) -> (f32, f32) {
+        let skill_mul = REPAIR_SKILL_MULTIPLIERS[skill_tier.min(REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+        let mult = skill_mul * crew_mul;
+        let u = if self.unmount_time_s.is_finite() {
+            (self.unmount_time_s.max(0.0) * mult).max(0.0)
+        } else {
+            0.0
+        };
+        let m = if self.mount_time_s.is_finite() {
+            (self.mount_time_s.max(0.0) * mult).max(0.0)
+        } else {
+            0.0
+        };
+        (
+            if u.is_finite() { u } else { f32::MAX },
+            if m.is_finite() { m } else { f32::MAX },
+        )
+    }
+
+    /// Samples randomized actual `(unmount_s, mount_s)` per `rbr_sse_non4gb:0x005b0dc0`:
+    /// `r = (rand_u15 / 32767.0) * 2.0`, `actual = if r <= 1.0 { nom - r * min_var } else { nom + (r - 1.0) * max_var }`,
+    /// then multiplies by `skill_mul * crew_mul`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0dc0, ngp_dll:0x100f3f4c
+    #[must_use]
+    pub fn sample_actual_durations_s(
+        &self,
+        skill_tier: usize,
+        mechanic_count: usize,
+        rand_u15_unmount: u16,
+        rand_u15_mount: u16,
+    ) -> (f32, f32) {
+        let skill_mul = REPAIR_SKILL_MULTIPLIERS[skill_tier.min(REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+        let mult = skill_mul * crew_mul;
+        let sample_one = |nom: f32, min_v: f32, max_v: f32, raw_u15: u16| -> f32 {
+            let nom = if nom.is_finite() { nom.max(0.0) } else { 0.0 };
+            let min_v = if min_v.is_finite() { min_v.max(0.0) } else { 0.0 };
+            let max_v = if max_v.is_finite() { max_v.max(0.0) } else { 0.0 };
+            let r = (f32::from(raw_u15 & 0x7fff) / 32_767.0) * 2.0;
+            let varied = if r <= 1.0 {
+                (nom - r * min_v).max(0.0)
+            } else {
+                nom + (r - 1.0) * max_v
+            };
+            let scaled = varied * mult;
+            if scaled.is_finite() { scaled.max(0.0) } else { f32::MAX }
+        };
+        (
+            sample_one(
+                self.unmount_time_s,
+                self.unmount_min_var_s,
+                self.unmount_max_var_s,
+                rand_u15_unmount,
+            ),
+            sample_one(
+                self.mount_time_s,
+                self.mount_min_var_s,
+                self.mount_max_var_s,
+                rand_u15_mount,
+            ),
+        )
+    }
+
     /// Flattens this node and all descendants iteratively into `out` in pre-order.
     pub fn flatten_into<'a>(&'a self, out: &mut Vec<&'a RepairPartNode>) {
         let mut stack: Vec<&'a RepairPartNode> = vec![self];
@@ -2051,5 +2132,23 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         assert!((t_lb.mount_time_s - 20.0).abs() < 1e-5);
         assert!((t_lb.base_repair_time_s() - 20.0).abs() < 1e-5);
         assert!((t_rb.base_repair_time_s() - 30.0).abs() < 1e-5);
+
+        // Retail `0x005b0dc0` scaled nominal + variance sampling (`r = (u15 / 32767) * 2.0`).
+        let mut node = t_rb.clone();
+        node.unmount_time_s = 100.0;
+        node.unmount_max_var_s = 20.0;
+        node.unmount_min_var_s = 10.0;
+        node.mount_time_s = 200.0;
+        node.mount_max_var_s = 40.0;
+        node.mount_min_var_s = 30.0;
+        // skill=2 (`1.50`), crew=4 (NGP index `3` -> `0.225`), mult = `0.3375`.
+        let mult = 1.50 * 0.225;
+        let (nom_u, nom_m) = node.scaled_nominal_unmount_mount_s(2, 4);
+        assert!((nom_u - 100.0 * mult).abs() < 1e-4);
+        assert!((nom_m - 200.0 * mult).abs() < 1e-4);
+        // `u15 = 16383` -> `r ~= 1.0` (`nom - min_var`); `u15 = 32767` -> `r = 2.0` (`nom + max_var`).
+        let (act_u, act_m) = node.sample_actual_durations_s(2, 4, 16_383, 32_767);
+        assert!((act_u - (100.0 - 10.0) * mult).abs() < 1e-3);
+        assert!((act_m - (200.0 + 40.0) * mult).abs() < 1e-3);
     }
 }
