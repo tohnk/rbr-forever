@@ -2801,10 +2801,576 @@ impl RplDamageSnapshot {
     }
 }
 
+/// Item type tag for `CMrReplayBody` (`RBR!0x0060d820` / `0x0061a030`).
+pub const MR_REPLAY_ITEM_BODY: u32 = 1;
+/// Item type tag for `CMrReplayCar` (`RBR!0x00615ab0` / `0x0061a030`).
+pub const MR_REPLAY_ITEM_CAR: u32 = 2;
+/// Item type tag for `CMrReplayHingedBody` (`RBR!0x0061dce0` / `0x0061a030`).
+pub const MR_REPLAY_ITEM_HINGED_BODY: u32 = 4;
+
+/// Retail `CMrReplayStreamHandler` keyframe interpolation index & fraction (`RBR!0x0060cc90`).
+///
+/// Provenance: rbr_sse_non4gb:0x0060cc90
+#[must_use]
+pub fn mr_sample_interp_fraction(tick: u32, sample_step_ticks: u32) -> (usize, usize, f32) {
+    let step = sample_step_ticks.max(1);
+    let idx0 = (tick / step) as usize;
+    let rem = tick % step;
+    if rem == 0 {
+        (idx0, idx0, 0.0)
+    } else {
+        (idx0, idx0 + 1, rem as f32 / step as f32)
+    }
+}
+
+/// Retail `NMrReplay::SBodyState` (`32` bytes, 16-byte aligned; `RBR!0x0060d356`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrBodyState {
+    pub quat_xyzw: [f32; 4],
+    pub pos_xyzw: [f32; 4],
+}
+
+/// Retail `NMrReplay::SDriveData` (`12` bytes; `RBR!0x00615d00`, `0x006140fb`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrDriveData {
+    pub engine_rpm_or_state: f32,
+    pub field_384: f32,
+    pub field_37c: f32,
+}
+
+/// Retail `NMrReplay::SSuspensionData` (`32` bytes; `RBR!0x0060dea0`, `0x00614090`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrSuspensionData {
+    pub wheel_deflection: [f32; 4],
+    pub spin_or_steer: [f32; 4],
+}
+
+/// Retail `NMrReplay::SHingeState` (`8` bytes; `RBR!0x0061e040`, `0x0061d94d`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrHingeState {
+    pub tick: u32,
+    pub angle_rad: f32,
+}
+
+/// Retail `SEvent<SDiscos<T>>` discontinuity record (`RBR!0x0060da70`, `0x00614bc0`, `0x0061d720`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrReplayDisco<T> {
+    pub event_tick: u32,
+    pub disco_tick: u32,
+    pub before: T,
+    pub after: T,
+    pub active_flag: u32,
+}
+
+/// Retail `CMrReplayStreamHandler<T, Cap>` wire payload (`sample_step_ticks`, `samples`, `discontinuities`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MrReplayStream<T> {
+    pub sample_step_ticks: u32,
+    pub samples: Vec<T>,
+    pub discontinuities: Vec<MrReplayDisco<T>>,
+}
+
+impl<T> Default for MrReplayStream<T> {
+    fn default() -> Self {
+        Self {
+            sample_step_ticks: 1,
+            samples: Vec::new(),
+            discontinuities: Vec::new(),
+        }
+    }
+}
+
+/// Retail `SEvent<SGearChangeData>` (`20` bytes; `RBR!0x00613310`, `0x006144d0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrGearChangeEvent {
+    pub tick: u32,
+    pub gear_state0: u32,
+    pub prev_gear: i32,
+    pub shift_time_s: f32,
+    pub next_gear: i32,
+}
+
+/// Retail `SEvent<SDeformBlock>` (`12` bytes; `RBR!0x00615f00`, `0x00618e70`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MrDeformBlockEvent {
+    pub tick: u32,
+    /// Block ID in `0..=15` addressing a 2×2 tile in the 64-zone (`8×8`) deformation grid.
+    pub block_idx: u8,
+    /// Quantized deformation values (`0..=255`, dequantized via `* (1.0 / 255.0)`).
+    pub zones_u8: [u8; 4],
+}
+
+impl MrDeformBlockEvent {
+    /// Returns the 4 body-zone indices `[base, base+1, base+8, base+9]` mapped by `RBR!0x00618e70`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00618e70
+    #[must_use]
+    pub const fn zone_indices(&self) -> [usize; 4] {
+        let id = (self.block_idx & 0x0F) as usize;
+        let base = 2 * (id & 3) + 16 * (id >> 2);
+        [base, base + 1, base + 8, base + 9]
+    }
+
+    /// Dequantizes the 4 zone deformation bytes using retail constant `1.0 / 255.0` (`0x0072ba84`).
+    #[must_use]
+    pub fn dequantize(&self) -> [f32; 4] {
+        const INV_255: f32 = 1.0 / 255.0;
+        [
+            f32::from(self.zones_u8[0]) * INV_255,
+            f32::from(self.zones_u8[1]) * INV_255,
+            f32::from(self.zones_u8[2]) * INV_255,
+            f32::from(self.zones_u8[3]) * INV_255,
+        ]
+    }
+}
+
+/// Retail `SEvent<CSigCarDamage>` (`96` bytes, 16-byte aligned; `RBR!0x00618ba0`, `0x00618061`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MrCarDamageSignalEvent {
+    pub tick: u32,
+    pub payload: [u8; 80],
+}
+
+/// Retail `SEvent<SWheelDamage>` (`28` bytes; `RBR!0x00618d49`, `0x006180e0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MrWheelDamageEvent {
+    pub tick: u32,
+    pub wheel_idx: u8,
+    pub values: [f32; 5],
+}
+
+/// Retail `SEvent<EHingeStatus>` (`8` bytes; `RBR!0x0061d8fc`, `0x0061e08a`).
+/// `status`: `0` = closed, `1` = hinged/swinging, `2` = detached free body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MrHingeStatusEvent {
+    pub tick: u32,
+    pub status: u32,
+}
+
+/// Retail `CMrReplayBody` (`item_type == 1`, writer `0x0060cab0`, reader `0x0060dcb0`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MrReplayBody {
+    pub item_id: u32,
+    pub flags_or_meta: u32,
+    pub inactive_flag: u32,
+    pub body_stream: MrReplayStream<MrBodyState>,
+}
+
+/// Retail `CMrReplayCar` (`item_type == 2`, writer `0x00613fa0`, reader `0x00615c70`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MrReplayCar {
+    pub base: MrReplayBody,
+    pub drive_stream: MrReplayStream<MrDriveData>,
+    pub suspension_stream: MrReplayStream<MrSuspensionData>,
+    pub gear_events: Vec<MrGearChangeEvent>,
+    pub deform_blocks: Vec<MrDeformBlockEvent>,
+    pub car_damage_signals: Vec<MrCarDamageSignalEvent>,
+    pub wheel_damages: Vec<MrWheelDamageEvent>,
+}
+
+/// Retail `CMrReplayHingedBody` (`item_type == 4`, writer `0x0061d0d0`, reader `0x0061dff0`).
+/// Wire order is strictly `hinge_stream`, `hinge_status_events`, then `base`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MrReplayHingedBody {
+    pub hinge_stream: MrReplayStream<MrHingeState>,
+    pub hinge_status_events: Vec<MrHingeStatusEvent>,
+    pub base: MrReplayBody,
+}
+
+/// Typed `NMrReplay` item payload (`item_type` `1`, `2`, or `4`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MrReplayItem {
+    Body { dir_id: u32, body: MrReplayBody },
+    Car { dir_id: u32, car: MrReplayCar },
+    HingedBody { dir_id: u32, hinged: MrReplayHingedBody },
+}
+
+impl MrReplayItem {
+    #[must_use]
+    pub const fn item_type(&self) -> u32 {
+        match self {
+            Self::Body { .. } => MR_REPLAY_ITEM_BODY,
+            Self::Car { .. } => MR_REPLAY_ITEM_CAR,
+            Self::HingedBody { .. } => MR_REPLAY_ITEM_HINGED_BODY,
+        }
+    }
+
+    #[must_use]
+    pub const fn dir_id(&self) -> u32 {
+        match self {
+            Self::Body { dir_id, .. }
+            | Self::Car { dir_id, .. }
+            | Self::HingedBody { dir_id, .. } => *dir_id,
+        }
+    }
+}
+
+fn mr_read_buffer<T>(
+    r: &mut Reader<'_>,
+    elem_size: usize,
+    mut decode: impl FnMut(&mut Reader<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
+    const MAX_MR_BLOCKS: usize = 65_536;
+    const MAX_MR_ELEMS_TOTAL: usize = 4_000_000;
+    let block_count = r.read_u32()? as usize;
+    if block_count > MAX_MR_BLOCKS {
+        return Err(FormatError::InvalidData {
+            context: "nmrreplay.buffer",
+            detail: format!("block_count {block_count} exceeds limit"),
+        });
+    }
+    let mut out = Vec::new();
+    for _ in 0..block_count {
+        let elem_count = r.read_u32()? as usize;
+        let need = elem_count
+            .checked_mul(elem_size)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "nmrreplay.buffer",
+                detail: format!("overflowing elem_count {elem_count}"),
+            })?;
+        if need > r.remaining() || out.len().saturating_add(elem_count) > MAX_MR_ELEMS_TOTAL {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: need,
+                available: r.remaining(),
+            });
+        }
+        out.reserve(elem_count);
+        for _ in 0..elem_count {
+            out.push(decode(r)?);
+        }
+    }
+    Ok(out)
+}
+
+fn mr_write_buffer<T>(
+    out: &mut Vec<u8>,
+    items: &[T],
+    chunk_cap: usize,
+    mut encode: impl FnMut(&mut Vec<u8>, &T),
+) {
+    if items.is_empty() {
+        out.extend_from_slice(&0u32.to_le_bytes());
+        return;
+    }
+    let cap = chunk_cap.max(1);
+    let block_count = items.len().div_ceil(cap) as u32;
+    out.extend_from_slice(&block_count.to_le_bytes());
+    for chunk in items.chunks(cap) {
+        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        for item in chunk {
+            encode(out, item);
+        }
+    }
+}
+
+fn mr_read_body_state(r: &mut Reader<'_>) -> Result<MrBodyState> {
+    let mut quat_xyzw = [0.0f32; 4];
+    for q in &mut quat_xyzw {
+        *q = r.read_f32()?;
+    }
+    let mut pos_xyzw = [0.0f32; 4];
+    for p in &mut pos_xyzw {
+        *p = r.read_f32()?;
+    }
+    Ok(MrBodyState { quat_xyzw, pos_xyzw })
+}
+
+fn mr_write_body_state(out: &mut Vec<u8>, s: &MrBodyState) {
+    for q in s.quat_xyzw {
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    for p in s.pos_xyzw {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+}
+
+fn mr_read_drive_data(r: &mut Reader<'_>) -> Result<MrDriveData> {
+    Ok(MrDriveData {
+        engine_rpm_or_state: r.read_f32()?,
+        field_384: r.read_f32()?,
+        field_37c: r.read_f32()?,
+    })
+}
+
+fn mr_write_drive_data(out: &mut Vec<u8>, d: &MrDriveData) {
+    out.extend_from_slice(&d.engine_rpm_or_state.to_le_bytes());
+    out.extend_from_slice(&d.field_384.to_le_bytes());
+    out.extend_from_slice(&d.field_37c.to_le_bytes());
+}
+
+fn mr_read_susp_data(r: &mut Reader<'_>) -> Result<MrSuspensionData> {
+    let mut wheel_deflection = [0.0f32; 4];
+    for v in &mut wheel_deflection {
+        *v = r.read_f32()?;
+    }
+    let mut spin_or_steer = [0.0f32; 4];
+    for v in &mut spin_or_steer {
+        *v = r.read_f32()?;
+    }
+    Ok(MrSuspensionData {
+        wheel_deflection,
+        spin_or_steer,
+    })
+}
+
+fn mr_write_susp_data(out: &mut Vec<u8>, s: &MrSuspensionData) {
+    for v in s.wheel_deflection {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in s.spin_or_steer {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn mr_read_hinge_state(r: &mut Reader<'_>) -> Result<MrHingeState> {
+    Ok(MrHingeState {
+        tick: r.read_u32()?,
+        angle_rad: r.read_f32()?,
+    })
+}
+
+fn mr_write_hinge_state(out: &mut Vec<u8>, s: &MrHingeState) {
+    out.extend_from_slice(&s.tick.to_le_bytes());
+    out.extend_from_slice(&s.angle_rad.to_le_bytes());
+}
+
+fn mr_read_body(r: &mut Reader<'_>) -> Result<MrReplayBody> {
+    let item_id = r.read_u32()?;
+    let flags_or_meta = r.read_u32()?;
+    let inactive_flag = r.read_u32()?;
+    let sample_step_ticks = r.read_u32()?;
+    let samples = mr_read_buffer(r, 32, mr_read_body_state)?;
+    let discontinuities = mr_read_buffer(r, 112, |r| {
+        let event_tick = r.read_u32()?;
+        r.skip(12)?;
+        let disco_tick = r.read_u32()?;
+        r.skip(12)?;
+        let before = mr_read_body_state(r)?;
+        let after = mr_read_body_state(r)?;
+        let active_flag = r.read_u32()?;
+        r.skip(12)?;
+        Ok(MrReplayDisco {
+            event_tick,
+            disco_tick,
+            before,
+            after,
+            active_flag,
+        })
+    })?;
+    Ok(MrReplayBody {
+        item_id,
+        flags_or_meta,
+        inactive_flag,
+        body_stream: MrReplayStream {
+            sample_step_ticks,
+            samples,
+            discontinuities,
+        },
+    })
+}
+
+fn mr_write_body(out: &mut Vec<u8>, body: &MrReplayBody) {
+    out.extend_from_slice(&body.item_id.to_le_bytes());
+    out.extend_from_slice(&body.flags_or_meta.to_le_bytes());
+    out.extend_from_slice(&body.inactive_flag.to_le_bytes());
+    out.extend_from_slice(&body.body_stream.sample_step_ticks.to_le_bytes());
+    mr_write_buffer(out, &body.body_stream.samples, 1024, mr_write_body_state);
+    mr_write_buffer(out, &body.body_stream.discontinuities, 64, |o, d| {
+        o.extend_from_slice(&d.event_tick.to_le_bytes());
+        o.extend_from_slice(&[0u8; 12]);
+        o.extend_from_slice(&d.disco_tick.to_le_bytes());
+        o.extend_from_slice(&[0u8; 12]);
+        mr_write_body_state(o, &d.before);
+        mr_write_body_state(o, &d.after);
+        o.extend_from_slice(&d.active_flag.to_le_bytes());
+        o.extend_from_slice(&[0u8; 12]);
+    });
+}
+
+fn mr_read_car(r: &mut Reader<'_>) -> Result<MrReplayCar> {
+    let base = mr_read_body(r)?;
+    let drive_step = r.read_u32()?;
+    let drive_samples = mr_read_buffer(r, 12, mr_read_drive_data)?;
+    let drive_discos = mr_read_buffer(r, 36, |r| {
+        Ok(MrReplayDisco {
+            event_tick: r.read_u32()?,
+            disco_tick: r.read_u32()?,
+            before: mr_read_drive_data(r)?,
+            after: mr_read_drive_data(r)?,
+            active_flag: r.read_u32()?,
+        })
+    })?;
+    let susp_step = r.read_u32()?;
+    let susp_samples = mr_read_buffer(r, 32, mr_read_susp_data)?;
+    let susp_discos = mr_read_buffer(r, 76, |r| {
+        Ok(MrReplayDisco {
+            event_tick: r.read_u32()?,
+            disco_tick: r.read_u32()?,
+            before: mr_read_susp_data(r)?,
+            after: mr_read_susp_data(r)?,
+            active_flag: r.read_u32()?,
+        })
+    })?;
+    let gear_events = mr_read_buffer(r, 20, |r| {
+        Ok(MrGearChangeEvent {
+            tick: r.read_u32()?,
+            gear_state0: r.read_u32()?,
+            prev_gear: r.read_i32()?,
+            shift_time_s: r.read_f32()?,
+            next_gear: r.read_i32()?,
+        })
+    })?;
+    let deform_blocks = mr_read_buffer(r, 12, |r| {
+        let tick = r.read_u32()?;
+        let block_idx = r.read_u8()?;
+        let zones_u8 = r.read_array::<4>()?;
+        r.skip(3)?;
+        Ok(MrDeformBlockEvent {
+            tick,
+            block_idx,
+            zones_u8,
+        })
+    })?;
+    let car_damage_signals = mr_read_buffer(r, 96, |r| {
+        let tick = r.read_u32()?;
+        r.skip(12)?;
+        let payload = r.read_array::<80>()?;
+        Ok(MrCarDamageSignalEvent { tick, payload })
+    })?;
+    let wheel_damages = mr_read_buffer(r, 28, |r| {
+        let tick = r.read_u32()?;
+        let wheel_idx = r.read_u8()?;
+        r.skip(3)?;
+        let mut values = [0.0f32; 5];
+        for v in &mut values {
+            *v = r.read_f32()?;
+        }
+        Ok(MrWheelDamageEvent {
+            tick,
+            wheel_idx,
+            values,
+        })
+    })?;
+    Ok(MrReplayCar {
+        base,
+        drive_stream: MrReplayStream {
+            sample_step_ticks: drive_step,
+            samples: drive_samples,
+            discontinuities: drive_discos,
+        },
+        suspension_stream: MrReplayStream {
+            sample_step_ticks: susp_step,
+            samples: susp_samples,
+            discontinuities: susp_discos,
+        },
+        gear_events,
+        deform_blocks,
+        car_damage_signals,
+        wheel_damages,
+    })
+}
+
+fn mr_write_car(out: &mut Vec<u8>, car: &MrReplayCar) {
+    mr_write_body(out, &car.base);
+    out.extend_from_slice(&car.drive_stream.sample_step_ticks.to_le_bytes());
+    mr_write_buffer(out, &car.drive_stream.samples, 1024, mr_write_drive_data);
+    mr_write_buffer(out, &car.drive_stream.discontinuities, 64, |o, d| {
+        o.extend_from_slice(&d.event_tick.to_le_bytes());
+        o.extend_from_slice(&d.disco_tick.to_le_bytes());
+        mr_write_drive_data(o, &d.before);
+        mr_write_drive_data(o, &d.after);
+        o.extend_from_slice(&d.active_flag.to_le_bytes());
+    });
+    out.extend_from_slice(&car.suspension_stream.sample_step_ticks.to_le_bytes());
+    mr_write_buffer(out, &car.suspension_stream.samples, 1024, mr_write_susp_data);
+    mr_write_buffer(out, &car.suspension_stream.discontinuities, 64, |o, d| {
+        o.extend_from_slice(&d.event_tick.to_le_bytes());
+        o.extend_from_slice(&d.disco_tick.to_le_bytes());
+        mr_write_susp_data(o, &d.before);
+        mr_write_susp_data(o, &d.after);
+        o.extend_from_slice(&d.active_flag.to_le_bytes());
+    });
+    mr_write_buffer(out, &car.gear_events, 1024, |o, g| {
+        o.extend_from_slice(&g.tick.to_le_bytes());
+        o.extend_from_slice(&g.gear_state0.to_le_bytes());
+        o.extend_from_slice(&g.prev_gear.to_le_bytes());
+        o.extend_from_slice(&g.shift_time_s.to_le_bytes());
+        o.extend_from_slice(&g.next_gear.to_le_bytes());
+    });
+    mr_write_buffer(out, &car.deform_blocks, 256, |o, d| {
+        o.extend_from_slice(&d.tick.to_le_bytes());
+        o.push(d.block_idx);
+        o.extend_from_slice(&d.zones_u8);
+        o.extend_from_slice(&[0u8; 3]);
+    });
+    mr_write_buffer(out, &car.car_damage_signals, 256, |o, s| {
+        o.extend_from_slice(&s.tick.to_le_bytes());
+        o.extend_from_slice(&[0u8; 12]);
+        o.extend_from_slice(&s.payload);
+    });
+    mr_write_buffer(out, &car.wheel_damages, 256, |o, w| {
+        o.extend_from_slice(&w.tick.to_le_bytes());
+        o.push(w.wheel_idx);
+        o.extend_from_slice(&[0u8; 3]);
+        for v in w.values {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+    });
+}
+
+fn mr_read_hinged_body(r: &mut Reader<'_>) -> Result<MrReplayHingedBody> {
+    // Retail wire order (`RBR!0x0061dff0` / `0x0061d0d0`): hinge streams precede `CMrReplayBody` base!
+    let hinge_step = r.read_u32()?;
+    let hinge_samples = mr_read_buffer(r, 8, mr_read_hinge_state)?;
+    let hinge_discos = mr_read_buffer(r, 28, |r| {
+        Ok(MrReplayDisco {
+            event_tick: r.read_u32()?,
+            disco_tick: r.read_u32()?,
+            before: mr_read_hinge_state(r)?,
+            after: mr_read_hinge_state(r)?,
+            active_flag: r.read_u32()?,
+        })
+    })?;
+    let hinge_status_events = mr_read_buffer(r, 8, |r| {
+        Ok(MrHingeStatusEvent {
+            tick: r.read_u32()?,
+            status: r.read_u32()?,
+        })
+    })?;
+    let base = mr_read_body(r)?;
+    Ok(MrReplayHingedBody {
+        hinge_stream: MrReplayStream {
+            sample_step_ticks: hinge_step,
+            samples: hinge_samples,
+            discontinuities: hinge_discos,
+        },
+        hinge_status_events,
+        base,
+    })
+}
+
+fn mr_write_hinged_body(out: &mut Vec<u8>, h: &MrReplayHingedBody) {
+    out.extend_from_slice(&h.hinge_stream.sample_step_ticks.to_le_bytes());
+    mr_write_buffer(out, &h.hinge_stream.samples, 1024, mr_write_hinge_state);
+    mr_write_buffer(out, &h.hinge_stream.discontinuities, 64, |o, d| {
+        o.extend_from_slice(&d.event_tick.to_le_bytes());
+        o.extend_from_slice(&d.disco_tick.to_le_bytes());
+        mr_write_hinge_state(o, &d.before);
+        mr_write_hinge_state(o, &d.after);
+        o.extend_from_slice(&d.active_flag.to_le_bytes());
+    });
+    mr_write_buffer(out, &h.hinge_status_events, 4, |o, e| {
+        o.extend_from_slice(&e.tick.to_le_bytes());
+        o.extend_from_slice(&e.status.to_le_bytes());
+    });
+    mr_write_body(out, &h.base);
+}
+
 /// Retail `NMrReplay::CMrReplayManager` v8 trailer written after `PTSC` by `RBR!0x00619e20` and
 /// read by `RBR!0x0061a030` (absent in v7 `.rpl` files such as `demo1.rpl`).
 ///
-/// Provenance: rbr_sse_non4gb:0x00619e20, rbr_sse_non4gb:0x0061a030
+/// Provenance: rbr_sse_non4gb:0x00619e20, rbr_sse_non4gb:0x0061a030, rbr_sse_non4gb:0x0060cab0, rbr_sse_non4gb:0x00613fa0, rbr_sse_non4gb:0x0061d0d0
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RplMrReplayTrailer {
     /// Format version (`0`, strictly checked by `0x0061a030`).
@@ -2813,21 +3379,104 @@ pub struct RplMrReplayTrailer {
     pub item_count: u32,
     /// Replay duration / timestamp in seconds.
     pub time_s: f32,
-    /// Raw trailing per-item table + streams when `item_count > 0`.
+    /// Typed decoded `CMrReplayBody` / `CMrReplayCar` / `CMrReplayHingedBody` items.
+    pub items: Vec<MrReplayItem>,
+    /// Raw trailing per-item table + streams (preserved verbatim for unknown/stub payloads).
     pub raw_payload: Vec<u8>,
 }
 
 impl RplMrReplayTrailer {
+    /// Strictly parses a retail `NMrReplay::CMrReplayManager` v8 stream (`RBR!0x0061a030`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0061a030, rbr_sse_non4gb:0x0060dcb0, rbr_sse_non4gb:0x00615c70, rbr_sse_non4gb:0x0061dff0
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let version = r.read_u32()?;
+        if version != 0 {
+            return Err(FormatError::UnsupportedVersion {
+                format: "nmrreplay",
+                version,
+            });
+        }
+        let item_count = r.read_u32()?;
+        let time_s = r.read_f32()?;
+        if item_count > 4096 {
+            return Err(FormatError::InvalidData {
+                context: "nmrreplay",
+                detail: format!("item_count {item_count} exceeds retail limit"),
+            });
+        }
+        let dir_bytes = (item_count as usize) * 8;
+        if dir_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: dir_bytes,
+                available: r.remaining(),
+            });
+        }
+        let mut dir = Vec::with_capacity(item_count as usize);
+        for _ in 0..item_count {
+            let dir_id = r.read_u32()?;
+            let item_type = r.read_u32()?;
+            dir.push((dir_id, item_type));
+        }
+        let mut items = Vec::with_capacity(dir.len());
+        for (dir_id, item_type) in dir {
+            match item_type {
+                MR_REPLAY_ITEM_BODY => items.push(MrReplayItem::Body {
+                    dir_id,
+                    body: mr_read_body(&mut r)?,
+                }),
+                MR_REPLAY_ITEM_CAR => items.push(MrReplayItem::Car {
+                    dir_id,
+                    car: mr_read_car(&mut r)?,
+                }),
+                MR_REPLAY_ITEM_HINGED_BODY => items.push(MrReplayItem::HingedBody {
+                    dir_id,
+                    hinged: mr_read_hinged_body(&mut r)?,
+                }),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            version,
+            item_count,
+            time_s,
+            items,
+            raw_payload: data[12..].to_vec(),
+        })
+    }
+
     /// Encodes this trailer into retail `0x00619e20` format (12 bytes when `item_count == 0`).
+    /// When `self.items` is non-empty, encodes the full typed directory + item streams; otherwise
+    /// emits `self.raw_payload` verbatim.
     ///
     /// Provenance: rbr_sse_non4gb:0x00619e20
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + self.raw_payload.len());
+        if self.items.is_empty() {
+            let mut out = Vec::with_capacity(12 + self.raw_payload.len());
+            out.extend_from_slice(&self.version.to_le_bytes());
+            out.extend_from_slice(&self.item_count.to_le_bytes());
+            out.extend_from_slice(&self.time_s.to_le_bytes());
+            out.extend_from_slice(&self.raw_payload);
+            return out;
+        }
+        let mut out = Vec::with_capacity(12 + self.items.len() * 64);
         out.extend_from_slice(&self.version.to_le_bytes());
-        out.extend_from_slice(&self.item_count.to_le_bytes());
+        out.extend_from_slice(&(self.items.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.time_s.to_le_bytes());
-        out.extend_from_slice(&self.raw_payload);
+        for item in &self.items {
+            out.extend_from_slice(&item.dir_id().to_le_bytes());
+            out.extend_from_slice(&item.item_type().to_le_bytes());
+        }
+        for item in &self.items {
+            match item {
+                MrReplayItem::Body { body, .. } => mr_write_body(&mut out, body),
+                MrReplayItem::Car { car, .. } => mr_write_car(&mut out, car),
+                MrReplayItem::HingedBody { hinged, .. } => mr_write_hinged_body(&mut out, hinged),
+            }
+        }
         out
     }
 }
@@ -3024,14 +3673,20 @@ impl RplReplayFile {
             extract_rbrx_extensions(after_setup);
         let mr_replay_trailer =
             if mr_slice.len() >= 12 && u32::from_le_bytes(mr_slice[0..4].try_into().unwrap()) == 0 {
-                let item_count = u32::from_le_bytes(mr_slice[4..8].try_into().unwrap());
-                let time_s = f32::from_le_bytes(mr_slice[8..12].try_into().unwrap());
-                Some(RplMrReplayTrailer {
-                    version: 0,
-                    item_count,
-                    time_s,
-                    raw_payload: mr_slice[12..].to_vec(),
-                })
+                match RplMrReplayTrailer::parse(mr_slice) {
+                    Ok(typed) => Some(typed),
+                    Err(_) => {
+                        let item_count = u32::from_le_bytes(mr_slice[4..8].try_into().unwrap());
+                        let time_s = f32::from_le_bytes(mr_slice[8..12].try_into().unwrap());
+                        Some(RplMrReplayTrailer {
+                            version: 0,
+                            item_count,
+                            time_s,
+                            items: Vec::new(),
+                            raw_payload: mr_slice[12..].to_vec(),
+                        })
+                    }
+                }
             } else {
                 None
             };
@@ -3130,6 +3785,7 @@ impl RplReplayFile {
                 version: 0,
                 item_count: 0,
                 time_s: duration_s,
+                items: Vec::new(),
                 raw_payload: Vec::new(),
             };
             out.extend_from_slice(&empty_mr.encode());
@@ -4133,6 +4789,7 @@ mod tests {
             version: 0,
             item_count: 7,
             time_s: 12.5,
+            items: Vec::new(),
             raw_payload: vec![1, 2, 3, 4],
         };
         unframed.extend_from_slice(&mr.encode());
@@ -4375,5 +5032,182 @@ mod tests {
             expected_angle,
             got_angle
         );
+    }
+
+    #[test]
+    fn bundle4_nmrreplay_v8_typed_codec_roundtrip_and_deform_tiles() {
+        let body_state_a = MrBodyState {
+            quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+            pos_xyzw: [10.0, 20.0, 3.5, 1.0],
+        };
+        let body_state_b = MrBodyState {
+            quat_xyzw: [0.0, 0.0, 0.70710677, 0.70710677],
+            pos_xyzw: [11.0, 21.0, 3.6, 1.0],
+        };
+        let car = MrReplayCar {
+            base: MrReplayBody {
+                item_id: 1,
+                flags_or_meta: 0x05,
+                inactive_flag: 0,
+                body_stream: MrReplayStream {
+                    sample_step_ticks: 2,
+                    samples: vec![body_state_a, body_state_b],
+                    discontinuities: vec![MrReplayDisco {
+                        event_tick: 10,
+                        disco_tick: 11,
+                        before: body_state_a,
+                        after: body_state_b,
+                        active_flag: 1,
+                    }],
+                },
+            },
+            drive_stream: MrReplayStream {
+                sample_step_ticks: 2,
+                samples: vec![MrDriveData {
+                    engine_rpm_or_state: 6200.0,
+                    field_384: 0.85,
+                    field_37c: 0.12,
+                }],
+                discontinuities: vec![MrReplayDisco {
+                    event_tick: 4,
+                    disco_tick: 4,
+                    before: MrDriveData {
+                        engine_rpm_or_state: 1000.0,
+                        field_384: 0.0,
+                        field_37c: 0.0,
+                    },
+                    after: MrDriveData {
+                        engine_rpm_or_state: 5000.0,
+                        field_384: 1.0,
+                        field_37c: 0.5,
+                    },
+                    active_flag: 1,
+                }],
+            },
+            suspension_stream: MrReplayStream {
+                sample_step_ticks: 2,
+                samples: vec![MrSuspensionData {
+                    wheel_deflection: [0.1, 0.11, 0.12, 0.13],
+                    spin_or_steer: [1.0, 1.1, 1.2, 1.3],
+                }],
+                discontinuities: Vec::new(),
+            },
+            gear_events: vec![MrGearChangeEvent {
+                tick: 50,
+                gear_state0: 1,
+                prev_gear: 2,
+                shift_time_s: 0.14,
+                next_gear: 3,
+            }],
+            deform_blocks: vec![MrDeformBlockEvent {
+                tick: 60,
+                block_idx: 5,
+                zones_u8: [0, 128, 255, 64],
+            }],
+            car_damage_signals: vec![MrCarDamageSignalEvent {
+                tick: 60,
+                payload: [0xAB; 80],
+            }],
+            wheel_damages: vec![MrWheelDamageEvent {
+                tick: 61,
+                wheel_idx: 2,
+                values: [0.1, 0.2, 0.3, 0.4, 0.5],
+            }],
+        };
+        let hinged = MrReplayHingedBody {
+            hinge_stream: MrReplayStream {
+                sample_step_ticks: 5,
+                samples: vec![MrHingeState {
+                    tick: 0,
+                    angle_rad: 0.42,
+                }],
+                discontinuities: vec![MrReplayDisco {
+                    event_tick: 15,
+                    disco_tick: 15,
+                    before: MrHingeState {
+                        tick: 15,
+                        angle_rad: 0.1,
+                    },
+                    after: MrHingeState {
+                        tick: 15,
+                        angle_rad: 0.9,
+                    },
+                    active_flag: 1,
+                }],
+            },
+            hinge_status_events: vec![MrHingeStatusEvent {
+                tick: 15,
+                status: 1,
+            }],
+            base: MrReplayBody {
+                item_id: 9,
+                flags_or_meta: 0,
+                inactive_flag: 1,
+                body_stream: MrReplayStream {
+                    sample_step_ticks: 5,
+                    samples: vec![body_state_a],
+                    discontinuities: Vec::new(),
+                },
+            },
+        };
+        let wheel_body = MrReplayBody {
+            item_id: 2,
+            flags_or_meta: 0,
+            inactive_flag: 0,
+            body_stream: MrReplayStream {
+                sample_step_ticks: 2,
+                samples: vec![body_state_b],
+                discontinuities: Vec::new(),
+            },
+        };
+        let trailer = RplMrReplayTrailer {
+            version: 0,
+            item_count: 3,
+            time_s: 14.25,
+            items: vec![
+                MrReplayItem::Car { dir_id: 100, car },
+                MrReplayItem::HingedBody {
+                    dir_id: 200,
+                    hinged,
+                },
+                MrReplayItem::Body {
+                    dir_id: 300,
+                    body: wheel_body,
+                },
+            ],
+            raw_payload: Vec::new(),
+        };
+        let bytes = trailer.encode();
+        let parsed = RplMrReplayTrailer::parse(&bytes).expect("parse typed NMrReplay");
+        assert_eq!(parsed.version, 0);
+        assert_eq!(parsed.item_count, 3);
+        assert!((parsed.time_s - 14.25).abs() < 1e-6);
+        assert_eq!(parsed.items, trailer.items);
+
+        // Verify all 16 SDeformBlock 2x2 tiles cover 0..64 uniquely without overlap (`0x00618e70`).
+        let mut seen = [false; 64];
+        for blk in 0..16u8 {
+            let ev = MrDeformBlockEvent {
+                tick: 0,
+                block_idx: blk,
+                zones_u8: [0, 51, 153, 255],
+            };
+            let idxs = ev.zone_indices();
+            for &z in &idxs {
+                assert!(!seen[z], "duplicate deform zone {z}");
+                seen[z] = true;
+            }
+            let dq = ev.dequantize();
+            assert!((dq[0] - 0.0).abs() < 1e-6);
+            assert!((dq[1] - 0.2).abs() < 1e-4);
+            assert!((dq[3] - 1.0).abs() < 1e-6);
+        }
+        assert!(seen.iter().all(|&b| b));
+
+        // Verify `0x0060cc90` interpolation helper.
+        assert_eq!(mr_sample_interp_fraction(10, 5), (2, 2, 0.0));
+        let (i0, i1, f) = mr_sample_interp_fraction(12, 5);
+        assert_eq!((i0, i1), (2, 3));
+        assert!((f - 0.4).abs() < 1e-6);
     }
 }

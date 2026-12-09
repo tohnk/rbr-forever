@@ -357,9 +357,218 @@ pub struct BinaryRbrProfileEntry {
     pub school_medals: [u8; RALLY_SCHOOL_LESSON_COUNT],
     pub unlocked_mask: [u8; PROFILE_UNLOCK_SLOT_COUNT],
     pub record_count: u32,
+    /// Raw trailing word `w468` after `school_medals` (`RBR!0x0059a380`).
+    pub raw_w468: u32,
+    /// Raw 15 career counters written as `u32` words (`RBR!0x0059a380`).
+    pub raw_counters: [u32; 15],
+    /// Raw 37 × 20-byte stage record slots (`740` bytes; `RBR!0x0059a380`).
+    pub raw_records: Vec<u8>,
 }
 
-/// Parsed binary `SavedGames/pf*.rbr` save file (`RBR!0x0049ea80`).
+/// Retail `SavedGames/` filename format kinds (`RBR!0x0049e230` kinds `1..=6`).
+///
+/// Provenance: rbr_sse_non4gb:0x0049e230
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetailSaveKind<'a> {
+    /// Kind `1`: `pf%s.rbr` (`0x00730a0c`) — encrypted binary profile save.
+    Profile { name: &'a str },
+    /// Kind `2`: `%s.rpl` (`0x00730a04`) — input replay file.
+    Replay { name: &'a str },
+    /// Kind `3`: `%dslot%d_%s.lsp` (`0x007309e8`) — encrypted car setup slot.
+    SetupSlot {
+        car_slot: u32,
+        slot_index: u32,
+        name: &'a str,
+    },
+    /// Kind `4`: `pf%s.rst` (`0x007309f8`) — menu results/standings save (`UNEM`).
+    MenuResult { name: &'a str },
+    /// Kind `5`: `%s_%02d.ghc` (`0x007309dc`) — ghost car file.
+    GhostCar { name: &'a str, stage_id: u32 },
+    /// Kind `6`: `pf%s.acm` (`0x007309d0`) — DirectInput `ActionMapFile` (`PAMA`).
+    ActionMap { name: &'a str },
+}
+
+/// Formats a retail `SavedGames/` filename matching `RBR!0x0049e230` (kinds `1..=6`).
+///
+/// Provenance: rbr_sse_non4gb:0x0049e230
+#[must_use]
+pub fn format_retail_save_filename(kind: RetailSaveKind<'_>) -> String {
+    match kind {
+        RetailSaveKind::Profile { name } => format!("pf{name}.rbr"),
+        RetailSaveKind::Replay { name } => format!("{name}.rpl"),
+        RetailSaveKind::SetupSlot {
+            car_slot,
+            slot_index,
+            name,
+        } => format!("{car_slot}slot{slot_index}_{name}.lsp"),
+        RetailSaveKind::MenuResult { name } => format!("pf{name}.rst"),
+        RetailSaveKind::GhostCar { name, stage_id } => format!("{name}_{stage_id:02}.ghc"),
+        RetailSaveKind::ActionMap { name } => format!("pf{name}.acm"),
+    }
+}
+
+/// Magic bytes for retail `ActionMapFile.cpp` (`SavedGames/pf<NAME>.acm`, `'AMAP'` LE = `b"PAMA"`).
+pub const PAMA_MAGIC: [u8; 4] = *b"PAMA";
+/// Supported `ActionMapFile` version (`0x0300` = `768`, `RBR!0x004c3ad0`, `0x004c5800`).
+pub const PAMA_VERSION: u32 = 0x0000_0300;
+/// Maximum RBR action ID bound in `ActionMapFile` (`0..=20`, `0x15` loop bound at `0x004c4ea7`).
+pub const PAMA_ACTION_COUNT: u32 = 21;
+
+/// One DirectInput device-object to RBR-action binding (`12` bytes on disk; `RBR!0x004c3ad0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionMapBinding {
+    /// Index into [`ActionMapGroup::device_guids`] (must be `< device_guids.len()`).
+    pub device_index: u32,
+    /// DirectInput `dwType` / object identifier (e.g. `0xCB04` = `DIK_LEFT`, `0x02` = abs axis).
+    pub object_id: u32,
+    /// RBR control action ID (`0..21`).
+    pub action_id: u32,
+}
+
+/// One hardware-configuration group stored inside a retail `SavedGames/pf<NAME>.acm` file
+/// (`RBR!0x004c3b40`, `0x004c5894`, `0x004c5a60`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionMapGroup {
+    /// Raw 16-byte Windows DirectInput `GUID` structs identifying the connected input devices.
+    pub device_guids: Vec<[u8; 16]>,
+    /// Active action bindings for this hardware configuration.
+    pub bindings: Vec<ActionMapBinding>,
+}
+
+/// Retail `.\Input\ActionMapFile.cpp` binary codec (`SavedGames/pf<NAME>.acm`, `b"PAMA"` v`0x300`).
+///
+/// Provenance: rbr_sse_non4gb:0x004c3ad0, rbr_sse_non4gb:0x004c5800, rbr_sse_non4gb:0x004c5a60, rbr_sse_non4gb:0x004cb410, rbr_sse_non4gb:0x004cb5b0
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionMapFile {
+    pub version: u32,
+    pub groups: Vec<ActionMapGroup>,
+}
+
+impl Default for ActionMapFile {
+    fn default() -> Self {
+        Self {
+            version: PAMA_VERSION,
+            groups: Vec::new(),
+        }
+    }
+}
+
+impl ActionMapFile {
+    /// Parses a retail `SavedGames/pf<NAME>.acm` (`PAMA` v`0x300`) file (`RBR!0x004c5800`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004c5800
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = crate::reader::Reader::new(data);
+        let magic = r.read_array::<4>()?;
+        if magic != PAMA_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "PAMA",
+                actual: String::from_utf8_lossy(&magic).to_string(),
+            });
+        }
+        let version = r.read_u32()?;
+        if version != PAMA_VERSION {
+            return Err(FormatError::UnsupportedVersion {
+                format: "pf*.acm (PAMA)",
+                version,
+            });
+        }
+        let group_count = r.read_u32()? as usize;
+        if group_count > 1024 {
+            return Err(FormatError::InvalidData {
+                context: "pf*.acm",
+                detail: format!("group_count {group_count} exceeds limit"),
+            });
+        }
+        let mut groups = Vec::with_capacity(group_count);
+        for g_idx in 0..group_count {
+            let device_count = r.read_u32()? as usize;
+            let binding_count = r.read_u32()? as usize;
+            if device_count > 64 || binding_count > 2048 {
+                return Err(FormatError::InvalidData {
+                    context: "pf*.acm",
+                    detail: format!(
+                        "group {g_idx} implausible counts devices={device_count} bindings={binding_count}"
+                    ),
+                });
+            }
+            let mut device_guids = Vec::with_capacity(device_count);
+            for _ in 0..device_count {
+                device_guids.push(r.read_array::<16>()?);
+            }
+            let mut bindings = Vec::with_capacity(binding_count);
+            for _ in 0..binding_count {
+                let device_index = r.read_u32()?;
+                let object_id = r.read_u32()?;
+                let action_id = r.read_u32()?;
+                if device_index == u32::MAX || (device_index as usize) >= device_guids.len() {
+                    return Err(FormatError::InvalidData {
+                        context: "pf*.acm",
+                        detail: format!(
+                            "group {g_idx} binding device_index {device_index} out of bounds for {} devices",
+                            device_guids.len()
+                        ),
+                    });
+                }
+                bindings.push(ActionMapBinding {
+                    device_index,
+                    object_id,
+                    action_id,
+                });
+            }
+            groups.push(ActionMapGroup {
+                device_guids,
+                bindings,
+            });
+        }
+        Ok(Self { version, groups })
+    }
+
+    /// Serializes this `ActionMapFile` into retail `PAMA` v`0x300` bytes (`RBR!0x004c3ad0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004c3ad0, rbr_sse_non4gb:0x004c3b40
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.groups.len() * 128);
+        out.extend_from_slice(&PAMA_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&(self.groups.len() as u32).to_le_bytes());
+        for g in &self.groups {
+            out.extend_from_slice(&(g.device_guids.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(g.bindings.len() as u32).to_le_bytes());
+            for guid in &g.device_guids {
+                out.extend_from_slice(guid);
+            }
+            for b in &g.bindings {
+                out.extend_from_slice(&b.device_index.to_le_bytes());
+                out.extend_from_slice(&b.object_id.to_le_bytes());
+                out.extend_from_slice(&b.action_id.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Merges or appends a device-configuration group matching retail `RBR!0x004c5a60` (replaces
+    /// an existing group whose GUID set equals `group.device_guids`, else appends).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004c5a60
+    pub fn upsert_group(&mut self, group: ActionMapGroup) {
+        let matches_set = |a: &[[u8; 16]], b: &[[u8; 16]]| -> bool {
+            a.len() == b.len() && a.iter().all(|g| b.contains(g))
+        };
+        if let Some(existing) = self
+            .groups
+            .iter_mut()
+            .find(|g| matches_set(&g.device_guids, &group.device_guids))
+        {
+            *existing = group;
+        } else {
+            self.groups.push(group);
+        }
+    }
+}
+
+/// Parsed binary `SavedGames/pf*.rbr` save file (`RBR!0x0049ea80`, writer `0x0049ec70`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BinaryRbrProfile {
     pub version: u32,
@@ -379,6 +588,14 @@ pub struct BinaryRbrProfile {
     pub gears: Option<RbrGearSettings>,
     /// Decoded second `RAEG` (`SForceFeedBackSettings`) chunk if present (`RBR!0x00589310`).
     pub ffb: Option<RbrFfbProfileSettings>,
+    /// Per-player active driving camera mode IDs from `PMAC` (`RBR!0x00567d40`; default `[4; 4]`).
+    pub player_camera_modes: [u32; 4],
+    /// Preserved raw `SMenuSettings` + `FNOC` header block (`plain[12..prof_pos]`, 408 bytes in v5).
+    pub header_raw: Vec<u8>,
+    /// Preserved raw 800-byte `TLIF..ELIF` input filter curves (`RBR!0x0048c0a0`).
+    pub input_filters_raw: Option<[u8; 800]>,
+    /// Preserved raw serialized season + setup + damage payload between `has_season` and `PFOE`.
+    pub season_tail_raw: Vec<u8>,
 }
 
 impl BinaryRbrProfile {
@@ -472,9 +689,13 @@ impl BinaryRbrProfile {
             for slot in &mut school_medals {
                 *slot = read_u32(&plain, &mut cur)?.min(4) as u8;
             }
-            let _w468 = read_u32(&plain, &mut cur)?;
-            cur += 15 * 4; // 15 u16 counters written as u32 words
+            let raw_w468 = read_u32(&plain, &mut cur)?;
+            let mut raw_counters = [0u32; 15];
+            for c in &mut raw_counters {
+                *c = read_u32(&plain, &mut cur)?;
+            }
             let record_count = read_u32(&plain, &mut cur)?;
+            let raw_records = plain[cur..cur + 37 * 20].to_vec();
             cur += 37 * 20; // 37 records × 5 words
             let marker = read_u32(&plain, &mut cur)?;
             if marker != 100 {
@@ -501,19 +722,50 @@ impl BinaryRbrProfile {
                 school_medals,
                 unlocked_mask,
                 record_count,
+                raw_w468,
+                raw_counters,
+                raw_records,
             });
         }
+        // Optional `TLIF` + 800 B input filter block + `ELIF` (`RBR!0x0048c0a0`).
+        let mut input_filters_raw: Option<[u8; 800]> = None;
+        if plain.get(cur..cur + 4) == Some(b"TLIF")
+            && cur + 808 <= plain.len()
+            && plain.get(cur + 804..cur + 808) == Some(b"ELIF")
+        {
+            let mut filt = [0u8; 800];
+            filt.copy_from_slice(&plain[cur + 4..cur + 804]);
+            input_filters_raw = Some(filt);
+            cur += 808;
+        }
+
         // Check `PMAC` camera block + season flag (`0` = none, nonzero = season present).
-        let has_season = plain[cur..cur.saturating_add(2048).min(plain.len())]
+        let mut player_camera_modes = [4u32; 4];
+        let mut has_season = false;
+        let mut season_tail_raw = Vec::new();
+        if let Some(rel) = plain[cur..cur.saturating_add(2048).min(plain.len())]
             .windows(4)
             .position(|w| w == b"PMAC")
-            .and_then(|rel| {
-                let flag_off = cur + rel + 4 + 16;
-                plain
-                    .get(flag_off..flag_off + 4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()) != 0)
-            })
-            .unwrap_or(false);
+        {
+            let pmac_off = cur + rel;
+            if pmac_off + 24 <= plain.len() {
+                for (i, slot) in player_camera_modes.iter_mut().enumerate() {
+                    let o = pmac_off + 4 + i * 4;
+                    *slot = u32::from_le_bytes(plain[o..o + 4].try_into().unwrap());
+                }
+                let flag_off = pmac_off + 20;
+                has_season =
+                    u32::from_le_bytes(plain[flag_off..flag_off + 4].try_into().unwrap()) != 0;
+                let tail_start = flag_off + 4;
+                if has_season
+                    && let Some(pfoe_rel) = plain[tail_start..]
+                        .windows(4)
+                        .rposition(|w| w == b"PFOE")
+                {
+                    season_tail_raw = plain[tail_start..tail_start + pfoe_rel].to_vec();
+                }
+            }
+        }
 
         let read_word_u32 = |buf: &[u8], off: usize| -> u32 {
             u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
@@ -643,7 +895,202 @@ impl BinaryRbrProfile {
             sound,
             gears,
             ffb,
+            player_camera_modes,
+            header_raw: header.to_vec(),
+            input_filters_raw,
+            season_tail_raw,
         })
+    }
+
+    /// Serializes this profile into an exact `0x26000`-byte encrypted retail `SavedGames/pf*.rbr`
+    /// save file with `CCRC32` checksum (`RBR!0x0049ec70`, `0x00490c00`, `0x0055cc70`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0049ec70, rbr_sse_non4gb:0x0059a380, rbr_sse_non4gb:0x0048c0a0, rbr_sse_non4gb:0x00567d40
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut plain = vec![0u8; BINARY_RBR_PROFILE_SIZE];
+        plain[4..8].copy_from_slice(&self.version.to_le_bytes());
+        plain[8..12].copy_from_slice(&self.game_mode.to_le_bytes());
+
+        // Build or patch the 408-byte `SMenuSettings` + `FNOC` header block (`0x000c..0x01a4`).
+        let mut hdr = if !self.header_raw.is_empty() {
+            self.header_raw.clone()
+        } else {
+            let mut h = vec![0u8; 408];
+            h[0..4].copy_from_slice(&3u32.to_le_bytes()); // settings_ver = 3
+            h[12..16].copy_from_slice(b"TESQ");
+            h[16..20].copy_from_slice(b"ITPO");
+            h[32..36].copy_from_slice(b"LAUD");
+            h[40..44].copy_from_slice(b"TNOC");
+            h[68..72].copy_from_slice(b"ECAP");
+            h[128..132].copy_from_slice(b"PSID");
+            h[208..212].copy_from_slice(b"EMAC");
+            h[256..260].copy_from_slice(b"NUOS");
+            h[300..304].copy_from_slice(b"RAEG");
+            h[320..324].copy_from_slice(b"RAEG");
+            h[340..344].copy_from_slice(b"NOCP");
+            h[352..356].copy_from_slice(b"FNOC");
+            h
+        };
+        let patch_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let patch_f32 = |buf: &mut [u8], off: usize, v: f32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let patch_bool_preserving = |buf: &mut [u8], off: usize, b: bool| {
+            let cur_v = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            if (cur_v != 0) != b {
+                patch_u32(buf, off, u32::from(b));
+            }
+        };
+
+        if let Some(p) = self.pacenotes
+            && let Some(rel) = hdr.windows(4).position(|w| w == b"ECAP")
+            && rel + 60 <= hdr.len()
+        {
+            let b = &mut hdr[rel + 4..rel + 60];
+            patch_u32(b, 0, u32::from(p.stack_count.min(4)));
+            patch_bool_preserving(b, 4, p.show_checkpoint_times);
+            patch_bool_preserving(b, 8, p.show_clock);
+            patch_bool_preserving(b, 12, p.show_hud_sub_element);
+            patch_bool_preserving(b, 16, p.show_3d_markers);
+            patch_bool_preserving(b, 20, p.enabled);
+            patch_bool_preserving(b, 28, p.show_distance);
+            patch_bool_preserving(b, 32, p.show_distance_countdown);
+            patch_bool_preserving(b, 40, p.show_2d_stack);
+            patch_f32(b, 44, p.callout_lead_s);
+            patch_f32(b, 52, p.min_callout_speed_kmh);
+        }
+        if let Some(d) = self.display
+            && let Some(rel) = hdr.windows(4).position(|w| w == b"PSID")
+            && rel + 80 <= hdr.len()
+        {
+            let b = &mut hdr[rel + 4..rel + 80];
+            patch_bool_preserving(b, 13 * 4, d.digidash_enabled);
+            patch_bool_preserving(b, 14 * 4, d.digidash_full);
+            patch_bool_preserving(b, 18 * 4, d.metric_units);
+        }
+        if let Some(c) = self.camera
+            && let Some(rel) = hdr.windows(4).position(|w| w == b"EMAC")
+            && rel + 48 <= hdr.len()
+        {
+            let b = &mut hdr[rel + 4..rel + 48];
+            patch_f32(b, 0, c.radius_m);
+            patch_f32(b, 4, c.angle_deg);
+            patch_f32(b, 8, c.view_angle_deg);
+            patch_f32(b, 12, c.orbit_yaw_rad);
+            patch_f32(b, 16, c.max_dist_slack_m);
+            patch_f32(b, 24, c.fov_deg);
+            patch_f32(b, 28, c.min_dist_clamp_m);
+            patch_f32(b, 32, c.lag_divisor_s);
+            patch_bool_preserving(b, 36, c.rigid_follow);
+            patch_bool_preserving(b, 40, c.debug_overlay);
+        }
+        if let Some(s) = self.sound
+            && let Some(rel) = hdr.windows(4).position(|w| w == b"NUOS")
+            && rel + 44 <= hdr.len()
+        {
+            let b = &mut hdr[rel + 4..rel + 44];
+            patch_f32(b, 4, s.eng_vol);
+            patch_f32(b, 8, s.codrv_vol);
+            patch_f32(b, 12, s.eff_vol);
+            patch_f32(b, 16, s.mus_vol);
+            patch_f32(b, 20, s.tire_vol);
+            patch_f32(b, 24, s.rplmus_vol);
+            patch_u32(b, 32, s.audio_filter_mode);
+            patch_u32(b, 36, s.language_id);
+        }
+        let first_gear = hdr
+            .windows(4)
+            .position(|w| w == b"RAEG")
+            .filter(|&rel| rel + 20 <= hdr.len());
+        if let (Some(g), Some(rel)) = (self.gears, first_gear) {
+            let b = &mut hdr[rel + 4..rel + 20];
+            patch_bool_preserving(b, 0, g.auto_gears);
+            patch_bool_preserving(b, 4, g.neutral_lock);
+            patch_bool_preserving(b, 8, g.clutch_help);
+            patch_bool_preserving(b, 12, g.gear_protection);
+        }
+        if let (Some(f), Some(first)) = (self.ffb, first_gear) {
+            let after = first + 20;
+            if let Some(rel) = hdr
+                .get(after..)
+                .and_then(|s| s.windows(4).position(|w| w == b"RAEG"))
+                .map(|r| after + r)
+                .filter(|&r| r + 20 <= hdr.len())
+            {
+                let b = &mut hdr[rel + 4..rel + 20];
+                patch_bool_preserving(b, 0, f.enabled);
+                patch_f32(b, 4, f.strength);
+                patch_bool_preserving(b, 8, !f.invert_direction);
+                patch_bool_preserving(b, 12, f.autocenter);
+            }
+        }
+
+        let mut cur = 12usize;
+        let write_slice = |dst: &mut [u8], pos: &mut usize, src: &[u8]| {
+            let end = (*pos + src.len()).min(dst.len());
+            let n = end.saturating_sub(*pos);
+            dst[*pos..*pos + n].copy_from_slice(&src[..n]);
+            *pos += n;
+        };
+        write_slice(&mut plain, &mut cur, &hdr);
+
+        // `FORP` profile manager block (`0x0059a770` / `0x0059a380`).
+        let count = self.entries.len().min(4);
+        write_slice(&mut plain, &mut cur, b"FORP");
+        write_slice(&mut plain, &mut cur, &(count as u32).to_le_bytes());
+        write_slice(&mut plain, &mut cur, &self.current_index.to_le_bytes());
+        for entry in self.entries.iter().take(count) {
+            let mut name_buf = [0u8; 32];
+            let nb = entry.name.as_bytes();
+            let copy_len = nb.len().min(31);
+            name_buf[..copy_len].copy_from_slice(&nb[..copy_len]);
+            write_slice(&mut plain, &mut cur, &name_buf);
+            for &m in &entry.school_medals {
+                write_slice(&mut plain, &mut cur, &u32::from(m).to_le_bytes());
+            }
+            write_slice(&mut plain, &mut cur, &entry.raw_w468.to_le_bytes());
+            for &c in &entry.raw_counters {
+                write_slice(&mut plain, &mut cur, &c.to_le_bytes());
+            }
+            write_slice(&mut plain, &mut cur, &entry.record_count.to_le_bytes());
+            let mut rec_buf = [0u8; 37 * 20];
+            let rec_copy = entry.raw_records.len().min(rec_buf.len());
+            rec_buf[..rec_copy].copy_from_slice(&entry.raw_records[..rec_copy]);
+            write_slice(&mut plain, &mut cur, &rec_buf);
+            write_slice(&mut plain, &mut cur, &100u32.to_le_bytes());
+            write_slice(&mut plain, &mut cur, &entry.unlocked_mask);
+            write_slice(&mut plain, &mut cur, b"FORP");
+        }
+
+        // `TLIF` + 800 B input filter curves + `ELIF` (`0x0048c0a0`).
+        let filt = self.input_filters_raw.unwrap_or([0u8; 800]);
+        write_slice(&mut plain, &mut cur, b"TLIF");
+        write_slice(&mut plain, &mut cur, &filt);
+        write_slice(&mut plain, &mut cur, b"ELIF");
+
+        // `PMAC` per-player camera modes (`0x00567d40`).
+        write_slice(&mut plain, &mut cur, b"PMAC");
+        for &m in &self.player_camera_modes {
+            write_slice(&mut plain, &mut cur, &m.to_le_bytes());
+        }
+
+        // Season flag + optional raw season/damage/setup tail.
+        let season_flag = u32::from(self.has_season);
+        write_slice(&mut plain, &mut cur, &season_flag.to_le_bytes());
+        if self.has_season && !self.season_tail_raw.is_empty() {
+            write_slice(&mut plain, &mut cur, &self.season_tail_raw);
+        }
+
+        // End-of-file-profile marker `PFOE` (`'EOFP'`).
+        write_slice(&mut plain, &mut cur, b"PFOE");
+
+        let crc = rbr_save_checksum(&plain[4..]);
+        plain[0..4].copy_from_slice(&crc.to_le_bytes());
+        encrypt_rbr_save_bytes(&mut plain);
+        plain
     }
 
     /// Returns the currently selected profile entry, falling back to slot 0.
@@ -1356,5 +1803,112 @@ mod tests {
         assert!((ffb.strength - 1.0).abs() < 1e-5);
         assert!(!ffb.invert_direction);
         assert!(!ffb.autocenter);
+    }
+
+    #[test]
+    fn bundle4_binary_profile_exact_roundtrip_pama_acm_and_save_filenames() {
+        // 1. All 6 retail filename format kinds (`RBR!0x0049e230`).
+        assert_eq!(
+            format_retail_save_filename(RetailSaveKind::Profile { name: "DRIVER" }),
+            "pfDRIVER.rbr"
+        );
+        assert_eq!(
+            format_retail_save_filename(RetailSaveKind::Replay { name: "demo1" }),
+            "demo1.rpl"
+        );
+        assert_eq!(
+            format_retail_save_filename(RetailSaveKind::SetupSlot {
+                car_slot: 3,
+                slot_index: 2,
+                name: "gravel"
+            }),
+            "3slot2_gravel.lsp"
+        );
+        assert_eq!(
+            format_retail_save_filename(RetailSaveKind::MenuResult { name: "result" }),
+            "pfresult.rst"
+        );
+        assert_eq!(
+            format_retail_save_filename(RetailSaveKind::GhostCar {
+                name: "pb",
+                stage_id: 7
+            }),
+            "pb_07.ghc"
+        );
+        assert_eq!(
+            format_retail_save_filename(RetailSaveKind::ActionMap { name: "DRIVER" }),
+            "pfDRIVER.acm"
+        );
+
+        // 2. Bit-for-bit 155,648-byte round-trip of shipped `pfMULLIGATAWNY.rbr`!
+        let saved_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/SavedGames");
+        let rbr_path = saved_dir.join("pfMULLIGATAWNY.rbr");
+        if rbr_path.is_file() {
+            let raw = fs::read(&rbr_path).expect("read pfMULLIGATAWNY.rbr");
+            let parsed = BinaryRbrProfile::parse(&raw).expect("parse pfMULLIGATAWNY.rbr");
+            assert_eq!(parsed.player_camera_modes, [4, 4, 4, 4]);
+            let reencoded = parsed.encode();
+            assert_eq!(reencoded.len(), BINARY_RBR_PROFILE_SIZE);
+            assert_eq!(
+                reencoded, raw,
+                "BinaryRbrProfile::encode must round-trip pfMULLIGATAWNY.rbr bit-for-bit (155,648/155,648 B)"
+            );
+            // Mutate camera mode & display metric_units -> verify mutation persists through encode/parse.
+            let mut mutated = parsed.clone();
+            mutated.player_camera_modes[0] = 5;
+            if let Some(d) = mutated.display.as_mut() {
+                d.metric_units = false;
+            }
+            let reparsed = BinaryRbrProfile::parse(&mutated.encode()).expect("reparse mutated");
+            assert_eq!(reparsed.player_camera_modes[0], 5);
+            assert_eq!(reparsed.display.unwrap().metric_units, false);
+        }
+
+        // 3. Bit-for-bit 500-byte round-trip of shipped `pfMULLIGATAWNY.acm` (`PAMA` v0x300)!
+        let acm_path = saved_dir.join("pfMULLIGATAWNY.acm");
+        if acm_path.is_file() {
+            let raw = fs::read(&acm_path).expect("read pfMULLIGATAWNY.acm");
+            assert_eq!(raw.len(), 500);
+            let mut parsed = ActionMapFile::parse(&raw).expect("parse pfMULLIGATAWNY.acm");
+            assert_eq!(parsed.version, PAMA_VERSION);
+            assert_eq!(parsed.groups.len(), 3);
+            assert_eq!(parsed.groups[0].device_guids.len(), 2);
+            assert_eq!(parsed.groups[0].bindings.len(), 12);
+            assert_eq!(parsed.groups[1].device_guids.len(), 1);
+            assert_eq!(parsed.groups[1].bindings.len(), 9);
+            assert_eq!(parsed.groups[2].device_guids.len(), 2);
+            assert_eq!(parsed.groups[2].bindings.len(), 11);
+            let reencoded = parsed.encode();
+            assert_eq!(
+                reencoded, raw,
+                "ActionMapFile::encode must round-trip pfMULLIGATAWNY.acm bit-for-bit (500/500 B)"
+            );
+            // Upsert replaces matching GUID group instead of duplicating.
+            let mut updated = parsed.groups[1].clone();
+            updated.bindings.pop();
+            parsed.upsert_group(updated);
+            assert_eq!(parsed.groups.len(), 3);
+            assert_eq!(parsed.groups[1].bindings.len(), 8);
+        }
+
+        // Negative PAMA validation tests.
+        assert!(ActionMapFile::parse(b"NOPE\x00\x03\x00\x00\x00\x00\x00\x00").is_err());
+        assert!(ActionMapFile::parse(b"PAMA\x01\x03\x00\x00\x00\x00\x00\x00").is_err());
+        let mut bad_idx = ActionMapFile {
+            version: PAMA_VERSION,
+            groups: vec![ActionMapGroup {
+                device_guids: vec![[1u8; 16]],
+                bindings: vec![ActionMapBinding {
+                    device_index: 5,
+                    object_id: 0xCB04,
+                    action_id: 1,
+                }],
+            }],
+        }
+        .encode();
+        assert!(ActionMapFile::parse(&bad_idx).is_err());
+        bad_idx[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(ActionMapFile::parse(&bad_idx).is_err());
     }
 }

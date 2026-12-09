@@ -15,6 +15,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::FormatError;
 use crate::reader::decode_latin1;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -376,6 +377,47 @@ pub struct TrackCatalogEntry {
     pub track_name: String,
     pub stage_name: Option<String>,
     pub particles: Option<String>,
+    /// Optional NGP `Surface` override (`0` = Tarmac, `1` = Gravel, `2` = Snow, `99` = built-in
+    /// `map_id` fallback; `NGP!0x100d1280` `0x100d1501..0x100d1522`).
+    pub surface: Option<u32>,
+}
+
+/// Resolves a stage's retail surface code (`0 = Gravel`, `1 = Tarmac`, `2 = Snow`) matching
+/// `ngp_dll:0x100d1280` (`0x100d1501..0x100d1522`) & `rbr_sse_non4gb:0x004a1330`:
+/// - `Maps/Tracks.ini [Map%02d] Surface == 0` -> `1` (**Tarmac**)
+/// - `Maps/Tracks.ini [Map%02d] Surface == 1` -> `0` (**Gravel**)
+/// - `Maps/Tracks.ini [Map%02d] Surface == 2` -> `2` (**Snow**)
+/// - `99`, `>= 3`, or `None` -> built-in `map_id` fallback (`10..=18 -> 2`, `41..=49|73|85|86 -> 1`, else `0`).
+///
+/// Provenance: ngp_dll:0x100d1280, rbr_sse_non4gb:0x004a1330
+#[must_use]
+pub const fn ngp_resolve_stage_surface_code(map_id: u32, tracks_ini_surface: Option<u32>) -> u32 {
+    match tracks_ini_surface {
+        Some(0) => 1, // Tarmac
+        Some(1) => 0, // Gravel
+        Some(2) => 2, // Snow
+        _ => match map_id {
+            10..=18 => 2,
+            41..=49 | 73 | 85 | 86 => 1,
+            _ => 0,
+        },
+    }
+}
+
+/// Converts a `Maps/Tracks.ini` `Surface=` value to a catalog surface hint (`"TARMAC"`, `"GRAVEL"`,
+/// `"SNOW"`), returning `None` for `99` / `>= 3` / `None` so callers fall back to `map_id`/name.
+///
+/// Provenance: ngp_dll:0x100d1280
+#[must_use]
+pub const fn ngp_surface_hint_from_tracks_ini(
+    tracks_ini_surface: Option<u32>,
+) -> Option<&'static str> {
+    match tracks_ini_surface {
+        Some(0) => Some("TARMAC"),
+        Some(1) => Some("GRAVEL"),
+        Some(2) => Some("SNOW"),
+        _ => None,
+    }
 }
 
 /// Extracts `[MapNNN]` entries from a `Tracks*.ini` file.
@@ -393,15 +435,919 @@ pub fn parse_tracks_ini(doc: &IniDoc) -> Vec<TrackCatalogEntry> {
         let Some(track_name) = sec.get_unquoted("TrackName") else {
             continue;
         };
+        let surface = sec
+            .get_unquoted("Surface")
+            .and_then(|s| s.trim().parse::<u32>().ok());
         out.push(TrackCatalogEntry {
             map_id,
             track_name: track_name.to_string(),
             stage_name: sec.get_unquoted("StageName").map(str::to_string),
             particles: sec.get_unquoted("Particles").map(str::to_string),
+            surface,
         });
     }
     out.sort_by_key(|t| t.map_id);
     out
+}
+
+/// Stock car specification entry decoded from `misc.rbz:Misc/carinfo.ini` (`RBR!0x00545d00`,
+/// `0x00545f00`, `0x00545670`).
+///
+/// Provenance: rbr_sse_non4gb:0x00545d00, rbr_sse_non4gb:0x00545f00, rbr_sse_non4gb:0x00545670
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetailCarInfoSpec {
+    pub cc: u16,
+    pub bhp: u16,
+    /// Raw cylinder count: `> 10` indicates flat/boxer engine (e.g. `14` = Flat-4).
+    pub cylinders_raw: u8,
+    pub doors: u8,
+    pub driving_wheels: u8,
+    pub gears: u8,
+    pub weight_kg: u16,
+    pub torque_nm: u16,
+    pub torque_rpm: u16,
+    pub bhp_rpm: u16,
+    /// `0` = Michelin, `1` = Pirelli.
+    pub tyre_brand: u8,
+    /// Localized suspension description key (e.g. `"C0STRUTS"`, clamped to 31 chars per `0x00545ec2`).
+    pub suspension_key: String,
+}
+
+impl RetailCarInfoSpec {
+    #[must_use]
+    pub const fn is_flat_engine(&self) -> bool {
+        self.cylinders_raw > 10
+    }
+
+    #[must_use]
+    pub const fn cylinder_count(&self) -> u8 {
+        if self.cylinders_raw > 10 {
+            self.cylinders_raw - 10
+        } else {
+            self.cylinders_raw
+        }
+    }
+
+    #[must_use]
+    pub const fn tyre_brand_name(&self) -> &'static str {
+        if self.tyre_brand == 1 {
+            "Pirelli"
+        } else {
+            "Michelin"
+        }
+    }
+}
+
+/// Parses `Misc/carinfo.ini` (`RBR!0x00545f00`, `0x00545d00`) supporting `$` EOF sentinel,
+/// `;` line comments, and retail's 31-character `suspension_key` clamp (`0x00545ec2`).
+///
+/// Provenance: rbr_sse_non4gb:0x00545d00, rbr_sse_non4gb:0x00545f00
+pub fn parse_retail_carinfo_ini(text: &str) -> crate::Result<Vec<RetailCarInfoSpec>> {
+    let body = text.split('$').next().unwrap_or(text);
+    let mut lines = Vec::new();
+    for raw in body.lines() {
+        let stripped = raw.split(';').next().unwrap_or("").trim();
+        if !stripped.is_empty() {
+            lines.push(stripped);
+        }
+    }
+    if lines.is_empty() {
+        return Err(FormatError::InvalidData {
+            context: "carinfo.ini",
+            detail: "empty carinfo.ini".to_string(),
+        });
+    }
+    let count: usize = lines[0].parse().map_err(|_| FormatError::Syntax {
+        format: "carinfo.ini",
+        line: 1,
+        detail: format!("invalid car count '{}'", lines[0]),
+    })?;
+    let mut out = Vec::with_capacity(count);
+    let mut idx = 1usize;
+    let parse_u16 = |s: &str, line: usize| -> crate::Result<u16> {
+        s.parse::<u16>().map_err(|_| FormatError::Syntax {
+            format: "carinfo.ini",
+            line,
+            detail: format!("invalid integer '{s}'"),
+        })
+    };
+    let parse_u8 = |s: &str, line: usize| -> crate::Result<u8> {
+        s.parse::<u8>().map_err(|_| FormatError::Syntax {
+            format: "carinfo.ini",
+            line,
+            detail: format!("invalid byte integer '{s}'"),
+        })
+    };
+    for _ in 0..count {
+        if idx + 12 > lines.len() {
+            return Err(FormatError::InvalidData {
+                context: "carinfo.ini",
+                detail: format!("truncated carinfo entry at token {idx}"),
+            });
+        }
+        let cc = parse_u16(lines[idx], idx + 1)?;
+        let bhp = parse_u16(lines[idx + 1], idx + 2)?;
+        let cylinders_raw = parse_u8(lines[idx + 2], idx + 3)?;
+        let doors = parse_u8(lines[idx + 3], idx + 4)?;
+        let driving_wheels = parse_u8(lines[idx + 4], idx + 5)?;
+        let gears = parse_u8(lines[idx + 5], idx + 6)?;
+        let weight_kg = parse_u16(lines[idx + 6], idx + 7)?;
+        let torque_nm = parse_u16(lines[idx + 7], idx + 8)?;
+        let torque_rpm = parse_u16(lines[idx + 8], idx + 9)?;
+        let bhp_rpm = parse_u16(lines[idx + 9], idx + 10)?;
+        let tyre_brand = parse_u8(lines[idx + 10], idx + 11)?;
+        let suspension_key: String = lines[idx + 11].chars().take(31).collect();
+        out.push(RetailCarInfoSpec {
+            cc,
+            bhp,
+            cylinders_raw,
+            doors,
+            driving_wheels,
+            gears,
+            weight_kg,
+            torque_nm,
+            torque_rpm,
+            bhp_rpm,
+            tyre_brand,
+            suspension_key,
+        });
+        idx += 12;
+    }
+    Ok(out)
+}
+
+/// Weather precipitation emitter placement config from `Misc/track_w.ini` (`RBR!0x004a97e0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrecipEmitterConfig {
+    pub fall_height_m: f32,
+    pub forward_dist_m: f32,
+    pub add_car_velocity: bool,
+}
+
+/// Per-stage wind & precipitation emitter parameters from `Misc/track_w.ini` `[Track%02d]`
+/// (`RBR!0x004a0910`, `0x004a97e0`).
+///
+/// Provenance: rbr_sse_non4gb:0x004a0910, rbr_sse_non4gb:0x004a97e0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackWindConfig {
+    pub track_id: u32,
+    /// Base wind vector `(WindX, WindY, WindZ)` in RBR RH Z-up m/s.
+    pub wind_base_phys: [f32; 3],
+    /// Random gust perturbation amplitude `(WindPerturbationX/Y/Z)` in m/s.
+    pub wind_perturb_phys: [f32; 3],
+    /// Seconds between gust target picks (`WindPerturbationTime`, retail default `1.0 s`).
+    pub wind_period_s: f32,
+    pub rain_emitter: PrecipEmitterConfig,
+    pub rain2_emitter: PrecipEmitterConfig,
+    pub snow_emitter: PrecipEmitterConfig,
+    pub snow2_emitter: PrecipEmitterConfig,
+}
+
+impl Default for TrackWindConfig {
+    fn default() -> Self {
+        Self {
+            track_id: 0,
+            wind_base_phys: [0.0; 3],
+            wind_perturb_phys: [0.0; 3],
+            wind_period_s: 1.0,
+            rain_emitter: PrecipEmitterConfig {
+                fall_height_m: 13.0,
+                forward_dist_m: 0.5,
+                add_car_velocity: true,
+            },
+            rain2_emitter: PrecipEmitterConfig {
+                fall_height_m: 13.0,
+                forward_dist_m: 0.5,
+                add_car_velocity: true,
+            },
+            snow_emitter: PrecipEmitterConfig {
+                fall_height_m: 12.0,
+                forward_dist_m: 0.8,
+                add_car_velocity: true,
+            },
+            snow2_emitter: PrecipEmitterConfig {
+                fall_height_m: 12.0,
+                forward_dist_m: 0.8,
+                add_car_velocity: true,
+            },
+        }
+    }
+}
+
+/// Parses `[Track%02d]` from `Misc/track_w.ini` (`RBR!0x004a97e0`), returning `None` when the
+/// track section is absent.
+///
+/// Provenance: rbr_sse_non4gb:0x004a97e0
+#[must_use]
+pub fn parse_track_wind_ini(bytes: &[u8], track_id: u32) -> Option<TrackWindConfig> {
+    let doc = IniDoc::parse_bytes(bytes);
+    let sec_name = format!("Track{track_id:02}");
+    let sec = doc.section(&sec_name)?;
+    let f = |k: &str, d: f32| sec.get_f32(k).filter(|v| v.is_finite()).unwrap_or(d);
+    let b = |k: &str, d: bool| sec.get_bool(k).unwrap_or(d);
+    let rain_primary = PrecipEmitterConfig {
+        fall_height_m: f("RainFallHeight", 13.0),
+        forward_dist_m: f("RainForwardDistance", 0.5),
+        add_car_velocity: b("RainAddCarVelocity", true),
+    };
+    let snow_primary = PrecipEmitterConfig {
+        fall_height_m: f("SnowFallHeight", 12.0),
+        forward_dist_m: f("SnowForwardDistance", 0.8),
+        add_car_velocity: b("SnowAddCarVelocity", true),
+    };
+    Some(TrackWindConfig {
+        track_id,
+        wind_base_phys: [f("WindX", 0.0), f("WindY", 0.0), f("WindZ", 0.0)],
+        wind_perturb_phys: [
+            f("WindPerturbationX", 0.0),
+            f("WindPerturbationY", 0.0),
+            f("WindPerturbationZ", 0.0),
+        ],
+        wind_period_s: f("WindPerturbationTime", 1.0).max(0.05),
+        rain_emitter: rain_primary,
+        rain2_emitter: PrecipEmitterConfig {
+            fall_height_m: f("RainFallHeightD", rain_primary.fall_height_m),
+            forward_dist_m: f("RainForwardDistanceD", rain_primary.forward_dist_m),
+            add_car_velocity: b("RainAddCarVelocityD", rain_primary.add_car_velocity),
+        },
+        snow_emitter: snow_primary,
+        snow2_emitter: PrecipEmitterConfig {
+            fall_height_m: f("SnowFallHeightD", snow_primary.fall_height_m),
+            forward_dist_m: f("SnowForwardDistanceD", snow_primary.forward_dist_m),
+            add_car_velocity: b("SnowAddCarVelocityD", snow_primary.add_car_velocity),
+        },
+    })
+}
+
+/// One row of retail RBR's 319-entry master weather preset table at `rbr_sse_non4gb:0x007d34c8`
+/// (`(track_id, sky, cloud, tod, weather, surface_cond)`, verified via `0x004aa630` + `0x004a9650`).
+///
+/// Provenance: rbr_sse_non4gb:0x004aa630, rbr_sse_non4gb:0x004a9650, rbr_sse_non4gb:0x005b53b0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeatherPresetRow {
+    pub track_id: u8,
+    /// `0=M, 1=N, 2=E, 3=O, 4=S`.
+    pub sky: u8,
+    /// `0=clear, 1=partcloud, 2=lightcloud, 3=heavycloud`.
+    pub cloud: u8,
+    /// `0=M (08:15), 1=N (12:22), 2=E (17:23)`.
+    pub tod: u8,
+    /// `0=crisp, 1=hazy, 2=norain, 3=lightrain, 4=heavyrain, 5=nosnow, 6=lightsnow, 7=heavysnow, 8=lightfog, 9=heavyfog`.
+    pub weather: u8,
+    /// `0=dry, 1=damp, 2=wet`.
+    pub surface_cond: u8,
+}
+
+impl WeatherPresetRow {
+    /// Retail base precipitation intensity `{0.0, 50.0, 100.0}` (`RBR!0x005b5560`/`0x005b5590`).
+    #[must_use]
+    pub const fn initial_precip(&self) -> f32 {
+        match self.weather {
+            3 | 6 => 50.0,  // lightrain / lightsnow
+            4 | 7 => 100.0, // heavyrain / heavysnow
+            _ => 0.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_snow(&self) -> bool {
+        matches!(self.weather, 5..=7)
+    }
+}
+
+/// Exact 319-row retail master weather preset table extracted from `rbr_sse_non4gb:0x007d34c8`
+/// (`(track_id, sky, cloud, tod, weather, surface_cond)`).
+pub const RETAIL_WEATHER_TABLE: [(u8, u8, u8, u8, u8, u8); 319] = [
+    (10,3,1,1,1,0), (10,3,2,1,5,0), (10,3,3,1,5,0), (10,3,3,1,6,0), (10,3,3,1,7,0), (11,3,1,1,1,0), (11,3,2,1,5,0), (11,3,3,1,5,0),
+    (11,3,3,1,6,0), (11,3,3,1,7,0), (12,3,1,2,1,0), (12,3,2,2,5,0), (12,3,3,2,5,0), (12,3,3,2,6,0), (12,3,3,2,7,0), (13,3,1,2,1,0),
+    (13,3,2,2,5,0), (13,3,3,2,5,0), (13,3,3,2,6,0), (13,3,3,2,7,0), (14,3,1,0,1,0), (14,3,2,0,5,0), (14,3,3,0,5,0), (14,3,3,0,6,0),
+    (14,3,3,0,7,0), (15,3,1,0,1,0), (15,3,2,0,5,0), (15,3,3,0,5,0), (15,3,3,0,6,0), (15,3,3,0,7,0), (20,1,0,1,0,0), (20,1,0,1,1,0),
+    (20,1,1,1,0,0), (20,3,2,1,2,0), (20,3,3,1,3,2), (20,3,3,1,4,2), (20,3,3,1,8,1), (20,3,3,1,9,1), (21,3,2,1,2,0), (21,3,3,1,3,2),
+    (21,3,3,1,4,2), (21,3,3,1,8,1), (21,3,3,1,9,1), (21,3,2,2,2,0), (21,3,3,2,3,2), (21,3,3,2,4,2), (21,3,3,2,8,1), (21,3,3,2,9,1),
+    (22,1,0,1,0,0), (22,1,0,1,1,0), (22,1,1,1,0,0), (22,3,2,1,2,0), (22,3,3,1,3,2), (22,3,3,1,4,2), (22,3,3,1,8,1), (22,3,3,1,9,1),
+    (23,2,0,2,0,0), (23,2,0,2,1,0), (23,2,1,2,0,0), (23,3,2,2,2,0), (23,3,3,2,3,2), (23,3,3,2,4,2), (23,3,3,2,8,1), (23,3,3,2,9,1),
+    (24,3,2,0,2,0), (24,3,3,0,3,2), (24,3,3,0,4,2), (24,3,3,0,8,1), (24,3,3,0,9,1), (25,3,2,0,2,0), (25,3,3,0,3,2), (25,3,3,0,4,2),
+    (25,3,3,0,8,1), (25,3,3,0,9,1), (31,2,0,2,0,0), (31,2,1,2,0,0), (31,2,0,2,1,0), (31,2,1,2,1,0), (32,0,0,0,0,0), (32,0,1,0,0,0),
+    (32,0,0,0,1,0), (32,0,1,0,1,0), (33,1,0,1,0,0), (33,1,1,1,0,0), (33,1,0,1,1,0), (33,1,1,1,1,0), (34,2,0,2,0,0), (34,2,1,2,0,0),
+    (34,2,0,2,1,0), (34,2,1,2,1,0), (35,1,0,1,0,0), (35,1,1,1,0,0), (35,1,0,1,1,0), (35,1,1,1,1,0), (36,0,0,0,0,0), (36,0,1,0,0,0),
+    (36,0,0,0,1,0), (36,0,1,0,1,0), (41,0,0,0,0,0), (41,0,0,0,1,0), (41,0,1,0,0,0), (41,3,2,0,2,0), (41,3,3,0,3,2), (41,3,3,0,4,2),
+    (41,3,3,0,8,1), (42,0,0,0,0,0), (42,0,0,0,1,0), (42,0,1,0,0,0), (42,3,2,0,2,0), (42,3,3,0,3,2), (42,3,3,0,4,2), (42,3,3,0,8,1),
+    (43,1,0,1,0,0), (43,1,0,1,1,0), (43,1,1,1,0,0), (43,3,2,1,2,0), (43,3,3,1,3,2), (43,3,3,1,4,2), (43,3,3,1,8,1), (44,2,0,2,0,0),
+    (44,2,0,2,1,0), (44,2,1,2,0,0), (44,3,2,2,2,0), (44,3,3,2,3,2), (44,3,3,2,4,2), (44,3,3,2,8,1), (45,1,0,1,0,0), (45,1,0,1,1,0),
+    (45,1,1,1,0,0), (45,3,2,1,2,0), (45,3,3,1,3,2), (45,3,3,1,4,2), (45,3,3,1,8,1), (46,2,0,2,0,0), (46,2,0,2,1,0), (46,2,1,2,0,0),
+    (46,3,2,2,2,0), (46,3,3,2,3,2), (46,3,3,2,4,2), (46,3,3,2,8,1), (51,1,0,1,0,1), (51,1,0,1,1,1), (51,1,1,1,0,1), (51,3,2,1,2,1),
+    (51,3,3,1,3,2), (51,3,3,1,4,2), (51,3,3,1,8,1), (52,0,0,0,0,1), (52,0,0,0,1,1), (52,0,1,0,0,1), (52,3,2,0,2,1), (52,3,3,0,3,2),
+    (52,3,3,0,4,2), (52,3,3,0,8,1), (53,1,0,1,0,1), (53,1,0,1,1,1), (53,1,1,1,0,1), (53,3,2,1,2,1), (53,3,3,1,3,2), (53,3,3,1,4,2),
+    (53,3,3,1,8,1), (54,2,0,2,0,1), (54,2,0,2,0,1), (54,2,0,2,1,1), (54,2,1,2,0,1), (54,3,2,2,2,1), (54,3,3,2,3,2), (54,3,3,2,4,2),
+    (54,3,3,2,8,1), (55,3,2,0,2,1), (55,3,3,0,3,2), (55,3,3,0,4,2), (55,3,3,0,8,1), (56,0,0,0,0,1), (56,0,0,0,1,1), (56,0,1,0,0,1),
+    (56,3,2,0,2,1), (56,3,3,0,3,2), (56,3,3,0,4,2), (56,3,3,0,8,1), (61,0,0,0,0,0), (61,0,0,0,1,0), (61,0,1,0,0,0), (61,3,2,0,2,0),
+    (61,3,3,0,3,2), (61,3,3,0,4,2), (61,3,3,0,8,1), (62,0,0,0,0,0), (62,0,0,0,1,0), (62,0,1,0,0,0), (62,3,2,0,2,0), (62,3,3,0,3,2),
+    (62,3,3,0,4,2), (62,3,3,0,8,1), (63,1,0,1,0,0), (63,1,0,1,1,0), (63,1,1,1,0,0), (63,3,2,1,2,0), (63,3,3,1,3,2), (63,3,3,1,4,2),
+    (64,2,0,2,0,0), (64,2,0,2,1,0), (64,2,1,2,0,0), (64,3,2,2,2,0), (64,3,3,2,3,2), (64,3,3,2,4,2), (64,3,3,2,8,1), (65,1,0,1,0,0),
+    (65,1,0,1,1,0), (65,1,1,1,0,0), (65,3,2,1,2,0), (65,3,3,1,3,2), (65,3,3,1,4,2), (66,2,0,2,0,0), (66,2,0,2,1,0), (66,2,1,2,0,0),
+    (66,3,2,2,2,0), (66,3,3,2,3,2), (66,3,3,2,4,2), (66,3,3,2,8,1), (69,0,0,0,0,0), (69,0,0,0,1,0), (69,0,1,0,0,0), (69,3,2,0,2,0),
+    (69,3,3,0,3,2), (69,3,3,0,4,2), (69,3,3,0,8,1), (69,3,1,0,1,0), (69,1,0,1,0,0), (69,1,0,1,1,0), (69,1,1,1,0,0), (69,3,2,1,2,0),
+    (69,3,3,1,3,2), (69,3,3,1,4,2), (69,3,3,1,8,1), (69,3,1,1,1,0), (69,2,0,2,0,0), (69,2,0,2,1,0), (69,2,1,2,0,0), (69,3,1,2,1,0),
+    (69,3,2,2,2,0), (69,3,3,2,3,2), (69,3,3,2,4,2), (69,3,3,2,8,1), (71,0,1,0,0,0), (71,0,1,0,1,0), (72,0,0,0,0,0), (73,0,1,0,1,0),
+    (74,0,1,0,0,0), (75,0,1,0,0,0), (76,0,1,0,0,0), (77,0,1,0,0,0), (78,0,1,0,0,0), (79,0,1,0,0,0), (80,0,2,0,1,0), (81,0,2,0,1,0),
+    (82,0,2,0,1,0), (83,0,2,0,1,0), (84,0,2,0,1,0), (85,0,2,0,1,0), (86,0,2,0,1,0), (87,0,2,0,1,0), (88,0,2,0,1,0), (89,0,2,0,1,0),
+    (94,0,1,0,0,0), (98,0,1,0,0,0), (5,3,0,1,2,0), (68,0,0,0,0,0), (4,0,0,0,0,0), (4,0,0,0,1,0), (4,0,1,0,0,0), (4,0,1,0,1,0),
+    (4,3,1,0,1,0), (4,3,2,0,2,0), (4,3,3,0,3,0), (4,3,3,0,4,0), (4,3,3,0,8,0), (4,1,0,1,0,0), (4,1,0,1,1,0), (4,1,1,1,0,0),
+    (4,1,1,1,1,0), (4,3,1,1,1,0), (4,3,2,1,2,0), (4,3,3,1,3,0), (4,3,3,1,4,0), (4,3,3,1,8,0), (4,2,0,2,0,0), (4,2,0,2,1,0),
+    (4,2,1,2,0,0), (4,2,1,2,1,0), (4,3,1,2,1,0), (4,3,2,2,2,0), (4,3,3,2,3,0), (4,3,3,2,4,0), (4,3,3,2,8,0), (69,4,0,0,0,0),
+    (69,4,0,0,1,0), (69,4,1,0,0,0), (69,4,1,0,1,0), (69,4,2,0,2,0), (69,4,3,0,3,2), (69,4,3,0,4,2), (69,4,3,0,8,1), (69,4,0,1,0,0),
+    (69,4,0,1,1,0), (69,4,1,1,0,0), (69,4,1,1,1,0), (69,4,2,1,2,0), (69,4,3,1,3,2), (69,4,3,1,4,2), (69,4,3,1,8,1), (69,4,0,2,0,0),
+    (69,4,0,2,1,0), (69,4,1,2,0,0), (69,4,1,2,1,0), (69,4,2,2,2,0), (69,4,3,2,3,2), (69,4,3,2,4,2), (69,4,3,2,8,1),
+];
+
+/// Looks up one row of [`RETAIL_WEATHER_TABLE`] by 0-based index (`0..319`, `RBR!0x005b5460`).
+#[must_use]
+pub const fn retail_weather_row(index: u16) -> Option<WeatherPresetRow> {
+    let idx = index as usize;
+    if idx >= RETAIL_WEATHER_TABLE.len() {
+        return None;
+    }
+    let (track_id, sky, cloud, tod, weather, surface_cond) = RETAIL_WEATHER_TABLE[idx];
+    Some(WeatherPresetRow {
+        track_id,
+        sky,
+        cloud,
+        tod,
+        weather,
+        surface_cond,
+    })
+}
+
+/// Parsed index list from `Misc/nice_w.ini` or `Misc/bad_w.ini` (`RBR!0x004aa970`, `0x004aa8c0`).
+///
+/// Provenance: rbr_sse_non4gb:0x004aa970, rbr_sse_non4gb:0x004aa8c0
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeatherPoolIndices {
+    pub indices: Vec<u16>,
+}
+
+impl WeatherPoolIndices {
+    /// Finds the first pool row matching `track_id` (`RBR!0x004a9650` / `0x004a96f0`).
+    #[must_use]
+    pub fn find_for_track(&self, track_id: u32) -> Option<WeatherPresetRow> {
+        let tid = u8::try_from(track_id).ok()?;
+        for &idx in &self.indices {
+            if let Some(row) = retail_weather_row(idx)
+                && row.track_id == tid
+            {
+                return Some(row);
+            }
+        }
+        None
+    }
+}
+
+/// Parses `Misc/nice_w.ini` or `Misc/bad_w.ini` (`$`-terminated, `;` comments, `123456` sentinel).
+///
+/// Provenance: rbr_sse_non4gb:0x004aa970, rbr_sse_non4gb:0x004aa8c0
+#[must_use]
+pub fn parse_weather_pool_ini(bytes: &[u8]) -> WeatherPoolIndices {
+    let text = decode_latin1(bytes);
+    let body = text.split('$').next().unwrap_or(&text);
+    let mut indices = Vec::new();
+    for raw in body.lines() {
+        let stripped = raw.split(';').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        for tok in stripped.split_whitespace() {
+            if let Ok(v) = tok.parse::<u32>() {
+                if v == 123_456 {
+                    return WeatherPoolIndices { indices };
+                }
+                if let Ok(idx) = u16::try_from(v) {
+                    indices.push(idx);
+                }
+            }
+        }
+    }
+    WeatherPoolIndices { indices }
+}
+
+/// Parsed `Misc/particletextures.ini` sprite index table (`RBR!0x005ef450`, 61 `.dds` stems).
+///
+/// Provenance: rbr_sse_non4gb:0x005ef450
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParticleTextureTable {
+    /// Lowercased `.dds` filenames (mapped from `Textures\<stem>.tga` -> `<stem>.dds`).
+    pub dds_names: Vec<String>,
+}
+
+/// Parses `Misc/particletextures.ini` (`RBR!0x005ef450`), mapping `Textures\<stem>.tga` entries to
+/// lowercase `<stem>.dds` names matching `Textures/particles.dat`.
+///
+/// Provenance: rbr_sse_non4gb:0x005ef450
+#[must_use]
+pub fn parse_particle_textures_ini(bytes: &[u8]) -> ParticleTextureTable {
+    let text = decode_latin1(bytes);
+    let body = text.split('$').next().unwrap_or(&text);
+    let mut lines = Vec::new();
+    for raw in body.lines() {
+        let stripped = raw.split(';').next().unwrap_or("").trim();
+        if !stripped.is_empty() {
+            lines.push(stripped);
+        }
+    }
+    if lines.is_empty() {
+        return ParticleTextureTable::default();
+    }
+    let expected = lines[0].parse::<usize>().unwrap_or(0);
+    let mut dds_names = Vec::with_capacity(expected);
+    for line in lines.iter().skip(1).take(expected) {
+        let base = line
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or(line)
+            .to_ascii_lowercase();
+        let dds = if let Some(stem) = base.strip_suffix(".tga") {
+            format!("{stem}.dds")
+        } else {
+            base
+        };
+        dds_names.push(dds);
+    }
+    ParticleTextureTable { dds_names }
+}
+
+/// One 2D windscreen effect channel configuration parsed from `Misc/Part2D.ini` (`RBR!0x005f7d40`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part2DChannelConfig {
+    pub buffer_size: usize,
+    pub min_emit_delay_s: f32,
+    pub max_emit_delay_s: f32,
+    pub life_time_s: f32,
+    pub fadeout_time_s: f32,
+    pub size: f32,
+    pub min_move_size: f32,
+    pub min_tilt_size: f32,
+    pub rgba: [f32; 4],
+    pub particle_speed: f32,
+    pub u_step: f32,
+    pub v_step: f32,
+}
+
+impl Default for Part2DChannelConfig {
+    fn default() -> Self {
+        Self {
+            buffer_size: 64,
+            min_emit_delay_s: 0.05,
+            max_emit_delay_s: 0.5,
+            life_time_s: 1.5,
+            fadeout_time_s: 0.5,
+            size: 0.01,
+            min_move_size: 0.011,
+            min_tilt_size: 0.010,
+            rgba: [1.0, 1.0, 1.0, 0.25],
+            particle_speed: 0.0008,
+            u_step: 1.0,
+            v_step: 0.1,
+        }
+    }
+}
+
+/// Full 12-channel 2D windscreen / camera-lens particle configuration parsed from `Misc/Part2D.ini`
+/// (`RBR!0x005f7d40`):
+/// - `0`: `[Effect Rain]`, `1`: `[Effect Rain Mid]`, `2`: `[Effect Rain Max]`,
+/// - `3`: `[Effect Rain Move]`, `4`: `[Effect Wiper Top]`, `5`: `[Effect Wiper Edge]`,
+/// - `6`: `[Effect Wiper Trail]`, `7`: `[Effect Bug Splash]`, `8`: `RainTrailMid`,
+/// - `9`: `RainTrailEnd`, `10`: `[Effect Break]`, `11`: `[Effect Camera Dirt]`.
+///
+/// Provenance: rbr_sse_non4gb:0x005f7d40, rbr_sse_non4gb:0x00452020
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part2DConfig {
+    /// `[Particle System] Minimum Car Speed` converted from km/h to m/s (`* 0.277778`, def `25 km/h`).
+    pub min_car_speed_mps: f32,
+    /// `[Particle System] Medium Car Speed` converted from km/h to m/s (def `75 km/h`).
+    pub medium_car_speed_mps: f32,
+    pub channels: [Part2DChannelConfig; 12],
+}
+
+impl Default for Part2DConfig {
+    fn default() -> Self {
+        let mut channels = [Part2DChannelConfig::default(); 12];
+        channels[0].buffer_size = 150;
+        channels[0].min_emit_delay_s = 0.005;
+        channels[0].size = 0.004;
+        channels[1].buffer_size = 150;
+        channels[1].min_emit_delay_s = 0.0015;
+        channels[1].size = 0.0045;
+        channels[2].buffer_size = 150;
+        channels[2].min_emit_delay_s = 0.0015;
+        channels[2].size = 0.005;
+        channels[3].buffer_size = 10;
+        channels[3].min_emit_delay_s = 0.5;
+        channels[3].life_time_s = 5.0;
+        channels[4].buffer_size = 100;
+        channels[4].size = 0.0075;
+        channels[4].rgba = [1.0, 1.0, 1.0, 12.0 / 255.0];
+        channels[5].buffer_size = 20;
+        channels[5].size = 0.01;
+        channels[5].rgba = [1.0, 1.0, 1.0, 12.0 / 255.0];
+        channels[6].buffer_size = 50;
+        channels[6].life_time_s = 0.6;
+        channels[6].fadeout_time_s = 0.6;
+        channels[6].rgba = [1.0, 1.0, 1.0, 16.0 / 255.0];
+        channels[7].buffer_size = 20;
+        channels[7].min_emit_delay_s = 0.2;
+        channels[7].life_time_s = 10.0;
+        channels[7].size = 0.02;
+        channels[7].rgba = [166.0 / 255.0, 153.0 / 255.0, 54.0 / 255.0, 1.0];
+        channels[10].buffer_size = 5;
+        channels[10].size = 0.3;
+        channels[10].rgba = [1.0, 1.0, 1.0, 1.0];
+        channels[11].buffer_size = 8;
+        channels[11].min_emit_delay_s = 0.01;
+        channels[11].max_emit_delay_s = 1.0;
+        channels[11].size = 0.08;
+        channels[11].rgba = [50.0 / 255.0, 45.0 / 255.0, 38.0 / 255.0, 1.0];
+        Self {
+            min_car_speed_mps: 25.0 * (1.0 / 3.6),
+            medium_car_speed_mps: 75.0 * (1.0 / 3.6),
+            channels,
+        }
+    }
+}
+
+/// Parses `Misc/Part2D.ini` into [`Part2DConfig`] (`RBR!0x005f7d40`).
+///
+/// Provenance: rbr_sse_non4gb:0x005f7d40
+#[must_use]
+pub fn parse_part2d_ini(bytes: &[u8]) -> Part2DConfig {
+    let doc = IniDoc::parse_bytes(bytes);
+    let mut cfg = Part2DConfig::default();
+    if let Some(ps) = doc.section("Particle System") {
+        if let Some(v) = ps.get_f32("Minimum Car Speed").filter(|v| v.is_finite() && *v >= 0.0) {
+            cfg.min_car_speed_mps = v * 0.277_778;
+        }
+        if let Some(v) = ps.get_f32("Medium Car Speed").filter(|v| v.is_finite() && *v >= 0.0) {
+            cfg.medium_car_speed_mps = v * 0.277_778;
+        }
+    }
+    let section_map: [(usize, &str); 10] = [
+        (0, "Effect Rain"),
+        (1, "Effect Rain Mid"),
+        (2, "Effect Rain Max"),
+        (3, "Effect Rain Move"),
+        (4, "Effect Wiper Top"),
+        (5, "Effect Wiper Edge"),
+        (6, "Effect Wiper Trail"),
+        (7, "Effect Bug Splash"),
+        (10, "Effect Break"),
+        (11, "Effect Camera Dirt"),
+    ];
+    for (slot, sec_name) in section_map {
+        let Some(sec) = doc.section(sec_name) else {
+            continue;
+        };
+        let ch = &mut cfg.channels[slot];
+        if let Some(n) = sec
+            .get_unquoted("Buffer Size")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            ch.buffer_size = n.min(512);
+        }
+        if let Some(v) = sec.get_f32("Min Emit Delay").or_else(|| sec.get_f32("Emit Delay"))
+            && v.is_finite()
+        {
+            ch.min_emit_delay_s = v.max(0.0005);
+        }
+        if let Some(v) = sec.get_f32("Max Emit Delay")
+            && v.is_finite()
+        {
+            ch.max_emit_delay_s = v.max(ch.min_emit_delay_s);
+        }
+        if let Some(v) = sec.get_f32("Life Time") && v.is_finite() {
+            ch.life_time_s = v.max(0.0);
+        }
+        if let Some(v) = sec.get_f32("Fadeout Time") && v.is_finite() {
+            ch.fadeout_time_s = v.max(0.0);
+        }
+        if let Some(v) = sec.get_f32("Size") && v.is_finite() {
+            ch.size = v.max(0.0005);
+        }
+        if let Some(v) = sec.get_f32("Min Move Size") && v.is_finite() {
+            ch.min_move_size = v.max(0.0005);
+        }
+        if let Some(v) = sec.get_f32("Min Tilt Size") && v.is_finite() {
+            ch.min_tilt_size = v.max(0.0005);
+        }
+        if let Some(v) = sec.get_f32("Particle Speed") && v.is_finite() {
+            ch.particle_speed = v.max(0.0);
+        }
+        if let Some(v) = sec.get_f32("U Step") && v.is_finite() {
+            ch.u_step = v;
+        }
+        if let Some(v) = sec.get_f32("V Step") && v.is_finite() {
+            ch.v_step = v;
+        }
+        let c = |k: &str, def: f32| {
+            sec.get_f32(k)
+                .filter(|v| v.is_finite())
+                .map_or(def, |v| (v / 255.0).clamp(0.0, 1.0))
+        };
+        ch.rgba = [
+            c("Red", ch.rgba[0]),
+            c("Green", ch.rgba[1]),
+            c("Blue", ch.rgba[2]),
+            c("Alpha", ch.rgba[3]),
+        ];
+    }
+    // Trail slots 8 & 9 inherit drop color/lifetime defaults from slot 3 (`Effect Rain Move`).
+    cfg.channels[8] = cfg.channels[3];
+    cfg.channels[9] = cfg.channels[3];
+    cfg
+}
+
+/// Retail `CSkidmarkPreset` (`80` bytes; `RBR!0x005e30d0`, `NGP!0x10038ba0`, `Maps/PS_*.ini`).
+///
+/// Provenance: rbr_sse_non4gb:0x005e30d0, ngp_dll:0x10038ba0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkidmarkPreset {
+    pub material_id: u32,
+    /// Texture column index (`0..7`) in `skidmarks.dds`.
+    pub texture_index: u32,
+    pub rgb: [f32; 3],
+    pub size_modifier: f32,
+    pub flush_threshold_m: f32,
+    pub general_add: f32,
+    pub rubber_reduction: f32,
+    pub rubber_multiplier: f32,
+    pub depth_reduction: f32,
+    pub depth_multiplier: f32,
+    pub dirt_reduction: f32,
+    pub dirt_multiplier: f32,
+}
+
+impl SkidmarkPreset {
+    /// Exact retail skidmark alpha formula (`RBR!0x005e3143..0x005e31aa`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005e3143
+    #[must_use]
+    pub fn eval_alpha(&self, rubber: f32, depth: f32, dirt: f32) -> f32 {
+        ((dirt + self.dirt_reduction) * self.dirt_multiplier
+            + (depth + self.depth_reduction) * self.depth_multiplier
+            + (rubber + self.rubber_reduction) * self.rubber_multiplier
+            + self.general_add)
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// One named particle emitter entry from `Maps/PS_*.ini` `; Emittors`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PsEmitterDef {
+    pub name: String,
+    pub class_name: String,
+    pub max_particles: u32,
+    pub emit_rate: f32,
+    pub cam_speed_mod: f32,
+    pub wind_strength: Option<f32>,
+}
+
+/// One wheel-surface signal handler entry from `Maps/PS_*.ini` `; Signal Handlers` (`RBR!0x005ddba0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PsSignalHandler {
+    pub material_id: u32,
+    pub emitter_name: String,
+    pub mass_flow_reduction: f32,
+    pub mass_flow_modifier: f32,
+    pub smoke_flow_reduction: f32,
+    pub smoke_flow_modifier: f32,
+    pub equalization: f32,
+    pub velocity_modifier: f32,
+    pub car_speed_factor: f32,
+    pub speed_reduction: f32,
+    pub speed_modifier: f32,
+    pub limit: f32,
+}
+
+/// One fake-smoke rear wake handler from `Maps/PS_*.ini` `; Fake Smoke Signal Handlers` (`RBR!0x005dfcc0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PsFakeSmokeHandler {
+    pub material_id: u32,
+    pub dirt_add: f32,
+    pub dirt_mod: f32,
+    pub smoke_add: f32,
+    pub smoke_mod: f32,
+    pub speed_add: f32,
+    pub speed_mod: f32,
+    pub speed_factor: f32,
+    pub emitter_name: String,
+}
+
+/// Parsed stage `Maps/PS_*.ini` particle, signal-handler, fake-smoke, and skidmark tables.
+///
+/// Provenance: rbr_sse_non4gb:0x005e30d0, ngp_dll:0x10038ba0, rbr_sse_non4gb:0x005ddba0, rbr_sse_non4gb:0x005dfcc0
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleSystemIni {
+    pub emitters: Vec<PsEmitterDef>,
+    pub signal_handlers: Vec<PsSignalHandler>,
+    pub skidmarks: Vec<SkidmarkPreset>,
+    /// 256-entry material-ID -> skidmark preset material-ID alias table (`CParticleSystem+0x518`).
+    pub skidmark_alias_lut: [u8; 256],
+    pub fake_smoke_handlers: Vec<PsFakeSmokeHandler>,
+}
+
+impl Default for ParticleSystemIni {
+    fn default() -> Self {
+        Self {
+            emitters: Vec::new(),
+            signal_handlers: Vec::new(),
+            skidmarks: Vec::new(),
+            skidmark_alias_lut: std::array::from_fn(|i| i as u8),
+            fake_smoke_handlers: Vec::new(),
+        }
+    }
+}
+
+/// Parses a `Maps/PS_*.ini` file into [`ParticleSystemIni`] (compatible with vanilla 0.35,
+/// Kahoo v5, and RSF P.R.I.M.E./E.V.O. `PS_*.ini` exports).
+#[must_use]
+pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
+    let text = decode_latin1(bytes);
+    let body = text.split('$').next().unwrap_or(&text);
+    let all_lines: Vec<&str> = body.lines().collect();
+
+    let extract_section_tokens = |header_needle: &str| -> Vec<String> {
+        let Some(start_idx) = all_lines.iter().position(|l| {
+            let t = l.trim();
+            t.starts_with(';') && t.to_ascii_lowercase().contains(&header_needle.to_ascii_lowercase())
+        }) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // Skip the banner divider line immediately after the title.
+        let mut i = start_idx + 1;
+        while i < all_lines.len() && all_lines[i].trim().starts_with("; ===") {
+            i += 1;
+        }
+        while i < all_lines.len() {
+            let trimmed = all_lines[i].trim();
+            if trimmed.starts_with("; ===") {
+                break;
+            }
+            let code = trimmed.split(';').next().unwrap_or("").trim();
+            if !code.is_empty() {
+                out.push(code.to_string());
+            }
+            i += 1;
+        }
+        out
+    };
+
+    let mut result = ParticleSystemIni::default();
+
+    // 1. `; Emittors`
+    let em_lines = extract_section_tokens(";  emittors");
+    if let Some(count) = em_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 5 > em_lines.len() {
+                break;
+            }
+            let name = em_lines[idx].clone();
+            let class_name = em_lines[idx + 1].clone();
+            let max_particles = em_lines[idx + 2].parse::<u32>().unwrap_or(0);
+            let emit_rate = em_lines[idx + 3].parse::<f32>().unwrap_or(0.0);
+            let cam_speed_mod = em_lines[idx + 4].parse::<f32>().unwrap_or(0.0);
+            idx += 5;
+            let mut wind_strength = None;
+            for _ in 0..4 {
+                if idx >= em_lines.len() {
+                    break;
+                }
+                let ftype = em_lines[idx].parse::<i32>().unwrap_or(0);
+                idx += 1;
+                if ftype != 0 && idx < em_lines.len() {
+                    if ftype == 4 {
+                        wind_strength = em_lines[idx].parse::<f32>().ok();
+                    }
+                    idx += 1;
+                }
+            }
+            result.emitters.push(PsEmitterDef {
+                name,
+                class_name,
+                max_particles,
+                emit_rate,
+                cam_speed_mod,
+                wind_strength,
+            });
+        }
+    }
+
+    // 2. `; Signal Handlers` (16 lines per entry)
+    let sh_lines = extract_section_tokens(";  signal handlers");
+    if let Some(count) = sh_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 16 > sh_lines.len() {
+                break;
+            }
+            let f = |off: usize| sh_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            result.signal_handlers.push(PsSignalHandler {
+                material_id: sh_lines[idx].parse::<u32>().unwrap_or(0),
+                emitter_name: sh_lines[idx + 1].clone(),
+                mass_flow_reduction: f(2),
+                mass_flow_modifier: f(3),
+                smoke_flow_reduction: f(5),
+                smoke_flow_modifier: f(6),
+                equalization: f(8),
+                velocity_modifier: f(9),
+                car_speed_factor: f(12),
+                speed_reduction: f(13),
+                speed_modifier: f(14),
+                limit: f(15),
+            });
+            idx += 16;
+        }
+    }
+
+    // 3. `; Skidmarks` (12 lines per entry)
+    let sk_lines = extract_section_tokens(";  skidmarks");
+    if let Some(count) = sk_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 12 > sk_lines.len() {
+                break;
+            }
+            let rgb_parts: Vec<f32> = sk_lines[idx + 2]
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok())
+                .collect();
+            let rgb = if rgb_parts.len() >= 3 {
+                [rgb_parts[0], rgb_parts[1], rgb_parts[2]]
+            } else {
+                [0.5, 0.5, 0.5]
+            };
+            let f = |off: usize| sk_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let mat_id = sk_lines[idx].parse::<u32>().unwrap_or(0);
+            if mat_id < 256 {
+                result.skidmark_alias_lut[mat_id as usize] = mat_id as u8;
+            }
+            result.skidmarks.push(SkidmarkPreset {
+                material_id: mat_id,
+                texture_index: sk_lines[idx + 1].parse::<u32>().unwrap_or(0),
+                rgb,
+                size_modifier: f(3),
+                flush_threshold_m: f(4).max(0.05),
+                general_add: f(5),
+                rubber_reduction: f(6),
+                rubber_multiplier: f(7),
+                depth_reduction: f(8),
+                depth_multiplier: f(9),
+                dirt_reduction: f(10),
+                dirt_multiplier: f(11),
+            });
+            idx += 12;
+        }
+    }
+
+    // 4. `; Skidmark Aliases` (`src_mat_id dst_mat_id` pairs)
+    let alias_lines = extract_section_tokens(";  skidmark aliases");
+    if let Some(count) = alias_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        for line in alias_lines.iter().skip(1).take(count) {
+            let mut it = line.split_whitespace();
+            if let (Some(src), Some(dst)) = (
+                it.next().and_then(|t| t.parse::<usize>().ok()),
+                it.next().and_then(|t| t.parse::<u8>().ok()),
+            ) && src < 256
+            {
+                result.skidmark_alias_lut[src] = dst;
+            }
+        }
+    }
+
+    // 5. `; Fake Smoke Signal Handlers` (9 lines per entry)
+    let fs_lines = extract_section_tokens(";  fake smoke signal handlers");
+    if let Some(count) = fs_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 9 > fs_lines.len() {
+                break;
+            }
+            let f = |off: usize| fs_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            result.fake_smoke_handlers.push(PsFakeSmokeHandler {
+                material_id: fs_lines[idx].parse::<u32>().unwrap_or(0),
+                dirt_add: f(1),
+                dirt_mod: f(2),
+                smoke_add: f(3),
+                smoke_mod: f(4),
+                speed_add: f(5),
+                speed_mod: f(6),
+                speed_factor: f(7),
+                emitter_name: fs_lines[idx + 8].clone(),
+            });
+            idx += 9;
+        }
+    }
+
+    result
 }
 
 /// Typed `[TextureInfo]` table from a stage's `track-<id>_<surf>.ini`.
@@ -5388,5 +6334,96 @@ AmbientRed = 0.6
         let vy_30 = 30.0 * (std::f32::consts::FRAC_PI_6).cos();
         let eff_30 = InputFilterChannelConfig::slip_attenuated_speed(30.0, vx_30, vy_30);
         assert!((eff_30 - 30.0 * (1.0 - 0.5 / std::f32::consts::FRAC_PI_3.sin())).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bundle4_tracks_surface_override_carinfo_weather_wind_part2d_and_ps_ini() {
+        // 1. NGP `Tracks.ini Surface` polarity (`ngp_dll:0x100d1280`: 0=Tarmac(1), 1=Gravel(0), 2=Snow(2), 99=fallback).
+        assert_eq!(ngp_resolve_stage_surface_code(20, Some(0)), 1); // Britain gravel overridden to Tarmac
+        assert_eq!(ngp_resolve_stage_surface_code(41, Some(1)), 0); // France tarmac overridden to Gravel
+        assert_eq!(ngp_resolve_stage_surface_code(20, Some(2)), 2); // Overridden to Snow
+        assert_eq!(ngp_resolve_stage_surface_code(10, Some(99)), 2); // Fallback -> Snow
+        assert_eq!(ngp_resolve_stage_surface_code(41, Some(99)), 1); // Fallback -> Tarmac
+        assert_eq!(ngp_resolve_stage_surface_code(20, None), 0); // Fallback -> Gravel
+        assert_eq!(ngp_surface_hint_from_tracks_ini(Some(0)), Some("TARMAC"));
+        assert_eq!(ngp_surface_hint_from_tracks_ini(Some(1)), Some("GRAVEL"));
+        assert_eq!(ngp_surface_hint_from_tracks_ini(Some(2)), Some("SNOW"));
+        assert_eq!(ngp_surface_hint_from_tracks_ini(Some(99)), None);
+
+        let doc = IniDoc::parse_str("[Map20]\nTrackName=Maps\\track-20\nSurface=0\n[Map41]\nTrackName=Maps\\track-41\nSurface=1\n");
+        let entries = parse_tracks_ini(&doc);
+        assert_eq!(entries[0].surface, Some(0));
+        assert_eq!(entries[1].surface, Some(1));
+
+        // 2. Shipped `misc.rbz` assets (`carinfo.ini`, `track_w.ini`, `nice_w.ini`, `bad_w.ini`, `particletextures.ini`, `Part2D.ini`).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let misc = root.join("misc.rbz");
+        if misc.is_file() {
+            let carinfo_txt = decode_latin1(&crate::vfs::read_rbz_entry(&misc, "Misc/carinfo.ini").unwrap());
+            let cars = parse_retail_carinfo_ini(&carinfo_txt).expect("parse carinfo.ini");
+            assert_eq!(cars.len(), 8);
+            assert_eq!(cars[0].cc, 1998);
+            assert_eq!(cars[0].bhp, 300);
+            assert_eq!(cars[0].suspension_key, "C0STRUTS");
+            assert!(!cars[0].is_flat_engine());
+            assert_eq!(cars[5].cylinders_raw, 14);
+            assert!(cars[5].is_flat_engine());
+            assert_eq!(cars[5].cylinder_count(), 4);
+            assert_eq!(cars[5].tyre_brand, 1);
+            assert_eq!(cars[5].torque_nm, 600);
+            assert_eq!(cars[7].bhp, 280);
+            assert_eq!(cars[7].bhp_rpm, 6400);
+
+            let tw = crate::vfs::read_rbz_entry(&misc, "Misc/track_w.ini").unwrap();
+            let w10 = parse_track_wind_ini(&tw, 10).expect("Track10 wind");
+            assert!((w10.wind_base_phys[0] - 10.0).abs() < 1e-4);
+            assert!((w10.wind_period_s - 1.0).abs() < 1e-4);
+            assert!((w10.rain_emitter.fall_height_m - 7.0).abs() < 1e-4);
+            assert!((w10.snow_emitter.fall_height_m - 12.0).abs() < 1e-4);
+
+            let nice = parse_weather_pool_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/nice_w.ini").unwrap());
+            let bad = parse_weather_pool_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/bad_w.ini").unwrap());
+            assert_eq!(nice.indices.len(), 59);
+            assert_eq!(bad.indices.len(), 59);
+            let nice_t10 = nice.find_for_track(10).expect("nice row for Track 10");
+            assert_eq!(nice_t10.weather, 1); // hazy
+            let bad_t10 = bad.find_for_track(10).expect("bad row for Track 10");
+            assert_eq!(bad_t10.weather, 6); // lightsnow
+            assert_eq!(bad_t10.initial_precip(), 50.0);
+
+            let ptex = parse_particle_textures_ini(
+                &crate::vfs::read_rbz_entry(&misc, "Misc/particletextures.ini").unwrap(),
+            );
+            assert_eq!(ptex.dds_names.len(), 61);
+            assert_eq!(ptex.dds_names[0], "ar_smoke_a.dds");
+
+            let p2d = parse_part2d_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/Part2D.ini").unwrap());
+            assert!((p2d.min_car_speed_mps - 25.0 * 0.277_778).abs() < 1e-3);
+            assert_eq!(p2d.channels[0].buffer_size, 150);
+            assert_eq!(p2d.channels[11].buffer_size, 8);
+        }
+
+        // 3. All 14 shipped `Maps/PS_*.ini` files parse skidmarks, aliases, emitters, signal handlers, and fake smoke.
+        let maps = root.join("Maps");
+        if maps.is_dir() {
+            let mut ps_count = 0usize;
+            for entry in std::fs::read_dir(&maps).unwrap().flatten() {
+                let p = entry.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("PS_") && name.ends_with(".ini") {
+                    let ps = parse_particle_system_ini(&std::fs::read(&p).unwrap());
+                    assert!(!ps.emitters.is_empty(), "{name}: expected emitters");
+                    if !name.contains("_LOW") {
+                        assert!(!ps.skidmarks.is_empty(), "{name}: expected skidmarks");
+                    }
+                    assert!(!ps.signal_handlers.is_empty(), "{name}: expected signal handlers");
+                    ps_count += 1;
+                }
+            }
+            assert!(ps_count >= 12, "expected shipped PS_*.ini files, got {ps_count}");
+            let arctic = parse_particle_system_ini(&std::fs::read(maps.join("PS_Arctic.ini")).unwrap());
+            assert_eq!(arctic.fake_smoke_handlers.len(), 1);
+            assert_eq!(arctic.fake_smoke_handlers[0].material_id, 103);
+        }
     }
 }
