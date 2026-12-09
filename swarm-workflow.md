@@ -16,7 +16,7 @@ Use `/swarm` only for **parallelizable read-only discovery** (independent subsys
 | **Verification / bug finding** | Optional | Optional fresh-context read-only `inherit` verifier | Strongly favors fresh context: breaks author confirmation bias when auditing diffs/invariants. |
 | **Bug fixing** | No | Main session | Stuck/anchored on a root cause, or bloated main context (if not `/compact`ing). |
 
-**Board hygiene:** Keep `/swarm` posts evidence-backed (`file:line`, binary VAs from `analysis/recovery/index.sqlite` / `rea`, concrete signatures). Resolve seam contradictions via `@mention` before editing code.
+**Board hygiene:** Keep `/swarm` posts evidence-backed (`file:line`, binary VAs verified directly via `objdump` / raw PE / REA / Ghidra alongside `analysis/recovery/index.sqlite`, concrete signatures). Resolve seam contradictions via `@mention` before editing code.
 
 ---
 
@@ -28,10 +28,12 @@ All `/swarm` workers run read-only in `workspace: "inherit"` (zero git worktree 
    - Clear any incoming High/Medium deferred handoffs for this crate from [deferred-to-audit.md](deferred-to-audit.md) and commit them before launching investigators so discovery runs against clean, current contracts.
 2. **Parallel Read-Only Discovery (`workspace: "inherit"`, 2–6 investigators):**
    - Partition investigators by subsystem/module with light overlap at cross-module seams (or deliberate overlap on tricky binary-RE questions).
+   - **Mandatory binary-ground-truth & map-discrepancy check (every investigator brief):** Instruct investigators to use `analysis/recovery/index.sqlite` to get the lay of the land (target VAs, call graph, RTTI vtables, hooks, existing `symbols`/`claims`/`gaps`), **ground their implementation spec directly in the shipped binaries** (`objdump -d -M intel` / raw PE bytes / REA / Ghidra) and shipped `out/rbr_game/` assets, and include a dedicated **`Map & Claim Discrepancies`** section listing every mismatch between `index.sqlite` / `analysis/knowledge/*.jsonl` and the binary (wrong symbol names, wrong claim constants/polarities, misclassified `plumbing_irrelevant` functions, missing hooks/callers, or Ghidra-unindexed pointer-table entry VAs) settled from the binary.
    - Do not edit files in the working copy while `inherit` investigators are actively reading.
-3. **Synthesis, High/Medium Fixes & Implementation (Main Session):**
-   - Reconcile investigator findings and seam contradictions (using `@mention` on the board if investigators need to re-check evidence).
-   - Fix High & Medium bugs ASAP (foundational/contract bugs first) and implement new features with discriminating tests, keeping separate commits by type (`fix` vs. `feat`).
+3. **Synthesis, Binary Verification, Implementation & Map Reconciliation (Main Session):**
+   - Reconcile investigator findings and seam contradictions (using `@mention` on the board if investigators need to re-check evidence), and independently verify every reported **`Map & Claim Discrepancies`** item (and any tricky equation/edge case) directly against the shipped binary before implementing.
+   - Fix High & Medium bugs ASAP (foundational/contract bugs first) and implement new features directly against binary ground truth with discriminating tests, keeping separate commits by type (`fix` vs. `feat`).
+   - Reconcile all confirmed map corrections, promoted `L3`/`L4` symbols, updated/new `claims.jsonl` entries, pruned `triage_dispositions.jsonl` rules, closed `gaps.jsonl` items, and any discovered unindexed pointer-table VAs back into `analysis/knowledge/` and rebuild `index.sqlite` via `python3 -B analysis/tools/build_map.py`.
 4. **Verification & End-of-Round Low-Severity Sweep (Main Session):**
    - Optionally run a fresh-context read-only `inherit` verifier over the diff, invariants, and tests.
    - Fix any verifier High/Medium findings immediately and batch all Low-severity findings into an end-of-round fix commit, update docs in a separate `docs` commit, run the merge gate (`cargo test --workspace --release`, `./scripts/clippy-all-os.sh`, `cargo build --release -p rbr-viewer`, plus `build_map.py` if `analysis/knowledge/` changed), and merge `--no-ff` into `main`.

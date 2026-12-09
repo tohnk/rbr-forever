@@ -1,15 +1,16 @@
 # RSF RBR Reconstruction — Engineering & Reverse-Engineering Workflow
 
-Updated: 2026-12-08  
+Updated: 2026-12-09  
 Goals & Roadmap: [plan.md](plan.md) · Parity Roadmap: [parity-roadmap.md](parity-roadmap.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
 
 ---
 
 ## 1. Core Reverse-Engineering Methodology
 
-1. **Clean-room derivation (`out/ref/` — including `out/ref/rerbr/` and archived cross-oracle notes — strictly quarantined unless unlocked by the user):**
-   - Query `analysis/recovery/index.sqlite` to enumerate target procedures, call graphs, and `NGP.dll` / `rbr_rx.dll` hooks.
-   - Decompile directly from the shipped binaries (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5.779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`) via REA/Ghidra and inspect real RSF data (`physics.rbz`, `Physics/`, `AudioFMOD/`, stages).
+1. **Clean-room derivation & Binary-as-Ground-Truth loop (`out/ref/` — including `out/ref/rerbr/` and archived cross-oracle notes — strictly quarantined unless unlocked by the user):**
+   - Treat `analysis/recovery/index.sqlite` as a **navigational atlas**, never as a substitute for the binaries: query it to enumerate target procedures, call graphs, RTTI vtables, `NGP.dll` / `rbr_rx.dll` hooks, and prior `claims.jsonl` / `gaps.jsonl` context.
+   - Verify every load-bearing equation, constant, polarity, branch, and struct layout directly against the **shipped binaries** (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5.779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`) via `objdump -d -M intel` / raw PE bytes and REA/Ghidra decompilation, alongside real RSF assets (`physics.rbz`, `Physics/`, `AudioFMOD/`, stages).
+   - **Map reconciliation on every slice:** Whenever binary inspection contradicts any entry in `analysis/knowledge/{symbols,claims,gaps,triage_dispositions}.jsonl` (wrong symbol name, wrong constant/polarity, misclassified `plumbing_irrelevant` helper, missing hook/caller, or Ghidra-unindexed pointer-table callback), settle the conflict strictly from the binary, implement against binary ground truth, and correct `analysis/knowledge/*.jsonl` + rebuild `index.sqlite` in the same slice so the recovery map grows strictly more accurate alongside the Rust codebase.
    - Export REA evidence bundles into `out/rea_bundles/<descriptive_name>.json` and always call `close_binary` when leaving a binary session.
 2. **Independent implementation & verification:**
    - Implement clean Rust in `crates/` backed by discriminating tests against authentic RSF assets that **fail** without the fix.
