@@ -35,6 +35,94 @@ pub struct AudioClip {
     pub samples: Vec<f32>,
 }
 
+/// Decoded track metadata extracted from retail Warthog 132-byte `"INFO"` `.ogg` preambles
+/// (`RBR!0x004dc2b0`: bytes `4..68` song title, `68..132` artist) with optional Vorbis comment
+/// (`TITLE=`/`ARTIST=`) fallback for custom community tracks.
+///
+/// Provenance: rbr_sse_non4gb:0x004dc2b0, rbr_sse_non4gb:0x004b4bf0
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OggTrackMetadata {
+    pub song: Option<String>,
+    pub artist: Option<String>,
+}
+
+impl OggTrackMetadata {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.song.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.artist.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
+}
+
+fn decode_fixed_latin1_cstr(slice: &[u8]) -> Option<String> {
+    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let decoded: String = slice[..nul].iter().map(|&b| char::from(b)).collect();
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Extracts song title and artist metadata from raw `.ogg` bytes without decoding PCM audio:
+/// 1. Primary (retail `RBR!0x004dc2b0`): parses Warthog's 132-byte `"INFO"` preamble (`+4..68` song, `+68..132` artist).
+/// 2. Fallback (custom tracks lacking `"INFO"`): reads standard Vorbis comment header (`TITLE=`/`ARTIST=`).
+///
+/// Provenance: rbr_sse_non4gb:0x004dc2b0
+#[must_use]
+pub fn extract_ogg_track_metadata(bytes: &[u8]) -> OggTrackMetadata {
+    let mut meta = OggTrackMetadata::default();
+    if bytes.len() >= 132 && &bytes[0..4] == b"INFO" {
+        meta.song = decode_fixed_latin1_cstr(&bytes[4..68]);
+        meta.artist = decode_fixed_latin1_cstr(&bytes[68..132]);
+        if !meta.is_empty() {
+            return meta;
+        }
+    }
+    // Optional standard Vorbis comment fallback (`\x03vorbis`) for custom user `.ogg` tracks.
+    let search_cap = bytes.len().min(65_536);
+    let hay = &bytes[..search_cap];
+    let Some(pos) = hay.windows(7).position(|w| w == b"\x03vorbis") else {
+        return meta;
+    };
+    let mut cur = pos + 7;
+    if cur + 4 > hay.len() {
+        return meta;
+    }
+    let vendor_len = u32::from_le_bytes(hay[cur..cur + 4].try_into().unwrap()) as usize;
+    cur = cur.saturating_add(4).saturating_add(vendor_len);
+    if cur + 4 > hay.len() {
+        return meta;
+    }
+    let comment_count = (u32::from_le_bytes(hay[cur..cur + 4].try_into().unwrap()) as usize).min(64);
+    cur += 4;
+    for _ in 0..comment_count {
+        if cur + 4 > hay.len() {
+            break;
+        }
+        let clen = u32::from_le_bytes(hay[cur..cur + 4].try_into().unwrap()) as usize;
+        cur += 4;
+        if clen > 4096 || cur + clen > hay.len() {
+            break;
+        }
+        let s = String::from_utf8_lossy(&hay[cur..cur + clen]);
+        cur += clen;
+        if let Some((k, v)) = s.split_once('=') {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("TITLE") && meta.song.is_none() {
+                meta.song = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("ARTIST") && meta.artist.is_none() {
+                meta.artist = Some(val.to_string());
+            }
+        }
+    }
+    meta
+}
+
 /// Decoded stereo `[left, right]` `f32` PCM buffer (`[-1.0, 1.0]`), preserving native L/R separation.
 #[derive(Debug, Clone)]
 pub struct StereoAudioClip {
@@ -1334,5 +1422,43 @@ mod tests {
             samples: vec![0.5; 16],
         };
         assert!(bad.resampled(48_000).samples.is_empty());
+    }
+
+    #[test]
+    fn stage1d_b3_extract_ogg_info_preamble_matches_shipped_music_corpus() {
+        // Synthetic Warthog 132-byte INFO preamble.
+        let mut fake = vec![0u8; 140];
+        fake[0..4].copy_from_slice(b"INFO");
+        fake[4..16].copy_from_slice(b"Burns Attack");
+        fake[68..82].copy_from_slice(b"Paul Oakenfold");
+        fake[132..136].copy_from_slice(b"OggS");
+        let meta = extract_ogg_track_metadata(&fake);
+        assert_eq!(meta.song.as_deref(), Some("Burns Attack"));
+        assert_eq!(meta.artist.as_deref(), Some("Paul Oakenfold"));
+
+        // Verify all 6 shipped music tracks inside `out/rbr_game/audio.dat`.
+        let dat_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/audio.dat");
+        if dat_path.is_file() {
+            let dat_bytes = std::fs::read(&dat_path).expect("read audio.dat");
+            let archive = rbr_formats::dat::DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+            let expected: &[(&str, Option<&str>, Option<&str>)] = &[
+                ("music/ba.ogg", Some("Burns Attack"), Some("Paul Oakenfold")),
+                ("music/creep.ogg", Some("CreepShow"), Some("Plump DJs")),
+                ("music/cy.ogg", Some("Cruel Youth"), Some("Pepe Deluxe")),
+                ("music/go.ogg", Some("Go"), Some("Andy Hunter")),
+                ("music/gt.ogg", Some("Gramophone Technician"), Some("Simon Withenshaw (Jez Remix)")),
+                ("music/sp.ogg", None, None),
+            ];
+            for &(entry_name, exp_song, exp_artist) in expected {
+                let entry = archive
+                    .find_by_path_suffix(entry_name)
+                    .unwrap_or_else(|| panic!("missing {entry_name} in audio.dat"));
+                let raw = archive.entry_bytes(&dat_bytes, entry).expect("entry bytes");
+                let parsed = extract_ogg_track_metadata(raw);
+                assert_eq!(parsed.song.as_deref(), exp_song, "{entry_name} song");
+                assert_eq!(parsed.artist.as_deref(), exp_artist, "{entry_name} artist");
+            }
+        }
     }
 }

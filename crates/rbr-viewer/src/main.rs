@@ -6379,6 +6379,7 @@ fn run_window_app(
         ffb_test: ffb::FfbTestSequence::default(),
         impact_fade_alpha: 0.0,
         smoothed_fps: 60.0,
+        music_banner: ReplayMusicBannerState::default(),
     };
     if let Some(req) = initial_async {
         match req {
@@ -7659,6 +7660,73 @@ impl SetupOverlaySession {
     }
 }
 
+/// Retail Replay music track overlay slide-in/out animator (`CMusic`, `RBR!0x004b4490` / `0x004b4bf0`):
+/// slides from `0.0` (`x = -400`) to `450.0` (`x = +50`) for `10.0 s` using retail's `0.0625`/60Hz
+/// exponential easing (`1 - 0.9375^(dt*60)`), then eases back out when `timer_s < 0`.
+#[derive(Debug, Clone, Default)]
+struct ReplayMusicBannerState {
+    last_track_gen: u64,
+    active: bool,
+    timer_s: f32,
+    slide_px: f32,
+    song_line: String,
+    artist_line: String,
+}
+
+impl ReplayMusicBannerState {
+    fn clear(&mut self) {
+        self.active = false;
+        self.timer_s = 0.0;
+        self.slide_px = 0.0;
+        self.song_line.clear();
+        self.artist_line.clear();
+    }
+
+    fn trigger(&mut self, gen_num: u64, song_line: String, artist_line: String) {
+        self.last_track_gen = gen_num;
+        if song_line.is_empty() && artist_line.is_empty() {
+            self.clear();
+            return;
+        }
+        self.active = true;
+        self.timer_s = 10.0;
+        self.slide_px = 0.0;
+        self.song_line = song_line;
+        self.artist_line = artist_line;
+    }
+
+    fn step(&mut self, dt: f32) -> Option<rbr_render::ReplayMusicBannerOverlay> {
+        if !self.active {
+            return None;
+        }
+        let dt_clamped = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        self.timer_s -= dt_clamped;
+        let alpha = 1.0 - (1.0f32 - 0.0625).powf(dt_clamped * 60.0);
+        if self.timer_s >= 0.0 {
+            if self.slide_px > 449.0 {
+                self.slide_px = 450.0;
+            } else {
+                self.slide_px += (450.0 - self.slide_px) * alpha;
+            }
+        } else if self.slide_px < 1.0 {
+            self.active = false;
+            self.slide_px = 0.0;
+            return None;
+        } else {
+            self.slide_px -= self.slide_px * alpha;
+        }
+        Some(rbr_render::ReplayMusicBannerOverlay {
+            song_line: self.song_line.clone(),
+            artist_line: self.artist_line.clone(),
+            slide_01: (self.slide_px / 450.0).clamp(0.0, 1.0),
+        })
+    }
+}
+
 struct ViewerApp {
     cli: CliArgs,
     config_path: PathBuf,
@@ -7719,6 +7787,7 @@ struct ViewerApp {
     ffb_test: ffb::FfbTestSequence,
     impact_fade_alpha: f32,
     smoothed_fps: f32,
+    music_banner: ReplayMusicBannerState,
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -12974,6 +13043,10 @@ impl ViewerApp {
             return;
         }
         if self.menu.open {
+            self.music_banner.clear();
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_replay_music_banner(None);
+            }
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
             if let Some(rx) = self.telemetry_dir_picker.as_ref() {
@@ -13713,6 +13786,8 @@ impl ViewerApp {
                         wheel_pans,
                         has_turbo: rrig.has_turbo,
                         all_wheels_offroad: replay_all_wheels_offroad,
+                        door_open_l: false,
+                        door_open_r: false,
                     });
                     if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
@@ -13720,8 +13795,33 @@ impl ViewerApp {
                             new_gear: usize::from(new_gear),
                         }]);
                     }
+                    let track_gen = audio.replay_track_generation();
+                    if track_gen != self.music_banner.last_track_gen {
+                        if let Some(meta) = audio.active_replay_track_metadata() {
+                            let song_line = meta
+                                .song
+                                .as_deref()
+                                .map(|s| self.menu.format_bstrings_arg("SSONG", "Song: %s", s))
+                                .unwrap_or_default();
+                            let artist_line = meta
+                                .artist
+                                .as_deref()
+                                .map(|a| self.menu.format_bstrings_arg("SARTIST", "Artist: %s", a))
+                                .unwrap_or_default();
+                            self.music_banner.trigger(track_gen, song_line, artist_line);
+                        } else {
+                            self.music_banner.last_track_gen = track_gen;
+                            self.music_banner.clear();
+                        }
+                    }
                 }
+                let banner_overlay = if rrig.clean_video {
+                    None
+                } else {
+                    self.music_banner.step(dt)
+                };
                 if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_replay_music_banner(banner_overlay);
                     let dt_precip = if rrig.player.paused {
                         0.0
                     } else {
@@ -13866,6 +13966,12 @@ impl ViewerApp {
             }
         }
 
+        if self.replay_rig.is_none() && self.music_banner.active {
+            self.music_banner.clear();
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_replay_music_banner(None);
+            }
+        }
         let bindings = self.input_mgr.bindings().clone();
         let mut finish_flush_status: Option<String> = None;
         if let Some(rig) = self.rig.as_mut() {
@@ -21086,6 +21192,7 @@ mod tests {
             ffb_test: crate::ffb::FfbTestSequence::default(),
             impact_fade_alpha: 0.0,
             smoothed_fps: 60.0,
+            music_banner: super::ReplayMusicBannerState::default(),
         }
     }
 
@@ -29148,6 +29255,7 @@ mod tests {
             ffb_test: crate::ffb::FfbTestSequence::default(),
             impact_fade_alpha: 0.0,
             smoothed_fps: 60.0,
+            music_banner: super::ReplayMusicBannerState::default(),
         };
 
         // 2. Simulate drag hover -> drop of subfolder (`Maps/`) -> auto-unwraps to `out/rbr_game`.
@@ -32049,5 +32157,64 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(reloaded.camera_settings.rigid_follow);
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn stage1d_b3_replay_music_banner_animation_and_locale_format() {
+        let mut banner = super::ReplayMusicBannerState::default();
+        assert!(banner.step(1.0 / 60.0).is_none());
+
+        banner.trigger(1, "Song: Burns Attack".into(), "Artist: Paul Oakenfold".into());
+        // After ~1.5 s (90 frames at 60 Hz), exponential ease-in should be > 99% resting (`x=+50`).
+        let mut last = None;
+        for _ in 0..90 {
+            last = banner.step(1.0 / 60.0);
+        }
+        let mid = last.expect("banner must stay active during 10s hold");
+        assert!(mid.slide_01 > 0.98, "expected eased-in slide_01 > 0.98, got {}", mid.slide_01);
+        assert_eq!(mid.song_line, "Song: Burns Attack");
+        assert_eq!(mid.artist_line, "Artist: Paul Oakenfold");
+
+        // Advance past 10.0 s hold and allow ease-out back to off-screen (`active = false`).
+        for _ in 0..800 {
+            let _ = banner.step(1.0 / 60.0);
+        }
+        assert!(
+            banner.step(1.0 / 60.0).is_none(),
+            "banner must ease out and deactivate after 10 s hold"
+        );
+
+        // Verify `LauncherMenu::format_bstrings_arg` uses shipped `SSONG`/`SARTIST` templates.
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if root.join("strings.rbz").is_file() {
+            let tmp_saves = std::env::temp_dir().join(format!(
+                "rbr_b3_music_banner_loc_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_saves);
+            let mut menu = super::LauncherMenu::new(
+                &root,
+                tmp_saves.clone(),
+                None,
+                None,
+                "dry",
+                false,
+                true,
+            );
+            assert_eq!(
+                menu.format_bstrings_arg("SSONG", "Song: %s", "Burns Attack"),
+                "Song: Burns Attack"
+            );
+            menu.set_locale(rbr_formats::locale::LocaleCode::Cze);
+            assert_eq!(
+                menu.format_bstrings_arg("SSONG", "Song: %s", "Burns Attack"),
+                "Skladba: Burns Attack"
+            );
+            assert_eq!(
+                menu.format_bstrings_arg("SARTIST", "Artist: %s", "Paul Oakenfold"),
+                "Autor: Paul Oakenfold"
+            );
+            let _ = std::fs::remove_dir_all(&tmp_saves);
+        }
     }
 }

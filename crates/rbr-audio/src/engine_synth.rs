@@ -334,6 +334,9 @@ pub struct EngineSynth {
     /// Optional retail 10-band car EQ (`audio.ini` `EnableEQOnCars`, non-FMOD path only; `RBR!0x004dda40`).
     car_eq: RetailCarTenBandEq,
     cabin_sr: f32,
+    /// Unfiltered pre-`400 Hz`-cabin-LP engine PCM (`CDXEngine+0x20df8`, `RBR!0x004ced33..0x004ced49`)
+    /// tapped directly by open/detached door cabin bleed (`RBR!0x004b13a1..0x004b1509`).
+    last_unfiltered_eng: f32,
 }
 
 impl EngineSynth {
@@ -383,6 +386,7 @@ impl EngineSynth {
                 low_shelf_freq_hz: 200.0,
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
+                last_unfiltered_eng: 0.0,
             };
             return (synth, Some(oneshots));
         }
@@ -436,6 +440,7 @@ impl EngineSynth {
                 low_shelf_freq_hz: 200.0,
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
+                last_unfiltered_eng: 0.0,
             },
             None,
         )
@@ -481,6 +486,7 @@ impl EngineSynth {
             low_shelf_freq_hz: 200.0,
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
+            last_unfiltered_eng: 0.0,
         }
     }
 
@@ -503,6 +509,7 @@ impl EngineSynth {
             low_shelf_freq_hz: 200.0,
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
+            last_unfiltered_eng: 0.0,
         }
     }
 
@@ -541,6 +548,21 @@ impl EngineSynth {
         self.car_eq.configure(enabled, noload, fullload);
     }
 
+    /// Configures `Audio/Cars/Cars.ini` `Car%d_LowShelfFrequency` (`RBR!0x004b1810` / `0x004ceaa0`,
+    /// default `300.0 Hz`, shipped `200.0 Hz`) off the RT thread.
+    pub fn set_low_shelf_freq_hz(&mut self, hz: f32) {
+        let clamped = sanitize_f32(hz, 300.0).clamp(20.0, 2000.0);
+        self.low_shelf_freq_hz = clamped;
+        self.low_shelf_lp.prepare(self.cabin_sr, clamped);
+    }
+
+    /// Returns the most recent pre-cabin-LP exterior engine sample (`CDXEngine+0x20df8`,
+    /// `RBR!0x004ced33..0x004ced49`) for left/right open-door cabin bleed (`0x004b13a1..0x004b1509`).
+    #[must_use]
+    pub const fn last_unfiltered_eng(&self) -> f32 {
+        self.last_unfiltered_eng
+    }
+
     /// True when an active FMOD Studio bank owns `event:/wind`.
     #[must_use]
     pub fn has_fmod_wind(&self) -> bool {
@@ -567,6 +589,7 @@ impl EngineSynth {
         self.low_shelf_lp.reset();
         self.tv_dir_lp.reset();
         self.car_eq.reset();
+        self.last_unfiltered_eng = 0.0;
         for l in &mut self.on_load {
             l.reset();
         }
@@ -646,12 +669,15 @@ impl EngineSynth {
         let sr = normalize_sample_rate(out_sample_rate);
         let doppler = sanitize_f32(doppler_pitch, 1.0).clamp(0.5, 2.0);
         if let Some(fmod) = &mut self.fmod_synth {
-            return fmod.next_stereo_sample(params, sr, doppler);
+            let (l, r) = fmod.next_stereo_sample(params, sr, doppler);
+            self.last_unfiltered_eng = 0.5 * (l + r);
+            return (l, r);
         }
         // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`) + NGP `0x004b0860`/`0x004b08de`:
         // mute engine synthesis whenever `rpm < engine_min_rpm` (vanilla `500.0`, NGP `0.75 * idle_rpm`).
         let min_rpm = sanitize_f32(params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
         if !params.engine_running || sanitize_f32(params.engine_rpm, 0.0) < min_rpm {
+            self.last_unfiltered_eng = 0.0;
             return (0.0, 0.0);
         }
         let s = self.next_eng_or_fallback(
@@ -754,6 +780,9 @@ impl EngineSynth {
         //    `MixScale` applies `[1.0, 2.5]` Q8 load+RPM pre-gain and 4:1 peak compression above `±0.5`.
         let eqed = self.car_eq.process(raw, load);
         let compressed = mix_scale_compress(eqed, load, rpm_clamped);
+        // Retail `RBR!0x004ced33..0x004ced49`: capture pre-cabin-LP engine PCM (`CDXEngine+0x20df8`)
+        // for open/detached door reflection bleed (`RBR!0x004b13a1..0x004b1509`).
+        self.last_unfiltered_eng = compressed * amp_engine;
 
         // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
         //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
@@ -917,6 +946,7 @@ mod tests {
             low_shelf_freq_hz: 200.0,
             cabin_sr: sr,
             car_eq: RetailCarTenBandEq::default(),
+            last_unfiltered_eng: 0.0,
         };
 
         // M3b: Exterior TV head-on (`tv_cam_active=true`, `camera_cone_deg=180.0` -> `dot=+1.0`):

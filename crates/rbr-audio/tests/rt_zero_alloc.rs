@@ -1841,3 +1841,75 @@ fn bundle2_rally_school_voiceover_7_locales_pause_gate_and_rt_zero_alloc() {
     assert_zero_rt_allocs("Bundle 2 Rally School DLS cue mix + pause/resume", counts);
     engine.reclaim_retired();
 }
+
+#[test]
+fn stage1d_b3_rt_callback_zero_allocs_with_all_new_car_sfx_rain_and_replay_duck() {
+    let tone = |freq: f32| -> Arc<AudioClip> {
+        Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: (0..1024)
+                .map(|i| (i as f32 * freq * std::f32::consts::TAU / 48_000.0).sin() * 0.4)
+                .collect(),
+        })
+    };
+    let stereo_tone = Arc::new(rbr_audio::StereoAudioClip {
+        sample_rate: 48_000,
+        frames: (0..2048)
+            .map(|i| {
+                let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.35;
+                [s, s]
+            })
+            .collect(),
+    });
+    let mut mixer = MixerState::new(
+        48_000.0,
+        EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic"),
+        [None, None, None],
+        [None, None, None],
+    )
+    .with_ambient_clips(rbr_audio::AmbientAudioClips {
+        cooler_steam: Some(tone(900.0)),
+        driveshaft_clicks: vec![tone(500.0); 13],
+        dogring_rattle: vec![tone(750.0); 8],
+        exhaust_pops_new: vec![tone(330.0); 11],
+        wind: Some(tone(220.0)),
+        music_replay_tracks: vec![stereo_tone],
+        ..rbr_audio::AmbientAudioClips::default()
+    });
+    mixer.prepare(48_000.0);
+    mixer.car_extras = rbr_audio::CarAudioExtras {
+        radiator_leak_01: 0.75,
+        wheel_broken_omega: [28.0, 22.0, 0.0, 35.0],
+        dogring_rattle_freq_hz: 18.0,
+        dogring_rattle_vol: 0.85,
+    };
+    mixer.set_params(AudioVehicleParams {
+        engine_rpm: 4800.0,
+        engine_running: true,
+        speed_mps: 25.0,
+        interior_view: true,
+        door_detached_l: true,
+        rain_intensity: 0.85,
+        wind_ambient: 0.6,
+        music_mode: MusicMode::Replay,
+        camera_distance_m: 18.0,
+        master_volume: 0.85,
+        ..AudioVehicleParams::default()
+    });
+    mixer.trigger_exhaust_pop_sequence(2);
+    let mut out = vec![0.0f32; 512 * 2];
+
+    let counts = measure_allocs(|| {
+        for _ in 0..400 {
+            mixer.mix_interleaved(&mut out, 2);
+        }
+        mixer.reset_stage_state();
+        mixer.trigger_exhaust_pop_sequence(1);
+        mixer.mix_interleaved(&mut out, 2);
+    });
+    assert_zero_rt_allocs(
+        "Bundle 3 cooler + driveshaft + dogring + exhaust seq + open-door bleed + rain resonator + replay duck",
+        counts,
+    );
+    assert_eq!(mixer.retired_count(), 0);
+}

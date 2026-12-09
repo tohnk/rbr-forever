@@ -378,6 +378,19 @@ pub struct CarTurntableOverlay {
     pub hovered: bool,
 }
 
+/// Retail Replay music track overlay banner (`CMusic`, `RBR!0x004b4490` / `0x004b4bf0` / `0x004dc2b0`):
+/// slides in from bottom-left (`x = -400 -> +50`, `y = 335`, `h = 55` in virtual 640×480 space)
+/// for `10.0 s` whenever Replay mode starts a track with Warthog `"INFO"` or Vorbis metadata.
+///
+/// Provenance: rbr_sse_non4gb:0x004b4490, rbr_sse_non4gb:0x004b4bf0, rbr_sse_non4gb:0x004dc2b0
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayMusicBannerOverlay {
+    pub song_line: String,
+    pub artist_line: String,
+    /// Normalized slide progress in `0.0..=1.0` (`0.0` = off-screen `x=-400`, `1.0` = resting `x=+50`).
+    pub slide_01: f32,
+}
+
 /// Pixel bounds of the 3D car turntable card (`card`, `header`, and inner 3D `viewport`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurntableCardRects {
@@ -457,6 +470,57 @@ pub enum MenuHit {
     PanelSubTab(usize),
     CarPreview,
     FooterLaunch,
+}
+
+fn draw_replay_music_banner(
+    b: &mut HudBatch<'_>,
+    banner: &ReplayMusicBannerOverlay,
+    sw: f32,
+    sh: f32,
+) {
+    // Retail 640×480 virtual coordinates (`RBR!0x004b45ed..0x004b4744`):
+    // `x = slide - 400.0` (`-400 -> +50`), `y = 335.0`, `h = 55.0`, `w = max(w_song, w_artist) + 72.0`.
+    let u = (sh / 480.0).max(0.5);
+    let slide_px = banner.slide_01.clamp(0.0, 1.0) * 450.0;
+    let x = (slide_px - 400.0) * u;
+    let y = 335.0 * u;
+    let h = 55.0 * u;
+    let text_px = 14.5 * u;
+    let w_song = b.text_width(&banner.song_line, text_px);
+    let w_artist = b.text_width(&banner.artist_line, text_px);
+    let w = (w_song.max(w_artist) + 72.0 * u).clamp(160.0 * u, sw * 0.75);
+
+    // Translucent dark backdrop (`0x004b4658`: color case 5 `(0, 0, 0, 0.5)`).
+    b.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.55]);
+
+    // Left music-note badge (`0x4c3` icon slot at `x + 5, y + 10`, color case 2 gray `0.309`).
+    let icon_col = [0.62, 0.62, 0.64, 0.92];
+    let ix = x + 9.0 * u;
+    let iy = y + 13.0 * u;
+    b.rect(ix + 10.0 * u, iy, 12.0 * u, 3.0 * u, icon_col);
+    b.rect(ix + 10.0 * u, iy + 3.0 * u, 2.5 * u, 19.0 * u, icon_col);
+    b.rect(ix + 19.5 * u, iy + 3.0 * u, 2.5 * u, 16.0 * u, icon_col);
+    b.rect(ix + 4.5 * u, iy + 19.0 * u, 8.0 * u, 6.0 * u, icon_col);
+    b.rect(ix + 14.0 * u, iy + 16.0 * u, 8.0 * u, 6.0 * u, icon_col);
+
+    // Retail `2.0 px`-wide vertical red accent divider (color case 1 normalized from MODULATE2X).
+    b.rect(
+        x + 42.0 * u,
+        y + 7.0 * u,
+        2.0 * u,
+        h - 14.0 * u,
+        [0.704, 0.172, 0.172, 1.0],
+    );
+
+    // White `SSONG` (`y = 345`) and `SARTIST` (`y = 367`) text lines.
+    let tx = x + 54.0 * u;
+    let white = [1.0, 1.0, 1.0, 1.0];
+    if !banner.song_line.is_empty() {
+        b.text(tx, y + 10.0 * u, &banner.song_line, text_px, white);
+    }
+    if !banner.artist_line.is_empty() {
+        b.text(tx, y + 32.0 * u, &banner.artist_line, text_px, white);
+    }
 }
 
 /// Uniform UI scale anchored to `1280×720` so HUD, launcher menu, pause menu, and virtual mirror
@@ -2186,6 +2250,7 @@ impl HudRenderer {
         screen_fade_alpha: f32,
         impact_fade_alpha: f32,
         fps_readout: Option<f32>,
+        replay_music_banner: Option<&ReplayMusicBannerOverlay>,
     ) {
         self.vertices.clear();
         self.indices.clear();
@@ -2356,6 +2421,12 @@ impl HudRenderer {
                     && hud.stage_results.is_none()
                 {
                     draw_replay_theater_bar(&mut b, rt, sw, sh, base_s);
+                    if let Some(mb) = replay_music_banner
+                        && mb.slide_01 > 0.002
+                        && (!mb.song_line.is_empty() || !mb.artist_line.is_empty())
+                    {
+                        draw_replay_music_banner(&mut b, mb, sw, sh);
+                    }
                 }
                 let min_top_y = if pn_drawn {
                     pn_y + 76.0 * top_s + 12.0 * base_s

@@ -1313,6 +1313,24 @@ impl LauncherMenu {
             .unwrap_or_else(|| english_default.to_string())
     }
 
+    /// Formats a localized `Strings/bstrings.<ext>` `%s` template (e.g. `SSONG = "Song: %s"`,
+    /// `SARTIST = "Artist: %s"`, `RBR!0x004b50e0`) while preserving original case and punctuation.
+    #[must_use]
+    pub fn format_bstrings_arg(&self, key: &str, default_fmt: &str, arg: &str) -> String {
+        let tmpl = self
+            .locale
+            .as_ref()
+            .and_then(|l| l.get_clean(key))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_fmt);
+        if tmpl.contains("%s") {
+            tmpl.replacen("%s", arg, 1)
+        } else {
+            format!("{tmpl} {arg}")
+        }
+    }
+
     /// Localizes a canonical stage/tyre surface token (`TARMAC`/`GRAVEL`/`SNOW`) via `bstrings.*`.
     #[must_use]
     pub fn tr_surface(&self, raw_surface: &str) -> String {

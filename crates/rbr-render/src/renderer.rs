@@ -588,6 +588,7 @@ pub struct Renderer {
     screen_fade_alpha: f32,
     impact_fade_alpha: f32,
     fps_readout: Option<f32>,
+    replay_music_banner: Option<crate::hud::ReplayMusicBannerOverlay>,
     stage_region: String,
     stage_is_snow: bool,
     lm_driver_config: LmDriverConfig,
@@ -1555,6 +1556,7 @@ impl Renderer {
             screen_fade_alpha: 0.0,
             impact_fade_alpha: 0.0,
             fps_readout: None,
+            replay_music_banner: None,
             stage_region: scene.stage_region.clone(),
             stage_is_snow: scene.atmosphere.weather_kind.is_snow(),
             lm_driver_config,
@@ -2169,6 +2171,15 @@ impl Renderer {
     /// Sets the live FPS readout displayed when `HudCustomization::show_fps` is enabled (`RBR!0x0044d152`).
     pub fn set_fps_readout(&mut self, fps: Option<f32>) {
         self.fps_readout = fps.filter(|v| v.is_finite() && *v > 0.0);
+    }
+
+    /// Sets the active Replay music track overlay banner (`RBR!0x004b4490` / `0x004dc2b0`),
+    /// displayed only in Replay mode outside Clean-Video mode.
+    pub fn set_replay_music_banner(
+        &mut self,
+        banner: Option<crate::hud::ReplayMusicBannerOverlay>,
+    ) {
+        self.replay_music_banner = banner;
     }
 
     /// Applies runtime retail `HedgeHog3D.dll` quality/LOD presets and toggles (`[Settings]`).
@@ -3864,6 +3875,7 @@ impl Renderer {
                 None,
                 0.0,
                 0.0,
+                None,
                 None,
             );
             self.last_frame_stats = FrameRenderStats::default();
@@ -6604,6 +6616,7 @@ impl Renderer {
                 self.screen_fade_alpha,
                 self.impact_fade_alpha,
                 self.fps_readout,
+                self.replay_music_banner.as_ref(),
             );
         } else {
             self.hud_renderer.clear_last_quad_count();

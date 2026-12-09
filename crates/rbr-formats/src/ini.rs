@@ -3871,11 +3871,73 @@ impl IngameSoundDefs {
     }
 }
 
+/// Parsed `Audio/Cars/Cars.ini` `[CARS]` table (`RBR!0x004b1810`, `0x004ceaa0`).
+///
+/// Note on retail dead-store keys (`RBR!0x004b1810`): `InsideCutFrequency` and `Car%d_LowShelfAmp`
+/// are parsed into memory but never read by `CDXEngine::vfn_08` (`0x004cebc0`), whereas
+/// `Car%d_LowShelfFrequency` (default `300.0`, shipped `200.0`) is read live at `0x004cee01`.
+///
+/// Provenance: rbr_sse_non4gb:0x004b1810, rbr_sse_non4gb:0x004ceaa0, rbr_sse_non4gb:0x004cebc0
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarsAudioIni {
+    pub inside_cut_frequency: f32,
+    pub car_eng_stems: [Option<String>; 8],
+    pub low_shelf_amp: [f32; 8],
+    pub low_shelf_freq_hz: [f32; 8],
+}
+
+impl Default for CarsAudioIni {
+    fn default() -> Self {
+        Self {
+            inside_cut_frequency: 300.0,
+            car_eng_stems: Default::default(),
+            low_shelf_amp: [0.0; 8],
+            low_shelf_freq_hz: [300.0; 8],
+        }
+    }
+}
+
+impl CarsAudioIni {
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let mut out = Self::default();
+        let Some(sec) = doc.section("CARS") else {
+            return out;
+        };
+        if let Some(v) = sec.get_f32("InsideCutFrequency") {
+            out.inside_cut_frequency = v.clamp(20.0, 20_000.0);
+        }
+        for slot in 0..8usize {
+            if let Some(stem) = sec.get_unquoted(&format!("Car{slot}")) {
+                let t = stem.trim();
+                if !t.is_empty() {
+                    out.car_eng_stems[slot] = Some(t.to_string());
+                }
+            }
+            if let Some(v) = sec.get_f32(&format!("Car{slot}_LowShelfAmp")) {
+                out.low_shelf_amp[slot] = v;
+            }
+            if let Some(v) = sec.get_f32(&format!("Car{slot}_LowShelfFrequency")) {
+                out.low_shelf_freq_hz[slot] = v.clamp(20.0, 2000.0);
+            }
+        }
+        out
+    }
+
+    /// Returns `Car%d_LowShelfFrequency` for `car_slot` (defaulting to slot 0, `300.0 Hz` if absent).
+    #[must_use]
+    pub fn low_shelf_freq_for_slot(&self, car_slot: Option<usize>) -> f32 {
+        self.low_shelf_freq_hz[car_slot.unwrap_or(0).min(7)]
+    }
+}
+
 /// Parsed `Audio/Cars/Effects.ini` (`[CAR::*]`, `[TIRE::SURFACES]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CarEffectsIni {
     pub exhaust_pops: Vec<String>,
     pub exhaust_pops_new: Vec<String>,
+    /// Per-car-slot `[CAR0..7::EXHAUSTNEW]` clip lists (`RBR!0x004b1560`).
+    pub exhaust_pops_new_by_car: [Vec<String>; 8],
     pub suspension: Vec<String>,
     pub bangs: Vec<String>,
     pub squeeks: Vec<String>,
@@ -3909,9 +3971,12 @@ impl CarEffectsIni {
         if let Some(sec) = doc.section("CAR::EXHAUST") {
             out.exhaust_pops = collect_numbered_prefix(sec, "pop");
         }
-        if let Some(sec) = doc.section("CAR0::EXHAUSTNEW") {
-            out.exhaust_pops_new = collect_numbered_prefix(sec, "pop");
+        for slot in 0..8usize {
+            if let Some(sec) = doc.section(&format!("CAR{slot}::EXHAUSTNEW")) {
+                out.exhaust_pops_new_by_car[slot] = collect_numbered_prefix(sec, "pop");
+            }
         }
+        out.exhaust_pops_new = out.exhaust_pops_new_by_car[0].clone();
         if let Some(sec) = doc.section("CAR::SUSPENSION") {
             out.suspension = collect_numbered_prefix(sec, "sus");
         }
