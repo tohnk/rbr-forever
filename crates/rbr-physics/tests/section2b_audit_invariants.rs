@@ -663,8 +663,8 @@ fn tier2_binary_fidelity_isa_damage_brake_flywheel_handbrake_viscous() {
     // #2 NGP!0x1004c830 4-term engine_power_multiplier.
     let d_oil = VehicleDamageState { oil_level: 0.0, ..VehicleDamageState::default() };
     assert!((d_oil.engine_power_multiplier() - 0.95).abs() < 1e-5);
-    let d_eng = VehicleDamageState { engine_health: 0.0, ..VehicleDamageState::default() };
-    assert!((d_eng.engine_power_multiplier() - 0.90).abs() < 1e-5);
+    let d_pump = VehicleDamageState { oil_pump_health: 0.0, ..VehicleDamageState::default() };
+    assert!((d_pump.engine_power_multiplier() - 0.90).abs() < 1e-5);
     let d_sump = VehicleDamageState { oil_sump_damage: 1.0, ..VehicleDamageState::default() };
     assert!((d_sump.engine_power_multiplier() - 0.90).abs() < 1e-5);
     let d_rad = VehicleDamageState { radiator_damage: 1.0, ..VehicleDamageState::default() };
@@ -1277,9 +1277,9 @@ fn round2_campaign_launch_and_restart_agree_for_all_dead_engine_causes() {
             },
         ),
         (
-            "dead_block",
+            "dead_oil_pump",
             VehicleDamageState {
-                engine_health: 0.05,
+                oil_pump_health: 0.05,
                 ..VehicleDamageState::default()
             },
         ),

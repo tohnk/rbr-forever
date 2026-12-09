@@ -1258,9 +1258,9 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
         );
     }
     assert!(
-        dmg_ov.engine_health < 0.995,
-        "sustained over-rev > 1.05*rpm_limit must degrade engine_health (got {:.4})",
-        dmg_ov.engine_health
+        dmg_ov.oil_level < 0.995,
+        "sustained over-rev > 1.05*rpm_limit must drain oil_level per NGP!0x1004ba6a (got {:.4})",
+        dmg_ov.oil_level
     );
 
     // 3. Two-parcel thermostat & radiator ODE (`RBR!0x00518890`, `0x00518610`): damaged radiator

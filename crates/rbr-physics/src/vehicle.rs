@@ -1114,13 +1114,13 @@ impl VehicleSim {
     /// Exact retail `CEngine::IsAlive` (`rbr_sse_non4gb:0x0050ecf0` + NGP `data_patch` at
     /// `0x0050ecfe -> 0.375 * idle_omega`):
     /// `engine_omega > thresh || (oil_pump_health >= 0.10 && oil_level >= 0.10 && blown_cyls < 3)`
-    /// (plus `engine_alive`, `!hydrolocked`, `engine_health >= 0.101`).
+    /// (gated on `engine_alive && !hydrolocked`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0050ecf0, ngp_dll:0x1004b9d0
     #[must_use]
     pub fn is_engine_alive(&self) -> bool {
         let dmg = &self.state.damage;
-        if dmg.hydrolocked || !dmg.engine_alive || dmg.engine_health < 0.101 {
+        if dmg.hydrolocked || !dmg.engine_alive {
             return false;
         }
         let idle_omega = self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
@@ -1727,6 +1727,9 @@ impl VehicleSim {
 
     /// Requests a manual upshift via RBR's dog-box shift actuator (clamped to top gear).
     pub fn shift_up(&mut self) {
+        if !self.state.damage.gear_actuator_intact {
+            return;
+        }
         self.auto_shift_redline_floor = None;
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let base = self.powertrain.target_gear;
@@ -1740,9 +1743,16 @@ impl VehicleSim {
     }
 
     /// Requests a manual downshift via RBR's dog-box shift actuator (down to Reverse = `0`,
-    /// subject to the shared forward-speed reverse lockout in [`PowertrainState::admit_gear_request`]).
+    /// subject to the shared forward-speed reverse lockout in [`PowertrainState::admit_gear_request`],
+    /// `neutral_lock`, and `gear_protection`).
     pub fn shift_down(&mut self) {
+        if !self.state.damage.gear_actuator_intact {
+            return;
+        }
         let base = self.powertrain.target_gear;
+        if self.powertrain.neutral_lock && base == 2 && self.state.forward_speed_mps.abs() > 0.5 {
+            return;
+        }
         if base > 0 {
             self.select_gear(base - 1);
         }
@@ -2026,7 +2036,8 @@ impl VehicleSim {
                     self.auto_shift_redline_floor = None;
                 }
             }
-            if !self.powertrain.shift_in_progress()
+            if self.state.damage.gear_actuator_intact
+                && !self.powertrain.shift_in_progress()
                 && self.state.shift_cooldown_s <= 0.0
                 && self.auto_shift_hold_s <= 0.0
             {
