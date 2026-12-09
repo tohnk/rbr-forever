@@ -3383,5 +3383,165 @@ class PreWave3HygieneToolingTests(unittest.TestCase):
         conn.close()
 
 
+class RelocSeedGeneratorTests(unittest.TestCase):
+    def _build_synthetic_pe32(self) -> tuple[bytes, dict[str, int]]:
+        """Build a minimal valid PE32 image with .text, .rdata, and .reloc exercising every filter."""
+        import struct
+
+        img_base = 0x00400000
+        text_rva, text_off, text_sz = 0x1000, 0x200, 0x400
+        rdata_rva, rdata_off, rdata_sz = 0x2000, 0x600, 0x200
+        reloc_rva, reloc_off, reloc_sz = 0x3000, 0x800, 0x200
+        buf = bytearray(0xA00)
+
+        # DOS + PE headers
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, 0x80)
+        buf[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", buf, 0x84, 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = 0x98
+        struct.pack_into("<H", buf, opt, 0x010B)
+        struct.pack_into("<I", buf, opt + 28, img_base)
+        struct.pack_into("<II", buf, opt + 96 + 5 * 8, reloc_rva, reloc_sz)
+
+        # Sections: .text (exec), .rdata, .reloc
+        sec = opt + 0xE0
+        for idx, (name, vrva, vsz, rptr, rsz, chars) in enumerate([
+            (b".text\0\0\0", text_rva, text_sz, text_off, text_sz, 0x60000020),
+            (b".rdata\0\0", rdata_rva, rdata_sz, rdata_off, rdata_sz, 0x40000040),
+            (b".reloc\0\0", reloc_rva, reloc_sz, reloc_off, reloc_sz, 0x42000040),
+        ]):
+            o = sec + idx * 40
+            buf[o : o + 8] = name
+            struct.pack_into("<IIIIIIHHI", buf, o + 8, vsz, vrva, rsz, rptr, 0, 0, 0, 0, chars)
+
+        # Fill .text with 0xCC padding so 16B entries look realistic
+        buf[text_off : text_off + text_sz] = b"\xcc" * text_sz
+
+        # Targets inside .text:
+        t_push_cb = img_base + text_rva + 0x10       # GOOD: pushed callback
+        t_movmem_cb = img_base + text_rva + 0x20     # GOOD: mov [esi+0x14], cb
+        t_rdata_fn = img_base + text_rva + 0x30      # GOOD: .rdata pointer table fn
+        t_this_adj = img_base + text_rva + 0x43      # GOOD: unaligned .rdata this-adjuster thunk
+        t_eh_stub = img_base + text_rva + 0x50       # REJECT: __ehhandler (b8 xx xx xx xx e9)
+        t_fs0_eh = img_base + text_rva + 0x60        # REJECT: pushed before mov eax, fs:[0]
+        t_catch_cont = img_base + text_rva + 0x76    # REJECT: mov eax, <cont>; ret
+        t_byte_tbl = img_base + text_rva + 0x80      # REJECT: movzx eax, byte ptr [eax + tbl]
+        t_jtab_data = img_base + text_rva + 0xA0     # REJECT: jump table data itself (is a reloc src)
+        t_jtab_case = img_base + text_rva + 0xC0     # REJECT: referenced ONLY from jump table slots
+        t_seh_except = img_base + text_rva + 0xD3    # REJECT: SEH __except filter (33 c0 40 c3 8b 65 e8)
+
+        # Target payloads
+        buf[text_off + 0x10 : text_off + 0x18] = b"\x55\x8b\xec\x83\xec\x08\x5d\xc3"
+        buf[text_off + 0x20 : text_off + 0x28] = b"\x8b\x44\x24\x04\x85\xc0\x74\x01"
+        buf[text_off + 0x30 : text_off + 0x38] = b"\x56\x8b\xf1\x33\xc0\x5e\xc3\x90"
+        buf[text_off + 0x42] = 0x05  # non-pad byte right before unaligned thunk
+        buf[text_off + 0x43 : text_off + 0x4B] = b"\x83\xe9\x1c\xe9\x10\x00\x00\x00"
+        buf[text_off + 0x50 : text_off + 0x5A] = b"\xb8\x00\x20\x40\x00\xe9\x00\x00\x00\x00"
+        buf[text_off + 0x60 : text_off + 0x68] = b"\x55\x8b\xec\x90\x90\x90\x5d\xc3"
+        buf[text_off + 0x70 : text_off + 0x76] = b"\xb8" + struct.pack("<I", t_catch_cont) + b"\xc3"
+        buf[text_off + 0x76 : text_off + 0x7E] = b"\x8b\x75\x08\x33\xc0\x5d\xc3\x90"
+        buf[text_off + 0x80 : text_off + 0x88] = b"\x00\x01\x02\x02\x02\x02\x02\x02"
+        buf[text_off + 0xC0 : text_off + 0xC8] = b"\x33\xc0\x5d\xc3\x90\x90\x90\x90"
+        buf[text_off + 0xD2] = 0x14
+        buf[text_off + 0xD3 : text_off + 0xDB] = b"\x33\xc0\x40\xc3\x8b\x65\xe8\x90"
+
+        # Reference sites inside .text (starting at +0x100)
+        reloc_text_rvas: list[int] = []
+        # 1. push t_push_cb; call ...
+        buf[text_off + 0x100] = 0x68
+        struct.pack_into("<I", buf, text_off + 0x101, t_push_cb)
+        buf[text_off + 0x105] = 0xE8
+        reloc_text_rvas.append(text_rva + 0x101)
+        # 2. mov dword ptr [esi+0x14], t_movmem_cb (c7 46 14 <imm32>)
+        buf[text_off + 0x110 : text_off + 0x113] = b"\xc7\x46\x14"
+        struct.pack_into("<I", buf, text_off + 0x113, t_movmem_cb)
+        reloc_text_rvas.append(text_rva + 0x113)
+        # 3. push t_eh_stub; call ...
+        buf[text_off + 0x120] = 0x68
+        struct.pack_into("<I", buf, text_off + 0x121, t_eh_stub)
+        reloc_text_rvas.append(text_rva + 0x121)
+        # 4. push t_fs0_eh; mov eax, fs:[0]
+        buf[text_off + 0x130] = 0x68
+        struct.pack_into("<I", buf, text_off + 0x131, t_fs0_eh)
+        buf[text_off + 0x135 : text_off + 0x13B] = b"\x64\xa1\x00\x00\x00\x00"
+        reloc_text_rvas.append(text_rva + 0x131)
+        # 5. mov eax, t_catch_cont; ret (at +0x70, imm at +0x71)
+        reloc_text_rvas.append(text_rva + 0x71)
+        # 6. movzx eax, byte ptr [eax + t_byte_tbl] (0f b6 80 <imm32>)
+        buf[text_off + 0x140 : text_off + 0x143] = b"\x0f\xb6\x80"
+        struct.pack_into("<I", buf, text_off + 0x143, t_byte_tbl)
+        reloc_text_rvas.append(text_rva + 0x143)
+        # 7. jmp [eax*4 + t_jtab_data] (ff 24 85 <imm32>) + 2-slot jump table at +0xA0
+        buf[text_off + 0x150 : text_off + 0x153] = b"\xff\x24\x85"
+        struct.pack_into("<I", buf, text_off + 0x153, t_jtab_data)
+        reloc_text_rvas.append(text_rva + 0x153)
+        struct.pack_into("<II", buf, text_off + 0xA0, t_jtab_case, t_jtab_case)
+        reloc_text_rvas.extend([text_rva + 0xA0, text_rva + 0xA4])
+
+        # Reference sites inside .rdata
+        reloc_rdata_rvas: list[int] = []
+        struct.pack_into("<III", buf, rdata_off, t_rdata_fn, t_this_adj, t_seh_except)
+        reloc_rdata_rvas.extend([rdata_rva + 0, rdata_rva + 4, rdata_rva + 8])
+
+        # Encode .reloc blocks (page text_rva and page rdata_rva)
+        pos = reloc_off
+        for page_rva, rvas in [(text_rva, reloc_text_rvas), (rdata_rva, reloc_rdata_rvas)]:
+            entries = [(3 << 12) | (r - page_rva) for r in rvas]
+            if len(entries) & 1:
+                entries.append(0)
+            blk_sz = 8 + 2 * len(entries)
+            struct.pack_into("<II", buf, pos, page_rva, blk_sz)
+            for j, e in enumerate(entries):
+                struct.pack_into("<H", buf, pos + 8 + j * 2, e)
+            pos += blk_sz
+        # Patch actual reloc dir size
+        struct.pack_into("<II", buf, opt + 96 + 5 * 8, reloc_rva, pos - reloc_off)
+
+        return bytes(buf), {
+            "push_cb": t_push_cb,
+            "movmem_cb": t_movmem_cb,
+            "rdata_fn": t_rdata_fn,
+            "this_adj": t_this_adj,
+            "eh_stub": t_eh_stub,
+            "fs0_eh": t_fs0_eh,
+            "catch_cont": t_catch_cont,
+            "byte_tbl": t_byte_tbl,
+            "jtab_data": t_jtab_data,
+            "jtab_case": t_jtab_case,
+            "seh_except": t_seh_except,
+        }
+
+    def test_reloc_filter_accepts_real_callbacks_and_rejects_switch_and_eh_noise(self) -> None:
+        import generate_reloc_seeds
+
+        pe_bytes, addrs = self._build_synthetic_pe32()
+        pe = generate_reloc_seeds.parse_pe_bytes(pe_bytes)
+        accepted, stats = generate_reloc_seeds.extract_reloc_filtered_seeds(pe)
+        expected = {addrs["push_cb"], addrs["movmem_cb"], addrs["rdata_fn"], addrs["this_adj"]}
+        self.assertEqual(accepted, expected)
+        self.assertGreaterEqual(stats["skipped_jtab_data"], 1)
+        self.assertGreaterEqual(stats["skipped_eh_target"], 2)
+        self.assertGreaterEqual(stats["skipped_ref_filter"], 4)
+
+    def test_curated_seed_loader_excludes_jtabs_and_keeps_funcs_and_callbacks(self) -> None:
+        import generate_reloc_seeds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "seeds.txt"
+            p.write_text(
+                "# comment\n"
+                "rbr_sse_non4gb 0x004ec660 func bundle1 # case 0\n"
+                "rbr_sse_non4gb 0x004ef898 jtab bundle1 # switch table\n"
+                "rbr_sse_non4gb 0x006254f0 callback bundle3 # trail cb\n"
+                "ngp_dll 0x10008294 jtab bundle2 # jtab\n"
+                "ngp_dll 0x1009e150 func bundle2 # proxy\n",
+                encoding="utf-8",
+            )
+            loaded = generate_reloc_seeds.load_curated_seed_vas(p)
+            self.assertEqual(loaded["rbr_sse_non4gb"], {0x004EC660, 0x006254F0})
+            self.assertEqual(loaded["ngp_dll"], {0x1009E150})
+
+
 if __name__ == "__main__":
     unittest.main()
