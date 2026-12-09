@@ -549,6 +549,7 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
             tyre_width: 0.23,
             surface: EffectSurfaceKind::Gravel,
             water_depth_m: 0.0,
+            ..Default::default()
         };
         let wheel_r = WheelEffectInput {
             contact_pos: Vec3::new(0.75, 0.0, z),
@@ -1180,8 +1181,8 @@ fn p4p1_headlights_night_reflections_windscreen_and_particle_atlas_render_on_gpu
     let mut renderer = Renderer::new_headless(&scene).expect("init P4P1 renderer");
     assert_eq!(
         renderer.shipped_sprite_textures_loaded(),
-        33,
-        "expected all 14 particles.dat + 19 WS_*.dds windscreen/lens sprite textures loaded"
+        34,
+        "expected all 14 particles.dat + 20 WS_*.dds windscreen/lens/background sprite textures loaded"
     );
 
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
@@ -1408,6 +1409,7 @@ fn p4p1_headlights_night_reflections_windscreen_and_particle_atlas_render_on_gpu
             tyre_width: 0.22,
             surface: EffectSurfaceKind::Gravel,
             water_depth_m: 0.0,
+            ..Default::default()
         });
         renderer.update_effects(&wheels, 0.04);
     }
@@ -2180,6 +2182,7 @@ fn batch2_rh5_clear_effects_resets_triggered_characters_and_break_skid_anchors_s
                 tyre_width: 0.22,
                 surface: EffectSurfaceKind::Tarmac,
                 water_depth_m: 0.0,
+                ..Default::default()
             }
         })
     };
@@ -4881,6 +4884,7 @@ fn retail_car_drop_shadow_classic_shadow_mode_sun_flares_and_water_splash_sheets
             tyre_width: 0.22,
             surface: EffectSurfaceKind::Water,
             water_depth_m: depth,
+            ..Default::default()
         })
     };
     for step in 0..7 {
@@ -5761,6 +5765,7 @@ fn stage1d_b3_hh3d_clip_planes_premove_flare_fog_and_post_process_filters() {
         tyre_width: 0.2,
         surface: rbr_render::EffectSurfaceKind::Tarmac,
         water_depth_m: 0.0,
+        ..Default::default()
     }; 4];
     r_pre.update_effects(&idle_wheels, 0.08);
     let avg_luma = |buf: &[u8]| -> f32 {

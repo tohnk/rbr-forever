@@ -425,6 +425,14 @@ pub struct StageSession {
     pub stage_index: i32,
     /// Resolved `Cars/Cars.ini` slot index (`0..=7`) emitted as NGP `car_.index_` (`NGP!0x100ccf70`).
     pub car_index: i32,
+    /// Retail `RBR!0x00566640` outside-assistance permission flag: when `true`, getting stuck in
+    /// `> 0.5 m` water for `>= 1.0 s` triggers an outside-assistance reset (`0x004e9b5d..0x004e9b9d`)
+    /// instead of retiring immediately with `TerminalDamage`.
+    pub mode_allows_outside_assistance: bool,
+    /// Saved deterministic stage-start RNG seed (`RBR!0x00567811..0x005678a0`, `[+0x1783c]`):
+    /// captured on fresh stage start and restored on stage restart so stochastic damage/misfire
+    /// rolls replay deterministically across restarts.
+    pub stage_start_rng_seed: u32,
     /// Retail `RBR!0x00576710` outside-assistance penalty tier for Call-for-Help / spectator recovery.
     pub assistance_rule: OutsideAssistanceRule,
     /// Stage A/B fidelity toggle (`AuthenticNgp75` default; preserved across `reset()`).
@@ -714,6 +722,8 @@ impl StageSession {
             stage_name,
             stage_index,
             car_index: 0,
+            mode_allows_outside_assistance: false,
+            stage_start_rng_seed: 1,
             assistance_rule: OutsideAssistanceRule::default(),
             fidelity_mode: FidelityMode::default(),
             stage_b_active_during_run: false,
@@ -979,6 +989,17 @@ impl StageSession {
     /// and non-retirement spectator recovery. Preserved across [`Self::reset`].
     pub fn set_outside_assistance_rule(&mut self, rule: OutsideAssistanceRule) {
         self.assistance_rule = rule;
+    }
+
+    /// Captures a fresh stage-start RNG seed (`is_restart == false`) or returns the previously
+    /// saved seed on stage restart (`is_restart == true`) (`RBR!0x00567811..0x005678a0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00567640
+    pub fn capture_or_restore_restart_rng_seed(&mut self, is_restart: bool, fresh_seed: u32) -> u32 {
+        if !is_restart || self.stage_start_rng_seed == 0 {
+            self.stage_start_rng_seed = fresh_seed.max(1);
+        }
+        self.stage_start_rng_seed
     }
 
     /// Configures Championship progressive false-start tracking (`RBR!0x005d0810`: `[10, 15, 30, 600]`,
@@ -2190,9 +2211,27 @@ impl StageSession {
                         && self.stopped_ticks > 0
                         && self.race_time_s >= STOPPED_MIN_STAGE_TIME_S
                     {
-                        if self.water_stuck_timer_s >= 1.0 {
-                            // Retail `RBR!0x004e9b47..0x004e9bc3`: stuck in > 0.5 m water >= 1.0 s.
+                        if vehicle.fatal_acceleration_triggered {
+                            // Retail `RBR!0x004e9b33..0x004e9bc3`: `DangerousAcceleration` latch
+                            // `[car+0x1668]` immediately retires once stopped (`race_time >= 5 s`).
                             if let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage) {
+                                events.push(StageEvent::IncidentSpeech(
+                                    IncidentSpeechKind::SendHeli,
+                                ));
+                                events.push(ev);
+                            }
+                        } else if self.water_stuck_timer_s >= 1.0 {
+                            // Retail `RBR!0x004e9b5d..0x004e9b9d`: stuck in > 0.5 m water >= 1.0 s.
+                            // Triggers outside-assistance reset (`0x004e8df0`) when permitted by mode;
+                            // retires ONLY when outside assistance is disallowed.
+                            if self.mode_allows_outside_assistance {
+                                self.water_stuck_timer_s = 0.0;
+                                if let Some((_, _, ev)) = self.trigger_spectator_recovery_inner() {
+                                    events.push(ev);
+                                }
+                            } else if let Some(ev) =
+                                self.retire_now(StageRetireReason::TerminalDamage)
+                            {
                                 events.push(StageEvent::IncidentSpeech(
                                     IncidentSpeechKind::SendHeli,
                                 ));
@@ -2412,6 +2451,30 @@ impl StageSession {
         };
         self.phase = StagePhase::Finished(result);
         Some(ev)
+    }
+}
+
+/// Retail stage-init damage difficulty mode switch (`RBR!0x00567640`, `0x00567731..0x0056775c`,
+/// jump tables `0x5678b0`/`0x5678c0`/`0x5678cc`):
+/// - Modes `1, 2, 4, 5` (Quick Rally / Rally School / Hotseat / Online): `global_diff`
+/// - Mode `3` (Rally Season): `season_diff`
+/// - Mode `6`: forced `DamageDifficulty::Reduced`
+/// - Mode `7` (Richard Burns Challenge): forced `DamageDifficulty::Realistic`
+/// - Modes `> 7` / `0`: default `DamageDifficulty::Reduced`
+///
+/// Provenance: rbr_sse_non4gb:0x00567640
+#[must_use]
+pub const fn stage_damage_difficulty_for_mode(
+    retail_mode: u32,
+    global_diff: rbr_physics::DamageDifficulty,
+    season_diff: rbr_physics::DamageDifficulty,
+) -> rbr_physics::DamageDifficulty {
+    match retail_mode {
+        1 | 2 | 4 | 5 => global_diff,
+        3 => season_diff,
+        6 => rbr_physics::DamageDifficulty::Reduced,
+        7 => rbr_physics::DamageDifficulty::Realistic,
+        _ => rbr_physics::DamageDifficulty::Reduced,
     }
 }
 
@@ -3737,6 +3800,161 @@ mod tests {
         assert!(
             !s_blocked.cfh_prompt_active,
             "L4: StageSession::update must suppress cfh_prompt_active on .col bit-15 no-CFH ground"
+        );
+    }
+
+    #[test]
+    fn residual_fatal_accel_water_cfh_mode_damage_rng_restore_and_ngp_split_catchup() {
+        use rbr_physics::DamageDifficulty;
+
+        // 1. Mode-to-damage-difficulty switch (`0x00567640`).
+        assert_eq!(
+            stage_damage_difficulty_for_mode(1, DamageDifficulty::Safe, DamageDifficulty::Realistic),
+            DamageDifficulty::Safe
+        );
+        assert_eq!(
+            stage_damage_difficulty_for_mode(3, DamageDifficulty::Safe, DamageDifficulty::Realistic),
+            DamageDifficulty::Realistic
+        );
+        assert_eq!(
+            stage_damage_difficulty_for_mode(6, DamageDifficulty::Off, DamageDifficulty::Off),
+            DamageDifficulty::Reduced
+        );
+        assert_eq!(
+            stage_damage_difficulty_for_mode(7, DamageDifficulty::Safe, DamageDifficulty::Safe),
+            DamageDifficulty::Realistic
+        );
+
+        let make_sess = || {
+            let samples: Vec<DrivelineSample> = (0..100)
+                .map(|i| DrivelineSample {
+                    position: Vec3::new(0.0, -(i as f32) * 10.0, 0.0),
+                    tangent: Vec3::NEG_Y,
+                    distance_m: i as f32 * 10.0,
+                })
+                .collect();
+            let dl = DrivelineTrack::from_samples(samples);
+            let markers = DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: Some(300.0),
+                split2_m: Some(600.0),
+                finish_m: 950.0,
+                stop_control_m: Some(990.0),
+            };
+            StageSession::from_parts(
+                "ResidualTest".into(),
+                10,
+                dl,
+                markers,
+                PaceNoteScheduler::new(
+                    Vec::new(),
+                    PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+                ),
+                Vec3::ZERO,
+                true,
+            )
+        };
+
+        // 2. Stage-start RNG seed capture & deterministic restart restore (`0x00567811..0x005678a0`).
+        let mut s_rng = make_sess();
+        assert_eq!(s_rng.capture_or_restore_restart_rng_seed(false, 0xABCD_1234), 0xABCD_1234);
+        assert_eq!(s_rng.capture_or_restore_restart_rng_seed(true, 0x9999_9999), 0xABCD_1234);
+        assert_eq!(s_rng.capture_or_restore_restart_rng_seed(false, 0x5555_6666), 0x5555_6666);
+
+        // 3. `DangerousAcceleration` fatal latch retires once stopped (`race_time >= 5.0 s`).
+        let mut s_fatal = make_sess();
+        let ok = VehicleState {
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        for _ in 0..55 {
+            s_fatal.update(&ok, &CarInputs::default(), 0.1);
+        }
+        let fatal_state = VehicleState {
+            fatal_acceleration_triggered: true,
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        for _ in 0..10 {
+            s_fatal.update(&fatal_state, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(
+            s_fatal.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
+        ));
+
+        // 4. Water-stuck (`>= 1.0 s`) triggers outside-assistance reset when `mode_allows_outside_assistance`
+        //    is true (does NOT retire!) and clears `water_stuck_timer_s`.
+        let mut s_wcfh = make_sess();
+        s_wcfh.mode_allows_outside_assistance = true;
+        for _ in 0..55 {
+            s_wcfh.update(&ok, &CarInputs::default(), 0.1);
+        }
+        let wet_stuck = VehicleState {
+            water_depth_m: 0.75,
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        let mut saw_cfh_reset = false;
+        for _ in 0..20 {
+            let evs = s_wcfh.update(&wet_stuck, &CarInputs::default(), 0.1);
+            if evs.iter().any(|e| matches!(e, StageEvent::CallForHelpReset { .. })) {
+                saw_cfh_reset = true;
+                break;
+            }
+        }
+        assert!(saw_cfh_reset, "water-stuck with outside assistance allowed must trigger CFH reset");
+        assert!(matches!(s_wcfh.phase, StagePhase::Running), "must not retire when CFH allowed");
+        assert_eq!(s_wcfh.water_stuck_timer_s, 0.0);
+
+        // 5. NGP `0x10007d20`/`0x10007fa0` single-tick ascending split + finish catch-up.
+        let mut s_catch = {
+            let samples: Vec<DrivelineSample> = (0..100)
+                .map(|i| DrivelineSample {
+                    position: Vec3::new(0.0, -(i as f32) * 2.0, 0.0),
+                    tangent: Vec3::NEG_Y,
+                    distance_m: i as f32 * 2.0,
+                })
+                .collect();
+            let dl = DrivelineTrack::from_samples(samples);
+            let markers = DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: Some(6.0),
+                split2_m: Some(12.0),
+                finish_m: 18.0,
+                stop_control_m: Some(120.0),
+            };
+            StageSession::from_parts(
+                "CatchupTest".into(),
+                10,
+                dl,
+                markers,
+                PaceNoteScheduler::new(
+                    Vec::new(),
+                    PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+                ),
+                Vec3::ZERO,
+                true,
+            )
+        };
+        let end_state = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -24.0, 0.0),
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        let evs = s_catch.update(&end_state, &CarInputs::default(), 0.1);
+        let split1_pos = evs
+            .iter()
+            .position(|e| matches!(e, StageEvent::SplitCrossed { split_index: 1, .. }));
+        let split2_pos = evs
+            .iter()
+            .position(|e| matches!(e, StageEvent::SplitCrossed { split_index: 2, .. }));
+        let finish_pos = evs
+            .iter()
+            .position(|e| matches!(e, StageEvent::StageFinished { .. }));
+        assert!(
+            matches!((split1_pos, split2_pos, finish_pos), (Some(a), Some(b), Some(c)) if a < b && b < c),
+            "single-tick jump past split1/split2/finish must fire in strict ascending order: {evs:?}"
         );
     }
 }

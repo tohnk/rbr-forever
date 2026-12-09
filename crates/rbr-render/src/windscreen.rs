@@ -109,6 +109,7 @@ struct BugSplash {
     life_s: f32,
     side_left: bool,
     side_right: bool,
+    color: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -468,6 +469,11 @@ impl WindscreenRenderer {
     /// `0x005f7040`): when `active == true`, only Slot 0 (`WS_rain_blur{_sub}`) and Slot 11
     /// (`Camera Dirt`) render instead of interior windscreen channels.
     pub(crate) fn set_camera_lens_mode(&mut self, active: bool, dirt_rate: f32) {
+        // Retail `RBR!0x005f6f6c`: evict Mode-7 camera lens dirt drops on camera mode transition.
+        if active != self.camera_lens_mode {
+            self.drops.retain(|d| !d.camera_lens);
+            self.lens_dirt_accum = 0.0;
+        }
         self.camera_lens_mode = active;
         self.camera_dirt_rate = if dirt_rate.is_finite() {
             dirt_rate.clamp(0.0, 40.0)
@@ -660,11 +666,26 @@ impl WindscreenRenderer {
             self.spawn_accum = 0.0;
         }
 
-        // Mode-7 Camera Dirt (`RBR!0x005f7040`, Slot 11): wheel spray onto external bonnet/bumper lens.
+        // Mode-7 Camera Dirt (`RBR!0x005f7040`, `0x005f25b0`, Slot 11): wheel spray onto external
+        // bonnet/bumper lens with retail `FLT_MAX` lifetime (`0x0074ea74`) & 8-slot ring eviction.
         if self.camera_lens_mode && self.camera_dirt_rate > 0.01 {
+            const MAX_CAMERA_LENS_DIRT_SLOTS: usize = 8;
             self.lens_dirt_accum += self.camera_dirt_rate * dt;
             while self.lens_dirt_accum >= 1.0 && self.drops.len() < MAX_DROPS {
                 self.lens_dirt_accum -= 1.0;
+                let lens_dirt_count = self
+                    .drops
+                    .iter()
+                    .filter(|d| d.camera_lens && d.life_s == f32::MAX)
+                    .count();
+                if lens_dirt_count >= MAX_CAMERA_LENS_DIRT_SLOTS
+                    && let Some(oldest_idx) = self
+                        .drops
+                        .iter()
+                        .position(|d| d.camera_lens && d.life_s == f32::MAX)
+                {
+                    self.drops.remove(oldest_idx);
+                }
                 let u = 0.05 + self.next_rand() * 0.90;
                 let v = 0.15 + self.next_rand() * 0.80;
                 let radius = (self.part2d_config.channels[11].size.max(0.012)) * (0.9 + self.next_rand() * 0.9);
@@ -673,7 +694,7 @@ impl WindscreenRenderer {
                     v,
                     radius,
                     age_s: 0.0,
-                    life_s: self.part2d_config.channels[11].life_time_s.clamp(1.0, 6.0),
+                    life_s: f32::MAX,
                     streaking: false,
                     is_snow: false,
                     tier: 2,
@@ -687,13 +708,19 @@ impl WindscreenRenderer {
             }
         }
 
-        // Dry-weather high-speed Bug Splash (`RBR!0x005f3380`, Slot 7, `WS_Bug_Splash.dds`).
+        // Dry-weather high-speed Bug Splash (`RBR!0x005f2080..0x005f23e0`, `CParticleEffectBugSplash`,
+        // vt `0x0074eff4`, Slot 7, `WS_Bug_Splash.dds`): retail `emit_delay = base / speed_factor`
+        // (`0x005f2240`) with 4 palette colors (`Alpha/Red/Green/Blue`..`3`).
         if !self.camera_lens_mode
             && input.precip_intensity < 0.05
             && !input.is_snow
             && input.speed_mps.abs() > min_move_speed * 1.4
         {
-            let bug_rate = ((input.speed_mps.abs() - min_move_speed * 1.4) * 0.015).clamp(0.0, 0.35);
+            let speed_factor =
+                ((input.speed_mps.abs() - min_move_speed) / min_move_speed.max(1.0)).clamp(0.05, 4.0);
+            let base_delay = self.part2d_config.channels[7].min_emit_delay_s.max(0.05);
+            let emit_delay = (base_delay / speed_factor).max(0.05);
+            let bug_rate = (1.0 / emit_delay).clamp(0.0, 2.0) * 0.15;
             self.bug_spawn_accum += bug_rate * dt;
             while self.bug_spawn_accum >= 1.0 && self.bug_splashes.len() < MAX_BUG_SPLASHES {
                 self.bug_spawn_accum -= 1.0;
@@ -701,6 +728,8 @@ impl WindscreenRenderer {
                 let v = 0.08 + self.next_rand() * 0.62;
                 let side_left = point_blade_side([u, v], left_pivot, cur_blade_ang, x_scale);
                 let side_right = point_blade_side([u, v], right_pivot, cur_blade_ang, x_scale);
+                let palette_idx = ((self.next_rand() * 4.0) as usize).min(3);
+                let color = self.part2d_config.bug_splash_palette[palette_idx];
                 self.bug_splashes.push(BugSplash {
                     u,
                     v,
@@ -709,6 +738,7 @@ impl WindscreenRenderer {
                     life_s: self.part2d_config.channels[7].life_time_s.clamp(8.0, 35.0),
                     side_left,
                     side_right,
+                    color,
                 });
             }
         }
@@ -767,7 +797,11 @@ impl WindscreenRenderer {
                     d.v += 0.008 * dt;
                 }
             } else if d.camera_lens {
-                d.v += 0.025 * dt;
+                // Sticky Mode-7 lens dirt spots (`life_s == f32::MAX`, `0x005f25bb`) stay fixed on
+                // the lens until ring-evicted or camera changes; lens raindrops slowly slide down.
+                if d.life_s != f32::MAX {
+                    d.v += 0.025 * dt;
+                }
             } else {
                 d.v += 0.012 * dt;
             }
@@ -884,7 +918,11 @@ impl WindscreenRenderer {
                 break;
             }
             let fade_in = (d.age_s / 0.12).clamp(0.0, 1.0);
-            let fade_out = ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0);
+            let fade_out = if d.life_s == f32::MAX {
+                1.0
+            } else {
+                ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0)
+            };
             let alpha = fade_in * fade_out;
             if alpha < 0.02 {
                 continue;
@@ -898,7 +936,7 @@ impl WindscreenRenderer {
                     rect_corners(d.u, d.v, rx, ry),
                     [0.94, 0.96, 1.0, alpha * 0.72],
                     WS_LAYER_CAM_ADD as f32,
-                    0.0,
+                    4.0,
                 );
                 quads += 1;
             } else if d.streaking {
@@ -911,7 +949,7 @@ impl WindscreenRenderer {
                     0.0,
                 );
                 quads += 1;
-                // Tail bead (`Part2D.ini` slot 9 `[Effect RainTrailEnd]`: `WS_Rain_addenddrop.dds`).
+                // Tail bead (`Part2D.ini` slot 8 `CParticleEffectRainTrailEnd`: `WS_Rain_addenddrop.dds`).
                 push_uv_quad(
                     &mut self.verts_cpu,
                     rect_corners(d.u, d.v + ry * 0.85, rx * 0.85, d.radius * 0.95),
@@ -981,7 +1019,11 @@ impl WindscreenRenderer {
                 break;
             }
             let fade_in = (d.age_s / 0.12).clamp(0.0, 1.0);
-            let fade_out = ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0);
+            let fade_out = if d.life_s == f32::MAX {
+                1.0
+            } else {
+                ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0)
+            };
             let alpha = fade_in * fade_out;
             if alpha < 0.02 {
                 continue;
@@ -994,7 +1036,7 @@ impl WindscreenRenderer {
                     rect_corners(d.u, d.v + ry * 0.12, rx * 1.05, ry * 1.05),
                     [1.0, 1.0, 1.0, alpha * 0.48],
                     WS_LAYER_CAM_SUB as f32,
-                    1.0,
+                    5.0,
                 );
                 quads += 1;
             } else if d.streaking {
@@ -1055,9 +1097,14 @@ impl WindscreenRenderer {
                 push_uv_quad(
                     &mut self.verts_cpu,
                     rect_corners(bug.u, bug.v, rx, ry),
-                    [0.95, 0.92, 0.80, fade * 0.85],
+                    [
+                        bug.color[0],
+                        bug.color[1],
+                        bug.color[2],
+                        (bug.color[3] * fade * 0.85).clamp(0.0, 1.0),
+                    ],
                     WS_LAYER_BUG_SPLASH as f32,
-                    2.0,
+                    6.0,
                 );
                 quads += 1;
             }

@@ -712,6 +712,8 @@ pub struct LauncherMenu {
     pub season_tier: u8,
     pub active_campaign: Option<RallyCampaign>,
     pub active_hotseat: Option<HotseatSession>,
+    /// Interactive Hotseat 2–4 player setup draft (`RBR!0x0058e4d0/570/670/eed0`).
+    pub hotseat_draft: rbr_gameplay::HotseatSetupDraft,
     pub selected_service_item: usize,
 
     // [3] Rally School
@@ -982,8 +984,14 @@ impl LauncherMenu {
         let trophy_cabinet = build_trophy_cabinet_from_menu_state(
             &active_prof.school_medals,
             &records,
+            &par_times,
             None,
         );
+        let initial_pref_cam = if matches!(active_prof.preferred_camera_mode, 1 | 3 | 4 | 5) {
+            active_prof.preferred_camera_mode
+        } else {
+            4
+        };
         let mut school = RallySchoolCurriculum::build(locale.as_ref());
         if locale_code != LocaleCode::Eng {
             school.apply_locale_with_titles(locale.as_ref(), true);
@@ -1106,11 +1114,14 @@ impl LauncherMenu {
             rally_sub_page: RallySubPage::CampaignAndHotseat,
             trophy_cabinet,
             stock_car_specs,
-            player_preferred_cameras: [4; 4],
+            player_preferred_cameras: [initial_pref_cam, 4, 4, 4],
             selected_rally_idx: 0,
             season_tier: 1,
             active_campaign: None,
             active_hotseat: None,
+            hotseat_draft: rbr_gameplay::HotseatSetupDraft::new(
+                profiles.first().map_or("PLAYER 1", |p| p.name.as_str()),
+            ),
             selected_service_item: 0,
             school,
             selected_lesson: 0,
@@ -1275,6 +1286,7 @@ impl LauncherMenu {
             season_tier: 1,
             active_campaign: None,
             active_hotseat: None,
+            hotseat_draft: rbr_gameplay::HotseatSetupDraft::new("PLAYER 1"),
             selected_service_item: 0,
             school,
             selected_lesson: 0,
@@ -2887,10 +2899,12 @@ impl LauncherMenu {
         let voice = self.active_voice_pack_id();
         let style = self.active_pacenote_style();
         let lead = self.pacenote_lead_s;
+        let pref_cam = self.restore_player_camera_mode(0);
         if let Some(p) = self.profiles.get_mut(self.selected_profile) {
             p.voice_pack = voice;
             p.pacenote_style = style;
             p.pacenote_lead_s = lead;
+            p.preferred_camera_mode = pref_cam;
             let pro_path = self
                 .saves_dir
                 .join("profiles")
@@ -3374,11 +3388,36 @@ impl LauncherMenu {
                             self.active_tab = MenuTab::Rally;
                             self.selected_service_item = 0;
                         } else if camp.rally_finished {
+                            let player_rank = camp.player_position();
+                            let rally_idx = camp.rally_index;
+                            let is_final = rally_idx + 1 >= camp.total_rallies;
+                            let player_pts = camp
+                                .standings
+                                .iter()
+                                .find(|s| s.is_player)
+                                .map_or(0, |s| s.championship_points);
+                            let champ_rank = 1
+                                + camp
+                                    .standings
+                                    .iter()
+                                    .filter(|s| !s.is_player && s.championship_points > player_pts)
+                                    .count();
                             banner_note = Some(format!(
-                                "RALLY COMPLETE! P{} OVERALL - PRESS [ENTER]",
-                                camp.player_position()
+                                "RALLY COMPLETE! P{player_rank} OVERALL - PRESS [ENTER]"
                             ));
                             self.active_tab = MenuTab::Rally;
+                            // Retail `CProfile::UnlockRallyStages` (`0x00599bf0`) +
+                            // `CGameflow::CheckSeasonCarUnlocks` (`0x00566540` -> `0x0059a250`).
+                            if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
+                                let _ = prof.unlock_rally_stages(rally_idx as u8);
+                                let _ = prof.apply_season_car_unlocks(
+                                    player_pts,
+                                    player_rank,
+                                    is_final,
+                                    champ_rank,
+                                );
+                            }
+                            self.save_active_profile();
                         } else {
                             banner_note = Some(format!(
                                 "STAGE DONE (P{}) - PRESS [ENTER] FOR NEXT STAGE",
@@ -3441,6 +3480,16 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
+                                // Persist retail `CProfile::UnlockItem` (`RBR!0x0059a250`) into profile `unlocked_mask`.
+                                if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
+                                    if let Some(sid) = outcome.unlocked_stage_id {
+                                        let _ = prof.unlock_item(sid as usize);
+                                    }
+                                    if let Some(car_slot) = outcome.unlocked_car_slot {
+                                        let _ = prof.unlock_item(car_slot);
+                                    }
+                                }
+                                self.save_active_profile();
                             }
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
@@ -3479,6 +3528,15 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
+                                if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
+                                    if let Some(sid) = outcome.unlocked_stage_id {
+                                        let _ = prof.unlock_item(sid as usize);
+                                    }
+                                    if let Some(car_slot) = outcome.unlocked_car_slot {
+                                        let _ = prof.unlock_item(car_slot);
+                                    }
+                                }
+                                self.save_active_profile();
                             }
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
@@ -4094,19 +4152,23 @@ impl LauncherMenu {
                 if let Some(st) = self.current_stage().cloned() {
                     self.record_stage_sidecar_expectation(&st.spec);
                     let p1 = self.active_profile_name().to_string();
-                    let p2 = self
-                        .profiles
-                        .iter()
-                        .find(|p| p.name != p1)
-                        .map_or_else(|| "DRIVER 2".to_string(), |p| p.name.clone());
+                    self.hotseat_draft.set_player_name(0, &p1);
+                    if self.hotseat_draft.player_names[1] == "PLAYER 2"
+                        && let Some(p2) = self.profiles.iter().find(|p| p.name != p1)
+                    {
+                        self.hotseat_draft.set_player_name(1, &p2.name);
+                    }
+                    let count = self.hotseat_draft.player_count;
+                    let names = self.hotseat_draft.active_driver_names();
                     self.active_hotseat = Some(HotseatSession::new_hotseat(
                         st.spec,
                         st.display_name,
                         self.current_condition().to_string(),
-                        vec![p1, p2],
+                        names,
                     ));
-                    self.status_message =
-                        Some("2-PLAYER HOTSEAT READY - PRESS [ENTER] FOR DRIVER 1".to_string());
+                    self.status_message = Some(format!(
+                        "{count}-PLAYER HOTSEAT READY - PRESS [ENTER] FOR DRIVER 1"
+                    ));
                 }
             }
             KeyCode::KeyB if !campaign_visible => {
@@ -5635,6 +5697,13 @@ impl LauncherMenu {
                                     .position(|s| s.eq_ignore_ascii_case(&p.pacenote_style))
                                     .unwrap_or(0);
                                 self.pacenote_lead_s = p.pacenote_lead_s;
+                                self.player_preferred_cameras[0] =
+                                    if matches!(p.preferred_camera_mode, 1 | 3 | 4 | 5) {
+                                        p.preferred_camera_mode
+                                    } else {
+                                        4
+                                    };
+                                self.refresh_trophy_cabinet();
                                 self.status_message = Some(format!(
                                     "ACTIVE PROFILE: {}{}",
                                     p.name.to_uppercase(),
@@ -7849,20 +7918,34 @@ impl LauncherMenu {
         let mut cab = build_trophy_cabinet_from_menu_state(
             &medals,
             &self.records,
+            &self.par_times,
             self.active_campaign.as_ref(),
         );
-        cab.wall_idx = prev_wall.min(cab.walls.len().saturating_sub(1));
-        cab.shelf_idx = prev_shelf.min(cab.current_wall().shelves.len().saturating_sub(1));
-        let cols = cab.current_wall().shelves[cab.shelf_idx].slots.len();
-        cab.col_idx = prev_col.min(cols.saturating_sub(1));
+        cab.set_cursor(prev_wall, prev_shelf, prev_col);
         self.trophy_cabinet = cab;
+    }
+
+    /// Active player camera slot index (`0..4`): returns the active Hotseat driver index when
+    /// running a Hotseat turn, otherwise slot `0` (`RBR!0x00566340`).
+    #[must_use]
+    pub fn active_player_camera_slot(&self) -> usize {
+        self.active_hotseat
+            .as_ref()
+            .map_or(0, |hs| hs.active_driver_idx.min(3))
     }
 
     /// Saves a retail player camera mode (`{1=Chase, 3=Bumper, 4=Bonnet, 5=Cockpit}`, `RBR!0x005663e0`)
     /// for player slot `slot` (`0..4`). Non-persisted modes (`FreeFly`, `TopDown`, `TV`) are ignored.
+    /// Slot `0` persists onto the active profile `.pro` file cleanly.
     pub fn save_player_camera_mode(&mut self, slot: usize, retail_mode_id: u8) {
         if slot < 4 && matches!(retail_mode_id, 1 | 3 | 4 | 5) {
             self.player_preferred_cameras[slot] = retail_mode_id;
+            if slot == 0 {
+                if let Some(p) = self.profiles.get_mut(self.selected_profile) {
+                    p.preferred_camera_mode = retail_mode_id;
+                }
+                self.save_active_profile();
+            }
         }
     }
 
@@ -7883,25 +7966,19 @@ impl LauncherMenu {
     #[must_use]
     pub fn stock_car_info_for_selected(&self) -> Option<&RetailCarInfoSpec> {
         let car = self.current_car()?;
-        let low = format!("{} {}", car.folder_name, car.display_name).to_ascii_lowercase();
-        let idx = if low.contains("xsara") {
-            0
-        } else if low.contains("accent") {
-            1
-        } else if low.contains("mg_zr") || low.contains("mg zr") {
-            2
-        } else if low.contains("evo_vii") || low.contains("evo vii") || low.contains("evo7") || low.contains("lancer") && low.contains("vii") {
-            3
-        } else if low.contains("206") {
-            4
-        } else if low.contains("impreza03") || low.contains("impreza 2003") || low.contains("impreza wrc 2003") {
-            5
-        } else if low.contains("corolla") {
-            6
-        } else if low.contains("impreza00") || low.contains("impreza 2000") || low.contains("impreza wrc 2000") {
-            7
-        } else {
-            return None;
+        // Match strictly against retail RBR's 8 stock car folder names (`out/rbr_game/Cars/`) so
+        // RSF mod cars (e.g. `Citroen_Xsara_KitCar`, `Xsara_2006`) never get misclassified as stock.
+        let folder = car.folder_name.trim().to_ascii_lowercase();
+        let idx = match folder.as_str() {
+            "xsara" => 0,
+            "accent" => 1,
+            "mg_zr" => 2,
+            "lancer_evo_vii" => 3,
+            "peugeot_206" => 4,
+            "impreza03" => 5,
+            "corolla" => 6,
+            "impreza00" => 7,
+            _ => return None,
         };
         self.stock_car_specs.get(idx)
     }
@@ -7945,7 +8022,8 @@ impl LauncherMenu {
         } else {
             sel.bstrings_key_locked
         };
-        let caption = self.tr_ui(caption_key, &sel.label);
+        let raw_caption = self.tr_ui(caption_key, &sel.label);
+        let caption = format_trophy_caption_template(&raw_caption, wall.dls_name, &sel.label, sel.tier);
         let wall_earned = wall.earned_slots();
         let wall_total = wall.total_slots().max(1);
         let all_earned = self.trophy_cabinet.earned_awards();
@@ -13117,18 +13195,102 @@ fn min_turning_radius_m(pts: &[([f32; 3], f32)], raw_lo: usize, raw_hi: usize) -
     min_r
 }
 
+/// Resolves the canonical retail Trophy Wall rally index (`0..6`, `RBR!0x007d2c80`:
+/// `0=Australia, 1=USA, 2=Britain, 3=France, 4=Arctic/Finland, 5=Japan`) from a campaign's
+/// stage IDs or rally title, avoiding alphabetical `BTreeMap` `season.rallies` index mismatch.
+fn trophy_rally_wall_index(camp: &RallyCampaign) -> Option<usize> {
+    for stage in &camp.itinerary {
+        let tid = parse_track_id_from_spec(&stage.stage_spec);
+        if tid > 0 {
+            for (wall_r_idx, ids) in rbr_gameplay::TROPHY_RALLY_STAGE_IDS.iter().enumerate() {
+                if ids.contains(&tid) {
+                    return Some(wall_r_idx);
+                }
+            }
+        }
+    }
+    let low = camp.title.to_ascii_lowercase();
+    if low.contains("australia") || low.contains("canberra") {
+        Some(0)
+    } else if low.contains("usa") || low.contains("ramada") || low.contains("america") {
+        Some(1)
+    } else if low.contains("brit") || low.contains("pirelli") || low.contains("england") || low.contains("wales") {
+        Some(2)
+    } else if low.contains("france") || low.contains("montblanc") || low.contains("mont blanc") || low.contains("cote") {
+        Some(3)
+    } else if low.contains("arctic") || low.contains("finland") || low.contains("snow") {
+        Some(4)
+    } else if low.contains("japan") || low.contains("hokkaido") {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+/// Formats retail `bstrings.eng` Trophy Room `printf` caption templates (`"%s"` placeholders,
+/// `RBR!0x005b4500..0x005b49e0`) cleanly so raw `%s` tokens never appear in the UI.
+fn format_trophy_caption_template(
+    template: &str,
+    wall_name: &str,
+    slot_label: &str,
+    tier: TrophyTier,
+) -> String {
+    if !template.contains("%s") {
+        return template.to_string();
+    }
+    let cup_word = if slot_label.contains("Super Cup") {
+        "Super Cup"
+    } else if slot_label.contains("Mug") {
+        "Mug"
+    } else if slot_label.contains("Cup") {
+        "Cup"
+    } else {
+        tier.badge()
+    };
+    let first_arg = if wall_name.eq_ignore_ascii_case("Season") {
+        if slot_label.starts_with("Champion") {
+            "Champion"
+        } else if slot_label.starts_with("Professional") {
+            "Professional"
+        } else {
+            "Novice"
+        }
+    } else if wall_name.eq_ignore_ascii_case("School") {
+        slot_label
+    } else {
+        wall_name
+    };
+    let mut out = template.replacen("%s", first_arg, 1);
+    if out.contains("%s") {
+        out = out.replacen("%s", cup_word, 1);
+    }
+    while out.contains("%s") {
+        out = out.replacen("%s", slot_label, 1);
+    }
+    out
+}
+
 fn build_trophy_cabinet_from_menu_state(
     school_medals: &[u8; 17],
     records: &StageRecordBook,
+    par_times: &StageParTimes,
     campaign: Option<&RallyCampaign>,
 ) -> TrophyCabinetState {
     let mut completed_ids: Vec<u32> = Vec::new();
     let mut record_ids: Vec<u32> = Vec::new();
-    for spec in records.records.keys() {
+    for (spec, rec) in &records.records {
         let tid = parse_track_id_from_spec(spec);
         if tid > 0 {
             completed_ids.push(tid);
-            record_ids.push(tid);
+            // Gate Stage Record medals on beating the stage's retail par time (`times.ini`)
+            // when available, instead of awarding records for any slow completion.
+            let beat_par = par_times
+                .entries
+                .get(&tid)
+                .map_or(rec.best_time_s > 0.0, |pt| rec.best_time_s <= pt.finish_s);
+            if beat_par {
+                record_ids.push(tid);
+            }
         }
     }
     let mut rally_best_pos = [None; 6];
@@ -13137,11 +13299,29 @@ fn build_trophy_cabinet_from_menu_state(
         && camp.rally_finished
     {
         let pos = camp.player_position().min(15) as u8;
-        if camp.rally_index < 6 {
-            rally_best_pos[camp.rally_index] = Some(pos);
+        if let Some(wall_r_idx) = trophy_rally_wall_index(camp) {
+            rally_best_pos[wall_r_idx] = Some(pos);
         }
-        let tier_idx = usize::from(camp.season_tier.saturating_sub(1)).min(2);
-        season_best_pos[tier_idx] = Some(pos);
+        // Only award Championship Season trophies after completing the final rally of the season,
+        // mapping `RallyCampaign.season_tier` (`1=Novice, 2=Pro, 3=Champion`) to retail Trophy
+        // Room shelf order `[0=Champion, 1=Pro, 2=Novice]` (`RBR!0x007d2b80`).
+        let completed_full_season = camp.total_rallies > 0 && camp.rally_index + 1 >= camp.total_rallies;
+        if completed_full_season {
+            let tier_idx = 2usize.saturating_sub(usize::from(camp.season_tier.saturating_sub(1)).min(2));
+            // Rank player by cumulative championship points across the season.
+            let player_pts = camp
+                .standings
+                .iter()
+                .find(|s| s.is_player)
+                .map_or(0, |s| s.championship_points);
+            let champ_rank = (1 + camp
+                .standings
+                .iter()
+                .filter(|s| !s.is_player && s.championship_points > player_pts)
+                .count())
+                .min(15) as u8;
+            season_best_pos[tier_idx] = Some(champ_rank);
+        }
     }
     TrophyCabinetState::from_progress(
         school_medals,

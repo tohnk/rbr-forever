@@ -21,7 +21,14 @@ pub const ARP_BODY_DT_S: f32 = 0.08;
 pub const ARP_WHEEL_DT_S: f32 = 0.04;
 /// `CAnimatedReplayCar` steering (`channel 2`) sampling interval in seconds (`3.125 Hz`, `0.32 s`).
 pub const ARP_STEER_DT_S: f32 = 0.32;
-/// Retail `0x0072ba84` inverse byte scale (`1.0 / 255.0`) used by `0x005ff770` & `0x005ff790`.
+/// `CAnimatedReplayCar` `channel 3` (`CSigEngineNoise`) sampling interval (`25 Hz`, `0.04 s`, `0x3d23d70a`).
+pub const ARP_ENGINE_DT_S: f32 = 0.04;
+/// `CAnimatedReplayCar` `channels 4..=11` (`CSigTireParticles` / `CSigTyreNoise`) interval (`6.25 Hz`, `0.16 s`, `0x3e23d70a`).
+pub const ARP_TIRE_FX_DT_S: f32 = 0.16;
+/// `CAnimatedReplayCar` `channel 12` (`CSigDrivetrainState`) sampling interval (`25 Hz`, `0.04 s`).
+pub const ARP_DRIVETRAIN_DT_S: f32 = 0.04;
+/// Retail `0x0072ba84` inverse byte scale (`1.0 / 255.0`) used by `0x005ff770`, `0x005ff790`,
+/// `0x005fa0c0`, `0x005f9df0`, and `0x005fd2c0`.
 const ARP_U8_INV_255: f32 = 1.0 / 255.0;
 /// `E88_Quant1` (`0x005f9b00`) inverse byte scale (`1.0 / 127.5`).
 const ARP_STEER_BYTE_SCALE: f32 = 1.0 / 127.5;
@@ -47,6 +54,211 @@ pub const fn channel_sample_stride(channel_id: u32) -> Option<usize> {
         4..=11 => Some(6), // 4-wheel CSigTyreNoise + CSigTireParticles (0.5× body rate)
         12 => Some(14),    // extra drivetrain/surface signal (present in Ghosts/rse5.arp)
         _ => None,
+    }
+}
+
+/// Retail bytewise truncation lerp (`C _ftol`) matching `RBR!0x005fb010` (`ch4..7`, `N=6`),
+/// `0x005fb070` (`ch8..11`, `N=6`), and `0x005fb0d0` (`ch12`, `N=14`).
+///
+/// Provenance: rbr_sse_non4gb:0x005fb010, rbr_sse_non4gb:0x005fb070, rbr_sse_non4gb:0x005fb0d0
+#[must_use]
+pub fn arp_lerp_bytes_trunc<const N: usize>(a: &[u8; N], b: &[u8; N], t: f32) -> [u8; N] {
+    let frac = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    std::array::from_fn(|i| {
+        let va = f32::from(a[i]);
+        let vb = f32::from(b[i]);
+        (va + (vb - va) * frac).clamp(0.0, 255.0) as u8
+    })
+}
+
+/// Decoded `channel 3` (`CSigEngineNoise`, 25 Hz, 8 B/sample in 1024-sample slabs) matching
+/// `RBR!0x005fa0c0` and `0x005fd2c0` (float-endpoint interpolation).
+///
+/// Provenance: rbr_sse_non4gb:0x005fa0c0, rbr_sse_non4gb:0x005fa840, rbr_sse_non4gb:0x005fd2c0
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArpEngineNoiseSample {
+    /// `+0x00`: Engine angular speed (`rad/s`, `b[0] / 255 * 1100.0`).
+    pub engine_rad_s: f32,
+    /// `+0x04`: Throttle / engine load (`[0..1]`, `b[1] / 255`).
+    pub throttle_load: f32,
+    /// `+0x08`: Turbo / secondary angular speed (`rad/s`, `b[2] / 255 * 1100.0`).
+    pub turbo_rad_s: f32,
+    /// `+0x0c`: Turbo / boost load (`[0..1]`, `b[3] / 255`).
+    pub turbo_load: f32,
+    /// `+0x10`: Wastegate / blow-off / exhaust factor (`[0..1]`, `b[4] / 255`).
+    pub exhaust_factor: f32,
+    /// `+0x18`: `b[5] / 255 * 0.3` (`[0x0072afcc] = 0.3`).
+    pub aux_03: f32,
+    /// `+0x1c`: `b[6] / 255 * 0.0002` (`[0x0073748c] = 0.0002`).
+    pub aux_0002: f32,
+    /// `+0x20..+0x2c`: 4 discrete boolean flags unpacked from `b[7]` bits `0..=3`.
+    pub flags: [bool; 4],
+}
+
+impl ArpEngineNoiseSample {
+    /// Unpacks an 8-byte `channel 3` record (`RBR!0x005fa0c0`).
+    #[must_use]
+    pub fn unpack(raw: [u8; 8]) -> Self {
+        Self {
+            engine_rad_s: f32::from(raw[0]) * ARP_U8_INV_255 * 1100.0,
+            throttle_load: f32::from(raw[1]) * ARP_U8_INV_255,
+            turbo_rad_s: f32::from(raw[2]) * ARP_U8_INV_255 * 1100.0,
+            turbo_load: f32::from(raw[3]) * ARP_U8_INV_255,
+            exhaust_factor: f32::from(raw[4]) * ARP_U8_INV_255,
+            aux_03: f32::from(raw[5]) * ARP_U8_INV_255 * 0.3,
+            aux_0002: f32::from(raw[6]) * ARP_U8_INV_255 * 0.0002,
+            flags: [
+                (raw[7] & 1) != 0,
+                ((raw[7] >> 1) & 1) != 0,
+                ((raw[7] >> 2) & 1) != 0,
+                ((raw[7] >> 3) & 1) != 0,
+            ],
+        }
+    }
+
+    /// Linearly interpolates two unpacked `CSigEngineNoise` endpoints (`RBR!0x005fd2c0`).
+    #[must_use]
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let f = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        Self {
+            engine_rad_s: a.engine_rad_s + (b.engine_rad_s - a.engine_rad_s) * f,
+            throttle_load: a.throttle_load + (b.throttle_load - a.throttle_load) * f,
+            turbo_rad_s: a.turbo_rad_s + (b.turbo_rad_s - a.turbo_rad_s) * f,
+            turbo_load: a.turbo_load + (b.turbo_load - a.turbo_load) * f,
+            exhaust_factor: a.exhaust_factor + (b.exhaust_factor - a.exhaust_factor) * f,
+            aux_03: a.aux_03 + (b.aux_03 - a.aux_03) * f,
+            aux_0002: a.aux_0002 + (b.aux_0002 - a.aux_0002) * f,
+            flags: a.flags,
+        }
+    }
+
+    /// Engine speed converted from angular velocity (`rad/s`) to RPM.
+    #[must_use]
+    pub fn engine_rpm(&self) -> f32 {
+        self.engine_rad_s * (60.0 / std::f32::consts::TAU)
+    }
+}
+
+/// Decoded `channels 4..=7` (`CSigTireParticles`, 6.25 Hz, 6 B/sample in 1024-sample slabs)
+/// matching `RBR!0x005fac70`, `0x005fb010`, and `0x005fdabe..0x005fdb61`.
+///
+/// Provenance: rbr_sse_non4gb:0x005fac70, rbr_sse_non4gb:0x005fb010, rbr_sse_non4gb:0x005fd2c0
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArpWheelParticleSample {
+    /// `[+0x80]`: Rubber wear `[0..1]` (`b[0] / 255`).
+    pub rubber_wear: f32,
+    /// `[+0x84]`: Surface parameter `[0..1]` (`b[1] / 255`).
+    pub surface_param: f32,
+    /// `[+0x88]`: Slip speed `[0..80 m/s]` (`b[2] / 255 * 80.0`).
+    pub slip_speed_mps: f32,
+    /// `[+0x90]`: Loose surface depth `[0..0.1 m]` (`b[3] / 255 * 0.1`).
+    pub loose_surface_depth_m: f32,
+    /// `[+0x94]`: Loose dirt flow `[0..2.0]` (`b[4] / 255 * 2.0`).
+    pub loose_dirt_flow: f32,
+    /// Raw `b[5]` byte (reserved/unused in retail unpack).
+    pub reserved_u8: u8,
+}
+
+impl ArpWheelParticleSample {
+    /// Unpacks a byte-lerped 6-byte `ch4..7` record (`RBR!0x005fdabe..0x005fdb61`).
+    #[must_use]
+    pub fn unpack(raw: [u8; 6]) -> Self {
+        Self {
+            rubber_wear: f32::from(raw[0]) * ARP_U8_INV_255,
+            surface_param: f32::from(raw[1]) * ARP_U8_INV_255,
+            slip_speed_mps: f32::from(raw[2]) * ARP_U8_INV_255 * 80.0,
+            loose_surface_depth_m: f32::from(raw[3]) * ARP_U8_INV_255 * 0.1,
+            loose_dirt_flow: f32::from(raw[4]) * ARP_U8_INV_255 * 2.0,
+            reserved_u8: raw[5],
+        }
+    }
+}
+
+/// Decoded `channels 8..=11` (`CSigTyreNoise`, 6.25 Hz, 6 B/sample in 1024-sample slabs) matching
+/// `RBR!0x005fae80`, `0x005fb070`, and `0x005fd794..0x005fd8a4`.
+///
+/// Provenance: rbr_sse_non4gb:0x005fae80, rbr_sse_non4gb:0x005fb070, rbr_sse_non4gb:0x005fd2c0
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArpWheelNoiseSample {
+    /// `[+0x00]`: Wheel index (`0..=3`).
+    pub wheel_index: u32,
+    /// `[+0x04]`: `b[0] / 255 * 0.2`.
+    pub param_04: f32,
+    /// `[+0x08]`: `b[3] / 255 * 1000.0`.
+    pub param_08: f32,
+    /// `[+0x10]`: `b[1] / 255 * 2.0`.
+    pub param_10: f32,
+    /// `[+0x14]`: Normal load `[0..10_000 N]` (`b[2] / 255 * 10_000.0`).
+    pub normal_load_n: f32,
+    /// `[+0x18]`: Retail constant `320.0` (`[0x0072bf14]`).
+    pub const_320: f32,
+    /// `[+0x1c]`: Slip velocity component A `[0..200]` (`b[5] / 255 * 200.0`).
+    pub slip_vel_1c: f32,
+    /// `[+0x28]`: Slip velocity component B `[0..200]` (`b[4] / 255 * 200.0`).
+    pub slip_vel_28: f32,
+}
+
+impl ArpWheelNoiseSample {
+    /// Unpacks a byte-lerped 6-byte `ch8..11` record (`RBR!0x005fd794..0x005fd8a4`).
+    #[must_use]
+    pub fn unpack(wheel_index: u32, raw: [u8; 6]) -> Self {
+        Self {
+            wheel_index,
+            param_04: f32::from(raw[0]) * ARP_U8_INV_255 * 0.2,
+            param_08: f32::from(raw[3]) * ARP_U8_INV_255 * 1000.0,
+            param_10: f32::from(raw[1]) * ARP_U8_INV_255 * 2.0,
+            normal_load_n: f32::from(raw[2]) * ARP_U8_INV_255 * 10_000.0,
+            const_320: 320.0,
+            slip_vel_1c: f32::from(raw[5]) * ARP_U8_INV_255 * 200.0,
+            slip_vel_28: f32::from(raw[4]) * ARP_U8_INV_255 * 200.0,
+        }
+    }
+}
+
+/// Decoded `channel 12` (`CSigDrivetrainState`, 25 Hz, 14 B/sample in 256-sample slabs) matching
+/// `RBR!0x005f9df0`, `0x005faa50`, and `0x005fb0d0`.
+///
+/// Provenance: rbr_sse_non4gb:0x005f9df0, rbr_sse_non4gb:0x005faa50, rbr_sse_non4gb:0x005fb0d0, rbr_sse_non4gb:0x005fd2c0
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArpDrivetrainSample {
+    /// `+0x00`: `b[0] / 255 * 1030.0 - 30.0`.
+    pub aux_00: f32,
+    /// `+0x04`: Gear index (`b[1] as u32`).
+    pub gear_index: u32,
+    /// `+0x08`: `b[2] / 255 * 300.0 - 80.0`.
+    pub aux_08: f32,
+    /// `+0x0c`: Gear / clutch flag (`b[3] as u32`).
+    pub gear_flag_0c: u32,
+    /// `+0x10`: Throttle `[0..1]` (`b[4] / 255`).
+    pub throttle: f32,
+    /// `+0x14`: Brake / clutch `[0..1]` (`b[5] / 255`).
+    pub brake_or_clutch: f32,
+    /// `+0x18`: `b[6] / 255 * 600.0`.
+    pub aux_18: f32,
+    /// `+0x1c`: Engine RPM `[0..8000]` (`b[7] / 255 * 8000.0`).
+    pub engine_rpm: f32,
+    /// `+0x20`: `b[8] / 255`.
+    pub aux_20: f32,
+    /// `+0x24`: `b[9] / 255`.
+    pub aux_24: f32,
+}
+
+impl ArpDrivetrainSample {
+    /// Unpacks a byte-lerped 14-byte `ch12` record (`RBR!0x005f9df0`; bytes `10..14` unused).
+    #[must_use]
+    pub fn unpack(raw: [u8; 14]) -> Self {
+        Self {
+            aux_00: f32::from(raw[0]) * ARP_U8_INV_255 * 1030.0 - 30.0,
+            gear_index: u32::from(raw[1]),
+            aux_08: f32::from(raw[2]) * ARP_U8_INV_255 * 300.0 - 80.0,
+            gear_flag_0c: u32::from(raw[3]),
+            throttle: f32::from(raw[4]) * ARP_U8_INV_255,
+            brake_or_clutch: f32::from(raw[5]) * ARP_U8_INV_255,
+            aux_18: f32::from(raw[6]) * ARP_U8_INV_255 * 600.0,
+            engine_rpm: f32::from(raw[7]) * ARP_U8_INV_255 * 8000.0,
+            aux_20: f32::from(raw[8]) * ARP_U8_INV_255,
+            aux_24: f32::from(raw[9]) * ARP_U8_INV_255,
+        }
     }
 }
 
@@ -87,7 +299,8 @@ pub struct ArpBlock {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArpWheelDescriptor {
     pub is_steerable: bool,
-    pub wheel_scale_04: f32,
+    /// `+0x04`: `u32` wheel mesh node ID (`RBR!0x005ff4fb`, `0x00600896`; e.g. `1316/1263/1265/1261` in `rse1.arp`).
+    pub wheel_node_id: u32,
     pub max_travel: f32,
     pub tie_rod_len: f32,
     pub wishbone_len: f32,
@@ -104,6 +317,7 @@ pub struct ArpWheelDescriptor {
     pub axle_local: [f32; 3],
     pub kingpin_x: f32,
     pub min_strut_len: f32,
+    /// `+0x90`: active `f32` param (e.g. `-0.05` in `rse1.arp`); `+0x94..+0x9c` unread padding.
     pub tail: [f32; 4],
 }
 
@@ -193,9 +407,10 @@ impl ArpWheelDescriptor {
         let f = |off: usize| f32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]);
         let v3 = |off: usize| [f(off), f(off + 4), f(off + 8)];
         let is_steerable = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) != 0;
+        let wheel_node_id = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
         Self {
             is_steerable,
-            wheel_scale_04: f(0x04),
+            wheel_node_id,
             max_travel: f(0x08),
             tie_rod_len: f(0x0c),
             wishbone_len: f(0x10),
@@ -254,26 +469,47 @@ impl ArpWheelDescriptor {
         let r_s2 = l_eff * l_eff - h * h;
         let a = (self.wishbone_len * self.wishbone_len - r_s2 + d_p * d_p) / (2.0 * d_p);
         let sgn_arm = if self.sgn_arm < 0.0 { -1.0 } else { 1.0 };
-        let b = sgn_arm * (self.wishbone_len * self.wishbone_len - a * a).max(0.0).sqrt();
+        // Exact retail `RBR!0x005ffa8f..0x005ffb4e`: clamp `cos_arm` to `[-1, 1]` and rescale cleanly
+        // along the wishbone circle so out-of-reach targets stay pinned to radius `wishbone_len`.
+        let cos_arm = (a / self.wishbone_len).clamp(-1.0, 1.0);
+        let sin_arm = sgn_arm * (1.0 - cos_arm * cos_arm).max(0.0).sqrt();
         let lbj_vf = vec3_add(
             self.arm_pivot,
-            vec3_add(vec3_scale(e_x, a), vec3_scale(e_y, b)),
+            vec3_add(
+                vec3_scale(e_x, self.wishbone_len * cos_arm),
+                vec3_scale(e_y, self.wishbone_len * sin_arm),
+            ),
         );
 
-        // Step 2: World kingpin axis `K_world`.
+        // Step 2: World kingpin axis `K_world` and knuckle-local kingpin axis `K_local`
+        // (`RBR!0x005ffc8c..0x005ffe48`: `K_local = (kingpin_x, 0, l_s) / l_eff`).
         let k_world = vec3_norm(vec3_sub(self.strut_top, lbj_vf))?;
+        let k_local = [self.kingpin_x / l_eff, 0.0, l_s / l_eff];
 
-        // Step 3: Tie-rod sphere intersection around `K_world` -> Knuckle Basis `M_knuckle`.
-        let rack_disp = if self.is_steerable { steer_rack_disp } else { 0.0 };
-        let p_rack = vec3_add(self.rack_origin, vec3_scale(self.rack_dir, rack_disp));
-        let r_tie_vec = vec3_sub(p_rack, lbj_vf);
-        let z_t = self.tie_local[2];
-        let r_t = self.tie_local[0].hypot(self.tie_local[1]);
+        // Step 3: Project `tie_local` and knuckle `+X = (1, 0, 0)` perpendicular to `K_local`
+        // (`0x005ffce1..0x005ffe50`), solve tie-rod circle around `K_world`, and reconstruct
+        // true knuckle basis (`0x0060017c..0x006002b8`).
+        let z_t = vec3_dot(self.tie_local, k_local);
+        let t_perp = vec3_sub(self.tie_local, vec3_scale(k_local, z_t));
+        let r_t = vec3_len(t_perp);
         if r_t <= 1e-6 {
             return None;
         }
-        let c_off = self.tie_local[0] / r_t;
-        let s_off = self.tie_local[1] / r_t;
+        let u_tie_loc = vec3_scale(t_perp, 1.0 / r_t);
+        let v_tie_loc = vec3_cross(k_local, u_tie_loc);
+
+        let x_perp = vec3_sub([1.0, 0.0, 0.0], vec3_scale(k_local, k_local[0]));
+        let x_perp_len = vec3_len(x_perp);
+        if x_perp_len <= 1e-6 {
+            return None;
+        }
+        let x_kn_loc = vec3_scale(x_perp, 1.0 / x_perp_len);
+        let c_off = vec3_dot(x_kn_loc, u_tie_loc);
+        let s_off = vec3_dot(x_kn_loc, v_tie_loc);
+
+        let rack_disp = if self.is_steerable { steer_rack_disp } else { 0.0 };
+        let p_rack = vec3_add(self.rack_origin, vec3_scale(self.rack_dir, rack_disp));
+        let r_tie_vec = vec3_sub(p_rack, lbj_vf);
 
         let h_r = vec3_dot(r_tie_vec, k_world);
         let c_r = vec3_sub(r_tie_vec, vec3_scale(k_world, h_r));
@@ -287,15 +523,17 @@ impl ArpWheelDescriptor {
         let cos_a = ((r_t * r_t + d_r * d_r - r_eff2) / (2.0 * r_t * d_r)).clamp(-1.0, 1.0);
         let sgn_tie = if self.sgn_tie < 0.0 { -1.0 } else { 1.0 };
         let sin_a = sgn_tie * (1.0 - cos_a * cos_a).max(0.0).sqrt();
-        let t_dir = vec3_add(vec3_scale(u_r, cos_a), vec3_scale(v_r, sin_a));
 
-        let k_cross_t = vec3_cross(k_world, t_dir);
-        let x_kn = vec3_norm(vec3_sub(
-            vec3_scale(t_dir, c_off),
-            vec3_scale(k_cross_t, s_off),
+        // `0x0060017c..0x006002b8`: compose `(cos_a, sin_a)` with `(c_off, s_off)` around `K_world`.
+        let cos_total = cos_a * c_off - sin_a * s_off;
+        let sin_total = cos_a * s_off + sin_a * c_off;
+        let x_dir_perp = vec3_add(vec3_scale(u_r, cos_total), vec3_scale(v_r, sin_total));
+        let x_kn = vec3_norm(vec3_add(
+            vec3_scale(x_dir_perp, x_perp_len),
+            vec3_scale(k_world, k_local[0]),
         ))?;
-        let z_kn = k_world;
-        let y_kn = vec3_norm(vec3_cross(z_kn, x_kn))?;
+        let y_kn = vec3_norm(vec3_cross(k_world, x_kn))?;
+        let z_kn = vec3_norm(vec3_cross(x_kn, y_kn))?;
         let knuckle_cols = [x_kn, y_kn, z_kn];
 
         let apply_kn = |v: [f32; 3]| -> [f32; 3] {
@@ -567,6 +805,146 @@ impl ArpEntity {
         Some(((norm_raw * sign).clamp(-1.0, 1.0), scaled))
     }
 
+    /// Slab-indexed bracket lookup across multi-block `.arp` channels (`RBR!0x005fa840` ch3
+    /// 1024-sample slabs, `0x005faa50` ch12 256-sample slabs, `0x005fac70` ch4..7 1024-sample slabs,
+    /// `0x005fae80` ch8..11 1024-sample slabs).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005fa840, rbr_sse_non4gb:0x005faa50, rbr_sse_non4gb:0x005fac70, rbr_sse_non4gb:0x005fae80
+    fn find_channel_slab_bracket<const STRIDE: usize>(
+        &self,
+        channel_id: u32,
+        dt_s: f32,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<([u8; STRIDE], [u8; STRIDE], f32)> {
+        if !time_s.is_finite() || dt_s <= 0.0 {
+            return None;
+        }
+        let mut total_samples = 0usize;
+        for blk in &self.blocks {
+            if blk.channel_id == channel_id {
+                total_samples += (blk.sample_count as usize).min(blk.payload.len() / STRIDE);
+            }
+        }
+        if total_samples == 0 {
+            return None;
+        }
+        let dur = (total_samples.saturating_sub(1)) as f32 * dt_s;
+        let t = if stay_on_last_frame || dur <= 0.0 {
+            time_s.clamp(0.0, dur)
+        } else {
+            time_s.rem_euclid(dur)
+        };
+        let q = (t / dt_s).clamp(0.0, (total_samples - 1) as f32);
+        let i0 = (q.floor() as usize).min(total_samples - 1);
+        let i1 = (i0 + 1).min(total_samples - 1);
+        let frac = (q - i0 as f32).clamp(0.0, 1.0);
+
+        let fetch = |target: usize| -> Option<[u8; STRIDE]> {
+            let mut base = 0usize;
+            for blk in &self.blocks {
+                if blk.channel_id != channel_id {
+                    continue;
+                }
+                let n = (blk.sample_count as usize).min(blk.payload.len() / STRIDE);
+                if target < base + n {
+                    let local = (target - base) * STRIDE;
+                    let mut out = [0u8; STRIDE];
+                    out.copy_from_slice(&blk.payload[local..local + STRIDE]);
+                    return Some(out);
+                }
+                base += n;
+            }
+            None
+        };
+        Some((fetch(i0)?, fetch(i1)?, frac))
+    }
+
+    /// Samples decoded `channel 3` (`CSigEngineNoise`, 25 Hz, 8 B/sample, float-endpoint lerp)
+    /// (`RBR!0x005fa840`, `0x005fa0c0`, `0x005fd2c0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005fa840, rbr_sse_non4gb:0x005fa0c0, rbr_sse_non4gb:0x005fd2c0
+    #[must_use]
+    pub fn sample_engine_noise_at(
+        &self,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpEngineNoiseSample> {
+        let (a, b, frac) =
+            self.find_channel_slab_bracket::<8>(3, ARP_ENGINE_DT_S, time_s, stay_on_last_frame)?;
+        Some(ArpEngineNoiseSample::lerp(
+            ArpEngineNoiseSample::unpack(a),
+            ArpEngineNoiseSample::unpack(b),
+            frac,
+        ))
+    }
+
+    /// Samples decoded `channels 4..=7` (`CSigTireParticles`, 6.25 Hz, 6 B/sample, truncation
+    /// byte-lerp) for `wheel_idx` in `0..4` (`RBR!0x005fac70`, `0x005fb010`, `0x005fd2c0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005fac70, rbr_sse_non4gb:0x005fb010, rbr_sse_non4gb:0x005fd2c0
+    #[must_use]
+    pub fn sample_wheel_particles_at(
+        &self,
+        wheel_idx: usize,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpWheelParticleSample> {
+        if wheel_idx >= 4 {
+            return None;
+        }
+        let ch = 4 + wheel_idx as u32;
+        let (a, b, frac) =
+            self.find_channel_slab_bracket::<6>(ch, ARP_TIRE_FX_DT_S, time_s, stay_on_last_frame)?;
+        Some(ArpWheelParticleSample::unpack(arp_lerp_bytes_trunc(
+            &a, &b, frac,
+        )))
+    }
+
+    /// Samples decoded `channels 8..=11` (`CSigTyreNoise`, 6.25 Hz, 6 B/sample, truncation
+    /// byte-lerp) for `wheel_idx` in `0..4` (`RBR!0x005fae80`, `0x005fb070`, `0x005fd2c0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005fae80, rbr_sse_non4gb:0x005fb070, rbr_sse_non4gb:0x005fd2c0
+    #[must_use]
+    pub fn sample_wheel_noise_at(
+        &self,
+        wheel_idx: usize,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpWheelNoiseSample> {
+        if wheel_idx >= 4 {
+            return None;
+        }
+        let ch = 8 + wheel_idx as u32;
+        let (a, b, frac) =
+            self.find_channel_slab_bracket::<6>(ch, ARP_TIRE_FX_DT_S, time_s, stay_on_last_frame)?;
+        Some(ArpWheelNoiseSample::unpack(
+            wheel_idx as u32,
+            arp_lerp_bytes_trunc(&a, &b, frac),
+        ))
+    }
+
+    /// Samples decoded `channel 12` (`CSigDrivetrainState`, 25 Hz, 14 B/sample, truncation
+    /// byte-lerp) (`RBR!0x005faa50`, `0x005fb0d0`, `0x005f9df0`, `0x005fd2c0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005faa50, rbr_sse_non4gb:0x005fb0d0, rbr_sse_non4gb:0x005f9df0
+    #[must_use]
+    pub fn sample_drivetrain_at(
+        &self,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpDrivetrainSample> {
+        let (a, b, frac) = self.find_channel_slab_bracket::<14>(
+            12,
+            ARP_DRIVETRAIN_DT_S,
+            time_s,
+            stay_on_last_frame,
+        )?;
+        Some(ArpDrivetrainSample::unpack(arp_lerp_bytes_trunc(
+            &a, &b, frac,
+        )))
+    }
+
     /// Total polyline distance traveled across decoded `channel 0` body frames, in meters.
     #[must_use]
     pub fn path_length_m(&self) -> f32 {
@@ -594,10 +972,47 @@ fn dist3_f32_safe(a: [f32; 3], b: [f32; 3]) -> f64 {
     if d.is_finite() { d } else { 0.0 }
 }
 
-/// Trailing 8-byte event entry at the end of an `.arp` file (`0x005fe187`).
+/// Trailing 8-byte event entry at the end of an `.arp` file (`RBR!0x005fe187`, `0x005fea00`,
+/// `0x005feac0`): `words[0]` = `f32` timestamp in seconds, `words[1]` = `u32` event ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArpEvent {
     pub words: [u32; 2],
+}
+
+impl ArpEvent {
+    /// Recorded event trigger timestamp in seconds (`RBR!0x005fea6e..0x005fea73`).
+    #[must_use]
+    pub const fn timestamp_s(self) -> f32 {
+        f32::from_bits(self.words[0])
+    }
+
+    /// Recorded event ID (`RBR!0x005fe890`: `0xf000_0000..=0xf000_0009` = `start_animation0..=9`,
+    /// `0xf000_000a..=0xf000_0013` = `end_animation0..=9`).
+    #[must_use]
+    pub const fn event_id(self) -> u32 {
+        self.words[1]
+    }
+
+    /// Resolves this event ID to its retail `.dls` Section-9 animation node name (`RBR!0x005fe890`).
+    #[must_use]
+    pub fn dls_animation_name(self) -> Option<String> {
+        arp_event_dls_node_name(self.words[1])
+    }
+}
+
+/// Maps retail `.arp` replay event IDs (`RBR!0x005fe890`) to their `.dls` Section-9 named-node
+/// identifiers:
+/// - `0xf000_0000..=0xf000_0009` -> `"start_animation0"`..=`"start_animation9"`
+/// - `0xf000_000a..=0xf000_0013` -> `"end_animation0"`..=`"end_animation9"`
+///
+/// Provenance: rbr_sse_non4gb:0x005fe890, rbr_sse_non4gb:0x005fea00, rbr_sse_non4gb:0x005feac0
+#[must_use]
+pub fn arp_event_dls_node_name(event_id: u32) -> Option<String> {
+    match event_id {
+        0xf000_0000..=0xf000_0009 => Some(format!("start_animation{}", event_id - 0xf000_0000)),
+        0xf000_000a..=0xf000_0013 => Some(format!("end_animation{}", event_id - 0xf000_000a)),
+        _ => None,
+    }
 }
 
 /// Fully parsed `.arp` (`LPRA` v3) animated replay container.
@@ -830,6 +1245,52 @@ impl ArpFile {
             .map_or(&[], |e| e.body_frames.as_slice())
     }
 
+    /// Samples `channel 3` (`CSigEngineNoise`) on the primary car entity (`RBR!0x005fa840`/`0x005fa0c0`).
+    #[must_use]
+    pub fn sample_engine_noise_at(
+        &self,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpEngineNoiseSample> {
+        self.primary_car()?
+            .sample_engine_noise_at(time_s, stay_on_last_frame)
+    }
+
+    /// Samples `channels 4..=7` (`CSigTireParticles`) on the primary car entity (`RBR!0x005fac70`/`0x005fb010`).
+    #[must_use]
+    pub fn sample_wheel_particles_at(
+        &self,
+        wheel_idx: usize,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpWheelParticleSample> {
+        self.primary_car()?
+            .sample_wheel_particles_at(wheel_idx, time_s, stay_on_last_frame)
+    }
+
+    /// Samples `channels 8..=11` (`CSigTyreNoise`) on the primary car entity (`RBR!0x005fae80`/`0x005fb070`).
+    #[must_use]
+    pub fn sample_wheel_noise_at(
+        &self,
+        wheel_idx: usize,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpWheelNoiseSample> {
+        self.primary_car()?
+            .sample_wheel_noise_at(wheel_idx, time_s, stay_on_last_frame)
+    }
+
+    /// Samples `channel 12` (`CSigDrivetrainState`) on the primary car entity (`RBR!0x005faa50`/`0x005f9df0`).
+    #[must_use]
+    pub fn sample_drivetrain_at(
+        &self,
+        time_s: f32,
+        stay_on_last_frame: bool,
+    ) -> Option<ArpDrivetrainSample> {
+        self.primary_car()?
+            .sample_drivetrain_at(time_s, stay_on_last_frame)
+    }
+
     /// Total number of channel blocks across all entities.
     #[must_use]
     pub fn total_blocks(&self) -> usize {
@@ -1015,7 +1476,12 @@ impl ArpFile {
             prev_q = Some(q);
             prev_yaw = Some(yaw);
 
-            let gear_idx = if reverse {
+            let ch3_eng = primary_car.and_then(|c| c.sample_engine_noise_at(raw.time_s, true));
+            let ch12_dt = primary_car.and_then(|c| c.sample_drivetrain_at(raw.time_s, true));
+
+            let gear_idx = if let Some(dt_s) = ch12_dt {
+                (dt_s.gear_index as u8).min(7)
+            } else if reverse {
                 0
             } else if speed_mps < 2.0 {
                 2
@@ -1023,14 +1489,47 @@ impl ArpFile {
                 ((speed_mps / 10.0) as u8 + 2).min(7)
             };
 
+            let engine_rpm = if let Some(eng) = ch3_eng {
+                eng.engine_rpm().clamp(0.0, 11_000.0)
+            } else if let Some(dt_s) = ch12_dt {
+                dt_s.engine_rpm.clamp(0.0, 11_000.0)
+            } else if speed_mps < 0.05 {
+                900.0
+            } else {
+                (1_200.0 + speed_mps * 110.0).clamp(1_100.0, 7_500.0)
+            };
+            let throttle = if let Some(dt_s) = ch12_dt {
+                dt_s.throttle.clamp(0.0, 1.0)
+            } else if let Some(eng) = ch3_eng {
+                eng.throttle_load.clamp(0.0, 1.0)
+            } else if speed_mps > 1.0 {
+                0.8
+            } else {
+                0.0
+            };
+            let brake = ch12_dt.map_or(0.0, |dt_s| dt_s.brake_or_clutch.clamp(0.0, 1.0));
+
             let wheel_jounce = primary_car
                 .and_then(|c| {
                     let (strut_s, _) = c.sample_wheels_at(raw.time_s, true)?;
-                    Some(
-                        c.car_header
-                            .as_ref()
-                            .map_or([0.0; 4], |h| h.strut_travel_to_visual_jounce(strut_s)),
-                    )
+                    Some(c.car_header.as_ref().map_or([0.0; 4], |h| {
+                        // Wire exact 3D MacPherson kinematics (`RBR!0x005ff830`, `solve_wheels_3d`)
+                        // to extract vertical hub jounce relative to neutral strut travel.
+                        let rest_3d = h.solve_wheels_3d([0.0; 4], 0.0);
+                        let live_3d = h.solve_wheels_3d(strut_s, steer_rad);
+                        let fallback = h.strut_travel_to_visual_jounce(strut_s);
+                        std::array::from_fn(|i| match (rest_3d[i], live_3d[i]) {
+                            (Some(r0), Some(r1)) => {
+                                let dz = r1.hub_vf[2] - r0.hub_vf[2];
+                                if dz.is_finite() {
+                                    dz.clamp(-0.35, 0.35)
+                                } else {
+                                    fallback[i]
+                                }
+                            }
+                            _ => fallback[i],
+                        })
+                    }))
                 })
                 .unwrap_or([0.0; 4]);
             let wheel_spin = [
@@ -1045,16 +1544,12 @@ impl ArpFile {
                 car_origin_phys: raw.position,
                 orientation_xyzw: q,
                 speed_kmh: speed_mps * 3.6,
-                engine_rpm: if speed_mps < 0.05 {
-                    900.0
-                } else {
-                    (1_200.0 + speed_mps * 110.0).clamp(1_100.0, 7_500.0)
-                },
+                engine_rpm,
                 gear_idx,
                 surface_id: 0,
                 flags: REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
-                throttle: if speed_mps > 1.0 { 0.8 } else { 0.0 },
-                brake: 0.0,
+                throttle,
+                brake,
                 steer: (steer_rad / 0.42).clamp(-1.0, 1.0),
                 handbrake: 0.0,
                 wheel_steer: [steer_rad, steer_rad, 0.0, 0.0],
@@ -1634,6 +2129,14 @@ mod tests {
                 }
             }
             // Front wheels respond to steering rack displacement; rear wheels stay invariant.
+            // Verify `K_local` kingpin tilt (`0x005ffc8c`) produces realistic camber (~6.9 deg front, ~2.1 deg rear vs broken 16.1/14.2 deg).
+            let p_mid = desc.solve_macpherson_3d(0.15, 0.0).unwrap();
+            let max_camber_deg = if desc.is_steerable { 8.0 } else { 3.5 };
+            assert!(
+                p_mid.camber_rad.to_degrees().abs() < max_camber_deg,
+                "wheel {w}: K_local kingpin tilt camber {:.2} deg exceeded {max_camber_deg} deg",
+                p_mid.camber_rad.to_degrees()
+            );
             let p_l = desc.solve_macpherson_3d(0.15, -0.04).unwrap();
             let p_r = desc.solve_macpherson_3d(0.15, 0.04).unwrap();
             if desc.is_steerable {
@@ -1645,5 +2148,109 @@ mod tests {
                 assert!((p_l.toe_rad - p_r.toe_rad).abs() < 1e-5);
             }
         }
+    }
+
+    #[test]
+    fn residual_arp_channels_3_to_12_slab_brackets_trunc_lerp_and_rse5_rse1() {
+        // 1. Exact retail C `_ftol` truncation byte-lerp (`0x005fb010`/`0x005fb0d0`):
+        // `a=0, b=3, t=0.5 => 1.5 -> 1` (never rounded to `2`).
+        let lerped = arp_lerp_bytes_trunc(&[0, 10, 200, 0, 5, 255], &[3, 13, 100, 1, 5, 0], 0.5);
+        assert_eq!(lerped, [1, 11, 150, 0, 5, 127]);
+
+        // 2. Real shipped `Ghosts/rse5.arp` (contains ALL channels `ch0..=12`, >1024 ch3 samples,
+        //    >256 ch12 samples — tests multi-slab boundary continuity at 1023->1024 and 255->256!).
+        let rbz = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/ghosts.rbz");
+        if !rbz.is_file() {
+            return;
+        }
+        let rse5_bytes = crate::vfs::read_rbz_entry(&rbz, "Ghosts/rse5.arp").expect("read rse5.arp");
+        let rse5 = ArpFile::parse(&rse5_bytes).expect("parse rse5.arp");
+        // Verify ch3 across 1023->1024 slab boundary (`t = 1023.5 * 0.04 = 40.94 s`).
+        let eng_1023 = rse5.sample_engine_noise_at(1023.0 * ARP_ENGINE_DT_S, true).expect("ch3[1023]");
+        let eng_mid = rse5.sample_engine_noise_at(1023.5 * ARP_ENGINE_DT_S, true).expect("ch3[1023.5]");
+        let eng_1024 = rse5.sample_engine_noise_at(1024.0 * ARP_ENGINE_DT_S, true).expect("ch3[1024]");
+        assert!(
+            (eng_mid.engine_rad_s - 0.5 * (eng_1023.engine_rad_s + eng_1024.engine_rad_s)).abs() < 1e-3,
+            "ch3 float-endpoint lerp across 1023->1024 slab boundary must match exact midpoint"
+        );
+        // Verify ch12 across 255->256 slab boundary (`t = 255.5 * 0.04 = 10.22 s`) and plausible RPM.
+        let dt_255 = rse5.sample_drivetrain_at(255.0 * ARP_DRIVETRAIN_DT_S, true).expect("ch12[255]");
+        let dt_mid = rse5.sample_drivetrain_at(255.5 * ARP_DRIVETRAIN_DT_S, true).expect("ch12[255.5]");
+        let dt_256 = rse5.sample_drivetrain_at(256.0 * ARP_DRIVETRAIN_DT_S, true).expect("ch12[256]");
+        assert!(dt_mid.engine_rpm.is_finite() && dt_255.engine_rpm.is_finite() && dt_256.engine_rpm.is_finite());
+
+        // `to_replay_recording` must use real decoded RPM/throttle from ch3/ch12 rather than synthetic `1200 + speed*110`.
+        let rec = rse5.to_replay_recording("Maps/track-41_M", "Cars/Impreza03");
+        let mut distinct_from_synth = 0usize;
+        let mut max_rpm = 0.0f32;
+        let mut min_rpm = f32::MAX;
+        for f in &rec.frames {
+            max_rpm = max_rpm.max(f.engine_rpm);
+            min_rpm = min_rpm.min(f.engine_rpm);
+            let synth = (1_200.0 + (f.speed_kmh / 3.6) * 110.0).clamp(1_100.0, 7_500.0);
+            if (f.engine_rpm - synth).abs() > 250.0 {
+                distinct_from_synth += 1;
+            }
+        }
+        assert!(
+            max_rpm > 3_500.0 && max_rpm < 9_500.0 && min_rpm >= 0.0 && distinct_from_synth > 50,
+            "rse5.arp ch3/ch12 RPM must be real rally RPM distinct from synthetic speed formula: min={min_rpm} max={max_rpm} diff={distinct_from_synth}"
+        );
+
+        // 3. Real shipped `Ghosts/rse1.arp`: verify `ch4..7` and `ch8..11` unpack exact retail bounds.
+        let rse1_bytes = crate::vfs::read_rbz_entry(&rbz, "Ghosts/rse1.arp").expect("read rse1.arp");
+        let rse1 = ArpFile::parse(&rse1_bytes).expect("parse rse1.arp");
+        for w in 0..4 {
+            let wp = rse1.sample_wheel_particles_at(w, 5.0, true).expect("ch4..7");
+            assert!((0.0..=1.0).contains(&wp.rubber_wear));
+            assert!((0.0..=1.0).contains(&wp.surface_param));
+            assert!((0.0..=80.0).contains(&wp.slip_speed_mps));
+            assert!((0.0..=0.1).contains(&wp.loose_surface_depth_m));
+            assert!((0.0..=2.0).contains(&wp.loose_dirt_flow));
+
+            let wn = rse1.sample_wheel_noise_at(w, 5.0, true).expect("ch8..11");
+            assert_eq!(wn.wheel_index, w as u32);
+            assert!((0.0..=0.2).contains(&wn.param_04));
+            assert!((0.0..=1000.0).contains(&wn.param_08));
+            assert!((0.0..=2.0).contains(&wn.param_10));
+            assert!((0.0..=10_000.0).contains(&wn.normal_load_n));
+            assert_eq!(wn.const_320, 320.0);
+            assert!((0.0..=200.0).contains(&wn.slip_vel_1c));
+            assert!((0.0..=200.0).contains(&wn.slip_vel_28));
+        }
+
+        // 4. Verify `wheel_node_id: u32` (`RBR!0x005ff4fb`), wishbone out-of-reach clamping, and
+        //    `ArpEvent::dls_animation_name` (`RBR!0x005fe890`).
+        let descs = rse1
+            .primary_car()
+            .expect("car")
+            .car_header
+            .as_ref()
+            .expect("hdr")
+            .wheel_descriptors_decoded();
+        assert_eq!(
+            descs.map(|d| d.wheel_node_id),
+            [1316, 1263, 1265, 1261],
+            "rse1.arp wheel_node_id u32 values must match retail 0x005ff4fb"
+        );
+        let extreme = descs[0]
+            .solve_macpherson_3d(10.0, 0.0)
+            .expect("out-of-reach wishbone clamps cleanly");
+        let arm_r = vec3_len(vec3_sub(extreme.lbj_vf, descs[0].arm_pivot));
+        assert!(
+            (arm_r - descs[0].wishbone_len).abs() < 1e-4,
+            "clamped wishbone radius must stay equal to wishbone_len: got {arm_r} vs {}",
+            descs[0].wishbone_len
+        );
+        assert_eq!(
+            arp_event_dls_node_name(0xf000_0001).as_deref(),
+            Some("start_animation1")
+        );
+        assert_eq!(
+            arp_event_dls_node_name(0xf000_000a).as_deref(),
+            Some("end_animation0")
+        );
+        assert_eq!(arp_event_dls_node_name(0xf000_0014), None);
     }
 }

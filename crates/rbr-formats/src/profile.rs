@@ -682,7 +682,7 @@ impl BinaryRbrProfile {
             }
             let raw_name = &plain[cur..cur + 32];
             let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(32);
-            let name = String::from_utf8_lossy(&raw_name[..nul]).trim().to_string();
+            let name = crate::reader::decode_latin1(&raw_name[..nul]).trim().to_string();
             cur += 32;
 
             let mut school_medals = [0u8; RALLY_SCHOOL_LESSON_COUNT];
@@ -1044,7 +1044,11 @@ impl BinaryRbrProfile {
         write_slice(&mut plain, &mut cur, &self.current_index.to_le_bytes());
         for entry in self.entries.iter().take(count) {
             let mut name_buf = [0u8; 32];
-            let nb = entry.name.as_bytes();
+            let nb: Vec<u8> = entry
+                .name
+                .chars()
+                .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                .collect();
             let copy_len = nb.len().min(31);
             name_buf[..copy_len].copy_from_slice(&nb[..copy_len]);
             write_slice(&mut plain, &mut cur, &name_buf);
@@ -1126,8 +1130,13 @@ pub struct DriverProfile {
     pub total_distance_km: f32,
     /// Per-lesson Rally School medal levels (`0` None .. `3` Gold, `4` Mulligatawny Platinum).
     pub school_medals: [u8; RALLY_SCHOOL_LESSON_COUNT],
+    /// Persisted retail onboard/chase preferred camera mode (`{1=Chase, 3=Bumper, 4=Bonnet, 5=Cockpit}`,
+    /// `RBR!0x00566340`, default `4`).
+    pub preferred_camera_mode: u8,
     /// Car & stage unlock flags (`1` = unlocked).
     pub unlocked_mask: [u8; PROFILE_UNLOCK_SLOT_COUNT],
+    /// Pending newly unlocked item IDs queued by `unlock_item` (`RBR!0x0059a250`, `[esi+0x11c0]`).
+    pub pending_unlock_ids: Vec<u8>,
     /// Source file path (`SavedGames/pf*.rbr` or `saves/profiles/*.pro`).
     pub source_path: Option<PathBuf>,
 }
@@ -1173,9 +1182,89 @@ impl DriverProfile {
             stages_completed: 0,
             total_distance_km: 0.0,
             school_medals,
+            preferred_camera_mode: 4,
             unlocked_mask,
+            pending_unlock_ids: Vec::new(),
             source_path: None,
         }
+    }
+
+    /// Marks `item_id` unlocked in [`Self::unlocked_mask`] (`RBR!0x0059a250`,
+    /// `CProfile::UnlockItem`), returning `true` only on the initial `0 -> 1` transition and
+    /// appending the newly unlocked ID to [`Self::pending_unlock_ids`].
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0059a250
+    pub fn unlock_item(&mut self, item_id: usize) -> bool {
+        if item_id >= PROFILE_UNLOCK_SLOT_COUNT {
+            return false;
+        }
+        let was_locked = self.unlocked_mask[item_id] == 0;
+        self.unlocked_mask[item_id] = 1;
+        if was_locked {
+            self.pending_unlock_ids.push(item_id as u8);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unlocks all 6 stage IDs belonging to a completed Career Season rally (`RBR!0x00599bf0`,
+    /// `CProfile::UnlockRallyStages`, jump table `0x0059a22c`), returning only the stage IDs that
+    /// transitioned `0 -> 1`.
+    ///
+    /// Mapping:
+    /// - `0` (USA): `61..=66`
+    /// - `1` (Finland): `10..=15`
+    /// - `2` (Britain): `20..=25`
+    /// - `3` (Australia): `31..=36`
+    /// - `4` (Japan): `51..=56`
+    /// - `5` (France): `41..=46`
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00599bf0
+    pub fn unlock_rally_stages(&mut self, rally_id: u8) -> Vec<u8> {
+        let range = match rally_id {
+            0 => 61u8..=66,
+            1 => 10u8..=15,
+            2 => 20u8..=25,
+            3 => 31u8..=36,
+            4 => 51u8..=56,
+            5 => 41u8..=46,
+            _ => return Vec::new(),
+        };
+        let mut newly = Vec::new();
+        for stage_id in range {
+            if self.unlock_item(usize::from(stage_id)) {
+                newly.push(stage_id);
+            }
+        }
+        newly
+    }
+
+    /// Evaluates Career Season car unlock milestones (`RBR!0x00566540` -> `0x0059a250`,
+    /// `CGameflow::CheckSeasonCarUnlocks`), returning only newly unlocked car slot IDs:
+    /// - `cumulative_points > 20` -> slot `1` (Hyundai Accent WRC)
+    /// - `rally_rank_1based == 1` -> slot `4` (Peugeot 206 WRC)
+    /// - `is_final_rally && champ_rank_1based == 1` -> slot `0` (Citroën Xsara WRC)
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00566540, rbr_sse_non4gb:0x0059a250
+    pub fn apply_season_car_unlocks(
+        &mut self,
+        cumulative_points: u32,
+        rally_rank_1based: usize,
+        is_final_rally: bool,
+        champ_rank_1based: usize,
+    ) -> Vec<u8> {
+        let mut newly = Vec::new();
+        if cumulative_points > 20 && self.unlock_item(1) {
+            newly.push(1);
+        }
+        if rally_rank_1based == 1 && self.unlock_item(4) {
+            newly.push(4);
+        }
+        if is_final_rally && champ_rank_1based == 1 && self.unlock_item(0) {
+            newly.push(0);
+        }
+        newly
     }
 
     /// Formats RBR's canonical `SavedGames/` filename for a given profile slot kind (`RBR!0x0049e230`).
@@ -1225,6 +1314,13 @@ impl DriverProfile {
             .collect::<Vec<_>>()
             .join(",");
         let unlocked_count: usize = self.unlocked_mask.iter().filter(|&&b| b != 0).count();
+        let unlocked_items_csv: String = self
+            .unlocked_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &b)| (b != 0).then_some(idx.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
         let out = format!(
             "[PROFILE]\n\
              Name = {}\n\
@@ -1236,6 +1332,8 @@ impl DriverProfile {
              StagesCompleted = {}\n\
              TotalDistanceKm = {:.2}\n\
              UnlockedCount = {}\n\
+             UnlockedItems = {}\n\
+             PreferredCameraMode = {}\n\
              SchoolMedals = {}\n",
             self.name,
             u8::from(self.mulligatawny_unlocked),
@@ -1246,6 +1344,12 @@ impl DriverProfile {
             self.stages_completed,
             self.total_distance_km.max(0.0),
             unlocked_count,
+            unlocked_items_csv,
+            if matches!(self.preferred_camera_mode, 1 | 3 | 4 | 5) {
+                self.preferred_camera_mode
+            } else {
+                4
+            },
             medals_csv,
         );
         fs::write(path, out)
@@ -1306,6 +1410,21 @@ impl DriverProfile {
         }
         if let Some(v) = sec.get_f32("TotalDistanceKm") {
             prof.total_distance_km = v.max(0.0);
+        }
+        if let Some(v) = sec.get_u32("PreferredCameraMode")
+            && let Ok(mode) = u8::try_from(v)
+            && matches!(mode, 1 | 3 | 4 | 5)
+        {
+            prof.preferred_camera_mode = mode;
+        }
+        if let Some(csv) = sec.get_unquoted("UnlockedItems") {
+            for tok in csv.split(',') {
+                if let Ok(idx) = tok.trim().parse::<usize>()
+                    && idx < PROFILE_UNLOCK_SLOT_COUNT
+                {
+                    prof.unlocked_mask[idx] = 1;
+                }
+            }
         }
         if let Some(csv) = sec.get_unquoted("SchoolMedals") {
             for (i, tok) in csv.split(',').enumerate().take(RALLY_SCHOOL_LESSON_COUNT) {
@@ -1854,14 +1973,18 @@ mod tests {
                 reencoded, raw,
                 "BinaryRbrProfile::encode must round-trip pfMULLIGATAWNY.rbr bit-for-bit (155,648/155,648 B)"
             );
-            // Mutate camera mode & display metric_units -> verify mutation persists through encode/parse.
+            // Mutate camera mode, Latin-1 name (`Mäkinen`), & display metric_units -> verify roundtrip.
             let mut mutated = parsed.clone();
             mutated.player_camera_modes[0] = 5;
+            if let Some(e) = mutated.entries.first_mut() {
+                e.name = "Mäkinen".to_string();
+            }
             if let Some(d) = mutated.display.as_mut() {
                 d.metric_units = false;
             }
             let reparsed = BinaryRbrProfile::parse(&mutated.encode()).expect("reparse mutated");
             assert_eq!(reparsed.player_camera_modes[0], 5);
+            assert_eq!(reparsed.entries[0].name, "Mäkinen");
             assert!(!reparsed.display.unwrap().metric_units);
         }
 
@@ -1910,5 +2033,43 @@ mod tests {
         assert!(ActionMapFile::parse(&bad_idx).is_err());
         bad_idx[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(ActionMapFile::parse(&bad_idx).is_err());
+    }
+
+    #[test]
+    fn residual_profile_unlock_item_rally_stages_and_season_cars() {
+        let mut p = DriverProfile::new("CAREER");
+        assert!(p.unlocked_mask.iter().all(|&b| b == 0));
+
+        // `0x0059a250`: idempotent 0 -> 1 transition and pending queue.
+        assert!(p.unlock_item(7));
+        assert!(!p.unlock_item(7));
+        assert_eq!(p.unlocked_mask[7], 1);
+        assert_eq!(p.pending_unlock_ids, vec![7]);
+
+        // `0x00599bf0`: all 6 rallies unlock their exact 6 retail stage IDs idempotently.
+        assert_eq!(p.unlock_rally_stages(0), vec![61, 62, 63, 64, 65, 66]);
+        assert!(p.unlock_rally_stages(0).is_empty());
+        assert_eq!(p.unlock_rally_stages(1), vec![10, 11, 12, 13, 14, 15]);
+        assert_eq!(p.unlock_rally_stages(2), vec![20, 21, 22, 23, 24, 25]);
+        assert_eq!(p.unlock_rally_stages(3), vec![31, 32, 33, 34, 35, 36]);
+        assert_eq!(p.unlock_rally_stages(4), vec![51, 52, 53, 54, 55, 56]);
+        assert_eq!(p.unlock_rally_stages(5), vec![41, 42, 43, 44, 45, 46]);
+        assert!(p.unlock_rally_stages(6).is_empty());
+
+        // `0x00566540`: pts == 20 does NOT unlock slot 1; pts == 21 does.
+        assert!(p.apply_season_car_unlocks(20, 2, false, 2).is_empty());
+        assert_eq!(p.apply_season_car_unlocks(21, 2, false, 2), vec![1]);
+        assert!(p.apply_season_car_unlocks(25, 2, false, 2).is_empty());
+        // Winning a rally unlocks slot 4; winning final rally championship unlocks slot 0.
+        assert_eq!(p.apply_season_car_unlocks(30, 1, false, 1), vec![4]);
+        assert_eq!(p.apply_season_car_unlocks(50, 2, true, 1), vec![0]);
+        assert!(p.apply_season_car_unlocks(50, 1, true, 1).is_empty());
+
+        // `.pro` save/load persists unlocked items.
+        let tmp = std::env::temp_dir().join("rbr_test_profile_unlocks.pro");
+        p.save_pro(&tmp).expect("save pro");
+        let loaded = DriverProfile::load_pro(&tmp).expect("load pro");
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(loaded.unlocked_mask, p.unlocked_mask);
     }
 }

@@ -2591,6 +2591,9 @@ pub struct PowertrainState {
     pub shift_timer_s: f32,
     /// Whether the dog-ring sleeve is currently engaged (`+0x55c` in `0x00508570`).
     pub gear_engaged: bool,
+    /// Latched when gearbox torque overload popped the car to Neutral (`[state+0x578]`,
+    /// `RBR!0x00509120`, live under `NGP!0x100473b0 -> 0x10047900 -> 0x00509120`).
+    pub gear_popped_out: bool,
     /// Remaining ignition torque-cut duration (s; set to `0.05 s` on shift in `0x00537160`).
     pub torque_cut_timer_s: f32,
     /// Per-wheel brake rotor friction-surface temperature (Kelvin).
@@ -2745,6 +2748,7 @@ impl PowertrainState {
             target_gear: 2,
             shift_timer_s: 0.0,
             gear_engaged: true,
+            gear_popped_out: false,
             torque_cut_timer_s: 0.0,
             brake_surf_temp_k: [init_brake_k; 4],
             brake_core_temp_k: [init_brake_k; 4],
@@ -5252,11 +5256,15 @@ pub fn step_powertrain(
             (state.engine_omega + alpha_eng * dt).clamp(min_eng_omega, rev_limit * 1.12);
 
         let raw_out = clutch_torque * ratio;
-        gearbox_out_torque = if clutch_torque > 0.0 {
-            raw_out * eta
+        if check_gear_torque_overload_popout(cfg, state, damage, clutch_torque) {
+            gearbox_out_torque = 0.0;
         } else {
-            raw_out
-        };
+            gearbox_out_torque = if clutch_torque > 0.0 {
+                raw_out * eta
+            } else {
+                raw_out
+            };
+        }
     } else {
         state.clutch_slip_dir = 0;
         let alpha_eng = engine_torque_nm / i_eng;
@@ -5564,6 +5572,43 @@ pub struct DrivetrainStepInput {
     pub handbrake: f32,
     pub clutch: f32,
     pub dt: f32,
+}
+
+/// Retail gearbox torque-overload pop-out check (`RBR!0x00509120`, live under NGP via
+/// `NGP!0x100473b0 -> 0x10047900 -> RBR!0x00509120`):
+/// under `DamageDifficulty::Realistic` (`0x80000`), scales `GearListXXTorque{Min,Max}` by
+/// `gearbox_oil_health * gear_health[g]` and pops the gearbox to Neutral (`1`) with crunch cue
+/// whenever `applied_torque_nm` breaches `[min_torque, max_torque]`.
+///
+/// Provenance: rbr_sse_non4gb:0x00509120, ngp_dll:0x10047900
+pub fn check_gear_torque_overload_popout(
+    cfg: &CarPhysicsConfig,
+    state: &mut PowertrainState,
+    damage: &VehicleDamageState,
+    applied_torque_nm: f32,
+) -> bool {
+    if damage.damage_difficulty != crate::damage_graph::DamageDifficulty::Realistic as u8 {
+        return false;
+    }
+    if !state.gear_engaged || state.current_gear == 1 || !applied_torque_nm.is_finite() {
+        return false;
+    }
+    let (t_min_base, t_max_base) = cfg.drive.gear_torque_limits_for_slot(state.current_gear);
+    let gear_oil = damage.gearbox_oil_health.clamp(0.0, 1.0);
+    let gear_hp = damage.gear_health[state.current_gear.min(9)].clamp(0.0, 1.0);
+    let min_torque = gear_oil * t_min_base * gear_hp;
+    let max_torque = gear_oil * t_max_base * gear_hp;
+    if applied_torque_nm < min_torque || applied_torque_nm > max_torque {
+        state.current_gear = 1;
+        state.target_gear = 1;
+        state.gear_engaged = false;
+        state.gear_popped_out = true;
+        state.last_shift_crunched = true;
+        state.last_crunch_amplitude = state.last_crunch_amplitude.max(0.8);
+        true
+    } else {
+        false
+    }
 }
 
 #[must_use]
@@ -7197,5 +7242,66 @@ mod rpl_damage_snapshot_tests {
             !pt_st.starter_active,
             "L3 (0x00506cd8): starter_intact=false must block cranking even when starter_health=1.0"
         );
+    }
+
+    #[test]
+    fn residual_gear_torque_overload_popout_0x00509120() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "GearPopTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 1. Pristine gearbox (`oil = 1.0`, `gear_hp = 1.0`, `torque = 500 N·m`): stays in gear.
+        let mut st = PowertrainState::new(&cfg);
+        st.current_gear = 2;
+        st.gear_engaged = true;
+        let dmg_pristine = VehicleDamageState {
+            damage_difficulty: crate::damage_graph::DamageDifficulty::Realistic as u8,
+            ..Default::default()
+        };
+        assert!(!check_gear_torque_overload_popout(&cfg, &mut st, &dmg_pristine, 500.0));
+        assert_eq!(st.current_gear, 2);
+        assert!(!st.gear_popped_out);
+
+        // 2. Worn gearbox (`oil = 0.2`, `gear_hp = 0.2` => max_limit = 400 N·m, min_limit = -320 N·m)
+        //    under Realistic pops to Neutral (`1`) on +450 N·m.
+        let mut dmg_worn = dmg_pristine;
+        dmg_worn.gearbox_oil_health = 0.2;
+        dmg_worn.gear_health[2] = 0.2;
+        assert!(check_gear_torque_overload_popout(&cfg, &mut st, &dmg_worn, 450.0));
+        assert_eq!(st.current_gear, 1);
+        assert!(!st.gear_engaged);
+        assert!(st.gear_popped_out);
+        assert!(st.last_shift_crunched);
+
+        // 3. Same worn gearbox under Safe/Reduced does NOT pop out (`0x80000` Realistic gate).
+        for diff in [
+            crate::damage_graph::DamageDifficulty::Off,
+            crate::damage_graph::DamageDifficulty::Safe,
+            crate::damage_graph::DamageDifficulty::Reduced,
+        ] {
+            let mut st_safe = PowertrainState::new(&cfg);
+            st_safe.current_gear = 2;
+            st_safe.gear_engaged = true;
+            let mut dmg_safe = dmg_worn;
+            dmg_safe.damage_difficulty = diff as u8;
+            assert!(!check_gear_torque_overload_popout(&cfg, &mut st_safe, &dmg_safe, 450.0));
+            assert_eq!(st_safe.current_gear, 2);
+            assert!(!st_safe.gear_popped_out);
+        }
+
+        // 4. Negative engine-braking overload (`-350 < -320 N·m`) also pops to Neutral.
+        let mut st_neg = PowertrainState::new(&cfg);
+        st_neg.current_gear = 2;
+        st_neg.gear_engaged = true;
+        assert!(check_gear_torque_overload_popout(&cfg, &mut st_neg, &dmg_worn, -350.0));
+        assert_eq!(st_neg.current_gear, 1);
+        assert!(st_neg.gear_popped_out);
     }
 }

@@ -353,10 +353,12 @@ pub fn apply_incar_shake_to_locals(
 }
 
 /// Applies exact retail `CPassenger` 2-body car-local displacements `(torso_pos_vf, head_pos_vf)`
-/// (`RBR!0x00523210` `CSigIncarShake` -> `LocoMotion.dll!0x10023000`, clamped to `[-0.2, +0.2]`)
-/// directly to `B_spine02` and `B_head` in character world space (`+X` left, `+Y` up, `-Z` forward).
+/// (`RBR!0x00523210` `CSigIncarShake` -> `LocoMotion.dll!0x10023000` / `0x10022f20`, clamped to
+/// `[-0.2, +0.2]`) across the 5-bone spine/neck/head chain plus damped pelvis translation in
+/// character world space (`+X` left, `+Y` up, `-Z` forward); hands are subsequently re-anchored
+/// by 2-bone arm IK.
 ///
-/// Provenance: rbr_sse_non4gb:0x00523210, locomotion_dll:0x10022230, locomotion_dll:0x10023000
+/// Provenance: rbr_sse_non4gb:0x00523210, locomotion_dll:0x10022230, locomotion_dll:0x10022f20, locomotion_dll:0x10023000
 pub fn apply_passenger_gforce_shake_to_locals(
     ch: &SgsCharacter,
     locals: &mut BTreeMap<u32, [[f32; 4]; 4]>,
@@ -371,14 +373,52 @@ pub fn apply_passenger_gforce_shake_to_locals(
     if torso.length_squared() < 1e-8 && head.length_squared() < 1e-8 {
         return;
     }
-    // Convert car-local `_VF` displacement (`+X` left, `-Y` forward, `+Z` up) into character-world
-    // lean angles (`Rx` pitch toward `-Z` on forward displacement `-y`, `Rz` roll toward `-X` on `-x`).
-    let bones: [(&str, Vec3, f32); 2] = [
-        ("b_spine02", torso, 12.0f32.to_radians()),
-        ("b_head", head - torso * 0.4, 18.0f32.to_radians()),
+
+    // 1. Damped pelvis linear shift (`LocoMotion!0x10022f20`): map car-local `_VF`
+    //    `(+X left, -Y fwd, +Z up)` into character space `(+X left, +Y up, -Z fwd)`.
+    let pelvis_shift_char = Vec3::new(torso.x, torso.z, torso.y) * 0.35;
+    if let Some(pelvis) = ch.bones.iter().find(|b| {
+        matches!(
+            b.name_lower.as_str(),
+            "b_pelvis" | "pelvis" | "bip01 pelvis" | "b_hips"
+        )
+    }) && let Some(&orig_raw) = locals.get(&pelvis.bone_id)
+    {
+        let mut mat = Mat4::from_cols_array_2d(&orig_raw);
+        let cur_worlds = ch.resolve_world_matrices_from_locals(locals);
+        let p_rot = cur_worlds
+            .get(&pelvis.parent_id)
+            .map(|raw| {
+                let (_, q, _) = Mat4::from_cols_array_2d(raw).to_scale_rotation_translation();
+                if q.is_finite() && q.length_squared() > 0.5 {
+                    q.normalize()
+                } else {
+                    Quat::IDENTITY
+                }
+            })
+            .unwrap_or(Quat::IDENTITY);
+        let local_delta = p_rot.conjugate() * pelvis_shift_char;
+        mat.w_axis = (mat.w_axis.truncate() + local_delta).extend(1.0);
+        locals.insert(pelvis.bone_id, mat.to_cols_array_2d());
+    }
+
+    // 2. 5-bone spine/neck/head inertial lean chain (`LocoMotion!0x10023000`, `[ebx+0x240..+0x250]`):
+    //    distribute torso deflection progressively across lower/mid/upper spine and relative
+    //    head-minus-torso deflection across neck + head.
+    let head_rel = head - torso * 0.45;
+    let chain: [(&[&str], Vec3, f32, f32); 5] = [
+        (&["b_spine", "spine", "bip01 spine"], torso, 0.28, 6.0f32.to_radians()),
+        (&["b_spine01", "b_spine1", "spine1", "bip01 spine1"], torso, 0.34, 8.0f32.to_radians()),
+        (&["b_spine02", "b_spine2", "spine2", "bip01 spine2"], torso, 0.38, 10.0f32.to_radians()),
+        (&["b_neck", "neck", "bip01 neck"], head_rel, 0.42, 12.0f32.to_radians()),
+        (&["b_head", "head", "bip01 head"], head_rel, 0.58, 16.0f32.to_radians()),
     ];
-    for (bone_name, disp_vf, max_rad) in bones {
-        let Some(bone) = ch.bones.iter().find(|b| b.name_lower == bone_name) else {
+    for (aliases, disp_vf, weight, max_rad) in chain {
+        let Some(bone) = ch
+            .bones
+            .iter()
+            .find(|b| aliases.iter().any(|&a| b.name_lower == a))
+        else {
             continue;
         };
         let id = bone.bone_id;
@@ -397,8 +437,8 @@ pub fn apply_passenger_gforce_shake_to_locals(
                 }
             })
             .unwrap_or(Quat::IDENTITY);
-        let roll_world = (-disp_vf.x * 4.5).clamp(-max_rad, max_rad);
-        let pitch_world = (disp_vf.y * 4.5 + disp_vf.z * 1.5).clamp(-max_rad, max_rad);
+        let roll_world = (-disp_vf.x * 4.5 * weight).clamp(-max_rad, max_rad);
+        let pitch_world = ((disp_vf.y * 4.5 + disp_vf.z * 1.5) * weight).clamp(-max_rad, max_rad);
         let q_world = Quat::from_rotation_z(roll_world) * Quat::from_rotation_x(pitch_world);
         let q_local = (p_rot.conjugate() * q_world * p_rot).normalize();
         let orig = Mat4::from_cols_array_2d(&orig_raw);

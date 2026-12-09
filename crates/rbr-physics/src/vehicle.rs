@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
 use crate::body_collision::{
-    DynamicPropBody, step_chassis_collision_with_toi, step_dynamic_props,
+    DynamicPropBody, collide_dynamic_props_with_chassis, step_chassis_collision_with_toi,
+    step_dynamic_props,
 };
 use crate::car_config::{CarPhysicsConfig, HingedBodyConfig, HingedStopSpringConfig};
 use crate::collision::StageCollision;
@@ -21,8 +22,8 @@ use crate::drivetrain::{
 };
 use crate::surface::{SurfaceDatabase, SurfaceType, TyreCompound};
 use crate::tyre::{
-    ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyrePunctureState, TyreStepInput, step_tyre_forces,
-    step_tyre_thermal,
+    ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyrePunctureState, TyreStepInput,
+    step_static_scrub_aligning_torque, step_tyre_forces, step_tyre_thermal,
 };
 use crate::{body_to_render_mat4, orientation_from_forward_phys, phys_to_render};
 
@@ -346,9 +347,12 @@ impl PassengerGForceState {
             return;
         }
         // Substep cleanly so symplectic Euler remains unconditionally stable at arbitrary dt.
+        // Preserve full single-substep TOI collision impulses `Δv = a * dt` (capped at ±40 m/s
+        // per step so retail `0x00523160` captures wall/tree impacts without NaN/Inf blowup).
         let substeps = (dt / (1.0 / 240.0)).ceil().clamp(1.0, 16.0) as usize;
         let sub_dt = dt / substeps as f32;
-        let accel = local_accel_mps2.clamp(Vec3::splat(-80.0), Vec3::splat(80.0));
+        let max_accel = (40.0 / dt).max(80.0);
+        let accel = local_accel_mps2.clamp(Vec3::splat(-max_accel), Vec3::splat(max_accel));
 
         const M_HEAD: f32 = 10.0;
         const INV_M_HEAD: f32 = 0.1;
@@ -488,6 +492,9 @@ pub struct VehicleState {
     /// `CCarDamageHandler::IsCarDrivable (0x004ec0d0) && CDrive::IsDrivable (0x00504840) && CEngine::IsAlive (0x0050ecf0)`.
     /// Defaults to `true` on synthetic [`VehicleState::default()`] so stationary tests don't falsely retire.
     pub is_mechanically_drivable: bool,
+    /// Latched when post-TOI `|a_world|^2 > DangerousAcceleration^2` (`[car+0x1668]`,
+    /// `RBR!0x004ea52a..0x004ea577`, consumed by `0x004e9b33` retirement).
+    pub fatal_acceleration_triggered: bool,
     /// Number of wheels currently grounded (`0..=4`; `rbr_sse_non4gb:0x004ea577` `< 3` grounded timer).
     /// Defaults to `4` on synthetic [`VehicleState::default()`].
     pub wheels_grounded_count: u8,
@@ -595,6 +602,7 @@ impl Default for VehicleState {
             car_mud_amount: 0.0,
             damage: VehicleDamageState::default(),
             is_mechanically_drivable: true,
+            fatal_acceleration_triggered: false,
             wheels_grounded_count: 4,
             panel_loose_angle_rad: [0.0; 7],
             panel_loose_vel_rads: [0.0; 7],
@@ -2550,7 +2558,7 @@ impl VehicleSim {
                 // Evaluate exact RBR 1.02 + NGP 7.5 coupled tyre & wheel-spin model (L-stable
                 // Backward-Euler carcass relaxation, loose-soil sinkage/plowing, camber thrust, SAT,
                 // and 8-sector thermal/wear evolution).
-                let tf = step_tyre_forces(
+                let mut tf = step_tyre_forces(
                     &TyreStepInput {
                         tyre: &self.wheel_tyres[i],
                         surface: &hit.material,
@@ -2573,6 +2581,23 @@ impl VehicleSim {
                     },
                     &mut self.tyre_states[i],
                 );
+                // Live NGP static steering scrub aligning torque (`RBR!0x00531c70`,
+                // `NGP!0x1005b5c0 -> 0x005360c0 -> 0x00532b60 -> 0x00531c70`).
+                let v_slip_mag =
+                    (v_long - tf.next_wheel_omega * rolling_r_for_tyre).hypot(v_lat);
+                let scrub_mz = step_static_scrub_aligning_torque(
+                    &mut self.tyre_states[i],
+                    true,
+                    hit.normal,
+                    wheel_fwd,
+                    wheel_left,
+                    normal_load,
+                    tf.effective_mu,
+                    v_slip_mag,
+                    dt,
+                    self.fidelity_mode == rbr_formats::FidelityMode::StageBEnhanced,
+                );
+                tf.aligning_torque_mz += scrub_mz;
                 // Rolling resistance acts as wheel-spin torque inside `step_tyre_forces` and already
                 // manifests in `tf.force_long`, so it is NOT added a second time here.
                 let f_tyre_tan = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
@@ -2900,6 +2925,7 @@ impl VehicleSim {
                 );
                 wstate.grounded = false;
                 wstate.normal_load = 0.0;
+                self.tyre_states[i].scrub_heading_world = Vec3::ZERO;
                 // Airborne wheel: `T_rr = T_road = 0`, leaving `-I_w * alpha` so `step_powertrain`
                 // can still load a left-foot-braked Torsen wheel (`NGP.dll!0x10049060..0x100491a0`).
                 let base_rx = -i_w * alpha_w;
@@ -2955,6 +2981,7 @@ impl VehicleSim {
         //    -> `0x004fca20` -> `0x0052d110`) and post-TOI static overlap / resting / brake-wall /
         //    water / high-spin collision (`0x0052753a..0x005275cd`).
         let prev_cog_pos = self.state.cog_pos_phys;
+        let prev_vel_phys = self.state.linear_vel_phys;
         let prev_rot = rot;
         let pre_step_support_force_z = (total_force.z + safe_mass * 9.81).max(0.0);
 
@@ -3082,13 +3109,44 @@ impl VehicleSim {
             }
         }
         step_dynamic_props(&mut self.dynamic_props, stage, dt);
+        if !self.dynamic_props.is_empty() {
+            let new_origin = self.state.cog_pos_phys - new_rot * self.config.cog_vf;
+            let _ = collide_dynamic_props_with_chassis(
+                &mut self.dynamic_props,
+                new_origin,
+                new_rot,
+                self.state.linear_vel_phys,
+                &self.config.chassis,
+                self.config.chassis_hull.as_deref(),
+            );
+        }
         // Step retail 1-DOF hinged panels (`CHingedRigidBody` `rbr_sse_non4gb:0x0051cf10..0x0051f950`)
         // and loose mounted panels (`CMountedRigidBody` `0x00521740`/`0x00521d90`).
         {
             let local_vel = new_rot.conjugate() * self.state.linear_vel_phys;
             let fwd_spd = (-local_vel.y).max(0.0);
-            let local_accel = new_rot.conjugate() * (total_force / safe_mass);
-            self.passenger_gforce.step(local_accel, dt);
+            // Retail `0x0052cc30` (`0x0052cd88..0x0052ce4f`): world acceleration `(v_new - v_old) / dt`
+            // computed *after* full TOI collision resolution so wall/tree/terrain impacts drive
+            // both passenger G-force (`0x00523160`), `DangerousAcceleration` (`0x004ea52a`), and
+            // hinged panel jolts.
+            let a_world_phys = if dt > 1e-6 {
+                (self.state.linear_vel_phys - prev_vel_phys) / dt
+            } else {
+                Vec3::ZERO
+            };
+            let danger_a = self.config.dangerous_acceleration_mps2;
+            if danger_a.is_finite()
+                && danger_a > 0.0
+                && a_world_phys.length_squared() > danger_a * danger_a
+            {
+                self.state.fatal_acceleration_triggered = true;
+            }
+            let local_accel = new_rot.conjugate() * a_world_phys;
+            // Exact retail `RBR!0x00523160` (`0x0052319f..0x005231db`): `R_car^T * (a_world + g_world)`
+            // (preserving Warthog's retail `+ g` sign in Stage A; documented in `stage-b-backlog.md`).
+            let passenger_accel_local =
+                new_rot.conjugate() * (a_world_phys + Vec3::new(0.0, 0.0, self.gravity_z));
+            self.passenger_gforce.step(passenger_accel_local, dt);
             self.state.passenger_head_pos_vf = self.passenger_gforce.head_pos;
             self.state.passenger_torso_pos_vf = self.passenger_gforce.torso_pos;
             let local_omega = new_rot.conjugate() * self.state.angular_vel_phys;
@@ -5197,5 +5255,86 @@ mod snapshot_tests {
                 "RF inclination edit must dominate RF camber over coupled LF shift: lf_delta={lf_delta}, rf_delta={rf_delta}"
             );
         }
+    }
+
+    #[test]
+    fn bundle4_audit_passenger_gforce_captures_toi_wall_impact_impulse() {
+        use rbr_formats::lsp::LspDocument;
+        // Construct a flat stage with a rigid concrete wall at y = -4.0 m and crash head-on (-Y).
+        let mut stage = flat_test_stage(53);
+        stage.add_synthetic_prop_box(
+            Vec3::new(-6.0, -5.5, -0.5),
+            Vec3::new(6.0, -3.5, 3.0),
+            32,
+            crate::collision::CollisionObjectKind::RigidProp,
+        );
+        let empty = LspDocument::parse_str("").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "passenger_toi_crash".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut sim_open = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &flat_test_stage(53),
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim_open.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        sim.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        let open_stage = flat_test_stage(53);
+        let mut max_fwd_head_jolt = 0.0f32;
+        let mut max_fwd_torso_jolt = 0.0f32;
+        let mut open_fwd_head_jolt = 0.0f32;
+        for _ in 0..80 {
+            sim_open.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);
+            sim.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+            // Frontal wall hit decelerates along +Y (reversing -Y motion), throwing occupant forward (-Y).
+            open_fwd_head_jolt = open_fwd_head_jolt.max(-sim_open.state.passenger_head_pos_vf.y);
+            max_fwd_head_jolt = max_fwd_head_jolt.max(-sim.state.passenger_head_pos_vf.y);
+            max_fwd_torso_jolt = max_fwd_torso_jolt.max(-sim.state.passenger_torso_pos_vf.y);
+        }
+        assert!(
+            max_fwd_head_jolt > 0.005
+                && max_fwd_torso_jolt > 0.003
+                && max_fwd_head_jolt > open_fwd_head_jolt * 10.0,
+            "TOI wall impact must produce strong forward (-Y) passenger head/torso jolt vs open coast: head={max_fwd_head_jolt}, torso={max_fwd_torso_jolt}, open={open_fwd_head_jolt}"
+        );
+
+        // Residual Spec #3 (`RBR!0x004ea52a`): lowering `DangerousAcceleration` to 500 m/s²
+        // latches `fatal_acceleration_triggered` on wall impact while open coast stays false.
+        let mut cfg_fatal = sim_open.config.clone();
+        cfg_fatal.dangerous_acceleration_mps2 = 500.0;
+        let mut sim_fatal = VehicleSim::new(
+            cfg_fatal,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim_fatal.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        for _ in 0..80 {
+            sim_fatal.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        }
+        assert!(
+            sim_fatal.state.fatal_acceleration_triggered,
+            "wall impact exceeding DangerousAcceleration must latch fatal_acceleration_triggered"
+        );
+        assert!(
+            !sim_open.state.fatal_acceleration_triggered,
+            "open coast must not latch fatal_acceleration_triggered"
+        );
     }
 }

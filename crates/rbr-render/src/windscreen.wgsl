@@ -6,8 +6,10 @@ struct WsVsIn {
     @location(0) pos_ndc: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // x: array layer (0=RainAdd, 1=RainSub, 2=RainStreak, 3=WiperTrail, 4=BrokenGlass, 5=SnowAdd)
-    // y: blend_mode (0=water meniscus/streak/snow, 1=darken rim, 2=glass crack, 3=subtle wiper mist trail)
+    // x: array layer (0..=19 across all 20 `WS_*.dds` sprites per `RBR!0x00451770`)
+    // y: blend_mode (0=glass Add, 1=glass Sub, 2=WS_Broken crack, 3=WiperTrail,
+    //                4=unmasked external camera-lens Add, 5=unmasked external camera-lens Sub,
+    //                6=glass-masked untinted BugSplash)
     @location(3) params: vec2<f32>,
 };
 
@@ -61,14 +63,44 @@ fn vs_windscreen(in: WsVsIn) -> WsVsOut {
 
 @fragment
 fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
-    let layer = i32(clamp(in.params.x + 0.5, 0.0, 18.0));
+    let layer = i32(clamp(in.params.x + 0.5, 0.0, 19.0));
     let texel = textureSample(ws_tex, ws_sampler, in.uv, layer);
-    // Keep all 2D windscreen glass effects strictly above the cockpit dashboard/steering wheel cowl.
+    // Keep interior 2D windscreen glass effects strictly above the cockpit dashboard/cowl.
     let glass_mask = smoothstep(0.80, 0.65, in.screen_v);
     let edge_x = smoothstep(0.0, 0.14, in.uv.x) * smoothstep(1.0, 0.86, in.uv.x);
     let edge_y = smoothstep(0.0, 0.14, in.uv.y) * smoothstep(1.0, 0.86, in.uv.y);
     let quad_feather = edge_x * edge_y;
 
+    if (in.params.y > 5.5) {
+        // Retail `CParticleEffectBugSplash` (`WS_Bug_Splash.dds`, `RBR!0x005f2080`):
+        // untinted straight alpha masked to windshield glass above dashboard cowl.
+        let alpha = texel.a * in.color.a * quad_feather * glass_mask;
+        if (alpha < 0.01) {
+            discard;
+        }
+        let bug_rgb = texel.rgb * in.color.rgb;
+        return encode_ws_out(clamp(bug_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 0.92));
+    }
+    if (in.params.y > 4.5) {
+        // External bonnet/bumper camera lens dirt/rain Sub (`RBR!0x005f7040` / `0x005f25b0`):
+        // full-viewport unmasked ReverseSubtract (no cockpit dashboard glass_mask cutoff).
+        let alpha = texel.a * in.color.a * quad_feather;
+        if (alpha < 0.01) {
+            discard;
+        }
+        let sub_rgb = max(texel.rgb, vec3<f32>(texel.a * 0.55)) * in.color.rgb;
+        return encode_ws_out(clamp(sub_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha * 0.55, 0.0, 0.65));
+    }
+    if (in.params.y > 3.5) {
+        // External bonnet/bumper camera lens dirt/rain Add (`RBR!0x005f7040` / `0x005f25b0`):
+        // full-viewport unmasked additive droplet/splatter without cockpit glass_mask clipping.
+        let alpha = texel.a * in.color.a * quad_feather;
+        if (alpha < 0.008) {
+            discard;
+        }
+        let lens_rgb = texel.rgb * in.color.rgb;
+        return encode_ws_out(clamp(lens_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 0.88));
+    }
     if (in.params.y > 2.5) {
         // Retail `Effect Wiper Trail` (`WS_Wiper_Trail.dds`, `128x128 DXT1` with opaque `a = 1.0`,
         // streaks authored in `texel.rgb`) rendered via Additive `SRCALPHA + ONE` (`RBR!0x00451e00`,

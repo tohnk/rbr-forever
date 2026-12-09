@@ -39,11 +39,11 @@ pub const PARTICLE_LAYER_DEBRIS_A: u32 = 11;
 pub const PARTICLE_LAYER_DEBRIS_B: u32 = 12;
 pub const PARTICLE_LAYER_DEBRIS_C: u32 = 13;
 
-/// Uniform texel resolution for 2D windscreen droplet/wiper/crack/snow/lens array layers (`256×256 × 19`).
+/// Uniform texel resolution for 2D windscreen droplet/wiper/crack/snow/lens array layers (`256×256 × 20`).
 pub const WINDSCREEN_LAYER_SIZE: u32 = 256;
 /// Number of layers in the 2D windscreen `texture_2d_array` (`0` new GPU pipelines;
-/// all 19 `WS_*.dds` sprites verified in `Textures/particles.dat`).
-pub const WINDSCREEN_LAYER_COUNT: u32 = 19;
+/// all 20 `WS_*.dds` sprites verified in `Textures/particles.dat` per `RBR!0x00451770`).
+pub const WINDSCREEN_LAYER_COUNT: u32 = 20;
 
 pub const WS_LAYER_RAIN_ADD: u32 = 0;
 pub const WS_LAYER_RAIN_SUB: u32 = 1;
@@ -64,6 +64,7 @@ pub const WS_LAYER_BUG_SPLASH: u32 = 15;
 pub const WS_LAYER_SNOW_SUB: u32 = 16;
 pub const WS_LAYER_CAM_ADD: u32 = 17;
 pub const WS_LAYER_CAM_SUB: u32 = 18;
+pub const WS_LAYER_RAIN_BG: u32 = 19;
 
 /// Decoded CPU-side sprite stacks loaded from `Textures/particles.dat` + `Textures/WS_Broken.dds`.
 pub struct ShippedSpriteAtlases {
@@ -164,13 +165,13 @@ impl ShippedSpriteAtlases {
                 (
                     &["mb_tirespray_a.dds", "mb_smoke_a.dds", "br1_smoke_a.dds"],
                     &["mb_tiresmoke_a.dds", "mb_smoke_b.dds"],
-                    &["g_rainsplash.dds", "br_splash.dds"],
+                    &["mb_splash.dds", "g_rainsplash.dds", "br_splash.dds"],
                 )
             } else if reg_low.contains("ramada") || reg_low.contains("usa") || reg_low.contains("us_") {
                 (
                     &["us1_smoke_a.dds", "us2_smoke_a.dds", "br1_smoke_a.dds"],
                     &["us1_smoke_b.dds", "mb_tiresmoke_a.dds"],
-                    &["us1_splash.dds", "g_rainsplash.dds"],
+                    &["us_splash.dds", "g_rainsplash.dds"],
                 )
             } else {
                 (
@@ -325,9 +326,9 @@ impl ShippedSpriteAtlases {
             windscreen_layers.push(gen_fallback_snowflake(WINDSCREEN_LAYER_SIZE));
         }
 
-        // Layers 6..=18: Full 12-channel retail `NParticleSystem2D` sprite bank (`RBR!0x00451770`,
-        // `0x00452020`, `0x005f7d40`): Rain2/3, RainTrailMid/End, WiperEdge, BugSplash, SnowSub, CamLens.
-        let extra_ws_specs: [SpriteLayerSpec; 13] = [
+        // Layers 6..=19: Full 12-channel retail `NParticleSystem2D` 20-texture sprite bank (`RBR!0x00451770`,
+        // `0x00452020`, `0x005f7d40`): Rain2/3, RainTrailMid/End, WiperEdge, BugSplash, SnowSub, CamLens, RainBackground.
+        let extra_ws_specs: [SpriteLayerSpec; 14] = [
             (&["WS_Rain2_Add.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
             (&["WS_Rain2_Sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
             (&["WS_Rain3_Add.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
@@ -341,6 +342,7 @@ impl ShippedSpriteAtlases {
             (&["WS_snow_sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
             (&["WS_rain_blur.dds", "WS_Rain3_Add.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
             (&["WS_rain_blur_sub.dds", "WS_Rain3_Sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+            (&["WS_Rain_Background.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
         ];
         for (names, fallback) in extra_ws_specs {
             if let Some(rgba) = load_from_dat(names, WINDSCREEN_LAYER_SIZE, true) {
@@ -864,8 +866,8 @@ mod tests {
         }
         let atlases = ShippedSpriteAtlases::load(Some(&root));
         assert_eq!(
-            atlases.shipped_textures_loaded, 33,
-            "expected all 14 particle/skidmark/splash/car-fx + 19 WS_*.dds windscreen/lens layers to decode"
+            atlases.shipped_textures_loaded, 34,
+            "expected all 14 particle/skidmark/splash/car-fx + 20 WS_*.dds windscreen/lens/background layers to decode"
         );
         assert_ne!(
             atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],
@@ -877,10 +879,19 @@ mod tests {
             atlases.windscreen_layers[WS_LAYER_CAM_ADD as usize],
             "WS_Bug_Splash.dds and WS_rain_blur.dds must decode into distinct slots"
         );
+        assert_ne!(
+            atlases.windscreen_layers[WS_LAYER_RAIN_BG as usize],
+            atlases.windscreen_layers[WS_LAYER_RAIN_ADD as usize],
+            "WS_Rain_Background.dds must decode into dedicated 20th layer WS_LAYER_RAIN_BG"
+        );
         let arctic = ShippedSpriteAtlases::load_for_region(Some(&root), "arctic");
         let australia = ShippedSpriteAtlases::load_for_region(Some(&root), "australia");
-        assert_eq!(arctic.shipped_textures_loaded, 33);
-        assert_eq!(australia.shipped_textures_loaded, 33);
+        let usa = ShippedSpriteAtlases::load_for_region(Some(&root), "usa");
+        let france = ShippedSpriteAtlases::load_for_region(Some(&root), "montblanc");
+        assert_eq!(arctic.shipped_textures_loaded, 34);
+        assert_eq!(australia.shipped_textures_loaded, 34);
+        assert_eq!(usa.shipped_textures_loaded, 34);
+        assert_eq!(france.shipped_textures_loaded, 34);
         assert_ne!(
             arctic.particle_layers[PARTICLE_LAYER_DUST as usize],
             australia.particle_layers[PARTICLE_LAYER_DUST as usize],

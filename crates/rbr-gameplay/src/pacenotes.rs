@@ -230,10 +230,18 @@ impl PaceNoteScheduler {
         }
     }
 
-    /// Returns up to `max_count` (typically `4`, `RBR!0x00576680`) upcoming visible pacenotes
-    /// at or ahead of `car_dist_m`, skipping `DISTANCE_CALL` (`13`) and `EMPTY_CALL` (`0x0feb`).
+    /// Returns `true` if `note_id` has a retail 3D in-world pacenote billboard style
+    /// (`RBR!0x005721c0` 33-entry table: `0..=12`, `14`, `16..=20`, `25..=28`, `32`).
+    #[must_use]
+    pub const fn is_3d_visual_pacenote_id(note_id: u32) -> bool {
+        matches!(note_id, 0..=12 | 14 | 16..=20 | 25..=28 | 32)
+    }
+
+    /// Returns up to `max_count` (typically `4`, `RBR!0x00576680`) upcoming visible 3D pacenotes
+    /// at or ahead of `car_dist_m`, filtering strictly to retail 3D-visual IDs (`0x005721c0`)
+    /// so non-visual / control notes never consume the 4-slot cap.
     ///
-    /// Provenance: rbr_sse_non4gb:0x00576680, rbr_sse_non4gb:0x00574440
+    /// Provenance: rbr_sse_non4gb:0x00576680, rbr_sse_non4gb:0x00574440, rbr_sse_non4gb:0x005721c0
     #[must_use]
     pub fn upcoming_3d_notes(&self, car_dist_m: f32, max_count: usize) -> Vec<Upcoming3dPacenote> {
         if max_count == 0 || !car_dist_m.is_finite() {
@@ -245,7 +253,7 @@ impl PaceNoteScheduler {
             if out.len() >= max_count {
                 break;
             }
-            if note.note_id == DISTANCE_CALL_NOTE_ID || note.note_id == EMPTY_CALL_NOTE_ID {
+            if !Self::is_3d_visual_pacenote_id(note.note_id) {
                 continue;
             }
             let (severity, direction) = self
@@ -1601,6 +1609,12 @@ mod tests {
                 DlsCalloutNote { distance_m: 50.0, note_id: 0, flags: 0 },
                 DlsCalloutNote { distance_m: 100.0, note_id: 1, flags: 0 },
                 DlsCalloutNote { distance_m: 110.0, note_id: super::DISTANCE_CALL_NOTE_ID, flags: 0 },
+                // Non-visual IDs (15, 22, 30, 0x0feb, extended 100) must NOT consume the 4-slot cap.
+                DlsCalloutNote { distance_m: 120.0, note_id: 15, flags: 0 },
+                DlsCalloutNote { distance_m: 125.0, note_id: 22, flags: 0 },
+                DlsCalloutNote { distance_m: 130.0, note_id: 30, flags: 0 },
+                DlsCalloutNote { distance_m: 132.0, note_id: super::EMPTY_CALL_NOTE_ID, flags: 0 },
+                DlsCalloutNote { distance_m: 135.0, note_id: 100, flags: 0 },
                 DlsCalloutNote { distance_m: 140.0, note_id: 10, flags: 0 },
                 DlsCalloutNote { distance_m: 142.0, note_id: 16, flags: 0 },
                 DlsCalloutNote { distance_m: 200.0, note_id: 18, flags: 0 },

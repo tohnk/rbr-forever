@@ -566,6 +566,9 @@ pub struct DriveConfig {
     pub gear_ratios: Vec<f32>,
     /// Raw `GearList00..31` `(pinion, gear)` teeth pairs from `DriveOptions` for live ratio rebuilds.
     pub gear_table: Vec<(f32, f32)>,
+    /// Raw `GearList00..31` `(TorqueMin, TorqueMax)` N·m overload limits from `DriveOptions`
+    /// (`RBR!0x00508832`/`0x0050884d`, defaults `-8000.0`/`+10000.0`, consumed by `0x00509120`).
+    pub gear_torque_limits: Vec<(f32, f32)>,
     /// Authored/selected gear option indices (`GearId0..7`, `FinalDriveId`, `DropGearId`).
     pub gear_ids: [u32; 8],
     pub final_drive_id: u32,
@@ -620,6 +623,18 @@ impl DriveConfig {
     #[must_use]
     pub fn total_ratio(&self, gear_idx: usize) -> f32 {
         self.gear_ratios.get(gear_idx).copied().unwrap_or(0.0)
+    }
+
+    /// Retail `(torque_min, torque_max)` N·m overload bounds for active gear index (`0=R, 2=1st..`)
+    /// resolved via `gear_ids[gear_idx]` into `gear_torque_limits` (`RBR!0x00509120`, defaults
+    /// `(-8000.0, 10_000.0)`).
+    #[must_use]
+    pub fn gear_torque_limits_for_slot(&self, gear_idx: usize) -> (f32, f32) {
+        let list_idx = self.gear_ids.get(gear_idx).copied().unwrap_or(0) as usize;
+        self.gear_torque_limits
+            .get(list_idx)
+            .copied()
+            .unwrap_or((-8_000.0, 10_000.0))
     }
 }
 
@@ -1375,6 +1390,10 @@ pub struct CarPhysicsConfig {
     pub surface: StageSurface,
     /// Total sprung vehicle mass (kg) (`1.0 / InverseMass`).
     pub mass: f32,
+    /// Fatal world acceleration magnitude threshold (m/s²) parsed from `DangerousAcceleration`
+    /// (`Physics/physics.lsp` / car `common.lsp`, `[def+0x44b0]`, default `1_000_000.0`,
+    /// `RBR!0x004ea300`).
+    pub dangerous_acceleration_mps2: f32,
     /// Local principal inertia diagonal `(Ix, Iy, Iz)` in car `_VF` space (kg·m²).
     pub inertia_diag: Vec3,
     /// Center of gravity in car `_VF` space (`+X` left, `-Y` forward, `+Z` up).
@@ -2648,16 +2667,26 @@ impl CarPhysicsConfig {
                 let strut_w = r_car * pose.strut_axis_vf;
                 let sz = strut_w.z.abs().max(0.5);
 
-                let ev_c = w.evaluate_suspension(strut_travel[i], 0.0, 0.0);
-                let f_susp_strut = ev_c.spring_force_n + ev_c.bumpstop_spring_n;
+                let static_strut_force = |s: f32| -> f32 {
+                    const RETAIL_STATIC_BUMPSTOP_K: f32 = 300_000.0; // `RBR!0x0048f1d0`
+                    let ev = w.evaluate_suspension(s, 0.0, 0.0);
+                    let cpos = s + w.strut_platform_height;
+                    let stop_f = if cpos < w.inner_bump_pos {
+                        (w.inner_bump_pos - cpos) * RETAIL_STATIC_BUMPSTOP_K
+                    } else if cpos > w.outer_droop_pos {
+                        (w.outer_droop_pos - cpos) * RETAIL_STATIC_BUMPSTOP_K
+                    } else {
+                        0.0
+                    };
+                    ev.spring_force_n + stop_f
+                };
+                let f_susp_strut = static_strut_force(strut_travel[i]);
                 let f_susp_z = f_susp_strut * sz;
 
-                // Tangent stiffness along strut including helper spring & bumpstop/droopstop (`0x0048f1d0`).
+                // Tangent stiffness along strut including helper spring & retail 300 kN/m stop (`0x0048f1d0`).
                 let eps = 5e-4;
-                let ev_lo = w.evaluate_suspension(strut_travel[i] - eps, 0.0, 0.0);
-                let ev_hi = w.evaluate_suspension(strut_travel[i] + eps, 0.0, 0.0);
-                let k_susp_strut = (((ev_lo.spring_force_n + ev_lo.bumpstop_spring_n)
-                    - (ev_hi.spring_force_n + ev_hi.bumpstop_spring_n))
+                let k_susp_strut = ((static_strut_force(strut_travel[i] - eps)
+                    - static_strut_force(strut_travel[i] + eps))
                     / (2.0 * eps))
                     .max(5_000.0);
                 let k_susp_z = k_susp_strut * sz * sz;
@@ -2666,8 +2695,8 @@ impl CarPhysicsConfig {
                 let tyre_deflect = TYRE_RADIUS_M - hw.z;
                 let f_tyre = K_TYRE * tyre_deflect;
 
-                // Exact series equilibrium step (`0x0048f350` with NGP `0.075` step).
-                let delta_s = (f_susp_z - f_tyre) / (K_TYRE + k_susp_z);
+                // Exact series equilibrium step (`0x0048f350` with `1 / sz` motion ratio & NGP `0.075` step).
+                let delta_s = (f_susp_z - f_tyre) / ((K_TYRE + k_susp_z) * sz);
                 if delta_s.abs() > 1e-5 {
                     let s_min = w.inner_bump_pos.min(w.outer_droop_pos) - 0.02;
                     let s_max = w.inner_bump_pos.max(w.outer_droop_pos) + 0.02;
@@ -2979,6 +3008,10 @@ impl CarPhysicsConfig {
 
         let inv_mass = f64_car("InverseMass").unwrap_or(1.0 / 1280.0).max(1e-5) as f32;
         let mass = (1.0 / inv_mass).clamp(500.0, 3500.0);
+        let dangerous_acceleration_mps2 = f64_car("DangerousAcceleration")
+            .and_then(finite_f32)
+            .unwrap_or(1_000_000.0)
+            .max(1.0);
 
         let inv_inertia = car_surf
             .and_then(|b| b.field_vec3("vecLocalInverseInertiaDiagonal"))
@@ -3315,6 +3348,7 @@ impl CarPhysicsConfig {
             identity: None,
             surface,
             mass,
+            dangerous_acceleration_mps2,
             inertia_diag,
             cog_vf,
             chassis,
@@ -4417,15 +4451,19 @@ fn parse_drive(
         0.50
     };
 
-    // Parse GearList00..31 (Pinion, Gear) from DriveOptions (`RBR!0x00546f70`; only populate
-    // `gear_table` when at least one `GearList*` key is actually present in `DriveOptions`).
+    // Parse GearList00..31 (Pinion, Gear, TorqueMin, TorqueMax) from DriveOptions
+    // (`RBR!0x00546f70`, `0x00508832`, `0x0050884d`; only populate `gear_table` when at least one
+    // `GearList*` key is actually present in `DriveOptions`).
     let mut gear_table: Vec<(f32, f32)> = Vec::new();
+    let mut gear_torque_limits: Vec<(f32, f32)> = vec![(-8_000.0, 10_000.0); 32];
     if let Some(opts) = drive_opts {
         let mut parsed = Vec::with_capacity(32);
         let mut has_any_gear_list = false;
-        for i in 0..32 {
+        for (i, lim) in gear_torque_limits.iter_mut().enumerate() {
             let pk = format!("GearList{i:02}Pinion");
             let gk = format!("GearList{i:02}Gear");
+            let tmin_k = format!("GearList{i:02}TorqueMin");
+            let tmax_k = format!("GearList{i:02}TorqueMax");
             let p_raw = opts.field_f64(&pk);
             let g_raw = opts.field_f64(&gk);
             if p_raw.is_some() || g_raw.is_some() {
@@ -4436,6 +4474,15 @@ fn parse_drive(
             } else {
                 parsed.push((0.0, 0.0));
             }
+            let t_min = opts
+                .field_f64(&tmin_k)
+                .and_then(finite_f32)
+                .unwrap_or(-8_000.0);
+            let t_max = opts
+                .field_f64(&tmax_k)
+                .and_then(finite_f32)
+                .unwrap_or(10_000.0);
+            *lim = (t_min, t_max);
         }
         if has_any_gear_list {
             gear_table = parsed;
@@ -4707,6 +4754,7 @@ fn parse_drive(
             .clamp(0.0, 1.0),
         gear_ratios: Vec::new(),
         gear_table,
+        gear_torque_limits,
         gear_ids,
         final_drive_id,
         drop_gear_id,

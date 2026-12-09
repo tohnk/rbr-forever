@@ -47,7 +47,8 @@ pub use rbr_formats::fidelity::FidelityMode;
 pub use rally::{
     AI_FALSE_START_PENALTIES_S, AiBulletinKind, AiDriverRuntimeState, AiStageBulletin,
     AiTeamBudgetState, CHAMPIONSHIP_POINTS, HOTSEAT_FALLBACK_SPLIT1_S, HOTSEAT_FALLBACK_SPLIT2_S,
-    HOTSEAT_RETIRED_STAGE_TIME_S, HotseatDriver, HotseatMode, HotseatSession, RallyCampaign,
+    HOTSEAT_RETIRED_STAGE_TIME_S, HOTSEAT_NAME_MAX_CHARS, HotseatDriver, HotseatMode,
+    HotseatSession, HotseatSetupDraft, RallyCampaign,
     RallyStageEntry, RepairNodePhase, SERVICE_OVERNIGHT_MINUTES,
     SERVICE_OVERTIME_PENALTY_PER_MIN_S, SERVICE_PRE_RALLY_MINUTES, SERVICE_SHORT_MINUTES,
     STANDINGS_DNF_SENTINEL_S, ServiceOvertimeRule, ServiceParkSession, ServiceRepairItem,
@@ -77,7 +78,7 @@ pub use stage_loop::{
     STOPPED_MIN_STAGE_TIME_S, STOPPED_PROGRESS_DELTA_M, STOPPED_RETIRE_TICKS_NGP,
     STOPPED_SAMPLE_INTERVAL_S, SpectatorIncidentOutcome, StageBanner, StageEvent, StagePhase,
     StageResult, StageRetireReason, StageSession, TERMINAL_DAMAGE_RETIRE_DELAY_S,
-    format_stage_time,
+    format_stage_time, stage_damage_difficulty_for_mode,
 };
 pub use telemetry::{
     NGP_DEFAULT_UDP_ADDR, NGP_TELEMETRY_PACKET_SIZE, NgpTelemetryPacket,
@@ -93,11 +94,17 @@ pub use telemetry_export::{
     ngp_all_tsv_columns, sanitize_filename_component,
 };
 pub use trophy_room::{
-    TROPHY_RALLY_STAGE_IDS, TROPHY_WALL_ASSET_PREFIXES, TROPHY_WALL_NAMES, TrophyCabinetState,
-    TrophyShelf, TrophySlot, TrophyTier, TrophyWall,
+    SCHOOL_LESSON_BSTRINGS_KEYS, SCHOOL_LESSON_NAMES, TROPHY_RALLY_STAGE_IDS,
+    TROPHY_WALL_ASSET_PREFIXES, TROPHY_WALL_NAMES, TrophyCabinetState, TrophyShelf, TrophySlot,
+    TrophyTier, TrophyWall,
 };
 pub use tv_camera::{TracksideTvCameraController, TvCameraFrame};
-pub use weather::{DynamicWeatherDaemon, QuickWeatherSelection};
+pub use weather::{
+    DynamicWeatherDaemon, QuickWeatherSelection, SeasonStageWeather, SeasonWeatherPlan,
+    SeasonWeatherTrend, filter_non_fog_weather_rows, find_overcast_dry_row_for_stage,
+    generate_rally_season_weather, is_fog_weather_type, roll_season_weather_trend,
+    season_weather_step_sign, season_weather_trend_prob, step_season_weather_index,
+};
 
 #[derive(Debug, Error)]
 pub enum GameplayError {

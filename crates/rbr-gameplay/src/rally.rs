@@ -55,6 +55,14 @@ pub struct RallyStageEntry {
     pub par_synthesized: bool,
     /// If `Some(mins)`, a timed Service Park opens immediately after completing this stage.
     pub service_after_minutes: Option<u32>,
+    /// Retail `RETAIL_WEATHER_TABLE` preset row selected by `generate_rally_season_weather` (`RBR!0x005cea80`).
+    pub weather_row: Option<rbr_formats::ini::WeatherPresetRow>,
+    /// Generated stage precipitation intensity `[0..100]` (`RBR!0x005cea80`).
+    pub precip_intensity: f32,
+    /// Generated stage forecast precipitation chance `[0..100]` (`RBR!0x005cf073`).
+    pub precip_chance: f32,
+    /// Generated stage air temperature in Celsius (`RBR!0x005cee00`).
+    pub temperature_c: f32,
 }
 
 /// Authentic RBR AI rally-radio incident bulletin categories (`RBR!0x00591c80`,
@@ -1877,6 +1885,23 @@ impl RallyCampaign {
         player_name: &str,
     ) -> Self {
         let slots = rally.stages_for_tier(season_tier);
+        let stage_ids_u16: Vec<u16> = slots.iter().map(|s| s.stage_id as u16).collect();
+        let shakedown_id = stage_ids_u16.first().copied().unwrap_or(0);
+        let weather_seed = (rally_index as u32)
+            .wrapping_mul(0x9e37_79b9)
+            .wrapping_add(u32::from(season_tier) * 131)
+            .wrapping_add(u32::from(shakedown_id) * 17)
+            .max(1);
+        let weather_plan = crate::weather::generate_rally_season_weather(
+            rally_index as u8,
+            shakedown_id,
+            &stage_ids_u16,
+            rally.setup.rain_chance,
+            rally.setup.max_rain,
+            rally.setup.temperature_c,
+            rally.setup.fog_chance,
+            weather_seed,
+        );
         let mut itinerary = Vec::new();
         for (idx, slot) in slots.iter().enumerate() {
             let exact_prefix = format!("track-{}_", slot.stage_id);
@@ -1910,7 +1935,12 @@ impl RallyCampaign {
                 )
             };
 
-            let condition = if rally.setup.rain_chance >= 60.0 && (idx % 2 == 1) {
+            let sw = weather_plan.stages.get(idx).copied();
+            let condition = if let Some(w) = sw
+                && w.row.is_some()
+            {
+                w.condition_str().to_string()
+            } else if rally.setup.rain_chance >= 60.0 && (idx % 2 == 1) {
                 "wet".to_string()
             } else if rally.setup.rain_chance >= 30.0 && (idx % 3 == 2) {
                 "damp".to_string()
@@ -1953,6 +1983,10 @@ impl RallyCampaign {
                 sector_par_s,
                 par_synthesized,
                 service_after_minutes,
+                weather_row: sw.and_then(|w| w.row),
+                precip_intensity: sw.map_or(0.0, |w| w.precip_intensity),
+                precip_chance: sw.map_or(0.0, |w| w.precip_chance),
+                temperature_c: sw.map_or(rally.setup.temperature_c, |w| w.temperature_c),
             });
         }
 
@@ -3175,6 +3209,78 @@ impl RallyCampaign {
             };
             ka.total_cmp(&kb)
         });
+        self.sort_bulletins_by_standings_proximity();
+    }
+
+    /// Retail `CAINewsBulletin::SortByStandingsProximity` (`RBR!0x005446c0`, cap `32` per
+    /// `0x00543dc0`): reorders `last_stage_bulletins` by the exact 8-state standings-proximity
+    /// priority order relative to the player's 1-based overall rank `p`:
+    /// `[1st, p-1, p-2, p-3, p+1, p+2, 2nd, remaining 2..=N ascending]`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005446c0
+    pub fn sort_bulletins_by_standings_proximity(&mut self) {
+        if self.last_stage_bulletins.is_empty() || self.standings.is_empty() {
+            return;
+        }
+        let n = self.standings.len();
+        let p = self
+            .standings
+            .iter()
+            .position(|e| e.is_player)
+            .map_or(1, |i| i + 1);
+        let mut rank_order: Vec<usize> = Vec::with_capacity(n);
+        let mut push_rank = |r: usize| {
+            if r >= 1 && r <= n && !rank_order.contains(&r) {
+                rank_order.push(r);
+            }
+        };
+        push_rank(1);
+        if p > 2 {
+            push_rank(p - 1);
+            if p > 3 {
+                push_rank(p - 2);
+                push_rank(p - 3);
+            }
+        }
+        if p < n {
+            push_rank(p + 1);
+            if p + 2 <= n {
+                push_rank(p + 2);
+            }
+        }
+        if n >= 2 {
+            push_rank(2);
+        }
+        for r in 2..=n {
+            push_rank(r);
+        }
+
+        let mut remaining = std::mem::take(&mut self.last_stage_bulletins);
+        let mut ordered = Vec::with_capacity(remaining.len().min(32));
+        for rank in rank_order {
+            let drv_name = &self.standings[rank - 1].driver_name;
+            let mut i = 0;
+            while i < remaining.len() {
+                if remaining[i].driver_name == *drv_name {
+                    ordered.push(remaining.remove(i));
+                    if ordered.len() >= 32 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if ordered.len() >= 32 {
+                break;
+            }
+        }
+        for b in remaining {
+            if ordered.len() >= 32 {
+                break;
+            }
+            ordered.push(b);
+        }
+        self.last_stage_bulletins = ordered;
     }
 
     /// Retail `rbr_sse_non4gb:0x005d0100` (`HasPriorStageDnf`): returns `true` if driver at
@@ -3489,6 +3595,134 @@ pub struct HotseatDriver {
     pub splits_s: [f32; 2],
     /// Retail Mode 4 retired-stage penalty recorded alongside `retired = true` (`1800.0 s`, `0x0048095c`).
     pub retired_penalty_s: f32,
+}
+
+/// Retail interactive Hotseat 2–4 player setup state (`RBR!0x0058e4d0`, `0x0058e570`,
+/// `0x0058e670`, `0x0058eed0`, 13-character max name length `0x0d` from `0x0058e6f0`).
+///
+/// Provenance: rbr_sse_non4gb:0x0058e4d0, rbr_sse_non4gb:0x0058e570, rbr_sse_non4gb:0x0058e670, rbr_sse_non4gb:0x0058eed0
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotseatSetupDraft {
+    /// Active Hotseat driver count clamped to `2..=4`.
+    pub player_count: usize,
+    /// Current name-entry slot index (`0..player_count`, `[0x16616b8]`).
+    pub active_slot: usize,
+    /// Editable driver names (slot `0` = active profile, slots `1..=3` = `"PLAYER 2..4"`, max 13 chars).
+    pub player_names: [String; 4],
+    /// Selected car index per driver slot (enforcing max 2 drivers per car via `0x0058eed0`).
+    pub car_indices: [usize; 4],
+}
+
+/// Retail Hotseat driver name maximum character count (`0x0d` in `0x0058e6f0`).
+pub const HOTSEAT_NAME_MAX_CHARS: usize = 13;
+
+impl HotseatSetupDraft {
+    /// Seeds a fresh Hotseat setup draft (`RBR!0x0058e4d0`): slot `0` uses `player1_name`,
+    /// slots `1..=3` default to `"PLAYER 2"`, `"PLAYER 3"`, `"PLAYER 4"`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0058e4d0
+    #[must_use]
+    pub fn new(player1_name: &str) -> Self {
+        let p1 = Self::truncate_name(player1_name);
+        let p1 = if p1.is_empty() {
+            "PLAYER 1".to_string()
+        } else {
+            p1
+        };
+        Self {
+            player_count: 2,
+            active_slot: 0,
+            player_names: [
+                p1,
+                "PLAYER 2".to_string(),
+                "PLAYER 3".to_string(),
+                "PLAYER 4".to_string(),
+            ],
+            car_indices: [0, 0, 1, 1],
+        }
+    }
+
+    #[must_use]
+    pub fn truncate_name(raw: &str) -> String {
+        raw.trim().chars().take(HOTSEAT_NAME_MAX_CHARS).collect()
+    }
+
+    /// Sets player count clamped to `2..=4` and keeps `active_slot` in range.
+    pub fn set_player_count(&mut self, count: usize) {
+        self.player_count = count.clamp(2, 4);
+        if self.active_slot >= self.player_count {
+            self.active_slot = self.player_count - 1;
+        }
+    }
+
+    /// Updates driver name for `slot` (`0..4`), truncated to 13 characters (`0x0058e6f0`).
+    pub fn set_player_name(&mut self, slot: usize, name: &str) {
+        if slot < 4 {
+            let trimmed = Self::truncate_name(name);
+            self.player_names[slot] = if trimmed.is_empty() {
+                format!("PLAYER {}", slot + 1)
+            } else {
+                trimmed
+            };
+        }
+    }
+
+    /// Retail Accept handler (`RBR!0x0058e570`): advances `active_slot`; returns `true` when all
+    /// `player_count` players have been confirmed and the Hotseat session is ready to launch.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0058e570
+    pub fn accept_current_slot(&mut self) -> bool {
+        if self.active_slot + 1 >= self.player_count {
+            true
+        } else {
+            self.active_slot += 1;
+            false
+        }
+    }
+
+    /// Retail Back handler (`RBR!0x0058e670`): decrements `active_slot`, returning `true` while
+    /// stepping back inside Hotseat setup or `false` when already at slot `0` (exit setup).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0058e670
+    pub fn back_slot(&mut self) -> bool {
+        if self.active_slot > 0 {
+            self.active_slot -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Retail max-2-drivers-per-car validator (`RBR!0x0058eed0`): returns `true` iff fewer than
+    /// 2 other active Hotseat players are already assigned `car_idx`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0058eed0
+    #[must_use]
+    pub fn can_assign_car(&self, slot: usize, car_idx: usize) -> bool {
+        if slot >= self.player_count {
+            return false;
+        }
+        let others = (0..self.player_count)
+            .filter(|&i| i != slot && self.car_indices[i] == car_idx)
+            .count();
+        others < 2
+    }
+
+    /// Assigns `car_idx` to `slot` iff [`Self::can_assign_car`] permits (`< 2` others on that car).
+    pub fn assign_car(&mut self, slot: usize, car_idx: usize) -> bool {
+        if self.can_assign_car(slot, car_idx) {
+            self.car_indices[slot] = car_idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the active driver names (`0..player_count`) ready to pass to `HotseatSession::new_hotseat`.
+    #[must_use]
+    pub fn active_driver_names(&self) -> Vec<String> {
+        self.player_names[..self.player_count].to_vec()
+    }
 }
 
 /// Turn-based Hotseat / Richard Burns Challenge (RBC) session tracker.
@@ -5103,5 +5337,102 @@ mod tests {
             "0x005cd762: fresh level-7 injury must evaluate withdrawal with post-write effective_endurance"
         );
         assert_eq!(rt_fresh.driver_injury, 7);
+    }
+
+    #[test]
+    fn residual_hotseat_setup_draft_and_bulletin_standings_proximity_sorter() {
+        // 1. `HotseatSetupDraft` (`0x0058e4d0/570/670/eed0`).
+        let mut draft = HotseatSetupDraft::new("RICHARD BURNS EXTRA LONG");
+        assert_eq!(draft.player_names[0], "RICHARD BURNS");
+        assert_eq!(draft.player_names[1], "PLAYER 2");
+        assert_eq!(draft.player_names[2], "PLAYER 3");
+        assert_eq!(draft.player_names[3], "PLAYER 4");
+        draft.set_player_count(4);
+        assert_eq!(draft.player_count, 4);
+        assert!(!draft.back_slot());
+        assert!(!draft.accept_current_slot());
+        assert!(!draft.accept_current_slot());
+        assert!(!draft.accept_current_slot());
+        assert!(draft.accept_current_slot());
+        assert!(draft.back_slot());
+        assert_eq!(draft.active_slot, 2);
+        assert!(draft.assign_car(0, 5));
+        assert!(draft.assign_car(1, 5));
+        assert!(!draft.can_assign_car(2, 5));
+        assert!(!draft.assign_car(2, 5));
+        assert!(draft.assign_car(2, 6));
+
+        // 2. `CAINewsBulletin::SortByStandingsProximity` (`0x005446c0`).
+        let make_standing = |rank_1: usize, is_player: bool| StandingEntry {
+            driver_name: format!("D{rank_1}"),
+            codriver: String::new(),
+            team_name: String::new(),
+            car_name: String::new(),
+            nationality: 0,
+            is_player,
+            last_stage_time_s: 100.0 + rank_1 as f32,
+            total_time_s: 100.0 + rank_1 as f32,
+            championship_points: 0,
+            stage_times_s: Vec::new(),
+            stage_splits_s: Vec::new(),
+            retired: false,
+            rally_penalty_s: 0.0,
+            team_index: Some(0),
+        };
+        let make_bulletin = |rank_1: usize| AiStageBulletin {
+            driver_name: format!("D{rank_1}"),
+            stage_name: "SS1".to_string(),
+            section: "FIRST",
+            kind: AiBulletinKind::Accident,
+            time_loss_s: 12.0,
+            retired: false,
+            headline: format!("D{rank_1} hit bank"),
+        };
+        let mut camp = RallyCampaign::from_season_rally(
+            &rbr_formats::season::SeasonRally {
+                name: "Test".to_string(),
+                setup: Default::default(),
+                stages: vec![],
+            },
+            0,
+            1,
+            1,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            rbr_formats::season::AiDriverRoster::default(),
+            "D6",
+        );
+        camp.standings = (1..=14).map(|r| make_standing(r, r == 6)).collect();
+        camp.last_stage_bulletins = [14, 1, 2, 5, 4, 3, 7, 8, 10]
+            .into_iter()
+            .map(make_bulletin)
+            .collect();
+        camp.sort_bulletins_by_standings_proximity();
+        let got: Vec<&str> = camp
+            .last_stage_bulletins
+            .iter()
+            .map(|b| b.driver_name.as_str())
+            .collect();
+        assert_eq!(got, vec!["D1", "D5", "D4", "D3", "D7", "D8", "D2", "D10", "D14"]);
+
+        for (p, expected) in [
+            (1usize, vec!["D1", "D2", "D3", "D14"]),
+            (2usize, vec!["D1", "D3", "D4", "D2", "D14"]),
+            (14usize, vec!["D1", "D13", "D12", "D11", "D2", "D14"]),
+        ] {
+            camp.standings = (1..=14).map(|r| make_standing(r, r == p)).collect();
+            camp.last_stage_bulletins = [14, 1, 2, 3, 4, 11, 12, 13]
+                .into_iter()
+                .filter(|r| expected.contains(&format!("D{r}").as_str()))
+                .map(make_bulletin)
+                .collect();
+            camp.sort_bulletins_by_standings_proximity();
+            let got_b: Vec<&str> = camp
+                .last_stage_bulletins
+                .iter()
+                .map(|b| b.driver_name.as_str())
+                .collect();
+            assert_eq!(got_b, expected, "boundary p={p}");
+        }
     }
 }

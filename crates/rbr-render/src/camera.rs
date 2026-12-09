@@ -52,6 +52,8 @@ pub struct Camera {
     pub fov_x_deg: f32,
     /// Near clip plane in metres (clamped to `[0.02, 2.0]` when building projection matrices).
     pub near_plane: f32,
+    /// Far clip plane in metres (clamped to `[250.0, FAR_PLANE]`, modulated by DLS `prop_kind == 16`).
+    pub far_plane: f32,
 }
 
 impl Camera {
@@ -79,6 +81,7 @@ impl Camera {
             up: safe_up,
             fov_x_deg,
             near_plane: NEAR_PLANE,
+            far_plane: FAR_PLANE,
         }
     }
 
@@ -169,6 +172,27 @@ impl Camera {
             self.near_plane.clamp(0.02, 2.0)
         } else {
             NEAR_PLANE
+        }
+    }
+
+    /// Returns this camera with a custom far clip plane (clamped safely to `[250.0, FAR_PLANE]`).
+    #[must_use]
+    pub fn with_far_plane(mut self, far_plane: f32) -> Self {
+        self.far_plane = if far_plane.is_finite() {
+            far_plane.clamp(250.0, FAR_PLANE)
+        } else {
+            FAR_PLANE
+        };
+        self
+    }
+
+    /// Effective sanitized far clip plane in metres (`[250.0, FAR_PLANE]`).
+    #[must_use]
+    pub fn effective_far_plane(&self) -> f32 {
+        if self.far_plane.is_finite() {
+            self.far_plane.clamp(250.0, FAR_PLANE)
+        } else {
+            FAR_PLANE
         }
     }
 
@@ -263,7 +287,7 @@ impl Camera {
         let fov_x = fov_x_deg.to_radians();
         let fov_y = (2.0 * ((fov_x * 0.5).tan() / aspect).atan()).clamp(0.01, std::f32::consts::PI - 0.01);
         // Swapping near & far in `perspective_lh` produces exact D3D/wgpu reversed-Z (`z in 0..1`).
-        Mat4::perspective_lh(fov_y, aspect, FAR_PLANE, self.effective_near_plane())
+        Mat4::perspective_lh(fov_y, aspect, self.effective_far_plane(), self.effective_near_plane())
     }
 
     /// Combined view-projection matrix.

@@ -1858,9 +1858,10 @@ pub fn format_digidash_trip_distances(
         let rem_mi = (r_m * 0.000_621_371_2).clamp(0.0, 999.99);
         (format!("{driven_mi:4.2}MI"), format!("-{rem_mi:4.2}"))
     } else {
-        // Retail Stage A parity (`0x0055c0f4` / `0x0055c158`): driven `* 0.001`, rem `* 0.000623714`.
+        // Retail Stage A parity (`0x0055c0f4` / `0x0055c158`, `0x007456ac = 0x3a2380b6`):
+        // driven `* 0.001`, rem `* f32::from_bits(0x3a23_80b6)` (`0.000_623_713_6`).
         let driven_retail = (d_m * 0.001).clamp(0.0, 999.99);
-        let rem_retail = (r_m * 0.000_623_714).clamp(0.0, 999.99);
+        let rem_retail = (r_m * f32::from_bits(0x3a23_80b6)).clamp(0.0, 999.99);
         (format!("{driven_retail:4.2}MI"), format!("-{rem_retail:4.2}"))
     }
 }
@@ -1884,7 +1885,7 @@ pub fn format_stage_remaining_label(
         let mi_factor = if matches!(fidelity_mode, rbr_formats::fidelity::FidelityMode::StageBEnhanced) {
             0.000_621_371_2
         } else {
-            0.000_623_714
+            f32::from_bits(0x3a23_80b6)
         };
         if rem >= 160.9344 {
             format!("{:.2} MI LEFT", rem * mi_factor)

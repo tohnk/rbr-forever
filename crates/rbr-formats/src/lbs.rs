@@ -68,8 +68,9 @@ pub enum LbsChunkKind {
     Placements,
     /// `(2, 0x10)`: extra track parameters.
     TrackParams,
-    /// `(2, 0x12)`: reflection / trigger metadata.
-    Reflections,
+    /// `(2, 0x12)`: per-GeomBlock culling OBBs (`GeomBlock_count × 60 B`; loaded by
+    /// `HedgeHog3D.dll!0x10051eb0`, unread at runtime).
+    BlockCullingObbs,
     /// Unclassified `(type, id)`.
     Unknown(u32, u32),
 }
@@ -95,7 +96,7 @@ impl LbsChunkKind {
             (2, 0x0f) => Self::ObjectGroups,
             (2, 0x0e) => Self::Placements,
             (2, 0x10) => Self::TrackParams,
-            (2, 0x12) => Self::Reflections,
+            (2, 0x12) => Self::BlockCullingObbs,
             _ => Self::Unknown(chunk_type, chunk_id),
         }
     }

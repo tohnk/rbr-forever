@@ -27,19 +27,18 @@ pub const BINARY_SEASON_RESULTS_TABLE_BYTES: usize = 0x7ea8;
 /// Retail `CSeason` standing/auxiliary table byte size (`0x0f48 = 3_912` bytes).
 pub const BINARY_SEASON_AUX_TABLE_BYTES: usize = 0x0f48;
 
-/// One serialized itinerary event in `CSeason` `'NEVE'` blocks (`RBR!0x005d31f0`, `0x005d5f30`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One serialized itinerary event in `CSeason` `'NEVE'` blocks (`RBR!0x005d4665`, `0x005d56e3`).
+/// Retail serializes strictly fixed 24-byte (`6 × u32`) event records with no length prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BinarySeasonEvent {
-    /// Fixed 24-byte event header (`6 × u32`).
-    pub header_words: [u32; 6],
-    /// Event-kind specific sub-payload bytes (preserved verbatim).
-    pub payload: Vec<u8>,
+    /// Fixed 24-byte event record (`6 × u32`).
+    pub words: [u32; 6],
 }
 
 /// Retail `CSeason` binary career save block embedded in `pf*.rbr` when `has_season == 1`
 /// (`RBR!0x005d3e40` writer, `0x005d5330` reader, `'7RBR'` v19 + `'NEVE'` + `'CCCA'` + `'ASOE'`).
 ///
-/// Provenance: rbr_sse_non4gb:0x005d3e40, rbr_sse_non4gb:0x005d5330, rbr_sse_non4gb:0x005cd510, rbr_sse_non4gb:0x005ccef0, rbr_sse_non4gb:0x005d6b40
+/// Provenance: rbr_sse_non4gb:0x005d3e40, rbr_sse_non4gb:0x005d5330, rbr_sse_non4gb:0x005d2e70, rbr_sse_non4gb:0x005d0b30, rbr_sse_non4gb:0x005cd510, rbr_sse_non4gb:0x005cd660, rbr_sse_non4gb:0x005ccef0, rbr_sse_non4gb:0x005ccf40, rbr_sse_non4gb:0x005d6b40, rbr_sse_non4gb:0x005d6d40
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinarySeasonSave {
     pub version: u32,
@@ -51,15 +50,19 @@ pub struct BinarySeasonSave {
     pub aux_table: Vec<u8>,
     pub table_b_words: [u32; 14],
     pub menu_global_words: [u32; 13],
+    /// 56-byte (`14 × u32`) sub-object block written immediately before `'NEVE'` (`0x005d2e70`/`0x005d0b30`).
+    pub sub_object_words: [u32; 14],
     pub pending_events: Vec<BinarySeasonEvent>,
     pub done_events: Vec<BinarySeasonEvent>,
     pub accc_pairs: Vec<(u32, u32)>,
-    /// 14 AI driver form/tier records (`20 B` = `5 × u32` each; `0x005cd510`/`0x005cd660`).
-    pub ai_drivers: [[u32; 5]; 14],
+    /// Conditional AI driver form/tier records (`20 B` = `5 × u32` each; `0x005cd510`/`0x005cd660`),
+    /// serialized only for slots `0..14` where `i32(results_table[slot * 0x90c + 0x8d4]) >= 0`
+    /// (skipping player slot `-1`).
+    pub ai_drivers: [Option<[u32; 5]>; 14],
     /// 14 AI car damage/rating records (`64 B` = `16 × u32` each; `0x005ccef0`/`0x005ccf40`).
     pub ai_cars: [[u32; 16]; 14],
-    /// 7 sponsor/team budget/morale records (`24 B` = `6 × u32` each; `0x005d6b40`/`0x005d6d40`).
-    pub teams: [[u32; 6]; 7],
+    /// 7 sponsor/team budget/morale records (`32 B` = `8 × u32` each; `0x005d6b40`/`0x005d6d40`).
+    pub teams: [[u32; 8]; 7],
 }
 
 impl Default for BinarySeasonSave {
@@ -74,13 +77,30 @@ impl Default for BinarySeasonSave {
             aux_table: vec![0; BINARY_SEASON_AUX_TABLE_BYTES],
             table_b_words: [0; 14],
             menu_global_words: [0; 13],
+            sub_object_words: [0; 14],
             pending_events: Vec::new(),
             done_events: Vec::new(),
             accc_pairs: Vec::new(),
-            ai_drivers: [[0; 5]; 14],
+            ai_drivers: [Some([0; 5]); 14],
             ai_cars: [[0; 16]; 14],
-            teams: [[0; 6]; 7],
+            teams: [[0; 8]; 7],
         }
+    }
+}
+
+fn season_slot_driver_id(results_table: &[u8], slot: usize) -> i32 {
+    const SLOT_STRIDE: usize = 0x90c;
+    const DRIVER_ID_OFFSET: usize = 0x8d4;
+    let off = slot * SLOT_STRIDE + DRIVER_ID_OFFSET;
+    if off + 4 <= results_table.len() {
+        i32::from_le_bytes([
+            results_table[off],
+            results_table[off + 1],
+            results_table[off + 2],
+            results_table[off + 3],
+        ])
+    } else {
+        0
     }
 }
 
@@ -127,6 +147,10 @@ impl BinarySeasonSave {
         for w in &mut menu_global_words {
             *w = r.read_u32()?;
         }
+        let mut sub_object_words = [0u32; 14];
+        for w in &mut sub_object_words {
+            *w = r.read_u32()?;
+        }
         let neve = r.read_array::<4>()?;
         if &neve != b"NEVE" {
             return Err(FormatError::InvalidMagic {
@@ -144,22 +168,11 @@ impl BinarySeasonSave {
             }
             let mut out = Vec::with_capacity(cnt);
             for _ in 0..cnt {
-                let mut header_words = [0u32; 6];
-                for w in &mut header_words {
+                let mut words = [0u32; 6];
+                for w in &mut words {
                     *w = r.read_u32()?;
                 }
-                let payload_len = r.read_u32()? as usize;
-                if payload_len > 4096 {
-                    return Err(FormatError::InvalidData {
-                        context: "7RBR.NEVE",
-                        detail: format!("event payload_len {payload_len} exceeds limit"),
-                    });
-                }
-                let payload = r.read_bytes(payload_len)?.to_vec();
-                out.push(BinarySeasonEvent {
-                    header_words,
-                    payload,
-                });
+                out.push(BinarySeasonEvent { words });
             }
             Ok(out)
         };
@@ -185,10 +198,14 @@ impl BinarySeasonSave {
             accc_pairs.push((r.read_u32()?, r.read_u32()?));
         }
 
-        let mut ai_drivers = [[0u32; 5]; 14];
-        for drv in &mut ai_drivers {
-            for w in drv {
-                *w = r.read_u32()?;
+        let mut ai_drivers: [Option<[u32; 5]>; 14] = [None; 14];
+        for (slot, drv_slot) in ai_drivers.iter_mut().enumerate() {
+            if season_slot_driver_id(&results_table, slot) >= 0 {
+                let mut drv = [0u32; 5];
+                for w in &mut drv {
+                    *w = r.read_u32()?;
+                }
+                *drv_slot = Some(drv);
             }
         }
         let mut ai_cars = [[0u32; 16]; 14];
@@ -197,7 +214,7 @@ impl BinarySeasonSave {
                 *w = r.read_u32()?;
             }
         }
-        let mut teams = [[0u32; 6]; 7];
+        let mut teams = [[0u32; 8]; 7];
         for team in &mut teams {
             for w in team {
                 *w = r.read_u32()?;
@@ -222,6 +239,7 @@ impl BinarySeasonSave {
                 aux_table,
                 table_b_words,
                 menu_global_words,
+                sub_object_words,
                 pending_events,
                 done_events,
                 accc_pairs,
@@ -238,7 +256,7 @@ impl BinarySeasonSave {
     /// Provenance: rbr_sse_non4gb:0x005d3e40
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(38_500);
+        let mut out = Vec::with_capacity(38_600);
         out.extend_from_slice(&BINARY_SEASON_MAGIC);
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.active_flag.to_le_bytes());
@@ -265,15 +283,16 @@ impl BinarySeasonSave {
         for w in self.menu_global_words {
             out.extend_from_slice(&w.to_le_bytes());
         }
+        for w in self.sub_object_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
         out.extend_from_slice(b"NEVE");
         for list in [&self.pending_events, &self.done_events] {
             out.extend_from_slice(&(list.len() as u32).to_le_bytes());
             for ev in list {
-                for w in ev.header_words {
+                for w in ev.words {
                     out.extend_from_slice(&w.to_le_bytes());
                 }
-                out.extend_from_slice(&(ev.payload.len() as u32).to_le_bytes());
-                out.extend_from_slice(&ev.payload);
             }
         }
         out.extend_from_slice(b"CCCA");
@@ -282,9 +301,12 @@ impl BinarySeasonSave {
             out.extend_from_slice(&a.to_le_bytes());
             out.extend_from_slice(&b.to_le_bytes());
         }
-        for drv in self.ai_drivers {
-            for w in drv {
-                out.extend_from_slice(&w.to_le_bytes());
+        for (slot, drv_opt) in self.ai_drivers.iter().enumerate() {
+            if season_slot_driver_id(&res, slot) >= 0 {
+                let drv = drv_opt.unwrap_or([0; 5]);
+                for w in drv {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
             }
         }
         for car in self.ai_cars {
@@ -2892,23 +2914,37 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         let mut save = BinarySeasonSave::default();
         save.scalar_words[0] = 3;
         save.scalar_words[13] = 42;
+        // Mark slot 0 as player (`driver_id == -1`) per retail `0x005d4816`:
+        // `results_table[slot * 0x90c + 0x8d4] = -1i32` skips serializing slot 0's AI driver.
+        save.results_table[0x8d4..0x8d8].copy_from_slice(&(-1i32).to_le_bytes());
+        save.ai_drivers[0] = None;
         save.schedule_words = [10, 20, 31, 41, 51, 61, 71];
+        save.sub_object_words = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
         save.pending_events.push(BinarySeasonEvent {
-            header_words: [1, 2, 3, 4, 5, 6],
-            payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            words: [1, 2, 3, 4, 5, 6],
         });
         save.done_events.push(BinarySeasonEvent {
-            header_words: [9, 8, 7, 6, 5, 4],
-            payload: Vec::new(),
+            words: [9, 8, 7, 6, 5, 4],
         });
         save.accc_pairs = vec![(1, 100), (2, 200)];
-        save.ai_drivers[0] = [5, 4, 3, 2, 1];
+        save.ai_drivers[1] = Some([5, 4, 3, 2, 1]);
         save.ai_cars[13][15] = 99;
-        save.teams[6] = [10, 20, 30, 40, 50, 60];
+        save.teams[6] = [10, 20, 30, 40, 50, 60, 70, 80];
 
         let encoded = save.encode();
         assert_eq!(&encoded[0..4], b"7RBR");
         assert_eq!(&encoded[encoded.len() - 4..], b"ASOE");
+        // Verify exact byte offset of `'NEVE'` after `sub_object_words` (56 B):
+        // 4 + 4 + 4 + 56 + 0x7ea8 + 28 + 56 + 0x0f48 + 56 + 52 + 56 = 36_656
+        let neve_off = 4 + 4 + 4 + 56 + BINARY_SEASON_RESULTS_TABLE_BYTES + 28 + 56
+            + BINARY_SEASON_AUX_TABLE_BYTES + 56 + 52 + 56;
+        assert_eq!(&encoded[neve_off..neve_off + 4], b"NEVE");
+        // Fixed 24 B per event: NEVE(4) + 1(4)+24 + 1(4)+24 => CCCA at neve_off + 60
+        let ccca_off = neve_off + 4 + 4 + 24 + 4 + 24;
+        assert_eq!(&encoded[ccca_off..ccca_off + 4], b"CCCA");
+        // Exact tail after CCCA: 4 + 2*8 + 13*20 (slot 0 skipped!) + 14*64 + 7*32 + 4 = 1404
+        assert_eq!(encoded.len() - (ccca_off + 4), 4 + 16 + 13 * 20 + 14 * 64 + 7 * 32 + 4);
+
         let (parsed, consumed) = BinarySeasonSave::parse(&encoded).expect("parse 7RBR");
         assert_eq!(consumed, encoded.len());
         assert_eq!(parsed, save);

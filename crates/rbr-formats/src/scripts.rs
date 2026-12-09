@@ -404,6 +404,92 @@ pub fn rbr_lua_random_step(seed: &mut u32, min: i32, max: i32) -> i32 {
     min + (u64::from(*seed) % span) as i32
 }
 
+/// Retail `LuaRandom(min, max)` with optional without-replacement unique-draw mode
+/// (`RBR!0x0043bce0`, `0x0043bd30`, `0x0043bdb0` `0x43be26..0x43be45`).
+///
+/// When `unique_group_id == 0` or `drawn_values.len() >= range`, behaves identically to
+/// [`rbr_lua_random_step`]. Otherwise linearly probes `seed = seed.wrapping_add(1)` on collision
+/// (restarting the history scan from index `0` on each collision) until an undrawn value is found,
+/// and records it into `drawn_values`.
+///
+/// Provenance: rbr_sse_non4gb:0x0043bce0, rbr_sse_non4gb:0x0043bd30, rbr_sse_non4gb:0x0043bdb0
+#[must_use]
+pub fn rbr_lua_random_step_unique(
+    seed: &mut u32,
+    unique_group_id: u32,
+    drawn_values: &mut Vec<i32>,
+    min: i32,
+    max: i32,
+) -> i32 {
+    *seed = seed.wrapping_mul(0x0200_0081).wrapping_sub(0x19dc_0be3);
+    if max <= min {
+        return min;
+    }
+    let span = (max as i64 - min as i64 + 1) as u64;
+    let mut val = min + (u64::from(*seed) % span) as i32;
+    if unique_group_id != 0 && (drawn_values.len() as u64) < span {
+        while drawn_values.contains(&val) {
+            *seed = seed.wrapping_add(1);
+            val = min + (u64::from(*seed) % span) as i32;
+        }
+        drawn_values.push(val);
+    }
+    val
+}
+
+/// Standalone retail Lua PRNG state matching globals `DAT_007ea1f4` (`seed`), `DAT_007ea1f8`
+/// (`unique_group_id`), and `DAT_007ea200` (`drawn_values`) (`RBR!0x0043bce0`, `0x0043bd30`,
+/// `0x0043bdb0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaRandomState {
+    pub seed: u32,
+    pub unique_group_id: u32,
+    pub drawn_values: Vec<i32>,
+}
+
+impl Default for LuaRandomState {
+    fn default() -> Self {
+        Self {
+            seed: 0x1234_5678,
+            unique_group_id: 0,
+            drawn_values: Vec::new(),
+        }
+    }
+}
+
+impl LuaRandomState {
+    /// Activates without-replacement unique-draw mode for `group_id` (`RBR!0x0043bce0`), clearing
+    /// prior draw history whenever `group_id` changes.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0043bce0
+    pub fn set_unique_draw_group(&mut self, group_id: u32) {
+        if group_id != self.unique_group_id {
+            self.drawn_values.clear();
+            self.unique_group_id = group_id;
+        }
+    }
+
+    /// Disables unique-draw mode and clears draw history (`RBR!0x0043bd30`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0043bd30
+    pub fn clear_unique_draw(&mut self) {
+        self.drawn_values.clear();
+        self.unique_group_id = 0;
+    }
+
+    /// Steps the PRNG over inclusive `[min, max]` (`RBR!0x0043bdb0`).
+    #[must_use]
+    pub fn step(&mut self, min: i32, max: i32) -> i32 {
+        rbr_lua_random_step_unique(
+            &mut self.seed,
+            self.unique_group_id,
+            &mut self.drawn_values,
+            min,
+            max,
+        )
+    }
+}
+
 /// Dynamic value in [`LuaScriptRuntime`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum LuaValue {
@@ -505,6 +591,8 @@ pub struct RecordedLuaCharacter {
 #[derive(Debug, Clone)]
 pub struct RecordingLuaHost {
     pub rng_seed: u32,
+    pub unique_draw_group: u32,
+    pub drawn_random_values: Vec<i32>,
     pub crashed_car_ids: [i32; 8],
     pub rally_places: [i32; 4],
     pub characters: Vec<RecordedLuaCharacter>,
@@ -518,6 +606,8 @@ impl Default for RecordingLuaHost {
     fn default() -> Self {
         Self {
             rng_seed: 0x1234_5678,
+            unique_draw_group: 0,
+            drawn_random_values: Vec::new(),
             crashed_car_ids: [-1; 8],
             rally_places: [0, 1, 2, 14],
             characters: Vec::new(),
@@ -526,6 +616,22 @@ impl Default for RecordingLuaHost {
             place_at_car_calls: Vec::new(),
             birdstrike_count: 0,
         }
+    }
+}
+
+impl RecordingLuaHost {
+    /// Enables unique without-replacement draws for a character group (`RBR!0x0043bce0`).
+    pub fn set_unique_draw_group(&mut self, group_id: u32) {
+        if group_id != self.unique_draw_group {
+            self.drawn_random_values.clear();
+            self.unique_draw_group = group_id;
+        }
+    }
+
+    /// Resets unique-draw mode and clears drawn history (`RBR!0x0043bd30`).
+    pub fn clear_unique_draw(&mut self) {
+        self.drawn_random_values.clear();
+        self.unique_draw_group = 0;
     }
 }
 
@@ -603,7 +709,13 @@ impl RbrLuaHost for RecordingLuaHost {
     }
 
     fn lua_random(&mut self, min: i32, max: i32) -> i32 {
-        rbr_lua_random_step(&mut self.rng_seed, min, max)
+        rbr_lua_random_step_unique(
+            &mut self.rng_seed,
+            self.unique_draw_group,
+            &mut self.drawn_random_values,
+            min,
+            max,
+        )
     }
 }
 
@@ -987,7 +1099,11 @@ impl LuaParser {
             }
             _ => {
                 let expr = self.parse_expr()?;
-                Ok(LuaStmt::Expr(expr))
+                if matches!(expr, LuaExpr::Call { .. }) {
+                    Ok(LuaStmt::Expr(expr))
+                } else {
+                    Err(format!("expected call or assignment statement, got {expr:?}"))
+                }
             }
         }
     }
@@ -1563,10 +1679,15 @@ impl LuaScriptRuntime {
 }
 
 fn normalize_rel_asset_path(raw: &str) -> String {
-    raw.replace("\\\\", "/")
-        .replace('\\', "/")
-        .trim_start_matches('/')
-        .to_string()
+    let mut s = raw.replace("\\\\", "/").replace('\\', "/");
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    let mut slice = s.trim_start_matches('/');
+    while let Some(rest) = slice.strip_prefix("./") {
+        slice = rest.trim_start_matches('/');
+    }
+    slice.to_string()
 }
 
 fn extract_quoted_strings(line: &str) -> Vec<String> {
@@ -1721,15 +1842,26 @@ mod tests {
             }
             total += 1;
         }
-        // Only Warthog's 11 unused `*_test_redbull_*.lua` dev files (stray `end`) and
-        // `scripts/load_cow_walk_03.lua` (stray trailing `<` at EOF) have broken Lua syntax in `Scripts.rbz`.
-        assert!(
-            parse_errors.iter().all(|(p, _)| {
-                p.contains("test_redbull_") || p == "scripts/load_cow_walk_03.lua"
-            }),
-            "unexpected Lua parse errors in shipped Scripts.rbz: {parse_errors:?}"
+        // Warthog shipped 12 malformed `.lua` scripts (`11` `*_test_redbull_*.lua` stray `end` +
+        // `scripts/load_cow_walk_03.lua` trailing `<`) plus `18` non-Lua placeholder `load_crash_*.lua`
+        // files containing literal `"blah blah blah"`. All remaining shipped scripts must parse & run.
+        let mut placeholder_crash_errors = 0usize;
+        let mut syntax_errors = 0usize;
+        for (p, _) in &parse_errors {
+            if p.contains("test_redbull_") || p == "scripts/load_cow_walk_03.lua" {
+                syntax_errors += 1;
+            } else if p.contains("load_crash_") {
+                placeholder_crash_errors += 1;
+            } else {
+                panic!("unexpected Lua parse error in shipped Scripts.rbz: {p}");
+            }
+        }
+        assert_eq!(syntax_errors, 12, "expected 12 Warthog syntax-error scripts");
+        assert_eq!(
+            placeholder_crash_errors, 18,
+            "expected 18 Warthog placeholder load_crash_*.lua scripts"
         );
-        assert!(total >= 735, "expected >=735 valid shipped scripts in Scripts.rbz, ran {total}");
+        assert!(total >= 719, "expected >=719 valid shipped scripts in Scripts.rbz, ran {total}");
         assert_eq!(collision_yes, 146, "expected exactly 146 CreateCollisionMesh()==1 scripts");
         assert_eq!(collision_no, 71, "expected exactly 71 CreateCollisionMesh()==0 scripts");
         assert_eq!(trigger_scripts, 31, "expected 31 shipped Trigger() scripts");
@@ -1766,8 +1898,8 @@ mod tests {
         assert!(
             host.characters
                 .iter()
-                .any(|c| c.sgs.to_ascii_lowercase().contains("driver_2_1.sgs")),
-            "expected driver_2_1.sgs from GetRallyPlace(1)=5, got {:?}",
+                .any(|c| c.sgs.eq_ignore_ascii_case("Sgs/driver_2_1.sgs")),
+            "expected normalized Sgs/driver_2_1.sgs (no leading ./) from GetRallyPlace(1)=5, got {:?}",
             host.characters
         );
 
@@ -1790,5 +1922,49 @@ mod tests {
         let r0 = rbr_lua_random_step(&mut seed, 1, 100);
         assert_eq!(seed, 1u32.wrapping_mul(0x0200_0081).wrapping_sub(0x19dc_0be3));
         assert!((1..=100).contains(&r0));
+    }
+
+    #[test]
+    fn residual_lua_random_unique_draw_without_replacement_0x0043bce0_0x0043bd30() {
+        // 1. Group 0 matches `rbr_lua_random_step` bit-for-bit.
+        let mut plain_seed = 0xCAFE_BABEu32;
+        let mut state = LuaRandomState {
+            seed: plain_seed,
+            ..Default::default()
+        };
+        for _ in 0..16 {
+            assert_eq!(
+                state.step(1, 5),
+                rbr_lua_random_step(&mut plain_seed, 1, 5)
+            );
+            assert_eq!(state.seed, plain_seed);
+        }
+
+        // 2. Non-zero group draws every value in [1..=5] without replacement before repeating.
+        state.set_unique_draw_group(42);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(state.step(1, 5));
+        }
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![1, 2, 3, 4, 5]);
+        // Calling `set_unique_draw_group` with the same ID does NOT clear history (`0x0043bce0`).
+        state.set_unique_draw_group(42);
+        assert_eq!(state.drawn_values.len(), 5);
+        // Switching group ID clears history and draws a fresh permutation.
+        state.set_unique_draw_group(43);
+        assert!(state.drawn_values.is_empty());
+        let mut seen2 = Vec::new();
+        for _ in 0..5 {
+            seen2.push(state.step(1, 5));
+        }
+        seen2.sort_unstable();
+        assert_eq!(seen2, vec![1, 2, 3, 4, 5]);
+
+        // 3. `clear_unique_draw` (`0x0043bd30`) resets group to 0 and clears history.
+        state.clear_unique_draw();
+        assert_eq!(state.unique_group_id, 0);
+        assert!(state.drawn_values.is_empty());
     }
 }

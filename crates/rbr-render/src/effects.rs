@@ -4,8 +4,10 @@
 //! Provenance: rbr_sse_non4gb:0x0049bf90, rbr_sse_non4gb:0x0049c170, rbr_sse_non4gb:0x004a9e60, rbr_sse_non4gb:0x004ef680, rbr_sse_non4gb:0x00518610, rbr_sse_non4gb:0x00518cf0, rbr_sse_non4gb:0x005da450, rbr_sse_non4gb:0x005de140, rbr_sse_non4gb:0x005dea10, rbr_sse_non4gb:0x005df570, rbr_sse_non4gb:0x005df5f0, rbr_sse_non4gb:0x005e2850, rbr_sse_non4gb:0x005e3050, rbr_sse_non4gb:0x005e9010, rbr_sse_non4gb:0x005e9120, rbr_sse_non4gb:0x005ea3c0, rbr_sse_non4gb:0x005ea720, rbr_sse_non4gb:0x005ed100, rbr_sse_non4gb:0x005ee360, rbr_sse_non4gb:0x005f05e0, rbr_sse_non4gb:0x005f0de0, ngp_dll:0x1003a210, ngp_dll:0x1003b2b0, ngp_dll:0x1003b570, hedgehog3d_dll:0x100152d0, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x10019000, hedgehog3d_dll:0x10019280, hedgehog3d_dll:0x10019560
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
-use rbr_formats::ini::{ParticleSystemIni, PsSignalHandler, SkidmarkPreset};
+use glam::{Mat4, Vec2, Vec3};
+use rbr_formats::ini::{
+    ParticleSystemIni, PrecipEmitterConfig, PsSignalHandler, SkidmarkPreset, TrackWindConfig,
+};
 
 use crate::camera::Camera;
 use crate::particle_atlas::{PARTICLE_LAYER_SIZE, ShippedSpriteAtlases};
@@ -51,6 +53,10 @@ pub struct SkidmarkTable {
     pub presets: Vec<SkidmarkPreset>,
     /// 256-entry material-ID -> skidmark preset material-ID alias table (`CParticleSystem+0x518`).
     pub alias_lut: [u8; 256],
+    /// Resolved material ID per `SurfaceType 0..=5` (`0=Rough, 1=Gravel, 2=Tarmac, 3=Snow, 4=Dirt, 5=Grass`).
+    cat_mat_id: [Option<u8>; 6],
+    /// Stage `Maps/PS_*.ini` `; Signal Handlers` (`RBR!0x005ddba0`, `0x005ddc60`).
+    pub signal_handlers: Vec<PsSignalHandler>,
 }
 
 impl SkidmarkTable {
@@ -67,7 +73,7 @@ impl SkidmarkTable {
                 texture_index: 5,
                 rgb: [1.0, 1.0, 1.0],
                 size_modifier: 2.0,
-                flush_threshold_m: 0.4,
+                flush_interval_s: 0.4,
                 general_add: 0.100,
                 rubber_reduction: 0.0,
                 rubber_multiplier: 0.1,
@@ -82,7 +88,7 @@ impl SkidmarkTable {
                 texture_index: 7,
                 rgb: [0.73, 0.58, 0.57],
                 size_modifier: 2.0,
-                flush_threshold_m: 0.4,
+                flush_interval_s: 0.4,
                 general_add: 0.040,
                 rubber_reduction: 0.0,
                 rubber_multiplier: 0.1,
@@ -97,7 +103,7 @@ impl SkidmarkTable {
                 texture_index: 3,
                 rgb: [0.31, 0.31, 0.31],
                 size_modifier: 1.6,
-                flush_threshold_m: 0.3,
+                flush_interval_s: 0.3,
                 general_add: 0.000,
                 rubber_reduction: 0.0,
                 rubber_multiplier: 0.2,
@@ -112,7 +118,7 @@ impl SkidmarkTable {
                 texture_index: 7,
                 rgb: [1.0, 1.0, 1.0],
                 size_modifier: 1.8,
-                flush_threshold_m: 0.4,
+                flush_interval_s: 0.4,
                 general_add: 0.075,
                 rubber_reduction: 0.0,
                 rubber_multiplier: 0.0,
@@ -127,7 +133,7 @@ impl SkidmarkTable {
                 texture_index: 7,
                 rgb: [0.73, 0.58, 0.57],
                 size_modifier: 2.0,
-                flush_threshold_m: 0.4,
+                flush_interval_s: 0.4,
                 general_add: 0.040,
                 rubber_reduction: 0.0,
                 rubber_multiplier: 0.1,
@@ -142,7 +148,7 @@ impl SkidmarkTable {
                 texture_index: 5,
                 rgb: [1.0, 1.0, 1.0],
                 size_modifier: 2.0,
-                flush_threshold_m: 0.4,
+                flush_interval_s: 0.4,
                 general_add: 0.100,
                 rubber_reduction: 0.0,
                 rubber_multiplier: 0.1,
@@ -155,10 +161,11 @@ impl SkidmarkTable {
     }
 
     /// Builds a [`SkidmarkTable`] from a stage `Maps/PS_*.ini` and applies NGP 7.5's exact
-    /// 6-category fallback synthesis and 256-entry alias rewrite (`ngp_dll:0x10038ba0`).
+    /// 6-category fallback synthesis and 256-entry alias rewrite (`ngp_dll:0x10038ba0`,
+    /// `0x100395b0..0x100396b9`).
     ///
     /// `material_meta` lists `(material_id, surface_type_0_to_5, is_drivable)` entries from
-    /// `SurfaceDatabase`.
+    /// `SurfaceDatabase` (where `is_drivable = (flags & 1) != 0` per `ngp_dll:0x10038d6e`).
     #[must_use]
     pub fn from_particle_system_ini(
         ini: &ParticleSystemIni,
@@ -194,12 +201,13 @@ impl SkidmarkTable {
             }
         }
 
-        // Rewrite unmapped drivable materials (`flags & 1`) in `alias_lut[0..256]`.
-        for (i, slot) in alias_lut.iter_mut().enumerate() {
-            let target = u32::from(*slot);
-            let mapped = presets.iter().any(|p| p.material_id == target);
+        // Rewrite unmapped drivable materials (`flags & 1`) in `alias_lut[0..256]`,
+        // querying material metadata for `target = alias_lut[i]` (`ngp_dll:0x100395b0..0x100396b9`).
+        for slot in &mut alias_lut {
+            let target = *slot;
+            let mapped = presets.iter().any(|p| p.material_id == u32::from(target));
             if !mapped {
-                let (stype, drivable) = meta_by_id[i];
+                let (stype, drivable) = meta_by_id[target as usize];
                 if drivable
                     && let Some(fb_id) = cat_mat_id[stype as usize]
                 {
@@ -208,7 +216,12 @@ impl SkidmarkTable {
             }
         }
 
-        Self { presets, alias_lut }
+        Self {
+            presets,
+            alias_lut,
+            cat_mat_id,
+            signal_handlers: ini.signal_handlers.clone(),
+        }
     }
 
     #[must_use]
@@ -218,22 +231,39 @@ impl SkidmarkTable {
     }
 
     #[must_use]
+    pub fn lookup_signal_handler(&self, material_id: u8) -> Option<&PsSignalHandler> {
+        let resolved = u32::from(self.alias_lut[material_id as usize]);
+        self.signal_handlers
+            .iter()
+            .find(|h| h.material_id == u32::from(material_id) || h.material_id == resolved)
+    }
+
+    #[must_use]
     pub fn lookup_surface(&self, surface: EffectSurfaceKind) -> Option<&SkidmarkPreset> {
-        let fb_id = match surface {
-            EffectSurfaceKind::Gravel => 0x11u32,
-            EffectSurfaceKind::Tarmac => 0x25u32,
-            EffectSurfaceKind::Snow => 0x67u32,
-            EffectSurfaceKind::Dirt => 0x85u32,
-            EffectSurfaceKind::Grass => 0x69u32,
-            EffectSurfaceKind::Water => 0x81u32,
+        let (cat, fb_id) = match surface {
+            EffectSurfaceKind::Gravel => (1usize, 0x11u32),
+            EffectSurfaceKind::Tarmac => (2, 0x25u32),
+            EffectSurfaceKind::Snow => (3, 0x67u32),
+            EffectSurfaceKind::Dirt => (4, 0x85u32),
+            EffectSurfaceKind::Grass => (5, 0x69u32),
+            EffectSurfaceKind::Water => (0, 0x81u32),
         };
-        self.presets.iter().find(|p| p.material_id == fb_id)
+        let target_id = self.cat_mat_id[cat].map_or(fb_id, u32::from);
+        self.presets
+            .iter()
+            .find(|p| p.material_id == target_id)
+            .or_else(|| self.presets.iter().find(|p| p.material_id == fb_id))
     }
 }
 
-/// Evaluates retail `Maps/PS_*.ini` `; Signal Handlers` wheel spray emission rate (`RBR!0x005ddba0`).
+/// Evaluates retail `Maps/PS_*.ini` `; Signal Handlers` wheel spray emission rate (`RBR!0x005ddba0`,
+/// `0x005ddc60`).
 ///
-/// Provenance: rbr_sse_non4gb:0x005ddba0
+/// Exact retail `0x005ddc60`: clamps only the upper `limit` before equalization lerp (allowing
+/// negative `raw` to decay `current_rate` faster) and applies the lower clamp `>= 0.0` *after*
+/// equalization.
+///
+/// Provenance: rbr_sse_non4gb:0x005ddba0, rbr_sse_non4gb:0x005ddc60
 #[must_use]
 pub fn eval_ps_signal_handler_rate(
     handler: &PsSignalHandler,
@@ -245,12 +275,13 @@ pub fn eval_ps_signal_handler_rate(
     let raw = (mass_flow + handler.mass_flow_reduction) * handler.mass_flow_modifier
         + (smoke_flow + handler.smoke_flow_reduction) * handler.smoke_flow_modifier
         + (wheel_speed + handler.speed_reduction) * handler.speed_modifier;
-    let clamped = if handler.limit > 0.0 {
-        raw.max(0.0).min(handler.limit)
+    let upper_clamped = if handler.limit > 0.0 {
+        raw.min(handler.limit)
     } else {
-        raw.max(0.0)
+        raw
     };
-    prev_rate + (clamped - prev_rate) * handler.equalization.clamp(0.0, 1.0)
+    let next = prev_rate + (upper_clamped - prev_rate) * handler.equalization.clamp(0.0, 1.0);
+    if next.is_finite() { next.max(0.0) } else { 0.0 }
 }
 
 /// Stage-authored DLS Section-4 particle emitter descriptor (`RBR!0x005e96f0`, `0x005e9490`).
@@ -267,6 +298,10 @@ pub struct DlsStageEmitterSpec {
     pub size_end: f32,
     pub color: [f32; 3],
     pub base_alpha: f32,
+    /// Wind affector strength from `Maps/PS_*.ini` (`RBR!0x005d8b00`, default `0.45`).
+    pub wind_strength: f32,
+    /// Per-class particle mass (`RBR!0x005d8b00`, default `1.0`).
+    pub particle_mass: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -301,8 +336,16 @@ pub struct WheelEffectInput {
     pub tyre_width: f32,
     /// Surface category under this wheel.
     pub surface: EffectSurfaceKind,
+    /// Optional contacted stage `.mat` material ID (`0..=255`) for `SkidmarkTable::lookup_material`
+    /// (`ngp_dll:0x10038ba0` 256-entry alias LUT).
+    pub material_id: Option<u8>,
     /// Water ford immersion depth (m; `> 0.03` forces water splash plumes).
     pub water_depth_m: f32,
+    /// Retail `CSigTireParticles` skidmark alpha channels (`RBR!0x005e3143..0x005e3184`):
+    /// rubber wear (`+0x80`), loose surface depth (`+0x90`), and loose dirt flow (`+0x94`).
+    pub rubber_wear: f32,
+    pub loose_depth: f32,
+    pub dirt_flow: f32,
 }
 
 impl Default for WheelEffectInput {
@@ -318,7 +361,11 @@ impl Default for WheelEffectInput {
             normal_load: 0.0,
             tyre_width: 0.22,
             surface: EffectSurfaceKind::Tarmac,
+            material_id: None,
             water_depth_m: 0.0,
+            rubber_wear: 0.0,
+            loose_depth: 0.0,
+            dirt_flow: 0.0,
         }
     }
 }
@@ -352,6 +399,8 @@ struct SkidAnchor {
     color: [f32; 3],
     alpha: f32,
     v_acc: f32,
+    /// Seconds accumulated since last skidmark quad flush (`RBR!0x005e2a30`, `0x005e333d`).
+    elapsed_s: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,6 +424,10 @@ struct Particle {
     seed: f32,
     /// Optional ground plane height (`RBR!0x005e2d60`): debris shards stop cleanly on ground hit.
     stop_y: Option<f32>,
+    /// Particle mass for retail wind affector type 4 (`alpha = clamp(strength * dt / mass, 0, 1)`, `0x005d8b00`).
+    mass: f32,
+    /// Wind affector strength (`RBR!0x005d8b00`).
+    wind_strength: f32,
 }
 
 /// Retail 4-node dynamic roof whip antenna spring-damper (`HedgeHog3D.dll!0x10018b00`/`0x10019280`).
@@ -514,15 +567,23 @@ pub(crate) struct EffectsRenderer {
     precip_is_snow: bool,
     precip_intensity: f32,
     precip_time: f32,
+    /// Integrated horizontal wind displacement in XZ (`∫ wind_render.{x,z} dt`, wrapped mod `440.0`
+    /// = `20 * 22` so both rain `span_xz=20` and snow `span_xz=22` wrap smoothly without strobing).
+    precip_wind_offset_xz: Vec2,
     precip_vehicle_vel: Vec3,
+    /// Stage `Misc/track_w.ini` precipitation emitter configs (`RBR!0x004a0910`).
+    precip_rain_cfg: PrecipEmitterConfig,
+    precip_snow_cfg: PrecipEmitterConfig,
     /// Active stage horizontal wind vector in LH Y-up render space (`RBR!0x005d8b00` XZ drag).
     wind_render: Vec3,
     /// Optional stage `Maps/PS_*.ini` + NGP fallback skidmark preset table (`ngp_dll:0x10038ba0`).
     skidmark_table: Option<SkidmarkTable>,
+    /// Per-wheel smoothed `PS_*.ini` signal-handler emit rate (`RBR!0x005ddc60`).
+    wheel_signal_rates: [f32; 4],
     /// Stage DLS Section-4 emitter slots (`max 64`, `RBR!0x005e96f0` / `0x005e9490`).
     dls_stage_emitters: Vec<DlsStageEmitterSlot>,
-    /// Active vehicle headlight cones `(pos[2], dir[2])` for quartic rain/snow illumination (`0x005df0c0`).
-    headlight_beams: Option<([Vec3; 2], [Vec3; 2])>,
+    /// Active vehicle headlight cones `(active[2], pos[2], dir[2])` for quartic rain/snow illumination (`0x005df0c0`).
+    headlight_beams: Option<([bool; 2], [Vec3; 2], [Vec3; 2])>,
 
     /// Car-mounted emitter accumulators (`RBR!0x005dea10`, `0x005e2eef`, `0x004ef680`).
     exhaust_rate_smooth: f32,
@@ -779,9 +840,13 @@ impl EffectsRenderer {
             precip_is_snow: false,
             precip_intensity: 0.0,
             precip_time: 0.0,
+            precip_wind_offset_xz: Vec2::ZERO,
             precip_vehicle_vel: Vec3::ZERO,
+            precip_rain_cfg: TrackWindConfig::default().rain_emitter,
+            precip_snow_cfg: TrackWindConfig::default().snow_emitter,
             wind_render: Vec3::ZERO,
             skidmark_table: None,
+            wheel_signal_rates: [0.0; 4],
             dls_stage_emitters: Vec::new(),
             headlight_beams: None,
             exhaust_rate_smooth: 0.0,
@@ -809,6 +874,15 @@ impl EffectsRenderer {
         }
     }
 
+    pub(crate) fn set_precip_emitter_configs(
+        &mut self,
+        rain: PrecipEmitterConfig,
+        snow: PrecipEmitterConfig,
+    ) {
+        self.precip_rain_cfg = rain;
+        self.precip_snow_cfg = snow;
+    }
+
     pub(crate) fn set_precipitation(&mut self, is_snow: bool, intensity: f32) {
         self.precip_is_snow = is_snow;
         self.precip_intensity = if intensity.is_finite() {
@@ -822,8 +896,18 @@ impl EffectsRenderer {
         if !self.precip_time.is_finite() {
             self.precip_time = 0.0;
         }
+        if !self.precip_wind_offset_xz.is_finite() {
+            self.precip_wind_offset_xz = Vec2::ZERO;
+        }
         if dt.is_finite() && dt > 0.0 {
-            self.precip_time = (self.precip_time + dt.clamp(0.0, 0.1)) % 10_000.0;
+            let dt_c = dt.clamp(0.0, 0.1);
+            self.precip_time = (self.precip_time + dt_c) % 10_000.0;
+            // Integrate gusting wind per frame (`RBR!0x005e2850`) instead of `t * wind(t)` so
+            // time-varying wind gusts never cause runaway horizontal precipitation strobing.
+            self.precip_wind_offset_xz.x =
+                (self.precip_wind_offset_xz.x + self.wind_render.x * dt_c).rem_euclid(440.0);
+            self.precip_wind_offset_xz.y =
+                (self.precip_wind_offset_xz.y + self.wind_render.z * dt_c).rem_euclid(440.0);
         }
         if vehicle_vel_render.is_finite() {
             self.precip_vehicle_vel = vehicle_vel_render;
@@ -859,58 +943,80 @@ impl EffectsRenderer {
             .collect();
     }
 
-    /// Configures dual headlight cone beams for quartic-radius illuminated rain/snow (`RBR!0x005df0c0`).
+    /// Updates dynamic active flag & optional animated dummy position on a DLS stage emitter
+    /// (`RBR!0x005e9550`: polls `(byte[node+0x40] & 2)`).
+    #[allow(dead_code)]
+    pub(crate) fn set_dls_emitter_state(
+        &mut self,
+        index: usize,
+        active: bool,
+        pos_render: Option<Vec3>,
+    ) {
+        if let Some(slot) = self.dls_stage_emitters.get_mut(index) {
+            slot.active = active;
+            if let Some(p) = pos_render
+                && p.is_finite()
+            {
+                slot.spec.pos_render = p;
+            }
+        }
+    }
+
+    /// Configures dual headlight cones for quartic-radius illuminated rain/snow (`RBR!0x005df0c0`)
+    /// with per-bulb intact flags (`headlight_works[0/1]`).
     pub(crate) fn set_headlight_beams(
         &mut self,
-        active: bool,
+        active_l: bool,
+        active_r: bool,
         pos_l: Vec3,
         dir_l: Vec3,
         pos_r: Vec3,
         dir_r: Vec3,
     ) {
-        if active
+        if (active_l || active_r)
             && pos_l.is_finite()
             && dir_l.is_finite()
             && pos_r.is_finite()
             && dir_r.is_finite()
         {
             self.headlight_beams = Some((
+                [active_l, active_r],
                 [pos_l, pos_r],
-                [dir_l.normalize_or(Vec3::NEG_Z), dir_r.normalize_or(Vec3::NEG_Z)],
+                [
+                    dir_l.normalize_or(Vec3::NEG_Z),
+                    dir_r.normalize_or(Vec3::NEG_Z),
+                ],
             ));
         } else {
             self.headlight_beams = None;
         }
     }
 
-    /// Advances stage DLS Section-4 emitters with exact `max_dist_sq` fade-in/fade-out
-    /// (`RBR!0x005e9490`, `0x005d9360`/`0x005d93f0`) and camera-behind `dot < -2.0 m` culling
-    /// (`RBR!0x005d9040`).
-    pub(crate) fn step_dls_stage_emitters(&mut self, cam_pos: Vec3, cam_fwd_xz: Vec3, dt: f32) {
+    /// Advances stage DLS Section-4 emitters with retail instant `0.0 s` toggle on `max_dist_sq`
+    /// (`RBR!0x005e9490` -> `0x005d9360(0.0)`/`0x005d93f0(0.0)`) and full 3D camera-behind cull
+    /// `dot3(pos - cam, cam_fwd) < -2.0` (`RBR!0x005d9040`).
+    pub(crate) fn step_dls_stage_emitters(&mut self, cam_pos: Vec3, cam_fwd: Vec3, dt: f32) {
         if self.dls_stage_emitters.is_empty() || !dt.is_finite() || dt <= 0.0 || !cam_pos.is_finite() {
             return;
         }
         let dt_c = dt.clamp(0.0, 0.1);
-        let fwd_h = Vec3::new(cam_fwd_xz.x, 0.0, cam_fwd_xz.z).normalize_or_zero();
+        let fwd_3d = cam_fwd.normalize_or_zero();
         let mut to_spawn: Vec<Particle> = Vec::new();
         for slot in &mut self.dls_stage_emitters {
             let d2 = slot.spec.pos_render.distance_squared(cam_pos);
             let in_range = slot.active && d2 < slot.spec.max_dist_sq;
-            let fade_step = dt_c * 0.5; // 2.0 s fade-in/out envelope
-            if in_range {
-                slot.gain = (slot.gain + fade_step).min(1.0);
-            } else {
-                slot.gain = (slot.gain - fade_step).max(0.0);
-            }
+            // Exact retail `RBR!0x005e9490`: instant `0.0 s` enable/disable (no artificial 2 s ramp).
+            slot.gain = if in_range { 1.0 } else { 0.0 };
             if slot.gain <= 0.01 {
                 continue;
             }
-            // Camera-behind plane cull (`RBR!0x005d9040`: `dot(pos - cam, cam_fwd_xy) < -2.0`).
+            // Exact retail `RBR!0x005d9040`: full 3D `dot3(pos - cam, cam_fwd) < -2.0`.
             let rel = slot.spec.pos_render - cam_pos;
-            if fwd_h.length_squared() > 0.5 && (rel.x * fwd_h.x + rel.z * fwd_h.z) < -2.0 {
+            if fwd_3d.length_squared() > 0.5 && rel.dot(fwd_3d) < -2.0 {
                 continue;
             }
-            slot.emit_accum = (slot.emit_accum + slot.spec.rate_hz.clamp(0.1, 30.0) * slot.gain * dt_c).min(6.0);
+            slot.emit_accum =
+                (slot.emit_accum + slot.spec.rate_hz.clamp(0.1, 30.0) * slot.gain * dt_c).min(6.0);
             while slot.emit_accum >= 1.0 {
                 slot.emit_accum -= 1.0;
                 to_spawn.push(Particle {
@@ -927,6 +1033,8 @@ impl EffectsRenderer {
                     mode: 9.0,
                     seed: 0.0,
                     stop_y: None,
+                    mass: slot.spec.particle_mass.max(0.1),
+                    wind_strength: slot.spec.wind_strength.max(0.0),
                 });
             }
         }
@@ -959,6 +1067,7 @@ impl EffectsRenderer {
         self.active_skid_indices = 0;
         self.wheel_anchors = [None; 4];
         self.emit_accum = [0.0; 4];
+        self.wheel_signal_rates = [0.0; 4];
         self.particles.clear();
         self.active_particle_indices = 0;
         self.active_additive_particle_start = 0;
@@ -985,6 +1094,12 @@ impl EffectsRenderer {
         for a in &mut self.antennas {
             a.reset();
         }
+        for e in &mut self.dls_stage_emitters {
+            e.gain = 0.0;
+            e.emit_accum = 0.0;
+        }
+        self.headlight_beams = None;
+        self.precip_wind_offset_xz = Vec2::ZERO;
         if !self.precip_time.is_finite() {
             self.precip_time = 0.0;
         }
@@ -1009,9 +1124,11 @@ impl EffectsRenderer {
         self.clear();
         self.set_precipitation(is_snow, intensity);
         self.precip_time = 0.0;
+        self.precip_wind_offset_xz = Vec2::ZERO;
         self.precip_vehicle_vel = Vec3::ZERO;
         self.active_precip_indices = 0;
         self.wind_render = Vec3::ZERO;
+        self.skidmark_table = None;
         self.dls_stage_emitters.clear();
         self.headlight_beams = None;
         self.rng_state = 0x5EED_CAFE_1234_5678;
@@ -1248,6 +1365,8 @@ impl EffectsRenderer {
                         mode: 10.0,
                         seed,
                         stop_y: None,
+                        mass: 1.0,
+                        wind_strength: 0.0,
                     });
                 }
             }
@@ -1279,6 +1398,8 @@ impl EffectsRenderer {
                 mode: 9.0,
                 seed,
                 stop_y: None,
+                mass: 1.0,
+                wind_strength: 0.45,
             });
         }
         self.exhaust_accum = self.exhaust_accum.min(2.0);
@@ -1309,6 +1430,8 @@ impl EffectsRenderer {
                 mode: 9.0,
                 seed,
                 stop_y: None,
+                mass: 1.0,
+                wind_strength: 0.45,
             });
         }
         self.exhaust_broken_accum = self.exhaust_broken_accum.min(2.0);
@@ -1413,6 +1536,8 @@ impl EffectsRenderer {
                         mode: 9.0,
                         seed,
                         stop_y: None,
+                        mass: 1.0,
+                        wind_strength: 0.45,
                     });
                 }
                 self.engine_steam_accum = self.engine_steam_accum.min(4.0);
@@ -1454,6 +1579,8 @@ impl EffectsRenderer {
                     mode: 11.0,
                     seed,
                     stop_y: None,
+                    mass: 1.0,
+                    wind_strength: 0.0,
                 });
             }
             self.engine_fire_accum = self.engine_fire_accum.min(4.0);
@@ -1477,6 +1604,8 @@ impl EffectsRenderer {
                     mode: 3.0,
                     seed,
                     stop_y: None,
+                    mass: 1.0,
+                    wind_strength: 0.45,
                 });
             }
             self.engine_firesmoke_accum = self.engine_firesmoke_accum.min(6.0);
@@ -1564,6 +1693,8 @@ impl EffectsRenderer {
                     mode,
                     seed,
                     stop_y: Some(floor_y),
+                    mass: 5.0,
+                    wind_strength: 0.0,
                 });
             }
         }
@@ -1589,6 +1720,8 @@ impl EffectsRenderer {
                 mode: 9.0,
                 seed,
                 stop_y: None,
+                mass: 1.0,
+                wind_strength: 0.45,
             });
         }
     }
@@ -1656,6 +1789,8 @@ impl EffectsRenderer {
                 mode: if is_snow { 3.0 } else { 1.0 },
                 seed,
                 stop_y: None,
+                mass: 1.0,
+                wind_strength: 0.45,
             });
         }
     }
@@ -1682,10 +1817,13 @@ impl EffectsRenderer {
             }
             let damping = (-p.drag * dt).exp();
             p.vel *= damping;
-            // Retail particle affector type 4 (`RBR!0x005d8b00`): horizontal wind drag on XZ only,
-            // deliberately leaving vertical velocity untouched.
-            if (p.mode <= 4.5 || (p.mode - 9.0).abs() < 0.1) && self.wind_render.length_squared() > 1e-4 {
-                let k = (0.45 * dt).clamp(0.0, 1.0);
+            // Retail particle affector type 4 (`RBR!0x005d8b00`): horizontal wind drag on XZ only
+            // (`alpha = clamp(affector.strength * dt / particle.mass, 0.0, 1.0)`), leaving Y untouched.
+            if (p.mode <= 4.5 || (p.mode - 9.0).abs() < 0.1)
+                && self.wind_render.length_squared() > 1e-4
+                && p.wind_strength > 0.0
+            {
+                let k = (p.wind_strength * dt / p.mass.max(1e-3)).clamp(0.0, 1.0);
                 p.vel.x += (self.wind_render.x - p.vel.x) * k;
                 p.vel.z += (self.wind_render.z - p.vel.z) * k;
             }
@@ -1752,42 +1890,83 @@ impl EffectsRenderer {
                 w.surface
             };
 
-            // ---- Skidmark / Tyre-Rut Ribbon (`RBR!0x005e30d0`, `ngp_dll:0x10038ba0`) ----
+            // ---- Skidmark / Tyre-Rut Ribbon (`RBR!0x005e30d0`, `0x005e2a30`, `ngp_dll:0x10038ba0`) ----
             let ps_preset = self
                 .skidmark_table
                 .as_ref()
-                .and_then(|t| t.lookup_surface(effective_surface))
+                .and_then(|t| {
+                    w.material_id
+                        .and_then(|mid| t.lookup_material(mid))
+                        .or_else(|| t.lookup_surface(effective_surface))
+                })
                 .copied();
-            let (skid_color, skid_alpha, skid_strip, flush_min_m, half_w_scale) =
+            let (skid_color, skid_alpha, skid_strip, flush_interval_s_opt, half_w) =
                 if let Some(preset) = ps_preset {
                     let (_, base_a) = skid_style(effective_surface, slip_mag, speed);
-                    let ps_a = preset.eval_alpha(slip_mag, water_depth_m, (speed / 25.0).clamp(0.0, 1.0));
-                    let a = if base_a > 0.04 {
-                        base_a.max(ps_a * 0.85).clamp(0.0, 0.90)
+                    // Retail `0x005e3143..0x005e3184`: drive alpha from rubber wear, loose surface
+                    // depth, and loose dirt flow channels (synthesizing from slip/speed when caller
+                    // passes zeros in synthetic tests).
+                    let rubber = if w.rubber_wear > 0.0 {
+                        w.rubber_wear
+                    } else {
+                        slip_mag
+                    };
+                    let depth = if w.loose_depth > 0.0 {
+                        w.loose_depth
+                    } else if matches!(
+                        effective_surface,
+                        EffectSurfaceKind::Gravel | EffectSurfaceKind::Dirt | EffectSurfaceKind::Snow
+                    ) {
+                        (0.35 + slip_mag * 0.5).clamp(0.0, 1.0)
+                    } else {
+                        water_depth_m
+                    };
+                    let dirt = if w.dirt_flow > 0.0 {
+                        w.dirt_flow
+                    } else {
+                        (slip_mag * (speed / 12.0).clamp(0.0, 2.0)).clamp(0.0, 4.0)
+                    };
+                    let ps_a = preset.eval_alpha(rubber, depth, dirt);
+                    let a = if base_a > 0.04 || ps_a > 0.04 {
+                        ps_a.max(base_a * 0.65).clamp(0.0, 0.90)
                     } else {
                         0.0
                     };
+                    // Retail `0x005e3273..0x005e335a`: half-width = `0.5 * tyre_width * size_modifier`.
+                    let hw = (0.5 * tyre_width * preset.size_modifier.max(0.25)).clamp(0.08, 0.45);
                     (
                         preset.rgb,
                         a,
                         (preset.texture_index.min(7)) as f32,
-                        preset.flush_threshold_m.clamp(0.18, 0.65),
-                        (preset.size_modifier * 0.28).clamp(0.45, 0.72),
+                        Some(preset.flush_interval_s.clamp(0.05, 1.0)),
+                        hw,
                     )
                 } else {
                     let (c, a) = skid_style(effective_surface, slip_mag, speed);
-                    (c, a, skid_strip_index(effective_surface), 0.22, 0.52)
+                    (
+                        c,
+                        a,
+                        skid_strip_index(effective_surface),
+                        None,
+                        (tyre_width * 0.52).clamp(0.08, 0.24),
+                    )
                 };
             if skid_alpha > 0.04 {
                 let n = contact_n;
                 // Retail `RBR!0x005e9010` / `0x739958`: 0.03 m Z-lift above road surface.
                 let lifted = w.contact_pos + n * 0.03;
-                let half_w = (tyre_width * half_w_scale).clamp(0.08, 0.24);
 
-                if let Some(prev) = self.wheel_anchors[wi] {
+                if let Some(mut prev) = self.wheel_anchors[wi] {
+                    prev.elapsed_s += dt;
                     let delta = lifted - prev.pos;
                     let dist = delta.length();
-                    if (flush_min_m..=4.0).contains(&dist) {
+                    let should_flush = if let Some(flush_s) = flush_interval_s_opt {
+                        (prev.elapsed_s >= flush_s && (0.05..=4.0).contains(&dist))
+                            || (0.85..=4.0).contains(&dist)
+                    } else {
+                        (0.22..=4.0).contains(&dist)
+                    };
+                    if should_flush {
                         let fwd = delta / dist;
                         let mut right = n.cross(fwd).normalize_or(prev.right);
                         // Avoid self-intersecting bowtie twists on 180° hairpin/reverse turns by
@@ -1841,10 +2020,13 @@ impl EffectsRenderer {
                             color: skid_color,
                             alpha: skid_alpha,
                             v_acc: v1 % 64.0,
+                            elapsed_s: 0.0,
                         });
                     } else if dist > 4.0 {
                         // Discontinuity (reset / stage teleport): start fresh anchor.
                         self.wheel_anchors[wi] = None;
+                    } else {
+                        self.wheel_anchors[wi] = Some(prev);
                     }
                 } else if speed > 0.6 {
                     let fwd = (w.velocity - n * w.velocity.dot(n)).normalize_or(Vec3::Z);
@@ -1855,6 +2037,7 @@ impl EffectsRenderer {
                         color: skid_color,
                         alpha: skid_alpha,
                         v_acc: 0.0,
+                        elapsed_s: 0.0,
                     });
                 }
             } else {
@@ -1906,8 +2089,37 @@ impl EffectsRenderer {
                 self.splash_push_accum[wi] = 0.0;
             }
 
-            // ---- Surface-Aware Wheel Spray Particles ----
-            let rate = particle_emit_rate(effective_surface, speed, slip_mag, water_depth_m);
+            // ---- Surface-Aware Wheel Spray Particles (`RBR!0x005ddba0`/`0x005ddc60`) ----
+            let base_rate = particle_emit_rate(effective_surface, speed, slip_mag, water_depth_m);
+            let rate = if let Some(mid) = w.material_id
+                && let Some(handler) = self
+                    .skidmark_table
+                    .as_ref()
+                    .and_then(|t| t.lookup_signal_handler(mid))
+            {
+                let mass_flow = if w.dirt_flow > 0.0 {
+                    w.dirt_flow
+                } else {
+                    (slip_mag * speed * 0.08).clamp(0.0, 3.0)
+                };
+                let smoke_flow = if w.rubber_wear > 0.0 {
+                    w.rubber_wear * speed
+                } else {
+                    (slip_mag * speed * 0.5).clamp(0.0, 40.0)
+                };
+                let sig_rate = eval_ps_signal_handler_rate(
+                    handler,
+                    mass_flow,
+                    smoke_flow,
+                    speed,
+                    self.wheel_signal_rates[wi],
+                );
+                self.wheel_signal_rates[wi] = sig_rate;
+                if sig_rate > 0.1 { sig_rate } else { base_rate }
+            } else {
+                self.wheel_signal_rates[wi] = 0.0;
+                base_rate
+            };
             if rate.is_finite() && rate > 0.1 {
                 if !self.emit_accum[wi].is_finite() {
                     self.emit_accum[wi] = 0.0;
@@ -1996,6 +2208,8 @@ impl EffectsRenderer {
                         mode: 5.0,
                         seed,
                         stop_y: None,
+                        mass: 4.0,
+                        wind_strength: 0.1,
                     }
                 } else {
                     let color = if surface == EffectSurfaceKind::Gravel {
@@ -2019,6 +2233,8 @@ impl EffectsRenderer {
                         mode: 1.0,
                         seed,
                         stop_y: None,
+                        mass: 1.0,
+                        wind_strength: 0.45,
                     }
                 }
             }
@@ -2039,6 +2255,8 @@ impl EffectsRenderer {
                     mode: 3.0,
                     seed,
                     stop_y: None,
+                    mass: 0.8,
+                    wind_strength: 0.55,
                 }
             }
             EffectSurfaceKind::Water => {
@@ -2058,6 +2276,8 @@ impl EffectsRenderer {
                     mode: if is_drop { 5.0 } else { 4.0 },
                     seed,
                     stop_y: None,
+                    mass: if is_drop { 3.0 } else { 1.0 },
+                    wind_strength: if is_drop { 0.15 } else { 0.45 },
                 }
             }
             EffectSurfaceKind::Tarmac => {
@@ -2078,6 +2298,8 @@ impl EffectsRenderer {
                     mode: 2.0,
                     seed,
                     stop_y: None,
+                    mass: 0.85,
+                    wind_strength: 0.50,
                 }
             }
             EffectSurfaceKind::Grass => {
@@ -2101,6 +2323,8 @@ impl EffectsRenderer {
                     mode: if is_clod { 5.0 } else { 1.0 },
                     seed,
                     stop_y: None,
+                    mass: if is_clod { 4.0 } else { 1.0 },
+                    wind_strength: if is_clod { 0.10 } else { 0.45 },
                 }
             }
         };
@@ -2404,14 +2628,26 @@ impl EffectsRenderer {
             let cam_fwd = camera.forward();
             let cam_right = camera.right();
             let cam_up = camera.up_vector();
+            let active_precip_cfg = if self.precip_is_snow {
+                self.precip_snow_cfg
+            } else {
+                self.precip_rain_cfg
+            };
             let span_xz = if self.precip_is_snow { 22.0 } else { 20.0 };
-            let span_y = 14.0;
-            let box_center = camera.eye + cam_fwd * 5.5;
+            let span_y = active_precip_cfg.fall_height_m.clamp(4.0, 30.0);
+            let box_center =
+                camera.eye + cam_fwd * (5.0 + active_precip_cfg.forward_dist_m.clamp(0.0, 10.0));
             let min_corner = box_center - Vec3::new(span_xz * 0.5, span_y * 0.42, span_xz * 0.5);
             let t = self.precip_time;
-            let rel_vel = self.precip_vehicle_vel.clamp_length_max(32.0);
+            let rel_vel = if active_precip_cfg.add_car_velocity {
+                self.precip_vehicle_vel.clamp_length_max(32.0)
+            } else {
+                Vec3::ZERO
+            };
             let wind_x_base = self.wind_render.x;
             let wind_z_base = self.wind_render.z;
+            let wind_off_x = self.precip_wind_offset_xz.x;
+            let wind_off_z = self.precip_wind_offset_xz.y;
 
             for idx in 0..count {
                 let h0 = hash_u32_unit((idx as u32).wrapping_mul(0x9E37_79B1) ^ 0x1357_2468);
@@ -2422,9 +2658,9 @@ impl EffectsRenderer {
                 let (pos, v_dir, half_w, half_h, mode, alpha, color) = if self.precip_is_snow {
                     let fall_speed = 1.65 + h3 * 0.95;
                     let drift_x =
-                        (t * (0.9 + h3 * 0.7) + h0 * 27.0).sin() * 1.1 + t * (0.65 + wind_x_base);
+                        (t * (0.9 + h3 * 0.7) + h0 * 27.0).sin() * 1.1 + t * 0.65 + wind_off_x;
                     let drift_z =
-                        (t * (0.8 + h1 * 0.6) + h2 * 31.0).cos() * 1.1 + t * (0.35 + wind_z_base);
+                        (t * (0.8 + h1 * 0.6) + h2 * 31.0).cos() * 1.1 + t * 0.35 + wind_off_z;
                     let wx = min_corner.x
                         + (h0 * span_xz + drift_x - min_corner.x).rem_euclid(span_xz);
                     let wy = min_corner.y
@@ -2447,11 +2683,11 @@ impl EffectsRenderer {
                     let wind_x = 1.4 + wind_x_base;
                     let wind_z = 0.7 + wind_z_base;
                     let wx = min_corner.x
-                        + (h0 * span_xz + t * wind_x - min_corner.x).rem_euclid(span_xz);
+                        + (h0 * span_xz + t * 1.4 + wind_off_x - min_corner.x).rem_euclid(span_xz);
                     let wy = min_corner.y
                         + (h1 * span_y - t * fall_speed - min_corner.y).rem_euclid(span_y);
                     let wz = min_corner.z
-                        + (h2 * span_xz + t * wind_z - min_corner.z).rem_euclid(span_xz);
+                        + (h2 * span_xz + t * 0.7 + wind_off_z - min_corner.z).rem_euclid(span_xz);
                     let p = Vec3::new(wx, wy, wz);
                     let streak_vel = Vec3::new(wind_x, -fall_speed, wind_z) - rel_vel * 0.35;
                     let streak_dir = streak_vel.normalize_or(Vec3::NEG_Y);
@@ -2520,8 +2756,8 @@ impl EffectsRenderer {
             }
 
             // Headlight-cone illuminated quartic-radius rain/snow (`RBR!0x005df0c0`):
-            // `r = lerp(near_r, far_r, u^4)` sampled inside both active headlight beams.
-            if let Some((beam_pos, beam_dir)) = self.headlight_beams {
+            // `r = lerp(near_r, far_r, u^4)` sampled along `u * cone_len * 2.0` inside intact beams.
+            if let Some((beam_active, beam_pos, beam_dir)) = self.headlight_beams {
                 let hl_count = ((headlight_quota as f32) * self.precip_intensity)
                     .round()
                     .clamp(0.0, headlight_quota as f32) as usize;
@@ -2530,6 +2766,9 @@ impl EffectsRenderer {
                 let cone_len = 14.0f32;
                 for i in 0..hl_count {
                     let b = i & 1;
+                    if !beam_active[b] {
+                        continue;
+                    }
                     let h0 = hash_u32_unit((i as u32).wrapping_mul(0x9E37_79B1) ^ 0x55AA_1234);
                     let h1 = hash_u32_unit((i as u32).wrapping_mul(0x85EB_CA6B) ^ 0xAA55_5678);
                     let h2 = hash_u32_unit((i as u32).wrapping_mul(0xC2B2_AE35) ^ 0x33CC_9ABC);
@@ -2544,7 +2783,7 @@ impl EffectsRenderer {
                     let rad_j = (h2 * 2.0 - 1.0) * r;
                     let fall_off = ((h3 + t * fall_cyc).fract() - 0.5) * (r * 1.4 + 0.6);
                     let pos = beam_pos[b]
-                        + dir * (0.8 + 2.0 * u_t * cone_len)
+                        + dir * (u_t * cone_len * 2.0)
                         + side_a * (ang.cos() * rad_j)
                         + side_b * (ang.sin() * rad_j - fall_off * 0.35);
                     if !pos.is_finite() || (pos - camera.eye).dot(cam_fwd) < 0.35 {
@@ -2950,10 +3189,26 @@ mod tests {
             mode: 1.0,
             seed: 0.5,
             stop_y: None,
+            mass: 0.5,
+            wind_strength: 1.0,
         });
         fx.update(&[WheelEffectInput::default(); 4], 0.1);
-        assert!(fx.particles[0].vel.x > 0.1 && fx.particles[0].vel.z < -0.1);
+        // `alpha = clamp(1.0 * 0.1 / 0.5, 0, 1) = 0.2`: `vel.xz = wind_render.xz * 0.2`.
+        assert!((fx.particles[0].vel.x - fx.wind_render.x * 0.2).abs() < 1e-4);
+        assert!((fx.particles[0].vel.z - fx.wind_render.z * 0.2).abs() < 1e-4);
         assert_eq!(fx.particles[0].vel.y, 0.0, "0x005d8b00 must leave vertical velocity untouched");
+
+        // Negative raw signal decays `prev_rate` faster (`0x005ddc60` clamps >= 0 AFTER equalization).
+        let sh_neg = PsSignalHandler {
+            mass_flow_reduction: -10.0,
+            mass_flow_modifier: 1.0,
+            equalization: 0.5,
+            limit: 20.0,
+            ..sh.clone()
+        };
+        let r_decay = eval_ps_signal_handler_rate(&sh_neg, 0.0, 0.0, 0.0, 6.0);
+        // `6 + (-10 - 6) * 0.5 = -2 -> clamped to 0.0` (pre-clamp would give `3.0`).
+        assert!((r_decay - 0.0).abs() < 1e-5, "0x005ddc60 must clamp >= 0 after equalization, got {r_decay}");
 
         fx.particles.clear();
         fx.set_dls_stage_emitters(vec![DlsStageEmitterSpec {
@@ -2966,10 +3221,39 @@ mod tests {
             size_end: 2.0,
             color: [0.75, 0.75, 0.78],
             base_alpha: 0.45,
+            wind_strength: 0.5,
+            particle_mass: 1.0,
         }]);
-        for _ in 0..10 {
-            fx.step_dls_stage_emitters(Vec3::ZERO, Vec3::NEG_Z, 0.1);
-        }
-        assert!(!fx.particles.is_empty(), "in-range DLS emitter must fade in and spawn smoke particles");
+        // Exact retail `0x005e9490`: instant `0.0 s` switch (first 0.1 s step at 20 Hz spawns 2 particles!).
+        fx.step_dls_stage_emitters(Vec3::ZERO, Vec3::NEG_Z, 0.1);
+        assert_eq!(fx.dls_stage_emitters[0].gain, 1.0);
+        assert!(!fx.particles.is_empty(), "in-range DLS emitter must switch on instantly (0.0 s)");
+
+        // Regression A-H4: gusting wind at high `precip_time` must integrate smoothly via
+        // `precip_wind_offset_xz`, never strobing by `t * d(wind)/dt`.
+        fx.set_precipitation(false, 1.0);
+        fx.precip_time = 250.0;
+        fx.set_wind_render(Vec3::new(5.0, 0.0, 2.0));
+        fx.step_precipitation(1.0 / 60.0, Vec3::ZERO);
+        let off_a = fx.precip_wind_offset_xz;
+        fx.set_wind_render(Vec3::new(-5.0, 0.0, -2.0));
+        fx.step_precipitation(1.0 / 60.0, Vec3::ZERO);
+        let off_b = fx.precip_wind_offset_xz;
+        let step_dx = (off_b.x - off_a.x).abs().min(440.0 - (off_b.x - off_a.x).abs());
+        assert!(
+            step_dx < 0.25,
+            "wind gust reversal at t=250s must shift precip smoothly (<0.25m), got {step_dx}"
+        );
+
+        // Regression A-M2: `clear()` resets DLS emitter gain & headlights; `reset_for_scene` clears skidmark_table.
+        fx.set_skidmark_table(Some(SkidmarkTable::from_particle_system_ini(
+            &ParticleSystemIni::default(),
+            &[(22, 1, true)],
+        )));
+        fx.clear();
+        assert!(fx.dls_stage_emitters.iter().all(|e| e.gain == 0.0 && e.emit_accum == 0.0));
+        assert!(fx.headlight_beams.is_none());
+        fx.reset_for_scene(false, 0.0);
+        assert!(fx.skidmark_table.is_none());
     }
 }

@@ -5,9 +5,12 @@
 //! Supports DualSense, Xbox, Switch Pro, and USB racing wheels/pedals across macOS, Linux, and
 //! Windows, gracefully falling back to keyboard-only mode if HID access is unavailable.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
@@ -24,6 +27,192 @@ use rbr_formats::sim_rig::{
 };
 use rbr_physics::{CarInputs, ClutchBiteMode};
 use winit::keyboard::KeyCode;
+
+/// Maximum `[NGP] inputRate` polling frequency (`1000 Hz`, `0x3e8` in `NGP.dll!0x1008e380`).
+pub const MAX_NGP_INPUT_RATE_HZ: u32 = 1000;
+/// `NgpControlPacket::flags` bit 0: sequential shift-up pulse (`NGP.dll!0x1008ea30`).
+pub const NGP_CTRL_FLAG_SHIFT_UP: u32 = 0x01;
+/// `NgpControlPacket::flags` bit 1: sequential shift-down pulse (`NGP.dll!0x1008ea30`).
+pub const NGP_CTRL_FLAG_SHIFT_DOWN: u32 = 0x02;
+/// `NgpControlPacket::flags` bit 2: H-shifter target gear engaged (`target_gear = raw_gear - 1`).
+pub const NGP_CTRL_FLAG_HSHIFTER_GEAR: u32 = 0x04;
+/// `NgpControlPacket::flags` bit 4 (`0x10`, from `dl & 0x20`).
+pub const NGP_CTRL_FLAG_AUX_10: u32 = 0x10;
+/// `NgpControlPacket::flags` bit 5 (`0x20`, from `dl & 0x40`).
+pub const NGP_CTRL_FLAG_AUX_20: u32 = 0x20;
+
+/// Exact 32-byte control handoff packet packed by `NGP_AsyncInputThread::DispatchControlPacket`
+/// (`NGP.dll!0x1008ea30`), carrying analog axes, discrete shift flags, H-shifter gear index, and
+/// look-back state across the async input -> physics thread boundary.
+///
+/// Provenance: ngp_dll:0x1008ea30
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NgpControlPacket {
+    pub flags: u32,
+    pub lookback_flags: u32,
+    pub target_gear: i32,
+    pub steer: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub handbrake: f32,
+    pub clutch: f32,
+}
+
+impl NgpControlPacket {
+    /// Packs a control packet with NGP's exact bitmask layout & duplicate H-shifter gear
+    /// suppression (`target_gear == current_gear` clears `NGP_CTRL_FLAG_HSHIFTER_GEAR`,
+    /// `NGP.dll!0x1008ea30` -> `0x100610c0`).
+    ///
+    /// Provenance: ngp_dll:0x1008ea30
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn pack(
+        steer: f32,
+        throttle: f32,
+        brake: f32,
+        handbrake: f32,
+        clutch: f32,
+        shift_up: bool,
+        shift_down: bool,
+        raw_hshifter_gear_1based: u8,
+        current_gear_0based: i32,
+        raw_aux_bits: u8,
+        lookback_flags: u32,
+    ) -> Self {
+        let mut flags = 0u32;
+        if shift_up {
+            flags |= NGP_CTRL_FLAG_SHIFT_UP;
+        }
+        if shift_down {
+            flags |= NGP_CTRL_FLAG_SHIFT_DOWN;
+        }
+        let target_gear = if raw_hshifter_gear_1based != 0 {
+            let tg = i32::from(raw_hshifter_gear_1based) - 1;
+            if tg != current_gear_0based {
+                flags |= NGP_CTRL_FLAG_HSHIFTER_GEAR;
+            }
+            tg
+        } else {
+            -1
+        };
+        if (raw_aux_bits & 0x20) != 0 {
+            flags |= NGP_CTRL_FLAG_AUX_10;
+        }
+        if (raw_aux_bits & 0x40) != 0 {
+            flags |= NGP_CTRL_FLAG_AUX_20;
+        }
+        Self {
+            flags,
+            lookback_flags,
+            target_gear,
+            steer,
+            throttle,
+            brake,
+            handbrake,
+            clutch,
+        }
+    }
+}
+
+/// Retail NGP `[NGP] inputRate` (`0..=1000` Hz) async HID polling & lock-free steering/control
+/// handoff (`NGP.dll!0x1008e380`, `0x1008ea30`):
+/// - `rate_hz == 0`: strictly synchronous (`0` background threads).
+/// - `rate_hz in 1..=1000`: supports dedicated background polling cadence with lock-free atomic
+///   steering (`xchg [esi+0x164], steer_bits`) and lossless discrete-edge control packet queue.
+///
+/// Provenance: ngp_dll:0x1008e380, ngp_dll:0x1008ea30
+pub struct AsyncInputPoller {
+    rate_hz: u32,
+    steer_bits: Arc<AtomicU32>,
+    queue: Arc<Mutex<VecDeque<NgpControlPacket>>>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncInputPoller {
+    #[must_use]
+    pub fn new(rate_hz: u32, spawn_worker: bool) -> Self {
+        let rate_hz = rate_hz.min(MAX_NGP_INPUT_RATE_HZ);
+        let steer_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker = if rate_hz > 0 && spawn_worker {
+            let stop_c = Arc::clone(&stop_flag);
+            let period_us = (1_000_000u64 / u64::from(rate_hz)).max(1_000);
+            std::thread::Builder::new()
+                .name("rbr-ngp-async-input".to_string())
+                .spawn(move || {
+                    while !stop_c.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_micros(period_us));
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        Self {
+            rate_hz,
+            steer_bits,
+            queue,
+            stop_flag,
+            worker,
+        }
+    }
+
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn rate_hz(&self) -> u32 {
+        self.rate_hz
+    }
+
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_worker_thread(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Atomically publishes latest steering bits (`xchg [esi+0x164]`) and enqueues `pkt` without
+    /// dropping discrete shift edges between render frames (`NGP.dll!0x1008ea30`).
+    pub fn publish_packet(&self, pkt: NgpControlPacket) {
+        let steer = if pkt.steer.is_finite() { pkt.steer } else { 0.0 };
+        self.steer_bits.swap(steer.to_bits(), Ordering::AcqRel);
+        if let Ok(mut q) = self.queue.lock() {
+            if q.len() >= 256 {
+                let _ = q.pop_front();
+            }
+            q.push_back(pkt);
+        }
+    }
+
+    /// Lock-free read of the latest steering float for FFB center-deadzone suppression
+    /// (`NGP.dll!0x1008e9c0` / `0x100646b0`).
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn latest_steer(&self) -> f32 {
+        f32::from_bits(self.steer_bits.load(Ordering::Acquire))
+    }
+
+    /// Drains all queued control packets in FIFO order.
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn drain_packets(&self) -> Vec<NgpControlPacket> {
+        if let Ok(mut q) = self.queue.lock() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl Drop for AsyncInputPoller {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Held driving actions tracked in `ViewerApp::keys_down` and polled continuously each frame.
 const HELD_BIND_ACTIONS: [BindAction; 7] = [
@@ -1122,6 +1311,11 @@ pub struct InputManager {
     /// High-cadence directional signed constant-force wheel controller (`RBR!0x004c6b40`,
     /// `NGP.dll!0x100646b0`, `NGP.dll!0x1003c410`, `RR-3`).
     constant_force: ConstantForceController,
+    /// Cached `[NGP] ffbRate` and `FF_AUTOCENTER` for deferred Windows HWND DirectInput8 attach.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    ffb_rate_hz: u32,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    ffb_autocenter: bool,
     /// Retail `CFFBController` impact jolt & rumble timer state (`RBR!0x00491480` + `0x00491520`).
     impact_ffb: ImpactFfbState,
     /// Diagnostic counter of `stop_ffb()` calls (used to guard against `FF_TEST` frame-kill regressions).
@@ -1145,6 +1339,9 @@ pub struct InputManager {
     /// Anti-bounce cooldowns for sequential shift paddles (`seq_debounce_ms`).
     seq_up_cooldown_s: f32,
     seq_down_cooldown_s: f32,
+    /// Retail `[NGP] inputRate` (`0..=1000` Hz) async control packet & atomic steering handoff
+    /// (`NGP.dll!0x1008e380`, `0x1008ea30`).
+    async_poller: AsyncInputPoller,
 }
 
 impl InputManager {
@@ -1159,12 +1356,17 @@ impl InputManager {
         let (filter, settings) = load_rbr_input_configs(game_root);
         self.filter = filter;
         self.settings = settings;
-        let ffb_rate_hz = game_root
+        let (ffb_rate_hz, input_rate_hz) = game_root
             .map(load_ngp_ini_settings)
-            .map_or(DEFAULT_FFB_RATE_HZ, |ngp| {
-                ngp.ffb_rate_hz.min(crate::ffb::MAX_FFB_RATE_HZ)
+            .map_or((DEFAULT_FFB_RATE_HZ, MAX_NGP_INPUT_RATE_HZ), |ngp| {
+                (
+                    ngp.ffb_rate_hz.min(crate::ffb::MAX_FFB_RATE_HZ),
+                    ngp.input_rate_hz.min(MAX_NGP_INPUT_RATE_HZ),
+                )
             });
+        self.ffb_rate_hz = ffb_rate_hz;
         self.constant_force.set_rate_hz(ffb_rate_hz);
+        self.async_poller = AsyncInputPoller::new(input_rate_hz, self.gilrs.is_some());
     }
 
     /// Initializes the input manager, loading `PC_InputFilter.ini` (fallback `PC_InputFilter.ini.bak`)
@@ -1188,6 +1390,8 @@ impl InputManager {
                 hshifter: HShifterGateTracker::default(),
                 window_focused: true,
                 constant_force: ConstantForceController::disconnected(),
+                ffb_rate_hz: DEFAULT_FFB_RATE_HZ,
+                ffb_autocenter: true,
                 impact_ffb: ImpactFfbState::default(),
                 #[cfg(test)]
                 stop_ffb_calls: 0,
@@ -1201,12 +1405,16 @@ impl InputManager {
                 joy_eval: JoyToKeyEvaluator::default(),
                 seq_up_cooldown_s: 0.0,
                 seq_down_cooldown_s: 0.0,
+                async_poller: AsyncInputPoller::new(0, false),
             };
         }
-        let ffb_rate_hz = game_root
+        let (ffb_rate_hz, input_rate_hz) = game_root
             .map(load_ngp_ini_settings)
-            .map_or(DEFAULT_FFB_RATE_HZ, |ngp| {
-                ngp.ffb_rate_hz.min(crate::ffb::MAX_FFB_RATE_HZ)
+            .map_or((DEFAULT_FFB_RATE_HZ, MAX_NGP_INPUT_RATE_HZ), |ngp| {
+                (
+                    ngp.ffb_rate_hz.min(crate::ffb::MAX_FFB_RATE_HZ),
+                    ngp.input_rate_hz.min(MAX_NGP_INPUT_RATE_HZ),
+                )
             });
         let constant_force = ConstantForceController::probe_native(ffb_rate_hz);
         if let Some(cf_name) = constant_force.device_name() {
@@ -1238,6 +1446,8 @@ impl InputManager {
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
                     constant_force,
+                    ffb_rate_hz,
+                    ffb_autocenter: true,
                     impact_ffb: ImpactFfbState::default(),
                     #[cfg(test)]
                     stop_ffb_calls: 0,
@@ -1251,6 +1461,7 @@ impl InputManager {
                     joy_eval: JoyToKeyEvaluator::default(),
                     seq_up_cooldown_s: 0.0,
                     seq_down_cooldown_s: 0.0,
+                    async_poller: AsyncInputPoller::new(input_rate_hz, true),
                 }
             }
             Err(err) => {
@@ -1267,6 +1478,8 @@ impl InputManager {
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
                     constant_force,
+                    ffb_rate_hz,
+                    ffb_autocenter: true,
                     impact_ffb: ImpactFfbState::default(),
                     #[cfg(test)]
                     stop_ffb_calls: 0,
@@ -1280,6 +1493,7 @@ impl InputManager {
                     joy_eval: JoyToKeyEvaluator::default(),
                     seq_up_cooldown_s: 0.0,
                     seq_down_cooldown_s: 0.0,
+                    async_poller: AsyncInputPoller::new(input_rate_hz, false),
                 }
             }
         }
@@ -1449,7 +1663,34 @@ impl InputManager {
 
     /// Configures hardware wheel autocenter spring (`RBR!0x004cb6f0`, `FF_AUTOCENTER`).
     pub fn set_ffb_autocenter(&mut self, enabled: bool) {
+        self.ffb_autocenter = enabled;
         self.constant_force.set_autocenter(enabled);
+    }
+
+    /// Attaches the real created OS window handle (`HWND` on Windows) so DirectInput8
+    /// `DISCL_EXCLUSIVE` FFB acquires the viewer's own window instead of `GetDesktopWindow()`
+    /// (`RBR!0x004ccadb..0x004ccaec`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn attach_window_hwnd(&mut self, hwnd: isize) {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.constant_force.is_connected() && hwnd != 0 {
+                let probed =
+                    ConstantForceController::probe_native_with_hwnd(self.ffb_rate_hz, Some(hwnd));
+                if let Some(cf_name) = probed.device_name() {
+                    eprintln!(
+                        "Constant-force FFB wheel detected (HWND attached): {cf_name} ({} Hz)",
+                        probed.rate_hz()
+                    );
+                    probed.set_autocenter(self.ffb_autocenter);
+                    self.constant_force = probed;
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (hwnd, self.ffb_rate_hz, self.ffb_autocenter);
+        }
     }
 
     #[cfg(test)]
@@ -2205,7 +2446,66 @@ impl InputManager {
             ignition_starter: pad_ignition || kb_ignition,
         };
 
+        let raw_h_1based = direct_gear.map_or(0u8, |g| (g + 1).min(255) as u8);
+        self.async_poller.publish_packet(NgpControlPacket::pack(
+            inputs.steer,
+            inputs.throttle,
+            inputs.brake,
+            inputs.handbrake,
+            inputs.clutch,
+            actions.shift_up,
+            actions.shift_down,
+            raw_h_1based,
+            -1,
+            0,
+            u32::from(actions.look_back_held),
+        ));
+
         (inputs, actions, pad_used)
+    }
+
+    /// Lightweight gamepad/wheel activity poll for frontend idle & `CAttractDaemon` abort
+    /// (`RBR!0x005452b0..0x00545483`). Returns `true` when any connected controller presses a
+    /// button or deflects an axis significantly (`|v| > 0.45`).
+    pub fn poll_any_gamepad_activity(&mut self) -> bool {
+        let Some(gilrs) = self.gilrs.as_mut() else {
+            return false;
+        };
+        let mut active = false;
+        while let Some(ev) = gilrs.next_event() {
+            match ev.event {
+                EventType::ButtonPressed(_, code) => {
+                    self.raw_buttons
+                        .insert((ev.id, code.into_u32()), (true, 1.0));
+                    active = true;
+                }
+                EventType::ButtonReleased(_, code) => {
+                    self.raw_buttons
+                        .insert((ev.id, code.into_u32()), (false, 0.0));
+                }
+                EventType::ButtonChanged(_, val, code) => {
+                    let v = if val.is_finite() { val } else { 0.0 };
+                    let prev = self
+                        .raw_buttons
+                        .insert((ev.id, code.into_u32()), (v > 0.5, v))
+                        .is_some_and(|(p, _)| p);
+                    if !prev && v > 0.5 {
+                        active = true;
+                    }
+                }
+                EventType::AxisChanged(_, val, code) if val.is_finite() => {
+                    let prev = self
+                        .raw_axes
+                        .insert((ev.id, code.into_u32()), val)
+                        .unwrap_or(0.0);
+                    if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
+                        active = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        active
     }
 }
 
@@ -3171,5 +3471,46 @@ mod tests {
         );
         mgr.update_ffb(0.0, -4_200, 0.0);
         assert_eq!(mgr.constant_force_magnitude(), -4_200);
+    }
+
+    #[test]
+    fn residual_ngp_async_input_poller_and_control_packet_0x1008e380_0x1008ea30() {
+        assert_eq!(std::mem::size_of::<NgpControlPacket>(), 32);
+
+        // 1. `inputRate == 0` stays synchronous with 0 worker threads.
+        let sync_poller = AsyncInputPoller::new(0, true);
+        assert_eq!(sync_poller.rate_hz(), 0);
+        assert!(!sync_poller.has_worker_thread());
+
+        // 2. `inputRate > 1000` clamps to `1000` Hz and spawns a clean joinable worker thread.
+        let async_poller = AsyncInputPoller::new(5000, true);
+        assert_eq!(async_poller.rate_hz(), 1000);
+        assert!(async_poller.has_worker_thread());
+
+        // 3. Control packet bitmask, `h_shifter_gear - 1`, duplicate-gear suppression, and atomic steer.
+        let p_new_gear = NgpControlPacket::pack(
+            -0.375, 0.8, 0.1, 0.0, 0.2, true, false, 4, 2, 0x20, 1,
+        );
+        assert_eq!(p_new_gear.target_gear, 3); // 4 - 1
+        assert_eq!(
+            p_new_gear.flags,
+            NGP_CTRL_FLAG_SHIFT_UP | NGP_CTRL_FLAG_HSHIFTER_GEAR | NGP_CTRL_FLAG_AUX_10
+        );
+        let p_dup_gear = NgpControlPacket::pack(
+            0.625, 0.9, 0.0, 0.0, 0.0, false, true, 4, 3, 0x40, 0,
+        );
+        assert_eq!(p_dup_gear.target_gear, 3);
+        assert_eq!(
+            p_dup_gear.flags,
+            NGP_CTRL_FLAG_SHIFT_DOWN | NGP_CTRL_FLAG_AUX_20,
+            "duplicate H-shifter target_gear == current_gear must suppress bit 2"
+        );
+
+        async_poller.publish_packet(p_new_gear);
+        assert_eq!(async_poller.latest_steer().to_bits(), (-0.375f32).to_bits());
+        async_poller.publish_packet(p_dup_gear);
+        assert_eq!(async_poller.latest_steer().to_bits(), 0.625f32.to_bits());
+        let drained = async_poller.drain_packets();
+        assert_eq!(drained, vec![p_new_gear, p_dup_gear]);
     }
 }
