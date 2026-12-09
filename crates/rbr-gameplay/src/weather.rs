@@ -338,6 +338,321 @@ impl DynamicWeatherDaemon {
     }
 }
 
+/// Retail weather trend enum for Career Season rally weather generation (`RBR!0x005ce8c0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005ce8c0, rbr_sse_non4gb:0x005ce910, rbr_sse_non4gb:0x005ce970, rbr_sse_non4gb:0x005ce990
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeasonWeatherTrend {
+    /// `0` (`[0..20)`): `30%` chance of `±1`, else `0`.
+    Stable = 0,
+    /// `1` (`[20..30)`): `50%` chance of `±2`, `50%` chance of `±1`.
+    Volatile = 1,
+    /// `2` (`[30..65)`): `70%` chance of `-1`, else `0`.
+    Clearing = 2,
+    /// `3` (`[65..100)`): `70%` chance of `+1`, else `0`.
+    Worsening = 3,
+}
+
+/// Retail `RBR!0x005b55b0`: returns `true` for fog weather types (`8` or `9`).
+///
+/// Provenance: rbr_sse_non4gb:0x005b55b0
+#[must_use]
+pub const fn is_fog_weather_type(weather: u8) -> bool {
+    matches!(weather, 8 | 9)
+}
+
+/// Retail `RBR!0x005b5610`: filters `RETAIL_WEATHER_TABLE` (`0x007d34c8`, 319 rows) for all
+/// non-fog (`weather != 8 && weather != 9`) rows matching `stage_id`.
+///
+/// Provenance: rbr_sse_non4gb:0x005b5610
+#[must_use]
+pub fn filter_non_fog_weather_rows(stage_id: u16) -> Vec<WeatherPresetRow> {
+    (0..RETAIL_WEATHER_TABLE.len())
+        .filter_map(|i| retail_weather_row(i as u16))
+        .filter(|r| u16::from(r.track_id) == stage_id && !is_fog_weather_type(r.weather))
+        .collect()
+}
+
+/// Retail `RBR!0x005b55d0`: finds the first overcast/dry fallback row (`weather ∈ {2, 5}`) for
+/// `stage_id` when rolled precipitation fails to materialize.
+///
+/// Provenance: rbr_sse_non4gb:0x005b55d0
+#[must_use]
+pub fn find_overcast_dry_row_for_stage(stage_id: u16) -> Option<WeatherPresetRow> {
+    (0..RETAIL_WEATHER_TABLE.len())
+        .filter_map(|i| retail_weather_row(i as u16))
+        .find(|r| u16::from(r.track_id) == stage_id && matches!(r.weather, 2 | 5))
+}
+
+/// Retail `RBR!0x005ce910` (jtab `0x005ce940`): weather trend transition probability percentage
+/// (`[0->30, 1->100, 2->70, 3->70]`).
+///
+/// Provenance: rbr_sse_non4gb:0x005ce910
+#[must_use]
+pub const fn season_weather_trend_prob(trend: SeasonWeatherTrend) -> u32 {
+    match trend {
+        SeasonWeatherTrend::Stable => 30,
+        SeasonWeatherTrend::Volatile => 100,
+        SeasonWeatherTrend::Clearing => 70,
+        SeasonWeatherTrend::Worsening => 70,
+    }
+}
+
+#[inline]
+fn season_weather_rand(seed: &mut u32) -> u32 {
+    *seed = seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+    (*seed >> 16) & 0x7fff
+}
+
+/// Retail `RBR!0x005ce8c0`: rolls a weighted rally weather trend over `[20, 10, 35, 35]`.
+///
+/// Provenance: rbr_sse_non4gb:0x005ce8c0
+#[must_use]
+pub fn roll_season_weather_trend(seed: &mut u32) -> SeasonWeatherTrend {
+    match season_weather_rand(seed) % 100 {
+        0..=19 => SeasonWeatherTrend::Stable,
+        20..=29 => SeasonWeatherTrend::Volatile,
+        30..=64 => SeasonWeatherTrend::Clearing,
+        _ => SeasonWeatherTrend::Worsening,
+    }
+}
+
+/// Retail `RBR!0x005ce970`: coin-flip step sign `(rand() % 100 >= 50) ? +1 : -1`.
+///
+/// Provenance: rbr_sse_non4gb:0x005ce970
+#[must_use]
+pub fn season_weather_step_sign(seed: &mut u32) -> i32 {
+    if season_weather_rand(seed) % 100 >= 50 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Retail `RBR!0x005ce990`: steps the weather row index by `delta ∈ {-2..=+2}` according to `trend`.
+///
+/// Provenance: rbr_sse_non4gb:0x005ce990, rbr_sse_non4gb:0x005ce910, rbr_sse_non4gb:0x005ce970
+#[must_use]
+pub fn step_season_weather_index(trend: SeasonWeatherTrend, seed: &mut u32) -> i32 {
+    let prob = season_weather_trend_prob(trend);
+    match trend {
+        SeasonWeatherTrend::Stable => {
+            if season_weather_rand(seed) % 100 < prob {
+                season_weather_step_sign(seed)
+            } else {
+                0
+            }
+        }
+        SeasonWeatherTrend::Volatile => {
+            let sign = season_weather_step_sign(seed);
+            if season_weather_rand(seed) % 100 < 50 {
+                sign * 2
+            } else {
+                sign
+            }
+        }
+        SeasonWeatherTrend::Clearing => {
+            if season_weather_rand(seed) % 100 < prob {
+                -1
+            } else {
+                0
+            }
+        }
+        SeasonWeatherTrend::Worsening => {
+            if season_weather_rand(seed) % 100 < prob {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// One generated shakedown or special-stage weather slot in a Career Season rally
+/// (`RBR!0x005cea80..0x005cf117`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeasonStageWeather {
+    pub row: Option<WeatherPresetRow>,
+    /// Precipitation intensity in `[0.0, 100.0]` (`50.0` light, `100.0` heavy, `0.0` dry/fog).
+    pub precip_intensity: f32,
+    /// Forecast precipitation chance percentage in `[0.0, 100.0]` (used for rally forecast UI).
+    pub precip_chance: f32,
+    /// Stage air temperature in Celsius (`base_temp ± 5.0 °C`).
+    pub temperature_c: f32,
+}
+
+impl SeasonStageWeather {
+    /// Derives the `.mat` surface condition string (`"dry"`, `"damp"`, `"wet"`) from the selected
+    /// retail `WeatherPresetRow::surface_cond`.
+    #[must_use]
+    pub const fn condition_str(&self) -> &'static str {
+        match self.row {
+            Some(r) => match r.surface_cond {
+                0 => "dry",
+                1 => "damp",
+                _ => "wet",
+            },
+            None => "dry",
+        }
+    }
+}
+
+/// Complete Career Season rally weather & forecast plan generated by `RBR!0x005cea80..0x005cf117`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeasonWeatherPlan {
+    pub trend: SeasonWeatherTrend,
+    pub shakedown: SeasonStageWeather,
+    pub stages: Vec<SeasonStageWeather>,
+}
+
+/// Retail Career Season rally weather & look-ahead forecast generator (`RBR!0x005cea80..0x005cf117`,
+/// calling `0x005b5610`, `0x005ce8c0`, `0x005ce990`, `0x005ce910`, `0x005ce970`, `0x005b55b0`,
+/// `0x005b55d0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005cea80, rbr_sse_non4gb:0x005b5610, rbr_sse_non4gb:0x005ce8c0, rbr_sse_non4gb:0x005ce990, rbr_sse_non4gb:0x005ce910, rbr_sse_non4gb:0x005ce970, rbr_sse_non4gb:0x005b55b0, rbr_sse_non4gb:0x005b55d0
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn generate_rally_season_weather(
+    rally_id: u8,
+    shakedown_stage_id: u16,
+    stage_ids: &[u16],
+    rain_chance: f32,
+    max_rain: f32,
+    base_temp_c: f32,
+    fog_chance: f32,
+    seed: u32,
+) -> SeasonWeatherPlan {
+    let mut rng = if seed == 0 { 0x1234_5678 } else { seed };
+    let trend = roll_season_weather_trend(&mut rng);
+    let rain_chance = rain_chance.clamp(0.0, 100.0);
+    let max_rain = if max_rain > 0.0 {
+        max_rain.clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let fog_chance = fog_chance.clamp(0.0, 100.0);
+
+    // 1. Shakedown seed (`0x005ceb57..0x005cec3e`).
+    let shake_rows = filter_non_fog_weather_rows(shakedown_stage_id);
+    let mut cur_idx: i32 = 0;
+    let shakedown = if !shake_rows.is_empty() {
+        let mut idx = (season_weather_rand(&mut rng) as usize) % shake_rows.len();
+        if rain_chance >= 50.0 {
+            idx = (idx + 1).min(shake_rows.len() - 1);
+        }
+        cur_idx = idx as i32;
+        SeasonStageWeather {
+            row: Some(shake_rows[idx]),
+            precip_intensity: 0.0,
+            precip_chance: 0.0,
+            temperature_c: 20.0,
+        }
+    } else {
+        SeasonStageWeather {
+            row: None,
+            precip_intensity: 0.0,
+            precip_chance: 0.0,
+            temperature_c: 20.0,
+        }
+    };
+
+    // 2. Per-stage weather generation (`0x005cec60..0x005cf072`).
+    let mut stages = Vec::with_capacity(stage_ids.len());
+    let mut prev_is_fog = false;
+    for (stage_idx, &stage_id) in stage_ids.iter().enumerate() {
+        let rows = filter_non_fog_weather_rows(stage_id);
+        let temp_c = base_temp_c + ((season_weather_rand(&mut rng) % 100) as f32 - 50.0) * 0.1;
+        if rows.is_empty() {
+            stages.push(SeasonStageWeather {
+                row: None,
+                precip_intensity: 0.0,
+                precip_chance: 0.0,
+                temperature_c: temp_c,
+            });
+            prev_is_fog = false;
+            continue;
+        }
+        let step = step_season_weather_index(trend, &mut rng);
+        cur_idx = (cur_idx + step).clamp(0, (rows.len() - 1) as i32);
+        let mut row = rows[cur_idx as usize];
+        let (precip_chance, mut precip_intensity) = if matches!(row.weather, 3 | 4 | 6 | 7) {
+            let base_p = if (season_weather_rand(&mut rng) % 100) as f32 <= rain_chance {
+                rain_chance.min(max_rain)
+            } else {
+                0.0
+            };
+            let heavy = matches!(row.weather, 4 | 7);
+            let thresh = if heavy {
+                (rain_chance * 2.0).min(100.0)
+            } else {
+                rain_chance.min(100.0)
+            };
+            let mut intensity = if heavy {
+                100.0f32.min(max_rain.max(base_p))
+            } else {
+                50.0f32.min(max_rain.max(base_p))
+            };
+            let roll = ((season_weather_rand(&mut rng) % 1000) as f32 * 0.1).min(100.0);
+            if roll > thresh {
+                if let Some(fb) = find_overcast_dry_row_for_stage(stage_id) {
+                    row = fb;
+                }
+                intensity = 0.0;
+            }
+            (thresh, intensity)
+        } else {
+            (0.0, 0.0)
+        };
+
+        // Morning/Evening fog override (`stage_idx > 0 && sky ∈ {0, 2}`).
+        let mut is_fog = is_fog_weather_type(row.weather);
+        if stage_idx > 0 && matches!(row.sky, 0 | 2) && fog_chance > 0.0 {
+            let eff_fog = fog_chance * if prev_is_fog { 0.5 } else { 1.0 };
+            let fog_roll = (season_weather_rand(&mut rng) % 100) as f32;
+            if fog_roll < eff_fog {
+                let fog_rows: Vec<WeatherPresetRow> = (0..RETAIL_WEATHER_TABLE.len())
+                    .filter_map(|i| retail_weather_row(i as u16))
+                    .filter(|r| u16::from(r.track_id) == stage_id && is_fog_weather_type(r.weather))
+                    .collect();
+                if !fog_rows.is_empty() {
+                    let pick = if eff_fog * 0.5 > fog_roll && fog_rows.len() > 1 {
+                        1
+                    } else {
+                        0
+                    };
+                    row = fog_rows[pick];
+                    precip_intensity = 0.0;
+                    is_fog = true;
+                }
+            }
+        }
+        prev_is_fog = is_fog;
+
+        stages.push(SeasonStageWeather {
+            row: Some(row),
+            precip_intensity,
+            precip_chance,
+            temperature_c: temp_c,
+        });
+    }
+
+    // 3. Look-ahead rain forecast (`0x005cf073..0x005cf10d`).
+    for i in 0..stages.len().saturating_sub(1) {
+        if stages[i + 1].precip_intensity > 0.0 {
+            stages[i].precip_chance = (stages[i].precip_chance + rain_chance * 0.5).min(90.0);
+        }
+        if stages[i].precip_chance == 0.0 && rally_id != 3 {
+            stages[i].precip_chance = ((season_weather_rand(&mut rng) % 10) + 1) as f32;
+        }
+    }
+
+    SeasonWeatherPlan {
+        trend,
+        shakedown,
+        stages,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +744,60 @@ mod tests {
             .expect("random row");
         assert!(matches!(drift.surface_age, 1 | 2));
         assert_eq!(drift.precip_rate, 0.0);
+    }
+
+    #[test]
+    fn residual_season_weather_progression_and_lookahead_forecast_0x005cea80() {
+        // 1. `0x005b5610` excludes fog weather types 8 & 9.
+        let rows_20 = filter_non_fog_weather_rows(20);
+        assert!(!rows_20.is_empty());
+        assert!(rows_20.iter().all(|r| r.track_id == 20 && r.weather != 8 && r.weather != 9));
+
+        // 2. `0x005ce8c0` trend distribution & `0x005ce990` exact step bounds `[-2..=2]`.
+        let mut seed = 1u32;
+        let mut counts = [0u32; 4];
+        for _ in 0..400 {
+            counts[roll_season_weather_trend(&mut seed) as usize] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 0), "all 4 weather trends must occur: {counts:?}");
+        for trend in [
+            SeasonWeatherTrend::Stable,
+            SeasonWeatherTrend::Volatile,
+            SeasonWeatherTrend::Clearing,
+            SeasonWeatherTrend::Worsening,
+        ] {
+            for _ in 0..64 {
+                let d = step_season_weather_index(trend, &mut seed);
+                match trend {
+                    SeasonWeatherTrend::Stable => assert!((-1..=1).contains(&d)),
+                    SeasonWeatherTrend::Volatile => assert!(matches!(d, -2 | -1 | 1 | 2)),
+                    SeasonWeatherTrend::Clearing => assert!(d == -1 || d == 0),
+                    SeasonWeatherTrend::Worsening => assert!(d == 0 || d == 1),
+                }
+            }
+        }
+
+        // 3. `0x005cea80` full 6-stage generation + Australia (`rally_id == 3`) zero-floor exemption
+        //    vs non-Australia 1..=10% minimum look-ahead forecast.
+        let stage_ids = [31u16, 32, 33, 34, 35, 36];
+        let aus = generate_rally_season_weather(3, 31, &stage_ids, 0.0, 0.0, 28.0, 0.0, 77);
+        assert_eq!(aus.stages.len(), 6);
+        assert!(aus.stages[..5].iter().all(|s| s.precip_chance == 0.0));
+
+        let gbr = generate_rally_season_weather(2, 20, &[20, 21, 22, 23, 24, 25], 0.0, 0.0, 12.0, 0.0, 77);
+        assert!(
+            gbr.stages[..5]
+                .iter()
+                .all(|s| (1.0..=10.0).contains(&s.precip_chance)),
+            "non-Australia zero-rain stages must get 1..=10% lookahead floor"
+        );
+
+        // 4. High rain_chance produces valid precip_chance <= 90.0 on lookahead & finite temperatures.
+        let wet = generate_rally_season_weather(2, 20, &[20, 21, 22, 23, 24, 25], 80.0, 100.0, 10.0, 20.0, 99);
+        for s in &wet.stages {
+            assert!(s.row.is_some());
+            assert!((5.0..=15.0).contains(&s.temperature_c));
+            assert!((0.0..=100.0).contains(&s.precip_intensity));
+        }
     }
 }

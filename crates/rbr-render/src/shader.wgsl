@@ -65,6 +65,9 @@ struct FrameUniform {
     // RSF RBRHUD CarGlassInternal.pso (`RBRHUD.dll!0x10362c6f`):
     // x: opacity (0..1), y: transparency_threshold (0..1), z: transparent_regions_only (0/1), w: is_internal_cam (0/1)
     windscreen_params: vec4<f32>,
+    // Retail `CHH_CarObject::PushShadowSample` + `CHH_ShaderCarPaint::UploadConstants` (`HedgeHog3D.dll!0x10001510`, `0x1007b930`):
+    // x: conditioned car ground shadow factor `s` (0..1, 1.0 sunlit), yzw: reserved.
+    car_shadow_params: vec4<f32>,
 };
 
 struct ShadowCascadeUniform {
@@ -833,12 +836,14 @@ fn shade_surface(
         let mat_ka = select(1.0, max(draw.spec_color.r, 0.0), has_mat_scales);
         let mat_kd = select(1.0, max(draw.spec_color.g, 0.0), has_mat_scales);
         let mat_kf = select(1.0, max(draw.spec_color.b, 0.0), has_mat_scales);
-        // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x1007ba92..0x1007bc34`):
-        // `c80.x = Ka * max(sun_vis, 0.7) * Car_Ambient_Lighting`,
-        // `c80.y = Kd * Car_Diffuse_Lighting * Car_Ambient_Lighting * sun_vis`,
-        // `c79.x = CookTorranceKs * sun_vis^2`.
+        // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x10001510`, `0x1007b930`, `0x1007ba92..0x1007bc34`):
+        // `c80.x = Ka * max(s, 0.7) * Car_Ambient_Lighting`,
+        // `c80.y = Kd * Car_Diffuse_Lighting * Car_Ambient_Lighting * s`,
+        // `c79.x = CookTorranceKs * s^2`.
+        let car_shadow_s = clamp(frame.car_shadow_params.x, 0.0, 1.0);
         let car_sun_vis = clamp(1.0 - frame.fog_params.z * 0.75, 0.0, 1.0)
-            * (1.0 - smoothstep(0.15, 0.70, night));
+            * (1.0 - smoothstep(0.15, 0.70, night))
+            * car_shadow_s;
         let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2))
             * (frame.ambient_color.w * mat_ka * max(car_sun_vis, 0.7));
         let sky_tint = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.30);
@@ -897,24 +902,36 @@ fn shade_surface(
             let base_gloss = max(draw.extra.y, 12.0);
             let ct_b = select(1.3, max(draw.uv_scroll_spec.z, 0.0), has_ct_authored);
             let ct_m = select(35.0, max(draw.uv_scroll_spec.w, 0.0), draw.uv_scroll_spec.w >= 0.0);
-            // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x1007b55d`, `0x1007b792..0x1007b7ce`,
-            // `D4-1` & `D4-6`): `CookTorranceM` is Beckmann roughness `m` (`inv_m2 = 1 / m^2` when
-            // `m > 0`, `1.0` when `m == 0`; smaller `m` = exponentially tighter highlight via exact
-            // Beckmann-to-Blinn-Phong equivalence `alpha_p = 2/m^2 - 2`, while default `m > 1.0`
-            // inherits semantic `base_gloss`). `CookTorranceB == 0` or `CookTorranceKs == 0`
-            // cleanly zeroes specular without artificial floors.
-            let inv_m2 = select(1.0, 1.0 / (ct_m * ct_m), ct_m > 1e-4);
-            let m_shininess = select(
-                clamp(2.0 * inv_m2 - 2.0, 4.0, 256.0),
-                base_gloss,
+            // Retail `CarPaint1.vso` / `CarGlass.vso` & `CHH_ShaderCarPaint::UploadConstants`
+            // (`HedgeHog3D.dll!0x1007b792..0x1007b930`):
+            // Exact Cook-Torrance microfacet specular using D3D base-2 `exp2`, `1/(N·H)^5`,
+            // geometric attenuation `G` (`g_scale = 2.0` paint / `1.0` glass), and `1/(N·L * N·V)`.
+            let eff_m = select(
+                max(ct_m, 0.04),
+                clamp(sqrt(2.0 / (base_gloss + 2.0)), 0.08, 0.75),
                 ct_m > 1.0,
             );
-            let shininess = m_shininess * (1.0 + wetness * 0.40);
-            let ct_b_scale = clamp(ct_b / 1.3, 0.0, 3.0);
+            let wet_m = max(eff_m * (1.0 - wetness * 0.18), 0.04);
+            let inv_m2 = select(1.0, 1.0 / (wet_m * wet_m), ct_m > 1e-4 || ct_m > 1.0);
+            let ndoth_raw = dot(n_geom, h);
+            let ndotv_raw = dot(n_geom, v);
+            let ndotl_raw = dot(n_geom, sun_l);
+            let vdoth_raw = dot(v, h);
+            let ndoth = max(ndoth_raw, 1e-4);
+            let ndotv = max(ndotv_raw, 1e-4);
+            let ndotl = max(ndotl_raw, 1e-4);
+            let vdoth = max(vdoth_raw, 1e-4);
+            let inv_nh2 = 1.0 / (ndoth * ndoth);
+            let nh5 = ndoth * ndoth * ndoth * ndoth * ndoth;
+            let ct_d = (ct_b / nh5) * exp2(max((1.0 - inv_nh2) * inv_m2, -40.0));
+            let g_scale = select(2.0, 1.0, shader_class == 3u);
+            let ct_g = min(1.0, min(g_scale * ndoth * ndotv / vdoth, g_scale * ndoth * ndotl / vdoth));
+            let ct_facing = select(0.0, 1.0, ndotl_raw > 0.0 && ndotv_raw > 0.0 && ndoth_raw > 0.0);
             let spec_sun = max(car_sun_vis * car_sun_vis, 0.04);
-            let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess)
-                * shadow_vis * spec_sun * ct_b_scale * day_scale;
-            let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
+            // Scale normalized to match D3D9 vertex-clamped brightness without grazing fireflies.
+            let spec_pow = clamp((ct_d * ct_g / (ndotl * ndotv)) * 0.08, 0.0, 6.0)
+                * ct_facing * shadow_vis * spec_sun * day_scale;
+            let ndv = clamp(ndotv_raw, 0.0, 1.0);
             let fmin = draw.car_shader_params.x;
             let fmax = draw.car_shader_params.y;
             let fpow = max(draw.car_shader_params.z, 0.5);

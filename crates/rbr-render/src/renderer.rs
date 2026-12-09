@@ -171,6 +171,125 @@ struct FrameUniform {
     retail_fog_color: [f32; 4],
     retail_fog_params: [f32; 4],
     windscreen_params: [f32; 4],
+    car_shadow_params: [f32; 4],
+}
+
+/// Retail 5-sample moving-average car ground-shadow ring buffer
+/// (`HedgeHog3D.dll!0x10001510`, `CHH_CarObject::PushShadowSample`).
+///
+/// Provenance: hedgehog3d_dll:0x10001510
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarShadowRingBuffer {
+    ring: [f32; 5],
+    cursor: usize,
+    shadow_factor: f32,
+}
+
+impl Default for CarShadowRingBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CarShadowRingBuffer {
+    /// Creates a sunlit (`1.0`) 5-sample shadow ring buffer (`HedgeHog3D.dll!0x10001510`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            ring: [1.0; 5],
+            cursor: 0,
+            shadow_factor: 1.0,
+        }
+    }
+
+    /// Primes all 5 slots with `sample` (`HedgeHog3D.dll!0x100692dd..0x100693b8`).
+    pub fn prime(&mut self, sample: f32) {
+        let s = if sample.is_finite() { sample } else { 1.0 };
+        for _ in 0..5 {
+            self.push(s);
+        }
+    }
+
+    /// Pushes one ground-shadow luminance sample (`[sig+0x50]`) into the 5-slot ring and
+    /// updates `shadow_factor = ((avg - 0.5) * 2.0).clamp(0.0, 1.0)` (`HedgeHog3D.dll!0x10001510`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x10001510
+    pub fn push(&mut self, sample: f32) -> f32 {
+        let s = if sample.is_finite() { sample } else { 1.0 };
+        self.ring[self.cursor] = s;
+        self.cursor = (self.cursor + 1) % 5;
+        let avg = (self.ring[0] + self.ring[1] + self.ring[2] + self.ring[3] + self.ring[4]) * 0.2;
+        self.shadow_factor = ((avg - 0.5) * 2.0).clamp(0.0, 1.0);
+        self.shadow_factor
+    }
+
+    /// Current smoothed car shadow factor in `[0.0, 1.0]` (`[car+0xb4]`).
+    #[must_use]
+    pub const fn shadow_factor(&self) -> f32 {
+        self.shadow_factor
+    }
+}
+
+/// Retail `CHH_ShaderCarPaint::UploadConstants` (`HedgeHog3D.dll!0x1007b930` `0x1007b940..0x1007b9a8`)
+/// shadow factor conditioning rule: when `s < 0.95 && track_car_diffuse_lighting > 1.0`, attenuates
+/// `s /= track_car_diffuse_lighting`; replaces `NaN` with `1.0`.
+///
+/// Provenance: hedgehog3d_dll:0x1007b930
+#[must_use]
+pub fn condition_car_shadow_factor(shadow_factor: f32, track_car_diffuse_lighting: f32) -> f32 {
+    if !shadow_factor.is_finite() {
+        return 1.0;
+    }
+    let mut s = shadow_factor;
+    if s < 0.95 && track_car_diffuse_lighting.is_finite() && track_car_diffuse_lighting > 1.0 {
+        s /= track_car_diffuse_lighting;
+    }
+    if s.is_nan() {
+        1.0
+    } else {
+        s.clamp(0.0, 1.0)
+    }
+}
+
+/// CPU reference evaluator for exact `CarPaint1.vso` / `CarGlass.vso` Cook-Torrance microfacet
+/// specular (`HedgeHog3D.dll!0x1007b930`):
+/// `D = (ct_b / nh^5) * exp2((1 - 1/nh^2) * inv_m2)`,
+/// `G = min(1, min(g_scale * nh * nv / vh, g_scale * nh * nl / vh))` (`g_scale = 2.0` paint, `1.0` glass),
+/// returning `(D * G / (nl * nv)) * (ct_ks * s * s)`.
+///
+/// Provenance: hedgehog3d_dll:0x1007b930
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn eval_retail_cook_torrance_specular(
+    ndoth: f32,
+    ndotv: f32,
+    ndotl: f32,
+    vdoth: f32,
+    ct_b: f32,
+    ct_m: f32,
+    ct_ks: f32,
+    shadow_s: f32,
+    is_car_glass: bool,
+) -> f32 {
+    if ndoth <= 0.0 || ndotv <= 0.0 || ndotl <= 0.0 || vdoth <= 0.0 {
+        return 0.0;
+    }
+    let nh = ndoth.max(1e-4);
+    let nv = ndotv.max(1e-4);
+    let nl = ndotl.max(1e-4);
+    let vh = vdoth.max(1e-4);
+    let inv_m2 = if ct_m != 0.0 {
+        1.0 / (ct_m * ct_m)
+    } else {
+        1.0
+    };
+    let inv_nh2 = 1.0 / (nh * nh);
+    let d = (ct_b / nh.powi(5)) * ((1.0 - inv_nh2) * inv_m2).exp2();
+    let g_scale = if is_car_glass { 1.0 } else { 2.0 };
+    let g = 1.0f32
+        .min(g_scale * nh * nv / vh)
+        .min(g_scale * nh * nl / vh);
+    (d * g / (nl * nv)) * (ct_ks * shadow_s * shadow_s)
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -543,6 +662,8 @@ pub struct Renderer {
     shadow_mode: ShadowMode,
     render_quality_config: RenderQualityConfig,
     windscreen_params_override: Option<WindscreenShaderParams>,
+    /// Retail 5-sample car ground-shadow moving average (`HedgeHog3D.dll!0x10001510`).
+    car_shadow_ring: CarShadowRingBuffer,
     frustum_culling_enabled: bool,
     lod_culling_enabled: bool,
     high_quality_env_cubemap: bool,
@@ -1719,6 +1840,7 @@ impl Renderer {
             shadow_mode: scene.shadow_mode,
             render_quality_config: RenderQualityConfig::default(),
             windscreen_params_override: None,
+            car_shadow_ring: CarShadowRingBuffer::new(),
             frustum_culling_enabled: true,
             lod_culling_enabled: true,
             high_quality_env_cubemap: config.high_quality_env_cubemap,
@@ -3244,6 +3366,25 @@ impl Renderer {
         self.windscreen_params_override
     }
 
+    /// Primes the 5-sample car ground-shadow ring buffer at stage load (`HedgeHog3D.dll!0x10001510`).
+    pub fn prime_car_shadow_sample(&mut self, sample: f32) {
+        self.car_shadow_ring.prime(sample);
+    }
+
+    /// Pushes a live per-frame car ground-shadow luminance sample (`HedgeHog3D.dll!0x10001510`,
+    /// gated by `0.0 < height_above_ground < 5.0` per `0x10069538..0x1006955b`).
+    pub fn push_car_shadow_sample(&mut self, sample: f32, height_above_ground_m: f32) {
+        if height_above_ground_m > 0.0 && height_above_ground_m < 5.0 {
+            self.car_shadow_ring.push(sample);
+        }
+    }
+
+    /// Returns the current unconditioned 5-sample car ground-shadow factor (`0.0..=1.0`).
+    #[must_use]
+    pub const fn car_shadow_factor(&self) -> f32 {
+        self.car_shadow_ring.shadow_factor()
+    }
+
     /// Enables or disables the retail `Misc/PCFlares.ini` sun lens-flare chain & dazzle pass.
     pub fn set_sun_flares_enabled(&mut self, enabled: bool) {
         self.sun_flares_enabled = enabled;
@@ -4595,6 +4736,15 @@ impl Renderer {
                 ws.transparency_threshold,
                 if ws.transparent_regions_only { 1.0 } else { 0.0 },
                 if is_internal_cam { 1.0 } else { 0.0 },
+            ],
+            car_shadow_params: [
+                condition_car_shadow_factor(
+                    self.car_shadow_ring.shadow_factor(),
+                    atmo.car_diffuse_scale,
+                ),
+                0.0,
+                0.0,
+                0.0,
             ],
         };
         self.queue
@@ -8670,5 +8820,37 @@ mod tests {
         let (wo, ho, mo) = downsample_rgba8_box(&odd, 3, 1);
         assert_eq!((wo, ho), (1, 1));
         assert_eq!(mo.len(), 4);
+    }
+
+    #[test]
+    fn residual_car_shadow_ring_buffer_and_exact_cook_torrance_0x10001510_0x1007b930() {
+        // 1. 5-sample ring buffer (`HedgeHog3D.dll!0x10001510`).
+        let mut ring = CarShadowRingBuffer::new();
+        ring.prime(1.0);
+        assert!((ring.shadow_factor() - 1.0).abs() < 1e-6);
+        for _ in 0..3 {
+            ring.push(0.5);
+        }
+        // avg = (1+1+0.5+0.5+0.5)/5 = 0.7 -> (0.7 - 0.5) * 2 = 0.4.
+        assert!((ring.shadow_factor() - 0.4).abs() < 1e-5, "got {}", ring.shadow_factor());
+        for _ in 0..5 {
+            ring.push(0.4);
+        }
+        assert_eq!(ring.shadow_factor(), 0.0);
+
+        // 2. `0x1007b930` exact `0.95` threshold shadow-attenuation rule.
+        assert!((condition_car_shadow_factor(0.8, 1.5) - (0.8 / 1.5)).abs() < 1e-6);
+        assert!((condition_car_shadow_factor(0.96, 1.5) - 0.96).abs() < 1e-6);
+        assert!((condition_car_shadow_factor(0.8, 0.9) - 0.8).abs() < 1e-6);
+        assert_eq!(condition_car_shadow_factor(f32::NAN, 1.5), 1.0);
+
+        // 3. Exact `CarPaint1.vso` vs `CarGlass.vso` Cook-Torrance parity.
+        let paint = eval_retail_cook_torrance_specular(0.95, 0.30, 0.25, 0.90, 1.3, 0.35, 0.8, 0.75, false);
+        let glass = eval_retail_cook_torrance_specular(0.95, 0.30, 0.25, 0.90, 1.3, 0.35, 0.8, 0.75, true);
+        assert!(paint > 0.0 && paint.is_finite());
+        assert!(
+            (glass - paint * 0.5).abs() < 1e-5,
+            "grazing CarGlass.vso must be exact 0.5x CarPaint1.vso: paint={paint} glass={glass}"
+        );
     }
 }

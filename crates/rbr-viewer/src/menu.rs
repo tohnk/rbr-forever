@@ -712,6 +712,8 @@ pub struct LauncherMenu {
     pub season_tier: u8,
     pub active_campaign: Option<RallyCampaign>,
     pub active_hotseat: Option<HotseatSession>,
+    /// Interactive Hotseat 2–4 player setup draft (`RBR!0x0058e4d0/570/670/eed0`).
+    pub hotseat_draft: rbr_gameplay::HotseatSetupDraft,
     pub selected_service_item: usize,
 
     // [3] Rally School
@@ -1117,6 +1119,9 @@ impl LauncherMenu {
             season_tier: 1,
             active_campaign: None,
             active_hotseat: None,
+            hotseat_draft: rbr_gameplay::HotseatSetupDraft::new(
+                profiles.first().map_or("PLAYER 1", |p| p.name.as_str()),
+            ),
             selected_service_item: 0,
             school,
             selected_lesson: 0,
@@ -1281,6 +1286,7 @@ impl LauncherMenu {
             season_tier: 1,
             active_campaign: None,
             active_hotseat: None,
+            hotseat_draft: rbr_gameplay::HotseatSetupDraft::new("PLAYER 1"),
             selected_service_item: 0,
             school,
             selected_lesson: 0,
@@ -3382,11 +3388,36 @@ impl LauncherMenu {
                             self.active_tab = MenuTab::Rally;
                             self.selected_service_item = 0;
                         } else if camp.rally_finished {
+                            let player_rank = camp.player_position();
+                            let rally_idx = camp.rally_index;
+                            let is_final = rally_idx + 1 >= camp.total_rallies;
+                            let player_pts = camp
+                                .standings
+                                .iter()
+                                .find(|s| s.is_player)
+                                .map_or(0, |s| s.championship_points);
+                            let champ_rank = 1
+                                + camp
+                                    .standings
+                                    .iter()
+                                    .filter(|s| !s.is_player && s.championship_points > player_pts)
+                                    .count();
                             banner_note = Some(format!(
-                                "RALLY COMPLETE! P{} OVERALL - PRESS [ENTER]",
-                                camp.player_position()
+                                "RALLY COMPLETE! P{player_rank} OVERALL - PRESS [ENTER]"
                             ));
                             self.active_tab = MenuTab::Rally;
+                            // Retail `CProfile::UnlockRallyStages` (`0x00599bf0`) +
+                            // `CGameflow::CheckSeasonCarUnlocks` (`0x00566540` -> `0x0059a250`).
+                            if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
+                                let _ = prof.unlock_rally_stages(rally_idx as u8);
+                                let _ = prof.apply_season_car_unlocks(
+                                    player_pts,
+                                    player_rank,
+                                    is_final,
+                                    champ_rank,
+                                );
+                            }
+                            self.save_active_profile();
                         } else {
                             banner_note = Some(format!(
                                 "STAGE DONE (P{}) - PRESS [ENTER] FOR NEXT STAGE",
@@ -3449,6 +3480,16 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
+                                // Persist retail `CProfile::UnlockItem` (`RBR!0x0059a250`) into profile `unlocked_mask`.
+                                if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
+                                    if let Some(sid) = outcome.unlocked_stage_id {
+                                        let _ = prof.unlock_item(sid as usize);
+                                    }
+                                    if let Some(car_slot) = outcome.unlocked_car_slot {
+                                        let _ = prof.unlock_item(car_slot as usize);
+                                    }
+                                }
+                                self.save_active_profile();
                             }
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
@@ -3487,6 +3528,15 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
+                                if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
+                                    if let Some(sid) = outcome.unlocked_stage_id {
+                                        let _ = prof.unlock_item(sid as usize);
+                                    }
+                                    if let Some(car_slot) = outcome.unlocked_car_slot {
+                                        let _ = prof.unlock_item(car_slot as usize);
+                                    }
+                                }
+                                self.save_active_profile();
                             }
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
@@ -4102,19 +4152,23 @@ impl LauncherMenu {
                 if let Some(st) = self.current_stage().cloned() {
                     self.record_stage_sidecar_expectation(&st.spec);
                     let p1 = self.active_profile_name().to_string();
-                    let p2 = self
-                        .profiles
-                        .iter()
-                        .find(|p| p.name != p1)
-                        .map_or_else(|| "DRIVER 2".to_string(), |p| p.name.clone());
+                    self.hotseat_draft.set_player_name(0, &p1);
+                    if self.hotseat_draft.player_names[1] == "PLAYER 2"
+                        && let Some(p2) = self.profiles.iter().find(|p| p.name != p1)
+                    {
+                        self.hotseat_draft.set_player_name(1, &p2.name);
+                    }
+                    let count = self.hotseat_draft.player_count;
+                    let names = self.hotseat_draft.active_driver_names();
                     self.active_hotseat = Some(HotseatSession::new_hotseat(
                         st.spec,
                         st.display_name,
                         self.current_condition().to_string(),
-                        vec![p1, p2],
+                        names,
                     ));
-                    self.status_message =
-                        Some("2-PLAYER HOTSEAT READY - PRESS [ENTER] FOR DRIVER 1".to_string());
+                    self.status_message = Some(format!(
+                        "{count}-PLAYER HOTSEAT READY - PRESS [ENTER] FOR DRIVER 1"
+                    ));
                 }
             }
             KeyCode::KeyB if !campaign_visible => {

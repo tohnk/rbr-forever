@@ -91,8 +91,9 @@ pub use live_world::{
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
 pub use renderer::{
-    DriverAnimInput, RenderQualityConfig, Renderer, RendererConfig, RescueHeliPose,
-    adapter_supports_msaa_4x, sanitize_msaa_samples,
+    CarShadowRingBuffer, DriverAnimInput, RenderQualityConfig, Renderer, RendererConfig,
+    RescueHeliPose, adapter_supports_msaa_4x, condition_car_shadow_factor,
+    eval_retail_cook_torrance_specular, sanitize_msaa_samples,
 };
 pub use scene::{
     AnimatedCharacterInstance, ArticulatedWheelLink, Atmosphere, BRAKEDISC_SLOT_BASE,

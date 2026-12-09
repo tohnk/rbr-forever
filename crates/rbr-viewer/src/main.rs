@@ -804,6 +804,10 @@ struct DrivingRig<A = Option<AudioEngine>> {
     part2d_config: Part2DConfig,
     /// Whether the stage `.dls` contains a `"redbull_cam"` Rally School celebration event (`0x0047a7f0`).
     has_redbull_cam: bool,
+    /// Retail `CGhostCar` ping-pong live ghost double buffer (`RBR!0x004925f0`/`2b10`/`2ca0`).
+    live_ghost: rbr_formats::replay::LiveGhostDoubleBuffer,
+    /// Live `NMrReplay::CMrReplayManager` signal recorder (`RBR!0x00615fb0`/`e1b0`/`f4d0`).
+    mr_replay_recorder: rbr_formats::replay::MrReplayLiveRecorder,
 }
 
 type PreparedDrivingRig = DrivingRig<Option<DeferredStageAudioSpec>>;
@@ -930,6 +934,8 @@ impl<A> DrivingRig<A> {
             skidmark_table: self.skidmark_table,
             part2d_config: self.part2d_config,
             has_redbull_cam: self.has_redbull_cam,
+            live_ghost: self.live_ghost,
+            mr_replay_recorder: self.mr_replay_recorder,
         }
     }
 }
@@ -1541,6 +1547,8 @@ fn sync_stage_fx_resources_to_renderer<A>(renderer: &mut Renderer, rig: &Driving
     renderer.set_part2d_config(rig.part2d_config);
     renderer.set_skidmark_table(rig.skidmark_table.clone());
     renderer.set_dls_stage_emitters(rig.dls_emitters.clone());
+    // Prime 5-sample car ground-shadow ring buffer at stage load (`HedgeHog3D.dll!0x10001510`).
+    renderer.prime_car_shadow_sample(1.0);
 }
 
 /// Pure-Rust zero-dependency Windows 24-bit BGR BMP writer (`RBR!0x004bfea0` / `RBR!0x004bfcd0`).
@@ -2307,11 +2315,13 @@ fn build_driving_rig_prepared(
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
         (Arc::new(vfs), Arc::new(surfaces))
     };
-    let mut stage_collision = StageCollision::load_stage(
+    let ngp_disable_colx = load_ngp_ini_settings(&cli.game_root).ngp_disable_colx;
+    let mut stage_collision = StageCollision::load_stage_with_colx(
         &stage_base,
         &cli.condition,
         cli.wear.as_folder(),
         surfaces.as_ref().clone(),
+        ngp_disable_colx,
     )
     .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     if is_cancelled() {
@@ -2504,6 +2514,7 @@ fn build_driving_rig_prepared(
     let prev_gear_idx = sim.state.gear_idx;
     let prev_detached_panels = sim.state.damage.panel_detached;
     let saved_notes_fingerprint = session.pacenotes.notes_fingerprint();
+    let live_ghost_stage_id = session.stage_index.max(0) as u16;
 
     Ok((
         DrivingRig {
@@ -2585,6 +2596,17 @@ fn build_driving_rig_prepared(
             skidmark_table: b4_res.skidmark_table,
             part2d_config: b4_res.part2d_config,
             has_redbull_cam: b4_res.has_redbull_cam,
+            live_ghost: {
+                let mut g = rbr_formats::replay::LiveGhostDoubleBuffer::new();
+                g.begin_run(live_ghost_stage_id, 0);
+                g
+            },
+            mr_replay_recorder: {
+                let mut m = rbr_formats::replay::MrReplayLiveRecorder::new();
+                m.register_car(1, 0);
+                m.set_recording(true);
+                m
+            },
         },
         tyre_kind,
         ghost_car_spec,
@@ -2892,11 +2914,13 @@ fn resimulate_rpl_to_recording_with_vfs(
     };
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
     let rpl_condition = resolve_rpl_condition(cli, rpl);
-    let mut stage_collision = StageCollision::load_stage(
+    let ngp_disable_colx = load_ngp_ini_settings(&cli.game_root).ngp_disable_colx;
+    let mut stage_collision = StageCollision::load_stage_with_colx(
         &stage_base,
         rpl_condition,
         cli.wear.as_folder(),
         surfaces.as_ref().clone(),
+        ngp_disable_colx,
     )?;
     stage_collision.set_wet_weather_active(resolve_rpl_wet_water(cli, rpl));
     let dominant = stage_collision.dominant_surface();
@@ -3312,11 +3336,13 @@ fn build_replay_scene_from_recording_prepared(
         .unwrap_or_else(|| {
             SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default()
         });
-    let stage_collision = StageCollision::load_stage(
+    let ngp_disable_colx = load_ngp_ini_settings(&cli.game_root).ngp_disable_colx;
+    let stage_collision = StageCollision::load_stage_with_colx(
         &stage_base,
         effective_condition,
         effective_wear.as_folder(),
         surface_db.clone(),
+        ngp_disable_colx,
     )
     .ok();
     let dominant_surface = stage_collision
@@ -13660,8 +13686,16 @@ impl ViewerApp {
         if let Some(rig) = self.rig.as_mut() {
             rig.sim.reset(&rig.stage_collision);
             rig.session.reset();
+            // Retail `RBR!0x00567847..0x005678a0`: restore deterministic stage-start RNG seed on restart.
+            let restored_seed = rig.session.capture_or_restore_restart_rng_seed(true, 1);
+            rig.sim.state.damage.damage_rng_seed = restored_seed;
+            rig.sim.powertrain.lcg_seed = restored_seed;
             rig.weather_daemon = rig.initial_weather_daemon.clone();
             rig.recorder.reset();
+            rig.live_ghost.begin_run(rig.session.stage_index.max(0) as u16, 0);
+            rig.mr_replay_recorder = rbr_formats::replay::MrReplayLiveRecorder::new();
+            rig.mr_replay_recorder.register_car(1, 0);
+            rig.mr_replay_recorder.set_recording(true);
             rig.practice_rewind.clear();
             rig.practice_checkpoint = None;
             rig.telemetry_history.clear();
@@ -15125,6 +15159,28 @@ impl ViewerApp {
                 }
             }
             if !restarted_this_frame {
+                // Live `NMrReplay::CMrReplayManager` signal forwarders (`0x00615fb0`/`e1b0`/`f4d0`).
+                if rig.sim.state.gear_idx != rig.prev_gear_idx {
+                    let _ = rig.mr_replay_recorder.on_gear_change_signal(
+                        1,
+                        rbr_formats::replay::MrGearChangeEvent {
+                            tick: rig.sim.state.physics_steps,
+                            gear_state0: u32::from(rig.sim.state.gear_engaged),
+                            prev_gear: rig.prev_gear_idx as i32,
+                            shift_time_s: 0.08,
+                            next_gear: rig.sim.state.gear_idx as i32,
+                        },
+                    );
+                }
+                if rig.sim.state.last_impact_impulse_ns > 500.0 {
+                    let mut payload = [0u8; 80];
+                    payload[16..20]
+                        .copy_from_slice(&rig.sim.state.last_impact_impulse_ns.to_le_bytes());
+                    let _ = rig.mr_replay_recorder.on_car_damage_signal(payload);
+                }
+                rig.mr_replay_recorder
+                    .flush_tick(rig.sim.state.physics_steps, rig.session.race_time_s);
+
                 let pushed = rig
                     .telemetry_history
                     .sample_live(&rig.session, &rig.sim, &inputs, drive_dt);
@@ -15267,6 +15323,26 @@ impl ViewerApp {
                     );
                 }
                 let rec = rig.recorder.finish(res.raw_time_s, res.penalties_s);
+                // Commit live ping-pong ghost double buffer (`RBR!0x00492ca0`) & finalize NMrReplay trailer.
+                {
+                    let gho = rbr_formats::replay::GhoGhostFile::from_replay_recording(
+                        &rec,
+                        rig.session.stage_index.max(0) as u32,
+                        0,
+                    );
+                    let _ = rig.live_ghost.record_samples(&gho.samples);
+                    let is_dnf = res.retired_reason.is_some();
+                    if rig.live_ghost.commit_end_race(res.total_time_s, is_dnf)
+                        && let Some(best_gho) = rig.live_ghost.decode_active_ghost()
+                    {
+                        let best_rec =
+                            best_gho.to_replay_recording(&rig.stage_spec, &rig.car_sgc);
+                        if !best_rec.frames.is_empty() && rig.ghost.is_none() {
+                            rig.ghost = Some(ReplayPlayer::new(best_rec, false));
+                        }
+                    }
+                    let _ = rig.mr_replay_recorder.to_trailer();
+                }
                 let replay_sidecar = if self.menu.cockpit_config.generate_replay_metadata {
                     let fia_class = self
                         .menu
@@ -15667,6 +15743,20 @@ impl ViewerApp {
                     renderer.update_fence_cloth(drive_dt, Some(&car_collider), wind_r);
                 }
                 renderer.update_effects(&wheel_fx, drive_dt);
+                // Retail `CHH_World::OnCarState` (`HedgeHog3D.dll!0x10069538 -> 0x10001510`):
+                // push ground shadow luminance into the 5-sample ring when `0 < clearance < 5.0 m`.
+                {
+                    let car_p = rig.sim.state.cog_pos_phys;
+                    if let Some(gnd) = rig
+                        .stage_collision
+                        .ground_below(car_p.x, car_p.y, car_p.z + 1.0)
+                    {
+                        let clearance_m = car_p.z - gnd.position.z;
+                        let ground_vis = (1.0 - rig.weather_daemon.precip_intensity_01() * 0.35)
+                            .clamp(0.5, 1.0);
+                        renderer.push_car_shadow_sample(ground_vis, clearance_m);
+                    }
+                }
                 {
                     let cam_fwd = self.camera.forward();
                     let cam_fwd_xz = Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or(Vec3::Z);
@@ -33216,6 +33306,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 sector_par_s: [60.0; 3],
                 par_synthesized: false,
                 service_after_minutes: None,
+                weather_row: None,
+                precip_intensity: 0.0,
+                precip_chance: 0.0,
+                temperature_c: 18.0,
             },
             rbr_gameplay::RallyStageEntry {
                 stage_index: 1,
@@ -33230,6 +33324,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 sector_par_s: [60.0; 3],
                 par_synthesized: false,
                 service_after_minutes: Some(45),
+                weather_row: None,
+                precip_intensity: 0.0,
+                precip_chance: 0.0,
+                temperature_c: 18.0,
             },
             rbr_gameplay::RallyStageEntry {
                 stage_index: 2,
@@ -33244,6 +33342,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 sector_par_s: [60.0; 3],
                 par_synthesized: false,
                 service_after_minutes: None,
+                weather_row: None,
+                precip_intensity: 0.0,
+                precip_chance: 0.0,
+                temperature_c: 18.0,
             },
         ];
         menu.active_campaign = Some(camp);
