@@ -3524,7 +3524,7 @@ class RelocSeedGeneratorTests(unittest.TestCase):
         self.assertGreaterEqual(stats["skipped_eh_target"], 2)
         self.assertGreaterEqual(stats["skipped_ref_filter"], 4)
 
-    def test_curated_seed_loader_excludes_jtabs_and_keeps_funcs_and_callbacks(self) -> None:
+    def test_curated_seed_loader_excludes_jtabs_and_internal_keeps_funcs_and_callbacks(self) -> None:
         import generate_reloc_seeds
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -3533,8 +3533,10 @@ class RelocSeedGeneratorTests(unittest.TestCase):
                 "# comment\n"
                 "rbr_sse_non4gb 0x004ec660 func bundle1 # case 0\n"
                 "rbr_sse_non4gb 0x004ef898 jtab bundle1 # switch table\n"
+                "rbr_sse_non4gb 0x004ef450 internal bundle1 # internal loop head\n"
                 "rbr_sse_non4gb 0x006254f0 callback bundle3 # trail cb\n"
                 "ngp_dll 0x10008294 jtab bundle2 # jtab\n"
+                "ngp_dll 0x100395b0 internal post_b4 # internal loop\n"
                 "ngp_dll 0x1009e150 func bundle2 # proxy\n",
                 encoding="utf-8",
             )
