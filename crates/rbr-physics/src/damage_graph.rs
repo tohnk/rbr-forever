@@ -425,7 +425,7 @@ pub fn damage_lcg_unit(seed: &mut u32) -> f32 {
 /// Provenance: rbr_sse_non4gb:0x004ec560
 #[must_use]
 pub fn damage_lcg_jitter(seed: &mut u32) -> f32 {
-    0.899_999_98_f32 + 0.200_000_05_f32 * damage_lcg_unit(seed)
+    0.9_f32 + 0.200_000_05_f32 * damage_lcg_unit(seed)
 }
 
 /// Unscales a difficulty-scaled impulse back to raw N·s (`rbr_sse_non4gb:0x004ec630`), used by

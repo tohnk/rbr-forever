@@ -1273,7 +1273,7 @@ pub fn compute_gear_grind_pitch(diff_rpm: f32) -> f32 {
 /// Specific gas constant for dry air (`[0x438f8000] = 287.0 J/(kg·K)`).
 pub const GAS_R_AIR: f32 = 287.0;
 /// Retail intake & exhaust gas chamber volume (`0x3cf5c28f = 0.03 m³`, `0x0050c188`).
-pub const GAS_CHAMBER_VOLUME_M3: f32 = 0.029_999_999;
+pub const GAS_CHAMBER_VOLUME_M3: f32 = 0.03;
 /// Retail initial chamber pressure ratio (`0x3f8b5f46 = 1.08884501`, `NGP!0x1004b3f4`).
 pub const GAS_INIT_PRESSURE_MULT: f32 = 1.088_845;
 /// Polytropic approximation constant `A = 9/7` (`0x00740264 = 0x3fa49249`).
@@ -1281,7 +1281,7 @@ const GAS_POLY_A: f32 = 1.285_714_3;
 /// Polytropic approximation constant `B = 2/7` (`0x00740268 = 0x3e924925`).
 const GAS_POLY_B: f32 = 0.285_714_3;
 /// Minimum chamber mass/temp/pressure floor on depletion (`0x00795e8c = 1e-5`).
-const GAS_MIN_EPS: f32 = 9.999_999_8e-6;
+const GAS_MIN_EPS: f32 = 1e-5;
 /// Enthalpy proxy multiplier `h(T) = 100_000 * T` (`0x0073c9f4`, `0x0052e590`).
 const GAS_ENTHALPY_SCALE: f32 = 100_000.0;
 /// Retail turbocharger rotor angular velocity cap (`0x46a39fe7 = 20,943.9512 rad/s = 200,000 RPM`).
@@ -2998,7 +2998,7 @@ fn step_turbo_compressor(
     p_amb: f32,
     dt: f32,
 ) -> f32 {
-    const T_IN: f32 = 293.140_01;
+    const T_IN: f32 = 293.14;
     let pr_c = (state.intake_chamber.pressure / p_amb.max(1_000.0)).max(0.0);
     let (mdot_c, eff_c, surge) =
         eval_compressor_map(state.turbo_omega, pr_c, cfg.engine.turbo.compressor_coeff);

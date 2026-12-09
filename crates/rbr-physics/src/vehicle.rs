@@ -3840,12 +3840,12 @@ pub fn step_hinged_panel_1dof(
     if a_next < cfg.min_angle {
         a_next = cfg.min_angle;
         if w_next < 0.0 {
-            w_next = -cfg.restitution * w_next;
+            w_next *= -cfg.restitution;
         }
     } else if a_next > cfg.max_angle {
         a_next = cfg.max_angle;
         if w_next > 0.0 {
-            w_next = -cfg.restitution * w_next;
+            w_next *= -cfg.restitution;
         }
     }
     *angle = a_next;

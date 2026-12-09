@@ -3777,7 +3777,7 @@ fn parse_engine(
     let mut curve: Vec<(f32, f32)> = Vec::new();
     if let Some(peak_tq) = max_torque_ngp {
         let mut raw_ve_count = 0usize;
-        for i in 0..16 {
+        for (i, ve_slot) in volumetric_efficiency_lut.iter_mut().enumerate() {
             let rpm_key = format!("Tq_{i:02}_RPM_NGP");
             let tq_key = format!("Tq_{i:02}_NGP");
             if let (Some(r), Some(t)) = (
@@ -3790,7 +3790,7 @@ fn parse_engine(
                 } else {
                     (t / peak_tq.max(1.0)).clamp(0.0, 2.5)
                 };
-                volumetric_efficiency_lut[i] = (r_clamped * RAD_S_PER_RPM, norm_ve);
+                *ve_slot = (r_clamped * RAD_S_PER_RPM, norm_ve);
                 raw_ve_count += 1;
                 // `NGP.dll!0x1004afb2..0x1004afc0`: skip `i > 0 && Tq_i_NGP <= 0.0`.
                 if i > 0 && t <= 0.0 {

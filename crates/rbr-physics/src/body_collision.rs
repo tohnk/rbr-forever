@@ -329,7 +329,7 @@ pub const MAX_HULL_FACES: usize = 56;
 /// Retail `0x004f7140` runtime hull edge table cap (`0x54 = 84`).
 pub const MAX_HULL_EDGES: usize = 84;
 /// Retail `0x004fa572` coplanar edge pruning cosine threshold (`cos(10°) = cos(0.174532935 rad)`).
-pub const COPLANAR_EDGE_COS_THRESH: f32 = 0.984_807_75;
+pub const COPLANAR_EDGE_COS_THRESH: f32 = 0.984_807_7;
 /// Retail `0x00737b90` UV byte normalization reciprocal (`1.0 / 256.0`).
 pub const HULL_UV_INV_256: f32 = 1.0 / 256.0;
 /// Retail `0x00738294` interior damage raycast anchor `(0, 0, 0.35)` in `_VF` (`0x004e6000`).
