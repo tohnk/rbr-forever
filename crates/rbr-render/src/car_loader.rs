@@ -643,6 +643,108 @@ pub fn load_car_into_scene_with_cache(
         {
             return Err(RenderError::Cancelled);
         }
+        // Bundle 3 (`HedgeHog3D.dll!0x100201b0` + `RBR!0x005f6930` & `0x1000aab0` + `0x10074ad0`):
+        // extract `k_windscreen` geometric quad aspect and `pc_e_premove` Z-only cabin particle
+        // occlusion shell BEFORE `classify_car_mesh_scope` (keeping `classify_car_mesh_scope`
+        // returning `None` for both helper meshes).
+        if !opts.as_ghost && !opts.preview_only {
+            let low_helper = mesh.name.to_ascii_lowercase();
+            if low_helper == "k_windscreen" && mesh.positions.len() == 4 {
+                let node_m = Mat4::from_cols_array_2d(&mesh.node_matrix_col_major());
+                let corners: [Vec3; 4] = std::array::from_fn(|i| {
+                    node_m.transform_point3(Vec3::from(mesh.positions[i]))
+                });
+                if corners.iter().all(|c| c.is_finite()) {
+                    // Exact `RBR!0x005f6930` (`NParticleSystem2D::OnWindscreenData`) corner basis:
+                    // `p_br = min_y(x > 0)`, `p_bl = min_y(x <= 0)`, `p_tr = max_y(x > 0)`,
+                    // `aspect = |p_bl - p_br| / |p_tr - p_br|`.
+                    let mut p_br: Option<Vec3> = None;
+                    let mut p_bl: Option<Vec3> = None;
+                    let mut p_tr: Option<Vec3> = None;
+                    for &c in &corners {
+                        if c.x > 0.0 {
+                            if p_br.is_none_or(|cur| c.y < cur.y) {
+                                p_br = Some(c);
+                            }
+                            if p_tr.is_none_or(|cur| c.y > cur.y) {
+                                p_tr = Some(c);
+                            }
+                        } else if p_bl.is_none_or(|cur| c.y < cur.y) {
+                            p_bl = Some(c);
+                        }
+                    }
+                    if let (Some(br), Some(bl), Some(tr)) = (p_br, p_bl, p_tr) {
+                        let w = (bl - br).length();
+                        let h = (tr - br).length();
+                        if h > 1e-4 && w > 1e-4 {
+                            let asp = w / h;
+                            if asp.is_finite() && (0.5..=4.0).contains(&asp) {
+                                scene.windscreen_quad_aspect = Some(asp);
+                            }
+                        }
+                    }
+                    if mesh.uvs.len() >= 2 {
+                        let du = mesh.uvs[1][0] - mesh.uvs[0][0];
+                        let dv = mesh.uvs[1][1] - mesh.uvs[0][1];
+                        let uv_len = du.hypot(dv);
+                        let world_len = (corners[1] - corners[0]).length();
+                        if world_len > 1e-4 && uv_len.is_finite() {
+                            scene.windscreen_uv_world_scale = Some(uv_len / world_len);
+                        }
+                    }
+                }
+                continue;
+            }
+            if low_helper == "pc_e_premove" && !mesh.positions.is_empty() && mesh.indices.len() >= 3
+            {
+                let mesh_mat = base_transform * Mat4::from_cols_array_2d(world_arr);
+                let flip_winding = mesh_mat.determinant() < 0.0;
+                let vbase = scene.vertices.len() as u32;
+                let ibase = scene.indices.len() as u32;
+                let mut bmin = Vec3::splat(f32::INFINITY);
+                let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                scene.vertices.reserve(mesh.positions.len());
+                for &p in &mesh.positions {
+                    let wp = mesh_mat.transform_point3(Vec3::from(p));
+                    let safe_p = if wp.is_finite() {
+                        bmin = bmin.min(wp);
+                        bmax = bmax.max(wp);
+                        wp.to_array()
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    scene.vertices.push(GpuVertex {
+                        position: safe_p,
+                        normal: [0.0, 1.0, 0.0],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        uv0: [0.0, 0.0],
+                        uv1: [0.0, 0.0],
+                        uv2: [0.0, 0.0],
+                        uv3: [0.0, 0.0],
+                        weights: [0.0, 0.0],
+                    });
+                }
+                let tri_count = mesh.indices.len() / 3;
+                push_indices(&mut scene.indices, &mesh.indices, flip_winding);
+                scene.draws.push(DrawSurface {
+                    layer: RenderLayer::ParticleOcclusion,
+                    lod: LodClass::Always,
+                    bounds_center: pose.position,
+                    bounds_min: bmin,
+                    bounds_max: bmax,
+                    vertex_offset: vbase,
+                    first_index: ibase,
+                    index_count: (tri_count * 3) as u32,
+                    tex0: 0,
+                    transform_slot: if opts.dynamic_car { 1 } else { 0 },
+                    is_player_car: true,
+                    car_view_scope: CarViewScope::ExteriorOnly,
+                    cull_backface: false,
+                    ..DrawSurface::default()
+                });
+                continue;
+            }
+        }
         let Some((mesh_view_scope, default_hidden_in_cockpit)) =
             (if opts.as_ghost && has_ghost_mesh {
                 let low_name = mesh.name.to_ascii_lowercase();
@@ -1266,11 +1368,19 @@ pub fn load_car_into_scene_with_cache(
                 .unwrap_or(ResolvedCarMaterial {
                     tex0: 0,
                     emissive_mask_tex: None,
+                    ambient: [0.0, 0.0, 0.0],
                     diffuse: [0.75, 0.75, 0.78],
+                    specular: [0.0, 0.0, 0.0],
+                    shine_strength: 0.0,
                     opacity: 1.0,
                     transparent: false,
                     shininess: 24.0,
+                    two_sided: false,
+                    diffuse_amount: 1.0,
+                    specular_enabled: false,
                 });
+
+            let is_diffuse_shader = !opts.as_ghost && ini_shader == "diffuse";
 
             let is_mirror_fb = is_rearview_mirror
                 || (!opts.as_ghost
@@ -1304,7 +1414,17 @@ pub fn load_car_into_scene_with_cache(
                 && !ini_shader.contains("glass")
                 && !mat_name_low.contains("glass");
 
-            let layer = if is_cutout {
+            let layer = if is_diffuse_shader {
+                // Retail `CHH_ShaderDiffuse` (`HedgeHog3D.dll!0x10036200` / `0x10036310`):
+                // transparent iff `1 - Transparency < 1.0`, otherwise solid or two-sided cutout.
+                if resolved.opacity < 0.995 {
+                    RenderLayer::Transparent
+                } else if resolved.two_sided {
+                    RenderLayer::Cutout
+                } else {
+                    RenderLayer::Opaque
+                }
+            } else if is_cutout {
                 RenderLayer::Cutout
             } else if is_glass || is_car_plastic_opacity {
                 RenderLayer::Transparent
@@ -1480,7 +1600,11 @@ pub fn load_car_into_scene_with_cache(
                 vertex_offset: draw_vbase,
                 first_index: ibase,
                 index_count,
-                tex0: if opts.as_ghost { 0 } else { resolved.tex0 },
+                tex0: if opts.as_ghost || is_diffuse_shader {
+                    0
+                } else {
+                    resolved.tex0
+                },
                 tex1: w_tex1,
                 tex2: w_tex2,
                 tex3: draw_tex3,
@@ -1488,7 +1612,7 @@ pub fn load_car_into_scene_with_cache(
                 vert_lerp_blend: false,
                 btb_shader_mode: BtbShaderMode::Standard,
                 specular_color: mat_lighting_scale,
-                alpha_cutout: if opts.as_ghost {
+                alpha_cutout: if opts.as_ghost || is_diffuse_shader {
                     false
                 } else {
                     is_cutout || is_car_plastic_opacity
@@ -1506,8 +1630,25 @@ pub fn load_car_into_scene_with_cache(
                     ]
                 } else if is_mirror_fb {
                     [1.0, 1.0, 1.0, 1.0]
+                } else if is_diffuse_shader {
+                    // Retail `0x1003f1e0` untextured `CHH_ShaderDiffuse`: `(Diffuse.rgb, 1 - Transparency)`.
+                    [
+                        resolved.diffuse[0],
+                        resolved.diffuse[1],
+                        resolved.diffuse[2],
+                        resolved.opacity,
+                    ]
                 } else if resolved.tex0 != 0 {
-                    [1.0, 1.0, 1.0, alpha]
+                    // Retail `0x1003f300` textured `Diffuse.rgb = mat.Diffuse * (1 - Amount) + Amount`
+                    // (equals `[1, 1, 1]` verbatim at default `Amount = 1.0`).
+                    let amt = resolved.diffuse_amount.clamp(0.0, 1.0);
+                    let inv = 1.0 - amt;
+                    [
+                        resolved.diffuse[0] * inv + amt,
+                        resolved.diffuse[1] * inv + amt,
+                        resolved.diffuse[2] * inv + amt,
+                        alpha,
+                    ]
                 } else {
                     [
                         resolved.diffuse[0],
@@ -1516,7 +1657,13 @@ pub fn load_car_into_scene_with_cache(
                         alpha,
                     ]
                 },
-                shininess: if is_glass && !is_cutout && !is_int_glass_shader {
+                shininess: if is_diffuse_shader {
+                    if resolved.specular_enabled {
+                        resolved.shininess.clamp(0.0, 128.0)
+                    } else {
+                        0.0
+                    }
+                } else if is_glass && !is_cutout && !is_int_glass_shader {
                     104.0
                 } else if is_int_glass_shader {
                     14.0
@@ -1592,6 +1739,7 @@ pub fn load_car_into_scene_with_cache(
                 car_plastic_opacity: is_car_plastic_opacity,
                 cull_backface: !opts.as_ghost
                     && !is_mirror_fb
+                    && !resolved.two_sided
                     && layer == RenderLayer::Transparent
                     && (mesh_low.starts_with("e_")
                         || mesh_low.starts_with("pc_")
@@ -2397,17 +2545,51 @@ fn classify_car_mesh_scope(
 #[derive(Debug, Clone)]
 struct CarMaterialSpec {
     diffuse_tex: Option<String>,
+    /// Retail `CHH_Material::LoadFromIni` (`0x1003ecc0`) `Ambient` RGB.
+    ambient: [f32; 3],
     diffuse: [f32; 3],
+    /// Retail `Specular` RGB (`0x1003f1e0` / `0x1003f300` multiplied by `shine_strength`).
+    specular: [f32; 3],
+    /// Retail `ShineStrength` scalar (`0.0..=1.0`).
+    shine_strength: f32,
     opacity: f32,
     transparent: bool,
+    /// Retail `Power = (Shininess * 100.0).clamp(0.0, 128.0)` (`0x1003f1e0` / `0x1003f300`).
     shininess: f32,
+    /// Retail `0x1003eca0`: `(Requirements & 1) != 0` disables backface culling (`D3DCULL_NONE`).
+    two_sided: bool,
+    /// Retail `0x1003f0f0` `<mat>_diffuse_bitmap` `Amount` (default `1.0`).
+    diffuse_amount: f32,
+    /// Retail `0x1003ec60`: `D3DRS_SPECULARENABLE = Shininess > 0 && any(Specular > 0)`.
+    specular_enabled: bool,
+}
+
+impl Default for CarMaterialSpec {
+    fn default() -> Self {
+        Self {
+            diffuse_tex: None,
+            ambient: [0.0, 0.0, 0.0],
+            diffuse: [0.75, 0.75, 0.78],
+            specular: [0.0, 0.0, 0.0],
+            shine_strength: 0.0,
+            opacity: 1.0,
+            transparent: false,
+            shininess: 24.0,
+            two_sided: false,
+            diffuse_amount: 1.0,
+            specular_enabled: false,
+        }
+    }
 }
 
 impl CarMaterialSpec {
     fn from_sgc(mat: &SgcMaterial) -> Self {
         Self {
             diffuse_tex: mat.diffuse_texture().map(str::to_string),
+            ambient: [0.0, 0.0, 0.0],
             diffuse: mat.diffuse,
+            specular: [0.0, 0.0, 0.0],
+            shine_strength: 0.0,
             opacity: if mat.opacity > 0.01 && mat.opacity <= 1.0 {
                 mat.opacity
             } else {
@@ -2419,6 +2601,9 @@ impl CarMaterialSpec {
             } else {
                 32.0
             },
+            two_sided: false,
+            diffuse_amount: 1.0,
+            specular_enabled: false,
         }
     }
 }
@@ -2427,10 +2612,19 @@ impl CarMaterialSpec {
 struct ResolvedCarMaterial {
     tex0: usize,
     emissive_mask_tex: Option<usize>,
+    #[allow(dead_code)]
+    ambient: [f32; 3],
     diffuse: [f32; 3],
+    #[allow(dead_code)]
+    specular: [f32; 3],
+    #[allow(dead_code)]
+    shine_strength: f32,
     opacity: f32,
     transparent: bool,
     shininess: f32,
+    two_sided: bool,
+    diffuse_amount: f32,
+    specular_enabled: bool,
 }
 
 fn find_sibling_file(dir: &Path, target_lower: &str) -> Option<PathBuf> {
@@ -2511,6 +2705,7 @@ fn merge_shaders_ini_materials(
     specs: &mut BTreeMap<String, CarMaterialSpec>,
 ) {
     let mut diffuse_bitmaps: BTreeMap<String, String> = BTreeMap::new();
+    let mut diffuse_amounts: BTreeMap<String, f32> = BTreeMap::new();
     let mut opacity_bitmaps: BTreeMap<String, String> = BTreeMap::new();
     let mut material_keys: Vec<String> = Vec::new();
 
@@ -2521,6 +2716,12 @@ fn merge_shaders_ini_materials(
                 && !fname.is_empty()
             {
                 diffuse_bitmaps.insert(mat.to_string(), fname.to_string());
+                material_keys.push(mat.to_string());
+            }
+            if let Some(amt) = sec.get_f32("Amount")
+                && amt.is_finite()
+            {
+                diffuse_amounts.insert(mat.to_string(), amt.clamp(0.0, 1.0));
                 material_keys.push(mat.to_string());
             }
         } else if let Some(mat) = low.strip_suffix("_opacity_bitmap") {
@@ -2552,18 +2753,36 @@ fn merge_shaders_ini_materials(
         let transparency_opt = sec
             .and_then(|s| s.get_f32("Transparency"))
             .map(|v| v.clamp(0.0, 1.0));
+        let ambient_opt = sec
+            .and_then(|s| s.get_unquoted("Ambient"))
+            .and_then(parse_rgb_triplet);
         let diffuse_opt = sec
             .and_then(|s| s.get_unquoted("Diffuse"))
             .and_then(parse_rgb_triplet);
-        let shininess_opt = sec.and_then(|s| s.get_f32("Shininess")).map(|raw_shine| {
-            if raw_shine > 1.0 {
-                raw_shine.clamp(8.0, 64.0)
-            } else if raw_shine > 0.01 {
-                (raw_shine * 128.0).clamp(8.0, 64.0)
+        let specular_opt = sec
+            .and_then(|s| s.get_unquoted("Specular"))
+            .and_then(parse_rgb_triplet);
+        let shine_strength_opt = sec
+            .and_then(|s| s.get_f32("ShineStrength"))
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 10.0));
+        let raw_shininess_opt = sec
+            .and_then(|s| s.get_f32("Shininess"))
+            .filter(|v| v.is_finite());
+        // Retail `HedgeHog3D.dll!0x1003f1e0` / `0x1003f300`: `Power = (Shininess * 100.0).clamp(0, 128)`.
+        let shininess_opt = raw_shininess_opt.map(|raw_shine| {
+            if raw_shine > 1.28 {
+                raw_shine.clamp(0.0, 128.0)
             } else {
-                24.0
+                (raw_shine * 100.0).clamp(0.0, 128.0)
             }
         });
+        // Retail `HedgeHog3D.dll!0x1003eca0`: `(Requirements & 1) != 0 -> D3DCULL_NONE`.
+        let two_sided_opt = sec
+            .and_then(|s| s.get_unquoted("Requirements"))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|req| (req & 1) != 0);
+        let diffuse_amount_opt = diffuse_amounts.get(&mat_key).copied();
 
         // `HedgeHog3D.dll!0x1003e1c3` & `0x1007b413` unconditionally bind `<mat>_diffuse_bitmap`
         // whenever present without checking `DiffuseChannel = false`.
@@ -2593,8 +2812,17 @@ fn merge_shaders_ini_materials(
             if let Some(tex) = shader_tex {
                 existing.diffuse_tex = Some(tex);
             }
+            if let Some(a) = ambient_opt {
+                existing.ambient = a;
+            }
             if let Some(d) = diffuse_opt {
                 existing.diffuse = d;
+            }
+            if let Some(sp) = specular_opt {
+                existing.specular = sp;
+            }
+            if let Some(ss) = shine_strength_opt {
+                existing.shine_strength = ss;
             }
             if let Some(o) = opacity_opt {
                 existing.opacity = o;
@@ -2603,15 +2831,36 @@ fn merge_shaders_ini_materials(
             if let Some(sh) = shininess_opt {
                 existing.shininess = sh;
             }
+            if let Some(ts) = two_sided_opt {
+                existing.two_sided = ts;
+            }
+            if let Some(amt) = diffuse_amount_opt {
+                existing.diffuse_amount = amt;
+            }
+            // Retail `0x1003ec60`: `Shininess > 0 && any(Specular > 0)`.
+            existing.specular_enabled = existing.shininess > 0.0
+                && (existing.specular[0] > 0.0
+                    || existing.specular[1] > 0.0
+                    || existing.specular[2] > 0.0);
         } else {
+            let spec_rgb = specular_opt.unwrap_or([0.0, 0.0, 0.0]);
+            let power = shininess_opt.unwrap_or(24.0);
+            let spec_enabled = raw_shininess_opt.unwrap_or(0.0) > 0.0
+                && (spec_rgb[0] > 0.0 || spec_rgb[1] > 0.0 || spec_rgb[2] > 0.0);
             specs.insert(
                 mat_key,
                 CarMaterialSpec {
                     diffuse_tex: shader_tex,
+                    ambient: ambient_opt.unwrap_or([0.0, 0.0, 0.0]),
                     diffuse: diffuse_opt.unwrap_or([0.75, 0.75, 0.78]),
+                    specular: spec_rgb,
+                    shine_strength: shine_strength_opt.unwrap_or(0.0),
                     opacity: opacity_opt.unwrap_or(1.0),
                     transparent,
-                    shininess: shininess_opt.unwrap_or(24.0),
+                    shininess: power,
+                    two_sided: two_sided_opt.unwrap_or(false),
+                    diffuse_amount: diffuse_amount_opt.unwrap_or(1.0),
+                    specular_enabled: spec_enabled,
                 },
             );
         }
@@ -2705,10 +2954,16 @@ fn resolve_material_spec(
     Ok(ResolvedCarMaterial {
         tex0,
         emissive_mask_tex,
+        ambient: spec.ambient,
         diffuse: spec.diffuse,
+        specular: spec.specular,
+        shine_strength: spec.shine_strength,
         opacity: spec.opacity,
         transparent: spec.transparent,
         shininess: spec.shininess,
+        two_sided: spec.two_sided,
+        diffuse_amount: spec.diffuse_amount,
+        specular_enabled: spec.specular_enabled,
     })
 }
 
@@ -3248,6 +3503,7 @@ mod tests {
                 opacity: 0.42,
                 shininess: 38.0,
                 transparent: false,
+                ..CarMaterialSpec::default()
             },
         );
         merge_shaders_ini_materials(&doc, &mut specs);
@@ -3836,5 +4092,86 @@ mod tests {
             (CAR_SHADER_CLASS_PAINT, true),
             "L2: 'carpaint transparent' must classify as CAR_SHADER_CLASS_PAINT"
         );
+    }
+
+    #[test]
+    fn stage1d_b3_shaders_ini_full_spec_and_shipped_premove_windscreen_extraction() {
+        // 1. Full `<car>_shaders.ini` spec (`HedgeHog3D.dll!0x1003f1e0` / `0x1003eca0` / `0x1003ec60`).
+        let ini_text = b"\
+[body_two_sided]
+Ambient = 0.12 0.14 0.16
+Diffuse = 0.80 0.20 0.10
+Specular = 0.90 0.85 0.80
+Shininess = 0.68
+ShineStrength = 1.4
+Requirements = 1
+DiffuseChannel = true
+
+[body_two_sided_diffuse_bitmap]
+Filename = body.dds
+Amount = 0.5
+
+[matte_diffuse]
+Diffuse = 0.25 0.30 0.35
+Specular = 0.0 0.0 0.0
+Shininess = 0.0
+Requirements = 0
+";
+        let ini = IniDoc::parse_bytes(ini_text);
+        let mut specs = BTreeMap::new();
+        merge_shaders_ini_materials(&ini, &mut specs);
+
+        let body = specs.get("body_two_sided").expect("body_two_sided spec");
+        assert!((body.ambient[0] - 0.12).abs() < 1e-4 && (body.ambient[2] - 0.16).abs() < 1e-4);
+        assert!((body.diffuse[0] - 0.80).abs() < 1e-4);
+        assert!((body.specular[0] - 0.90).abs() < 1e-4);
+        assert!((body.shininess - 68.0).abs() < 1e-3, "Shininess 0.68 * 100 -> Power 68.0");
+        assert!((body.shine_strength - 1.4).abs() < 1e-4);
+        assert!(body.two_sided, "Requirements & 1 must set two_sided=true");
+        assert!((body.diffuse_amount - 0.5).abs() < 1e-4);
+        assert!(body.specular_enabled, "Shininess>0 && Specular>0 enables specular");
+
+        let matte = specs.get("matte_diffuse").expect("matte_diffuse spec");
+        assert!(matte.diffuse_tex.is_none());
+        assert!(!matte.two_sided);
+        assert!(!matte.specular_enabled);
+
+        // 2. Shipped car corpus check: `pc_e_premove` -> `RenderLayer::ParticleOcclusion` and
+        //    `k_windscreen` -> `scene.windscreen_quad_aspect` & `windscreen_uv_world_scale`.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        let xsara = "Cars/xsara/xsara.sgc";
+        if root.join(xsara).is_file() {
+            let mut scene = SceneData::new();
+            let mut opts = CarLoadOptions::new(xsara);
+            opts.dynamic_car = true;
+            load_car_into_scene(&root, &opts, &mut scene).expect("load xsara");
+            let premove_draws: Vec<_> = scene
+                .draws
+                .iter()
+                .filter(|d| d.layer == RenderLayer::ParticleOcclusion)
+                .collect();
+            assert!(
+                !premove_draws.is_empty(),
+                "xsara pc_e_premove must emit RenderLayer::ParticleOcclusion draws"
+            );
+            assert!(
+                premove_draws
+                    .iter()
+                    .all(|d| d.car_view_scope == CarViewScope::ExteriorOnly && !d.cull_backface),
+                "pc_e_premove draws must be ExteriorOnly and double-sided (cull_backface=false)"
+            );
+            let aspect = scene
+                .windscreen_quad_aspect
+                .expect("xsara k_windscreen must populate windscreen_quad_aspect");
+            assert!(
+                (1.2..=2.8).contains(&aspect),
+                "xsara k_windscreen aspect must lie in realistic rally range (got {aspect})"
+            );
+            let uv_scale = scene
+                .windscreen_uv_world_scale
+                .expect("xsara k_windscreen must populate windscreen_uv_world_scale");
+            assert!(uv_scale.is_finite() && uv_scale > 0.1 && uv_scale < 10.0);
+        }
     }
 }

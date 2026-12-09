@@ -29,8 +29,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use rbr_formats::dat::DatArchive;
 use rbr_formats::ini::{
-    AmbientFxIni, AudioIniConfig, CarEffectsIni, ImpactSoundIni, IngameSoundDefs, IniDoc,
-    ServiceSfxIni, SoundMusicConfig,
+    AmbientFxIni, AudioIniConfig, CarEffectsIni, CarsAudioIni, ImpactSoundIni, IngameSoundDefs,
+    IniDoc, ServiceSfxIni, SoundMusicConfig,
 };
 use rbr_formats::locale::LocaleCode;
 use rbr_gameplay::{DamageSpeechKind, IncidentSpeechKind, StageEvent};
@@ -38,9 +38,10 @@ use rbr_physics::{CarInputs, SurfaceType, VehicleState};
 use thiserror::Error;
 
 pub use decoder::{
-    AudioClip, MAX_COMPRESSED_AUDIO_BYTES, MAX_DECODED_FRAMES, StereoAudioClip, decode_audio_bytes,
-    decode_audio_bytes_stereo, decode_ogg, decode_ogg_stereo, decode_wav, decode_wav_loop_points,
-    decode_wav_stereo, load_audio_file, load_audio_file_stereo,
+    AudioClip, MAX_COMPRESSED_AUDIO_BYTES, MAX_DECODED_FRAMES, OggTrackMetadata, StereoAudioClip,
+    decode_audio_bytes, decode_audio_bytes_stereo, decode_ogg, decode_ogg_stereo, decode_wav,
+    decode_wav_loop_points, decode_wav_stereo, extract_ogg_track_metadata, load_audio_file,
+    load_audio_file_stereo,
 };
 pub use dsp::{Biquad, BusDspChain, ProceduralRainSynth, RetailCarTenBandEq, RetailInteriorLp};
 pub use engine_synth::{EngineSynth, FmodBankSummary};
@@ -49,10 +50,11 @@ pub use fmod_synth::{
     FmodDiscreteRuntime, FmodEvalParams, FmodOneShotBank, FmodPcmLoop, FmodTriggeredClip,
 };
 pub use mixer::{
-    AmbientAudioClips, AudioVehicleParams, DistanceBus, MAX_AMBIENT_POINT_VOICES,
-    MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState,
-    MusicMode, SpeechPriority, SurfaceAudioClass, UiSfxKind, VoiceBus,
-    compute_retail_tyre_sound_gain,
+    AmbientAudioClips, AudioMixerGains, AudioVehicleParams, CarAudioExtras, DistanceBus,
+    MAX_AMBIENT_POINT_VOICES, MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS,
+    MAX_RETIRED_CLIPS, MixerState, MusicMode, RETAIL_EXHAUST_POP_SEQS, SpeechPriority,
+    SurfaceAudioClass, UiSfxKind, VoiceBus, compute_retail_tyre_sound_gain,
+    rbr_slider_to_linear_gain,
 };
 
 /// Exact 80-entry retail on-road material ID table from `RichardBurnsRally_SSE.exe!0x007c5870..0x007c59b0`
@@ -153,6 +155,12 @@ pub struct ReplayAudioFrame {
     pub has_turbo: bool,
     /// `true` when all 4 wheels are grounded on off-road materials per `RBR!0x004d5fa0` (`E2-L3`).
     pub all_wheels_offroad: bool,
+    /// `true` when the left cabin door is open/dangling (`state == 1`) or detached (`state == 2`)
+    /// per `RBR!0x004ac220` / `0x004ac260`.
+    pub door_open_l: bool,
+    /// `true` when the right cabin door is open/dangling (`state == 1`) or detached (`state == 2`)
+    /// per `RBR!0x004ac220` / `0x004ac260`.
+    pub door_open_r: bool,
 }
 
 impl Default for ReplayAudioFrame {
@@ -175,6 +183,8 @@ impl Default for ReplayAudioFrame {
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
             has_turbo: false,
             all_wheels_offroad: false,
+            door_open_l: false,
+            door_open_r: false,
         }
     }
 }
@@ -241,6 +251,17 @@ struct AtomicVehicleParams {
     door_detached_l: AtomicBool,
     door_detached_r: AtomicBool,
     all_wheels_offroad: AtomicBool,
+    mixer_engine: AtomicU32,
+    mixer_codriver: AtomicU32,
+    mixer_effects: AtomicU32,
+    mixer_music: AtomicU32,
+    mixer_tyres: AtomicU32,
+    mixer_replay_music: AtomicU32,
+    force_in_car_sound: AtomicBool,
+    radiator_leak_01: AtomicU32,
+    wheel_broken_omega: [AtomicU32; 4],
+    dogring_rattle_freq_hz: AtomicU32,
+    dogring_rattle_vol: AtomicU32,
 }
 
 impl AtomicVehicleParams {
@@ -303,6 +324,22 @@ impl AtomicVehicleParams {
             door_detached_l: AtomicBool::new(init.door_detached_l),
             door_detached_r: AtomicBool::new(init.door_detached_r),
             all_wheels_offroad: AtomicBool::new(init.all_wheels_offroad),
+            mixer_engine: AtomicU32::new(1.0f32.to_bits()),
+            mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
+            mixer_effects: AtomicU32::new(1.0f32.to_bits()),
+            mixer_music: AtomicU32::new(1.0f32.to_bits()),
+            mixer_tyres: AtomicU32::new(1.0f32.to_bits()),
+            mixer_replay_music: AtomicU32::new(1.0f32.to_bits()),
+            force_in_car_sound: AtomicBool::new(false),
+            radiator_leak_01: AtomicU32::new(0.0f32.to_bits()),
+            wheel_broken_omega: [
+                AtomicU32::new(0.0f32.to_bits()),
+                AtomicU32::new(0.0f32.to_bits()),
+                AtomicU32::new(0.0f32.to_bits()),
+                AtomicU32::new(0.0f32.to_bits()),
+            ],
+            dogring_rattle_freq_hz: AtomicU32::new(0.0f32.to_bits()),
+            dogring_rattle_vol: AtomicU32::new(0.0f32.to_bits()),
         }
     }
 
@@ -477,6 +514,59 @@ impl AtomicVehicleParams {
             .store(sanitize_f32(vol, 0.0).to_bits(), Ordering::Relaxed);
     }
 
+    fn set_mixer_gains(&self, gains: AudioMixerGains) {
+        let g = gains.sanitized();
+        self.mixer_engine.store(g.engine.to_bits(), Ordering::Relaxed);
+        self.mixer_codriver.store(g.codriver.to_bits(), Ordering::Relaxed);
+        self.mixer_effects.store(g.effects.to_bits(), Ordering::Relaxed);
+        self.mixer_music.store(g.music.to_bits(), Ordering::Relaxed);
+        self.mixer_tyres.store(g.tyres.to_bits(), Ordering::Relaxed);
+        self.mixer_replay_music
+            .store(g.replay_music.to_bits(), Ordering::Relaxed);
+        self.force_in_car_sound
+            .store(g.force_in_car_sound, Ordering::Relaxed);
+    }
+
+    fn load_mixer_gains(&self) -> AudioMixerGains {
+        AudioMixerGains {
+            engine: f32::from_bits(self.mixer_engine.load(Ordering::Relaxed)),
+            codriver: f32::from_bits(self.mixer_codriver.load(Ordering::Relaxed)),
+            effects: f32::from_bits(self.mixer_effects.load(Ordering::Relaxed)),
+            music: f32::from_bits(self.mixer_music.load(Ordering::Relaxed)),
+            tyres: f32::from_bits(self.mixer_tyres.load(Ordering::Relaxed)),
+            replay_music: f32::from_bits(self.mixer_replay_music.load(Ordering::Relaxed)),
+            force_in_car_sound: self.force_in_car_sound.load(Ordering::Relaxed),
+        }
+        .sanitized()
+    }
+
+    fn set_car_extras(&self, extras: CarAudioExtras) {
+        let e = extras.sanitized();
+        self.radiator_leak_01
+            .store(e.radiator_leak_01.to_bits(), Ordering::Relaxed);
+        for (i, w) in e.wheel_broken_omega.iter().enumerate() {
+            self.wheel_broken_omega[i].store(w.to_bits(), Ordering::Relaxed);
+        }
+        self.dogring_rattle_freq_hz
+            .store(e.dogring_rattle_freq_hz.to_bits(), Ordering::Relaxed);
+        self.dogring_rattle_vol
+            .store(e.dogring_rattle_vol.to_bits(), Ordering::Relaxed);
+    }
+
+    fn load_car_extras(&self) -> CarAudioExtras {
+        CarAudioExtras {
+            radiator_leak_01: f32::from_bits(self.radiator_leak_01.load(Ordering::Relaxed)),
+            wheel_broken_omega: std::array::from_fn(|i| {
+                f32::from_bits(self.wheel_broken_omega[i].load(Ordering::Relaxed))
+            }),
+            dogring_rattle_freq_hz: f32::from_bits(
+                self.dogring_rattle_freq_hz.load(Ordering::Relaxed),
+            ),
+            dogring_rattle_vol: f32::from_bits(self.dogring_rattle_vol.load(Ordering::Relaxed)),
+        }
+        .sanitized()
+    }
+
     fn set_music_mode(&self, mode: MusicMode) {
         self.music_mode.store(mode as u8, Ordering::Relaxed);
     }
@@ -633,6 +723,9 @@ enum AudioCommand {
         intensity: f32,
         draw: f32,
     },
+    TriggerExhaustPopSequence {
+        seed: u8,
+    },
 }
 
 impl AudioCommand {
@@ -671,7 +764,8 @@ impl AudioCommand {
             Self::ClearCodriverQueue
             | Self::ClearCodriverPreviewQueue
             | Self::TriggerFmodBackfire { .. }
-            | Self::TriggerFmodBlowoff { .. } => None,
+            | Self::TriggerFmodBlowoff { .. }
+            | Self::TriggerExhaustPopSequence { .. } => None,
         }
     }
 }
@@ -925,6 +1019,8 @@ fn sync_mixer_inputs(
     //    number of callbacks running while the producer is paused between `reset_token` and
     //    `gear_token` see `param_gen != applied_gen` and hold `target_gear` with zero false shifts!
     let (mut params, param_gen) = shared_params.load_with_gen();
+    mixer.mixer_gains = shared_params.load_mixer_gains();
+    mixer.car_extras = shared_params.load_car_extras();
     let mut applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
     let (target_gen, target_gear) = unpack_reset_token(mailbox.reset_token.load(Ordering::Acquire));
     if target_gen != applied_gen {
@@ -1076,6 +1172,9 @@ fn sync_mixer_inputs(
                         fmod.trigger_blowoff(interior, intensity, draw);
                     }
                 }
+                AudioCommand::TriggerExhaustPopSequence { seed } => {
+                    mixer.trigger_exhaust_pop_sequence(seed);
+                }
             }
         }
         mixer.drain_retired_into(&mut inner.retired);
@@ -1091,6 +1190,12 @@ struct SoundEffectBank {
     gear_changes: Vec<Arc<AudioClip>>,
     bov: Vec<Arc<AudioClip>>,
     bangs: Vec<Arc<AudioClip>>,
+    /// Retail `[CAR::EXHAUST]` (`Audio/Cars/Effects/pop1..11.wav`, `RBR!0x004b16c0` -> `0x004af280`).
+    exhaust_pops: Vec<Arc<AudioClip>>,
+    /// Retail `[CAR::SQUEEKS]` (`Audio/Cars/Effects/SuspSqee/01..18.wav`, `RBR!0x004ac2c0` -> `0x004d7700`).
+    squeeks: Vec<Arc<AudioClip>>,
+    /// Retail `[CAR::EFFECTS]` `Effect1` (`Audio/Cars/Effects/Fire.wav`, `RBR!0x004ad1c0`, `1..20 m`).
+    engine_fire: Option<Arc<AudioClip>>,
     suspension_hits: Vec<Arc<AudioClip>>,
     /// Graded 20-step `[IMPACT::RANGED]` pool (`01..20`, `RBR!0x004b2ed0`).
     impacts_ranged: Vec<Arc<AudioClip>>,
@@ -1098,6 +1203,10 @@ struct SoundEffectBank {
     impacts_wood: Vec<Arc<AudioClip>>,
     impacts_panel: Vec<Arc<AudioClip>>,
     impacts_soft: Vec<Arc<AudioClip>>,
+    /// Retail `[IMPACT::GLASS]` windscreen crack pool (`RBR!0x004b2d10`, `10..30 m`).
+    impacts_glass: Vec<Arc<AudioClip>>,
+    /// Retail `[IMPACT::SHATTER]` glass shatter pool (`RBR!0x004b2df0`, `10..50 m`).
+    impacts_shatter: Vec<Arc<AudioClip>>,
     /// `[IMPACT::VARIOUS]` (`Audio/Impact/Glass/birdhit.wav`, `RBR!0x004b2460` / `0x005f7670`).
     impacts_birdstrike: Vec<Arc<AudioClip>>,
     /// Localized `Audio/Speech/Broken/<Loc>/*.ogg` (`DamageSpeechKind::ALL` order).
@@ -1208,14 +1317,20 @@ pub struct AudioEngine {
     audio_ini: AudioIniConfig,
     sound_music_cfg: SoundMusicConfig,
     replay_track_paths: Vec<String>,
+    /// Extracted Warthog `"INFO"` / Vorbis metadata parallel to `replay_track_paths` (`RBR!0x004dc2b0`).
+    replay_track_metadata: Vec<OggTrackMetadata>,
     replay_stage_slot: u32,
     replay_seed: u32,
     prev_replay_track: Option<String>,
     active_replay_track_idx: u16,
+    replay_track_generation: u64,
     last_interior_view: bool,
     last_throttle: f32,
     prev_water_depth: f32,
     prev_broken_props: u32,
+    prev_windshield_damage: f32,
+    prev_engine_fire: bool,
+    prev_heavy_shatter_impulse: bool,
     rain_intensity: f32,
     wind_ambient: f32,
     crowd_level: f32,
@@ -1291,7 +1406,7 @@ impl AudioEngine {
         replay_stage_slot: u32,
         music_seed: u32,
     ) -> Self {
-        let (engine, fmod_oneshots) =
+        let (mut engine, fmod_oneshots) =
             EngineSynth::load_for_car_with_slot(game_root, car_slot, car_name);
         let engine_bank_label = engine.bank_label.clone();
         let fmod_bank = engine.fmod_bank.clone();
@@ -1323,9 +1438,15 @@ impl AudioEngine {
             "audio/ingame.ini",
         )
         .map(|d| IngameSoundDefs::from_ini(&d));
+        if let Some(cars_ini_doc) =
+            load_ini_loose_or_dat(game_root, dat_ctx, "Audio/Cars/Cars.ini", "cars/cars.ini")
+        {
+            let cars_ini = CarsAudioIni::from_ini(&cars_ini_doc);
+            engine.set_low_shelf_freq_hz(cars_ini.low_shelf_freq_for_slot(car_slot));
+        }
 
-        let (ambient_clips, sound_music_cfg, replay_track_paths) =
-            load_ambient_clips(game_root, dat_ctx);
+        let (ambient_clips, sound_music_cfg, replay_track_paths, replay_track_metadata) =
+            load_ambient_clips(game_root, dat_ctx, car_slot);
         let mut mixer = MixerState::new(48_000.0, engine, normal_clips, skid_clips)
             .with_fmod_oneshots(fmod_oneshots.clone())
             .with_ambient_clips(ambient_clips);
@@ -1383,14 +1504,19 @@ impl AudioEngine {
             audio_ini,
             sound_music_cfg,
             replay_track_paths,
+            replay_track_metadata,
             replay_stage_slot,
             replay_seed: music_seed,
             prev_replay_track: None,
             active_replay_track_idx: 0,
+            replay_track_generation: 0,
             last_interior_view: false,
             last_throttle: 0.0,
             prev_water_depth: 0.0,
             prev_broken_props: 0,
+            prev_windshield_damage: 0.0,
+            prev_engine_fire: false,
+            prev_heavy_shatter_impulse: false,
             rain_intensity: 0.0,
             wind_ambient: 0.15,
             crowd_level: 0.0,
@@ -1475,6 +1601,138 @@ impl AudioEngine {
             self.sfx.impacts_soft.len(),
             self.sfx.bangs.len(),
         )
+    }
+
+    /// Diagnostic summary of Bundle 3 car & glass SFX pools:
+    /// `(exhaust_pops, squeeks, impacts_glass, impacts_shatter, has_engine_fire)`.
+    #[must_use]
+    pub fn loaded_bundle3_sfx_counts(&self) -> (usize, usize, usize, usize, bool) {
+        (
+            self.sfx.exhaust_pops.len(),
+            self.sfx.squeeks.len(),
+            self.sfx.impacts_glass.len(),
+            self.sfx.impacts_shatter.len(),
+            self.sfx.engine_fire.is_some(),
+        )
+    }
+
+    /// Returns the extracted Warthog `"INFO"` / Vorbis metadata for the currently selected Replay
+    /// music track (`RBR!0x004dc2b0` -> `0x004b4bf0`), or `None` outside Replay / when unavailable.
+    #[must_use]
+    pub fn active_replay_track_metadata(&self) -> Option<&OggTrackMetadata> {
+        if self.music_mode != MusicMode::Replay {
+            return None;
+        }
+        self.replay_track_metadata
+            .get(usize::from(self.active_replay_track_idx))
+    }
+
+    /// Monotonic generation incremented each time Replay mode selects a track (`RBR!0x004b4760`),
+    /// allowing `rbr-viewer` to trigger the 10-second `CMusic` track overlay banner (`0x004b4490`).
+    #[must_use]
+    pub const fn replay_track_generation(&self) -> u64 {
+        self.replay_track_generation
+    }
+
+    /// Updates continuous mechanical-damage RT parameters (`cooler.wav`, broken driveshaft clicks,
+    /// damaged gearbox dogring rattle) lock-free.
+    pub fn set_car_audio_extras(&self, extras: CarAudioExtras) {
+        self.shared_params.set_car_extras(extras);
+    }
+
+    /// Starts the retail 11-event `[CAR%d::EXHAUSTNEW]` pop sequencer (`RBR!0x004b0940` -> `0x004af180`).
+    pub fn trigger_exhaust_pop_sequence(&self, seed: u8) {
+        if self.muted {
+            return;
+        }
+        self.mailbox
+            .push_bounded(AudioCommand::TriggerExhaustPopSequence { seed: seed & 3 });
+    }
+
+    /// Triggers a retail windscreen glass crack sound (`[IMPACT::GLASS]`, `RBR!0x004b2d10`, `10..30 m`).
+    pub fn trigger_glass_crack(&mut self, pan: f32) -> bool {
+        if self.muted || self.sfx.impacts_glass.is_empty() {
+            return false;
+        }
+        let idx = self.next_idx(self.sfx.impacts_glass.len());
+        let clip = Arc::clone(&self.sfx.impacts_glass[idx]);
+        let gain = (0.78 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
+        if gain > 1e-4 {
+            self.play_exterior_one_shot_panned_bus(
+                clip,
+                gain,
+                1.0,
+                sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                DistanceBus::ImpactGlass,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Triggers a retail glass shatter sound (`[IMPACT::SHATTER]`, `RBR!0x004b2df0`, `10..50 m`).
+    pub fn trigger_glass_shatter(&mut self, pan: f32) -> bool {
+        if self.muted || self.sfx.impacts_shatter.is_empty() {
+            return false;
+        }
+        let idx = self.next_idx(self.sfx.impacts_shatter.len());
+        let clip = Arc::clone(&self.sfx.impacts_shatter[idx]);
+        let gain = (0.86 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
+        if gain > 1e-4 {
+            self.play_exterior_one_shot_panned_bus(
+                clip,
+                gain,
+                1.0,
+                sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                DistanceBus::ImpactShatter,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Triggers retail's one-shot engine bay fire ignition sound (`Audio/Cars/Effects/Fire.wav`,
+    /// `RBR!0x004ad1c0` + NGP `0x004ad28a`, `1..20 m`, `AMP::Enginefire`).
+    pub fn trigger_engine_fire(&self) -> bool {
+        if self.muted {
+            return false;
+        }
+        if let Some(clip) = &self.sfx.engine_fire {
+            let gain = self.audio_ini.amp.engine_fire.clamp(0.0, 1.5);
+            if gain > 1e-4 {
+                self.play_exterior_one_shot_panned_bus(
+                    Arc::clone(clip),
+                    gain,
+                    1.0,
+                    0.0,
+                    DistanceBus::EngineFire,
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Triggers an interior-only chassis/suspension squeak (`[CAR::SQUEEKS]`, `RBR!0x004d7700`),
+    /// strictly at retail half-speed pitch `0.5` (`0x3f000000`) through the `1000 Hz` interior LP.
+    pub fn trigger_suspension_squeek(&mut self, pan: f32) -> bool {
+        if self.muted || !self.last_interior_view || self.sfx.squeeks.is_empty() {
+            return false;
+        }
+        let idx = self.next_idx(self.sfx.squeeks.len());
+        let clip = Arc::clone(&self.sfx.squeeks[idx]);
+        let gain = (0.65 * self.audio_ini.amp.squeeks).clamp(0.0, 1.5);
+        if gain > 1e-4 {
+            self.play_exterior_one_shot_panned_bus(
+                clip,
+                gain,
+                0.5,
+                sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                DistanceBus::Tire,
+            );
+            return true;
+        }
+        false
     }
 
     /// Reloads localized `Audio/Speech/Broken/<Loc>/*.ogg`, `Audio/RallyIncident/<Loc>/snd_chopper.wav`,
@@ -1688,6 +1946,7 @@ impl AudioEngine {
                     self.prev_replay_track = Some(chosen.clone());
                     self.replay_music_track = Some(chosen);
                     self.replay_seed = self.replay_seed.wrapping_add(17);
+                    self.replay_track_generation = self.replay_track_generation.wrapping_add(1);
                 }
             }
         }
@@ -2072,10 +2331,15 @@ impl AudioEngine {
         let mut wheel_normal_loads_n = [0.0f32; 4];
         let mut wheel_slip_vels_mps = [0.0f32; 4];
         let mut wheel_surfaces = [SurfaceAudioClass::Gravel; 4];
+        let mut wheel_broken_omega = [0.0f32; 4];
+        let mut squeek_pan: Option<f32> = None;
 
         for (i, w) in vehicle.wheels.iter().enumerate() {
             let r_eff = sanitize_f32(w.effective_radius_m, 0.315).clamp(0.15, 0.65);
             let omega = sanitize_f32(w.angular_velocity, 0.0).abs();
+            if !vehicle.damage.driveshaft_intact[i] {
+                wheel_broken_omega[i] = omega;
+            }
             // Authentic per-wheel linear tread speed (`0.0` when locked!).
             let tread_mps = (omega * r_eff).clamp(0.0, 100.0);
             wheel_speeds_kmh[i] = (tread_mps * 3.6).clamp(0.0, 350.0);
@@ -2083,6 +2347,12 @@ impl AudioEngine {
             wheel_surfaces[i] = SurfaceAudioClass::from_surface_type(wheel_surface_types[i]);
             if w.grounded {
                 grounded += 1;
+                if interior_view
+                    && squeek_pan.is_none()
+                    && sanitize_f32(w.compression_vel, 0.0).abs() >= 1.0
+                {
+                    squeek_pan = Some(wheel_pans[i]);
+                }
                 let sr = sanitize_f32(w.slip_ratio, 0.0).abs();
                 let sa = sanitize_f32(w.slip_angle, 0.0).abs();
                 // Dimensionless retail `CTireSnd::Update` slip magnitude (`1.0` = peak traction,
@@ -2133,6 +2403,60 @@ impl AudioEngine {
             // Re-sync baseline automatically if stage physics reset independently.
             self.prev_broken_props = vehicle.broken_props_count;
         }
+
+        // Retail `RBR!0x004ac2c0` -> `0x004d7700`: interior-only chassis/suspension squeak
+        // (`|compression_vel| >= 1.0 m/s`, `10%` roll, pitch `0.5f`).
+        if let Some(pan) = squeek_pan
+            && !self.muted
+            && !self.sfx.squeeks.is_empty()
+            && self.next_idx(10) == 0
+        {
+            self.trigger_suspension_squeek(pan);
+        }
+
+        // Retail `RBR!0x004ad1c0`: one-shot engine bay fire ignition on rising edge.
+        if vehicle.damage.engine_fire_triggered && !self.prev_engine_fire && !self.muted {
+            self.trigger_engine_fire();
+        }
+        self.prev_engine_fire = vehicle.damage.engine_fire_triggered;
+
+        // Retail `RBR!0x004b2d10` (`[IMPACT::GLASS]`) & `0x004b2df0` (`[IMPACT::SHATTER]`):
+        // fire windscreen crack on threshold crossings (`0.20 / 0.55`) and shatter on severe
+        // windscreen failure (`>= 0.90`) or heavy impact impulse `> 5000 N·s` (`0x004b29ad`).
+        let ws = sanitize_f32(vehicle.damage.windshield_damage, 0.0).clamp(0.0, 1.0);
+        let heavy_shatter = sanitize_f32(vehicle.last_impact_impulse_ns, 0.0) > 5000.0;
+        let mut fired_shatter = false;
+        if !self.muted && ws > self.prev_windshield_damage + 1e-3 {
+            if ws >= 0.90 && self.prev_windshield_damage < 0.90 {
+                self.trigger_glass_shatter(source_pan);
+                fired_shatter = true;
+            } else if (ws >= 0.20 && self.prev_windshield_damage < 0.20)
+                || (ws >= 0.55 && self.prev_windshield_damage < 0.55)
+            {
+                self.trigger_glass_crack(source_pan);
+            }
+        }
+        if !self.muted && heavy_shatter && !self.prev_heavy_shatter_impulse && !fired_shatter {
+            self.trigger_glass_shatter(source_pan);
+        }
+        self.prev_windshield_damage = ws;
+        self.prev_heavy_shatter_impulse = heavy_shatter;
+
+        // Lock-free continuous mechanical-damage RT parameters (`cooler.wav`, broken driveshaft
+        // clicks `RBR!0x004d7590`, and damaged gearbox interior dogring rattle `RBR!0x004d3510`).
+        let gbx_health = sanitize_f32(vehicle.gearbox_health, 1.0).clamp(0.0, 1.0);
+        let (dogring_rattle_freq_hz, dogring_rattle_vol) = if gbx_health < 0.75 && speed_mps > 1.0 {
+            let severity = ((0.75 - gbx_health) / 0.75).clamp(0.0, 1.0);
+            ((speed_mps * 0.45).clamp(2.0, 28.0), severity)
+        } else {
+            (0.0, 0.0)
+        };
+        self.shared_params.set_car_extras(CarAudioExtras {
+            radiator_leak_01: sanitize_f32(vehicle.damage.radiator_damage, 0.0).clamp(0.0, 1.0),
+            wheel_broken_omega,
+            dogring_rattle_freq_hz,
+            dogring_rattle_vol,
+        });
 
         let scrape_intensity = if vehicle.body_contact_count > 0 && speed_mps > 1.5 {
             ((speed_mps - 1.5) / 16.0).clamp(0.0, 1.0)
@@ -2238,12 +2562,16 @@ impl AudioEngine {
                     && !vehicle.hydrolocked
                     && sanitize_f32(vehicle.engine_rpm, 0.0) >= self.engine_min_rpm,
                 source_pan: sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0),
+                // Retail `RBR!0x004ac220` (`CSigHingedBody` open/flapping `state == 1`) +
+                // `0x004ac260` (detached `state == 2`): bleed unfiltered engine PCM into affected ear.
                 door_detached_l: vehicle
                     .damage
-                    .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft),
+                    .panel_state(rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft)
+                    >= 1,
                 door_detached_r: vehicle
                     .damage
-                    .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::DoorRight),
+                    .panel_state(rbr_formats::sgc::SgcDetachablePanelKind::DoorRight)
+                    >= 1,
                 all_wheels_offroad: vehicle.wheels.iter().all(|w| {
                     w.grounded && is_offroad_material_id(u32::from(w.surface_id), w.surface_type)
                 }),
@@ -2360,12 +2688,13 @@ impl AudioEngine {
                 starter_active: false,
                 engine_running: rpm >= self.engine_min_rpm,
                 source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
-                door_detached_l: false,
-                door_detached_r: false,
+                door_detached_l: frame.door_open_l,
+                door_detached_r: frame.door_open_r,
                 all_wheels_offroad: frame.all_wheels_offroad,
             },
             cur_gen,
         );
+        self.shared_params.set_car_extras(CarAudioExtras::default());
     }
 
     /// Legacy compatibility wrapper for minimal replay telemetry callers.
@@ -2396,6 +2725,8 @@ impl AudioEngine {
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
             has_turbo: false,
             all_wheels_offroad: false,
+            door_open_l: false,
+            door_open_r: false,
         });
     }
 
@@ -2593,17 +2924,52 @@ impl AudioEngine {
                                 draw,
                             });
                         }
-                    } else if !self.sfx.bangs.is_empty() {
-                        let idx = self.next_idx(self.sfx.bangs.len());
-                        let clip = Arc::clone(&self.sfx.bangs[idx]);
-                        self.play_stage_one_shot_bus(
-                            clip,
-                            0.95 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.bang,
-                            1.0,
-                            0.0,
-                            true,
-                            DistanceBus::ExhaustPop,
-                        );
+                    } else if inten > 0.0 {
+                        // Retail 3-tier `CCarSound::OnEngineNoiseSignal` (`RBR!0x004b06a0`):
+                        // 1. Tier 1 (`0x004af280`): `[CAR::EXHAUST]` (`pop1..11`), pitch `0.5*i + 0.75`.
+                        if !self.sfx.exhaust_pops.is_empty() {
+                            let len = self.sfx.exhaust_pops.len();
+                            let idx = if inten > 0.8 && len > 4 {
+                                4 + self.next_idx(len - 4)
+                            } else {
+                                self.next_idx(len)
+                            };
+                            let clip = Arc::clone(&self.sfx.exhaust_pops[idx]);
+                            let gain = self.audio_ini.amp.exhaust_pop.clamp(0.0, 2.0);
+                            if gain > 1e-4 {
+                                self.play_stage_one_shot_bus(
+                                    clip,
+                                    gain,
+                                    (0.5 * inten + 0.75).clamp(0.75, 1.25),
+                                    0.0,
+                                    true,
+                                    DistanceBus::ExhaustPop,
+                                );
+                            }
+                        }
+                        // 2. Tier 2 (`0x004af3f0`): `[CAR::BANGS]` when `intensity > 0.9`
+                        //    (or fallback if `[CAR::EXHAUST]` clips are absent).
+                        if (inten > 0.9 || self.sfx.exhaust_pops.is_empty())
+                            && !self.sfx.bangs.is_empty()
+                        {
+                            let idx = self.next_idx(self.sfx.bangs.len());
+                            let clip = Arc::clone(&self.sfx.bangs[idx]);
+                            self.play_stage_one_shot_bus(
+                                clip,
+                                0.95 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.bang,
+                                1.0,
+                                0.0,
+                                true,
+                                DistanceBus::ExhaustPop,
+                            );
+                        }
+                        // 3. Tier 3 (`0x004b0940` -> `0x004af180`): 11-event `[CAR%d::EXHAUSTNEW]`
+                        //    pop sequencer when `intensity > 0.75`.
+                        if inten > 0.75 {
+                            let seed = self.next_idx(4) as u8;
+                            self.mailbox
+                                .push_bounded(AudioCommand::TriggerExhaustPopSequence { seed });
+                        }
                     }
                 }
                 StageEvent::ChassisImpact { intensity } => {
@@ -2626,6 +2992,10 @@ impl AudioEngine {
     pub fn reset_stage_audio_with_gear(&mut self, gear_idx: i32) {
         self.prev_water_depth = 0.0;
         self.prev_broken_props = 0;
+        self.prev_windshield_damage = 0.0;
+        self.prev_engine_fire = false;
+        self.prev_heavy_shatter_impulse = false;
+        self.shared_params.set_car_extras(CarAudioExtras::default());
         self.wall_reflection_l = 0.0;
         self.wall_reflection_r = 0.0;
         self.refl_dist_l_m = 5.78;
@@ -2649,6 +3019,12 @@ impl AudioEngine {
     pub fn reset_stage_audio_for_state(&mut self, vehicle: &VehicleState) {
         self.prev_water_depth = (sanitize_f32(vehicle.water_depth_m, 0.0) / 0.45).clamp(0.0, 1.0);
         self.prev_broken_props = vehicle.broken_props_count;
+        self.prev_windshield_damage =
+            sanitize_f32(vehicle.damage.windshield_damage, 0.0).clamp(0.0, 1.0);
+        self.prev_engine_fire = vehicle.damage.engine_fire_triggered;
+        self.prev_heavy_shatter_impulse =
+            sanitize_f32(vehicle.last_impact_impulse_ns, 0.0) > 5000.0;
+        self.shared_params.set_car_extras(CarAudioExtras::default());
         self.wall_reflection_l = 0.0;
         self.wall_reflection_r = 0.0;
         self.refl_dist_l_m = 5.78;
@@ -2847,6 +3223,18 @@ impl AudioEngine {
         self.muted = muted;
         self.shared_params
             .set_master_volume(if muted { 0.0 } else { 0.85 });
+    }
+
+    /// Updates the 6-channel retail audio mixer sliders & `OSND_INCAR` toggle lock-free
+    /// (`RBR!0x005868e0`, `0x004d2740`, `0x004b0de9`).
+    pub fn set_mixer_gains(&self, gains: AudioMixerGains) {
+        self.shared_params.set_mixer_gains(gains);
+    }
+
+    /// Returns the currently active 6-channel retail audio mixer gains & `OSND_INCAR` flag.
+    #[must_use]
+    pub fn mixer_gains(&self) -> AudioMixerGains {
+        self.shared_params.load_mixer_gains()
     }
 
     /// Renders `stereo_frames` of interleaved stereo `f32` PCM offline (for deterministic tests).
@@ -3195,10 +3583,44 @@ fn synth_gear_grind_loop() -> AudioClip {
     }
 }
 
+fn load_stereo_clip_and_meta(
+    game_root: &Path,
+    dat: Option<(&[u8], &DatArchive)>,
+    rel_path: &str,
+) -> Option<(Arc<StereoAudioClip>, OggTrackMetadata)> {
+    if let Ok(raw) = std::fs::read(game_root.join(rel_path))
+        && let Ok(clip) = decode_audio_bytes_stereo(&raw)
+        && clip.sample_rate > 0
+        && !clip.frames.is_empty()
+    {
+        let meta = extract_ogg_track_metadata(&raw);
+        return Some((Arc::new(clip), meta));
+    }
+    let suffix = rel_path
+        .strip_prefix("Audio/")
+        .or_else(|| rel_path.strip_prefix("audio/"))
+        .unwrap_or(rel_path);
+    if let Some(raw) = load_dat_bytes(dat, suffix)
+        && let Ok(clip) = decode_audio_bytes_stereo(raw)
+        && clip.sample_rate > 0
+        && !clip.frames.is_empty()
+    {
+        let meta = extract_ogg_track_metadata(raw);
+        return Some((Arc::new(clip), meta));
+    }
+    None
+}
+
 fn load_ambient_clips(
     game_root: &Path,
     dat: Option<(&[u8], &DatArchive)>,
-) -> (AmbientAudioClips, SoundMusicConfig, Vec<String>) {
+    car_slot: Option<usize>,
+) -> (
+    AmbientAudioClips,
+    SoundMusicConfig,
+    Vec<String>,
+    Vec<OggTrackMetadata>,
+) {
     let ambient_ini = load_ini_loose_or_dat(
         game_root,
         dat,
@@ -3292,6 +3714,7 @@ fn load_ambient_clips(
         "music/sp.ogg",
     );
     let mut replay_track_paths: Vec<String> = Vec::new();
+    let mut replay_track_metadata: Vec<OggTrackMetadata> = Vec::new();
     let mut music_replay_tracks: Vec<Arc<StereoAudioClip>> = Vec::new();
     for path in music_cfg
         .replay_numbered_tracks
@@ -3305,30 +3728,29 @@ fn load_ambient_clips(
         {
             continue;
         }
-        let suffix = path
-            .strip_prefix("Audio/")
-            .or_else(|| path.strip_prefix("audio/"))
-            .unwrap_or(path);
         // Load strictly the configured playable non-empty track so empty/missing tracks never
         // shift replay voice indices relative to `replay_track_paths`.
-        if let Some(clip) = load_stereo_clip_opt(&game_root.join(path))
-            .or_else(|| load_dat_stereo_clip(dat, suffix))
-        {
+        if let Some((clip, meta)) = load_stereo_clip_and_meta(game_root, dat, path) {
             replay_track_paths.push(path.clone());
+            replay_track_metadata.push(meta);
             music_replay_tracks.push(clip);
         }
     }
     if music_replay_tracks.is_empty()
-        && let Some(cy) = load_stereo_clip_opt(&game_root.join("Audio/Music/cy.ogg"))
-            .or_else(|| load_dat_stereo_clip(dat, "music/cy.ogg"))
+        && let Some((cy, meta)) = load_stereo_clip_and_meta(game_root, dat, "Audio/Music/cy.ogg")
     {
         replay_track_paths.push("Audio/Music/cy.ogg".to_string());
+        replay_track_metadata.push(meta);
         music_replay_tracks.push(cy);
     }
     if music_replay_tracks.is_empty()
         && let Some(fe) = music_frontend_stereo.clone()
     {
+        let fe_meta = load_stereo_clip_and_meta(game_root, dat, &music_cfg.frontend_track)
+            .map(|(_, m)| m)
+            .unwrap_or_default();
         replay_track_paths.push(music_cfg.frontend_track.clone());
+        replay_track_metadata.push(fe_meta);
         music_replay_tracks.push(fe);
     }
     // Always prune unplayable/empty entries from `music_cfg` (even when zero playable tracks exist)
@@ -3382,6 +3804,61 @@ fn load_ambient_clips(
         .or_else(|| load_clip_opt(&game_root.join("Audio/Cars/Effects/ignition.wav")))
         .or_else(|| load_dat_clip(dat, "cars/effects/ignition.wav"));
 
+    // Retail `RBR!0x004ad2b0`: `[CAR::EFFECTS]` `Effect2` (`Audio/Cars/Effects/cooler.wav`).
+    let cooler_steam = effects_ini
+        .effects
+        .get(1)
+        .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_clip_opt(&game_root.join("Audio/Cars/Effects/cooler.wav")))
+        .or_else(|| load_dat_clip(dat, "cars/effects/cooler.wav"));
+
+    // Retail `RBR!0x004d7590`: `[CAR::DRIVESHAFT]` `DS1..13` (`Audio/Cars/Effects/DriveShaft/1..13.wav`).
+    let mut driveshaft_clicks: Vec<Arc<AudioClip>> = effects_ini
+        .driveshaft
+        .iter()
+        .take(13)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if driveshaft_clicks.is_empty() {
+        driveshaft_clicks = load_dir_wavs(&game_root.join("Audio/Cars/Effects/DriveShaft"), 13);
+    }
+    if driveshaft_clicks.is_empty() {
+        driveshaft_clicks = load_dat_dir_clips(dat, "cars/effects/driveshaft", ".wav", 13);
+    }
+
+    // Retail `RBR!0x004d3510`: all 8 `[CAR::DOGRINGS]` `DR1..8` (`Audio/Cars/Effects/Dogring/1..8.wav`).
+    let mut dogring_rattle: Vec<Arc<AudioClip>> = effects_ini
+        .dogrings
+        .iter()
+        .take(8)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if dogring_rattle.is_empty() {
+        dogring_rattle = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Dogring"), 8);
+    }
+    if dogring_rattle.is_empty() {
+        dogring_rattle = load_dat_dir_clips(dat, "cars/effects/dogring", ".wav", 8);
+    }
+
+    // Retail `RBR!0x004b1560`: `[CAR%d::EXHAUSTNEW]` `Pop1..11` (`Audio/Cars/Effects/PopsNew/1..11.wav`).
+    let slot_idx = car_slot.unwrap_or(0).min(7);
+    let slot_exhaust_new = if effects_ini.exhaust_pops_new_by_car[slot_idx].is_empty() {
+        &effects_ini.exhaust_pops_new
+    } else {
+        &effects_ini.exhaust_pops_new_by_car[slot_idx]
+    };
+    let mut exhaust_pops_new: Vec<Arc<AudioClip>> = slot_exhaust_new
+        .iter()
+        .take(11)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if exhaust_pops_new.is_empty() {
+        exhaust_pops_new = load_dir_wavs(&game_root.join("Audio/Cars/Effects/PopsNew"), 11);
+    }
+    if exhaust_pops_new.is_empty() {
+        exhaust_pops_new = load_dat_dir_clips(dat, "cars/effects/popsnew", ".wav", 11);
+    }
+
     (
         AmbientAudioClips {
             water_normal,
@@ -3408,9 +3885,14 @@ fn load_ambient_clips(
             music_service_park_stereo,
             music_replay_stereo,
             music_replay_tracks,
+            cooler_steam,
+            driveshaft_clicks,
+            dogring_rattle,
+            exhaust_pops_new,
         },
         music_cfg,
         replay_track_paths,
+        replay_track_metadata,
     )
 }
 
@@ -3448,14 +3930,14 @@ fn load_sound_effect_bank(
     let mut dogring: Vec<Arc<AudioClip>> = effects_ini
         .dogrings
         .iter()
-        .take(6)
+        .take(8)
         .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
         .collect();
     if dogring.is_empty() {
-        dogring = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Dogring"), 6);
+        dogring = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Dogring"), 8);
     }
     if dogring.is_empty() {
-        dogring = load_dat_dir_clips(dat, "cars/effects/dogring", ".wav", 6);
+        dogring = load_dat_dir_clips(dat, "cars/effects/dogring", ".wav", 8);
     }
     let gear_changes: Vec<Arc<AudioClip>> = effects_ini
         .gear_changes
@@ -3495,6 +3977,42 @@ fn load_sound_effect_bank(
     if bangs.is_empty() {
         bangs = load_dir_wavs(&game_root.join("Audio/Cars/Effects/PopsNew"), 6);
     }
+    // Retail `RBR!0x004b16c0` -> `0x004af280`: `[CAR::EXHAUST]` `Pop1..11` (`pop1..11.wav`).
+    let mut exhaust_pops: Vec<Arc<AudioClip>> = effects_ini
+        .exhaust_pops
+        .iter()
+        .take(11)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if exhaust_pops.is_empty() {
+        for idx in 1..=11u32 {
+            if let Some(c) =
+                load_audio_rel(game_root, dat, &format!("Audio/Cars/Effects/pop{idx}"), "wav")
+            {
+                exhaust_pops.push(c);
+            }
+        }
+    }
+    // Retail `RBR!0x004ac2c0` -> `0x004d7700`: `[CAR::SQUEEKS]` `Sqe1..18` (`SuspSqee/01..18.wav`).
+    let mut squeeks: Vec<Arc<AudioClip>> = effects_ini
+        .squeeks
+        .iter()
+        .take(18)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if squeeks.is_empty() {
+        squeeks = load_dir_wavs(&game_root.join("Audio/Cars/Effects/SuspSqee"), 18);
+    }
+    if squeeks.is_empty() {
+        squeeks = load_dat_dir_clips(dat, "cars/effects/suspsqee", ".wav", 18);
+    }
+    // Retail `RBR!0x004ad1c0`: `[CAR::EFFECTS]` `Effect1` (`Audio/Cars/Effects/Fire.wav`, one-shot).
+    let engine_fire = effects_ini
+        .effects
+        .first()
+        .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_clip_opt(&game_root.join("Audio/Cars/Effects/Fire.wav")))
+        .or_else(|| load_dat_clip(dat, "cars/effects/fire.wav"));
     let suspension_hits: Vec<Arc<AudioClip>> = effects_ini
         .suspension
         .iter()
@@ -3589,6 +4107,30 @@ fn load_sound_effect_bank(
         impacts_soft = load_dir_wavs(&game_root.join("Audio/Impact/Bush"), 6);
     }
 
+    // Retail `[IMPACT::GLASS]` (`RBR!0x004b2d10`) & `[IMPACT::SHATTER]` (`RBR!0x004b2df0`).
+    let mut impacts_glass: Vec<Arc<AudioClip>> = impact_ini
+        .glass
+        .iter()
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if impacts_glass.is_empty() {
+        impacts_glass = load_dir_wavs(&game_root.join("Audio/Impact/Glass"), 4);
+    }
+    if impacts_glass.is_empty() {
+        impacts_glass = load_dat_dir_clips(dat, "impact/glass", ".wav", 4);
+    }
+    let mut impacts_shatter: Vec<Arc<AudioClip>> = impact_ini
+        .shatter
+        .iter()
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if impacts_shatter.is_empty() {
+        impacts_shatter = load_dir_wavs(&game_root.join("Audio/Impact/Shatter"), 12);
+    }
+    if impacts_shatter.is_empty() {
+        impacts_shatter = load_dat_dir_clips(dat, "impact/shatter", ".wav", 12);
+    }
+
     // Retail `[IMPACT::VARIOUS]` (`Audio/Impact/Glass/birdhit.wav`, `RBR!0x004b2460`).
     let mut impacts_birdstrike: Vec<Arc<AudioClip>> = impact_ini
         .various
@@ -3679,12 +4221,17 @@ fn load_sound_effect_bank(
         gear_changes,
         bov,
         bangs,
+        exhaust_pops,
+        squeeks,
+        engine_fire,
         suspension_hits,
         impacts_ranged,
         impacts_hard,
         impacts_wood,
         impacts_panel,
         impacts_soft,
+        impacts_glass,
+        impacts_shatter,
         impacts_birdstrike,
         damage_speech,
         incident_chopper,
@@ -4231,7 +4778,7 @@ mod tests {
 
         // 3. AmbientAudioClips loads loose RSF birds (> 3 s), heli_g/heli_r with exact `smpl` loops,
         //    and Service Park bg + 5 workshop FX.
-        let (amb, _, _) = load_ambient_clips(&root, dat);
+        let (amb, _, _, _) = load_ambient_clips(&root, dat, None);
         assert_eq!(amb.birds.len(), 7, "europe.ini must load all 7 birds");
         let dur0 = amb.birds[0].samples.len() as f32 / amb.birds[0].sample_rate as f32;
         assert!(
@@ -4520,6 +5067,8 @@ mod tests {
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
             has_turbo: false,
             all_wheels_offroad: false,
+            door_open_l: false,
+            door_open_r: false,
         });
         let (loaded, _) = ae.shared_params.load_with_gen();
         assert!(!loaded.engine_running, "replay engine must mute below engine_min_rpm");
@@ -4538,7 +5087,7 @@ mod tests {
             let dat_ref = dat_bytes
                 .as_deref()
                 .zip(dat_arc.as_ref());
-            let (amb, _, _) = load_ambient_clips(&root, dat_ref);
+            let (amb, _, _, _) = load_ambient_clips(&root, dat_ref, None);
             assert_eq!(
                 amb.offroad_brush.len(),
                 7,
@@ -4755,5 +5304,270 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stage1d_b3_car_sfx_acoustics_rain_replay_duck_and_music_banner() {
+        let tone_clip = |freq: f32, dur_samples: usize| -> Arc<AudioClip> {
+            Arc::new(AudioClip {
+                sample_rate: 48_000,
+                samples: (0..dur_samples)
+                    .map(|i| (i as f32 * freq * std::f32::consts::TAU / 48_000.0).sin() * 0.6)
+                    .collect(),
+            })
+        };
+        let stereo_tone = |freq: f32| -> Arc<StereoAudioClip> {
+            Arc::new(StereoAudioClip {
+                sample_rate: 48_000,
+                frames: (0..4800)
+                    .map(|i| {
+                        let s = (i as f32 * freq * std::f32::consts::TAU / 48_000.0).sin() * 0.6;
+                        [s, s]
+                    })
+                    .collect(),
+            })
+        };
+        let rms = |pcm: &[f32]| -> f32 {
+            let sum: f32 = pcm.iter().map(|s| s * s).sum();
+            (sum / pcm.len().max(1) as f32).sqrt()
+        };
+
+        // 1. Shipped `out/rbr_game/audio.dat` corpus: verify all Bundle 3 pools load cleanly
+        //    and `Replay` mode exposes Warthog `"INFO"` track metadata + monotonic generation.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("audio.dat").is_file() {
+            let mut ae = AudioEngine::new(&root, "XSARA", true);
+            let (pops, squeeks, glass, shatter, has_fire) = ae.loaded_bundle3_sfx_counts();
+            assert_eq!(pops, 11, "[CAR::EXHAUST] must load all 11 pop1..11 WAVs");
+            assert_eq!(squeeks, 18, "[CAR::SQUEEKS] must load all 18 SuspSqee WAVs");
+            assert!(glass >= 2, "[IMPACT::GLASS] must load >= 2 WAVs, got {glass}");
+            assert!(shatter >= 2, "[IMPACT::SHATTER] must load >= 2 WAVs, got {shatter}");
+            assert!(has_fire, "[CAR::EFFECTS] Effect1 Fire.wav must load");
+            assert_eq!(ae.replay_track_generation(), 0);
+            assert!(ae.active_replay_track_metadata().is_none());
+            ae.set_music_mode(MusicMode::Replay);
+            assert_eq!(ae.replay_track_generation(), 1);
+            let meta = ae.active_replay_track_metadata().expect("replay metadata");
+            assert!(
+                meta.song.is_some() && meta.artist.is_some(),
+                "shipped Replay track must carry Warthog INFO song & artist: {meta:?}"
+            );
+
+            // Verify interior-only squeek fires at exact half-speed pitch 0.5 (`RBR!0x004d7700`).
+            ae.last_interior_view = false;
+            assert!(!ae.trigger_suspension_squeek(0.0));
+            ae.last_interior_view = true;
+            assert!(ae.trigger_suspension_squeek(-0.5));
+            let mut saw_half_pitch = false;
+            for (_seq, cmd) in ae.mailbox.inner.lock().unwrap().queue.drain(..) {
+                if let AudioCommand::PlayOneShot { pitch, .. } = cmd
+                    && (pitch - 0.5).abs() < 1e-6
+                {
+                    saw_half_pitch = true;
+                }
+            }
+            assert!(saw_half_pitch, "RBR!0x004d7700 squeek must play at pitch 0.5");
+
+            // Verify open/dangling door (`panel_state == 1`, NOT only detached `== 2`) sets `door_detached_l`!
+            let mut veh = VehicleState::default();
+            veh.damage.panel_state[rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft.index()] = 1;
+            ae.update_vehicle(&veh, &CarInputs::default(), SurfaceType::Tarmac, true);
+            let (loaded, _) = ae.shared_params.load_with_gen();
+            assert!(
+                loaded.door_detached_l && !loaded.door_detached_r,
+                "panel_state == 1 (open/dangling door) must trigger cabin acoustic bleed"
+            );
+        }
+
+        // 2. Direct RT MixerState verification of cooler.wav (1..5 m), broken driveshaft clicks
+        //    (`|omega| > 10`), interior-only dogring rattle, 11-event exhaust pop sequencer +
+        //    RPM-rise cancellation, and Replay proximity music/ambient ducking (`RBR!0x004d4980`).
+        let mut mixer = MixerState::new(
+            48_000.0,
+            EngineSynth::load_for_car(Path::new("/nonexistent_rbr"), "synthetic"),
+            [None, None, None],
+            [None, None, None],
+        )
+        .with_ambient_clips(AmbientAudioClips {
+            cooler_steam: Some(tone_clip(900.0, 2048)),
+            driveshaft_clicks: vec![tone_clip(520.0, 1024)],
+            dogring_rattle: vec![tone_clip(780.0, 1024)],
+            exhaust_pops_new: vec![tone_clip(340.0, 1024); 11],
+            wind: Some(tone_clip(240.0, 2048)),
+            music_frontend_stereo: Some(stereo_tone(440.0)),
+            music_replay_tracks: vec![stereo_tone(440.0)],
+            ..AmbientAudioClips::default()
+        });
+        mixer.prepare(48_000.0);
+
+        let quiet_base = AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            speed_mps: 0.0,
+            master_volume: 1.0,
+            wind_ambient: 0.0,
+            crowd_level: 0.0,
+            rain_intensity: 0.0,
+            music_mode: MusicMode::Off,
+            ..AudioVehicleParams::default()
+        };
+
+        // 2a. Radiator steam loop (`cooler.wav`): audible at 1 m when leak >= 0.004, silent at 8 m.
+        mixer.set_params(AudioVehicleParams {
+            camera_distance_m: 1.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        mixer.car_extras = CarAudioExtras {
+            radiator_leak_01: 0.8,
+            ..CarAudioExtras::default()
+        };
+        let mut buf = vec![0.0f32; 4800 * 2];
+        mixer.mix_interleaved(&mut buf, 2);
+        let cooler_near = rms(&buf);
+        assert!(cooler_near > 0.02, "cooler.wav must sound at 1 m (rms={cooler_near})");
+
+        mixer.set_params(AudioVehicleParams {
+            camera_distance_m: 8.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        for _ in 0..4 {
+            mixer.mix_interleaved(&mut buf, 2);
+        }
+        let cooler_far = rms(&buf);
+        assert!(
+            cooler_far < 1e-4,
+            "cooler.wav must attenuate to 0 beyond NGP MaxDist=5 m (rms={cooler_far})"
+        );
+
+        // 2b. Broken driveshaft clicks (`RBR!0x004d7590`): silent at `omega = 8`, fires at `omega = 30`.
+        mixer.reset_stage_state();
+        mixer.set_params(AudioVehicleParams {
+            camera_distance_m: 1.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        mixer.car_extras = CarAudioExtras {
+            wheel_broken_omega: [8.0, 0.0, 0.0, 0.0],
+            ..CarAudioExtras::default()
+        };
+        let mut ds_buf = vec![0.0f32; 16_000 * 2];
+        mixer.mix_interleaved(&mut ds_buf, 2);
+        assert_eq!(rms(&ds_buf), 0.0, "driveshaft click must stay silent for |omega| <= 10");
+
+        mixer.car_extras.wheel_broken_omega[0] = 30.0;
+        mixer.mix_interleaved(&mut ds_buf, 2);
+        assert!(
+            rms(&ds_buf) > 0.02,
+            "broken driveshaft click must fire for |omega| > 10 (rms={})",
+            rms(&ds_buf)
+        );
+
+        // 2c. Damaged gearbox dogring rattle (`RBR!0x004d3510`): interior-only!
+        mixer.reset_stage_state();
+        mixer.car_extras = CarAudioExtras {
+            dogring_rattle_freq_hz: 15.0,
+            dogring_rattle_vol: 0.9,
+            ..CarAudioExtras::default()
+        };
+        mixer.set_params(AudioVehicleParams {
+            interior_view: false,
+            ..quiet_base
+        });
+        mixer.mix_interleaved(&mut ds_buf, 2);
+        assert_eq!(rms(&ds_buf), 0.0, "dogring rattle must be silent outside cabin");
+        mixer.set_params(AudioVehicleParams {
+            interior_view: true,
+            ..quiet_base
+        });
+        mixer.mix_interleaved(&mut ds_buf, 2);
+        assert!(
+            rms(&ds_buf) > 0.02,
+            "dogring rattle must sound inside cabin (rms={})",
+            rms(&ds_buf)
+        );
+
+        // 2d. 11-event `[CAR%d::EXHAUSTNEW]` pop sequencer + RPM-rise cancellation (`0x004b086f`).
+        mixer.reset_stage_state();
+        mixer.car_extras = CarAudioExtras::default();
+        mixer.set_params(AudioVehicleParams {
+            engine_rpm: 4500.0,
+            engine_running: false,
+            camera_distance_m: 4.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        mixer.trigger_exhaust_pop_sequence(0);
+        let mut seq_buf = vec![0.0f32; 4800 * 2];
+        mixer.mix_interleaved(&mut seq_buf, 2);
+        assert!(
+            rms(&seq_buf) > 0.01,
+            "exhaust pop sequencer must emit audio on trigger (rms={})",
+            rms(&seq_buf)
+        );
+        // Rising RPM immediately aborts active sequence.
+        mixer.set_params(AudioVehicleParams {
+            engine_rpm: 5200.0,
+            engine_running: false,
+            camera_distance_m: 4.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        let mut drain_buf = vec![0.0f32; 8192 * 2];
+        mixer.mix_interleaved(&mut drain_buf, 2);
+        mixer.mix_interleaved(&mut seq_buf, 2);
+        assert!(
+            rms(&seq_buf) < 1e-4,
+            "rising RPM must cancel exhaust pop sequence (rms={})",
+            rms(&seq_buf)
+        );
+
+        // 2e. Replay proximity ducking (`RBR!0x004d4980`): `d = 10 m` ducks Replay music to 0.5 floor
+        //     vs `d = 150 m` (1.0), while Frontend music stays unducked at `d = 10 m`.
+        mixer.reset_stage_state();
+        mixer.set_params(AudioVehicleParams {
+            music_mode: MusicMode::Replay,
+            camera_distance_m: 150.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        let mut m_buf = vec![0.0f32; 9600 * 2];
+        for _ in 0..8 {
+            mixer.mix_interleaved(&mut m_buf, 2);
+        }
+        let rp_far = rms(&m_buf);
+
+        mixer.set_params(AudioVehicleParams {
+            music_mode: MusicMode::Replay,
+            camera_distance_m: 10.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        for _ in 0..6 {
+            mixer.mix_interleaved(&mut m_buf, 2);
+        }
+        let rp_near = rms(&m_buf);
+        let duck_ratio = rp_near / rp_far.max(1e-6);
+        assert!(
+            (duck_ratio - 0.5).abs() < 0.03,
+            "Replay music at d=10 m must duck to 0.5x floor (near={rp_near:.4}, far={rp_far:.4}, ratio={duck_ratio:.3})"
+        );
+
+        // Frontend music must NOT be ducked at d = 10 m.
+        mixer.set_params(AudioVehicleParams {
+            music_mode: MusicMode::Frontend,
+            camera_distance_m: 10.0,
+            interior_view: false,
+            ..quiet_base
+        });
+        for _ in 0..8 {
+            mixer.mix_interleaved(&mut m_buf, 2);
+        }
+        let fe_near = rms(&m_buf);
+        assert!(
+            (fe_near / rp_far.max(1e-6) - 1.0).abs() < 0.03,
+            "Frontend music must remain unducked at d=10 m (fe={fe_near:.4}, rp_far={rp_far:.4})"
+        );
     }
 }

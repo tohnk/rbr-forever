@@ -22,15 +22,22 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rbr_audio::AudioMixerGains;
 use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKind};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
 use rbr_formats::fidelity::FidelityMode;
-use rbr_formats::ini::{IniDoc, InputFilterConfig, load_ngp_ini_settings};
+use rbr_formats::ini::{
+    IniDoc, InputFilterConfig, ParticleQualityPreset, RbrIniSettings, RenderQualityPreset,
+    load_ngp_ini_settings, load_rbr_ini_settings,
+};
 use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
 use rbr_formats::locale::{LocaleCode, LocaleStringTable};
 use rbr_formats::lsp::LspDocument;
 use rbr_formats::pacenote::{PaceNoteCatalog, VoicePackInfo};
-use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
+use rbr_formats::profile::{
+    BinaryRbrProfile, BindAction, ControlBindings, DriverProfile, RbrCameraSettings,
+    RbrGearSettings,
+};
 use rbr_formats::replay::{
     GhoGhostFile, RaceStatEntry, RaceStatHistory, ReplayRecording, RplReplayFile, StageRecord,
     StageRecordBook, peek_replay_stage_hint,
@@ -146,6 +153,59 @@ pub const TELEM_ROW_COCKPIT_WINDSCREEN: usize = 12;
 pub const TELEM_ROW_PAUSE_FREEZE_CLEAN: usize = 13;
 pub const TELEMETRY_ROW_COUNT: usize = 14;
 
+/// Row offsets on `[5] CONTROLS` Page 3 (`AudioAndHud` — retail Audio 6-ch mixer, Pacenotes,
+/// Screen/HUD, and Video Quality options; `RBR!0x00595690`, `0x0056ce30`, `0x005961f0`, `0x00594820`).
+pub const AUDIO_HUD_ROW_ENG_VOL: usize = 0;
+pub const AUDIO_HUD_ROW_CODRV_VOL: usize = 1;
+pub const AUDIO_HUD_ROW_EFF_VOL: usize = 2;
+pub const AUDIO_HUD_ROW_MUS_VOL: usize = 3;
+pub const AUDIO_HUD_ROW_TIRE_VOL: usize = 4;
+pub const AUDIO_HUD_ROW_RPLMUS_VOL: usize = 5;
+pub const AUDIO_HUD_ROW_OSND_INCAR: usize = 6;
+pub const AUDIO_HUD_ROW_PACENOTES: usize = 7;
+pub const AUDIO_HUD_ROW_DISTANCE: usize = 8;
+pub const AUDIO_HUD_ROW_DIST_CNTDWN: usize = 9;
+pub const AUDIO_HUD_ROW_AID_MARKER: usize = 10;
+pub const AUDIO_HUD_ROW_PN_STACK: usize = 11;
+pub const AUDIO_HUD_ROW_CALLOUTD: usize = 12;
+pub const AUDIO_HUD_ROW_IG_CLOCK: usize = 13;
+pub const AUDIO_HUD_ROW_CHKP_TIMES: usize = 14;
+pub const AUDIO_HUD_ROW_DIGIDASH_SZ: usize = 15;
+pub const AUDIO_HUD_ROW_SPEED_UNITS: usize = 16;
+pub const AUDIO_HUD_ROW_SHOW_FPS: usize = 17;
+pub const AUDIO_HUD_ROW_RENDER_QUALITY: usize = 18;
+pub const AUDIO_HUD_ROW_PARTICLE_QUALITY: usize = 19;
+pub const AUDIO_HUD_ROW_CAR_SHADOW: usize = 20;
+pub const AUDIO_HUD_ROW_CUBIC_ENV_MAPS: usize = 21;
+pub const AUDIO_HUD_ROW_COUNT: usize = 22;
+
+/// Row offsets on `[5] CONTROLS` Page 4 (`CameraFfbFilters` — retail Chase Camera `CAME`,
+/// Force Feedback + 3-stage test, Input Filter curve sliders, Gears & Post-Process Filters;
+/// `RBR!0x0056da50`, `0x00595c60`, `0x0055f140`, `0x00595220`).
+pub const CAM_FFB_ROW_CAM_RADIUS: usize = 0;
+pub const CAM_FFB_ROW_CAM_ANGLE: usize = 1;
+pub const CAM_FFB_ROW_VW_ANGLE: usize = 2;
+pub const CAM_FFB_ROW_CHASE_FOV: usize = 3;
+pub const CAM_FFB_ROW_RIGID_FOLLOW: usize = 4;
+pub const CAM_FFB_ROW_FRCFEEDBK: usize = 5;
+pub const CAM_FFB_ROW_STRENGTH: usize = 6;
+pub const CAM_FFB_ROW_DIRECTION: usize = 7;
+pub const CAM_FFB_ROW_AUTOCENTER: usize = 8;
+pub const CAM_FFB_ROW_FF_TEST: usize = 9;
+pub const CAM_FFB_ROW_CURVE1: usize = 10;
+pub const CAM_FFB_ROW_CURVE2: usize = 11;
+pub const CAM_FFB_ROW_SPDFADE: usize = 12;
+pub const CAM_FFB_ROW_FADESPD: usize = 13;
+pub const CAM_FFB_ROW_RISERATE: usize = 14;
+pub const CAM_FFB_ROW_FALLRATE: usize = 15;
+pub const CAM_FFB_ROW_RESET_FILTERS: usize = 16;
+pub const CAM_FFB_ROW_DEF_GEARS: usize = 17;
+pub const CAM_FFB_ROW_NEUTRAL_LOCK: usize = 18;
+pub const CAM_FFB_ROW_CLUTCH_HELP: usize = 19;
+pub const CAM_FFB_ROW_GEAR_PROT: usize = 20;
+pub const CAM_FFB_ROW_ENABLE_FILTERS: usize = 21;
+pub const CAMERA_FFB_ROW_COUNT: usize = 22;
+
 /// Snapshot of actual driven stage conditions passed from `DrivingRig` into `race_history.tsv`
 /// recording so history entries reflect the completed run rather than mutable menu cursors (`D1-13`).
 #[derive(Debug, Clone, Default)]
@@ -243,17 +303,27 @@ impl CockpitConfig {
 /// Sub-pages inside `[5] CONTROLS`, switched via `[Q]`/`[E]` or clicking header pills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControlsSubPage {
-    /// Classic Filter, FFB, Co-Driver, HUD, Game Folder & 14 Keyboard Bindings (39 rows).
+    /// Classic Filter, FFB, Co-Driver, HUD, Game Folder & 14 Keyboard Bindings (40 rows).
     #[default]
     GeneralAndKeys,
     /// Multi-USB Analog Axes, Live Calibration Bars, RBRControls H-Shifter & Joy-to-Key.
     SimRigAndAxes,
     /// Live NGP 7.5 UDP Telemetry & Offline TSV / MoTeC i2 Pro `.ld`/`.ldx` Export.
     Telemetry,
+    /// Retail 6-Channel Audio Mixer (`OSND_INCAR`), Pacenotes/HUD & Video Quality Presets.
+    AudioAndHud,
+    /// Retail Chase Camera (`CAME`), Force Feedback (+ 3-Stage Test), Filter Curves & Gears.
+    CameraFfbFilters,
 }
 
 impl ControlsSubPage {
-    pub const ALL: [Self; 3] = [Self::GeneralAndKeys, Self::SimRigAndAxes, Self::Telemetry];
+    pub const ALL: [Self; 5] = [
+        Self::GeneralAndKeys,
+        Self::SimRigAndAxes,
+        Self::Telemetry,
+        Self::AudioAndHud,
+        Self::CameraFfbFilters,
+    ];
 
     #[must_use]
     pub const fn index(self) -> usize {
@@ -261,6 +331,8 @@ impl ControlsSubPage {
             Self::GeneralAndKeys => 0,
             Self::SimRigAndAxes => 1,
             Self::Telemetry => 2,
+            Self::AudioAndHud => 3,
+            Self::CameraFfbFilters => 4,
         }
     }
 
@@ -269,6 +341,8 @@ impl ControlsSubPage {
         match idx {
             1 => Self::SimRigAndAxes,
             2 => Self::Telemetry,
+            3 => Self::AudioAndHud,
+            4 => Self::CameraFfbFilters,
             _ => Self::GeneralAndKeys,
         }
     }
@@ -682,6 +756,23 @@ pub struct LauncherMenu {
     pub selected_control_row: usize,
     pub selected_simrig_row: usize,
     pub selected_telemetry_row: usize,
+    pub selected_audio_hud_row: usize,
+    pub selected_camera_ffb_row: usize,
+    /// Retail 6-channel audio mixer gains + `OSND_INCAR` (`RBR!0x005868e0`, `0x00595690`).
+    pub audio_mixer: AudioMixerGains,
+    /// Retail Chase Camera `CAME` geometry & FOV settings (`RBR!0x00586860`, `0x00486530`).
+    pub camera_settings: RbrCameraSettings,
+    /// Retail `SGearSettings` (`DEF_GEARS`, `CS_NEUTRALLOCK`, `CLUTCH_HLP`, `GEAR_PROT`).
+    pub gear_settings: RbrGearSettings,
+    /// Retail vanilla `RichardBurnsRally.ini` `[Settings]` (quality tiers, shadows, envmaps, filters).
+    pub rbr_ini_settings: RbrIniSettings,
+    /// One-shot audio slider preview trigger drained by `main.rs` (`Some(true)` = co-driver `GO`,
+    /// `Some(false)` = effects cursor click; `RBR!0x004ba690`).
+    pub pending_audio_preview: Option<bool>,
+    /// One-shot trigger starting the retail 6 s 3-stage FFB test (`RBR!0x004c5de0`).
+    pub pending_ffb_test: bool,
+    /// Live status string rendered on `FF_TEST` row while the 3-stage test is running.
+    pub ffb_test_stage_label: Option<String>,
 
     // [6] Replays & Ghosts Browser
     pub replay_items: Vec<ReplayBrowserItem>,
@@ -748,13 +839,62 @@ impl LauncherMenu {
             ffb_settings,
             locale_code,
             fidelity_mode,
-            hud_config,
+            mut hud_config,
             sim_rig_config,
             telemetry_config,
             saved_ai_theme,
             saved_ai_diff,
             cockpit_config,
+            saved_extras,
         ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter, Some(game_root));
+        let profiles = DriverProfile::discover_profiles(game_root, &saves_dir);
+        let active_prof = profiles.first().cloned().unwrap_or_default();
+        let binary_prof = active_prof
+            .source_path
+            .as_deref()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rbr"))
+            })
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|raw| BinaryRbrProfile::parse(&raw).ok());
+        let mut rbr_ini_settings = load_rbr_ini_settings(game_root);
+        let audio_mixer = if saved_extras.has_audio_section {
+            saved_extras.audio_mixer
+        } else if let Some(s) = binary_prof.as_ref().and_then(|bp| bp.sound) {
+            AudioMixerGains::from_rbr_sound(&s)
+        } else {
+            AudioMixerGains::retail_default()
+        };
+        let camera_settings: RbrCameraSettings = if saved_extras.has_camera_section {
+            saved_extras.camera_settings
+        } else {
+            binary_prof
+                .as_ref()
+                .and_then(|bp| bp.camera)
+                .unwrap_or_default()
+        };
+        let gear_settings: RbrGearSettings = if saved_extras.has_options_section {
+            saved_extras.gear_settings
+        } else {
+            binary_prof
+                .as_ref()
+                .and_then(|bp| bp.gears)
+                .unwrap_or_default()
+        };
+        if saved_extras.has_options_section {
+            rbr_ini_settings.render_quality = saved_extras.render_quality;
+            rbr_ini_settings.particle_quality = saved_extras.particle_quality;
+            rbr_ini_settings.render_car_shadow = saved_extras.render_car_shadow;
+            rbr_ini_settings.use_cubic_env_maps =
+                saved_extras.render_quality != RenderQualityPreset::Low
+                    && saved_extras.use_cubic_env_maps;
+            rbr_ini_settings.enable_filters = saved_extras.enable_filters;
+        }
+        if !saved_extras.has_hud_section && rbr_ini_settings.show_fps {
+            hud_config.show_fps = true;
+        }
         let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
         let times_ini_fallback = StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini")
@@ -777,9 +917,7 @@ impl LauncherMenu {
         let ai_config = active_pack.ai_config.clone();
         let voice_packs = PaceNoteCatalog::discover_voice_packs(game_root);
         let pacenote_styles = PaceNoteCatalog::discover_styles(game_root);
-        let profiles = DriverProfile::discover_profiles(game_root, &saves_dir);
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
-        let active_prof = profiles.first().cloned().unwrap_or_default();
         let selected_voice_pack = voice_packs
             .iter()
             .position(|v| v.id.eq_ignore_ascii_case(&active_prof.voice_pack))
@@ -964,6 +1102,15 @@ impl LauncherMenu {
             selected_control_row: 0,
             selected_simrig_row: 0,
             selected_telemetry_row: 0,
+            selected_audio_hud_row: 0,
+            selected_camera_ffb_row: 0,
+            audio_mixer,
+            camera_settings,
+            gear_settings,
+            rbr_ini_settings,
+            pending_audio_preview: None,
+            pending_ffb_test: false,
+            ffb_test_stage_label: None,
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
@@ -1008,11 +1155,22 @@ impl LauncherMenu {
             _saved_ai_theme,
             saved_ai_diff,
             cockpit_config,
+            saved_extras,
         ) = load_saved_controls(
             &saves_dir.join("controls.ini"),
             InputFilterConfig::default(),
             None,
         );
+        let mut rbr_ini_settings = RbrIniSettings::default();
+        if saved_extras.has_options_section {
+            rbr_ini_settings.render_quality = saved_extras.render_quality;
+            rbr_ini_settings.particle_quality = saved_extras.particle_quality;
+            rbr_ini_settings.render_car_shadow = saved_extras.render_car_shadow;
+            rbr_ini_settings.use_cubic_env_maps =
+                saved_extras.render_quality != RenderQualityPreset::Low
+                    && saved_extras.use_cubic_env_maps;
+            rbr_ini_settings.enable_filters = saved_extras.enable_filters;
+        }
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
         let mut school = RallySchoolCurriculum::build(None);
         school.load_progress(&saves_dir.join("school.ini"));
@@ -1104,6 +1262,15 @@ impl LauncherMenu {
             selected_control_row: 0,
             selected_simrig_row: 0,
             selected_telemetry_row: 0,
+            selected_audio_hud_row: 0,
+            selected_camera_ffb_row: 0,
+            audio_mixer: saved_extras.audio_mixer,
+            camera_settings: saved_extras.camera_settings,
+            gear_settings: saved_extras.gear_settings,
+            rbr_ini_settings,
+            pending_audio_preview: None,
+            pending_ffb_test: false,
+            ffb_test_stage_label: None,
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
@@ -1146,6 +1313,24 @@ impl LauncherMenu {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| english_default.to_string())
+    }
+
+    /// Formats a localized `Strings/bstrings.<ext>` `%s` template (e.g. `SSONG = "Song: %s"`,
+    /// `SARTIST = "Artist: %s"`, `RBR!0x004b50e0`) while preserving original case and punctuation.
+    #[must_use]
+    pub fn format_bstrings_arg(&self, key: &str, default_fmt: &str, arg: &str) -> String {
+        let tmpl = self
+            .locale
+            .as_ref()
+            .and_then(|l| l.get_clean(key))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_fmt);
+        if tmpl.contains("%s") {
+            tmpl.replacen("%s", arg, 1)
+        } else {
+            format!("{tmpl} {arg}")
+        }
     }
 
     /// Localizes a canonical stage/tyre surface token (`TARMAC`/`GRAVEL`/`SNOW`) via `bstrings.*`.
@@ -1331,6 +1516,10 @@ impl LauncherMenu {
             self.selected_ai_theme_id(),
             self.ai_difficulty_level,
             &self.cockpit_config,
+            &self.audio_mixer,
+            &self.camera_settings,
+            &self.gear_settings,
+            &self.rbr_ini_settings,
         )
     }
 
@@ -5189,6 +5378,10 @@ impl LauncherMenu {
             ControlsSubPage::GeneralAndKeys => self.handle_controls_general_key(code, can_resume),
             ControlsSubPage::SimRigAndAxes => self.handle_controls_simrig_key(code, can_resume),
             ControlsSubPage::Telemetry => self.handle_controls_telemetry_key(code, can_resume),
+            ControlsSubPage::AudioAndHud => self.handle_controls_audio_hud_key(code, can_resume),
+            ControlsSubPage::CameraFfbFilters => {
+                self.handle_controls_camera_ffb_key(code, can_resume)
+            }
         }
     }
 
@@ -5883,6 +6076,304 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
+    fn handle_controls_audio_hud_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
+        match code {
+            KeyCode::ArrowUp | KeyCode::KeyW => {
+                self.selected_audio_hud_row = self.selected_audio_hud_row.saturating_sub(1);
+                return MenuCommand::None;
+            }
+            KeyCode::ArrowDown | KeyCode::KeyS => {
+                self.selected_audio_hud_row =
+                    (self.selected_audio_hud_row + 1).min(AUDIO_HUD_ROW_COUNT - 1);
+                return MenuCommand::None;
+            }
+            KeyCode::PageUp => {
+                self.selected_audio_hud_row = self.selected_audio_hud_row.saturating_sub(6);
+                return MenuCommand::None;
+            }
+            KeyCode::PageDown => {
+                self.selected_audio_hud_row =
+                    (self.selected_audio_hud_row + 6).min(AUDIO_HUD_ROW_COUNT - 1);
+                return MenuCommand::None;
+            }
+            KeyCode::KeyR => {
+                self.audio_mixer = AudioMixerGains::retail_default();
+                self.rbr_ini_settings = load_rbr_ini_settings(&self.game_root);
+                self.hud_config.digidash_full = true;
+                self.hud_config.metric_units = true;
+                self.hud_config.show_fps = self.rbr_ini_settings.show_fps;
+                self.hud_config.show_checkpoint_times = true;
+                self.hud_config.show_pacenote_distance = false;
+                self.hud_config.show_pacenote_countdown = false;
+                self.hud_config.show_3d_pacenotes = false;
+                self.hud_config.pacenote_stack_count = 0;
+                self.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
+                let _ = self.persist_controls_ini();
+                self.status_message = Some("RESET AUDIO, PACENOTES & VIDEO OPTIONS TO DEFAULTS".to_string());
+                return self.apply_controls_cmd();
+            }
+            KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space => {
+                let dir: i32 = match code {
+                    KeyCode::ArrowLeft | KeyCode::KeyA => -1,
+                    _ => 1,
+                };
+                let step_vol = |v: &mut f32| {
+                    let steps = (*v / 0.05).round() as i32 + dir;
+                    *v = (steps.clamp(0, 20) as f32) * 0.05;
+                };
+                match self.selected_audio_hud_row {
+                    AUDIO_HUD_ROW_ENG_VOL => step_vol(&mut self.audio_mixer.engine),
+                    AUDIO_HUD_ROW_CODRV_VOL => {
+                        step_vol(&mut self.audio_mixer.codriver);
+                        self.pending_audio_preview = Some(true);
+                    }
+                    AUDIO_HUD_ROW_EFF_VOL => {
+                        step_vol(&mut self.audio_mixer.effects);
+                        self.pending_audio_preview = Some(false);
+                    }
+                    AUDIO_HUD_ROW_MUS_VOL => {
+                        if can_resume {
+                            self.status_message =
+                                Some("MUSIC VOLUME IS MAIN-MENU ONLY (RETAIL PAUSE AUDIO)".to_string());
+                            return MenuCommand::None;
+                        }
+                        step_vol(&mut self.audio_mixer.music);
+                    }
+                    AUDIO_HUD_ROW_TIRE_VOL => step_vol(&mut self.audio_mixer.tyres),
+                    AUDIO_HUD_ROW_RPLMUS_VOL => step_vol(&mut self.audio_mixer.replay_music),
+                    AUDIO_HUD_ROW_OSND_INCAR => {
+                        self.audio_mixer.force_in_car_sound = !self.audio_mixer.force_in_car_sound;
+                    }
+                    AUDIO_HUD_ROW_PACENOTES => {
+                        self.hud_config.show_pacenotes = !self.hud_config.show_pacenotes;
+                    }
+                    AUDIO_HUD_ROW_DISTANCE => {
+                        self.hud_config.show_pacenote_distance = !self.hud_config.show_pacenote_distance;
+                    }
+                    AUDIO_HUD_ROW_DIST_CNTDWN => {
+                        self.hud_config.show_pacenote_countdown = !self.hud_config.show_pacenote_countdown;
+                    }
+                    AUDIO_HUD_ROW_AID_MARKER => {
+                        self.hud_config.show_3d_pacenotes = !self.hud_config.show_3d_pacenotes;
+                    }
+                    AUDIO_HUD_ROW_PN_STACK => {
+                        let next = (i32::from(self.hud_config.pacenote_stack_count) + dir).clamp(0, 4) as u8;
+                        self.hud_config.pacenote_stack_count = next;
+                    }
+                    AUDIO_HUD_ROW_CALLOUTD => {
+                        self.pacenote_lead_s = (self.pacenote_lead_s + dir as f32 * 0.5).clamp(0.05, 8.0);
+                    }
+                    AUDIO_HUD_ROW_IG_CLOCK => {
+                        self.hud_config.show_timer = !self.hud_config.show_timer;
+                    }
+                    AUDIO_HUD_ROW_CHKP_TIMES => {
+                        self.hud_config.show_checkpoint_times = !self.hud_config.show_checkpoint_times;
+                    }
+                    AUDIO_HUD_ROW_DIGIDASH_SZ => {
+                        self.hud_config.digidash_full = !self.hud_config.digidash_full;
+                    }
+                    AUDIO_HUD_ROW_SPEED_UNITS => {
+                        self.hud_config.metric_units = !self.hud_config.metric_units;
+                    }
+                    AUDIO_HUD_ROW_SHOW_FPS => {
+                        self.hud_config.show_fps = !self.hud_config.show_fps;
+                        self.rbr_ini_settings.show_fps = self.hud_config.show_fps;
+                    }
+                    AUDIO_HUD_ROW_RENDER_QUALITY => {
+                        self.rbr_ini_settings.render_quality = if dir < 0 {
+                            self.rbr_ini_settings.render_quality.prev()
+                        } else {
+                            self.rbr_ini_settings.render_quality.next()
+                        };
+                        if self.rbr_ini_settings.render_quality == RenderQualityPreset::Low {
+                            self.rbr_ini_settings.use_cubic_env_maps = false;
+                        }
+                    }
+                    AUDIO_HUD_ROW_PARTICLE_QUALITY => {
+                        self.rbr_ini_settings.particle_quality = if dir < 0 {
+                            self.rbr_ini_settings.particle_quality.prev()
+                        } else {
+                            self.rbr_ini_settings.particle_quality.next()
+                        };
+                    }
+                    AUDIO_HUD_ROW_CAR_SHADOW => {
+                        self.rbr_ini_settings.render_car_shadow = !self.rbr_ini_settings.render_car_shadow;
+                    }
+                    AUDIO_HUD_ROW_CUBIC_ENV_MAPS => {
+                        if self.rbr_ini_settings.render_quality == RenderQualityPreset::Low {
+                            self.rbr_ini_settings.use_cubic_env_maps = false;
+                            self.status_message =
+                                Some("CUBIC ENV MAPS DISABLED UNDER LOW RENDER QUALITY (0x0044FA30)".to_string());
+                        } else {
+                            self.rbr_ini_settings.use_cubic_env_maps = !self.rbr_ini_settings.use_cubic_env_maps;
+                        }
+                    }
+                    _ => return MenuCommand::None,
+                }
+                let _ = self.persist_controls_ini();
+                return self.apply_controls_cmd();
+            }
+            _ => {}
+        }
+        MenuCommand::None
+    }
+
+    fn handle_controls_camera_ffb_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
+        match code {
+            KeyCode::ArrowUp | KeyCode::KeyW => {
+                self.selected_camera_ffb_row = self.selected_camera_ffb_row.saturating_sub(1);
+                return MenuCommand::None;
+            }
+            KeyCode::ArrowDown | KeyCode::KeyS => {
+                self.selected_camera_ffb_row =
+                    (self.selected_camera_ffb_row + 1).min(CAMERA_FFB_ROW_COUNT - 1);
+                return MenuCommand::None;
+            }
+            KeyCode::PageUp => {
+                self.selected_camera_ffb_row = self.selected_camera_ffb_row.saturating_sub(6);
+                return MenuCommand::None;
+            }
+            KeyCode::PageDown => {
+                self.selected_camera_ffb_row =
+                    (self.selected_camera_ffb_row + 6).min(CAMERA_FFB_ROW_COUNT - 1);
+                return MenuCommand::None;
+            }
+            KeyCode::KeyR => {
+                self.camera_settings = RbrCameraSettings::default();
+                self.gear_settings = RbrGearSettings::default();
+                self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
+                self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
+                let _ = self.persist_controls_ini();
+                self.status_message =
+                    Some("RESET CHASE CAMERA, FFB, INPUT FILTERS & GEARS TO DEFAULTS".to_string());
+                return self.apply_controls_cmd();
+            }
+            KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space => {
+                let dir: f32 = match code {
+                    KeyCode::ArrowLeft | KeyCode::KeyA => -1.0,
+                    _ => 1.0,
+                };
+                match self.selected_camera_ffb_row {
+                    CAM_FFB_ROW_CAM_RADIUS => {
+                        self.camera_settings.radius_m =
+                            ((self.camera_settings.radius_m * 10.0).round() + dir).clamp(30.0, 70.0)
+                                / 10.0;
+                    }
+                    CAM_FFB_ROW_CAM_ANGLE => {
+                        self.camera_settings.angle_deg =
+                            (self.camera_settings.angle_deg.round() + dir).clamp(10.0, 16.0);
+                    }
+                    CAM_FFB_ROW_VW_ANGLE => {
+                        self.camera_settings.view_angle_deg =
+                            ((self.camera_settings.view_angle_deg * 5.0).round() + dir)
+                                .clamp(45.0, 60.0)
+                                / 5.0;
+                    }
+                    CAM_FFB_ROW_CHASE_FOV => {
+                        self.camera_settings.fov_deg =
+                            (self.camera_settings.fov_deg.round() + dir).clamp(45.0, 105.0);
+                    }
+                    CAM_FFB_ROW_RIGID_FOLLOW => {
+                        self.camera_settings.rigid_follow = !self.camera_settings.rigid_follow;
+                    }
+                    CAM_FFB_ROW_FRCFEEDBK => {
+                        self.ffb_settings.enabled = !self.ffb_settings.enabled;
+                    }
+                    CAM_FFB_ROW_STRENGTH => {
+                        let steps = (self.ffb_settings.gain / 0.05).round() + dir;
+                        self.ffb_settings.gain = (steps.clamp(0.0, 20.0)) * 0.05;
+                    }
+                    CAM_FFB_ROW_DIRECTION => {
+                        self.ffb_settings.invert = !self.ffb_settings.invert;
+                    }
+                    CAM_FFB_ROW_AUTOCENTER => {
+                        self.ffb_settings.autocenter = !self.ffb_settings.autocenter;
+                    }
+                    CAM_FFB_ROW_FF_TEST => {
+                        if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                            if can_resume {
+                                self.status_message = Some(
+                                    "FF TEST IS MAIN-MENU ONLY (EXIT STAGE TO TEST WHEEL)".to_string(),
+                                );
+                                return MenuCommand::None;
+                            }
+                            self.pending_ffb_test = true;
+                            self.status_message = Some(
+                                "STARTED 3-STAGE FFB TEST: LEFT (2S) -> RIGHT (2S) -> CENTER (2S)"
+                                    .to_string(),
+                            );
+                            return self.apply_controls_cmd();
+                        }
+                        return MenuCommand::None;
+                    }
+                    CAM_FFB_ROW_CURVE1 => {
+                        self.input_filter.steer_axis.curve_c1 =
+                            ((self.input_filter.steer_axis.curve_c1 * 50.0).round() + dir)
+                                .clamp(0.0, 50.0)
+                                / 50.0;
+                    }
+                    CAM_FFB_ROW_CURVE2 => {
+                        self.input_filter.steer_axis.curve_c2 =
+                            ((self.input_filter.steer_axis.curve_c2 * 50.0).round() + dir)
+                                .clamp(0.0, 50.0)
+                                / 50.0;
+                    }
+                    CAM_FFB_ROW_SPDFADE => {
+                        self.input_filter.steer_axis.max_speed_fade =
+                            ((self.input_filter.steer_axis.max_speed_fade * 50.0).round() + dir)
+                                .clamp(0.0, 50.0)
+                                / 50.0;
+                    }
+                    CAM_FFB_ROW_FADESPD => {
+                        self.input_filter.steer_axis.max_speed_fade_speed =
+                            (self.input_filter.steer_axis.max_speed_fade_speed.round() + dir)
+                                .clamp(0.0, 55.5556);
+                    }
+                    CAM_FFB_ROW_RISERATE => {
+                        self.input_filter.steer_digital.rise_rate =
+                            ((self.input_filter.steer_digital.rise_rate * 5.0).round() + dir)
+                                .clamp(10.0, 50.0)
+                                / 5.0;
+                    }
+                    CAM_FFB_ROW_FALLRATE => {
+                        self.input_filter.steer_digital.fall_rate =
+                            ((self.input_filter.steer_digital.fall_rate * 5.0).round() + dir)
+                                .clamp(10.0, 50.0)
+                                / 5.0;
+                    }
+                    CAM_FFB_ROW_RESET_FILTERS => {
+                        if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                            self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
+                            self.status_message = Some("RESET INPUT FILTERS TO PC_INPUTFILTER.INI".to_string());
+                        } else {
+                            return MenuCommand::None;
+                        }
+                    }
+                    CAM_FFB_ROW_DEF_GEARS => {
+                        self.gear_settings.auto_gears = !self.gear_settings.auto_gears;
+                    }
+                    CAM_FFB_ROW_NEUTRAL_LOCK => {
+                        self.gear_settings.neutral_lock = !self.gear_settings.neutral_lock;
+                    }
+                    CAM_FFB_ROW_CLUTCH_HELP => {
+                        self.gear_settings.clutch_help = !self.gear_settings.clutch_help;
+                    }
+                    CAM_FFB_ROW_GEAR_PROT => {
+                        self.gear_settings.gear_protection = !self.gear_settings.gear_protection;
+                    }
+                    CAM_FFB_ROW_ENABLE_FILTERS => {
+                        self.rbr_ini_settings.enable_filters = !self.rbr_ini_settings.enable_filters;
+                    }
+                    _ => return MenuCommand::None,
+                }
+                let _ = self.persist_controls_ini();
+                return self.apply_controls_cmd();
+            }
+            _ => {}
+        }
+        MenuCommand::None
+    }
+
     fn handle_replays_key(&mut self, code: KeyCode) -> MenuCommand {
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -6447,6 +6938,16 @@ impl LauncherMenu {
                     self.selected_telemetry_row = clamp_step(prev, TELEMETRY_ROW_COUNT);
                     self.selected_telemetry_row != prev
                 }
+                ControlsSubPage::AudioAndHud => {
+                    let prev = self.selected_audio_hud_row;
+                    self.selected_audio_hud_row = clamp_step(prev, AUDIO_HUD_ROW_COUNT);
+                    self.selected_audio_hud_row != prev
+                }
+                ControlsSubPage::CameraFfbFilters => {
+                    let prev = self.selected_camera_ffb_row;
+                    self.selected_camera_ffb_row = clamp_step(prev, CAMERA_FFB_ROW_COUNT);
+                    self.selected_camera_ffb_row != prev
+                }
             },
             MenuTab::Replays => {
                 let prev = self.selected_replay_row;
@@ -6657,6 +7158,42 @@ impl LauncherMenu {
                                 && matches!(r, TELEM_ROW_UDP_HOST | TELEM_ROW_UDP_PORT)
                             {
                                 self.handle_controls_telemetry_key(KeyCode::Enter, can_resume)
+                            } else {
+                                MenuCommand::None
+                            }
+                        }
+                        ControlsSubPage::AudioAndHud => {
+                            let already = self.selected_audio_hud_row == idx;
+                            self.selected_audio_hud_row = idx.min(AUDIO_HUD_ROW_COUNT - 1);
+                            if already || self.selected_audio_hud_row >= AUDIO_HUD_ROW_OSND_INCAR {
+                                self.handle_controls_audio_hud_key(KeyCode::ArrowRight, can_resume)
+                            } else {
+                                MenuCommand::None
+                            }
+                        }
+                        ControlsSubPage::CameraFfbFilters => {
+                            let already = self.selected_camera_ffb_row == idx;
+                            self.selected_camera_ffb_row = idx.min(CAMERA_FFB_ROW_COUNT - 1);
+                            if matches!(
+                                self.selected_camera_ffb_row,
+                                CAM_FFB_ROW_FF_TEST | CAM_FFB_ROW_RESET_FILTERS
+                            ) {
+                                self.handle_controls_camera_ffb_key(KeyCode::Enter, can_resume)
+                            } else if already
+                                || matches!(
+                                    self.selected_camera_ffb_row,
+                                    CAM_FFB_ROW_RIGID_FOLLOW
+                                        | CAM_FFB_ROW_FRCFEEDBK
+                                        | CAM_FFB_ROW_DIRECTION
+                                        | CAM_FFB_ROW_AUTOCENTER
+                                        | CAM_FFB_ROW_DEF_GEARS
+                                        | CAM_FFB_ROW_NEUTRAL_LOCK
+                                        | CAM_FFB_ROW_CLUTCH_HELP
+                                        | CAM_FFB_ROW_GEAR_PROT
+                                        | CAM_FFB_ROW_ENABLE_FILTERS
+                                )
+                            {
+                                self.handle_controls_camera_ffb_key(KeyCode::ArrowRight, can_resume)
                             } else {
                                 MenuCommand::None
                             }
@@ -9216,6 +9753,8 @@ impl LauncherMenu {
             "1: GENERAL".to_string(),
             "2: SIM-RIG".to_string(),
             format!("3: {}", self.tr_ui("TELEMETRY", "TELEMETRY")),
+            "4: AUDIO/HUD".to_string(),
+            "5: CAM/FFB".to_string(),
         ]
     }
 
@@ -9224,6 +9763,8 @@ impl LauncherMenu {
             ControlsSubPage::GeneralAndKeys => self.build_controls_general_panel(),
             ControlsSubPage::SimRigAndAxes => self.build_controls_simrig_panel(),
             ControlsSubPage::Telemetry => self.build_controls_telemetry_panel(),
+            ControlsSubPage::AudioAndHud => self.build_controls_audio_hud_panel(),
+            ControlsSubPage::CameraFfbFilters => self.build_controls_camera_ffb_panel(),
         }
     }
 
@@ -10264,6 +10805,291 @@ impl LauncherMenu {
         }
     }
 
+    fn build_controls_audio_hud_panel(&self) -> MenuPanelView {
+        let a = self.audio_mixer;
+        let h = self.hud_config;
+        let ini = self.rbr_ini_settings;
+        let pct = |v: f32| format!("{:3.0}%", (v.clamp(0.0, 1.0) * 100.0).round());
+        let onoff = |b: bool| if b { "ON" } else { "OFF" }.to_string();
+        let row = |label: &str, value_text: String, badge: Option<&str>, tone: MenuTone| MenuPanelRow {
+            label: label.to_string(),
+            value_text,
+            badge: badge.map(str::to_string),
+            badge_tone: tone,
+            bar_01: None,
+            checked: None,
+        };
+        let vol_row = |label: &str, v: f32, badge: Option<&str>| MenuPanelRow {
+            label: label.to_string(),
+            value_text: pct(v),
+            badge: badge.map(str::to_string),
+            badge_tone: MenuTone::Accent,
+            bar_01: Some(v.clamp(0.0, 1.0)),
+            checked: None,
+        };
+
+        let left_rows = vec![
+            vol_row(&self.tr_ui("ENG_VOL", "ENGINE VOLUME"), a.engine, Some("6-CH")),
+            vol_row(&self.tr_ui("CODRV_VOL", "CO-DRIVER VOLUME"), a.codriver, Some("TEST")),
+            vol_row(&self.tr_ui("EFF_VOL", "EFFECTS VOLUME"), a.effects, Some("TEST")),
+            vol_row(&self.tr_ui("MUS_VOL", "MUSIC VOLUME"), a.music, Some("MAIN")),
+            vol_row(&self.tr_ui("TIRE_VOL", "TYRE VOLUME"), a.tyres, Some("6-CH")),
+            vol_row(&self.tr_ui("RPLMUS_VOL", "REPLAY MUSIC VOL"), a.replay_music, Some("RPL")),
+            row(
+                &self.tr_ui("OSND_INCAR", "FORCE IN-CAR SOUND"),
+                onoff(a.force_in_car_sound),
+                Some("LIVE"),
+                if a.force_in_car_sound { MenuTone::Good } else { MenuTone::Muted },
+            ),
+            row(&self.tr_ui("PACENOTES", "PACENOTES"), onoff(h.show_pacenotes), Some("PACE"), MenuTone::Accent),
+            row(&self.tr_ui("DISTANCE", "PN DISTANCE"), onoff(h.show_pacenote_distance), Some("PACE"), MenuTone::Normal),
+            row(&self.tr_ui("DIST_CNTDWN", "PN COUNTDOWN"), onoff(h.show_pacenote_countdown), Some("PACE"), MenuTone::Normal),
+            row(&self.tr_ui("AID_MARKER", "3D PN MARKERS"), onoff(h.show_3d_pacenotes), Some("PACE"), MenuTone::Normal),
+            row(&self.tr_ui("PN_STACK", "PN STACK COUNT"), format!("{}", h.pacenote_stack_count), Some("0..4"), MenuTone::Accent),
+            row(&self.tr_ui("CALLOUTD", "CALLOUT LEAD"), format!("{:.2} S", self.pacenote_lead_s), Some("PACE"), MenuTone::Accent),
+            row(&self.tr_ui("IG_CLOCK", "STAGE CLOCK"), onoff(h.show_timer), Some("HUD"), MenuTone::Normal),
+            row(&self.tr_ui("CHKP_TIMES", "CHECKPOINT TIMES"), onoff(h.show_checkpoint_times), Some("HUD"), MenuTone::Normal),
+            row(
+                &self.tr_ui("DIGIDASH_SZ", "DIGIDASH SIZE"),
+                if h.digidash_full { "FULL" } else { "MINIMAL" }.to_string(),
+                Some("DISP"),
+                MenuTone::Accent,
+            ),
+            row(
+                "SPEED UNITS",
+                if h.metric_units { "KM/H (METRIC)" } else { "MPH (IMPERIAL)" }.to_string(),
+                Some("DISP"),
+                MenuTone::Accent,
+            ),
+            row("SHOW FPS COUNTER", onoff(h.show_fps), Some("INI"), MenuTone::Normal),
+            row("RENDER QUALITY", ini.render_quality.label().to_string(), Some("HH3D"), MenuTone::Accent),
+            row("PARTICLE QUALITY", ini.particle_quality.label().to_string(), Some("HH3D"), MenuTone::Accent),
+            row("CAR SHADOW", onoff(ini.render_car_shadow), Some("HH3D"), MenuTone::Normal),
+            row(
+                "CUBIC ENV MAPS",
+                onoff(ini.use_cubic_env_maps),
+                Some(if ini.render_quality == RenderQualityPreset::Low { "LOCK" } else { "HH3D" }),
+                if ini.use_cubic_env_maps { MenuTone::Good } else { MenuTone::Muted },
+            ),
+        ];
+
+        let cutoffs = ini.render_quality.lod_cutoffs(false, false);
+        let right_lines = vec![
+            MenuDetailLine {
+                left: "RETAIL MIXER CURVE:".to_string(),
+                right: "6*LOG2(V) DB (<0.0001 MUTE)".to_string(),
+                tone: MenuTone::Accent,
+            },
+            MenuDetailLine {
+                left: "OSND_INCAR:".to_string(),
+                right: if a.force_in_car_sound {
+                    "FORCED IN-CAR (LIVE ONLY)".to_string()
+                } else {
+                    "FOLLOWS CAMERA".to_string()
+                },
+                tone: if a.force_in_car_sound { MenuTone::Good } else { MenuTone::Normal },
+            },
+            MenuDetailLine {
+                left: "HH3D GEOM HI-LOD:".to_string(),
+                right: format!("{:.0} M", cutoffs.geom_high_lod_m),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "INTERACTIVE OBJ CULL:".to_string(),
+                right: format!("{:.0} M (1000 M EXT)", cutoffs.interactive_obj_m),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "OBJBLOCK PRIMARY / DETAIL:".to_string(),
+                right: if cutoffs.skip_detail_objblocks {
+                    format!("{:.0} M / SKIPPED", cutoffs.objblock_primary_m)
+                } else {
+                    format!("{:.0} M / {:.0} M", cutoffs.objblock_primary_m, cutoffs.objblock_detail_m)
+                },
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "INI BOOT FLAGS:".to_string(),
+                right: format!(
+                    "INTRO {} / STARTUP {}",
+                    onoff(ini.run_intro),
+                    onoff(ini.run_startup)
+                ),
+                tone: MenuTone::Muted,
+            },
+        ];
+
+        MenuPanelView {
+            header_right: format!(
+                "AUDIO {} / QUALITY {}",
+                pct(a.engine),
+                ini.render_quality.label()
+            ),
+            left_title: "RETAIL 6-CH AUDIO, PACENOTES, HUD & VIDEO".to_string(),
+            sub_tabs: self.build_controls_sub_tabs(),
+            active_sub_tab: ControlsSubPage::AudioAndHud.index(),
+            left_rows,
+            selected_row: self.selected_audio_hud_row,
+            right_title: "MIXER & HH3D QUALITY STATUS".to_string(),
+            right_lines,
+            right_gauge: None,
+            footer_summary: format!(
+                "ENG {} | CODRV {} | EFF {} | MUS {} | TIRE {} | RPL {}",
+                pct(a.engine),
+                pct(a.codriver),
+                pct(a.effects),
+                pct(a.music),
+                pct(a.tyres),
+                pct(a.replay_music)
+            ),
+            footer_actions:
+                "[Q/E] SUB-PAGE  [LEFT/RIGHT] ADJUST  [ENTER] TOGGLE  [R] RESET DEFAULTS"
+                    .to_string(),
+        }
+    }
+
+    fn build_controls_camera_ffb_panel(&self) -> MenuPanelView {
+        let c = self.camera_settings;
+        let ffb = self.ffb_settings;
+        let flt = self.input_filter;
+        let g = self.gear_settings;
+        let onoff = |b: bool| if b { "ON" } else { "OFF" }.to_string();
+        let row = |label: &str, value_text: String, badge: Option<&str>, tone: MenuTone| MenuPanelRow {
+            label: label.to_string(),
+            value_text,
+            badge: badge.map(str::to_string),
+            badge_tone: tone,
+            bar_01: None,
+            checked: None,
+        };
+
+        let left_rows = vec![
+            row(&self.tr_ui("CAM_RADIUS", "CHASE RADIUS"), format!("{:.1} M", c.radius_m), Some("CAME"), MenuTone::Accent),
+            row(&self.tr_ui("CAM_ANGLE", "CHASE ELEV ANGLE"), format!("{:.0} DEG", c.angle_deg), Some("CAME"), MenuTone::Accent),
+            row(&self.tr_ui("VW_ANGLE", "CHASE VIEW ANGLE"), format!("{:.1} DEG", c.view_angle_deg), Some("CAME"), MenuTone::Accent),
+            row("CHASE FOV", format!("{:.0} DEG", c.fov_deg), Some("CAME"), MenuTone::Normal),
+            row("CHASE RIGID FOLLOW", onoff(c.rigid_follow), Some("CAME"), MenuTone::Normal),
+            row(
+                &self.tr_ui("FRCFEEDBK", "FORCE FEEDBACK"),
+                onoff(ffb.enabled),
+                Some("FFB"),
+                if ffb.enabled { MenuTone::Good } else { MenuTone::Warning },
+            ),
+            MenuPanelRow {
+                label: self.tr_ui("STRENGTH", "FFB STRENGTH"),
+                value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.5) * 100.0).round()),
+                badge: Some("FFB".to_string()),
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(ffb.gain.clamp(0.0, 1.0)),
+                checked: None,
+            },
+            row(
+                &self.tr_ui("DIRECTION", "FFB DIRECTION"),
+                if ffb.invert { "INVERSE" } else { "NORMAL" }.to_string(),
+                Some("FFB"),
+                MenuTone::Normal,
+            ),
+            row(&self.tr_ui("FF_AUTOCENTER", "FFB AUTOCENTER"), onoff(ffb.autocenter), Some("FFB"), MenuTone::Normal),
+            row(
+                &self.tr_ui("FF_TEST", "RUN 3-STAGE FFB TEST"),
+                self.ffb_test_stage_label
+                    .clone()
+                    .unwrap_or_else(|| "PRESS [ENTER] (6S)".to_string()),
+                Some("TEST"),
+                if self.ffb_test_stage_label.is_some() { MenuTone::Good } else { MenuTone::Accent },
+            ),
+            row(&self.tr_ui("CURVE1", "STEER CURVE 1"), format!("{:.2}", flt.steer_axis.curve_c1), Some("FLT"), MenuTone::Normal),
+            row(&self.tr_ui("CURVE2", "STEER CURVE 2"), format!("{:.2}", flt.steer_axis.curve_c2), Some("FLT"), MenuTone::Normal),
+            row(&self.tr_ui("I_SPDFADE", "AXIS SPEED FADE"), format!("{:.2}", flt.steer_axis.max_speed_fade), Some("FLT"), MenuTone::Normal),
+            row(
+                &self.tr_ui("I_FADESPD", "AXIS FADE SPEED"),
+                format!("{:.0} M/S ({:.0} KM/H)", flt.steer_axis.max_speed_fade_speed, flt.steer_axis.max_speed_fade_speed * 3.6),
+                Some("FLT"),
+                MenuTone::Normal,
+            ),
+            row(&self.tr_ui("I_RISERATE", "KB RISE RATE"), format!("{:.1} /S", flt.steer_digital.rise_rate), Some("FLT"), MenuTone::Normal),
+            row(&self.tr_ui("I_FALLRATE", "KB FALL RATE"), format!("{:.1} /S", flt.steer_digital.fall_rate), Some("FLT"), MenuTone::Normal),
+            row("RESET INPUT FILTERS", "PRESS [ENTER]".to_string(), Some("RST"), MenuTone::Warning),
+            row(
+                &self.tr_ui("DEF_GEARS", "DEFAULT TRANSMISSION"),
+                if g.auto_gears { "AUTOMATIC" } else { "MANUAL" }.to_string(),
+                Some("GEAR"),
+                MenuTone::Accent,
+            ),
+            row(&self.tr_ui("CS_NEUTRALLOCK", "NEUTRAL LOCK"), onoff(g.neutral_lock), Some("GEAR"), MenuTone::Normal),
+            row(&self.tr_ui("CLUTCH_HLP", "CLUTCH HELP"), onoff(g.clutch_help), Some("GEAR"), MenuTone::Normal),
+            row(&self.tr_ui("GEAR_PROT", "GEAR PROTECTION"), onoff(g.gear_protection), Some("GEAR"), MenuTone::Normal),
+            row(
+                "IMAGE FILTERS (SHIFT+F4)",
+                onoff(self.rbr_ini_settings.enable_filters),
+                Some("POST"),
+                if self.rbr_ini_settings.enable_filters { MenuTone::Good } else { MenuTone::Muted },
+            ),
+        ];
+
+        let right_lines = vec![
+            MenuDetailLine {
+                left: "CHASE AIM OFFSET (0x00486530):".to_string(),
+                right: format!("{:.3} M", c.aim_y_offset_m()),
+                tone: MenuTone::Accent,
+            },
+            MenuDetailLine {
+                left: "CHASE LAG DIVISOR:".to_string(),
+                right: if c.rigid_follow {
+                    "RIGID (0 LAG)".to_string()
+                } else {
+                    format!("{:.2} S (64-SLOT)", c.lag_divisor_s)
+                },
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "FFB TEST SEQUENCE:".to_string(),
+                right: self
+                    .ffb_test_stage_label
+                    .clone()
+                    .unwrap_or_else(|| "LEFT 2S -> RIGHT 2S -> CENTER 2S".to_string()),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "POST-PROCESS FILTERS:".to_string(),
+                right: if self.rbr_ini_settings.enable_filters {
+                    "ENABLED ([SHIFT+F4] CYCLE / [SHIFT+F5] OFF)".to_string()
+                } else {
+                    "DISABLED (ZERO OVERHEAD)".to_string()
+                },
+                tone: if self.rbr_ini_settings.enable_filters { MenuTone::Good } else { MenuTone::Muted },
+            },
+        ];
+
+        MenuPanelView {
+            header_right: format!(
+                "CAME R={:.1}M // FFB {}",
+                c.radius_m,
+                if ffb.enabled { "ON" } else { "OFF" }
+            ),
+            left_title: "RETAIL CHASE CAMERA, FFB, INPUT FILTERS & GEARS".to_string(),
+            sub_tabs: self.build_controls_sub_tabs(),
+            active_sub_tab: ControlsSubPage::CameraFfbFilters.index(),
+            left_rows,
+            selected_row: self.selected_camera_ffb_row,
+            right_title: "CAMERA, FFB & FILTER TELEMETRY".to_string(),
+            right_lines,
+            right_gauge: None,
+            footer_summary: format!(
+                "RADIUS {:.1}M | ANGLE {:.0}° | VW {:.1}° | FFB {} {:.0}% | GEARS {}",
+                c.radius_m,
+                c.angle_deg,
+                c.view_angle_deg,
+                if ffb.enabled { "ON" } else { "OFF" },
+                ffb.gain * 100.0,
+                if g.auto_gears { "AUTO" } else { "MANUAL" }
+            ),
+            footer_actions:
+                "[Q/E] SUB-PAGE  [LEFT/RIGHT] ADJUST  [ENTER] TEST/RESET  [R] RESET ALL"
+                    .to_string(),
+        }
+    }
+
     fn build_replays_panel(&self) -> MenuPanelView {
         let left_rows: Vec<MenuPanelRow> = self
             .replay_items
@@ -10450,6 +11276,42 @@ fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
     ffb
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SavedControlsExtras {
+    audio_mixer: AudioMixerGains,
+    camera_settings: RbrCameraSettings,
+    gear_settings: RbrGearSettings,
+    render_quality: RenderQualityPreset,
+    particle_quality: ParticleQualityPreset,
+    render_car_shadow: bool,
+    use_cubic_env_maps: bool,
+    enable_filters: bool,
+    has_audio_section: bool,
+    has_camera_section: bool,
+    has_options_section: bool,
+    has_hud_section: bool,
+}
+
+impl Default for SavedControlsExtras {
+    fn default() -> Self {
+        Self {
+            audio_mixer: AudioMixerGains::retail_default(),
+            camera_settings: RbrCameraSettings::default(),
+            gear_settings: RbrGearSettings::default(),
+            render_quality: RenderQualityPreset::High,
+            particle_quality: ParticleQualityPreset::High,
+            render_car_shadow: true,
+            use_cubic_env_maps: true,
+            enable_filters: false,
+            has_audio_section: false,
+            has_camera_section: false,
+            has_options_section: false,
+            has_hud_section: false,
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
@@ -10465,6 +11327,7 @@ fn load_saved_controls(
     String,
     u8,
     CockpitConfig,
+    SavedControlsExtras,
 ) {
     let mut filter = base_filter;
     let mut ffb = game_root.map_or_else(FfbSettings::default, seed_ffb_from_ngp_ini);
@@ -10476,9 +11339,11 @@ fn load_saved_controls(
     let mut ai_theme = "stock".to_string();
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let mut cockpit = CockpitConfig::default();
+    let mut extras = SavedControlsExtras::default();
     let Ok(bytes) = fs::read(path) else {
         return (
             filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
+            extras,
         );
     };
     let doc = IniDoc::parse_utf8_or_latin1(&bytes);
@@ -10510,6 +11375,7 @@ fn load_saved_controls(
     }
     if let Some(sec) = doc.section("HUD") {
         hud = HudCustomization::from_ini_section(sec);
+        extras.has_hud_section = true;
     }
     if let Some(sec) = doc.section("Filter") {
         if let Some(v) = sec.get_f32("kb_rise_rate")
@@ -10532,10 +11398,36 @@ fn load_saved_controls(
         {
             filter.steer_stick.max_speed_fade = v.clamp(0.0, 0.85);
         }
+        if let Some(v) = sec.get_f32("axis_curve_c1")
+            && v.is_finite()
+        {
+            filter.steer_axis.curve_c1 = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("axis_curve_c2")
+            && v.is_finite()
+        {
+            filter.steer_axis.curve_c2 = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("axis_speed_fade")
+            && v.is_finite()
+        {
+            filter.steer_axis.max_speed_fade = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("axis_fade_speed")
+            && v.is_finite()
+        {
+            filter.steer_axis.max_speed_fade_speed = v.clamp(0.0, 55.5556);
+        }
     }
     let mut controls_ini_authored_dz = false;
     let mut controls_ini_authored_dz_threshold = false;
     if let Some(sec) = doc.section("FFB") {
+        if let Some(v) = sec.get_bool("enabled") {
+            ffb.enabled = v;
+        }
+        if let Some(v) = sec.get_bool("autocenter") {
+            ffb.autocenter = v;
+        }
         if let Some(v) = sec.get_f32("gain")
             && v.is_finite()
         {
@@ -10590,8 +11482,60 @@ fn load_saved_controls(
     if let Some(sec) = doc.section("COCKPIT") {
         cockpit = CockpitConfig::from_ini_section(sec);
     }
+    if let Some(sec) = doc.section("AUDIO") {
+        extras.audio_mixer = AudioMixerGains::from_ini_section(sec, AudioMixerGains::retail_default());
+        extras.has_audio_section = true;
+    }
+    if let Some(sec) = doc.section("CAMERA") {
+        if let Some(v) = sec.get_f32("chase_radius_m") {
+            extras.camera_settings.radius_m = v.clamp(3.0, 7.0);
+        }
+        if let Some(v) = sec.get_f32("chase_angle_deg") {
+            extras.camera_settings.angle_deg = v.clamp(10.0, 16.0);
+        }
+        if let Some(v) = sec.get_f32("chase_view_angle_deg") {
+            extras.camera_settings.view_angle_deg = v.clamp(9.0, 12.0);
+        }
+        if let Some(v) = sec.get_f32("chase_fov_deg") {
+            extras.camera_settings.fov_deg = v.clamp(45.0, 105.0);
+        }
+        if let Some(v) = sec.get_bool("chase_rigid_follow") {
+            extras.camera_settings.rigid_follow = v;
+        }
+        extras.has_camera_section = true;
+    }
+    if let Some(sec) = doc.section("OPTIONS") {
+        if let Some(v) = sec.get_unquoted("render_quality") {
+            extras.render_quality = RenderQualityPreset::from_ini_str(v);
+        }
+        if let Some(v) = sec.get_unquoted("particle_quality") {
+            extras.particle_quality = ParticleQualityPreset::from_ini_str(v);
+        }
+        if let Some(v) = sec.get_bool("render_car_shadow") {
+            extras.render_car_shadow = v;
+        }
+        if let Some(v) = sec.get_bool("use_cubic_env_maps") {
+            extras.use_cubic_env_maps = v;
+        }
+        if let Some(v) = sec.get_bool("enable_filters") {
+            extras.enable_filters = v;
+        }
+        if let Some(v) = sec.get_bool("auto_gears") {
+            extras.gear_settings.auto_gears = v;
+        }
+        if let Some(v) = sec.get_bool("neutral_lock") {
+            extras.gear_settings.neutral_lock = v;
+        }
+        if let Some(v) = sec.get_bool("clutch_help") {
+            extras.gear_settings.clutch_help = v;
+        }
+        if let Some(v) = sec.get_bool("gear_protection") {
+            extras.gear_settings.gear_protection = v;
+        }
+        extras.has_options_section = true;
+    }
     (
-        filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
+        filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,
     )
 }
 
@@ -10618,6 +11562,10 @@ fn save_controls(
     ai_theme_id: &str,
     ai_difficulty_level: u8,
     cockpit: &CockpitConfig,
+    audio_mixer: &AudioMixerGains,
+    camera_settings: &RbrCameraSettings,
+    gear_settings: &RbrGearSettings,
+    rbr_ini_settings: &RbrIniSettings,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -10630,7 +11578,7 @@ fn save_controls(
         ai_theme_id.trim()
     };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}",
         locale.ext(),
         safe_theme,
         ai_difficulty_level.min(33),
@@ -10640,6 +11588,12 @@ fn save_controls(
         f.steer_digital.fall_rate,
         f.steer_digital.max_speed_fade,
         f.steer_stick.max_speed_fade,
+        f.steer_axis.curve_c1,
+        f.steer_axis.curve_c2,
+        f.steer_axis.max_speed_fade,
+        f.steer_axis.max_speed_fade_speed,
+        u8::from(ffb.enabled),
+        u8::from(ffb.autocenter),
         ffb.gain,
         ffb.sensitivity_tarmac_pct,
         ffb.sensitivity_gravel_pct,
@@ -10647,6 +11601,21 @@ fn save_controls(
         ffb.deadzone,
         ffb.deadzone_threshold,
         u8::from(ffb.invert),
+        audio_mixer.format_ini_section(),
+        camera_settings.radius_m,
+        camera_settings.angle_deg,
+        camera_settings.view_angle_deg,
+        camera_settings.fov_deg,
+        u8::from(camera_settings.rigid_follow),
+        rbr_ini_settings.render_quality.ini_value(),
+        rbr_ini_settings.particle_quality.ini_value(),
+        u8::from(rbr_ini_settings.render_car_shadow),
+        u8::from(rbr_ini_settings.use_cubic_env_maps),
+        u8::from(rbr_ini_settings.enable_filters),
+        u8::from(gear_settings.auto_gears),
+        u8::from(gear_settings.neutral_lock),
+        u8::from(gear_settings.clutch_help),
+        u8::from(gear_settings.gear_protection),
         sim_rig.format_ini_sections(),
         telemetry.format_ini_section(),
         cockpit.format_ini_section(),

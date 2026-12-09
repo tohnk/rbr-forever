@@ -34,6 +34,7 @@ use crate::mirror::{
     MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
 };
 use crate::particle_atlas::ShippedSpriteAtlases;
+use crate::post_process::{PostProcessRenderer, RetailImageFilter};
 use crate::rbrhud::{
     RbrHudGaugeRenderer, RbrHudOverlayPack, RbrHudOverlayRenderer, RbrHudPhase,
     RbrHudTelemetrySnapshot,
@@ -248,6 +249,66 @@ impl HeadlightAnchors {
     }
 }
 
+/// Runtime retail `HedgeHog3D.dll` quality & LOD settings (`[Settings]` in `RichardBurnsRally.ini`,
+/// `HH3D!0x100755a0..0x100771f0`, `RBR!0x0044c890`, `0x0044fa30`, `0x0044fa80`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderQualityConfig {
+    pub preset: rbr_formats::ini::RenderQualityPreset,
+    pub particle_quality: rbr_formats::ini::ParticleQualityPreset,
+    /// `true` when active stage `map_id` is in `EXTENDED_DRAW_DISTANCE_MAPS` (`RBR!0x00466f50`).
+    pub extended_draw_distance_map: bool,
+    /// `[Settings] RenderCarShadow` (`SGraphicsSettings+0x0d`, default `true`).
+    pub render_car_shadow: bool,
+    /// `[Settings] UseCubicEnvironmentMaps` (`SGraphicsSettings+0x0f`, forcibly `false` on `Low`).
+    pub use_cubic_env_maps: bool,
+    /// Optional override for atmospheric scattering (`None` preserves authored stage `scatter_mode`).
+    pub scatter_override: Option<bool>,
+}
+
+impl Default for RenderQualityConfig {
+    fn default() -> Self {
+        Self {
+            preset: rbr_formats::ini::RenderQualityPreset::High,
+            particle_quality: rbr_formats::ini::ParticleQualityPreset::High,
+            extended_draw_distance_map: false,
+            render_car_shadow: true,
+            use_cubic_env_maps: true,
+            scatter_override: None,
+        }
+    }
+}
+
+impl RenderQualityConfig {
+    #[must_use]
+    pub const fn from_rbr_ini(
+        s: &rbr_formats::ini::RbrIniSettings,
+        extended_draw_distance_map: bool,
+    ) -> Self {
+        let use_cubic = !matches!(s.render_quality, rbr_formats::ini::RenderQualityPreset::Low)
+            && s.use_cubic_env_maps;
+        Self {
+            preset: s.render_quality,
+            particle_quality: s.particle_quality,
+            extended_draw_distance_map,
+            render_car_shadow: s.render_car_shadow,
+            use_cubic_env_maps: use_cubic,
+            scatter_override: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn lod_cutoffs(&self) -> rbr_formats::ini::RenderQualityLodCutoffs {
+        self.preset
+            .lod_cutoffs(self.extended_draw_distance_map, false)
+    }
+
+    #[must_use]
+    pub const fn effective_cubic_env_maps(&self) -> bool {
+        self.use_cubic_env_maps
+            && !matches!(self.preset, rbr_formats::ini::RenderQualityPreset::Low)
+    }
+}
+
 /// Live control inputs driving interior driver arm/steering/gearshift/handbrake pose blending
 /// via `Misc/LM_Driver.ini` (`LocoMotion.dll!0x1001ea00`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -389,6 +450,9 @@ struct SceneGpuResources {
     transparent_range: Range<usize>,
     car_plastic_range: Range<usize>,
     reflection_range: Range<usize>,
+    clip_planes_none_range: Range<usize>,
+    clip_planes_ccw_range: Range<usize>,
+    particle_occlusion_range: Range<usize>,
     instanced_groups: Vec<GpuInstancedGroup>,
     inst_opaque_range: Range<usize>,
     inst_cutout_solid_range: Range<usize>,
@@ -443,6 +507,14 @@ pub struct Renderer {
     /// Backface-culled transparent pipeline for retail `CarGlass` / `CarIntGlass` windows
     /// (`HedgeHog3D.dll!0x1007b930` / `0x1001e168`: `D3DCULL_CW` so exterior and interior glass shells cull cleanly).
     car_transparent_pipeline: wgpu::RenderPipeline,
+    /// Depth-only two-sided Z-write pipeline (`CULL=NONE`, `GreaterEqual`, `ColorWrites::empty()`)
+    /// used by `.lbs` `(1, 4)` `ClipPlanes` Pass 1 & `.sgc` `pc_e_premove` (`0x10028ed0` / `0x10074ad0`).
+    depth_only_none_pipeline: wgpu::RenderPipeline,
+    /// Depth-only backface-culled Z-write pipeline (`CULL=CCW`, `GreaterEqual`, `ColorWrites::empty()`)
+    /// used by `.lbs` `(1, 4)` `ClipPlanes` Pass 2 (`0x10028ed0`).
+    depth_only_ccw_pipeline: wgpu::RenderPipeline,
+    /// 1× depth-only `(none, ccw)` pair for rearview mirror & env-cubemap passes when `msaa_samples > 1`.
+    depth_only_pipelines_1x: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     /// Single-pass 1× LDR cutout pipeline used by the 1× rearview mirror RTT pass.
     mirror_cutout_pipeline_1x: wgpu::RenderPipeline,
     /// 1× LDR pipelines `(sky, cloud, superbowl_solid, superbowl_cutout, opaque, double_sided_opaque)`
@@ -464,6 +536,7 @@ pub struct Renderer {
     shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
     shadows_enabled: bool,
     shadow_mode: ShadowMode,
+    render_quality_config: RenderQualityConfig,
     windscreen_params_override: Option<WindscreenShaderParams>,
     frustum_culling_enabled: bool,
     lod_culling_enabled: bool,
@@ -525,12 +598,16 @@ pub struct Renderer {
     rescue_heli_pose: Option<RescueHeliPose>,
     prev_rescue_heli_default: Option<glam::Vec3>,
     screen_fade_alpha: f32,
+    impact_fade_alpha: f32,
+    fps_readout: Option<f32>,
+    replay_music_banner: Option<crate::hud::ReplayMusicBannerOverlay>,
     stage_region: String,
     stage_is_snow: bool,
     lm_driver_config: LmDriverConfig,
     driver_anim: DriverAnimInput,
     hide_driver_in_cockpit: bool,
     cockpit_interior_mode: bool,
+    bumper_camera_mode: bool,
     cockpit_visibility: crate::scene::CockpitVisibilityOverrides,
     start_clock_matrix: Option<glam::Mat4>,
     start_clock_state: StartClockDisplayState,
@@ -549,6 +626,7 @@ pub struct Renderer {
     car_default_ground_y: f32,
     effects_renderer: EffectsRenderer,
     windscreen_renderer: WindscreenRenderer,
+    post_process_renderer: PostProcessRenderer,
     shipped_sprite_textures_loaded: usize,
     hud_renderer: HudRenderer,
     rbrhud_gauge_renderer: RbrHudGaugeRenderer,
@@ -1041,6 +1119,52 @@ impl Renderer {
             Some(wgpu::BlendState::ALPHA_BLENDING),
             msaa_samples,
         );
+        let depth_only_none_pipeline = make_geom_pipeline(
+            "depth_only_none_pipeline",
+            "fs_depth_only",
+            None,
+            true,
+            wgpu::CompareFunction::GreaterEqual,
+            wgpu::ColorWrites::empty(),
+            None,
+            msaa_samples,
+        );
+        let depth_only_ccw_pipeline = make_geom_pipeline(
+            "depth_only_ccw_pipeline",
+            "fs_depth_only",
+            Some(wgpu::Face::Back),
+            true,
+            wgpu::CompareFunction::GreaterEqual,
+            wgpu::ColorWrites::empty(),
+            None,
+            msaa_samples,
+        );
+        let depth_only_pipelines_1x = if msaa_samples > 1 {
+            Some((
+                make_geom_pipeline(
+                    "depth_only_none_pipeline_1x",
+                    "fs_depth_only",
+                    None,
+                    true,
+                    wgpu::CompareFunction::GreaterEqual,
+                    wgpu::ColorWrites::empty(),
+                    None,
+                    1,
+                ),
+                make_geom_pipeline(
+                    "depth_only_ccw_pipeline_1x",
+                    "fs_depth_only",
+                    Some(wgpu::Face::Back),
+                    true,
+                    wgpu::CompareFunction::GreaterEqual,
+                    wgpu::ColorWrites::empty(),
+                    None,
+                    1,
+                ),
+            ))
+        } else {
+            None
+        };
         let mirror_cutout_pipeline_1x = make_geom_pipeline(
             "mirror_cutout_pipeline_1x",
             "fs_main_cutout",
@@ -1376,16 +1500,18 @@ impl Renderer {
         } else {
             0.0
         };
-        let windscreen_renderer =
+        let mut windscreen_renderer =
             WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
+        windscreen_renderer.set_car_windscreen_aspect(scene.windscreen_quad_aspect);
+        let post_process_renderer = PostProcessRenderer::new(&device, config.color_format);
         let hud_renderer =
             HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`37` at MSAA 1×, `43` at MSAA 4× with 1× mirror/env variants).
-        let core_pipelines = if mirror_pipelines_1x.is_some() { 20u64 } else { 14u64 };
-        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 3 + 10 + 2;
+        // all persistent sub-renderers (`44` at MSAA 1×, `52` at MSAA 4× with 1× mirror/env variants).
+        let core_pipelines = if mirror_pipelines_1x.is_some() { 24u64 } else { 16u64 };
+        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 3 + 10 + 2 + PostProcessRenderer::PIPELINE_COUNT as u64;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1422,6 +1548,9 @@ impl Renderer {
             car_plastic_blend_pipeline,
             transparent_pipeline,
             car_transparent_pipeline,
+            depth_only_none_pipeline,
+            depth_only_ccw_pipeline,
+            depth_only_pipelines_1x,
             mirror_cutout_pipeline_1x,
             mirror_pipelines_1x,
             frame_buffer,
@@ -1432,6 +1561,7 @@ impl Renderer {
             shadow_cascade_views,
             shadows_enabled: true,
             shadow_mode: scene.shadow_mode,
+            render_quality_config: RenderQualityConfig::default(),
             windscreen_params_override: None,
             frustum_culling_enabled: true,
             lod_culling_enabled: true,
@@ -1489,12 +1619,16 @@ impl Renderer {
             rescue_heli_pose: None,
             prev_rescue_heli_default: None,
             screen_fade_alpha: 0.0,
+            impact_fade_alpha: 0.0,
+            fps_readout: None,
+            replay_music_banner: None,
             stage_region: scene.stage_region.clone(),
             stage_is_snow: scene.atmosphere.weather_kind.is_snow(),
             lm_driver_config,
             driver_anim: DriverAnimInput::default(),
             hide_driver_in_cockpit: false,
             cockpit_interior_mode: false,
+            bumper_camera_mode: false,
             cockpit_visibility: crate::scene::CockpitVisibilityOverrides::default(),
             start_clock_matrix: scene.start_clock_matrix,
             start_clock_state: StartClockDisplayState::default(),
@@ -1513,6 +1647,7 @@ impl Renderer {
             car_default_ground_y,
             effects_renderer,
             windscreen_renderer,
+            post_process_renderer,
             shipped_sprite_textures_loaded,
             hud_renderer,
             rbrhud_gauge_renderer,
@@ -1658,11 +1793,13 @@ impl Renderer {
         self.rescue_heli_pose = None;
         self.prev_rescue_heli_default = None;
         self.screen_fade_alpha = 0.0;
+        self.impact_fade_alpha = 0.0;
         self.stage_region = scene.stage_region.clone();
         self.stage_is_snow = scene.atmosphere.weather_kind.is_snow();
         self.driver_anim = DriverAnimInput::default();
         self.hide_driver_in_cockpit = false;
         self.cockpit_interior_mode = false;
+        self.bumper_camera_mode = false;
         self.start_clock_matrix = scene.start_clock_matrix;
         self.start_clock_state = StartClockDisplayState::default();
         self.car_interior_mirror_pos = scene.car_crew_anchors.interior_mirror_pos;
@@ -1683,6 +1820,9 @@ impl Renderer {
         );
         self.effects_renderer.set_antennas(&scene.car_antenna_chains);
         self.windscreen_renderer.reset_for_scene();
+        self.windscreen_renderer
+            .set_car_windscreen_aspect(scene.windscreen_quad_aspect);
+        self.post_process_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
         self.frame_dt_s = 0.0;
@@ -1993,6 +2133,7 @@ impl Renderer {
         self.rbrhud_overlay_renderer.reset_timers();
         self.rbrhud_gauge_renderer.reset_timers();
         self.screen_fade_alpha = 0.0;
+        self.impact_fade_alpha = 0.0;
         self.brake_disc_temps_k = [293.15; 4];
         self.env_cubemap.reset_for_scene();
     }
@@ -2087,6 +2228,80 @@ impl Renderer {
         } else {
             0.0
         };
+    }
+
+    /// Sets the retail full-screen red impact fade alpha (`0.0..=1.0`, `RBR!0x00573630`).
+    pub fn set_impact_fade_alpha(&mut self, alpha: f32) {
+        self.impact_fade_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Sets the live FPS readout displayed when `HudCustomization::show_fps` is enabled (`RBR!0x0044d152`).
+    pub fn set_fps_readout(&mut self, fps: Option<f32>) {
+        self.fps_readout = fps.filter(|v| v.is_finite() && *v > 0.0);
+    }
+
+    /// Sets the active Replay music track overlay banner (`RBR!0x004b4490` / `0x004dc2b0`),
+    /// displayed only in Replay mode outside Clean-Video mode.
+    pub fn set_replay_music_banner(
+        &mut self,
+        banner: Option<crate::hud::ReplayMusicBannerOverlay>,
+    ) {
+        self.replay_music_banner = banner;
+    }
+
+    /// Selects the active retail `filter.rbz` post-processing image filter (`RBR!0x00622a40`).
+    /// Setting `RetailImageFilter::Off` immediately frees any offscreen post-process targets.
+    pub fn set_image_filter(&mut self, filter: RetailImageFilter) {
+        self.post_process_renderer.set_filter(filter);
+    }
+
+    /// Cycles the active retail `filter.rbz` post-processing filter (`0..=6 -> 0`, `RBR!0x00621770`).
+    pub fn cycle_image_filter(&mut self) -> RetailImageFilter {
+        let next = self.post_process_renderer.active_filter().next();
+        self.post_process_renderer.set_filter(next);
+        next
+    }
+
+    #[must_use]
+    pub const fn image_filter(&self) -> RetailImageFilter {
+        self.post_process_renderer.active_filter()
+    }
+
+    /// Updates live vehicle speed (m/s) for `CRadialFilter` (`Warp Speed`, `RBR!0x006249c0`).
+    pub fn set_image_filter_speed_mps(&mut self, speed_mps: f32) {
+        self.post_process_renderer.set_car_speed_mps(speed_mps);
+    }
+
+    /// Reports a chassis collision impulse (N·s) for `CTrailFilter` (`Fake motion blur`, `> 7000 -> 4.0 s`).
+    pub fn notify_image_filter_crash_impulse(&mut self, impulse_ns: f32) {
+        self.post_process_renderer
+            .notify_crash_impulse(impulse_ns);
+    }
+
+    /// Returns `true` when offscreen post-process render targets are currently allocated (`false` when `Off`).
+    #[must_use]
+    pub const fn post_process_has_allocated_targets(&self) -> bool {
+        self.post_process_renderer.has_allocated_targets()
+    }
+
+    /// Remaining retail `CTrailFilter` crash-trail countdown in seconds (`0.0` when idle, `4.0` right after `>7000 N·s`).
+    #[must_use]
+    pub const fn image_filter_crash_trail_timer_s(&self) -> f32 {
+        self.post_process_renderer.crash_trail_timer_s()
+    }
+
+    /// Applies runtime retail `HedgeHog3D.dll` quality/LOD presets and toggles (`[Settings]`).
+    pub fn set_render_quality_config(&mut self, cfg: RenderQualityConfig) {
+        self.render_quality_config = cfg;
+    }
+
+    #[must_use]
+    pub const fn render_quality_config(&self) -> RenderQualityConfig {
+        self.render_quality_config
     }
 
     /// Forces all stage `load_birdstrike.lua` placements to arm (`100%`) regardless of the
@@ -3139,6 +3354,12 @@ impl Renderer {
         self.refresh_steering_and_panel_models();
     }
 
+    /// Marks whether a car-hidden bumper camera (`HedgeHog3D!0x10066d20` `[world+0x64c] == 2`) is
+    /// active so `pc_e_premove` cabin particle occlusion is skipped per `0x10076965`.
+    pub fn set_bumper_camera_mode(&mut self, bumper: bool) {
+        self.bumper_camera_mode = bumper;
+    }
+
     /// Sets `NGPCarMenu` per-part cockpit visibility overrides (`CockpitSteeringWheel`,
     /// `CockpitWipers`, `CockpitWindscreen`), applied cleanly during cockpit/interior rendering.
     pub fn set_cockpit_visibility(
@@ -3771,6 +3992,9 @@ impl Renderer {
                 self.setup_state.as_ref(),
                 None,
                 0.0,
+                0.0,
+                None,
+                None,
             );
             self.last_frame_stats = FrameRenderStats::default();
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -3805,7 +4029,19 @@ impl Renderer {
         } else {
             camera.eye
         };
+        let quality_cutoffs = self.render_quality_config.lod_cutoffs();
+        let geom_near_sq = quality_cutoffs.geom_high_lod_m * quality_cutoffs.geom_high_lod_m;
+        let geom_far_dist = (quality_cutoffs.geom_high_lod_m - 50.0).max(50.0);
+        let geom_far_sq = geom_far_dist * geom_far_dist;
+        let interactive_obj_sq =
+            quality_cutoffs.interactive_obj_m * quality_cutoffs.interactive_obj_m;
+        let objblock_primary_sq =
+            quality_cutoffs.objblock_primary_m * quality_cutoffs.objblock_primary_m;
+        let objblock_detail_sq =
+            quality_cutoffs.objblock_detail_m * quality_cutoffs.objblock_detail_m;
+        let skip_detail_objblocks = quality_cutoffs.skip_detail_objblocks;
         let shadows_active = self.shadows_enabled
+            && self.render_quality_config.render_car_shadow
             && (self.shadow_mode == ShadowMode::FullCsm || atmo.car_shadow_alpha > 0.005);
         let shadow_cascade_count = if self.shadow_mode == ShadowMode::RetailClassic {
             1
@@ -3860,7 +4096,8 @@ impl Renderer {
             && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
-        let use_env_cube = self.scene_gpu.as_ref().is_some_and(|s| s.has_player_car);
+        let use_env_cube = self.render_quality_config.effective_cubic_env_maps()
+            && self.scene_gpu.as_ref().is_some_and(|s| s.has_player_car);
         let sc = atmo.scattering;
         let ws = self.windscreen_params_override.unwrap_or_else(|| {
             WindscreenShaderParams::from_rbrhud_config(self.rbrhud_overlay_renderer.config())
@@ -4406,8 +4643,8 @@ impl Renderer {
                                 culled_lod += ch.inst_count;
                                 continue;
                             }
-                            if !ch.has_always_lod && ch.has_non_far && ch_d2 >= 600.0 * 600.0 {
-                                // All Near instances in this chunk are >= 600 m away; check if any Far exist.
+                            if !ch.has_always_lod && ch.has_non_far && ch_d2 >= geom_near_sq {
+                                // All Near instances in this chunk are >= geom_high_lod_m away; check if any Far exist.
                                 let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
                                 if slice.iter().all(|i| i.lod == LodClass::Near) {
                                     culled_lod += ch.inst_count;
@@ -4427,8 +4664,19 @@ impl Renderer {
                             culled_frustum += 1;
                             continue;
                         }
+                        if lod_culling && skip_detail_objblocks && inst.lod == LodClass::ObjBlockDetail {
+                            culled_lod += 1;
+                            continue;
+                        }
                         let need_aabb_d2 = (lod_culling
-                            && (inst.max_draw_dist_sq > 0.0 || inst.min_draw_dist_sq > 0.0))
+                            && (inst.max_draw_dist_sq > 0.0
+                                || inst.min_draw_dist_sq > 0.0
+                                || matches!(
+                                    inst.lod,
+                                    LodClass::InteractiveObject
+                                        | LodClass::ObjBlockPrimary
+                                        | LodClass::ObjBlockDetail
+                                )))
                             || inst.lod == LodClass::Near;
                         if need_aabb_d2 {
                             let d2 = aabb_distance_sq(camera.eye, bmin, bmax);
@@ -4446,12 +4694,34 @@ impl Renderer {
                                 culled_lod += 1;
                                 continue;
                             }
-                            if inst.lod == LodClass::Near && d2 >= 600.0 * 600.0 {
+                            if inst.lod == LodClass::Near && d2 >= geom_near_sq {
+                                culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling
+                                && inst.lod == LodClass::InteractiveObject
+                                && d2 >= interactive_obj_sq
+                            {
+                                culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling
+                                && inst.lod == LodClass::ObjBlockPrimary
+                                && objblock_primary_sq > 0.0
+                                && d2 >= objblock_primary_sq
+                            {
+                                culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling
+                                && inst.lod == LodClass::ObjBlockDetail
+                                && d2 >= objblock_detail_sq
+                            {
                                 culled_lod += 1;
                                 continue;
                             }
                         } else if inst.lod == LodClass::Far
-                            && (bctr - camera.eye).length_squared() <= 550.0 * 550.0
+                            && (bctr - camera.eye).length_squared() <= geom_far_sq
                         {
                             culled_lod += 1;
                             continue;
@@ -4890,9 +5160,15 @@ impl Renderer {
             let mut m_tex: Option<usize> = None;
             let mut m_uniform: Option<u32> = None;
 
-            let mirror_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>); 5] = [
+            let (m_depth_none_pipe, m_depth_ccw_pipe) = match &self.depth_only_pipelines_1x {
+                Some((n, c)) => (n, c),
+                None => (&self.depth_only_none_pipeline, &self.depth_only_ccw_pipeline),
+            };
+            let mirror_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>); 7] = [
                 (m_sb_solid_pipe, scene_gpu.sky_solid_range.clone(), 0..0),
                 (m_sb_cutout_pipe, scene_gpu.sky_cutout_range.clone(), 0..0),
+                (m_depth_none_pipe, scene_gpu.clip_planes_none_range.clone(), 0..0),
+                (m_depth_ccw_pipe, scene_gpu.clip_planes_ccw_range.clone(), 0..0),
                 (
                     m_opaque_pipe,
                     scene_gpu.opaque_range.clone(),
@@ -5111,7 +5387,11 @@ impl Renderer {
                         stats.env_cube_draws_submitted += 1;
                     }
 
-                    let env_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>, f32); 5] =
+                    let (e_depth_none_pipe, e_depth_ccw_pipe) = match &self.depth_only_pipelines_1x {
+                        Some((n, c)) => (n, c),
+                        None => (&self.depth_only_none_pipeline, &self.depth_only_ccw_pipeline),
+                    };
+                    let env_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>, f32); 7] =
                         [
                             (
                                 e_sb_solid_pipe,
@@ -5122,6 +5402,18 @@ impl Renderer {
                             (
                                 e_sb_cutout_pipe,
                                 scene_gpu.sky_cutout_range.clone(),
+                                0..0,
+                                f32::INFINITY,
+                            ),
+                            (
+                                e_depth_none_pipe,
+                                scene_gpu.clip_planes_none_range.clone(),
+                                0..0,
+                                f32::INFINITY,
+                            ),
+                            (
+                                e_depth_ccw_pipe,
+                                scene_gpu.clip_planes_ccw_range.clone(),
                                 0..0,
                                 f32::INFINITY,
                             ),
@@ -5149,7 +5441,7 @@ impl Renderer {
                     {
                         // Vanilla `HedgeHog3D!0x10069f1b` (`highQualityCubicEnvironmentMaps=0`)
                         // skips the secondary detail/cutout object pass in env cubemaps.
-                        if !self.high_quality_env_cubemap && bucket_idx == 4 {
+                        if !self.high_quality_env_cubemap && bucket_idx == 6 {
                             continue;
                         }
                         let mut pipe_bound = false;
@@ -5279,16 +5571,32 @@ impl Renderer {
             }
         }
 
+        let pp_dt_s = if self.rbrhud_dt_s > 0.0 {
+            self.rbrhud_dt_s
+        } else {
+            self.frame_dt_s
+        };
+        self.post_process_renderer.step(pp_dt_s);
+        let pp_scene_active = !overlay_active && self.post_process_renderer.is_active();
         {
-            let ft = self
-                .frame_targets
-                .as_ref()
-                .expect("frame targets ensured");
-            let (color_view, resolve_target, color_store) = if let Some(ref msaa) = ft.msaa_view {
-                (msaa, Some(target_view), wgpu::StoreOp::Discard)
+            let scene_target_view = if pp_scene_active {
+                self.post_process_renderer
+                    .prepare_scene_target(&self.device, width, height)
+                    .unwrap_or(target_view)
             } else {
-                (target_view, None, wgpu::StoreOp::Store)
+                target_view
             };
+            {
+                let ft = self
+                    .frame_targets
+                    .as_ref()
+                    .expect("frame targets ensured");
+                let (color_view, resolve_target, color_store) =
+                    if let Some(ref msaa) = ft.msaa_view {
+                        (msaa, Some(scene_target_view), wgpu::StoreOp::Discard)
+                    } else {
+                        (scene_target_view, None, wgpu::StoreOp::Store)
+                    };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rbr_main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5398,8 +5706,22 @@ impl Renderer {
                             stats.main_draws_culled_frustum += 1;
                             continue;
                         }
+                        if lod_culling_enabled
+                            && skip_detail_objblocks
+                            && d.lod == LodClass::ObjBlockDetail
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
                         let need_aabb_d2 = (lod_culling_enabled
-                            && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
+                            && (d.max_draw_dist_sq > 0.0
+                                || d.min_draw_dist_sq > 0.0
+                                || matches!(
+                                    d.lod,
+                                    LodClass::InteractiveObject
+                                        | LodClass::ObjBlockPrimary
+                                        | LodClass::ObjBlockDetail
+                                )))
                             || d.lod == LodClass::Near;
                         if need_aabb_d2 {
                             let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
@@ -5417,12 +5739,34 @@ impl Renderer {
                                 stats.main_draws_culled_lod += 1;
                                 continue;
                             }
-                            if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                            if d.lod == LodClass::Near && dist_sq >= geom_near_sq {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling_enabled
+                                && d.lod == LodClass::InteractiveObject
+                                && dist_sq >= interactive_obj_sq
+                            {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling_enabled
+                                && d.lod == LodClass::ObjBlockPrimary
+                                && objblock_primary_sq > 0.0
+                                && dist_sq >= objblock_primary_sq
+                            {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling_enabled
+                                && d.lod == LodClass::ObjBlockDetail
+                                && dist_sq >= objblock_detail_sq
+                            {
                                 stats.main_draws_culled_lod += 1;
                                 continue;
                             }
                         } else if d.lod == LodClass::Far
-                            && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                            && (d.bounds_center - camera.eye).length_squared() <= geom_far_sq
                         {
                             stats.main_draws_culled_lod += 1;
                             continue;
@@ -5525,6 +5869,36 @@ impl Renderer {
                 &mut cur_uniform_offset,
                 scene_gpu.sky_cutout_range.clone(),
             );
+
+            // 1b-ii. Classic `.lbs` `(1, 4)` `CHH_ClipPlanes` Z-only prepass
+            //        (`HedgeHog3D.dll!0x10028ed0`): strictly after `SuperBowl` and before
+            //        `Reflection`/`Terrain` (Pass 1 List B `D3DCULL_NONE`, Pass 2 List A `D3DCULL_CCW`).
+            if !scene_gpu.clip_planes_none_range.is_empty() {
+                let mut cp_none_bound = false;
+                submit_static_main(
+                    &mut pass,
+                    &mut stats,
+                    &self.depth_only_none_pipeline,
+                    &mut cp_none_bound,
+                    &mut scene_vb_bound,
+                    &mut cur_tex_set,
+                    &mut cur_uniform_offset,
+                    scene_gpu.clip_planes_none_range.clone(),
+                );
+            }
+            if !scene_gpu.clip_planes_ccw_range.is_empty() {
+                let mut cp_ccw_bound = false;
+                submit_static_main(
+                    &mut pass,
+                    &mut stats,
+                    &self.depth_only_ccw_pipeline,
+                    &mut cp_ccw_bound,
+                    &mut scene_vb_bound,
+                    &mut cur_tex_set,
+                    &mut cur_uniform_offset,
+                    scene_gpu.clip_planes_ccw_range.clone(),
+                );
+            }
 
             // 1c. Pre-terrain `.lbs` `(1, 7)` `CHH_KReflectionObject` lake/sky reflections
             //     (`HedgeHog3D.dll!0x1007566b -> 0x10030da0`, `0x10057bb5`, `Audit C R2`):
@@ -5738,8 +6112,22 @@ impl Renderer {
                         stats.main_draws_culled_frustum += 1;
                         continue;
                     }
+                    if lod_culling_enabled
+                        && skip_detail_objblocks
+                        && d.lod == LodClass::ObjBlockDetail
+                    {
+                        stats.main_draws_culled_lod += 1;
+                        continue;
+                    }
                     let need_aabb_d2 = (lod_culling_enabled
-                        && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
+                        && (d.max_draw_dist_sq > 0.0
+                            || d.min_draw_dist_sq > 0.0
+                            || matches!(
+                                d.lod,
+                                LodClass::InteractiveObject
+                                    | LodClass::ObjBlockPrimary
+                                    | LodClass::ObjBlockDetail
+                            )))
                         || d.lod == LodClass::Near;
                     if need_aabb_d2 {
                         let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
@@ -5757,12 +6145,34 @@ impl Renderer {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
-                        if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                        if d.lod == LodClass::Near && dist_sq >= geom_near_sq {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::InteractiveObject
+                            && dist_sq >= interactive_obj_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockPrimary
+                            && objblock_primary_sq > 0.0
+                            && dist_sq >= objblock_primary_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockDetail
+                            && dist_sq >= objblock_detail_sq
+                        {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
                     } else if d.lod == LodClass::Far
-                        && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                        && (d.bounds_center - camera.eye).length_squared() <= geom_far_sq
                     {
                         stats.main_draws_culled_lod += 1;
                         continue;
@@ -6042,8 +6452,22 @@ impl Renderer {
                         stats.main_draws_culled_frustum += 1;
                         continue;
                     }
+                    if lod_culling_enabled
+                        && skip_detail_objblocks
+                        && d.lod == LodClass::ObjBlockDetail
+                    {
+                        stats.main_draws_culled_lod += 1;
+                        continue;
+                    }
                     let need_aabb_d2 = (lod_culling_enabled
-                        && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
+                        && (d.max_draw_dist_sq > 0.0
+                            || d.min_draw_dist_sq > 0.0
+                            || matches!(
+                                d.lod,
+                                LodClass::InteractiveObject
+                                    | LodClass::ObjBlockPrimary
+                                    | LodClass::ObjBlockDetail
+                            )))
                         || d.lod == LodClass::Near;
                     if need_aabb_d2 {
                         let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
@@ -6061,12 +6485,34 @@ impl Renderer {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
-                        if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                        if d.lod == LodClass::Near && dist_sq >= geom_near_sq {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::InteractiveObject
+                            && dist_sq >= interactive_obj_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockPrimary
+                            && objblock_primary_sq > 0.0
+                            && dist_sq >= objblock_primary_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockDetail
+                            && dist_sq >= objblock_detail_sq
+                        {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
                     } else if d.lod == LodClass::Far
-                        && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                        && (d.bounds_center - camera.eye).length_squared() <= geom_far_sq
                     {
                         stats.main_draws_culled_lod += 1;
                         continue;
@@ -6212,11 +6658,42 @@ impl Renderer {
                         }
                     }
                 }
+                if bound_frame_bg {
+                    need_geom_frame_bg = false;
+                }
+            }
+
+            // 2f. `.sgc` `pc_e_premove` (`NHedgehog::COcclusionGeometry`, `HedgeHog3D.dll!0x10074ad0`)
+            //     Z-only cabin shell drawn right after transparent car glass and before 3D world
+            //     particles, strictly gated to exterior car-visible cameras (`!cockpit && !bumper`).
+            if !scene_gpu.particle_occlusion_range.is_empty()
+                && !self.cockpit_interior_mode
+                && !self.bumper_camera_mode
+                && (!self.car_is_dynamic || self.models[1] != glam::Mat4::ZERO)
+            {
+                if need_geom_frame_bg {
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    stats.bind_group_switches += 1;
+                    stats.main_bind_group_switches += 1;
+                }
+                let mut po_pipe_bound = false;
+                submit_static_main(
+                    &mut pass,
+                    &mut stats,
+                    &self.depth_only_none_pipeline,
+                    &mut po_pipe_bound,
+                    &mut scene_vb_bound,
+                    &mut cur_tex_set,
+                    &mut cur_uniform_offset,
+                    scene_gpu.particle_occlusion_range.clone(),
+                );
             }
 
             // 3. Translucent wheel-spray particles, 3D precipitation (shared pipeline/BGs), and flares.
-            self.effects_renderer
-                .draw_particles_and_precipitation(&mut pass, &self.shadow_frame_bind_group);
+            if self.render_quality_config.particle_quality.particles_enabled() {
+                self.effects_renderer
+                    .draw_particles_and_precipitation(&mut pass, &self.shadow_frame_bind_group);
+            }
             self.live_world_renderer
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
@@ -6239,27 +6716,40 @@ impl Renderer {
             } else {
                 self.frame_dt_s
             };
-            self.sun_flare_renderer.render(
-                &self.queue,
-                &mut encoder,
-                target_view,
-                width,
-                height,
-                camera.eye,
-                cam_fwd,
-                vp,
-                flare_sun_dir,
-                atmo.car_shadow_alpha,
-                atmo.night_dusk_factor,
-                sun_dt_s,
-            );
+                self.sun_flare_renderer.render(
+                    &self.queue,
+                    &mut encoder,
+                    scene_target_view,
+                    width,
+                    height,
+                    camera.eye,
+                    cam_fwd,
+                    vp,
+                    flare_sun_dir,
+                    atmo.car_shadow_alpha,
+                    atmo.night_dusk_factor,
+                    sun_dt_s,
+                );
+            }
+
+            // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
+            // (`WS_Broken.dds`); suppressed while the full-screen launcher menu or loading screen is active.
+            if !overlay_active {
+                self.windscreen_renderer.render(
+                    &self.queue,
+                    &mut encoder,
+                    scene_target_view,
+                    width,
+                    height,
+                );
+            }
         }
 
-        // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
-        // (`WS_Broken.dds`); suppressed while the full-screen launcher menu or loading screen is active.
-        if !overlay_active {
-            self.windscreen_renderer
-                .render(&self.queue, &mut encoder, target_view, width, height);
+        // 4a. Retail `filter.rbz` post-processing (`CPC_ImageFilter`, `RBR!0x00621af0`):
+        //     ZERO offscreen RTs and ZERO passes when `RetailImageFilter::Off`.
+        if pp_scene_active {
+            self.post_process_renderer
+                .render(&self.device, &self.queue, &mut encoder, target_view);
         }
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
@@ -6338,6 +6828,7 @@ impl Renderer {
             || self.loading_state.is_some()
             || self.setup_state.is_some()
             || self.screen_fade_alpha > 0.001
+            || self.impact_fade_alpha > 0.001
         {
             self.hud_renderer.render(
                 &self.device,
@@ -6351,6 +6842,9 @@ impl Renderer {
                 self.setup_state.as_ref(),
                 self.camera_editor_state.as_ref(),
                 self.screen_fade_alpha,
+                self.impact_fade_alpha,
+                self.fps_readout,
+                self.replay_music_banner.as_ref(),
             );
         } else {
             self.hud_renderer.clear_last_quad_count();
@@ -6591,7 +7085,12 @@ const fn sampler_wgpu_mode(idx: usize) -> wgpu::AddressMode {
 }
 
 #[inline]
-const fn draw_bucket_index(layer: RenderLayer, alpha_cutout: bool, car_plastic_opacity: bool) -> u8 {
+const fn draw_bucket_index(
+    layer: RenderLayer,
+    alpha_cutout: bool,
+    car_plastic_opacity: bool,
+    cull_backface: bool,
+) -> u8 {
     if car_plastic_opacity {
         return 6; // car_plastic_blend -> car_plastic_blend_pipeline (ZWrite=true, AlphaBlend, Cull=None)
     }
@@ -6603,6 +7102,8 @@ const fn draw_bucket_index(layer: RenderLayer, alpha_cutout: bool, car_plastic_o
         (RenderLayer::Cutout | RenderLayer::Opaque, true) => 4, // cutout_alpha -> cutout_pipeline
         (RenderLayer::Transparent, _) => 5, // transparent -> transparent_pipeline
         (RenderLayer::Reflection, _) => 7, // pre-terrain ordered reflection -> transparent_pipeline
+        (RenderLayer::ClipPlanes, _) => if cull_backface { 9 } else { 8 }, // List B NONE (8) / List A CCW (9)
+        (RenderLayer::ParticleOcclusion, _) => 10, // pc_e_premove Z-only cabin shell
     }
 }
 
@@ -6890,7 +7391,12 @@ fn build_scene_gpu_resources(
         } else {
             0.0
         };
-        let bucket = draw_bucket_index(d.layer, d.alpha_cutout, d.car_plastic_opacity);
+        let bucket = draw_bucket_index(
+            d.layer,
+            d.alpha_cutout,
+            d.car_plastic_opacity,
+            d.cull_backface,
+        );
         let hidden = d
             .animated_char_idx
             .and_then(|ci| scene.animated_characters.get(ci))
@@ -6951,7 +7457,7 @@ fn build_scene_gpu_resources(
         }
     });
 
-    let mut bucket_counts = [0usize; 8];
+    let mut bucket_counts = [0usize; 11];
     for p in &pending_draws {
         bucket_counts[p.bucket as usize] += 1;
     }
@@ -6963,6 +7469,9 @@ fn build_scene_gpu_resources(
     let b5 = b4.end..b4.end + bucket_counts[5];
     let b6 = b5.end..b5.end + bucket_counts[6];
     let b7 = b6.end..b6.end + bucket_counts[7];
+    let b8 = b7.end..b7.end + bucket_counts[8];
+    let b9 = b8.end..b8.end + bucket_counts[9];
+    let b10 = b9.end..b9.end + bucket_counts[10];
 
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut orig_draw_to_sorted: Vec<Option<usize>> = vec![None; scene.draws.len()];
@@ -7240,6 +7749,9 @@ fn build_scene_gpu_resources(
         transparent_range: b5,
         car_plastic_range: b6,
         reflection_range: b7,
+        clip_planes_none_range: b8,
+        clip_planes_ccw_range: b9,
+        particle_occlusion_range: b10,
         instanced_groups,
         inst_opaque_range: ib0,
         inst_cutout_solid_range: ib1,

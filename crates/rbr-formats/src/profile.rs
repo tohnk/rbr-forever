@@ -111,6 +111,245 @@ pub fn rbr_save_checksum(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Retail `SPacenoteSettings` (`g_MenuSettings+0x348`, `0x01660b40`) decoded from the 60-byte
+/// `ECAP` (`'PACE'`) profile chunk (`RBR!0x00586940`, `0x00588420`, `0x005887b0`).
+///
+/// Provenance: rbr_sse_non4gb:0x00586940, rbr_sse_non4gb:0x00588420, rbr_sse_non4gb:0x005887b0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RbrPacenoteSettings {
+    /// `PN_STACK` (`0..=4`): number of stacked upcoming 2D pacenotes.
+    pub stack_count: u8,
+    /// `CHKP_TIMES`: show split/checkpoint time popup.
+    pub show_checkpoint_times: bool,
+    /// `IG_CLOCK`: show in-game stage clock.
+    pub show_clock: bool,
+    /// HUD sub-element enable (`SPacenoteSettings+0x18`, `RBR!0x00579364`).
+    pub show_hud_sub_element: bool,
+    /// `AID_MARKER`: show 3D road pacenote markers (`RBR!0x00576681`).
+    pub show_3d_markers: bool,
+    /// `PACENOTES`: master pacenote enable (`RBR!0x00579118`).
+    pub enabled: bool,
+    /// `DISTANCE`: show numeric distance readout on pacenote icon.
+    pub show_distance: bool,
+    /// `DIST_CNTDWN`: show live distance countdown bar/ticks.
+    pub show_distance_countdown: bool,
+    /// 2D pacenote stack master enable (`SPacenoteSettings+0x38`, wire slot 10 before slot 11).
+    pub show_2d_stack: bool,
+    /// `CALLOUTD` (`SPacenoteSettings+0x34`, wire slot 11): callout lookahead lead time (`0.05..=8.0 s`, def `4.0 s`).
+    pub callout_lead_s: f32,
+    /// Minimum vehicle speed for pacenote callout trigger (`SPacenoteSettings+0x40`, def `25.0 km/h`, `RBR!0x00478886`).
+    pub min_callout_speed_kmh: f32,
+}
+
+impl Default for RbrPacenoteSettings {
+    fn default() -> Self {
+        Self {
+            stack_count: 0,
+            show_checkpoint_times: true,
+            show_clock: true,
+            show_hud_sub_element: true,
+            show_3d_markers: false,
+            enabled: true,
+            show_distance: false,
+            show_distance_countdown: false,
+            show_2d_stack: true,
+            callout_lead_s: 4.0,
+            min_callout_speed_kmh: 25.0,
+        }
+    }
+}
+
+/// Retail `SDisplaySettings` (`g_MenuSettings+0x4b0`, `0x01660ca8`) decoded from the 80-byte
+/// `PSID` (`'DISP'`) profile chunk (`RBR!0x00586800`, `0x00587480`, `0x00587930`).
+///
+/// Provenance: rbr_sse_non4gb:0x00586800, rbr_sse_non4gb:0x00587480, rbr_sse_non4gb:0x00587930
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RbrDisplaySettings {
+    /// `DIGIDASH` (`+0x40`, wire slot 13): enable on-screen digidash.
+    pub digidash_enabled: bool,
+    /// `DIGIDASH_SZ` (`+0x44`, wire slot 14): `false` = Minimal, `true` = Full.
+    pub digidash_full: bool,
+    /// Speed unit toggle (`+0x58`, wire slot 18): `true` = km/h (metric), `false` = mph (imperial).
+    /// Decoded via `raw_u32 != 0` to tolerate retail's `cvtsi2ss`/raw-`u32` serialization bug
+    /// (`0x005878d7` / `0x00587a75`, which converges to `0x4e9d3a75` on `pfMULLIGATAWNY.rbr`).
+    pub metric_units: bool,
+}
+
+impl Default for RbrDisplaySettings {
+    fn default() -> Self {
+        Self {
+            digidash_enabled: true,
+            digidash_full: false,
+            metric_units: true,
+        }
+    }
+}
+
+/// Retail `SCameraSettings` (`g_MenuSettings+0x590`, `0x01660d88`) decoded from the 48-byte
+/// `EMAC` (`'CAME'`) profile chunk (`RBR!0x00586860`, `0x00587b40`, `0x00587e70`).
+///
+/// Strictly Chase Camera geometry & FOV settings (cockpit seat offsets live per-car in
+/// `Cars/<car>/<car>.ini` and `PaceNote.dll`).
+///
+/// Provenance: rbr_sse_non4gb:0x00586860, rbr_sse_non4gb:0x00587b40, rbr_sse_non4gb:0x00587e70, rbr_sse_non4gb:0x00486530
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RbrCameraSettings {
+    /// `CAM_RADIUS` (`+0x0c`, wire slot 0): chase spherical radius (`3.0..=7.0 m`, def `4.4 m`).
+    pub radius_m: f32,
+    /// `CAM_ANGLE` (`+0x10`, wire slot 1): chase elevation angle above horizontal (`10.0..=16.0°`, def `13.0°`).
+    pub angle_deg: f32,
+    /// `VW_ANGLE` (`+0x14`, wire slot 2): chase aim depression angle (`9.0..=12.0°`, def `11.0°`).
+    pub view_angle_deg: f32,
+    /// Chase orbit yaw angle (`+0x18`, wire slot 3, def `0.0 rad`).
+    pub orbit_yaw_rad: f32,
+    /// Max chase distance slack margin (`+0x20`, wire slot 4, def `1.0 m`, `RBR!0x004894f8`).
+    pub max_dist_slack_m: f32,
+    /// Chase vertical FOV (`+0x2c`, wire slot 6, def `75.0°`, `RBR!0x0048654b`).
+    pub fov_deg: f32,
+    /// Min chase distance clamp (`+0x30`, wire slot 7, def `3.0 m`, `RBR!0x00489570`).
+    pub min_dist_clamp_m: f32,
+    /// 64-slot chase heading ring-buffer lag divisor (`+0x34`, wire slot 8, def `0.8 s`, `RBR!0x004891f7`).
+    pub lag_divisor_s: f32,
+    /// Rigid-follow flag (`+0x1c`, wire slot 9): bypasses 64-slot lag ring buffer (`RBR!0x004891ac`).
+    pub rigid_follow: bool,
+    /// Camera debug HUD overlay flag (`+0x24`, wire slot 10, `RBR!0x00487483`).
+    pub debug_overlay: bool,
+}
+
+impl Default for RbrCameraSettings {
+    fn default() -> Self {
+        Self {
+            radius_m: 4.4,
+            angle_deg: 13.0,
+            view_angle_deg: 11.0,
+            orbit_yaw_rad: 0.0,
+            max_dist_slack_m: 1.0,
+            fov_deg: 75.0,
+            min_dist_clamp_m: 3.0,
+            lag_divisor_s: 0.8,
+            rigid_follow: false,
+            debug_overlay: false,
+        }
+    }
+}
+
+impl RbrCameraSettings {
+    /// Exact retail chase aim-target vertical offset (`RBR!0x00486530`):
+    /// `radius * sin(vw_rad) / sin(3*pi/2 - cam_rad + vw_rad)`.
+    ///
+    /// Note that `sin(3*pi/2 - theta) = -cos(theta)`, so the retail signed value is negative
+    /// (magnitude `radius * sin(vw_rad) / cos(cam_rad - vw_rad)`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00486530
+    #[must_use]
+    pub fn aim_y_offset_m(&self) -> f32 {
+        let cam_rad = self.angle_deg.to_radians();
+        let vw_rad = self.view_angle_deg.to_radians();
+        let denom = (1.5 * std::f32::consts::PI - cam_rad + vw_rad).sin();
+        if denom.abs() < 1e-5 {
+            return 0.0;
+        }
+        self.radius_m * vw_rad.sin() / denom
+    }
+}
+
+/// Retail `SSoundSettings` (`g_MenuSettings+0x600`, `0x01660df8`) decoded from the 44-byte
+/// `NUOS` (`'SOUN'`) profile chunk (`RBR!0x005868e0`, `0x00587ff0`, `0x005882d0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005868e0, rbr_sse_non4gb:0x00587ff0, rbr_sse_non4gb:0x005882d0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RbrSoundSettings {
+    /// `ENG_VOL` (`+0x10`, wire slot 1, def `0.90`).
+    pub eng_vol: f32,
+    /// `CODRV_VOL` (`+0x14`, wire slot 2, def `0.90`).
+    pub codrv_vol: f32,
+    /// `EFF_VOL` (`+0x18`, wire slot 3, def `0.90`).
+    pub eff_vol: f32,
+    /// `MUS_VOL` (`+0x1c`, wire slot 4, def `0.90`).
+    pub mus_vol: f32,
+    /// `TIRE_VOL` (`+0x20`, wire slot 5, def `0.90`).
+    pub tire_vol: f32,
+    /// `RPLMUS_VOL` (`+0x24`, wire slot 6, def `0.90`).
+    pub rplmus_vol: f32,
+    /// Audio filter mode (`+0x2c`, wire slot 8, def `2`, read by `RBR!0x004cec5b`).
+    pub audio_filter_mode: u32,
+    /// Co-driver / speech language ID (`+0x38`, wire slot 9, `RBR!0x004482e0`/`0x00496bd0`).
+    pub language_id: u32,
+    /// `OSND_INCAR` (`+0x30`, def `false`): **not** serialized in `NUOS`, persisted in `controls.ini`.
+    pub force_in_car_sound: bool,
+}
+
+impl Default for RbrSoundSettings {
+    fn default() -> Self {
+        Self {
+            eng_vol: 0.90,
+            codrv_vol: 0.90,
+            eff_vol: 0.90,
+            mus_vol: 0.90,
+            tire_vol: 0.90,
+            rplmus_vol: 0.90,
+            audio_filter_mode: 2,
+            language_id: 0,
+            force_in_car_sound: false,
+        }
+    }
+}
+
+/// Retail `SGearSettings` (`g_MenuSettings+0x698`, `0x01660e90`) decoded from the first 20-byte
+/// `RAEG` (`'GEAR'`) profile chunk (`RBR!0x00586a30`, `0x00588f50`, `0x00589080`).
+///
+/// Provenance: rbr_sse_non4gb:0x00586a30, rbr_sse_non4gb:0x00588f50, rbr_sse_non4gb:0x00589080
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RbrGearSettings {
+    /// `DEF_GEARS` (`+0x0c`): `false` = Manual, `true` = Automatic.
+    pub auto_gears: bool,
+    /// `CS_NEUTRALLOCK` (`+0x10`): neutral lock flag.
+    pub neutral_lock: bool,
+    /// `CLUTCH_HLP` (`+0x14`): automatic clutch help.
+    pub clutch_help: bool,
+    /// `GEAR_PROT` (`+0x18`): downshift over-rev gear protection.
+    pub gear_protection: bool,
+}
+
+impl Default for RbrGearSettings {
+    fn default() -> Self {
+        Self {
+            auto_gears: false,
+            neutral_lock: false,
+            clutch_help: true,
+            gear_protection: true,
+        }
+    }
+}
+
+/// Retail `SForceFeedBackSettings` (`g_MenuSettings+0x6d0`, `0x01660ec8`) decoded from the second
+/// 20-byte `RAEG` (retail duplicate `'GEAR'` tag) profile chunk (`RBR!0x00586a90`, `0x00589100`,
+/// `0x005891d0`, `0x00589310`).
+///
+/// Provenance: rbr_sse_non4gb:0x00586a90, rbr_sse_non4gb:0x00589100, rbr_sse_non4gb:0x005891d0, rbr_sse_non4gb:0x00589310
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RbrFfbProfileSettings {
+    /// `FRCFEEDBK` (`+0x0c`): master FFB enable.
+    pub enabled: bool,
+    /// `STRENGTH` (`+0x10`): master FFB strength (`0.0..=1.0`, def `1.0`).
+    pub strength: f32,
+    /// `DIRECTION` (`+0x14`): `0` = INVERSE (`invert_direction = true`), `1` = NORMAL (`false`).
+    pub invert_direction: bool,
+    /// `FF_AUTOCENTER` (`+0x18`): DirectInput `DIPROP_AUTOCENTER` enable.
+    pub autocenter: bool,
+}
+
+impl Default for RbrFfbProfileSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strength: 1.0,
+            invert_direction: false,
+            autocenter: true,
+        }
+    }
+}
+
 /// One driver profile slot decoded from a retail binary `SavedGames/pf*.rbr` file (`RBR!0x0059a4d0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryRbrProfileEntry {
@@ -121,13 +360,25 @@ pub struct BinaryRbrProfileEntry {
 }
 
 /// Parsed binary `SavedGames/pf*.rbr` save file (`RBR!0x0049ea80`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BinaryRbrProfile {
     pub version: u32,
     pub game_mode: u32,
     pub current_index: u32,
     pub entries: Vec<BinaryRbrProfileEntry>,
     pub has_season: bool,
+    /// Decoded `ECAP` (`'PACE'`) chunk if present in header (`RBR!0x005887b0`).
+    pub pacenotes: Option<RbrPacenoteSettings>,
+    /// Decoded `PSID` (`'DISP'`) chunk if present in header (`RBR!0x00587930`).
+    pub display: Option<RbrDisplaySettings>,
+    /// Decoded `EMAC` (`'CAME'`) chunk if present in header (`RBR!0x00587e70`).
+    pub camera: Option<RbrCameraSettings>,
+    /// Decoded `NUOS` (`'SOUN'`) chunk if present in header (`RBR!0x005882d0`).
+    pub sound: Option<RbrSoundSettings>,
+    /// Decoded first `RAEG` (`'GEAR'`) chunk if present in header (`RBR!0x00589080`).
+    pub gears: Option<RbrGearSettings>,
+    /// Decoded second `RAEG` (`SForceFeedBackSettings`) chunk if present (`RBR!0x00589310`).
+    pub ffb: Option<RbrFfbProfileSettings>,
 }
 
 impl BinaryRbrProfile {
@@ -264,12 +515,134 @@ impl BinaryRbrProfile {
             })
             .unwrap_or(false);
 
+        let read_word_u32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        let read_word_f32 = |buf: &[u8], off: usize, default: f32| -> f32 {
+            let v = f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            if v.is_finite() { v } else { default }
+        };
+
+        // Decode optional `SMenuSettings` binary chunks in `plain[12..prof_pos]`.
+        // Missing chunks cleanly yield `None` so synthetic minimal test headers stay valid.
+        let header = &plain[12..prof_pos];
+        let pacenotes = header
+            .windows(4)
+            .position(|w| w == b"ECAP")
+            .filter(|&rel| rel + 60 <= header.len())
+            .map(|rel| {
+                let b = &header[rel + 4..rel + 60];
+                RbrPacenoteSettings {
+                    stack_count: read_word_u32(b, 0).min(4) as u8,
+                    show_checkpoint_times: read_word_u32(b, 4) != 0,
+                    show_clock: read_word_u32(b, 8) != 0,
+                    show_hud_sub_element: read_word_u32(b, 12) != 0,
+                    show_3d_markers: read_word_u32(b, 16) != 0,
+                    enabled: read_word_u32(b, 20) != 0,
+                    show_distance: read_word_u32(b, 28) != 0,
+                    show_distance_countdown: read_word_u32(b, 32) != 0,
+                    // Retail wire-order quirk (`0x00588420`/`0x005887b0`): slot 10 (`+0x38`) precedes slot 11 (`+0x34`).
+                    show_2d_stack: read_word_u32(b, 40) != 0,
+                    callout_lead_s: read_word_f32(b, 44, 4.0).clamp(0.05, 8.0),
+                    min_callout_speed_kmh: read_word_f32(b, 52, 25.0).max(0.0),
+                }
+            });
+        let display = header
+            .windows(4)
+            .position(|w| w == b"PSID")
+            .filter(|&rel| rel + 80 <= header.len())
+            .map(|rel| {
+                let b = &header[rel + 4..rel + 80];
+                RbrDisplaySettings {
+                    digidash_enabled: read_word_u32(b, 13 * 4) != 0,
+                    digidash_full: read_word_u32(b, 14 * 4) != 0,
+                    // Retail `0x005878d7` / `0x00587a75` float-in-int quirk: any nonzero u32 means metric (km/h).
+                    metric_units: read_word_u32(b, 18 * 4) != 0,
+                }
+            });
+        let camera = header
+            .windows(4)
+            .position(|w| w == b"EMAC")
+            .filter(|&rel| rel + 48 <= header.len())
+            .map(|rel| {
+                let b = &header[rel + 4..rel + 48];
+                RbrCameraSettings {
+                    radius_m: read_word_f32(b, 0, 4.4).clamp(1.5, 12.0),
+                    angle_deg: read_word_f32(b, 4, 13.0).clamp(1.0, 45.0),
+                    view_angle_deg: read_word_f32(b, 8, 11.0).clamp(0.0, 45.0),
+                    orbit_yaw_rad: read_word_f32(b, 12, 0.0),
+                    max_dist_slack_m: read_word_f32(b, 16, 1.0).clamp(0.0, 10.0),
+                    fov_deg: read_word_f32(b, 24, 75.0).clamp(30.0, 120.0),
+                    min_dist_clamp_m: read_word_f32(b, 28, 3.0).clamp(0.5, 10.0),
+                    lag_divisor_s: read_word_f32(b, 32, 0.8).clamp(0.05, 5.0),
+                    // Trailing u32 slots 9 & 10 (`+0x1c` & `+0x24`, `0x00587b40`/`0x00587e70`).
+                    rigid_follow: read_word_u32(b, 36) != 0,
+                    debug_overlay: read_word_u32(b, 40) != 0,
+                }
+            });
+        let sound = header
+            .windows(4)
+            .position(|w| w == b"NUOS")
+            .filter(|&rel| rel + 44 <= header.len())
+            .map(|rel| {
+                let b = &header[rel + 4..rel + 44];
+                RbrSoundSettings {
+                    eng_vol: read_word_f32(b, 4, 0.90).clamp(0.0, 1.0),
+                    codrv_vol: read_word_f32(b, 8, 0.90).clamp(0.0, 1.0),
+                    eff_vol: read_word_f32(b, 12, 0.90).clamp(0.0, 1.0),
+                    mus_vol: read_word_f32(b, 16, 0.90).clamp(0.0, 1.0),
+                    tire_vol: read_word_f32(b, 20, 0.90).clamp(0.0, 1.0),
+                    rplmus_vol: read_word_f32(b, 24, 0.90).clamp(0.0, 1.0),
+                    audio_filter_mode: read_word_u32(b, 32),
+                    language_id: read_word_u32(b, 36),
+                    force_in_car_sound: false,
+                }
+            });
+        let gear_pos = header
+            .windows(4)
+            .position(|w| w == b"RAEG")
+            .filter(|&rel| rel + 20 <= header.len());
+        let gears = gear_pos.map(|rel| {
+            let b = &header[rel + 4..rel + 20];
+            RbrGearSettings {
+                auto_gears: read_word_u32(b, 0) != 0,
+                neutral_lock: read_word_u32(b, 4) != 0,
+                clutch_help: read_word_u32(b, 8) != 0,
+                gear_protection: read_word_u32(b, 12) != 0,
+            }
+        });
+        let ffb = gear_pos
+            .and_then(|first| {
+                let after = first + 20;
+                header
+                    .get(after..)?
+                    .windows(4)
+                    .position(|w| w == b"RAEG")
+                    .map(|rel| after + rel)
+            })
+            .filter(|&rel| rel + 20 <= header.len())
+            .map(|rel| {
+                let b = &header[rel + 4..rel + 20];
+                RbrFfbProfileSettings {
+                    enabled: read_word_u32(b, 0) != 0,
+                    strength: read_word_f32(b, 4, 1.0).clamp(0.0, 1.0),
+                    invert_direction: read_word_u32(b, 8) == 0,
+                    autocenter: read_word_u32(b, 12) != 0,
+                }
+            });
+
         Ok(Self {
             version,
             game_mode,
             current_index,
             entries,
             has_season,
+            pacenotes,
+            display,
+            camera,
+            sound,
+            gears,
+            ffb,
         })
     }
 
@@ -927,5 +1300,61 @@ mod tests {
             BinaryRbrProfile::parse(&bad_plain).is_err(),
             "0x0059a4d0 must reject missing/corrupted FORP end tag"
         );
+    }
+
+    #[test]
+    fn stage1d_b3_shipped_mulligatawny_profile_decodes_soun_pace_came_disp_gear_ffb_chunks() {
+        let cam_def = RbrCameraSettings::default();
+        // Exact `RBR!0x00486530` law-of-sines aim offset: `4.4 * sin(11°) / sin(270° - 13° + 11°)`.
+        let expected_aim = 4.4f32 * 11.0f32.to_radians().sin()
+            / (1.5 * std::f32::consts::PI - 13.0f32.to_radians() + 11.0f32.to_radians()).sin();
+        assert!((cam_def.aim_y_offset_m() - expected_aim).abs() < 1e-6);
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/SavedGames/pfMULLIGATAWNY.rbr");
+        if !path.is_file() {
+            return;
+        }
+        let raw = fs::read(&path).expect("read shipped pfMULLIGATAWNY.rbr");
+        let parsed = BinaryRbrProfile::parse(&raw).expect("parse shipped pfMULLIGATAWNY.rbr");
+
+        let sound = parsed.sound.expect("NUOS (SOUN) chunk present");
+        assert!((sound.eng_vol - 1.0).abs() < 1e-5);
+        assert!((sound.codrv_vol - 0.90).abs() < 1e-5);
+        assert!((sound.eff_vol - 0.20).abs() < 1e-5);
+        assert!((sound.mus_vol - 0.15).abs() < 1e-5);
+        assert!((sound.tire_vol - 0.25).abs() < 1e-5);
+        assert!((sound.rplmus_vol - 0.0).abs() < 1e-5);
+        assert_eq!(sound.audio_filter_mode, 2);
+        assert_eq!(sound.language_id, 0);
+        assert!(!sound.force_in_car_sound);
+
+        let cam = parsed.camera.expect("EMAC (CAME) chunk present");
+        assert!((cam.radius_m - 4.4).abs() < 1e-5);
+        assert!((cam.angle_deg - 13.0).abs() < 1e-5);
+        assert!((cam.view_angle_deg - 11.0).abs() < 1e-5);
+        assert!((cam.fov_deg - 75.0).abs() < 1e-5);
+        assert!((cam.min_dist_clamp_m - 3.0).abs() < 1e-5);
+        assert!((cam.lag_divisor_s - 0.8).abs() < 1e-5);
+        assert!(!cam.rigid_follow);
+        assert!(!cam.debug_overlay);
+
+        let disp = parsed.display.expect("PSID (DISP) chunk present");
+        assert!(disp.metric_units, "DISP[18] = 0x4e9d3a75 nonzero must decode metric_units = true");
+
+        let pace = parsed.pacenotes.expect("ECAP (PACE) chunk present");
+        assert!(pace.enabled);
+        assert!((pace.callout_lead_s - 4.0).abs() < 1e-5);
+        assert!((pace.min_callout_speed_kmh - 25.0).abs() < 1e-5);
+
+        let gears = parsed.gears.expect("first RAEG (SGearSettings) chunk present");
+        assert!(gears.auto_gears);
+        assert!(!gears.neutral_lock);
+
+        let ffb = parsed.ffb.expect("second RAEG (SForceFeedBackSettings) chunk present");
+        assert!(ffb.enabled);
+        assert!((ffb.strength - 1.0).abs() < 1e-5);
+        assert!(!ffb.invert_direction);
+        assert!(!ffb.autocenter);
     }
 }

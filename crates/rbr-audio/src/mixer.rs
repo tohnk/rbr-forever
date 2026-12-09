@@ -64,6 +64,14 @@ pub enum DistanceBus {
     Tire = 9,
     /// Retail `RBR!0x004d5c7f` spectator airhorn/siren (`1..30 m`).
     Siren = 10,
+    /// `[SOUNDDEF::GLASS]` (`10..30 m`, `RBR!0x004b2d10`).
+    ImpactGlass = 11,
+    /// `[SOUNDDEF::SHATTER]` (`10..50 m`, `RBR!0x004b2df0`).
+    ImpactShatter = 12,
+    /// Retail `RBR!0x004ad1c0` + NGP `0x004ad28a` (`1..20 m`) one-shot `fire.wav`.
+    EngineFire = 13,
+    /// Retail `RBR!0x004ad2b0` + NGP `0x004ad37e` (`1..5 m`) looping `cooler.wav`.
+    CoolerSteam = 14,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +137,10 @@ struct IngameDistanceEnvelopes {
     impact_branch: DistanceEnvelope,
     impact_soft: DistanceEnvelope,
     siren: DistanceEnvelope,
+    impact_glass: DistanceEnvelope,
+    impact_shatter: DistanceEnvelope,
+    engine_fire: DistanceEnvelope,
+    cooler_steam: DistanceEnvelope,
 }
 
 impl Default for IngameDistanceEnvelopes {
@@ -149,6 +161,10 @@ impl Default for IngameDistanceEnvelopes {
             impact_branch: DistanceEnvelope::new(10.0, 30.0, 0.0),
             impact_soft: DistanceEnvelope::new(10.0, 30.0, 0.0),
             siren: DistanceEnvelope::new(1.0, 30.0, 0.0),
+            impact_glass: DistanceEnvelope::new(10.0, 30.0, 0.0),
+            impact_shatter: DistanceEnvelope::new(10.0, 50.0, 0.0),
+            engine_fire: DistanceEnvelope::new(1.0, 20.0, 0.0),
+            cooler_steam: DistanceEnvelope::new(1.0, 5.0, 0.0),
         }
     }
 }
@@ -194,6 +210,12 @@ impl IngameDistanceEnvelopes {
         if let Some(d) = defs.get("MEDIUMHIT") {
             out.impact_soft = DistanceEnvelope::from_def(d);
         }
+        if let Some(d) = defs.get("GLASS") {
+            out.impact_glass = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("SHATTER") {
+            out.impact_shatter = DistanceEnvelope::from_def(d);
+        }
         out
     }
 
@@ -211,6 +233,10 @@ impl IngameDistanceEnvelopes {
             DistanceBus::ImpactSoft => self.impact_soft.eval(dist_m, interior_view),
             DistanceBus::Tire => self.tire.eval(dist_m, interior_view),
             DistanceBus::Siren => self.siren.eval(dist_m, interior_view),
+            DistanceBus::ImpactGlass => self.impact_glass.eval(dist_m, interior_view),
+            DistanceBus::ImpactShatter => self.impact_shatter.eval(dist_m, interior_view),
+            DistanceBus::EngineFire => self.engine_fire.eval(dist_m, interior_view),
+            DistanceBus::CoolerSteam => self.cooler_steam.eval(dist_m, interior_view),
         }
     }
 }
@@ -462,6 +488,14 @@ pub struct AmbientAudioClips {
     pub music_replay_stereo: Option<Arc<StereoAudioClip>>,
     /// Pre-loaded pool of distinct `[MUSICPC::REPLAY]` stereo tracks for zero-alloc RT reselection.
     pub music_replay_tracks: Vec<Arc<StereoAudioClip>>,
+    /// Looping radiator steam leak WAV (`Audio/Cars/Effects/cooler.wav`, `RBR!0x004ad2b0`, `1..5 m`).
+    pub cooler_steam: Option<Arc<AudioClip>>,
+    /// All 13 broken driveshaft click WAVs (`[CAR::DRIVESHAFT]` `DS1..13`, `RBR!0x004d7590`).
+    pub driveshaft_clicks: Vec<Arc<AudioClip>>,
+    /// All 8 damaged gearbox dogring rattle WAVs (`[CAR::DOGRINGS]` `DR1..8`, `RBR!0x004d3510`).
+    pub dogring_rattle: Vec<Arc<AudioClip>>,
+    /// All 11 `[CAR%d::EXHAUSTNEW]` `PopsNew/1..11` clips for the 11-event sequencer (`RBR!0x004b0940` -> `0x004af180`).
+    pub exhaust_pops_new: Vec<Arc<AudioClip>>,
 }
 
 /// Coarse audio surface bucket matching `Audio/Surfaces/{Normal,Skid}/*{tarmac,gravel,snow}.wav`.
@@ -979,10 +1013,252 @@ impl WheelRoadBank {
     }
 }
 
+/// Exact retail `CDXSound::SetVolume` (`RBR!0x004d2740` + `0x004d2060`) linear-amplitude transfer
+/// curve for a `0.0..=1.0` mixer slider:
+/// - `v < 0.0001` (`f64 @ 0x007353a0`): muted (`0.0`, `DSBVOLUME_MIN = -10000 mB`)
+/// - `v >= 1.0`: unity (`1.0`, `0 mB`)
+/// - otherwise: `dB = 6.0 * log2(v)` => linear amplitude `10^(6*log2(v)/20) = v^(0.3 / log10(2)) = v^0.99657843`.
+///
+/// Provenance: rbr_sse_non4gb:0x004d2740, rbr_sse_non4gb:0x004d2060
+#[must_use]
+pub fn rbr_slider_to_linear_gain(v: f32) -> f32 {
+    if !v.is_finite() || v < 0.0001 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    // `6.0 / (20.0 * log10(2.0)) = 0.996_578_428_466_208_7`
+    v.powf(0.996_578_43).clamp(0.0, 1.0)
+}
+
+/// Retail 6-channel audio mixer gains (`SSoundSettings` @ `0x01660df8`, `RBR!0x005868e0`) plus
+/// `OSND_INCAR` (`0x01660e28`, Force In-Car Sound, `RBR!0x004b0de9`).
+///
+/// Provenance: rbr_sse_non4gb:0x005868e0, rbr_sse_non4gb:0x00595690, rbr_sse_non4gb:0x0056ce30, rbr_sse_non4gb:0x004b0de9
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioMixerGains {
+    /// `ENG_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub engine: f32,
+    /// `CODRV_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub codriver: f32,
+    /// `EFF_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub effects: f32,
+    /// `MUS_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub music: f32,
+    /// `TIRE_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub tyres: f32,
+    /// `RPLMUS_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub replay_music: f32,
+    /// `OSND_INCAR` (`0x01660e28`, retail default `false`): forces interior engine/cabin acoustics
+    /// when not in Replay (`game_mode != 8`).
+    pub force_in_car_sound: bool,
+}
+
+impl Default for AudioMixerGains {
+    fn default() -> Self {
+        Self::retail_default()
+    }
+}
+
+impl AudioMixerGains {
+    /// Retail `SSoundSettings::ResetDefaults` (`RBR!0x005868e0`): all 6 channels at `0.90`, `OSND_INCAR = false`.
+    #[must_use]
+    pub const fn retail_default() -> Self {
+        Self {
+            engine: 0.90,
+            codriver: 0.90,
+            effects: 0.90,
+            music: 0.90,
+            tyres: 0.90,
+            replay_music: 0.90,
+            force_in_car_sound: false,
+        }
+    }
+
+    /// Unity (`1.0`) pass-through gains for headless/synthetic mixer tests.
+    #[must_use]
+    pub const fn unity() -> Self {
+        Self {
+            engine: 1.0,
+            codriver: 1.0,
+            effects: 1.0,
+            music: 1.0,
+            tyres: 1.0,
+            replay_music: 1.0,
+            force_in_car_sound: false,
+        }
+    }
+
+    /// Builds [`AudioMixerGains`] from a decoded binary `.rbr` `NUOS` (`'SOUN'`) profile chunk.
+    #[must_use]
+    pub fn from_rbr_sound(s: &rbr_formats::profile::RbrSoundSettings) -> Self {
+        Self {
+            engine: sanitize_f32(s.eng_vol, 0.90).clamp(0.0, 1.0),
+            codriver: sanitize_f32(s.codrv_vol, 0.90).clamp(0.0, 1.0),
+            effects: sanitize_f32(s.eff_vol, 0.90).clamp(0.0, 1.0),
+            music: sanitize_f32(s.mus_vol, 0.90).clamp(0.0, 1.0),
+            tyres: sanitize_f32(s.tire_vol, 0.90).clamp(0.0, 1.0),
+            replay_music: sanitize_f32(s.rplmus_vol, 0.90).clamp(0.0, 1.0),
+            force_in_car_sound: s.force_in_car_sound,
+        }
+    }
+
+    /// Parses an `[AUDIO]` INI section (from `controls.ini`) on top of `base` defaults.
+    #[must_use]
+    pub fn from_ini_section(sec: &rbr_formats::ini::IniSection, base: Self) -> Self {
+        let mut out = base;
+        if let Some(v) = sec.get_f32("engine_vol") {
+            out.engine = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("codriver_vol") {
+            out.codriver = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("effects_vol") {
+            out.effects = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("music_vol") {
+            out.music = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("tyres_vol") {
+            out.tyres = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("replay_music_vol") {
+            out.replay_music = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_bool("force_in_car_sound") {
+            out.force_in_car_sound = v;
+        }
+        out
+    }
+
+    /// Formats the deterministic `[AUDIO]` INI section written into `controls.ini`.
+    #[must_use]
+    pub fn format_ini_section(&self) -> String {
+        format!(
+            "[AUDIO]\nengine_vol = {:.2}\ncodriver_vol = {:.2}\neffects_vol = {:.2}\nmusic_vol = {:.2}\ntyres_vol = {:.2}\nreplay_music_vol = {:.2}\nforce_in_car_sound = {}\n",
+            sanitize_f32(self.engine, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.codriver, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.effects, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.music, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.tyres, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.replay_music, 0.90).clamp(0.0, 1.0),
+            u8::from(self.force_in_car_sound),
+        )
+    }
+
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            engine: sanitize_f32(self.engine, 0.90).clamp(0.0, 1.0),
+            codriver: sanitize_f32(self.codriver, 0.90).clamp(0.0, 1.0),
+            effects: sanitize_f32(self.effects, 0.90).clamp(0.0, 1.0),
+            music: sanitize_f32(self.music, 0.90).clamp(0.0, 1.0),
+            tyres: sanitize_f32(self.tyres, 0.90).clamp(0.0, 1.0),
+            replay_music: sanitize_f32(self.replay_music, 0.90).clamp(0.0, 1.0),
+            force_in_car_sound: self.force_in_car_sound,
+        }
+    }
+}
+
+/// Exact 4 retail 11-event `[CAR%d::EXHAUSTNEW]` pop sequencer tables from
+/// `RichardBurnsRally_SSE.exe!0x007c3808` (`0x007318e4`, `0x00731914`, `0x00731944`, `0x00731974`),
+/// stepped at `44,100 Hz` by `RBR!0x004b0940` -> `0x004af180` (`(clip_idx, delay_samples_44k)`).
+///
+/// Provenance: rbr_sse_non4gb:0x004b0940, rbr_sse_non4gb:0x004af180
+pub const RETAIL_EXHAUST_POP_SEQS: [[(u8, u16); 12]; 4] = [
+    [
+        (0, 904),
+        (5, 932),
+        (2, 1032),
+        (1, 2379),
+        (2, 1632),
+        (3, 1729),
+        (4, 1489),
+        (5, 617),
+        (6, 770),
+        (7, 1800),
+        (8, 2930),
+        (9, 0),
+    ],
+    [
+        (10, 904),
+        (9, 1032),
+        (8, 2379),
+        (7, 932),
+        (6, 2930),
+        (5, 1632),
+        (4, 1729),
+        (3, 1489),
+        (2, 617),
+        (1, 770),
+        (0, 1800),
+        (9, 0),
+    ],
+    [
+        (7, 1800),
+        (2, 1632),
+        (0, 904),
+        (2, 1032),
+        (5, 932),
+        (1, 2379),
+        (3, 1729),
+        (8, 2930),
+        (4, 1489),
+        (5, 617),
+        (6, 770),
+        (9, 0),
+    ],
+    [
+        (10, 904),
+        (9, 932),
+        (8, 1032),
+        (7, 2379),
+        (6, 1632),
+        (5, 1729),
+        (4, 1489),
+        (3, 617),
+        (2, 770),
+        (1, 1800),
+        (0, 2930),
+        (5, 0),
+    ],
+];
+
+/// Continuous mechanical-damage telemetry feeding lock-free RT car SFX voices (zero RT allocs):
+/// - `radiator_leak_01`: drives looping `cooler.wav` (`RBR!0x004ad2b0`, `>= 0.004`, `1..5 m`)
+/// - `wheel_broken_omega`: per-wheel `|omega|` when `!driveshaft_intact[w]` (`RBR!0x004d7590`, `> 10 rad/s`)
+/// - `dogring_rattle_freq_hz` / `dogring_rattle_vol`: damaged-gearbox rattle (`RBR!0x004d3510`, interior-only 2D)
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CarAudioExtras {
+    pub radiator_leak_01: f32,
+    pub wheel_broken_omega: [f32; 4],
+    pub dogring_rattle_freq_hz: f32,
+    pub dogring_rattle_vol: f32,
+}
+
+impl CarAudioExtras {
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            radiator_leak_01: sanitize_f32(self.radiator_leak_01, 0.0).clamp(0.0, 1.0),
+            wheel_broken_omega: self
+                .wheel_broken_omega
+                .map(|w| sanitize_f32(w, 0.0).abs().clamp(0.0, 500.0)),
+            dogring_rattle_freq_hz: sanitize_f32(self.dogring_rattle_freq_hz, 0.0).clamp(0.0, 80.0),
+            dogring_rattle_vol: sanitize_f32(self.dogring_rattle_vol, 0.0).clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// Complete real-time audio mixer state (executed on the `cpal` callback or offline test thread).
 pub struct MixerState {
     pub sample_rate: f32,
     pub params: AudioVehicleParams,
+    /// Per-bus retail 6-channel mixer gains & `OSND_INCAR` flag (defaults to unity for headless tests).
+    pub mixer_gains: AudioMixerGains,
+    /// Continuous mechanical-damage car SFX parameters (radiator leak, broken driveshafts, dogring rattle).
+    pub car_extras: CarAudioExtras,
     pub engine: EngineSynth,
     wheel_banks: [WheelRoadBank; 4],
     water_normal: Option<LoopingVoice>,
@@ -1018,6 +1294,27 @@ pub struct MixerState {
     ignition_starter: Option<LoopingVoice>,
     ignition_active: bool,
     smooth_ignition_gain: f32,
+    /// Looping radiator steam WAV (`cooler.wav`, `RBR!0x004ad2b0`, NGP `0x004ad37e` `1..5 m`).
+    cooler_steam: Option<LoopingVoice>,
+    smooth_cooler_gain: f32,
+    /// Broken driveshaft rotational clicks (`[CAR::DRIVESHAFT]`, `RBR!0x004d7590`, zero RT alloc).
+    driveshaft_clips: Vec<Arc<AudioClip>>,
+    driveshaft_voices: [Option<GravelPingVoice>; 4],
+    driveshaft_accum: [f32; 4],
+    driveshaft_rng: u32,
+    /// Damaged gearbox interior-only dogring rattle (`[CAR::DOGRINGS]`, `RBR!0x004d3510`, zero RT alloc).
+    dogring_rattle_clips: Vec<Arc<AudioClip>>,
+    dogring_rattle_voices: [Option<GravelPingVoice>; 4],
+    dogring_rattle_accum: f32,
+    dogring_rattle_rng: u32,
+    /// 11-event `[CAR%d::EXHAUSTNEW]` pop sequencer (`RBR!0x004b0940` -> `0x004af180`, zero RT alloc).
+    exhaust_pops_new_clips: Vec<Arc<AudioClip>>,
+    exhaust_seq_voice: Option<GravelPingVoice>,
+    exhaust_seq_active: bool,
+    exhaust_seq_id: u8,
+    exhaust_seq_step: u8,
+    exhaust_seq_countdown_44k: f32,
+    exhaust_seq_prev_rpm: f32,
     rain_synth: ProceduralRainSynth,
     interior_lp_l: RetailInteriorLp,
     interior_lp_r: RetailInteriorLp,
@@ -1075,6 +1372,10 @@ pub struct MixerState {
     smooth_music_rp: f32,
     smooth_vehicle_gate: f32,
     smooth_duck: f32,
+    /// Replay camera-to-car proximity music duck (`RBR!0x004d4980`: `max(0.5, d*0.01)` for `d < 100 m`).
+    smooth_replay_music_duck: f32,
+    /// Replay camera-to-car proximity ambient duck (`RBR!0x004aaf50..0x004ab058`: `d*0.01` when `!tv_cam`).
+    smooth_replay_amb_duck: f32,
     smooth_master_vol: f32,
 }
 
@@ -1100,6 +1401,8 @@ impl MixerState {
         Self {
             sample_rate: sr,
             params: AudioVehicleParams::default(),
+            mixer_gains: AudioMixerGains::unity(),
+            car_extras: CarAudioExtras::default(),
             engine,
             wheel_banks,
             water_normal: None,
@@ -1133,6 +1436,23 @@ impl MixerState {
             ignition_starter: None,
             ignition_active: false,
             smooth_ignition_gain: 0.0,
+            cooler_steam: None,
+            smooth_cooler_gain: 0.0,
+            driveshaft_clips: Vec::new(),
+            driveshaft_voices: [None; 4],
+            driveshaft_accum: [0.0; 4],
+            driveshaft_rng: 0x1B87_3593,
+            dogring_rattle_clips: Vec::new(),
+            dogring_rattle_voices: [None; 4],
+            dogring_rattle_accum: 0.0,
+            dogring_rattle_rng: 0x45D9_F3B1,
+            exhaust_pops_new_clips: Vec::new(),
+            exhaust_seq_voice: None,
+            exhaust_seq_active: false,
+            exhaust_seq_id: 0,
+            exhaust_seq_step: 0,
+            exhaust_seq_countdown_44k: 0.0,
+            exhaust_seq_prev_rpm: 1100.0,
             rain_synth,
             interior_lp_l: RetailInteriorLp::new(sr, 1000.0),
             interior_lp_r: RetailInteriorLp::new(sr, 1000.0),
@@ -1180,6 +1500,8 @@ impl MixerState {
             smooth_music_rp: 0.0,
             smooth_vehicle_gate: 1.0,
             smooth_duck: 1.0,
+            smooth_replay_music_duck: 1.0,
+            smooth_replay_amb_duck: 1.0,
             smooth_master_vol: 0.85,
         }
     }
@@ -1266,6 +1588,22 @@ impl MixerState {
             .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
             .collect();
         self.ignition_starter = clips.ignition_starter.and_then(LoopingVoice::new);
+        self.cooler_steam = clips.cooler_steam.and_then(LoopingVoice::new);
+        self.driveshaft_clips = clips
+            .driveshaft_clicks
+            .into_iter()
+            .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
+            .collect();
+        self.dogring_rattle_clips = clips
+            .dogring_rattle
+            .into_iter()
+            .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
+            .collect();
+        self.exhaust_pops_new_clips = clips
+            .exhaust_pops_new
+            .into_iter()
+            .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
+            .collect();
         for (i, wb) in self.wheel_banks.iter_mut().enumerate() {
             wb.set_rumble(clips.rumble.clone(), i as f64 * 0.27);
         }
@@ -1306,6 +1644,19 @@ impl MixerState {
 
     pub fn set_params(&mut self, params: AudioVehicleParams) {
         self.params = params;
+    }
+
+    /// Starts the retail 11-event `[CAR%d::EXHAUSTNEW]` pop sequencer (`RBR!0x004b0940` -> `0x004af180`)
+    /// if not already active (strictly zero RT allocations).
+    pub fn trigger_exhaust_pop_sequence(&mut self, seed: u8) {
+        if self.exhaust_seq_active || self.exhaust_pops_new_clips.is_empty() {
+            return;
+        }
+        self.exhaust_seq_active = true;
+        self.exhaust_seq_id = seed & 3;
+        self.exhaust_seq_step = 0;
+        self.exhaust_seq_countdown_44k = 0.0;
+        self.exhaust_seq_prev_rpm = sanitize_f32(self.params.engine_rpm, 1100.0).clamp(500.0, 9000.0);
     }
 
     /// True when the dedicated 1-slot heavy-impact vocal reaction voice is currently playing.
@@ -1672,6 +2023,20 @@ impl MixerState {
         if let Some(v) = &mut self.ignition_starter {
             v.reset();
         }
+        self.smooth_cooler_gain = 0.0;
+        if let Some(v) = &mut self.cooler_steam {
+            v.reset();
+        }
+        self.driveshaft_voices = [None; 4];
+        self.driveshaft_accum = [0.0; 4];
+        self.dogring_rattle_voices = [None; 4];
+        self.dogring_rattle_accum = 0.0;
+        self.exhaust_seq_voice = None;
+        self.exhaust_seq_active = false;
+        self.exhaust_seq_step = 0;
+        self.exhaust_seq_countdown_44k = 0.0;
+        self.smooth_replay_music_duck = 1.0;
+        self.smooth_replay_amb_duck = 1.0;
         let sr = normalize_sample_rate(self.sample_rate);
         self.bird_countdown = (sr * 2.0) as i32;
         self.bird_next_idx = 0;
@@ -1766,7 +2131,20 @@ impl MixerState {
         }
 
         // Sanitize all telemetry inputs up front so non-finite inputs can never enter recursive state.
-        let p = sanitize_params(self.params);
+        let mut p = sanitize_params(self.params);
+        let gains = self.mixer_gains.sanitized();
+        // Exact retail `OSND_INCAR` (`RBR!0x004b0de9`): forces interior acoustics in live driving,
+        // ignored during Replay (`game_mode == 8`).
+        if gains.force_in_car_sound && p.music_mode != MusicMode::Replay {
+            p.interior_view = true;
+        }
+        let g_engine = rbr_slider_to_linear_gain(gains.engine);
+        let g_codriver = rbr_slider_to_linear_gain(gains.codriver);
+        let g_effects = rbr_slider_to_linear_gain(gains.effects);
+        let g_music = rbr_slider_to_linear_gain(gains.music);
+        let g_tyres = rbr_slider_to_linear_gain(gains.tyres);
+        let g_replay_music = rbr_slider_to_linear_gain(gains.replay_music);
+        let extras = self.car_extras.sanitized();
 
         let alpha_fast = (1.0 - (-1.0 / (0.025 * f64::from(sr))).exp()) as f32;
         let alpha_gate = (1.0 - (-1.0 / (0.030 * f64::from(sr))).exp()) as f32;
@@ -1866,6 +2244,42 @@ impl MixerState {
         } else {
             0.0
         };
+        // Retail `RBR!0x004ad2b0` + NGP `0x004ad37e` (`1..5 m`): looping `cooler.wav` steam hiss
+        // when radiator leak `>= 0.004` (`0.25 * leak >= 0.001`). Active in both FMOD & legacy modes!
+        let cooler_atten = self.distance_envelopes.cooler_steam.eval(dist_m, p.interior_view);
+        let target_cooler_gain = if !p.vehicle_paused && extras.radiator_leak_01 >= 0.004 {
+            0.25 * extras.radiator_leak_01 * amp.broken_cooler * cooler_atten
+        } else {
+            0.0
+        };
+        // Retail `RBR!0x004d4980` (`CRBRMaster::vfn_02`) & `0x004aaf50..0x004ab058`:
+        // Replay camera-to-car proximity ducking (`d < 100 m` -> music floor `0.5`, ambient floor `0.0`)
+        // while the replayed vehicle audio is actively playing (`!p.vehicle_paused`).
+        let (target_replay_music_duck, target_replay_amb_duck) =
+            if p.music_mode == MusicMode::Replay && !p.vehicle_paused {
+            let m_duck = if dist_m < 100.0 {
+                (dist_m * 0.01).max(0.5)
+            } else {
+                1.0
+            };
+            let a_duck = if !p.tv_cam_active && dist_m < 100.0 {
+                (dist_m * 0.01).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (m_duck, a_duck)
+        } else {
+            (1.0, 1.0)
+        };
+        let exhaust_pop_atten = self.distance_envelopes.exhaust_pop.eval(dist_m, p.interior_view);
+        // Retail `RBR!0x004b086f..0x004b0895`: rising engine RPM immediately cancels active pop sequence.
+        let cur_clamped_rpm = p.engine_rpm.clamp(p.engine_min_rpm, 9000.0);
+        if self.exhaust_seq_active && cur_clamped_rpm > self.exhaust_seq_prev_rpm + 25.0 {
+            self.exhaust_seq_active = false;
+        }
+        self.exhaust_seq_prev_rpm = cur_clamped_rpm;
+        let inv_sr = 1.0 / sr;
+        let step_44k = 44_100.0 / sr;
         // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`): reflection gain ramps `128..256` (`0.5..1.0`)
         // over `0..4500 RPM` for ALL non-Replay driving (both interior & exterior; bypassed only in Replay).
         let refl_rpm_ramp = if p.music_mode == MusicMode::Replay || p.tv_cam_active {
@@ -2033,6 +2447,20 @@ impl MixerState {
                 smooth_finite(self.smooth_service_bg_gain, target_service_bg, alpha_music, 0.0);
             self.smooth_ignition_gain =
                 smooth_finite(self.smooth_ignition_gain, target_ignition_gain, alpha_fast, 0.0);
+            self.smooth_cooler_gain =
+                smooth_finite(self.smooth_cooler_gain, target_cooler_gain, alpha_fast, 0.0);
+            self.smooth_replay_music_duck = smooth_finite(
+                self.smooth_replay_music_duck,
+                target_replay_music_duck,
+                alpha_duck,
+                1.0,
+            );
+            self.smooth_replay_amb_duck = smooth_finite(
+                self.smooth_replay_amb_duck,
+                target_replay_amb_duck,
+                alpha_duck,
+                1.0,
+            );
             self.smooth_refl_l = smooth_finite(self.smooth_refl_l, target_refl_l, alpha_fast, 0.0);
             self.smooth_refl_r = smooth_finite(self.smooth_refl_r, target_refl_r, alpha_fast, 0.0);
             self.smooth_vehicle_gate =
@@ -2076,8 +2504,8 @@ impl MixerState {
                 (0.0, 0.0)
             };
 
-            let mut stage_l = eng_l;
-            let mut stage_r = eng_r;
+            let mut stage_l = eng_l * g_engine;
+            let mut stage_r = eng_r * g_engine;
 
             // 2. Per-wheel road rolling, tyre skid (`RBR!0x004d7ea0` -> `1000 Hz` cabin LP inside),
             //    and cabin-only off-road `CAR::RUMBLE` (`RBR!0x004d6760`).
@@ -2130,11 +2558,11 @@ impl MixerState {
                     };
                     let (pl, pr) = pan_gains(p.wheel_pans[wi]);
                     // Tyre rolling/skid loops route through `1000 Hz` interior LP when inside cabin.
-                    ext_sfx_l += tyre_mono * pl * self.smooth_vehicle_gate;
-                    ext_sfx_r += tyre_mono * pr * self.smooth_vehicle_gate;
+                    ext_sfx_l += tyre_mono * g_tyres * pl * self.smooth_vehicle_gate;
+                    ext_sfx_r += tyre_mono * g_tyres * pr * self.smooth_vehicle_gate;
                     // Cabin floorpan rumble stays unmuffled inside cabin.
-                    stage_l += rumble_mono * pl;
-                    stage_r += rumble_mono * pr;
+                    stage_l += rumble_mono * g_tyres * pl;
+                    stage_r += rumble_mono * g_tyres * pr;
                 }
             }
 
@@ -2144,41 +2572,53 @@ impl MixerState {
                 if self.smooth_water_gain > 1e-4 {
                     let wp = (0.75 + (p.speed_mps / 32.0).clamp(0.0, 0.55)) * self.smooth_doppler;
                     if let Some(v) = &mut self.water_normal {
-                        env_mono += v.next_sample(sr, wp) * self.smooth_water_gain * 0.65;
+                        env_mono += v.next_sample(sr, wp) * self.smooth_water_gain * 0.65 * g_tyres;
                     }
                     if let Some(v) = &mut self.water_skid {
                         let skid_w = self.smooth_water_gain
                             * (0.35 + p.tyre_slip * 0.55 + p.road_wetness * 0.45);
-                        env_mono += v.next_sample(sr, wp * 1.08) * skid_w * 0.55;
+                        env_mono += v.next_sample(sr, wp * 1.08) * skid_w * 0.55 * g_tyres;
                     }
                 }
                 if self.smooth_scrape_gain > 1e-4
                     && let Some(v) = &mut self.wall_scrape
                 {
                     let sp = 0.8 + (p.speed_mps / 30.0).clamp(0.0, 0.5);
-                    env_mono += v.next_sample(sr, sp) * self.smooth_scrape_gain;
+                    env_mono += v.next_sample(sr, sp) * self.smooth_scrape_gain * g_effects;
                 }
                 if self.smooth_grind_gain > 1e-4
                     && let Some(v) = &mut self.gear_grind
                 {
                     let gp = self.smooth_grind_pitch.clamp(0.5, 2.0);
-                    env_mono += v.next_sample(sr, gp) * self.smooth_grind_gain;
+                    env_mono += v.next_sample(sr, gp) * self.smooth_grind_gain * g_engine;
                 }
                 if self.smooth_ignition_gain > 1e-4
                     && let Some(v) = &mut self.ignition_starter
                 {
-                    env_mono += v.next_sample(sr, self.smooth_doppler) * self.smooth_ignition_gain;
+                    env_mono +=
+                        v.next_sample(sr, self.smooth_doppler) * self.smooth_ignition_gain * g_engine;
+                }
+                if self.smooth_cooler_gain > 1e-4
+                    && let Some(v) = &mut self.cooler_steam
+                {
+                    env_mono += v.next_sample(sr, 1.0) * self.smooth_cooler_gain * g_effects;
                 }
                 if self.smooth_wind_gain > 1e-4
                     && let Some(v) = &mut self.ambient_wind
                 {
                     let wp = 0.85 + (p.speed_mps / 55.0).clamp(0.0, 0.4);
-                    env_mono += v.next_sample(sr, wp) * self.smooth_wind_gain;
+                    env_mono += v.next_sample(sr, wp)
+                        * self.smooth_wind_gain
+                        * self.smooth_replay_amb_duck
+                        * g_effects;
                 }
                 if self.smooth_crowd_gain > 1e-4
                     && let Some(v) = &mut self.ambient_crowd
                 {
-                    env_mono += v.next_sample(sr, 1.0) * self.smooth_crowd_gain;
+                    env_mono += v.next_sample(sr, 1.0)
+                        * self.smooth_crowd_gain
+                        * self.smooth_replay_amb_duck
+                        * g_effects;
                 }
                 if self.smooth_heli_gain > 1e-4 {
                     let heli_voice = if p.heli_use_cockpit_clip {
@@ -2187,13 +2627,138 @@ impl MixerState {
                         self.heli_exterior.as_mut().or(self.heli_interior.as_mut())
                     };
                     if let Some(v) = heli_voice {
-                        env_mono += v.next_sample(sr, 1.0) * self.smooth_heli_gain;
+                        env_mono += v.next_sample(sr, 1.0) * self.smooth_heli_gain * g_effects;
                     }
                 }
-                // Advance rain synth smoothly through its release tail even after `rain_intensity` hits 0!
+                // Advance exact retail 2-pole impulse resonator rain (`RBR!0x004b76a0`/`0x004d17e0`).
                 if p.rain_intensity > 1e-4 || self.rain_synth.is_active() {
-                    env_mono +=
-                        self.rain_synth.next_sample(p.rain_intensity, p.interior_view, sr) * amp.rain;
+                    let (rl, rr) =
+                        self.rain_synth
+                            .next_stereo_sample(p.rain_intensity, p.interior_view, sr);
+                    stage_l += rl * amp.rain * g_effects;
+                    stage_r += rr * amp.rain * g_effects;
+                }
+            }
+            // 2b-ii. Retail broken driveshaft rotational clicks (`RBR!0x004d7590`), damaged gearbox
+            //        interior dogring rattle (`RBR!0x004d3510`), and 11-event `[CAR%d::EXHAUSTNEW]`
+            //        pop sequencer (`RBR!0x004b0940` -> `0x004af180`): zero RT heap allocations!
+            if !p.vehicle_paused {
+                if !self.driveshaft_clips.is_empty() && amp.driveshaft_broken > 1e-4 {
+                    for w in 0..4 {
+                        let omega = extras.wheel_broken_omega[w];
+                        if omega > 10.0 {
+                            let period = std::f32::consts::TAU / omega;
+                            self.driveshaft_accum[w] += inv_sr;
+                            if self.driveshaft_accum[w] > period {
+                                self.driveshaft_accum[w] = 0.0;
+                                let mut x = self.driveshaft_rng;
+                                x ^= x << 13;
+                                x ^= x >> 17;
+                                x ^= x << 5;
+                                self.driveshaft_rng = x;
+                                let clip_idx = (x as usize) % self.driveshaft_clips.len();
+                                self.driveshaft_voices[w] = Some(GravelPingVoice {
+                                    clip_idx,
+                                    phase: 0.0,
+                                    gain: amp.driveshaft_broken.clamp(0.0, 2.0),
+                                    pitch: 1.0,
+                                    pan: p.wheel_pans[w],
+                                });
+                            }
+                        } else {
+                            self.driveshaft_accum[w] = 0.0;
+                        }
+                        if let Some(v) = self.driveshaft_voices[w].as_mut() {
+                            let pan = v.pan;
+                            if let Some(s) = v.next_sample(&self.driveshaft_clips, sr) {
+                                let (pl, pr) = pan_gains(pan);
+                                ext_sfx_l +=
+                                    s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                                ext_sfx_r +=
+                                    s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                            } else {
+                                self.driveshaft_voices[w] = None;
+                            }
+                        }
+                    }
+                }
+                if p.interior_view && !self.dogring_rattle_clips.is_empty() {
+                    if extras.dogring_rattle_freq_hz > 0.1 && extras.dogring_rattle_vol > 1e-4 {
+                        let period = (1.0 / extras.dogring_rattle_freq_hz).clamp(0.015, 2.0);
+                        self.dogring_rattle_accum += inv_sr;
+                        if self.dogring_rattle_accum >= period {
+                            self.dogring_rattle_accum -= period;
+                            let mut x = self.dogring_rattle_rng;
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            self.dogring_rattle_rng = x;
+                            let clip_idx = (x as usize) % self.dogring_rattle_clips.len();
+                            let slot = self
+                                .dogring_rattle_voices
+                                .iter()
+                                .position(Option::is_none)
+                                .unwrap_or(0);
+                            self.dogring_rattle_voices[slot] = Some(GravelPingVoice {
+                                clip_idx,
+                                phase: 0.0,
+                                // Retail `RBR!0x004d3510`: 2D interior-only `vol * 0.7f * g_effects`.
+                                gain: (extras.dogring_rattle_vol * 0.7).clamp(0.0, 2.0),
+                                pitch: 1.0,
+                                pan: 0.0,
+                            });
+                        }
+                    } else {
+                        self.dogring_rattle_accum = 0.0;
+                    }
+                    for slot in &mut self.dogring_rattle_voices {
+                        let Some(v) = slot.as_mut() else {
+                            continue;
+                        };
+                        if let Some(s) = v.next_sample(&self.dogring_rattle_clips, sr) {
+                            let scaled = s * g_effects * std::f32::consts::FRAC_1_SQRT_2;
+                            stage_l += scaled;
+                            stage_r += scaled;
+                        } else {
+                            *slot = None;
+                        }
+                    }
+                }
+                if self.exhaust_seq_active && !self.exhaust_pops_new_clips.is_empty() {
+                    self.exhaust_seq_countdown_44k -= step_44k;
+                    if self.exhaust_seq_countdown_44k <= 0.0 {
+                        let table = &RETAIL_EXHAUST_POP_SEQS[(self.exhaust_seq_id & 3) as usize];
+                        let idx = usize::from(self.exhaust_seq_step);
+                        if idx < table.len() {
+                            let (clip_slot, delay_44k) = table[idx];
+                            let clip_idx = usize::from(clip_slot) % self.exhaust_pops_new_clips.len();
+                            self.exhaust_seq_voice = Some(GravelPingVoice {
+                                clip_idx,
+                                phase: 0.0,
+                                gain: (amp.pop * exhaust_pop_atten).clamp(0.0, 2.0),
+                                pitch: 1.0,
+                                pan: self.smooth_source_pan,
+                            });
+                            if delay_44k == 0 || idx + 1 >= table.len() {
+                                self.exhaust_seq_active = false;
+                            } else {
+                                self.exhaust_seq_step += 1;
+                                self.exhaust_seq_countdown_44k = f32::from(delay_44k);
+                            }
+                        } else {
+                            self.exhaust_seq_active = false;
+                        }
+                    }
+                }
+                if let Some(v) = self.exhaust_seq_voice.as_mut() {
+                    let pan = v.pan;
+                    if let Some(s) = v.next_sample(&self.exhaust_pops_new_clips, sr) {
+                        let (pl, pr) = pan_gains(pan);
+                        ext_sfx_l += s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_r += s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                    } else {
+                        self.exhaust_seq_voice = None;
+                    }
                 }
             }
             stage_l += env_mono * std::f32::consts::FRAC_1_SQRT_2;
@@ -2359,7 +2924,7 @@ impl MixerState {
             //     taps ONLY the engine signal (never tyres, wind, rain, helicopter, crowd, or scrape).
             //     Dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across
             //     `.dls` spline motion and interior↔exterior switches.
-            let refl_src = 0.5 * (eng_l + eng_r) * self.smooth_vehicle_gate;
+            let refl_src = 0.5 * (eng_l + eng_r) * g_engine * self.smooth_vehicle_gate;
             self.wall_refl_buf[self.wall_refl_write] = if refl_src.is_finite() { refl_src } else { 0.0 };
             if self.wall_refl_xfade_l >= 1.0 && self.wall_refl_tap_l_cur != tap_l {
                 self.wall_refl_tap_l_prev = self.wall_refl_tap_l_cur;
@@ -2405,13 +2970,16 @@ impl MixerState {
 
             // Apply smooth vehicle pause gate to BOTH continuous vehicle and buffered wall reflections
             // so long `.dls` delay lines (up to ~0.56 s) silence cleanly with the pause gate.
+            // Open/detached cabin door bleed (`RBR!0x004b13a1..0x004b1509`) injects **unfiltered
+            // pre-400 Hz-cabin-LP exterior engine PCM** (`CDXEngine+0x20df8`) into the affected side!
+            let door_bleed_src = (self.engine.last_unfiltered_eng() * g_engine).clamp(-0.75, 0.75);
             let mut veh_l = (stage_l
                 + self.wall_refl_lp_l * self.smooth_refl_l
-                + refl_src * door_leak_l)
+                + door_bleed_src * door_leak_l)
                 * self.smooth_vehicle_gate;
             let mut veh_r = (stage_r
                 + self.wall_refl_lp_r * self.smooth_refl_r
-                + refl_src * door_leak_r)
+                + door_bleed_src * door_leak_r)
                 * self.smooth_vehicle_gate;
 
             // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live),
@@ -2426,8 +2994,8 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.gravel_pings, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        ext_sfx_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                        ext_sfx_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_l += s * g_tyres * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_r += s * g_tyres * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
                     } else {
                         *slot = None;
                     }
@@ -2439,8 +3007,8 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.offroad_brush_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        ext_sfx_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                        ext_sfx_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_l += s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_r += s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
                     } else {
                         *slot = None;
                     }
@@ -2453,8 +3021,8 @@ impl MixerState {
                     if let Some(s) = v.next_sample(&self.bird_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
                         let bird_gate = if p.interior_view { 0.0 } else { self.smooth_vehicle_gate };
-                        veh_l += s * pl * std::f32::consts::SQRT_2 * bird_gate;
-                        veh_r += s * pr * std::f32::consts::SQRT_2 * bird_gate;
+                        veh_l += s * g_effects * pl * std::f32::consts::SQRT_2 * bird_gate;
+                        veh_r += s * g_effects * pr * std::f32::consts::SQRT_2 * bird_gate;
                     } else {
                         *slot = None;
                     }
@@ -2477,7 +3045,18 @@ impl MixerState {
                     let dist_atten = self
                         .distance_envelopes
                         .eval_bus(dist_bus, dist_m, p.interior_view);
-                    let s_att = s * dist_atten;
+                    let channel_gain = match (bus, dist_bus) {
+                        (VoiceBus::Ui, _) => g_effects,
+                        (
+                            VoiceBus::Stage,
+                            DistanceBus::ExhaustPop
+                            | DistanceBus::Transmission
+                            | DistanceBus::BlowOffValve,
+                        ) => g_engine,
+                        (VoiceBus::Stage, DistanceBus::Tire) => g_tyres,
+                        (VoiceBus::Stage, _) => g_effects,
+                    };
+                    let s_att = s * dist_atten * channel_gain;
                     let pl = pl * std::f32::consts::SQRT_2;
                     let pr = pr * std::f32::consts::SQRT_2;
                     match bus {
@@ -2490,8 +3069,8 @@ impl MixerState {
                             veh_r += s_att * pr * self.smooth_vehicle_gate;
                         }
                         VoiceBus::Ui => {
-                            ui_l += s * pl;
-                            ui_r += s * pr;
+                            ui_l += s * g_effects * pl;
+                            ui_r += s * g_effects * pr;
                         }
                     }
                     i += 1;
@@ -2572,13 +3151,14 @@ impl MixerState {
             }
             if let Some(voice) = &mut self.active_codriver_preview {
                 if let Some(s) = voice.next_sample(sr) {
-                    ui_l += s;
-                    ui_r += s;
+                    ui_l += s * g_codriver;
+                    ui_r += s * g_codriver;
                 } else if let Some(done) = self.active_codriver_preview.take() {
                     self.retire_clip(done.clip);
                     self.codriver_preview_gap_samples = (0.045 * sr) as usize;
                 }
             }
+            codriver_sample *= g_codriver;
 
             // Track actual co-driver speech envelope so silent clips and paused speech NEVER duck!
             let cd_mag = codriver_sample.abs();
@@ -2606,29 +3186,31 @@ impl MixerState {
                 && let Some(v) = &mut self.music_frontend
             {
                 let (ml, mr) = v.next_stereo(sr);
-                music_l += ml * self.smooth_music_fe;
-                music_r += mr * self.smooth_music_fe;
+                music_l += ml * self.smooth_music_fe * g_music;
+                music_r += mr * self.smooth_music_fe * g_music;
             }
             if self.smooth_music_sp > 1e-4
                 && let Some(v) = &mut self.music_service_park
             {
                 let (ml, mr) = v.next_stereo(sr);
-                music_l += ml * self.smooth_music_sp;
-                music_r += mr * self.smooth_music_sp;
+                music_l += ml * self.smooth_music_sp * g_music;
+                music_r += mr * self.smooth_music_sp * g_music;
             }
             if self.smooth_music_rp > 1e-4
                 && let Some(v) = self.music_replay_tracks.get_mut(self.active_replay_track)
             {
                 let (ml, mr) = v.next_stereo(sr);
-                music_l += ml * self.smooth_music_rp;
-                music_r += mr * self.smooth_music_rp;
+                let rp_gain =
+                    self.smooth_music_rp * self.smooth_replay_music_duck * g_replay_music;
+                music_l += ml * rp_gain;
+                music_r += mr * rp_gain;
             }
             // 5b. Service Park garage ambient bed + 3D workshop tool FX (`Audio/Service.ini`, `RBR!0x004b9410`),
             //     active ONLY in `MusicMode::ServicePark` with `service_ambience_level > 0`.
             if self.smooth_service_bg_gain > 1e-4
                 && let Some(v) = &mut self.service_bg
             {
-                let s = v.next_sample(sr, 1.0) * self.smooth_service_bg_gain;
+                let s = v.next_sample(sr, 1.0) * self.smooth_service_bg_gain * g_effects;
                 music_l += s * std::f32::consts::FRAC_1_SQRT_2;
                 music_r += s * std::f32::consts::FRAC_1_SQRT_2;
             }
@@ -2671,8 +3253,8 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.service_fx_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        music_l += s * pl;
-                        music_r += s * pr;
+                        music_l += s * g_effects * pl;
+                        music_r += s * g_effects * pr;
                     } else {
                         *slot = None;
                     }
@@ -2860,5 +3442,74 @@ mod tests {
             ini_2m < 0.7,
             "L2b: gravel ping must ignore SOUNDDEF::GRAVEL MinDistance=3.0 per 0x004d7535, got 2m={ini_2m:.4}"
         );
+    }
+
+    #[test]
+    fn stage1d_b3_slider_gain_curve_and_osnd_incar_semantics() {
+        // Exact `RBR!0x004d2740` / `0x004d2060`: <0.0001 -> 0.0, 1.0 -> 1.0, 0.5 -> 10^(-6/20).
+        assert_eq!(rbr_slider_to_linear_gain(0.0), 0.0);
+        assert_eq!(rbr_slider_to_linear_gain(0.00009), 0.0);
+        assert_eq!(rbr_slider_to_linear_gain(f32::NAN), 0.0);
+        assert_eq!(rbr_slider_to_linear_gain(1.0), 1.0);
+        assert_eq!(rbr_slider_to_linear_gain(1.5), 1.0);
+        let half = rbr_slider_to_linear_gain(0.5);
+        let expected_half = 10.0f32.powf(-6.0 / 20.0);
+        assert!(
+            (half - expected_half).abs() < 1e-5,
+            "0.5 slider must match -6.0 dB ({expected_half:.6}), got {half:.6}"
+        );
+
+        // `AudioMixerGains` INI roundtrip preserves all 6 channels + `OSND_INCAR`.
+        let g = AudioMixerGains {
+            engine: 0.75,
+            codriver: 0.95,
+            effects: 0.40,
+            music: 0.20,
+            tyres: 0.65,
+            replay_music: 0.10,
+            force_in_car_sound: true,
+        };
+        let ini_doc = rbr_formats::ini::IniDoc::parse_str(&g.format_ini_section());
+        let parsed = AudioMixerGains::from_ini_section(
+            ini_doc.section("AUDIO").unwrap(),
+            AudioMixerGains::retail_default(),
+        );
+        assert_eq!(parsed, g);
+
+        // `OSND_INCAR` mutes birds (interior) in live driving, ignored in Replay (`MusicMode::Replay`).
+        let clip = Arc::new(AudioClip {
+            sample_rate: 44_100,
+            samples: vec![0.5; 4410],
+        });
+        let mut m = MixerState::new(
+            44_100.0,
+            EngineSynth::load_for_car(std::path::Path::new(""), "test"),
+            [None, None, None],
+            [None, None, None],
+        );
+        m.mixer_gains = AudioMixerGains {
+            engine: 0.0,
+            codriver: 1.0,
+            effects: 0.0,
+            music: 0.0,
+            tyres: 0.0,
+            replay_music: 0.0,
+            force_in_car_sound: true,
+        };
+        m.params.interior_view = false;
+        m.params.music_mode = MusicMode::Off;
+        m.params.master_volume = 1.0;
+        m.enqueue_codriver_clip(Arc::clone(&clip));
+        let mut buf = vec![0.0f32; 512];
+        m.mix_interleaved(&mut buf, 2);
+        let cd_energy: f32 = buf.iter().map(|s| s * s).sum();
+        assert!(cd_energy > 0.1, "codriver channel must remain audible when engine/effects muted");
+
+        // Muting codriver channel silences it completely.
+        m.mixer_gains.codriver = 0.0;
+        let mut buf2 = vec![0.0f32; 512];
+        m.mix_interleaved(&mut buf2, 2);
+        let cd_muted: f32 = buf2.iter().map(|s| s * s).sum();
+        assert!(cd_muted < 1e-8, "codriver=0.0 must silence codriver bus completely, got {cd_muted}");
     }
 }

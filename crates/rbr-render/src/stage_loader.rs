@@ -600,7 +600,11 @@ pub fn load_stage_with_cache(
             None,
             DrawSpec {
                 layer,
-                lod: LodClass::Always,
+                lod: if mesh.list_index == 1 {
+                    LodClass::ObjBlockDetail
+                } else {
+                    LodClass::ObjBlockPrimary
+                },
                 bounds_center: center,
                 tex0,
                 tex1,
@@ -709,7 +713,7 @@ pub fn load_stage_with_cache(
                         bounds_max: bmax,
                         min_draw_dist: 0.0,
                         max_draw_dist: 0.0,
-                        lod: LodClass::Always,
+                        lod: LodClass::InteractiveObject,
                         source_prop_id,
                     };
                     if mat.determinant() < 0.0 {
@@ -835,6 +839,80 @@ pub fn load_stage_with_cache(
                     },
                 );
             }
+        }
+    }
+
+    // 4a. Classic `.lbs` `(1, 4)` `ClipPlanes` (`HedgeHog3D.dll!0x100590b0` -> `0x10028ed0`),
+    //     `(2, 0x0a)` `VisibilityMeta` AABBs (`0x10056d90`), and `(2, 0x10)` `TrackParams` (`0x100597c0`).
+    scene.stage_visibility_aabbs = stage
+        .visibility_aabbs
+        .iter()
+        .map(|a| (a.min, a.max))
+        .collect();
+    scene.stage_track_bounds = stage.track_params.map(|tp| (tp.min, tp.max));
+    if let Some(cp) = &stage.clip_planes
+        && !cp.vertices.is_empty()
+        && (!cp.two_sided_indices.is_empty() || !cp.one_sided_indices.is_empty())
+    {
+        let vbase = scene.vertices.len() as u32;
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        scene.vertices.reserve(cp.vertices.len());
+        for &p in &cp.vertices {
+            let vp = Vec3::from(p);
+            let safe_p = if is_valid_stage_pos(vp) {
+                bmin = bmin.min(vp);
+                bmax = bmax.max(vp);
+                p
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            scene.vertices.push(GpuVertex {
+                position: safe_p,
+                normal: [0.0, 1.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+                uv2: [0.0, 0.0],
+                uv3: [0.0, 0.0],
+                weights: [0.0, 0.0],
+            });
+        }
+        let bounds_center = if bmin.x.is_finite() {
+            (bmin + bmax) * 0.5
+        } else {
+            Vec3::ZERO
+        };
+        // Retail `HedgeHog3D.dll!0x10028ed0`: Pass 1 draws List B (`two_sided_indices`, `D3DCULL_NONE`),
+        // Pass 2 draws List A (`one_sided_indices`, `D3DCULL_CCW`).
+        for (indices, cull_backface) in [
+            (&cp.two_sided_indices, false),
+            (&cp.one_sided_indices, true),
+        ] {
+            let tri_count = indices.len() / 3;
+            if tri_count == 0 {
+                continue;
+            }
+            let ibase = scene.indices.len() as u32;
+            scene.indices.reserve(tri_count * 3);
+            for tri in indices.as_chunks::<3>().0 {
+                scene.indices.push(u32::from(tri[0]));
+                scene.indices.push(u32::from(tri[1]));
+                scene.indices.push(u32::from(tri[2]));
+            }
+            scene.draws.push(DrawSurface {
+                layer: RenderLayer::ClipPlanes,
+                lod: LodClass::Always,
+                bounds_center,
+                bounds_min: bmin,
+                bounds_max: bmax,
+                vertex_offset: vbase,
+                first_index: ibase,
+                index_count: (tri_count * 3) as u32,
+                tex0: 0,
+                cull_backface,
+                ..DrawSurface::default()
+            });
         }
     }
 

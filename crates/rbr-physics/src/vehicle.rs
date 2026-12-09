@@ -65,6 +65,10 @@ pub struct FfbSettings {
     pub deadzone: f32,
     /// NGP center FFB magnitude suppression threshold (`ffbDeadZoneThreshold`, `0.0..=0.5`, default `0.0`).
     pub deadzone_threshold: f32,
+    /// Master FFB enable (`RBR!0x01660ed4` `FRCFEEDBK`, default `true`).
+    pub enabled: bool,
+    /// DirectInput `DIPROP_AUTOCENTER` enable (`RBR!0x01660ee0` `FF_AUTOCENTER`, default `true`).
+    pub autocenter: bool,
     /// Invert FFB force direction (`RBR!0x004c5f90` `DAT_01660edc == 0`).
     pub invert: bool,
 }
@@ -78,6 +82,8 @@ impl Default for FfbSettings {
             gain: 1.0,
             deadzone: 0.0,
             deadzone_threshold: 0.0,
+            enabled: true,
+            autocenter: true,
             invert: false,
         }
     }
@@ -100,6 +106,9 @@ impl FfbSettings {
         surface: SurfaceType,
         steer_input: f32,
     ) -> (f32, i32) {
+        if !self.enabled {
+            return (0.0, 0);
+        }
         let surf_pct = match surface {
             SurfaceType::Tarmac => self.sensitivity_tarmac_pct,
             SurfaceType::Snow => self.sensitivity_snow_pct,

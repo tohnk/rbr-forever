@@ -16,6 +16,7 @@ pub mod hud_icons;
 pub mod live_world;
 pub mod mirror;
 pub mod particle_atlas;
+pub mod post_process;
 pub mod rbrhud;
 pub mod renderer;
 pub mod scene;
@@ -50,8 +51,8 @@ pub use hud::{
     MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
     PaceNoteEditorHit, PaceNoteEditorLabels, PaceNoteEditorModifier, PaceNoteEditorOverlay,
     PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_LABELS,
-    REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayKeyframeMarker, ReplayResetMarker,
-    ReplayTheaterHit, ReplayTheaterLabels,
+    REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayKeyframeMarker, ReplayMusicBannerOverlay,
+    ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
     ShiftLedColor, StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay,
     TelemetryGraphSample, TurntableCardRects, UiLocaleLabels, car_turntable_rects,
@@ -63,6 +64,10 @@ pub use hud::{
 pub use hud_countdown::{
     COUNTDOWN_ATLAS_HEIGHT, COUNTDOWN_ATLAS_WIDTH, CountdownLayout, HudCountdownAtlas,
     RbrCountdownConfig, compute_countdown_layout, sanitize_countdown_scale,
+};
+pub use post_process::{
+    RETAIL_TRAIL_CRASH_IMPULSE_NS, RETAIL_TRAIL_DURATION_S, RetailImageFilter,
+    compute_crash_trail_fade, compute_warp_speed_rad_width,
 };
 pub use rbr_formats::fidelity::FidelityMode;
 pub use rbrhud::{
@@ -81,8 +86,8 @@ pub use live_world::{
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
 pub use renderer::{
-    DriverAnimInput, Renderer, RendererConfig, RescueHeliPose, adapter_supports_msaa_4x,
-    sanitize_msaa_samples,
+    DriverAnimInput, RenderQualityConfig, Renderer, RendererConfig, RescueHeliPose,
+    adapter_supports_msaa_4x, sanitize_msaa_samples,
 };
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode,

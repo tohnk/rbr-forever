@@ -63,6 +63,129 @@ pub fn compute_linux_ff_level(di_magnitude: i32) -> i16 {
     ((clamped * 32_767) / i64::from(DI_FF_NOMINALMAX)) as i16
 }
 
+/// Retail 3-stage Force Feedback test phase (`RBR!0x004c5c30` / `0x004c5de0` / `0x004c5e30` / `0x004c5e70`).
+///
+/// Provenance: rbr_sse_non4gb:0x004c5c30, rbr_sse_non4gb:0x004c5de0, rbr_sse_non4gb:0x004c5e30, rbr_sse_non4gb:0x004c5e70
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FfbTestStage {
+    #[default]
+    Idle,
+    /// `0.0..2.0 s`: constant signed force `-1.0` (`FFTEST_LEFT`).
+    Left,
+    /// `2.0..4.0 s`: constant signed force `+1.0` (`FFTEST_RIGHT`).
+    Right,
+    /// `4.0..6.0 s`: centering spring proportional to `-steer_norm` (`FFTEST_CENTER`).
+    Center,
+}
+
+impl FfbTestStage {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::Left => "STAGE 1/3: LEFT (-100%)",
+            Self::Right => "STAGE 2/3: RIGHT (+100%)",
+            Self::Center => "STAGE 3/3: CENTER SPRING",
+        }
+    }
+}
+
+/// Retail 6-second 3-stage Force Feedback diagnostic sequence (`FF_TEST` -> `0x004c5de0`):
+/// - `0..2 s`: `-1.0` full left constant force (`FFTEST_LEFT`)
+/// - `2..4 s`: `+1.0` full right constant force (`FFTEST_RIGHT`)
+/// - `4..6 s`: centering spring `-steer_norm` respecting `DIRECTION` polarity (`FFTEST_CENTER`)
+/// - `>= 6 s`: commands `0` and returns to [`FfbTestStage::Idle`]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FfbTestSequence {
+    elapsed_s: f32,
+    active: bool,
+}
+
+impl FfbTestSequence {
+    pub const STAGE_DURATION_S: f32 = 2.0;
+    pub const TOTAL_DURATION_S: f32 = 6.0;
+
+    pub fn start(&mut self) {
+        self.elapsed_s = 0.0;
+        self.active = true;
+    }
+
+    pub fn stop(&mut self) {
+        self.elapsed_s = 0.0;
+        self.active = false;
+    }
+
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[must_use]
+    pub fn stage(&self) -> FfbTestStage {
+        if !self.active {
+            return FfbTestStage::Idle;
+        }
+        if self.elapsed_s < Self::STAGE_DURATION_S {
+            FfbTestStage::Left
+        } else if self.elapsed_s < Self::STAGE_DURATION_S * 2.0 {
+            FfbTestStage::Right
+        } else if self.elapsed_s < Self::TOTAL_DURATION_S {
+            FfbTestStage::Center
+        } else {
+            FfbTestStage::Idle
+        }
+    }
+
+    /// Advances the 3-stage FFB test sequence by `dt_s` and returns `Some((norm_force, di_mag))`
+    /// while active, or `None` once finished/idle.
+    pub fn step(
+        &mut self,
+        dt_s: f32,
+        steer_norm: f32,
+        ffb: &rbr_physics::FfbSettings,
+    ) -> Option<(f32, i32)> {
+        if !self.active {
+            return None;
+        }
+        let dt = if dt_s.is_finite() { dt_s.clamp(0.0, 0.25) } else { 0.0 };
+        let stage = self.stage();
+        self.elapsed_s += dt;
+        if stage == FfbTestStage::Idle {
+            self.stop();
+            return None;
+        }
+        if !ffb.enabled {
+            if self.elapsed_s >= Self::TOTAL_DURATION_S {
+                self.stop();
+            }
+            return Some((0.0, 0));
+        }
+        let gain = if ffb.gain.is_finite() {
+            ffb.gain.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+        let polarity = if ffb.invert { -1.0 } else { 1.0 };
+        let steer = if steer_norm.is_finite() {
+            steer_norm.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw_force = match stage {
+            FfbTestStage::Left => -gain * polarity,
+            FfbTestStage::Right => gain * polarity,
+            FfbTestStage::Center => -steer * gain * polarity,
+            FfbTestStage::Idle => 0.0,
+        };
+        let norm = raw_force.clamp(-1.0, 1.0);
+        let di_mag = compute_constant_force_magnitude(norm);
+        if self.elapsed_s >= Self::TOTAL_DURATION_S {
+            self.stop();
+        }
+        Some((norm, di_mag))
+    }
+}
+
 /// Encodes a USB HID PID 1.01 Set Constant Force output report (Report ID `0x05`,
 /// Effect Block Index `1`, signed 16-bit little-endian magnitude in `-10_000..=+10_000`).
 #[allow(dead_code)]
@@ -1165,5 +1288,51 @@ mod tests {
         ctrl_low.set_rate_hz(2_500);
         assert_eq!(ctrl_low.rate_hz(), 1_000, "IF-M2: rates above 1000 Hz clamp to 1000 Hz");
         drop(ctrl_low);
+    }
+
+    #[test]
+    fn stage1d_b3_ffb_3stage_test_sequence_matches_retail_0x004c5c30() {
+        let mut seq = FfbTestSequence::default();
+        assert!(!seq.is_active());
+        assert_eq!(seq.stage(), FfbTestStage::Idle);
+        let ffb = rbr_physics::FfbSettings::default();
+        assert_eq!(seq.step(0.1, 0.5, &ffb), None);
+
+        seq.start();
+        assert!(seq.is_active());
+        assert_eq!(seq.stage(), FfbTestStage::Left);
+        let (f1, m1) = seq.step(0.25, 0.4, &ffb).unwrap();
+        assert!((f1 - (-1.0)).abs() < 1e-6 && m1 == -10_000);
+
+        // Advance past 2.0 s into Stage 2 (Right).
+        for _ in 0..9 {
+            let _ = seq.step(0.2, 0.4, &ffb);
+        }
+        assert_eq!(seq.stage(), FfbTestStage::Right);
+        let (f2, m2) = seq.step(0.2, 0.4, &ffb).unwrap();
+        assert!((f2 - 1.0).abs() < 1e-6 && m2 == 10_000);
+
+        // Advance past 4.0 s into Stage 3 (Center spring proportional to -steer).
+        for _ in 0..10 {
+            let _ = seq.step(0.2, 0.4, &ffb);
+        }
+        assert_eq!(seq.stage(), FfbTestStage::Center);
+        let (f3, m3) = seq.step(0.2, 0.6, &ffb).unwrap();
+        assert!((f3 - (-0.6)).abs() < 1e-5 && m3 == -6_000);
+
+        // Polarity inversion flips Stage 3 sign (`0x01660edc == 0`).
+        let inv_ffb = rbr_physics::FfbSettings {
+            invert: true,
+            ..ffb
+        };
+        let (f3_inv, m3_inv) = seq.step(0.2, 0.6, &inv_ffb).unwrap();
+        assert!((f3_inv - 0.6).abs() < 1e-5 && m3_inv == 6_000);
+
+        // Advance past 6.0 s -> finishes cleanly.
+        for _ in 0..10 {
+            let _ = seq.step(0.2, 0.0, &ffb);
+        }
+        assert!(!seq.is_active());
+        assert_eq!(seq.stage(), FfbTestStage::Idle);
     }
 }

@@ -2178,24 +2178,37 @@ impl StereoBusDspChain {
     }
 }
 
-/// Authentic procedural rain synthesizer (`RBR!0x004d17e0` 300 Hz interior cabin filter +
-/// `RBR!0x004b7b90` stochastic raindrop impulse stream).
+/// Authentic retail `CDXRain` 2-pole impulse resonator & 3-channel 300 Hz cabin lowpass
+/// (`RBR!0x004d1cb0`, `0x004d17e0`, `0x004b7b90`, `0x004b76a0`), stepped at native `44,100 Hz`
+/// with linear interpolation for rate-invariant timbre across `44.1 / 48 / 96 / 192 kHz` and
+/// strictly zero RT heap allocations.
 ///
-/// Provenance: rbr_sse_non4gb:0x004d17e0, rbr_sse_non4gb:0x004b7b90
-#[derive(Debug, Clone)]
+/// Provenance: rbr_sse_non4gb:0x004d1cb0, rbr_sse_non4gb:0x004d17e0, rbr_sse_non4gb:0x004b7b90, rbr_sse_non4gb:0x004b76a0
+#[derive(Debug, Clone, Copy)]
 pub struct ProceduralRainSynth {
+    /// MSVC LCG state matching retail `rand()` (`0..=32767`).
     rng: u32,
-    pink_b0: f32,
-    pink_b1: f32,
-    pink_b2: f32,
-    exterior_hp: f32,
-    exterior_prev: f32,
-    cabin_lp: RetailInteriorLp,
-    cabin_sr: f32,
-    drop_env: f32,
-    drop_freq: f32,
-    drop_phase: f32,
-    samples_until_drop: i32,
+    /// Resonator pole states (`s0`, `s1`) and decaying excitation (`exc`, `e_amp`, `e_sub`).
+    s0: f32,
+    s1: f32,
+    exc: f32,
+    e_amp: f32,
+    e_sub: f32,
+    /// Remaining native `44,100 Hz` samples in the current raindrop impulse segment.
+    drop_rem: i32,
+    /// Alternating impulse polarity (`pos & 1` in `RBR!0x004b7b90`).
+    pos_parity: bool,
+    /// Current segment gains: `g0 = g1 = r * 0.125`, `g2 = (rand % 100) * 0.01`.
+    g01: f32,
+    g2: f32,
+    /// Native `44,100 Hz` fractional phase accumulator & linear-interpolation stereo endpoints.
+    phase_44k: f64,
+    prev_l: f32,
+    cur_l: f32,
+    prev_r: f32,
+    cur_r: f32,
+    /// Retail 3-channel `300 Hz` bilinear low-pass filters (`Ch0=L`, `Ch1=R`, `Ch2=Roof`) at `44,100 Hz`.
+    lp_ch: [RetailInteriorLp; 3],
     smooth_gain: f32,
 }
 
@@ -2203,77 +2216,137 @@ impl Default for ProceduralRainSynth {
     fn default() -> Self {
         Self {
             rng: 0x6D2B_79F5,
-            pink_b0: 0.0,
-            pink_b1: 0.0,
-            pink_b2: 0.0,
-            exterior_hp: 0.0,
-            exterior_prev: 0.0,
-            cabin_lp: RetailInteriorLp::new(48_000.0, 300.0),
-            cabin_sr: 48_000.0,
-            drop_env: 0.0,
-            drop_freq: 1400.0,
-            drop_phase: 0.0,
-            samples_until_drop: 600,
+            s0: 0.0,
+            s1: 0.0,
+            exc: 0.0,
+            e_amp: 0.0,
+            e_sub: 0.0,
+            drop_rem: 0,
+            pos_parity: false,
+            g01: 0.0,
+            g2: 0.0,
+            phase_44k: 0.0,
+            prev_l: 0.0,
+            cur_l: 0.0,
+            prev_r: 0.0,
+            cur_r: 0.0,
+            lp_ch: [RetailInteriorLp::new(44_100.0, 300.0); 3],
             smooth_gain: 0.0,
         }
     }
 }
 
 impl ProceduralRainSynth {
-    #[inline]
-    fn next_u32(&mut self) -> u32 {
-        let mut x = self.rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng = x;
-        x
-    }
+    const NATIVE_SR: f64 = 44_100.0;
+    /// Retail `f = 0.8f` (`0x3f4ccccd`, `RBR!0x004d1cb0` -> `0x004b7650`; note retail `0x004b76a0`
+    /// uses `f` rather than dead `fb` at `[esi+0x68]`).
+    const RESONATOR_F: f32 = 0.8;
+    const EXCIT_DECAY: f32 = 0.9;
+    /// Q8.24 `i32` (`>> 8` -> `i16`) to unity float normalization (`1 / (256 * 32768)`).
+    const Q8_24_NORM: f32 = 1.0 / 8_388_608.0;
 
     #[inline]
-    fn next_white(&mut self) -> f32 {
-        (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0
+    fn next_rand15(&mut self) -> u32 {
+        self.rng = self.rng.wrapping_mul(214_013).wrapping_add(2_531_011);
+        (self.rng >> 16) & 0x7FFF
     }
 
-    /// Pre-prepares the 300 Hz 1st-order rain low-pass filter (`RBR!0x004dde60`) off the RT thread.
-    pub fn prepare(&mut self, sample_rate: f32) {
-        let sr = normalize_sample_rate(sample_rate);
-        if (self.cabin_sr - sr).abs() > 0.5 {
-            self.cabin_lp.prepare(sr, 300.0);
-            self.cabin_sr = sr;
+    /// Pre-prepares the 3 native `44,100 Hz` `300 Hz` bilinear low-pass filters off the RT thread.
+    pub fn prepare(&mut self, _sample_rate: f32) {
+        for lp in &mut self.lp_ch {
+            lp.prepare(44_100.0, 300.0);
         }
     }
 
-    /// Resets rain generator envelope and filter states (e.g. on stage restart).
+    /// Resets resonator state, drop timer, and filter memories (e.g. on stage restart).
     pub fn reset(&mut self) {
         self.rng = 0x6D2B_79F5;
-        self.pink_b0 = 0.0;
-        self.pink_b1 = 0.0;
-        self.pink_b2 = 0.0;
-        self.exterior_hp = 0.0;
-        self.exterior_prev = 0.0;
-        self.cabin_lp.reset();
-        self.drop_env = 0.0;
-        self.drop_freq = 1400.0;
-        self.drop_phase = 0.0;
-        self.samples_until_drop = 600;
+        self.s0 = 0.0;
+        self.s1 = 0.0;
+        self.exc = 0.0;
+        self.e_amp = 0.0;
+        self.e_sub = 0.0;
+        self.drop_rem = 0;
+        self.pos_parity = false;
+        self.g01 = 0.0;
+        self.g2 = 0.0;
+        self.phase_44k = 0.0;
+        self.prev_l = 0.0;
+        self.cur_l = 0.0;
+        self.prev_r = 0.0;
+        self.cur_r = 0.0;
+        for lp in &mut self.lp_ch {
+            lp.reset();
+        }
         self.smooth_gain = 0.0;
     }
 
     /// Returns true while either target rain or the release tail is still audible.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.smooth_gain > 1e-5 || self.drop_env > 1e-5
+        self.smooth_gain > 1e-5
     }
 
-    /// Synthesizes one mono sample of rain ambience + roof/windshield impacts.
+    /// Steps the exact retail `44,100 Hz` 2-pole impulse resonator (`RBR!0x004b7b90` + `0x004b76a0`
+    /// + `0x004d17e0`) by one native sample, returning `(left, right)`.
     #[inline]
-    pub fn next_sample(&mut self, rain_intensity: f32, interior_view: bool, sample_rate: f32) -> f32 {
-        let sr = normalize_sample_rate(sample_rate);
-        if (self.cabin_sr - sr).abs() > 0.5 {
-            self.cabin_lp.prepare(sr, 300.0);
-            self.cabin_sr = sr;
+    fn step_44k_stereo(&mut self, drop_spacing_n: i32, interior_view: bool) -> (f32, f32) {
+        if self.drop_rem <= 0 {
+            let n = drop_spacing_n.clamp(1, 255) as u32;
+            let r = self.next_rand15();
+            let imp_mag = (r & 0x0FFF) as f32;
+            let impulse = if self.pos_parity { imp_mag } else { -imp_mag };
+            self.drop_rem = ((r % n) + n) as i32;
+            self.g01 = (r as f32) * 0.125;
+            self.g2 = ((self.next_rand15() % 100) as f32) * 0.01;
+            self.e_amp = self.exc - impulse;
+            self.e_sub = 1.0;
         }
+        self.drop_rem -= 1;
+        self.pos_parity = !self.pos_parity;
+
+        // Exact `RBR!0x004b76a0` 2-pole resonator step (`f = 0.8`, decay `0.9`):
+        let f = Self::RESONATOR_F;
+        self.s0 += ((self.s0 - self.s1) * f + (self.exc - self.s0)) * f;
+        self.s1 += (self.s0 - self.s1) * f;
+        let out = self.s1;
+        self.exc = (1.0 - self.e_sub) * self.e_amp;
+        self.e_amp *= Self::EXCIT_DECAY;
+        self.e_sub *= Self::EXCIT_DECAY;
+        if !self.s0.is_finite() || !self.s1.is_finite() || !self.exc.is_finite() {
+            self.s0 = 0.0;
+            self.s1 = 0.0;
+            self.exc = 0.0;
+            self.e_amp = 0.0;
+            self.e_sub = 0.0;
+            return (0.0, 0.0);
+        }
+
+        // Convert retail Q8.24 channel outputs into normalized floats and run 3-ch 300 Hz LP.
+        let ch01_in = (out * self.g01 * Self::Q8_24_NORM).clamp(-2.0, 2.0);
+        let ch2_in = (out * self.g2 * Self::Q8_24_NORM).clamp(-2.0, 2.0);
+        let y0 = self.lp_ch[0].process(ch01_in);
+        let y1 = self.lp_ch[1].process(ch01_in);
+        if interior_view {
+            // Interior (`0x004d17e0`): Ch0/Ch1/Ch2 all 300 Hz LP at gain `1.0`.
+            let y2 = self.lp_ch[2].process(ch2_in);
+            (y0 + y2 * 0.5, y1 + y2 * 0.5)
+        } else {
+            // Exterior (`0x004d17e0`): Ch0/Ch1 300 Hz LP at gain `2.0`, Ch2 muted (`0 Hz`).
+            self.lp_ch[2].reset();
+            (y0 * 2.0, y1 * 2.0)
+        }
+    }
+
+    /// Synthesizes one stereo pair `(left, right)` of retail 2-pole resonator rain ambience.
+    #[inline]
+    pub fn next_stereo_sample(
+        &mut self,
+        rain_intensity: f32,
+        interior_view: bool,
+        sample_rate: f32,
+    ) -> (f32, f32) {
+        let sr = normalize_sample_rate(sample_rate);
         let target = sanitize_f32(rain_intensity, 0.0).clamp(0.0, 1.0);
         let alpha_g = exp_smooth_coef(0.08, f64::from(sr));
         let next_g = self.smooth_gain + (target - self.smooth_gain) * alpha_g;
@@ -2282,69 +2355,43 @@ impl ProceduralRainSynth {
         } else {
             0.0
         };
-        if self.smooth_gain < 1e-5 && target < 1e-5 && self.drop_env < 1e-5 {
+        if self.smooth_gain < 1e-5 && target < 1e-5 {
             self.smooth_gain = 0.0;
-            self.drop_env = 0.0;
-            return 0.0;
+            return (0.0, 0.0);
         }
 
-        // 1. Continuous rain sheet (3-pole pinked broadband noise).
-        let white = self.next_white();
-        self.pink_b0 = 0.997 * self.pink_b0 + white * 0.029;
-        self.pink_b1 = 0.985 * self.pink_b1 + white * 0.032;
-        self.pink_b2 = 0.950 * self.pink_b2 + white * 0.048;
-        let sheet = (self.pink_b0 + self.pink_b1 + self.pink_b2 + white * 0.08) * 1.1;
+        // Retail `RBR!0x004d17e0`: `p ∈ [0, 100]`, `N = clamp(((1 - min(1, p*0.01 + 0.5)) * 50 + 4), 1, 255)`.
+        let p_norm = (self.smooth_gain + 0.5).min(1.0);
+        let drop_spacing_n = (((1.0 - p_norm) * 50.0 + 4.0) as i32).clamp(1, 255);
 
-        // Light high-pass to remove sub-60 Hz rumble from raw sheet noise.
-        let hp_a = (1.0 / (1.0 + TAU * 60.0 / f64::from(sr))) as f32;
-        let hp = hp_a * (self.exterior_hp + sheet - self.exterior_prev);
-        self.exterior_prev = sheet;
-        self.exterior_hp = if hp.is_finite() { hp } else { 0.0 };
+        self.phase_44k += Self::NATIVE_SR / f64::from(sr);
+        let mut steps = 0usize;
+        while self.phase_44k >= 1.0 && steps < 8 {
+            self.phase_44k -= 1.0;
+            self.prev_l = self.cur_l;
+            self.prev_r = self.cur_r;
+            let (nl, nr) = self.step_44k_stereo(drop_spacing_n, interior_view);
+            self.cur_l = nl;
+            self.cur_r = nr;
+            steps += 1;
+        }
+        if self.phase_44k >= 1.0 {
+            self.phase_44k %= 1.0;
+        }
+        let frac = self.phase_44k as f32;
+        let l = (self.prev_l + (self.cur_l - self.prev_l) * frac) * self.smooth_gain;
+        let r = (self.prev_r + (self.cur_r - self.prev_r) * frac) * self.smooth_gain;
+        (
+            if l.is_finite() { l } else { 0.0 },
+            if r.is_finite() { r } else { 0.0 },
+        )
+    }
 
-        // 2. Stochastic roof/windshield raindrop impulses (`RBR!0x004b7b90`).
-        self.samples_until_drop -= 1;
-        if self.samples_until_drop <= 0 {
-            if target > 1e-4 {
-                let u0 = self.next_u32() as f32 / u32::MAX as f32;
-                let u1 = self.next_u32() as f32 / u32::MAX as f32;
-                self.drop_env = (0.18 + u0 * 0.42) * (0.45 + 0.55 * self.smooth_gain);
-                self.drop_freq = if interior_view {
-                    420.0 + u1 * 680.0
-                } else {
-                    1100.0 + u1 * 1800.0
-                };
-                self.drop_phase = 0.0;
-                // Mean rate ~12 drops/s in light rain up to ~65 drops/s in heavy rain.
-                let drops_per_sec = 12.0 + 53.0 * self.smooth_gain;
-                let mean_gap = sr / drops_per_sec;
-                let jitter = 0.35 + (self.next_u32() as f32 / u32::MAX as f32) * 1.3;
-                self.samples_until_drop = (mean_gap * jitter).clamp(64.0, sr * 2.0) as i32;
-            } else {
-                self.samples_until_drop = 256;
-            }
-        }
-        let drop_decay = (-1.0 / (0.0055 * f64::from(sr))).exp() as f32;
-        self.drop_env *= drop_decay;
-        if self.drop_env < 1e-6 {
-            self.drop_env = 0.0;
-        }
-        self.drop_phase += (TAU * f64::from(self.drop_freq) / f64::from(sr)) as f32;
-        if self.drop_phase >= std::f32::consts::TAU {
-            self.drop_phase -= std::f32::consts::TAU;
-        }
-        let drop = self.drop_phase.sin() * self.drop_env;
-
-        let raw = self.exterior_hp * 0.45 + drop * 0.55;
-        // 3. Authentic `RBR!0x004d1a34..0x004d1b45` (`E30Rain::Vf08`, `0x004dde60`/`0x004ddeb0`):
-        //    retail runs the 1st-order `300 Hz` bilinear lowpass on BOTH interior (`gain = 1.0`,
-        //    all 3 channels) and exterior (`gain = 2.0`, L/R `300 Hz` LP, ch2 `0 Hz` muted).
-        let filtered = self.cabin_lp.process(raw);
-        let out = if interior_view {
-            filtered * self.smooth_gain * 0.36
-        } else {
-            filtered * self.smooth_gain * 0.72
-        };
-        if out.is_finite() { out } else { 0.0 }
+    /// Synthesizes one mono sample of rain ambience + roof/windshield impacts (`0.5 * (L + R)`).
+    #[inline]
+    pub fn next_sample(&mut self, rain_intensity: f32, interior_view: bool, sample_rate: f32) -> f32 {
+        let (l, r) = self.next_stereo_sample(rain_intensity, interior_view, sample_rate);
+        0.5 * (l + r)
     }
 }
 

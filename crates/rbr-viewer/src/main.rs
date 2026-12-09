@@ -112,7 +112,7 @@ use rbr_render::{
     HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit,
     PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay,
     REPLAY_SPEED_STEPS, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot, RenderError,
-    Renderer, RendererConfig, ReplayCameraPill,
+    RenderQualityConfig, Renderer, RendererConfig, ReplayCameraPill,
     ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
     StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
@@ -4053,8 +4053,16 @@ fn sync_renderer_to_sim_with_cam(
     });
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
+    renderer.set_bumper_camera_mode(matches!(rig.cam_mode, DriveCameraMode::Bumper));
+    renderer.set_image_filter_speed_mps(st.linear_vel_phys.length());
+    renderer.notify_image_filter_crash_impulse(st.last_impact_impulse_ns);
     if let Some(m) = menu {
         renderer.set_cockpit_visibility(m.cockpit_config.visibility);
+        if !m.rbr_ini_settings.enable_filters
+            && renderer.image_filter() != rbr_render::RetailImageFilter::Off
+        {
+            renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
+        }
     }
     renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     let clock_state = match rig.session.phase {
@@ -4640,8 +4648,15 @@ fn sync_renderer_to_replay_pose_with_cam(
     );
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
+    renderer.set_bumper_camera_mode(matches!(rrig.cam_mode, DriveCameraMode::Bumper));
+    renderer.set_image_filter_speed_mps(pose.frame.speed_kmh.abs() / 3.6);
     if let Some(m) = menu {
         renderer.set_cockpit_visibility(m.cockpit_config.visibility);
+        if !m.rbr_ini_settings.enable_filters
+            && renderer.image_filter() != rbr_render::RetailImageFilter::Off
+        {
+            renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
+        }
     }
     renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
@@ -4897,6 +4912,39 @@ fn compute_chase_camera_with_stage(
     prev_target: &mut Vec3,
     dt: f32,
 ) -> Camera {
+    compute_chase_camera_with_stage_and_settings(
+        sim,
+        stage,
+        chase_state,
+        countdown_remaining_s,
+        car_ini,
+        ground_offset_y,
+        aspect,
+        mode,
+        prev_eye,
+        prev_target,
+        dt,
+        None,
+    )
+}
+
+/// Retail-faithful chase camera evaluator optionally honoring `SCameraSettings` (`CAME` chunk,
+/// `RBR!0x00586860`, `0x00486530`: `CAM_RADIUS`, `CAM_ANGLE`, `VW_ANGLE`, `FOV`, `rigid_follow`).
+#[allow(clippy::too_many_arguments)]
+fn compute_chase_camera_with_stage_and_settings(
+    sim: &VehicleSim,
+    stage: &StageCollision,
+    chase_state: &mut ChaseCameraState,
+    countdown_remaining_s: Option<f32>,
+    car_ini: Option<&CarIniData>,
+    ground_offset_y: f32,
+    aspect: f32,
+    mode: DriveCameraMode,
+    prev_eye: &mut Vec3,
+    prev_target: &mut Vec3,
+    dt: f32,
+    came: Option<&rbr_formats::profile::RbrCameraSettings>,
+) -> Camera {
     if !matches!(mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar) {
         return compute_chase_camera(
             sim,
@@ -4912,7 +4960,9 @@ fn compute_chase_camera_with_stage(
     let cog = sim.state.render_cog_pos();
     let fwd = sim.state.render_forward();
     let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::Z);
-    let (mut back_dist, mut up_h, tgt_fwd, tgt_h, fov_x) =
+    let def_came = rbr_formats::profile::RbrCameraSettings::default();
+    let custom_came = came.filter(|c| **c != def_came);
+    let (mut back_dist, mut up_h, tgt_fwd, mut tgt_h, mut fov_x) =
         if let Some(ext) = car_ini.and_then(|c| c.external) {
             (
                 (ext.pos[2] + 3.5).clamp(5.6, 8.2),
@@ -4924,6 +4974,22 @@ fn compute_chase_camera_with_stage(
         } else {
             (6.4, 2.15, 4.8, 0.85, 68.0)
         };
+    if let Some(cs) = custom_came {
+        // Apply retail `SCameraSettings` (`CAME`, `RBR!0x00486530`): spherical radius/elevation,
+        // law-of-sines aim offset delta, and Hor+ chase FOV.
+        let radius_scale = (cs.radius_m / def_came.radius_m).clamp(0.65, 1.65);
+        let elev_rad = cs.angle_deg.to_radians();
+        let scaled_radius = (back_dist.hypot((up_h - tgt_h).max(0.0)) * radius_scale)
+            .max(cs.min_dist_clamp_m);
+        back_dist = scaled_radius * elev_rad.cos();
+        up_h = tgt_h + scaled_radius * elev_rad.sin();
+        let aim_delta = cs.aim_y_offset_m() - def_came.aim_y_offset_m();
+        tgt_h = (tgt_h - aim_delta).clamp(0.25, 2.5);
+        let fovy_rad = (cs.fov_deg.clamp(45.0, 105.0) * 0.75).to_radians();
+        fov_x = (2.0 * ((fovy_rad * 0.5).tan() * aspect.max(0.5)).atan())
+            .to_degrees()
+            .clamp(45.0, 120.0);
+    }
     if mode == DriveCameraMode::ChaseFar {
         // Retail Mode-2 Far Chase (`RBR!0x0048888c..0x0048889b`): `2.0x` distance, `0.6x` elevation.
         let dh = (up_h - tgt_h).max(0.0);
@@ -4958,7 +5024,11 @@ fn compute_chase_camera_with_stage(
             cog + fwd_flat * (tgt_fwd * (1.0 - orbit_frac)) + Vec3::Y * tgt_h,
         )
     } else {
-        let lagged_fwd = chase_state.push_and_sample_lagged_fwd(cog, fwd_flat);
+        let lagged_fwd = if came.is_some_and(|c| c.rigid_follow) {
+            fwd_flat
+        } else {
+            chase_state.push_and_sample_lagged_fwd(cog, fwd_flat)
+        };
         // Retail downhill vertical lift (`RBR!0x004889d9..0x00488a2a`):
         // `target = max(0.0, -fwd.y) * 5.0`, linear `cur += (target - cur) * dt`, clamped `[0.0, 2.5]`.
         let downhill_slope = (-fwd.y).max(0.0);
@@ -6321,6 +6391,10 @@ fn run_window_app(
         last_frame: Instant::now(),
         last_title_update: Instant::now(),
         last_window_title: String::new(),
+        ffb_test: ffb::FfbTestSequence::default(),
+        impact_fade_alpha: 0.0,
+        smoothed_fps: 60.0,
+        music_banner: ReplayMusicBannerState::default(),
     };
     if let Some(req) = initial_async {
         match req {
@@ -7601,6 +7675,73 @@ impl SetupOverlaySession {
     }
 }
 
+/// Retail Replay music track overlay slide-in/out animator (`CMusic`, `RBR!0x004b4490` / `0x004b4bf0`):
+/// slides from `0.0` (`x = -400`) to `450.0` (`x = +50`) for `10.0 s` using retail's `0.0625`/60Hz
+/// exponential easing (`1 - 0.9375^(dt*60)`), then eases back out when `timer_s < 0`.
+#[derive(Debug, Clone, Default)]
+struct ReplayMusicBannerState {
+    last_track_gen: u64,
+    active: bool,
+    timer_s: f32,
+    slide_px: f32,
+    song_line: String,
+    artist_line: String,
+}
+
+impl ReplayMusicBannerState {
+    fn clear(&mut self) {
+        self.active = false;
+        self.timer_s = 0.0;
+        self.slide_px = 0.0;
+        self.song_line.clear();
+        self.artist_line.clear();
+    }
+
+    fn trigger(&mut self, gen_num: u64, song_line: String, artist_line: String) {
+        self.last_track_gen = gen_num;
+        if song_line.is_empty() && artist_line.is_empty() {
+            self.clear();
+            return;
+        }
+        self.active = true;
+        self.timer_s = 10.0;
+        self.slide_px = 0.0;
+        self.song_line = song_line;
+        self.artist_line = artist_line;
+    }
+
+    fn step(&mut self, dt: f32) -> Option<rbr_render::ReplayMusicBannerOverlay> {
+        if !self.active {
+            return None;
+        }
+        let dt_clamped = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        self.timer_s -= dt_clamped;
+        let alpha = 1.0 - (1.0f32 - 0.0625).powf(dt_clamped * 60.0);
+        if self.timer_s >= 0.0 {
+            if self.slide_px > 449.0 {
+                self.slide_px = 450.0;
+            } else {
+                self.slide_px += (450.0 - self.slide_px) * alpha;
+            }
+        } else if self.slide_px < 1.0 {
+            self.active = false;
+            self.slide_px = 0.0;
+            return None;
+        } else {
+            self.slide_px -= self.slide_px * alpha;
+        }
+        Some(rbr_render::ReplayMusicBannerOverlay {
+            song_line: self.song_line.clone(),
+            artist_line: self.artist_line.clone(),
+            slide_01: (self.slide_px / 450.0).clamp(0.0, 1.0),
+        })
+    }
+}
+
 struct ViewerApp {
     cli: CliArgs,
     config_path: PathBuf,
@@ -7658,6 +7799,10 @@ struct ViewerApp {
     last_frame: Instant,
     last_title_update: Instant,
     last_window_title: String,
+    ffb_test: ffb::FfbTestSequence,
+    impact_fade_alpha: f32,
+    smoothed_fps: f32,
+    music_banner: ReplayMusicBannerState,
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -8531,7 +8676,45 @@ impl ViewerApp {
         }
     }
 
+    fn sync_retail_options_to_runtime(&mut self) {
+        let gains = self.menu.audio_mixer;
+        if let Some(rig) = self.rig.as_ref()
+            && let Some(audio) = rig.audio.as_ref()
+        {
+            audio.set_mixer_gains(gains);
+        }
+        if let Some(rrig) = self.replay_rig.as_ref()
+            && let Some(audio) = rrig.audio.as_ref()
+        {
+            audio.set_mixer_gains(gains);
+        }
+        if let Some(audio) = self.menu_audio.as_ref() {
+            audio.set_mixer_gains(gains);
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            let stage_spec = self.cli.stage.as_deref().unwrap_or("");
+            let low = stage_spec.to_ascii_lowercase();
+            let map_id = low
+                .find("track-")
+                .and_then(|pos| {
+                    let digits: String = low[pos + 6..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    digits.parse::<u32>().ok()
+                })
+                .or_else(|| stage_spec.parse::<u32>().ok())
+                .unwrap_or(0);
+            let extended = rbr_formats::ini::is_extended_draw_distance_map(map_id);
+            renderer.set_render_quality_config(RenderQualityConfig::from_rbr_ini(
+                &self.menu.rbr_ini_settings,
+                extended,
+            ));
+        }
+    }
+
     fn sync_rig_sim_rig_and_telemetry(&mut self) {
+        self.sync_retail_options_to_runtime();
         let cfg = self.menu.telemetry_config.sanitized();
         let grind_vol = self.menu.sim_rig_config.hshifter.grind_volume;
         let saves_dir = self.menu.saves_dir.clone();
@@ -11725,6 +11908,27 @@ impl ViewerApp {
                 self.refresh_car_camera_overrides(false);
                 self.apply_camera_interior_and_editor_to_renderer();
                 self.sync_rig_sim_rig_and_telemetry();
+                if self.menu.pending_ffb_test {
+                    self.menu.pending_ffb_test = false;
+                    self.ffb_test.start();
+                    self.menu.ffb_test_stage_label = Some(self.ffb_test.stage().label().to_string());
+                }
+                if let Some(is_codriver) = self.menu.pending_audio_preview.take() {
+                    let sfx = if is_codriver {
+                        UiSfxKind::Confirm
+                    } else {
+                        UiSfxKind::CursorUp
+                    };
+                    if let Some(audio) = self.rig.as_ref().and_then(|r| r.audio.as_ref()) {
+                        audio.play_ui_sfx(sfx);
+                    } else if let Some(audio) =
+                        self.replay_rig.as_ref().and_then(|r| r.audio.as_ref())
+                    {
+                        audio.play_ui_sfx(sfx);
+                    } else if let Some(audio) = self.menu_audio.as_ref() {
+                        audio.play_ui_sfx(sfx);
+                    }
+                }
                 if !self.menu.open {
                     self.input_mgr.reset_steering_state();
                     self.last_frame = Instant::now();
@@ -12839,8 +13043,13 @@ impl ViewerApp {
     }
 
     fn update_frame(&mut self, dt: f32) {
+        if dt > 1e-4 && dt.is_finite() {
+            let inst_fps = (1.0 / dt).clamp(1.0, 2000.0);
+            self.smoothed_fps = self.smoothed_fps * 0.90 + inst_fps * 0.10;
+        }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_frame_dt(dt);
+            renderer.set_fps_readout(Some(self.smoothed_fps));
         }
         if self.poll_active_load() {
             return;
@@ -12849,6 +13058,10 @@ impl ViewerApp {
             return;
         }
         if self.menu.open {
+            self.music_banner.clear();
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_replay_music_banner(None);
+            }
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
             if let Some(rx) = self.telemetry_dir_picker.as_ref() {
@@ -12874,12 +13087,29 @@ impl ViewerApp {
             }
             if self.menu.active_tab == MenuTab::Controls {
                 let snap = self.input_mgr.poll_controls_monitor();
+                let steer_norm = snap.axes_raw_cal[0].1;
+                if self.ffb_test.is_active() {
+                    if let Some((norm, di_mag)) =
+                        self.ffb_test.step(dt, steer_norm, &self.menu.ffb_settings)
+                    {
+                        self.input_mgr.update_ffb(norm, di_mag, 0.0);
+                        self.menu.ffb_test_stage_label =
+                            Some(self.ffb_test.stage().label().to_string());
+                    } else {
+                        self.input_mgr.stop_ffb();
+                        self.menu.ffb_test_stage_label = None;
+                    }
+                }
                 let cmd = self.menu.update_sim_rig_monitor(snap);
                 if !matches!(cmd, MenuCommand::None) {
                     self.execute_menu_command_headless(cmd);
                 }
                 self.sync_telemetry_runtime_status();
             } else {
+                if self.ffb_test.is_active() {
+                    self.ffb_test.stop();
+                    self.menu.ffb_test_stage_label = None;
+                }
                 self.input_mgr.drain_events();
                 self.input_mgr.stop_ffb();
             }
@@ -13571,6 +13801,8 @@ impl ViewerApp {
                         wheel_pans,
                         has_turbo: rrig.has_turbo,
                         all_wheels_offroad: replay_all_wheels_offroad,
+                        door_open_l: false,
+                        door_open_r: false,
                     });
                     if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
@@ -13578,8 +13810,33 @@ impl ViewerApp {
                             new_gear: usize::from(new_gear),
                         }]);
                     }
+                    let track_gen = audio.replay_track_generation();
+                    if track_gen != self.music_banner.last_track_gen {
+                        if let Some(meta) = audio.active_replay_track_metadata() {
+                            let song_line = meta
+                                .song
+                                .as_deref()
+                                .map(|s| self.menu.format_bstrings_arg("SSONG", "Song: %s", s))
+                                .unwrap_or_default();
+                            let artist_line = meta
+                                .artist
+                                .as_deref()
+                                .map(|a| self.menu.format_bstrings_arg("SARTIST", "Artist: %s", a))
+                                .unwrap_or_default();
+                            self.music_banner.trigger(track_gen, song_line, artist_line);
+                        } else {
+                            self.music_banner.last_track_gen = track_gen;
+                            self.music_banner.clear();
+                        }
+                    }
                 }
+                let banner_overlay = if rrig.clean_video {
+                    None
+                } else {
+                    self.music_banner.step(dt)
+                };
                 if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_replay_music_banner(banner_overlay);
                     let dt_precip = if rrig.player.paused {
                         0.0
                     } else {
@@ -13724,6 +13981,12 @@ impl ViewerApp {
             }
         }
 
+        if self.replay_rig.is_none() && self.music_banner.active {
+            self.music_banner.clear();
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_replay_music_banner(None);
+            }
+        }
         let bindings = self.input_mgr.bindings().clone();
         let mut finish_flush_status: Option<String> = None;
         if let Some(rig) = self.rig.as_mut() {
@@ -14270,6 +14533,17 @@ impl ViewerApp {
                     renderer.set_rescue_helicopter_state(false, 0.0, Vec3::ZERO, 0.0);
                 }
                 renderer.set_screen_fade_alpha(rig.session.screen_fade_alpha());
+                // Retail full-screen red impact fade (`RBR!0x00573630`): flash briefly on heavy
+                // chassis impacts (> 7000 N·s), decaying smoothly over ~0.65 s.
+                if rig.sim.state.last_impact_impulse_ns > 7_000.0 {
+                    let peak = ((rig.sim.state.last_impact_impulse_ns - 7_000.0) / 18_000.0)
+                        .clamp(0.18, 0.65);
+                    self.impact_fade_alpha = self.impact_fade_alpha.max(peak);
+                }
+                if drive_dt > 0.0 && self.impact_fade_alpha > 0.0 {
+                    self.impact_fade_alpha = (self.impact_fade_alpha - drive_dt * 1.1).max(0.0);
+                }
+                renderer.set_impact_fade_alpha(self.impact_fade_alpha);
 
                 sync_renderer_to_sim_with_cam(
                     renderer,
@@ -14564,7 +14838,7 @@ impl ViewerApp {
                 } else {
                     rig.chase_cam.look_back_yaw_rad = 0.0;
                 }
-                self.camera = compute_chase_camera_with_stage(
+                self.camera = compute_chase_camera_with_stage_and_settings(
                     &rig.sim,
                     &rig.stage_collision,
                     &mut rig.chase_cam,
@@ -14576,6 +14850,7 @@ impl ViewerApp {
                     &mut rig.smooth_cam_eye,
                     &mut rig.smooth_cam_target,
                     drive_dt,
+                    Some(&self.menu.camera_settings),
                 );
                 if pad_actions.look_back_held
                     && !matches!(rig.cam_mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar)
@@ -15123,12 +15398,32 @@ impl ViewerApp {
                             return false;
                         }
                         KeyCode::F4 if !repeat => {
-                            let next = self.menu.hud_config.rbrhud_overlay_pack.next();
-                            self.menu.hud_config.rbrhud_overlay_pack = next;
-                            self.prev_applied_hud_config.rbrhud_overlay_pack = next;
-                            let _ = self.menu.persist_controls_ini();
-                            self.menu.status_message =
-                                Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                            let shift_held = self.modifiers.shift_key()
+                                || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                || self.keys_down.contains(&KeyCode::ShiftRight);
+                            if shift_held {
+                                if self.menu.rbr_ini_settings.enable_filters {
+                                    if let Some(renderer) = self.renderer.as_mut() {
+                                        let next = renderer.cycle_image_filter();
+                                        self.menu.status_message = Some(format!(
+                                            "IMAGE FILTER: {}",
+                                            next.menu_label()
+                                        ));
+                                    }
+                                } else {
+                                    self.menu.status_message = Some(
+                                        "IMAGE FILTERS DISABLED (ENABLE IN CONTROLS -> PAGE 5)"
+                                            .to_string(),
+                                    );
+                                }
+                            } else {
+                                let next = self.menu.hud_config.rbrhud_overlay_pack.next();
+                                self.menu.hud_config.rbrhud_overlay_pack = next;
+                                self.prev_applied_hud_config.rbrhud_overlay_pack = next;
+                                let _ = self.menu.persist_controls_ini();
+                                self.menu.status_message =
+                                    Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                            }
                             return false;
                         }
                         KeyCode::F6 if !repeat => {
@@ -15336,7 +15631,17 @@ impl ViewerApp {
                             return false;
                         }
                         KeyCode::F5 if !repeat => {
-                            self.director_save_cut();
+                            let shift_held = self.modifiers.shift_key()
+                                || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                || self.keys_down.contains(&KeyCode::ShiftRight);
+                            if shift_held {
+                                if let Some(renderer) = self.renderer.as_mut() {
+                                    renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
+                                }
+                                self.menu.status_message = Some("IMAGE FILTER: OFF".to_string());
+                            } else {
+                                self.director_save_cut();
+                            }
                             return false;
                         }
                         KeyCode::F9 if !repeat => {
@@ -15518,13 +15823,47 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::F4 => {
-                                let next = self.menu.hud_config.rbrhud_overlay_pack.next();
-                                self.menu.hud_config.rbrhud_overlay_pack = next;
-                                self.prev_applied_hud_config.rbrhud_overlay_pack = next;
-                                let _ = self.menu.persist_controls_ini();
-                                self.menu.status_message =
-                                    Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                                let shift_held = self.modifiers.shift_key()
+                                    || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                    || self.keys_down.contains(&KeyCode::ShiftRight);
+                                if shift_held {
+                                    if self.menu.rbr_ini_settings.enable_filters {
+                                        if let Some(renderer) = self.renderer.as_mut() {
+                                            let next = renderer.cycle_image_filter();
+                                            self.menu.status_message = Some(format!(
+                                                "IMAGE FILTER: {}",
+                                                next.menu_label()
+                                            ));
+                                        }
+                                    } else {
+                                        self.menu.status_message = Some(
+                                            "IMAGE FILTERS DISABLED (ENABLE IN CONTROLS -> PAGE 5)"
+                                                .to_string(),
+                                        );
+                                    }
+                                } else {
+                                    let next = self.menu.hud_config.rbrhud_overlay_pack.next();
+                                    self.menu.hud_config.rbrhud_overlay_pack = next;
+                                    self.prev_applied_hud_config.rbrhud_overlay_pack = next;
+                                    let _ = self.menu.persist_controls_ini();
+                                    self.menu.status_message =
+                                        Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                                }
                                 return false;
+                            }
+                            KeyCode::F5 => {
+                                let shift_held = self.modifiers.shift_key()
+                                    || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                    || self.keys_down.contains(&KeyCode::ShiftRight);
+                                if shift_held {
+                                    if let Some(renderer) = self.renderer.as_mut() {
+                                        renderer
+                                            .set_image_filter(rbr_render::RetailImageFilter::Off);
+                                    }
+                                    self.menu.status_message =
+                                        Some("IMAGE FILTER: OFF".to_string());
+                                    return false;
+                                }
                             }
                             KeyCode::F6 => {
                                 let results_blocking = !self.stage_results_dismissed
@@ -20929,6 +21268,10 @@ mod tests {
             last_frame: now,
             last_title_update: now,
             last_window_title: String::new(),
+            ffb_test: crate::ffb::FfbTestSequence::default(),
+            impact_fade_alpha: 0.0,
+            smoothed_fps: 60.0,
+            music_banner: super::ReplayMusicBannerState::default(),
         }
     }
 
@@ -28988,6 +29331,10 @@ mod tests {
             last_frame: now,
             last_title_update: now,
             last_window_title: String::new(),
+            ffb_test: crate::ffb::FfbTestSequence::default(),
+            impact_fade_alpha: 0.0,
+            smoothed_fps: 60.0,
+            music_banner: super::ReplayMusicBannerState::default(),
         };
 
         // 2. Simulate drag hover -> drop of subfolder (`Maps/`) -> auto-unwraps to `out/rbr_game`.
@@ -31792,5 +32139,161 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             0.0,
             "MM-M3: look-back yaw must snap cleanly to 0.0 within 0.020944 rad of TAU"
         );
+    }
+
+    #[test]
+    fn stage1d_b3_options_audio_hud_camera_ffb_subpages_and_controls_ini_roundtrip() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s1d_b3_options_ui_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        menu.active_tab = super::MenuTab::Controls;
+
+        // 5-tab `[Q]`/`[E]` wraparound while keeping indices 0..=2 identical.
+        assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::GeneralAndKeys);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::SimRigAndAxes);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::Telemetry);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::AudioAndHud);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::CameraFfbFilters);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::GeneralAndKeys);
+
+        // Adjust Page 3 (`AudioAndHud`): lower ENG_VOL, toggle OSND_INCAR, switch speed units to MPH,
+        // and switch RenderQuality to Low (verifying 0x0044fa30 auto-disables cubic env maps).
+        menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
+        let orig_eng = menu.audio_mixer.engine;
+        menu.selected_audio_hud_row = crate::menu::AUDIO_HUD_ROW_ENG_VOL;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowLeft, false);
+        assert!(menu.audio_mixer.engine < orig_eng);
+
+        menu.selected_audio_hud_row = crate::menu::AUDIO_HUD_ROW_OSND_INCAR;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(menu.audio_mixer.force_in_car_sound);
+
+        menu.selected_audio_hud_row = crate::menu::AUDIO_HUD_ROW_SPEED_UNITS;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(!menu.hud_config.metric_units);
+
+        menu.selected_audio_hud_row = crate::menu::AUDIO_HUD_ROW_RENDER_QUALITY;
+        while menu.rbr_ini_settings.render_quality != rbr_formats::ini::RenderQualityPreset::Low {
+            let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        }
+        assert!(!menu.rbr_ini_settings.use_cubic_env_maps);
+
+        // Adjust Page 4 (`CameraFfbFilters`): CAM_RADIUS, RIGID_FOLLOW, FF_TEST, DEF_GEARS.
+        menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
+        menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_CAM_RADIUS;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert!((menu.camera_settings.radius_m - 4.5).abs() < 1e-4);
+
+        menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_RIGID_FOLLOW;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(menu.camera_settings.rigid_follow);
+
+        menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_FF_TEST;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(menu.pending_ffb_test);
+
+        // Reload fresh `LauncherMenu` and verify persistence across `controls.ini`.
+        let reloaded = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        assert!((reloaded.audio_mixer.engine - menu.audio_mixer.engine).abs() < 1e-3);
+        assert!(reloaded.audio_mixer.force_in_car_sound);
+        assert!(!reloaded.hud_config.metric_units);
+        assert_eq!(
+            reloaded.rbr_ini_settings.render_quality,
+            rbr_formats::ini::RenderQualityPreset::Low
+        );
+        assert!(!reloaded.rbr_ini_settings.use_cubic_env_maps);
+        assert!((reloaded.camera_settings.radius_m - 4.5).abs() < 1e-3);
+        assert!(reloaded.camera_settings.rigid_follow);
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn stage1d_b3_replay_music_banner_animation_and_locale_format() {
+        let mut banner = super::ReplayMusicBannerState::default();
+        assert!(banner.step(1.0 / 60.0).is_none());
+
+        banner.trigger(1, "Song: Burns Attack".into(), "Artist: Paul Oakenfold".into());
+        // After ~1.5 s (90 frames at 60 Hz), exponential ease-in should be > 99% resting (`x=+50`).
+        let mut last = None;
+        for _ in 0..90 {
+            last = banner.step(1.0 / 60.0);
+        }
+        let mid = last.expect("banner must stay active during 10s hold");
+        assert!(mid.slide_01 > 0.98, "expected eased-in slide_01 > 0.98, got {}", mid.slide_01);
+        assert_eq!(mid.song_line, "Song: Burns Attack");
+        assert_eq!(mid.artist_line, "Artist: Paul Oakenfold");
+
+        // Advance past 10.0 s hold and allow ease-out back to off-screen (`active = false`).
+        for _ in 0..800 {
+            let _ = banner.step(1.0 / 60.0);
+        }
+        assert!(
+            banner.step(1.0 / 60.0).is_none(),
+            "banner must ease out and deactivate after 10 s hold"
+        );
+
+        // Verify `LauncherMenu::format_bstrings_arg` uses shipped `SSONG`/`SARTIST` templates.
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if root.join("strings.rbz").is_file() {
+            let tmp_saves = std::env::temp_dir().join(format!(
+                "rbr_b3_music_banner_loc_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_saves);
+            let mut menu = super::LauncherMenu::new(
+                &root,
+                tmp_saves.clone(),
+                None,
+                None,
+                "dry",
+                false,
+                true,
+            );
+            assert_eq!(
+                menu.format_bstrings_arg("SSONG", "Song: %s", "Burns Attack"),
+                "Song: Burns Attack"
+            );
+            menu.set_locale(rbr_formats::locale::LocaleCode::Cze);
+            assert_eq!(
+                menu.format_bstrings_arg("SSONG", "Song: %s", "Burns Attack"),
+                "Skladba: Burns Attack"
+            );
+            assert_eq!(
+                menu.format_bstrings_arg("SARTIST", "Artist: %s", "Paul Oakenfold"),
+                "Autor: Paul Oakenfold"
+            );
+            let _ = std::fs::remove_dir_all(&tmp_saves);
+        }
     }
 }

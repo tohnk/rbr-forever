@@ -1648,3 +1648,10 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         wear_glass,
     );
 }
+
+// Depth-only Z-write pass (`HedgeHog3D.dll!0x10028ed0` ClipPlanes & `0x10074ad0` `pc_e_premove`),
+// paired with `ColorWrites::empty()` so hardware drops color output while writing reversed-Z depth.
+@fragment
+fn fs_depth_only() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
