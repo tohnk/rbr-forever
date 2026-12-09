@@ -7290,8 +7290,13 @@ impl LauncherMenu {
                 } else {
                     String::new()
                 };
+                let prior_dnf = camp.has_prior_stage_dnf(rank, camp.current_stage_idx + 1);
                 let right = if st.retired {
-                    "DNF".to_string()
+                    if prior_dnf {
+                        "/ DNF".to_string()
+                    } else {
+                        "DNF".to_string()
+                    }
                 } else {
                     format!("{}{pts}", format_stage_time(st.total_time_s))
                 };
@@ -7303,8 +7308,12 @@ impl LauncherMenu {
                 };
                 right_lines.push(MenuDetailLine {
                     left: format!(
-                        "{:2}. {}{}",
-                        rank + 1,
+                        "{}. {}{}",
+                        if prior_dnf {
+                            " /".to_string()
+                        } else {
+                            format!("{:2}", rank + 1)
+                        },
                         st.driver_name.to_uppercase(),
                         car_suffix,
                     ),
@@ -7317,6 +7326,21 @@ impl LauncherMenu {
                         MenuTone::Normal
                     },
                 });
+            }
+            let mfg = camp.manufacturer_points();
+            if mfg.iter().any(|(_, p)| *p > 0) {
+                right_lines.push(MenuDetailLine {
+                    left: "MANUFACTURER STANDINGS".to_string(),
+                    right: "PTS".to_string(),
+                    tone: MenuTone::Heading,
+                });
+                for (mi, (team, pts)) in mfg.iter().take(3).enumerate() {
+                    right_lines.push(MenuDetailLine {
+                        left: format!("{}. {}", mi + 1, team.to_uppercase()),
+                        right: format!("{pts}P"),
+                        tone: MenuTone::Muted,
+                    });
+                }
             }
             if !camp.last_stage_bulletins.is_empty() {
                 right_lines.push(MenuDetailLine {

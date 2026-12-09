@@ -9,7 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use rbr_formats::catalog::GameCatalog;
 use rbr_formats::ini::IniDoc;
@@ -19,11 +20,20 @@ use rbr_formats::season::{
 };
 use rbr_physics::{StageWearState, VehicleDamageState};
 
-/// WRC-style championship points awarded to the top 8 rally finishers.
+/// WRC-style championship points awarded to the top 8 rally finishers (`0x007d612c`).
 pub const CHAMPIONSHIP_POINTS: [u32; 8] = [10, 8, 6, 5, 4, 3, 2, 1];
 
 /// Penalty seconds per started minute over the allowed Service Park window (`MSG_REPAIR_PEN`).
 pub const SERVICE_OVERTIME_PENALTY_PER_MIN_S: f32 = 10.0;
+
+/// Retail HotSeat (Mode 4 `0x0048095c` & Mode 5 `0x005d2d60`) flat retired-stage time (`30:00.00`).
+pub const HOTSEAT_RETIRED_STAGE_TIME_S: f32 = 1800.0;
+/// Retail HotSeat fallback Split 1 time when retired before CP1 (`0x0048096e`, `0x00480da6`).
+pub const HOTSEAT_FALLBACK_SPLIT1_S: f32 = 600.0;
+/// Retail HotSeat fallback Split 2 time when retired before CP2 (`0x00480992`, `0x00480dcb`).
+pub const HOTSEAT_FALLBACK_SPLIT2_S: f32 = 1200.0;
+/// Retail `0x005d2a20` DNF / unrun sort sentinel (`2^32`, `.rdata 0x00795e10 = 0x4f800000`).
+pub const STANDINGS_DNF_SENTINEL_S: f32 = 4_294_967_296.0;
 
 /// One stage inside a multi-stage rally itinerary.
 #[derive(Debug, Clone)]
@@ -90,7 +100,7 @@ pub struct AiStageBulletin {
     pub headline: String,
 }
 
-/// One competitor row in a rally or championship standings table.
+/// One competitor row in a rally or championship standings table (`CSeasonDriver`, `0x90c` stride).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StandingEntry {
     pub driver_name: String,
@@ -103,6 +113,350 @@ pub struct StandingEntry {
     pub total_time_s: f32,
     pub championship_points: u32,
     pub retired: bool,
+    /// Per-stage recorded times (`0.0` unrun, `-1.0` DNF, `1800.0` HotSeat retired; `0x005d14d0`).
+    pub stage_times_s: Vec<f32>,
+    /// Per-stage sector split durations `[split0, split1, split2]` (`0x005d15b0`).
+    pub stage_splits_s: Vec<[f32; 3]>,
+    /// Cumulative rally Service Park overtime penalty (`+0x170`, `0x005cf330`).
+    pub rally_penalty_s: f32,
+    /// Manufacturer team slot (`0..6`, `+0x908`) for `0x005cfd60` manufacturer points.
+    pub team_index: Option<usize>,
+}
+
+/// Retail per-AI-driver runtime damage, injury, mood, and pace state (`CAICar` `+0x50..+0x8c` +
+/// `CAIDriver` `+0x00`, `+0xa0`, `+0xc4..+0xd0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005ccf80, rbr_sse_non4gb:0x005cd1e0, rbr_sse_non4gb:0x005cd230,
+/// rbr_sse_non4gb:0x005cd370, rbr_sse_non4gb:0x005cd410, rbr_sse_non4gb:0x005cd4b0,
+/// rbr_sse_non4gb:0x005cd6c0, rbr_sse_non4gb:0x005cd7b0
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiDriverRuntimeState {
+    pub part_damage: [u8; 8],
+    pub part_hit_count: [u8; 8],
+    pub driver_injury: u8,
+    pub driver_injury_duration: u8,
+    pub codriver_injury: u8,
+    pub codriver_injury_duration: u8,
+    pub temperament: u8,
+    pub last_stage_par_delta: f32,
+}
+
+impl Default for AiDriverRuntimeState {
+    fn default() -> Self {
+        Self {
+            part_damage: [0; 8],
+            part_hit_count: [0; 8],
+            driver_injury: 0,
+            driver_injury_duration: 0,
+            codriver_injury: 0,
+            codriver_injury_duration: 0,
+            temperament: 0,
+            last_stage_par_delta: 0.0,
+        }
+    }
+}
+
+impl AiDriverRuntimeState {
+    /// Retail `CAIDriver::GetEffectiveTechnique` (`rbr_sse_non4gb:0x005cd370`, jtab `0x5cd3b4`):
+    /// `0 -> base`, `1..=5 -> max(1, base - 1)`, `6 -> max(1, base - 2)`, **`7 -> base`**
+    /// (Stage A retail quirk `STAGE-B-S4-4`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd370
+    #[must_use]
+    pub fn effective_technique(&self, base_technique: u8) -> u8 {
+        let base = i32::from(base_technique.clamp(1, 5));
+        match self.driver_injury {
+            1..=5 => (base - 1).max(1) as u8,
+            6 => (base - 2).max(1) as u8,
+            _ => base as u8,
+        }
+    }
+
+    /// Retail `CAIDriver::GetEffectiveEndurance` (`rbr_sse_non4gb:0x005cd410`, jtab `0x5cd454`):
+    /// `0..=4 -> base`, `5..=6 -> max(1, base - 1)`, `7 -> max(1, base - 2)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd410
+    #[must_use]
+    pub fn effective_endurance(&self, base_endurance: u8) -> u8 {
+        let base = i32::from(base_endurance.clamp(1, 5));
+        match self.driver_injury {
+            5..=6 => (base - 1).max(1) as u8,
+            7 => (base - 2).max(1) as u8,
+            _ => base as u8,
+        }
+    }
+
+    /// Retail `0x005cd340` + `0x005c9868` (jtab `0x5c9e98`): CoDriver injury `check_val` shift
+    /// (`0 -> +0`, `1..=3 -> +1`, `4..=7 -> +2`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd340, rbr_sse_non4gb:0x005c94e0
+    #[must_use]
+    pub const fn codriver_check_val_shift(&self) -> u8 {
+        match self.codriver_injury {
+            0 => 0,
+            1..=3 => 1,
+            _ => 2,
+        }
+    }
+
+    /// Retail per-stage injury tick (`rbr_sse_non4gb:0x005cd230`, called at `0x5c950a`):
+    /// zeroes `last_stage_par_delta` and clears injuries with `duration <= 2`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd230
+    pub fn stage_start_tick(&mut self) {
+        self.last_stage_par_delta = 0.0;
+        if self.driver_injury_duration <= 2 {
+            self.driver_injury = 0;
+            self.driver_injury_duration = 0;
+        }
+        if self.codriver_injury_duration <= 2 {
+            self.codriver_injury = 0;
+            self.codriver_injury_duration = 0;
+        }
+    }
+
+    /// Retail per-section injury tick (`rbr_sse_non4gb:0x005cd1e0`, called at `0x5c9693`):
+    /// if `inj != 0`: `dur == 0 -> inj = 0`, else if `dur <= 1 -> dur = 0`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd1e0
+    pub fn section_start_tick(&mut self) {
+        if self.driver_injury != 0 {
+            if self.driver_injury_duration == 0 {
+                self.driver_injury = 0;
+            } else if self.driver_injury_duration <= 1 {
+                self.driver_injury_duration = 0;
+            }
+        }
+        if self.codriver_injury != 0 {
+            if self.codriver_injury_duration == 0 {
+                self.codriver_injury = 0;
+            } else if self.codriver_injury_duration <= 1 {
+                self.codriver_injury_duration = 0;
+            }
+        }
+    }
+
+    /// Retail `CAIDriver::RollDriverInjury` (`rbr_sse_non4gb:0x005cd6c0`). Returns `true` on DNF withdrawal.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd6c0, rbr_sse_non4gb:0x005c91c0
+    pub fn roll_driver_injury(
+        &mut self,
+        cfg: &AiSimConfig,
+        base_endurance: u8,
+        inj_delta: i8,
+        r_roll: u32,
+        r_withdraw: u32,
+    ) -> bool {
+        let eff_end = i32::from(self.effective_endurance(base_endurance));
+        let roll = ((r_roll % 20) as i32 + 1 + (i32::from(inj_delta) - eff_end)).clamp(1, 20);
+        let new_lvl = cfg.lookup_driver_injury(roll);
+        if new_lvl >= self.driver_injury {
+            self.driver_injury = new_lvl;
+            self.driver_injury_duration = match new_lvl {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4..=7 => 4,
+                _ => 0,
+            };
+        }
+        new_lvl >= 5 && ((r_withdraw % 100) as i32) < (8 - eff_end) * 10
+    }
+
+    /// Retail `CAIDriver::RollCoDriverInjury` (`rbr_sse_non4gb:0x005cd7b0`): duration map gives
+    /// level 2 duration `3` (`1=>1, 2|3=>3, 4..=7=>4`). Returns `true` on DNF withdrawal.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd7b0, rbr_sse_non4gb:0x005c91f0
+    pub fn roll_codriver_injury(
+        &mut self,
+        cfg: &AiSimConfig,
+        base_endurance: u8,
+        inj_delta: i8,
+        r_roll: u32,
+        r_withdraw: u32,
+    ) -> bool {
+        let eff_end = i32::from(self.effective_endurance(base_endurance));
+        let roll = ((r_roll % 20) as i32 + 1 + (i32::from(inj_delta) - eff_end)).clamp(1, 20);
+        let new_lvl = cfg.lookup_codriver_injury(roll);
+        if new_lvl >= self.codriver_injury {
+            self.codriver_injury = new_lvl;
+            self.codriver_injury_duration = match new_lvl {
+                1 => 1,
+                2 | 3 => 3,
+                4..=7 => 4,
+                _ => 0,
+            };
+        }
+        new_lvl >= 5 && ((r_withdraw % 100) as i32) < (8 - eff_end) * 10
+    }
+
+    /// Retail `CAICar::ApplyPartDamage` (`rbr_sse_non4gb:0x005ccf80`): uses `part_hit_count[8]`,
+    /// Section 6 blow limits `[2, 2, 1]` (`0x005c9130`), and breakdown ratios `[(20,1),(70,10),(100,10)]`
+    /// (`0x005c9140`). Returns `true` when the part escalates to Terminal (`4`, DNF!).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ccf80, rbr_sse_non4gb:0x005c9130, rbr_sse_non4gb:0x005c9140
+    pub fn apply_part_damage(
+        &mut self,
+        cfg: &AiSimConfig,
+        part_id: usize,
+        incoming_tier: u8,
+        car_durability: u8,
+        r_break: u32,
+    ) -> bool {
+        if part_id >= 8 || incoming_tier == 0 {
+            return false;
+        }
+        let tier = incoming_tier.min(3);
+        let cur = self.part_damage[part_id];
+        if cur >= 3 {
+            let (base_pct, dur_mod) = cfg.breakdown_ratio_for_tier(tier);
+            let chance = base_pct - i32::from(car_durability) * dur_mod;
+            if ((r_break % 100) as i32) < chance {
+                self.part_damage[part_id] = 4;
+                return true;
+            }
+            return false;
+        }
+        if cur > tier {
+            return false;
+        }
+        if cur < tier {
+            self.part_damage[part_id] = tier;
+            self.part_hit_count[part_id] = 1;
+            return false;
+        }
+        // `cur == tier`: increment hit count; escalate if `> blow_limit[tier - 1]`.
+        let next_hits = self.part_hit_count[part_id].saturating_add(1);
+        if next_hits > cfg.blow_limit_for_tier(tier) {
+            self.part_damage[part_id] = cur.saturating_add(1);
+            self.part_hit_count[part_id] = 1;
+        } else {
+            self.part_hit_count[part_id] = next_hits;
+        }
+        false
+    }
+
+    /// Retail `CAICar::RepairPart` (`rbr_sse_non4gb:0x005ccdc0`): zeroes both damage and hit count.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ccdc0
+    pub fn clear_part(&mut self, part_id: usize) {
+        if part_id < 8 {
+            self.part_damage[part_id] = 0;
+            self.part_hit_count[part_id] = 0;
+        }
+    }
+
+    /// Retail `CAICar::ResetAllDamage` (`rbr_sse_non4gb:0x005ccde0`): zeroes all 8 slots + hit counts.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ccde0
+    pub fn clear_all_parts(&mut self) {
+        self.part_damage = [0; 8];
+        self.part_hit_count = [0; 8];
+    }
+
+    /// Retail `CAIDriver::RollManagerMood` (`rbr_sse_non4gb:0x005cd4b0`): transitions `temperament`
+    /// to `target_mood` iff `rand_u15 / 32767.0 >= mood_resist[cur][target]`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd4b0, rbr_sse_non4gb:0x005c9190
+    pub fn roll_manager_mood(&mut self, cfg: &AiSimConfig, target_mood: u8, rand_u15: u32) {
+        let target = target_mood.min(4);
+        let res = cfg.mood_resistance(self.temperament, target);
+        let r = (rand_u15 & 0x7fff) as f32 / 32_767.0;
+        if r >= res {
+            self.temperament = target;
+        }
+    }
+}
+
+/// Per-team retail budget & sponsor evaluation state (`CAITeam`, `0x005d6a00`, `0x005d6df0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005d6a00, rbr_sse_non4gb:0x005d6df0, rbr_sse_non4gb:0x005d23d0
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiTeamBudgetState {
+    pub team_name: String,
+    pub budget: i32,
+    pub rally_spend: i32,
+    pub season_spend: i32,
+    pub manager_style: u8,
+}
+
+impl AiTeamBudgetState {
+    /// Retail `CAITeam::Spend` (`rbr_sse_non4gb:0x005d6a00`).
+    pub fn spend(&mut self, cost: i32) {
+        let c = cost.max(0);
+        self.rally_spend = self.rally_spend.saturating_add(c);
+        self.season_spend = self.season_spend.saturating_add(c);
+    }
+
+    /// Retail `CAITeam::UpdateBudget` (`rbr_sse_non4gb:0x005d6df0`): adjusts budget by `±100`
+    /// based on `net = sponsor_score - (rally_spend >> 1)`, clamping at `100` & setting
+    /// `manager_style = 3` (Economic).
+    pub fn update_post_rally_budget(&mut self, sponsor_score: i32, rand_u15: u32) {
+        let net = sponsor_score - (self.rally_spend >> 1);
+        let roll = (rand_u15 % 100) as i32;
+        if net < 0 && roll < -net {
+            self.budget -= 100;
+            if self.budget < 100 {
+                self.manager_style = 3;
+                self.budget = 100;
+            }
+        } else if net >= 0 && roll < net {
+            self.budget = self.budget.saturating_add(100);
+        }
+        self.rally_spend = 0;
+    }
+}
+
+/// Retail `rbr_sse_non4gb:0x005c9ec0`: AI Service Park part repair monetary cost & duration (min).
+///
+/// Provenance: rbr_sse_non4gb:0x005c9ec0
+#[must_use]
+pub fn compute_ai_part_repair_cost_and_time(
+    cfg: &AiSimConfig,
+    part_id: usize,
+    engineering_skill: u8,
+    mechanics_count: u8,
+) -> (i32, u32) {
+    if part_id >= 8 {
+        return (0, 0);
+    }
+    let val = cfg.part_repair_values[part_id] as f32;
+    let time = cfg.part_repair_times_min[part_id] as f32;
+    let eng = i32::from(engineering_skill.clamp(1, 5));
+    let mech = i32::from(mechanics_count.clamp(1, 6));
+    let cost = (val * ((100 - eng) as f32 * 0.01)).trunc().max(0.0) as i32;
+    let time_min = (time * ((100 - eng * mech) as f32 * 0.01)).trunc().max(0.0) as u32;
+    (cost, time_min)
+}
+
+/// Retail `rbr_sse_non4gb:0x005650e0`: exports Quick Rally / RBC / HotSeat stage splits & finish
+/// time to `times/{stage_id}_{log|saved}.txt` with CRLF TSV header `"Car\tCHK1\tCHK2\tFINISH\r\n"`.
+///
+/// Provenance: rbr_sse_non4gb:0x005650e0
+pub fn export_stage_times_txt(
+    times_dir: &Path,
+    stage_id: u32,
+    car_id: u32,
+    cp1_s: f32,
+    cp2_s: f32,
+    finish_s: f32,
+    append_log: bool,
+) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(times_dir)?;
+    let suffix = if append_log { "log" } else { "saved" };
+    let path = times_dir.join(format!("{stage_id}_{suffix}.txt"));
+    let write_header = !append_log || !path.is_file() || fs::metadata(&path).is_ok_and(|m| m.len() == 0);
+    let mut file = if append_log {
+        fs::OpenOptions::new().create(true).append(true).open(&path)?
+    } else {
+        fs::File::create(&path)?
+    };
+    if write_header {
+        file.write_all(b"Car\tCHK1\tCHK2\tFINISH\r\n")?;
+    }
+    let row = format!("{car_id}\t{cp1_s:.6}\t{cp2_s:.6}\t{finish_s:.6}\r\n");
+    file.write_all(row.as_bytes())?;
+    Ok(path)
 }
 
 /// Retail AI progressive false-start penalties (`RBR!0x005c95e2`: `10 / 60 / 180 s`; 4th retires).
@@ -1493,9 +1847,11 @@ pub struct RallyCampaign {
     ai_config: AiSimConfig,
     /// Per-AI-driver rally false-start count (`RBR!0x005c95e2`: `[10, 60, 180]`, 4th retires).
     ai_false_starts: BTreeMap<String, u8>,
-    /// Per-AI-driver 8-part carried crash damage slots (`0..=4` per part, matching
-    /// `RBR!0x005ccf80` + `0x005ccd70` sum feeding `CAICarDmgPenaltyTable` `RBR!0x005c9240`).
-    ai_part_damage: BTreeMap<String, [u8; 8]>,
+    /// Per-AI-driver retail runtime state (8-part damage & hit counts `0x005ccf80`, driver/codriver
+    /// injury machine `0x005cd1e0..0x005cd7b0`, mood `0x005cd4b0`, and `last_stage_par_delta`).
+    pub ai_runtime: BTreeMap<String, AiDriverRuntimeState>,
+    /// Per-team retail budget/spend state (`0x005d6a00`, `0x005d6df0`, `0x005d23d0`).
+    pub ai_team_budgets: Vec<AiTeamBudgetState>,
 }
 
 impl RallyCampaign {
@@ -1593,6 +1949,7 @@ impl RallyCampaign {
             });
         }
 
+        let stage_count = itinerary.len();
         let mut standings = Vec::with_capacity(ai_roster.drivers.len() + 1);
         standings.push(StandingEntry {
             driver_name: player_name.to_string(),
@@ -1605,9 +1962,15 @@ impl RallyCampaign {
             total_time_s: 0.0,
             championship_points: 0,
             retired: false,
+            stage_times_s: vec![0.0; stage_count],
+            stage_splits_s: vec![[0.0; 3]; stage_count],
+            rally_penalty_s: 0.0,
+            team_index: None,
         });
+        let mut ai_runtime = BTreeMap::new();
         for (drv_idx, drv) in ai_roster.drivers.iter().enumerate() {
             let (team, car) = ai_roster.driver_team_and_car(drv_idx);
+            let team_idx = (drv_idx / 2 < ai_roster.teams.len()).then_some(drv_idx / 2);
             standings.push(StandingEntry {
                 driver_name: drv.name.clone(),
                 codriver: drv.codriver.clone(),
@@ -1619,8 +1982,30 @@ impl RallyCampaign {
                 total_time_s: 0.0,
                 championship_points: 0,
                 retired: false,
+                stage_times_s: vec![0.0; stage_count],
+                stage_splits_s: vec![[0.0; 3]; stage_count],
+                rally_penalty_s: 0.0,
+                team_index: team_idx,
             });
+            ai_runtime.insert(
+                drv.name.clone(),
+                AiDriverRuntimeState {
+                    temperament: drv.temperament.min(4),
+                    ..AiDriverRuntimeState::default()
+                },
+            );
         }
+        let ai_team_budgets: Vec<AiTeamBudgetState> = ai_roster
+            .teams
+            .iter()
+            .map(|t| AiTeamBudgetState {
+                team_name: t.name.clone(),
+                budget: i32::from(t.budget.max(1)) * 100,
+                rally_spend: 0,
+                season_spend: 0,
+                manager_style: t.manager_style.min(5),
+            })
+            .collect();
 
         Self {
             title: format!("{} Rally (Season {})", rally.name, season_tier),
@@ -1649,7 +2034,8 @@ impl RallyCampaign {
             ai_roster,
             ai_config: AiSimConfig::default(),
             ai_false_starts: BTreeMap::new(),
-            ai_part_damage: BTreeMap::new(),
+            ai_runtime,
+            ai_team_budgets,
         }
     }
 
@@ -1797,14 +2183,20 @@ impl RallyCampaign {
                 .map(|i| self.ai_roster.driver_team_and_car(i))
                 .unwrap_or((None, None));
 
-            let tech = drv.map_or(3, |d| d.technique).clamp(1, 5);
+            let base_tech = drv.map_or(3, |d| d.technique).clamp(1, 5);
             let speed = drv.map_or(3, |d| d.speed).clamp(1, 5);
-            let temp_idx = drv.map_or(0, |d| usize::from(d.temperament)).min(4);
-            let temp = self.ai_config.temperaments[temp_idx];
-            let car_ctrl = car.map_or(4, |c| c.control).clamp(1, 5);
-            let car_pwr = car.map_or(4, |c| c.power).clamp(1, 5);
-            let car_hand = car.map_or(4, |c| c.handling).clamp(1, 5);
-            let car_dur = car.map_or(4, |c| c.durability).clamp(1, 5);
+            let base_endurance = drv.map_or(3, |d| d.endurance).clamp(1, 5);
+            let default_temp_idx = drv.map_or(0, |d| d.temperament.min(4));
+            let default_car = rbr_formats::season::AiCarProfile {
+                car_id: None,
+                name: String::new(),
+                control: 4,
+                power: 4,
+                handling: 4,
+                durability: 4,
+            };
+            let car_ref = car.unwrap_or(&default_car);
+            let car_dur = car_ref.durability.clamp(1, 5);
             let base_hash = simple_str_hash(&entry.driver_name)
                 .wrapping_add(stage.stage_id.wrapping_mul(2_654_435_761))
                 .wrapping_add((stage_idx as u32).wrapping_mul(0x9e37_79b9));
@@ -1817,15 +2209,23 @@ impl RallyCampaign {
                 (rng_state >> 16) & 0x7fff
             };
 
-            let mut parts = self
-                .ai_part_damage
+            let mut rt = self
+                .ai_runtime
                 .get(&entry.driver_name)
-                .copied()
-                .unwrap_or([0u8; 8]);
+                .cloned()
+                .unwrap_or_else(|| AiDriverRuntimeState {
+                    temperament: default_temp_idx,
+                    ..AiDriverRuntimeState::default()
+                });
+            // Retail `0x005cd230` stage-start tick (zeroes `last_stage_par_delta`, clears `dur <= 2`).
+            rt.stage_start_tick();
+            let temp = self.ai_config.temperaments[usize::from(rt.temperament.min(4))];
             let phys_cond = drv.map_or(5, |d| d.physical_condition);
 
             let mut ai_time = 0.0f32;
-            let mut retired_now = false;
+            let mut sec_splits = [0.0f32; 3];
+            let mut total_par_s = 0.0f32;
+            let mut retired_now = phys_cond <= 2 || rt.part_damage.iter().any(|&p| p >= 4);
 
             // 1. Progressive false-start check (`RBR!0x005c950a..0x005c9615`):
             //    gated on `[ai+0xbc] > 2 && !has_part_dmg_ge_4(0x5ccda0)` and prior_fs <= 4;
@@ -1836,8 +2236,7 @@ impl RallyCampaign {
                 .get(&entry.driver_name)
                 .copied()
                 .unwrap_or(0);
-            let has_terminal_part_dmg = parts.iter().any(|&p| p >= 4);
-            if phys_cond > 2 && !has_terminal_part_dmg && usize::from(prior_fs) < RETAIL_FS_PROBS_PCT.len() {
+            if !retired_now && usize::from(prior_fs) < RETAIL_FS_PROBS_PCT.len() {
                 let fs_roll_pct = ((next_rand_u15() % 1000) as f32) * 0.1;
                 if fs_roll_pct < RETAIL_FS_PROBS_PCT[usize::from(prior_fs)] {
                     let fs_count = self
@@ -1876,14 +2275,18 @@ impl RallyCampaign {
                 }
             }
 
-            // 2. Three retail stage sections (`sec = 0..3`, `RBR!0x005c96b0..0x005c9dd4`).
+            // 2. Three retail stage sections (`sec = 0..3`, `RBR!0x005c9693..0x005c9e70`).
             if !retired_now {
                 for sec in 0..3 {
+                    // Retail `0x005cd1e0`: per-section injury tick (`dur == 1 -> 0`, `dur == 0 -> inj = 0`).
+                    rt.section_start_tick();
                     let base_sec_par = sector_pars[sec] * par_mul;
+                    total_par_s += base_sec_par;
                     let mut sec_time = base_sec_par;
                     let sec_cfg = track_cfg.map(|t| t.sections[sec]);
                     let mat = sec_cfg.map_or(default_mat, |s| s.material);
                     let checks = sec_cfg.map_or([(0u8, 3u8), (1u8, 3u8)], |s| s.checks);
+                    let acc_table_idx = sec_cfg.map_or(0usize, |s| usize::from(s.acc_table));
                     let mat_skill = drv
                         .map_or(3, |d| {
                             if wet {
@@ -1905,23 +2308,34 @@ impl RallyCampaign {
                     let mut avg_val_acc = 0i32;
 
                     for &(check_type, check_val) in &checks {
+                        // Retail `0x005c971a..0x005c97fa`: re-query damaged car & injured driver
+                        // ratings on every check (`0x005cce30/60/90` + `0x005cd370`).
+                        let eff_tech = rt.effective_technique(base_tech);
+                        let eff_ctrl = car_ref.effective_control(&rt.part_damage);
+                        let eff_pwr = car_ref.effective_power(&rt.part_damage);
+                        let eff_hand = car_ref.effective_handling(&rt.part_damage);
                         let (skill_sum, par_idx) = match check_type {
                             0 => (
-                                mat_mod + i32::from(tech) + i32::from(car_hand) + i32::from(car_ctrl),
-                                ((u16::from(tech) + u16::from(car_hand) + u16::from(car_ctrl) + 1)
-                                    / 3) as usize,
+                                mat_mod + i32::from(eff_tech) + i32::from(eff_hand) + i32::from(eff_ctrl),
+                                (((f32::from(eff_tech) + f32::from(eff_hand) + f32::from(eff_ctrl))
+                                    * (1.0 / 3.0)
+                                    + 0.5)
+                                    .trunc()) as usize,
                             ),
                             1 => (
-                                mat_mod + i32::from(tech) + i32::from(car_hand),
-                                (u16::from(tech) + u16::from(car_hand)).div_ceil(2) as usize,
+                                mat_mod + i32::from(eff_tech) + i32::from(eff_hand),
+                                (((f32::from(eff_tech) + f32::from(eff_hand)) * 0.5 + 0.5).trunc())
+                                    as usize,
                             ),
                             2 => (
-                                mat_mod + i32::from(tech) + i32::from(car_ctrl),
-                                (u16::from(tech) + u16::from(car_ctrl)).div_ceil(2) as usize,
+                                mat_mod + i32::from(eff_tech) + i32::from(eff_ctrl),
+                                (((f32::from(eff_tech) + f32::from(eff_ctrl)) * 0.5 + 0.5).trunc())
+                                    as usize,
                             ),
                             _ => (
-                                mat_mod + i32::from(speed) + i32::from(tech) + i32::from(car_pwr),
-                                (u16::from(speed) + u16::from(car_pwr)).div_ceil(2) as usize,
+                                mat_mod + i32::from(speed) + i32::from(eff_tech) + i32::from(eff_pwr),
+                                (((f32::from(speed) + f32::from(eff_pwr)) * 0.5 + 0.5).trunc())
+                                    as usize,
                             ),
                         };
                         let par_i = par_idx.clamp(1, 5) - 1;
@@ -1930,10 +2344,12 @@ impl RallyCampaign {
                         let hi = self.ai_config.par_time_high[par_i];
                         sec_time += lo + u_par * (hi - lo);
 
-                        // Retail `0x005c985c..0x005c98fc`: add `wet` (`0`/`1`) to `check_val`
-                        // (clamped `<= 5`), index `mistake_table[eff_check_val-1][skill_sum]`,
-                        // and trigger when `(rand() % 100) <= ftol(base_pct * accident_chance)`.
-                        let eff_check_val = check_val.saturating_add(u8::from(wet)).clamp(1, 5);
+                        // Retail `0x005c985c..0x005c98fc`: add `codriver_injury_shift` (`0x005cd340`)
+                        // + `wet` to `check_val` (clamped `<= 5`), check `mistake_table`.
+                        let eff_check_val = check_val
+                            .saturating_add(rt.codriver_check_val_shift())
+                            .saturating_add(u8::from(wet))
+                            .clamp(1, 5);
                         avg_skill_acc += skill_sum;
                         avg_val_acc += i32::from(eff_check_val);
 
@@ -1943,17 +2359,126 @@ impl RallyCampaign {
                         let mistake_thresh = (base_pct * temp.accident_chance).max(0.0).trunc() as u32;
                         if (next_rand_u15() % 100) <= mistake_thresh {
                             sec_accidents += 1;
-                            let sev_roll = (next_rand_u15() % 25) as u8 + 1;
-                            let m_type = self
+                            // Retail Section 8 (`0x005cba10`) -> Section 9 (`0x005cbb10`) routing!
+                            let acc_entry = self
                                 .ai_config
-                                .mistake_types
-                                .iter()
-                                .find(|m| sev_roll <= m.max_roll)
-                                .or_else(|| self.ai_config.mistake_types.last());
-                            if let Some(mt) = m_type {
-                                if mt.min_penalty_s < 0.0 {
+                                .accident_tables
+                                .get(acc_table_idx)
+                                .or_else(|| self.ai_config.accident_tables.first())
+                                .and_then(|tbl| {
+                                    tbl.roll(next_rand_u15(), skill_sum, i32::from(eff_check_val))
+                                })
+                                .copied();
+                            let mistake_roll = if let Some(acc) = acc_entry {
+                                let span = acc.mistake_high.saturating_sub(acc.mistake_low).max(1);
+                                (next_rand_u15() % span) + acc.mistake_low
+                            } else {
+                                (next_rand_u15() % 25) + 1
+                            };
+                            if let Some(mt) = self.ai_config.lookup_mistake_type(mistake_roll).copied() {
+                                let part_order = acc_entry
+                                    .map_or([0, 1, 2, 3, 4, 5, 6, 7], |a| a.damage_part_order);
+                                let only_light = acc_entry.is_some_and(|a| a.only_light_damage);
+                                let mut dmg_idx = 0usize;
+                                let mut injured_retire = false;
+
+                                if !only_light {
+                                    // Heavy damage (tier 3) + Driver/CoDriver injury (`0x5c9949..0x5c9a70`).
+                                    if mt.heavy_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.heavy_dmg_prob)
+                                    {
+                                        let part_id = part_order[dmg_idx];
+                                        let ignored = team
+                                            .is_some_and(|t| t.tech_specialities.contains(&part_id))
+                                            && (next_rand_u15() % 100)
+                                                < u32::from(self.ai_config.tech_speciality_ignore_pct);
+                                        if !ignored {
+                                            retired_now |= rt.apply_part_damage(
+                                                &self.ai_config,
+                                                usize::from(part_id),
+                                                3,
+                                                car_dur,
+                                                next_rand_u15(),
+                                            );
+                                            dmg_idx = (dmg_idx + 1).min(7);
+                                        }
+                                    }
+                                    if mt.heavy_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.heavy_dmg_prob)
+                                    {
+                                        let r1 = next_rand_u15();
+                                        let r2 = next_rand_u15();
+                                        injured_retire |= rt.roll_driver_injury(
+                                            &self.ai_config,
+                                            base_endurance,
+                                            mt.injury_delta,
+                                            r1,
+                                            r2,
+                                        );
+                                    }
+                                    if mt.heavy_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.heavy_dmg_prob)
+                                    {
+                                        let r1 = next_rand_u15();
+                                        let r2 = next_rand_u15();
+                                        injured_retire |= rt.roll_codriver_injury(
+                                            &self.ai_config,
+                                            base_endurance,
+                                            mt.injury_delta,
+                                            r1,
+                                            r2,
+                                        );
+                                    }
+                                    if injured_retire {
+                                        retired_now = true;
+                                    }
+                                    // Medium damage (tier 2) (`0x5c9ab0`).
+                                    if mt.med_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.med_dmg_prob)
+                                    {
+                                        let part_id = part_order[dmg_idx];
+                                        let ignored = team
+                                            .is_some_and(|t| t.tech_specialities.contains(&part_id))
+                                            && (next_rand_u15() % 100)
+                                                < u32::from(self.ai_config.tech_speciality_ignore_pct);
+                                        if !ignored {
+                                            retired_now |= rt.apply_part_damage(
+                                                &self.ai_config,
+                                                usize::from(part_id),
+                                                2,
+                                                car_dur,
+                                                next_rand_u15(),
+                                            );
+                                            dmg_idx = (dmg_idx + 1).min(7);
+                                        }
+                                    }
+                                }
+                                // Light damage (tier 1, always reached `0x5c9b50`).
+                                if mt.light_dmg_prob > 0
+                                    && (next_rand_u15() % 100) < u32::from(mt.light_dmg_prob)
+                                {
+                                    let part_id = part_order[dmg_idx];
+                                    let ignored = team
+                                        .is_some_and(|t| t.tech_specialities.contains(&part_id))
+                                        && (next_rand_u15() % 100)
+                                            < u32::from(self.ai_config.tech_speciality_ignore_pct);
+                                    if !ignored {
+                                        retired_now |= rt.apply_part_damage(
+                                            &self.ai_config,
+                                            usize::from(part_id),
+                                            1,
+                                            car_dur,
+                                            next_rand_u15(),
+                                        );
+                                    }
+                                }
+
+                                // Penalty sampling (`0x5c9bd3..0x5c9c75`).
+                                if mt.min_penalty_s < 0.0 || retired_now {
                                     retired_now = true;
-                                    let (kind, verb) = if (next_rand_u15() & 1) == 0 {
+                                    let (kind, verb) = if injured_retire {
+                                        (AiBulletinKind::DamageRetire, "RETIRED (INJURY)")
+                                    } else if mt.min_penalty_s < 0.0 {
                                         (AiBulletinKind::DamageRetire, "RETIRED (CRASH DAMAGE)")
                                     } else {
                                         (AiBulletinKind::MechanicalFailure, "RETIRED (MECHANICAL)")
@@ -1976,60 +2501,6 @@ impl RallyCampaign {
                                 let pen = mt.min_penalty_s
                                     + u_pen * (mt.max_penalty_s - mt.min_penalty_s).max(0.0);
                                 sec_time += pen;
-
-                                // Retail 8-part damage model (`0x005c9a70..0x005c9bd3` -> `0x005ccf80`):
-                                // check heavy (3), medium (2), and light (1) damage probabilities
-                                // independently, gated by team `tech_specialities` ignore chance.
-                                let dmg_tiers = [
-                                    (mt.heavy_dmg_prob, 3u8),
-                                    (mt.med_dmg_prob, 2u8),
-                                    (mt.light_dmg_prob, 1u8),
-                                ];
-                                for (prob_pct, tier) in dmg_tiers {
-                                    if prob_pct == 0 || (next_rand_u15() % 100) >= u32::from(prob_pct) {
-                                        continue;
-                                    }
-                                    let part_id = (next_rand_u15() % 8) as u8;
-                                    let is_spec = team
-                                        .is_some_and(|t| t.tech_specialities.contains(&part_id));
-                                    if is_spec
-                                        && (next_rand_u15() % 100)
-                                            < u32::from(self.ai_config.tech_speciality_ignore_pct)
-                                    {
-                                        continue;
-                                    }
-                                    let slot = &mut parts[usize::from(part_id)];
-                                    if *slot == 3 {
-                                        // `0x005ccf8c..0x005ccfd6`: already at heavy damage (3),
-                                        // durability-scaled chance to escalate to terminal (4).
-                                        let terminal_chance = 60u32.saturating_sub(u32::from(car_dur) * 10);
-                                        if (next_rand_u15() % 100) < terminal_chance {
-                                            *slot = 4;
-                                            retired_now = true;
-                                            break;
-                                        }
-                                    } else if *slot < tier {
-                                        *slot = tier;
-                                    } else if *slot == tier && *slot < 3 {
-                                        *slot += 1;
-                                    }
-                                }
-                                if retired_now {
-                                    self.last_stage_bulletins.push(AiStageBulletin {
-                                        driver_name: entry.driver_name.clone(),
-                                        stage_name: stage.stage_name.clone(),
-                                        section: SEC_LABELS[sec],
-                                        kind: AiBulletinKind::MechanicalFailure,
-                                        time_loss_s: 0.0,
-                                        retired: true,
-                                        headline: format!(
-                                            "{} RETIRED (MECHANICAL) IN {} SECTOR",
-                                            entry.driver_name, SEC_LABELS[sec]
-                                        ),
-                                    });
-                                    break;
-                                }
-
                                 let (kind, headline) = if pen >= 12.0 {
                                     (
                                         AiBulletinKind::Accident,
@@ -2065,9 +2536,6 @@ impl RallyCampaign {
                     }
 
                     // Retail inspired driving bonus (`0x005c9c89..0x005c9d73`): 0 accidents in section.
-                    // Clamps `margin` to `[1, 99]` (out-of-range defaults to `1`), triggers when
-                    // `(rand() % 100) <= ftol(margin * inspired_chance)`, and subtracts
-                    // `base_sec_par * (pct_100 * 0.01)`.
                     if sec_accidents == 0 && temp.inspired_chance > 0.0 {
                         let raw_margin = (avg_skill_acc / 2) - (avg_val_acc / 2);
                         let margin = if (1..=99).contains(&raw_margin) {
@@ -2084,72 +2552,220 @@ impl RallyCampaign {
                         }
                     }
 
-                    // Retail `CAICarDmgPenaltyTable` (`0x005c9d73..0x005c9dd4` + `0x005ccd70`):
-                    // sum 8 per-part damage slots and penalize excess over driver technique.
-                    let dmg_sum: u32 = parts.iter().map(|&p| u32::from(p)).sum();
-                    let dmg_excess = dmg_sum.saturating_sub(u32::from(tech));
+                    // Retail `CAICarDmgPenaltyTable` (`0x005c9d73..0x005c9dd4`):
+                    // excess over effective technique (`0x005cd370`).
+                    let eff_tech_end = rt.effective_technique(base_tech);
+                    let dmg_sum: u32 = rt.part_damage.iter().map(|&p| u32::from(p)).sum();
+                    let dmg_excess = dmg_sum.saturating_sub(u32::from(eff_tech_end));
                     if dmg_excess > 0 {
                         sec_time += self.ai_config.damage_penalty_s(dmg_excess);
                     }
 
-                    ai_time += sec_time.max(5.0);
+                    let clamped_sec = sec_time.max(5.0);
+                    sec_splits[sec] = clamped_sec;
+                    ai_time += clamped_sec;
                 }
             }
 
-            if parts.iter().any(|&p| p > 0) {
-                self.ai_part_damage.insert(entry.driver_name.clone(), parts);
+            if !retired_now {
+                rt.last_stage_par_delta = ai_time - total_par_s;
             }
+            self.ai_runtime.insert(entry.driver_name.clone(), rt);
             if retired_now {
                 entry.retired = true;
                 entry.last_stage_time_s = 0.0;
+                if stage_idx < entry.stage_times_s.len() {
+                    for s in stage_idx..entry.stage_times_s.len() {
+                        if entry.stage_times_s[s] < 0.1 {
+                            entry.stage_times_s[s] = -1.0;
+                        }
+                    }
+                }
             } else {
                 entry.last_stage_time_s = ai_time;
                 entry.total_time_s += ai_time;
+                if stage_idx < entry.stage_times_s.len() {
+                    entry.stage_times_s[stage_idx] = ai_time;
+                    entry.stage_splits_s[stage_idx] = sec_splits;
+                }
             }
         }
     }
 
-    /// Native campaign inter-leg AI car servicing after a Service Park stage: clears/reduces carried
-    /// 8-part AI damage using each team's mechanic crew count & engineering skill (native campaign
-    /// maintenance heuristic; retail post-stage AI morale update is separate).
+    /// Retail AI Service Park (`rbr_sse_non4gb:0x005c9f80` + `0x005c9ec0` + `0x005cd4b0` +
+    /// `0x005d6a00` + `0x005cf330`):
+    /// - Evaluates manager style (`0..=5`) mood rolls (`0x005cd4b0`), `forbid_overtime`, and
+    ///   `budget_cap` (Economic style `3` caps at `budget * (is_long ? 40 : 30) / 100`).
+    /// - Executes the 3-pass repair loop (Pass 1 Terminal `>= 4`, Pass 2 Tyres `0`, Pass 3 min
+    ///   `dmg + eff_tech/speed` with `+20` light-damage penalty), clearing both `part_damage` and
+    ///   `part_hit_count` (`0x005ccdc0`).
+    /// - Charges team spend (`0x005d6a00`) and applies vanilla `ceil` overtime penalty (`0x005cf330`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c9f80, rbr_sse_non4gb:0x005c9ec0, rbr_sse_non4gb:0x005cd4b0,
+    /// rbr_sse_non4gb:0x005ccdc0, rbr_sse_non4gb:0x005d6a00, rbr_sse_non4gb:0x005cf330
     fn apply_ai_service_park(&mut self, service_minutes: u32) {
-        let base_capacity = if service_minutes >= SERVICE_OVERNIGHT_MINUTES {
-            8.0f32
-        } else {
-            4.0f32
-        };
+        let is_long = service_minutes >= SERVICE_OVERNIGHT_MINUTES;
+        let time_budget = if is_long { 40u32 } else { 20u32 };
+        let allowed_s = (time_budget * 60) as f32;
+
         for entry in &mut self.standings {
             if entry.is_player || entry.retired {
                 continue;
             }
-            let team_bonus = self
+            let drv_pos = self
                 .ai_roster
                 .drivers
                 .iter()
-                .position(|d| d.name == entry.driver_name)
-                .and_then(|i| self.ai_roster.driver_team_and_car(i).0)
-                .map_or(1.0, |t| {
-                    0.65 + f32::from(t.mechanics_count.clamp(1, 6)) * 0.08
-                        + f32::from(t.engineering_skill.clamp(1, 5)) * 0.06
+                .position(|d| d.name == entry.driver_name);
+            let drv = drv_pos.map(|i| &self.ai_roster.drivers[i]);
+            let team_idx = drv_pos.map(|i| i / 2);
+            let team = drv_pos.and_then(|i| self.ai_roster.driver_team_and_car(i).0);
+            let eng_skill = team.map_or(3, |t| t.engineering_skill.clamp(1, 5));
+            let mech_cnt = team.map_or(5, |t| t.mechanics_count.clamp(1, 6));
+            let (manager_style, team_budget) = team_idx
+                .and_then(|ti| self.ai_team_budgets.get(ti))
+                .map_or((team.map_or(1, |t| t.manager_style), 300), |b| {
+                    (b.manager_style, b.budget)
                 });
-            let mut budget = (base_capacity * team_bonus).round() as u32;
-            if let Some(parts) = self.ai_part_damage.get_mut(&entry.driver_name) {
-                let total_dmg: u32 = parts.iter().map(|&p| u32::from(p)).sum();
-                if total_dmg > 0 {
-                    if total_dmg > budget {
-                        entry.total_time_s += SERVICE_OVERTIME_PENALTY_PER_MIN_S;
-                    }
-                    // Repair highest-severity slots first within mechanic capacity budget.
-                    for slot in parts.iter_mut() {
-                        let d = u32::from(*slot);
-                        if d == 0 || budget == 0 {
-                            continue;
-                        }
-                        let fixed = d.min(budget);
-                        *slot = (d - fixed) as u8;
-                        budget -= fixed;
+            let base_tech = drv.map_or(3, |d| d.technique.clamp(1, 5));
+            let speed = drv.map_or(3, |d| d.speed.clamp(1, 5));
+
+            let Some(rt) = self.ai_runtime.get_mut(&entry.driver_name) else {
+                continue;
+            };
+            let total_dmg_score: u32 = rt.part_damage.iter().map(|&d| u32::from(d) * 10).sum();
+            let mut rng = simple_str_hash(&entry.driver_name)
+                .wrapping_add(service_minutes.wrapping_mul(0x9e37_79b9))
+                .wrapping_add(total_dmg_score)
+                | 1;
+            let mut next_u15 = || -> u32 {
+                rng = rng.wrapping_mul(214_013).wrapping_add(2_531_011);
+                (rng >> 16) & 0x7fff
+            };
+
+            let delta = rt.last_stage_par_delta;
+            let mut forbid_overtime = false;
+            let mut budget_cap = 1_000_000i32;
+            match manager_style {
+                0 => {
+                    // Impulsive: pushes aggressive on slow stage, calm on clean fast stage.
+                    if delta > 10.0 {
+                        rt.roll_manager_mood(&self.ai_config, 0, next_u15());
+                    } else if total_dmg_score > 60 {
+                        rt.roll_manager_mood(&self.ai_config, 2, next_u15());
                     }
                 }
+                1 => {
+                    // Tactical: forbids overtime on bad delta; balances pace/damage.
+                    if delta > 15.0 {
+                        forbid_overtime = true;
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    } else if total_dmg_score > 40 {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    }
+                }
+                2 => {
+                    // Erratic: forbids overtime; swings temperament.
+                    forbid_overtime = true;
+                    let target = (next_u15() % 5) as u8;
+                    rt.roll_manager_mood(&self.ai_config, target, next_u15());
+                }
+                3 => {
+                    // Economic: caps spend to `30%` (short) / `40%` (long) of team budget.
+                    budget_cap = (team_budget * if is_long { 40 } else { 30 }) / 100;
+                    if total_dmg_score > 30 {
+                        rt.roll_manager_mood(&self.ai_config, 2, next_u15());
+                    }
+                }
+                4 => {
+                    // Perfectionist: pushes on any delta > 5 s or high damage.
+                    if delta > 5.0 {
+                        rt.roll_manager_mood(&self.ai_config, 3, next_u15());
+                    } else if total_dmg_score == 0 {
+                        rt.roll_manager_mood(&self.ai_config, 4, next_u15());
+                    }
+                }
+                _ => {
+                    // Inexperienced: cautious on high damage.
+                    if total_dmg_score > 50 {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    }
+                }
+            }
+
+            if total_dmg_score == 0 {
+                continue;
+            }
+
+            let mut used_min = 0u32;
+            let mut spent = 0i32;
+            let mut try_repair = |part_id: usize, rt: &mut AiDriverRuntimeState| -> bool {
+                let (cost, t_min) = compute_ai_part_repair_cost_and_time(
+                    &self.ai_config,
+                    part_id,
+                    eng_skill,
+                    mech_cnt,
+                );
+                if (used_min + t_min <= time_budget || !forbid_overtime)
+                    && spent.saturating_add(cost) <= budget_cap
+                {
+                    used_min = used_min.saturating_add(t_min);
+                    spent = spent.saturating_add(cost);
+                    rt.clear_part(part_id);
+                    true
+                } else {
+                    false
+                }
+            };
+
+            // Pass 1 (`0x5ca3e3`): Terminal parts (`>= 4`).
+            for part_id in 0..8 {
+                if rt.part_damage[part_id] >= 4 {
+                    try_repair(part_id, rt);
+                }
+            }
+            // Pass 2 (`0x5ca480`): Tyres (`part_id == 0`) if damaged.
+            if rt.part_damage[0] != 0 {
+                try_repair(0, rt);
+            }
+            // Pass 3 (`0x5ca511..0x5ca6e0`): Score remaining damaged parts by `dmg + stat`
+            // (+20 penalty for light damage `== 1`), picking lowest score iteratively.
+            let eff_tech = rt.effective_technique(base_tech);
+            let mut tried = [false; 8];
+            loop {
+                let mut best: Option<(usize, u32)> = None;
+                for part_id in 0..8 {
+                    let dmg = rt.part_damage[part_id];
+                    if dmg == 0 || tried[part_id] {
+                        continue;
+                    }
+                    let stat = if matches!(part_id, 3..=5) { speed } else { eff_tech };
+                    let mut score = u32::from(dmg) + u32::from(stat);
+                    if dmg == 1 {
+                        score += 20;
+                    }
+                    if best.is_none_or(|(_, bs)| score < bs) {
+                        best = Some((part_id, score));
+                    }
+                }
+                let Some((pid, _)) = best else {
+                    break;
+                };
+                tried[pid] = true;
+                try_repair(pid, rt);
+            }
+
+            if spent > 0
+                && let Some(ti) = team_idx
+                && let Some(tb) = self.ai_team_budgets.get_mut(ti)
+            {
+                tb.spend(spent);
+            }
+            let overtime_s = (used_min * 60) as f32 - allowed_s;
+            if overtime_s > 0.0 {
+                let pen = ServiceOvertimeRule::VanillaCeil.compute_penalty_s(overtime_s);
+                entry.rally_penalty_s += pen;
+                entry.total_time_s += pen;
             }
         }
     }
@@ -2232,6 +2848,7 @@ impl RallyCampaign {
         self.persistent_brake_wear = clean_wear.brake_wear;
         self.last_stage_bulletins.clear();
 
+        let stage_idx = self.current_stage_idx;
         if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
             let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
                 player.total_time_s
@@ -2240,14 +2857,47 @@ impl RallyCampaign {
             };
             player.last_stage_time_s = player_total_stage;
             player.total_time_s = base + player_total_stage;
+            if stage_idx < player.stage_times_s.len() {
+                player.stage_times_s[stage_idx] = player_total_stage;
+            }
         }
-        self.simulate_ai_for_stage(&stage, self.current_stage_idx);
+        self.simulate_ai_for_stage(&stage, stage_idx);
 
-        self.standings.sort_by(|a, b| {
-            a.retired
-                .cmp(&b.retired)
-                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-        });
+        // Retail Mode 3 (`0x00480bb9 -> 0x005d0960`): finishing a non-final stage with an undrivable
+        // car records stage K's time, then retires the player starting at stage K+1!
+        // In Mode 5 (`superally_enabled`), an undrivable car resets damage (`0x00566030`) & continues.
+        let non_final_stage = stage_idx + 1 < self.itinerary.len();
+        if !self.persistent_damage.is_car_drivable() && non_final_stage {
+            if self.superally_enabled {
+                self.persistent_damage = VehicleDamageState::default();
+            } else {
+                if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
+                    player.retired = true;
+                    for s in (stage_idx + 1)..player.stage_times_s.len() {
+                        player.stage_times_s[s] = -1.0;
+                    }
+                }
+                if let Some(service_mins) = stage.service_after_minutes {
+                    self.apply_ai_service_park(service_mins);
+                }
+                let rem: Vec<usize> = ((stage_idx + 1)..self.itinerary.len()).collect();
+                for idx in rem {
+                    if let Some(st) = self.itinerary.get(idx).cloned() {
+                        self.simulate_ai_for_stage(&st, idx);
+                        if let Some(service_mins) = st.service_after_minutes {
+                            self.apply_ai_service_park(service_mins);
+                        }
+                    }
+                }
+                self.sort_standings_retail();
+                self.active_service_park = None;
+                self.current_stage_idx = self.itinerary.len().saturating_sub(1);
+                self.finalize_rally_points();
+                return;
+            }
+        }
+
+        self.sort_standings_retail();
 
         if let Some(service_mins) = stage.service_after_minutes {
             self.apply_ai_service_park(service_mins);
@@ -2284,6 +2934,30 @@ impl RallyCampaign {
         wear_after_stage: StageWearState,
         repair_tree: Option<&RepairPartTree>,
     ) -> String {
+        self.record_player_retirement_with_wear_and_splits(
+            damage_after_stage,
+            wear_after_stage,
+            repair_tree,
+            None,
+            None,
+        )
+    }
+
+    /// Retail Mode 3 vs Mode 5 retirement handler with optional recorded checkpoint splits
+    /// (`rbr_sse_non4gb:0x00480bdf -> 0x005d09b0 -> 0x005ce300` for Season permanent DNF;
+    /// `0x00480d67..0x00480e11 -> 0x005d2d60 + 0x00566030` for HotSeat Multi-Stage `1800.0 s` +
+    /// `600/1200 s` fallback splits + car damage reset).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00480810, rbr_sse_non4gb:0x005d09b0, rbr_sse_non4gb:0x005ce300,
+    /// rbr_sse_non4gb:0x005d2d60, rbr_sse_non4gb:0x005d15b0
+    pub fn record_player_retirement_with_wear_and_splits(
+        &mut self,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: StageWearState,
+        repair_tree: Option<&RepairPartTree>,
+        split1_s: Option<f32>,
+        split2_s: Option<f32>,
+    ) -> String {
         if self.rally_finished || self.active_service_park.is_some() {
             return if self.rally_finished {
                 "RALLY ALREADY FINISHED".to_string()
@@ -2298,43 +2972,36 @@ impl RallyCampaign {
         self.last_stage_bulletins.clear();
 
         if self.superally_enabled {
-            let Some(stage) = self.itinerary.get(self.current_stage_idx).cloned() else {
+            let stage_idx = self.current_stage_idx;
+            let Some(stage) = self.itinerary.get(stage_idx).cloned() else {
                 self.rally_finished = true;
                 return "RALLY COMPLETE".to_string();
             };
-            self.simulate_ai_for_stage(&stage, self.current_stage_idx);
-            let safe_par_s = if stage.par_time_s.is_finite() && stage.par_time_s > 0.0 {
-                stage.par_time_s
-            } else {
-                240.0
-            };
-            let worst_ai = self
-                .standings
-                .iter()
-                .filter(|e| {
-                    !e.is_player
-                        && !e.retired
-                        && e.last_stage_time_s.is_finite()
-                        && e.last_stage_time_s > 0.0
-                })
-                .map(|e| e.last_stage_time_s)
-                .fold(safe_par_s * 1.25, f32::max);
-            let superally_time = worst_ai + 300.0;
+            self.simulate_ai_for_stage(&stage, stage_idx);
+            let s0 = split1_s
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(HOTSEAT_FALLBACK_SPLIT1_S);
+            let s1 = split2_s
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(HOTSEAT_FALLBACK_SPLIT2_S);
             if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
-                player.last_stage_time_s = superally_time;
+                player.last_stage_time_s = HOTSEAT_RETIRED_STAGE_TIME_S;
                 let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
                     player.total_time_s
                 } else {
                     0.0
                 };
-                let next = base + superally_time;
+                let next = base + HOTSEAT_RETIRED_STAGE_TIME_S;
                 player.total_time_s = if next.is_finite() { next } else { f32::MAX };
+                if stage_idx < player.stage_times_s.len() {
+                    player.stage_times_s[stage_idx] = HOTSEAT_RETIRED_STAGE_TIME_S;
+                    player.stage_splits_s[stage_idx][0] = s0;
+                    player.stage_splits_s[stage_idx][1] = s1;
+                }
             }
-            self.standings.sort_by(|a, b| {
-                a.retired
-                    .cmp(&b.retired)
-                    .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-            });
+            // Retail Mode 5 (`0x00480e04 -> 0x00566030`): resets car damage so player can continue!
+            self.persistent_damage = VehicleDamageState::default();
+            self.sort_standings_retail();
             if let Some(service_mins) = stage.service_after_minutes {
                 self.apply_ai_service_park(service_mins);
                 self.active_service_park = Some(ServiceParkSession::from_damage_and_wear(
@@ -2350,13 +3017,19 @@ impl RallyCampaign {
             } else {
                 self.advance_stage();
             }
-            return "SUPERALLY RETIREMENT (+5:00 PENALTY) — PRESS [ENTER] FOR RALLY MENU"
+            return "HOTSEAT / SUPERALLY RETIREMENT (30:00.00 / 1800S) — PRESS [ENTER] FOR RALLY MENU"
                 .to_string();
         }
 
+        let start_stage = self.current_stage_idx;
         if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
             player.retired = true;
             player.last_stage_time_s = 0.0;
+            for s in start_stage..player.stage_times_s.len() {
+                if player.stage_times_s[s] < 0.1 {
+                    player.stage_times_s[s] = -1.0;
+                }
+            }
         }
         // Simulate AI across the current stage and any remaining stages so final standings & WRC
         // points reflect the full rally itinerary cleanly.
@@ -2369,11 +3042,7 @@ impl RallyCampaign {
                 }
             }
         }
-        self.standings.sort_by(|a, b| {
-            a.retired
-                .cmp(&b.retired)
-                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-        });
+        self.sort_standings_retail();
         self.active_service_park = None;
         self.current_stage_idx = self.itinerary.len().saturating_sub(1);
         self.finalize_rally_points();
@@ -2406,15 +3075,136 @@ impl RallyCampaign {
                 0.0
             };
             let next = base + penalty_s;
+            player.rally_penalty_s += penalty_s;
             player.total_time_s = if next.is_finite() { next } else { f32::MAX };
         }
-        self.standings.sort_by(|a, b| {
-            a.retired
-                .cmp(&b.retired)
-                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-        });
+        self.sort_standings_retail();
         self.advance_stage();
         penalty_s
+    }
+
+    /// Stable retail 14-driver standings sort (`rbr_sse_non4gb:0x005d2a20`):
+    /// uses `STANDINGS_DNF_SENTINEL_S` (`2^32`) for retired or `<= 0.0` times, preserving roster order on ties.
+    fn sort_standings_retail(&mut self) {
+        self.standings.sort_by(|a, b| {
+            let ka = if a.retired || !a.total_time_s.is_finite() || a.total_time_s <= 0.0 {
+                STANDINGS_DNF_SENTINEL_S
+            } else {
+                a.total_time_s
+            };
+            let kb = if b.retired || !b.total_time_s.is_finite() || b.total_time_s <= 0.0 {
+                STANDINGS_DNF_SENTINEL_S
+            } else {
+                b.total_time_s
+            };
+            ka.total_cmp(&kb)
+        });
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005d0100` (`HasPriorStageDnf`): returns `true` if driver at
+    /// `standing_idx` retired (`stage_time < 0.0`) on any stage `< stage_limit`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d0100
+    #[must_use]
+    pub fn has_prior_stage_dnf(&self, standing_idx: usize, stage_limit: usize) -> bool {
+        let Some(entry) = self.standings.get(standing_idx) else {
+            return false;
+        };
+        if self.superally_enabled && entry.is_player {
+            return false;
+        }
+        let limit = stage_limit.min(entry.stage_times_s.len());
+        entry.stage_times_s[..limit].iter().any(|&t| t < 0.0)
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005d2a20`: returns indices into `self.standings` sorted stably
+    /// ascending by either a single stage (`Some(stage_idx)`) or overall rally time (`None`),
+    /// substituting `STANDINGS_DNF_SENTINEL_S` (`4_294_967_296.0`) for retired/unrun drivers.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d2a20
+    #[must_use]
+    pub fn sorted_standings_for_stage(&self, stage_idx: Option<usize>) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.standings.len()).collect();
+        let key = |i: usize| -> f32 {
+            let e = &self.standings[i];
+            let raw = match stage_idx {
+                Some(si) => e.stage_times_s.get(si).copied().unwrap_or(0.0),
+                None => {
+                    if e.retired && !(self.superally_enabled && e.is_player) {
+                        -1.0
+                    } else {
+                        e.total_time_s
+                    }
+                }
+            };
+            if !raw.is_finite() || raw <= 0.0 {
+                STANDINGS_DNF_SENTINEL_S
+            } else {
+                raw
+            }
+        };
+        order.sort_by(|&a, &b| key(a).total_cmp(&key(b)));
+        order
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005cfd60` + `0x005d2260`: sums championship points per
+    /// manufacturer team across all drivers belonging to that team, sorted stably descending.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cfd60, rbr_sse_non4gb:0x005d2260
+    #[must_use]
+    pub fn manufacturer_points(&self) -> Vec<(String, u32)> {
+        let mut totals: Vec<(String, u32)> = self
+            .ai_roster
+            .teams
+            .iter()
+            .enumerate()
+            .map(|(ti, t)| {
+                let pts: u32 = self
+                    .standings
+                    .iter()
+                    .filter(|s| s.team_index == Some(ti))
+                    .map(|s| s.championship_points)
+                    .sum();
+                (t.name.clone(), pts)
+            })
+            .collect();
+        totals.sort_by(|a, b| b.1.cmp(&a.1));
+        totals
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005d3800`: WRC reverse-seeded running order for `stage_idx`.
+    /// Stage 0 uses roster order; stages `1..` sort active drivers descending by cumulative time
+    /// (slowest active first, rally leader last; retired drivers sink to the end).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d3800
+    #[must_use]
+    pub fn stage_running_order(&self, stage_idx: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.standings.len()).collect();
+        if stage_idx == 0 {
+            return order;
+        }
+        let key = |i: usize| -> f32 {
+            let e = &self.standings[i];
+            if e.retired && !(self.superally_enabled && e.is_player) {
+                -100_000_000.0
+            } else if e.total_time_s.is_finite() {
+                e.total_time_s
+            } else {
+                -100_000_000.0
+            }
+        };
+        order.sort_by(|&a, &b| key(b).total_cmp(&key(a)));
+        order
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005cfe30` -> `0x005ccde0`: zeroes all AI car damage & hit counts
+    /// between championship rallies.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cfe30, rbr_sse_non4gb:0x005ccde0
+    pub fn reset_ai_cars_for_next_rally(&mut self) {
+        for rt in self.ai_runtime.values_mut() {
+            rt.clear_all_parts();
+        }
     }
 
     fn finalize_rally_points(&mut self) {
@@ -2422,7 +3212,7 @@ impl RallyCampaign {
             return;
         }
         self.rally_finished = true;
-        // Award WRC championship points only to classified (non-retired) finishers.
+        // Award WRC championship points only to classified (non-retired) finishers (`0x005d2070`).
         for (rank, entry) in self
             .standings
             .iter_mut()
@@ -2435,6 +3225,41 @@ impl RallyCampaign {
                 .championship_points
                 .entry(entry.driver_name.clone())
                 .or_insert(0) += pts;
+        }
+        // Post-rally team sponsor & budget evaluation (`0x005d23d0` + `0x005d6df0`).
+        let classified_count = self.standings.iter().filter(|e| !e.retired).count();
+        let mut team_scores = vec![0i32; self.ai_team_budgets.len()];
+        let mut classified_rank = 0usize;
+        for entry in &self.standings {
+            let score = if entry.retired {
+                -40
+            } else {
+                let r = classified_rank;
+                classified_rank += 1;
+                let from_end = classified_count.saturating_sub(1 + r);
+                match r {
+                    0 => 200,
+                    1 => 100,
+                    2 => 75,
+                    3 => 30,
+                    _ => match from_end {
+                        0 => -50,
+                        1 => -20,
+                        2 => -10,
+                        _ => 0,
+                    },
+                }
+            };
+            if let Some(ti) = entry.team_index
+                && let Some(slot) = team_scores.get_mut(ti)
+            {
+                *slot += score;
+            }
+        }
+        for (ti, tb) in self.ai_team_budgets.iter_mut().enumerate() {
+            let h = simple_str_hash(&tb.team_name)
+                .wrapping_add((self.rally_index as u32).wrapping_mul(0x9e37_79b9));
+            tb.update_post_rally_budget(team_scores[ti], (h >> 16) & 0x7fff);
         }
     }
 
@@ -2584,6 +3409,10 @@ pub struct HotseatDriver {
     pub is_richard_burns_par: bool,
     /// True when the driver retired / DNF on this round (`RBR!0x0048086a`).
     pub retired: bool,
+    /// Retail Mode 4 checkpoint splits `[cp1, cp2]` (`600.0` / `1200.0` fallback on retirement, `0x0048095c`).
+    pub splits_s: [f32; 2],
+    /// Retail Mode 4 retired-stage penalty recorded alongside `retired = true` (`1800.0 s`, `0x0048095c`).
+    pub retired_penalty_s: f32,
 }
 
 /// Turn-based Hotseat / Richard Burns Challenge (RBC) session tracker.
@@ -2630,6 +3459,8 @@ impl HotseatSession {
                 penalties_s: 0.0,
                 is_richard_burns_par: false,
                 retired: false,
+                splits_s: [0.0; 2],
+                retired_penalty_s: 0.0,
             })
             .collect();
         Self {
@@ -2666,6 +3497,8 @@ impl HotseatSession {
                 penalties_s: 0.0,
                 is_richard_burns_par: false,
                 retired: false,
+                splits_s: [0.0; 2],
+                retired_penalty_s: 0.0,
             },
             HotseatDriver {
                 name: "RICHARD BURNS (RBC)".to_string(),
@@ -2674,6 +3507,8 @@ impl HotseatSession {
                 penalties_s: 0.0,
                 is_richard_burns_par: true,
                 retired: false,
+                splits_s: [0.0; 2],
+                retired_penalty_s: 0.0,
             },
         ];
         Self {
@@ -2755,9 +3590,23 @@ impl HotseatSession {
         }
     }
 
-    /// Records a DNF retirement for the active Hotseat / RBC driver (`RBR!0x0048086a`) and
+    /// Records a DNF retirement for the active Hotseat / RBC driver (`RBR!0x0048095c`) and
     /// advances the turn to the next human driver (or completes the round).
     pub fn record_active_driver_retirement(&mut self) -> String {
+        self.record_active_driver_retirement_with_splits(None, None)
+    }
+
+    /// Retail Mode 4 HotSeat retirement with optional recorded checkpoint splits
+    /// (`rbr_sse_non4gb:0x0048095c..0x004809ff`, `0x00568770`): sets `retired = true`,
+    /// `retired_penalty_s = 1800.0`, `splits_s = [cp1>0?cp1:600.0, cp2>0?cp2:1200.0]`, and enforces
+    /// the retail winner gate `time < 1800.0` (`0x0056880b`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048095c, rbr_sse_non4gb:0x00568770
+    pub fn record_active_driver_retirement_with_splits(
+        &mut self,
+        split1_s: Option<f32>,
+        split2_s: Option<f32>,
+    ) -> String {
         if self.round_complete {
             return if self.mode == HotseatMode::RbcChallenge {
                 "RBC SESSION ALREADY COMPLETE".to_string()
@@ -2766,9 +3615,17 @@ impl HotseatSession {
             };
         }
         let driver_name = self.active_driver_name().to_string();
+        let s1 = split1_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(HOTSEAT_FALLBACK_SPLIT1_S);
+        let s2 = split2_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(HOTSEAT_FALLBACK_SPLIT2_S);
         if let Some(d) = self.drivers.get_mut(self.active_driver_idx) {
             d.retired = true;
             d.last_stage_time_s = None;
+            d.splits_s = [s1, s2];
+            d.retired_penalty_s = HOTSEAT_RETIRED_STAGE_TIME_S;
         }
         let mut next = self.active_driver_idx + 1;
         while next < self.drivers.len() && self.drivers[next].is_richard_burns_par {
@@ -2780,7 +3637,11 @@ impl HotseatSession {
                 format!("RBC DNF: {driver_name} RETIRED")
             } else {
                 let leader = self.sorted_standings();
-                if let Some(win) = leader.first().filter(|d| !d.retired && d.last_stage_time_s.is_some()) {
+                if let Some(win) = leader.first().filter(|d| {
+                    !d.retired
+                        && d.last_stage_time_s
+                            .is_some_and(|t| t < HOTSEAT_RETIRED_STAGE_TIME_S)
+                }) {
                     format!(
                         "{driver_name} DNF — HOTSEAT WINNER: {} ({})",
                         win.name,
@@ -3737,5 +4598,213 @@ mod tests {
         assert_eq!(sp.tree_nodes[rad_idx].phase, RepairNodePhase::Done);
         assert!(sp.all_orders_done());
         assert_eq!(sp.overtime_penalty_s(), 0.0, "157.5 s <= 180 s allowed -> zero overtime");
+    }
+
+    #[test]
+    fn bundle2_season_mode3_vs_hotseat_mode4_mode5_standings_and_export() {
+        let rally = SeasonRally {
+            name: "Britain".to_string(),
+            setup: SeasonRallySetup::default(),
+            stages: (0..3)
+                .map(|i| SeasonStageSlot {
+                    season_tier: 1,
+                    stage_index: i as u8,
+                    stage_id: 41 + i,
+                    hour: 9 + i as u8,
+                    minute: 0,
+                    time_of_day: 0,
+                    tint_set: 0,
+                })
+                .collect(),
+        };
+        let roster = AiDriverRoster {
+            drivers: vec![
+                AiDriverProfile {
+                    name: "AI One".to_string(),
+                    codriver: "Co1".to_string(),
+                    photo_id: 0,
+                    technique: 5,
+                    temperament: 2,
+                    gravel_skill: 5,
+                    tarmac_skill: 5,
+                    snow_skill: 5,
+                    wet_skill: 5,
+                    speed: 5,
+                    endurance: 5,
+                    physical_condition: 9,
+                    history_string_id: 0,
+                    nationality: 0,
+                },
+                AiDriverProfile {
+                    name: "AI Two".to_string(),
+                    codriver: "Co2".to_string(),
+                    photo_id: 1,
+                    technique: 4,
+                    temperament: 2,
+                    gravel_skill: 4,
+                    tarmac_skill: 4,
+                    snow_skill: 4,
+                    wet_skill: 4,
+                    speed: 4,
+                    endurance: 4,
+                    physical_condition: 9,
+                    history_string_id: 0,
+                    nationality: 0,
+                },
+            ],
+            teams: vec![rbr_formats::season::AiTeamProfile {
+                name: "Subaru World Rally Team".to_string(),
+                budget: 5,
+                manager_style: 1,
+                mechanics_count: 6,
+                engineering_skill: 5,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 3,
+                manager_name: "Manager".to_string(),
+            }],
+            cars: vec![rbr_formats::season::AiCarProfile {
+                car_id: Some(0),
+                name: "Impreza WRC".to_string(),
+                control: 5,
+                power: 5,
+                handling: 5,
+                durability: 5,
+            }],
+        };
+
+        // 1. Mode 3 (Season Championship): finishing SS1 with undrivable car records SS1 then retires SS2.. (`0x00480bb9 -> 0x005d0960`).
+        let mut mode3 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            roster.clone(),
+            "Player",
+        );
+        let dead_car = VehicleDamageState {
+            engine_alive: false,
+            ..VehicleDamageState::default()
+        };
+        mode3.record_player_stage_finish(180.0, 0.0, dead_car, None);
+        assert!(mode3.rally_finished, "Mode 3 undrivable finish on SS1 must retire rally starting SS2");
+        let p_idx = mode3.standings.iter().position(|s| s.is_player).unwrap();
+        assert!(mode3.standings[p_idx].retired);
+        assert_eq!(mode3.standings[p_idx].stage_times_s[0], 180.0);
+        assert_eq!(mode3.standings[p_idx].stage_times_s[1], -1.0);
+        assert!(!mode3.has_prior_stage_dnf(p_idx, 1));
+        assert!(mode3.has_prior_stage_dnf(p_idx, 2));
+        assert_eq!(mode3.standings[p_idx].championship_points, 0);
+        let mfg = mode3.manufacturer_points();
+        assert_eq!(mfg.len(), 1);
+        assert!(mfg[0].1 >= 10, "classified AI team must accumulate manufacturer points");
+        let sorted_s0 = mode3.sorted_standings_for_stage(Some(0));
+        assert_eq!(sorted_s0.len(), 3);
+
+        // 2. Mode 5 (HotSeat Multi-Stage, `superally_enabled = true`): retirement writes 1800.0 s + 600/1200 fallback splits + resets car damage!
+        let mut mode5 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        mode5.superally_enabled = true;
+        let _msg = mode5.record_player_retirement_with_wear_and_splits(
+            dead_car,
+            StageWearState::default(),
+            None,
+            Some(95.0),
+            None,
+        );
+        assert!(!mode5.rally_finished, "Mode 5 HotSeat retirement must continue rally");
+        assert!(
+            mode5.persistent_damage.is_car_drivable(),
+            "0x00566030: Mode 5 retirement must reset player car damage"
+        );
+        let p5 = mode5.standings.iter().find(|s| s.is_player).unwrap();
+        assert!(!p5.retired);
+        assert_eq!(p5.stage_times_s[0], HOTSEAT_RETIRED_STAGE_TIME_S);
+        assert_eq!(p5.stage_splits_s[0][0], 95.0);
+        assert_eq!(p5.stage_splits_s[0][1], HOTSEAT_FALLBACK_SPLIT2_S);
+        let run_order = mode5.stage_running_order(1);
+        assert_eq!(
+            mode5.standings[run_order[0]].is_player, true,
+            "0x005d3800: slowest active driver (1800s) must run first in WRC reverse order"
+        );
+
+        // 3. Mode 4 (`HotseatSession` Single Stage): 1800.0 s + 600/1200 fallback splits + `< 1800.0` winner gate.
+        let mut hs = HotseatSession::new_hotseat(
+            "Maps/track-41_M".into(),
+            "Harwood".into(),
+            "dry".into(),
+            vec!["P1".into(), "P2".into()],
+        );
+        let _ = hs.record_active_driver_retirement_with_splits(None, None);
+        assert!(hs.drivers[0].retired);
+        assert_eq!(hs.drivers[0].retired_penalty_s, 1800.0);
+        assert_eq!(hs.drivers[0].splits_s, [600.0, 1200.0]);
+        let msg2 = hs.record_active_driver_retirement_with_splits(Some(110.0), Some(240.0));
+        assert!(msg2.contains("ALL DRIVERS RETIRED"));
+        assert_eq!(hs.drivers[1].splits_s, [110.0, 240.0]);
+
+        // 4. `export_stage_times_txt` (`0x005650e0`): CRLF header + append mode.
+        let tmp = std::env::temp_dir().join(format!("rbr_times_b2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let p = export_stage_times_txt(&tmp, 41, 2, 61.5, 125.0, 198.25, true).unwrap();
+        let _ = export_stage_times_txt(&tmp, 41, 3, 62.0, 126.0, 201.0, true).unwrap();
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(body.starts_with("Car\tCHK1\tCHK2\tFINISH\r\n"));
+        assert_eq!(body.lines().count(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundle2_ai_part_escalation_injury_machine_and_service_park_0x5c9f80() {
+        let cfg = AiSimConfig::default();
+        let mut rt = AiDriverRuntimeState::default();
+
+        // `0x005ccf80`: Light blow_limit = 2 -> hits 1 & 2 stay tier 1; hit 3 escalates to tier 2!
+        assert!(!rt.apply_part_damage(&cfg, 4, 1, 4, 0));
+        assert_eq!((rt.part_damage[4], rt.part_hit_count[4]), (1, 1));
+        assert!(!rt.apply_part_damage(&cfg, 4, 1, 4, 0));
+        assert_eq!((rt.part_damage[4], rt.part_hit_count[4]), (1, 2));
+        assert!(!rt.apply_part_damage(&cfg, 4, 1, 4, 0));
+        assert_eq!((rt.part_damage[4], rt.part_hit_count[4]), (2, 1));
+        // Jump to Severe (3), then heavy breakdown roll (`100 - 4*10 = 60%`): roll 59 -> Terminal (4, DNF)!
+        assert!(!rt.apply_part_damage(&cfg, 4, 3, 4, 99));
+        assert_eq!(rt.part_damage[4], 3);
+        assert!(!rt.apply_part_damage(&cfg, 4, 3, 4, 60)); // 60 < 60 is false
+        assert!(rt.apply_part_damage(&cfg, 4, 3, 4, 59)); // 59 < 60 -> Terminal!
+        assert_eq!(rt.part_damage[4], 4);
+
+        // `0x005cd370` (`GetEffectiveTechnique` retail quirk: `7 -> base`!), `0x005cd410` (`Endurance`),
+        // `0x005cd340` (CoDriver shift), `0x005cd6c0` vs `0x005cd7b0` (CoDriver lvl 2 gets dur 3!).
+        rt.driver_injury = 6;
+        assert_eq!(rt.effective_technique(4), 2);
+        assert_eq!(rt.effective_endurance(4), 3);
+        rt.driver_injury = 7;
+        assert_eq!(rt.effective_technique(4), 4, "0x005cd370 retail quirk: injury 7 returns base");
+        assert_eq!(rt.effective_endurance(4), 2);
+
+        rt.driver_injury = 0;
+        rt.codriver_injury = 0;
+        // roll = (11 % 20) + 1 + (0 - 3) = 9 -> lookup_codriver_injury(9) = 2 (threshold 11 >= 9) -> dur 3!
+        let _ = rt.roll_codriver_injury(&cfg, 3, 0, 11, 99);
+        assert_eq!(rt.codriver_injury, 2);
+        assert_eq!(rt.codriver_injury_duration, 3, "0x005cd7b0: CoDriver lvl 2 must get dur 3");
+        assert_eq!(rt.codriver_check_val_shift(), 1);
+        // `0x005cd230` stage-start tick preserves `dur == 3` across stages!
+        rt.stage_start_tick();
+        assert_eq!(rt.codriver_injury, 2);
+
+        // `0x005c9ec0`: Engine (pid 4: val=15, time=20), eng=5, mech=6 -> cost=14, time=14 min.
+        assert_eq!(compute_ai_part_repair_cost_and_time(&cfg, 4, 5, 6), (14, 14));
     }
 }
