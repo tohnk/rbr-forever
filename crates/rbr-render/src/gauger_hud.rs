@@ -923,54 +923,33 @@ mod tests {
             "A5-O1-3: retail FW_BOLD | FIXED_PITCH must lay out Arial and Courier New identically"
         );
 
-        // A5-R1-4: Discriminate `"%3d%s "` trailing space directly on `emit_gauger_hud` output!
-        // Compare the foreground right edge of Steering (`" 50 % "`) vs Throttle (`" 50 %"` at
-        // identical `0.50` value and slot 0): the trailing space shifts Steering's `'%'` glyph
-        // left by exactly 1 monospace cell (`cell_w`), canceling all SDF quad padding.
-        let mut cfg_steer = GaugerConfig::default_for_yres(768);
-        cfg_steer.positions = [-1; 16];
-        cfg_steer.positions[GaugerChannel::Steering as usize] = 0;
-        cfg_steer.num_visible_gauges = 1;
-        cfg_steer.indicator_offset = 200.0;
-        cfg_steer.font_name = "Arial".to_string();
-        let mut cfg_throt = cfg_steer.clone();
-        cfg_throt.positions = [-1; 16];
-        cfg_throt.positions[GaugerChannel::Throttle as usize] = 0;
+        // A5-R1-4 / A5-O2-3: Discriminate `"%3d%s "` trailing space across ALL 6 percentage channels
+        // (`LockSlip`, `Steering`, `Throttle`, `Brake`, `HandBrake`, `Clutch`) directly on
+        // `emit_gauger_hud` output! Compare foreground right edge against `num_left + digit_width * s`
+        // (the true numeric right alignment edge, NOT `indicator_offset`): the trailing space must
+        // keep `'%'` shifted strictly left of `num_right_edge` by ~1 monospace cell (`cell_w`).
+        let mut cfg_base = GaugerConfig::default_for_yres(768);
+        cfg_base.num_visible_gauges = 1;
+        cfg_base.indicator_offset = 200.0;
+        cfg_base.font_name = "Arial".to_string();
 
         let input_50 = GaugerTelemetryInput {
             in_race: true,
             throttle: 0.50,
+            brake: 0.50,
+            handbrake: 0.50,
+            clutch: 0.50,
             steering: 0.50,
+            lock_slip_raw: 1.50,
             ..Default::default()
         };
-        let st_steer = GaugerOverlayState {
-            enabled: true,
-            test_mode: false,
-            preset_name: "SteerOnly".to_string(),
-            config: cfg_steer.clone(),
-        };
-        let st_throt = GaugerOverlayState {
-            enabled: true,
-            test_mode: false,
-            preset_name: "ThrottleOnly".to_string(),
-            config: cfg_throt,
-        };
-        let (mut sv, mut si) = (Vec::new(), Vec::new());
-        let (mut tv, mut ti) = (Vec::new(), Vec::new());
-        let (cell_w, num_left) = {
-            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut sv, &mut si);
-            emit_gauger_hud(&mut b, &st_steer, &input_50, 1280.0, 720.0);
-            let lay = compute_gauger_layout(&cfg_steer, 1280.0, 720.0, true).expect("layout");
-            let s = cfg_steer.gauger_scale.clamp(0.1, 4.0);
-            let text_scale = ((cfg_steer.font_height.clamp(8, 48) as f32 * s) / 14.0).clamp(0.55, 3.0);
-            let cell = b.text_mono_width(" ", text_scale);
-            let x0 = lay.panel_rect[0] + cfg_steer.margin_left * s;
-            (cell, x0 + cfg_steer.gauge_length * s)
-        };
-        {
-            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut tv, &mut ti);
-            emit_gauger_hud(&mut b, &st_throt, &input_50, 1280.0, 720.0);
-        }
+        let lay = compute_gauger_layout(&cfg_base, 1280.0, 720.0, true).expect("layout");
+        let s = cfg_base.gauger_scale.clamp(0.1, 4.0);
+        let text_scale = ((cfg_base.font_height.clamp(8, 48) as f32 * s) / 14.0).clamp(0.55, 3.0);
+        let x0 = lay.panel_rect[0] + cfg_base.margin_left * s;
+        let num_left = x0 + cfg_base.gauge_length * s;
+        let num_right_edge = num_left + cfg_base.digit_width * s;
+
         let max_fg_right = |verts: &[crate::hud::HudVertex]| -> f32 {
             verts
                 .iter()
@@ -979,18 +958,46 @@ mod tests {
                 .filter(|&px| px >= num_left)
                 .fold(f32::NEG_INFINITY, f32::max)
         };
-        let shift_px = (max_fg_right(&tv) - max_fg_right(&sv)).abs();
-        assert!(
-            shift_px < 0.5 && cell_w > 1.0,
-            "A5-O2-3: Steering and Throttle share retail '\"%3d%s \"' format and must right-align (<0.5px), got diff={shift_px:.2}px"
-        );
-        // Also verify digits stay 1 monospace cell left of right edge (trailing space preserved).
-        let num_right_edge = num_left + cfg_steer.indicator_offset * cfg_steer.gauger_scale.clamp(0.1, 4.0);
-        assert!(
-            max_fg_right(&tv) <= num_right_edge - cell_w * 0.5,
-            "A5-O2-3: trailing space must keep '%' shifted left of right edge ({:.2} vs {:.2}, cell={cell_w:.2})",
-            max_fg_right(&tv),
-            num_right_edge
-        );
+
+        let mut cell_w = 0.0f32;
+        let mut steer_right = f32::NEG_INFINITY;
+        for ch in [
+            GaugerChannel::Steering,
+            GaugerChannel::LockSlip,
+            GaugerChannel::Throttle,
+            GaugerChannel::Brake,
+            GaugerChannel::HandBrake,
+            GaugerChannel::Clutch,
+        ] {
+            let mut cfg_ch = cfg_base.clone();
+            cfg_ch.positions = [-1; 16];
+            cfg_ch.positions[ch as usize] = 0;
+            let st_ch = GaugerOverlayState {
+                enabled: true,
+                test_mode: false,
+                preset_name: format!("{ch:?}Only"),
+                config: cfg_ch,
+            };
+            let (mut cv, mut ci) = (Vec::new(), Vec::new());
+            {
+                let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut cv, &mut ci);
+                emit_gauger_hud(&mut b, &st_ch, &input_50, 1280.0, 720.0);
+                if cell_w == 0.0 {
+                    cell_w = b.text_mono_width(" ", text_scale);
+                }
+            }
+            let r = max_fg_right(&cv);
+            if ch == GaugerChannel::Steering {
+                steer_right = r;
+            }
+            assert!(
+                (r - steer_right).abs() < 0.5 && cell_w > 1.0,
+                "A5-O2-3: {ch:?} must share retail '\"%3d%s \"' alignment with Steering (<0.5px, got {r:.2} vs {steer_right:.2})"
+            );
+            assert!(
+                r <= num_right_edge - cell_w * 0.5 && r >= num_right_edge - cell_w * 2.0,
+                "A5-O2-3: {ch:?} trailing space must keep '%' ~1 monospace cell left of digit_width edge ({r:.2} vs edge {num_right_edge:.2}, cell={cell_w:.2})"
+            );
+        }
     }
 }
