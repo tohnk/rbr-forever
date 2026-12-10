@@ -150,13 +150,24 @@ pub fn decode_splash_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     {
         return Some((dds.width, dds.height, rgba));
     }
-    let img = image::load_from_memory(bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return None;
     }
-    Some((w, h, rgba.into_raw()))
+    let img = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let rgba = img.to_rgba8();
+    let (dw, dh) = rgba.dimensions();
+    if dw == 0 || dh == 0 || dw > 8192 || dh > 8192 {
+        return None;
+    }
+    Some((dw, dh, rgba.into_raw()))
 }
 
 /// Unified error type for `rbr-render`.
@@ -215,4 +226,57 @@ pub fn save_png(path: impl AsRef<Path>, width: u32, height: u32, rgba: &[u8]) ->
     )
     .map_err(|e| RenderError::Png(e.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod splash_decode_tests {
+    use super::decode_splash_image_bytes;
+
+    #[test]
+    fn outer_r1_a5_decode_splash_image_bytes_validates_headers_pre_alloc() {
+        // 1. Empty & corrupt inputs return None cleanly.
+        assert!(decode_splash_image_bytes(&[]).is_none());
+        assert!(decode_splash_image_bytes(b"not an image").is_none());
+
+        // 2. Valid 2x2 PNG decodes exact RGBA8 pixels.
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+            img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .unwrap();
+        }
+        let (w, h, rgba) = decode_splash_image_bytes(&png_bytes).expect("valid 2x2 PNG");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 16);
+        assert_eq!(&rgba[..4], &[10, 20, 30, 255]);
+
+        // 3. Valid 2x2 JPEG decodes cleanly.
+        let mut jpg_bytes = Vec::new();
+        {
+            let img = image::RgbImage::from_pixel(2, 2, image::Rgb([180, 90, 40]));
+            img.write_to(&mut std::io::Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+                .unwrap();
+        }
+        let (jw, jh, jrgba) = decode_splash_image_bytes(&jpg_bytes).expect("valid 2x2 JPEG");
+        assert_eq!((jw, jh), (2, 2));
+        assert_eq!(jrgba.len(), 16);
+
+        // 4. Oversized PNG IHDR (`16384 x 16384`) is rejected BEFORE pixel buffer allocation!
+        //    (Contains only a 33-byte PNG signature + IHDR chunk — no IDAT needed to trigger OOM
+        //    if `into_dimensions()` were not checked before `decode()`.)
+        let mut big_png = Vec::new();
+        big_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        big_png.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&16384u32.to_be_bytes());
+        ihdr.extend_from_slice(&16384u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        big_png.extend_from_slice(&ihdr);
+        big_png.extend_from_slice(&0u32.to_be_bytes());
+        assert!(
+            decode_splash_image_bytes(&big_png).is_none(),
+            "A5-R1-5: >8192px PNG header must be rejected pre-allocation"
+        );
+    }
 }

@@ -1089,7 +1089,7 @@ impl PaceNoteScheduler {
         while let Some(n) = self.notes.get(scan) {
             if matches!(
                 n.note_id,
-                21..=24 | 0x0fea | 0x0fec | 0x0fee | 0x0fef | 0x0ff5..=0x0ff7 | 0x0ffe..=0x0fff
+                21..=24 | 0x0fec | 0x0fee | 0x0fef | 0x0ff5..=0x0ff7 | 0x0ffe..=0x0fff
             ) {
                 scan += 1;
                 continue;
@@ -1667,20 +1667,33 @@ mod tests {
             Some(PaceNoteLink::Into),
             "A4-O1-5: floor(12.9)=12 -> snaps to 10 (Into), NOT 15 (And)"
         );
-        // Custom range_buckets `[10, 30]` removes the 15 m bucket so 14.0 m snaps to 10 (Into)
-        // and 25.0 m snaps to 30 (None, no `And`).
+        // Custom range_buckets `[10, 30]` removes the 15 m bucket so:
+        // - 14.0 m snaps to 10 (Into) — pre-fix hardcoded RETAIL_DISTANCE_BUCKETS snapped 14 -> 15 (And)!
+        // - 20.0 m snaps to 30 (None) — pre-fix hardcoded RETAIL_DISTANCE_BUCKETS snapped 20 -> 15 (And)!
         cat.range_buckets = vec![10, 30];
         assert_eq!(
             super::compute_next_link(
                 &cat,
                 4,
                 0,
-                Some(25.0),
+                Some(14.0),
+                Some(5),
+                rbr_formats::pacenote::PaceNoteLinkHint::Default
+            ),
+            Some(PaceNoteLink::Into),
+            "A4-O1-5 / A4-R1-1: custom range_buckets [10, 30] must snap 14.0 m to 10 (Into), NOT 15 (And)"
+        );
+        assert_eq!(
+            super::compute_next_link(
+                &cat,
+                4,
+                0,
+                Some(20.0),
                 Some(5),
                 rbr_formats::pacenote::PaceNoteLinkHint::Default
             ),
             None,
-            "A4-O1-5: custom < 30 m range_buckets must be honored in compute_next_link"
+            "A4-O1-5 / A4-R1-1: custom range_buckets [10, 30] must snap 20.0 m to 30 (None), NOT 15 (And)"
         );
 
         // A4-O1-4 (`PaceNote.dll!0x10033c49..0x10034210`, `0x10035184`):

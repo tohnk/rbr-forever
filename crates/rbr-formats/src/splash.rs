@@ -87,6 +87,24 @@ pub const fn retail_loading_splash_id(track_id: u32) -> u32 {
     }
 }
 
+/// Exact retail `C3DTrackLoaderDecorator` (`rbr_sse_non4gb:0x005b35c0..0x005b3646`) country index
+/// derived from `track_id / 10` (`10..=19` -> `0` Finland, `20..=29` -> `1` England, `30..=39` -> `2`
+/// Australia/Canberra, `40..=49` -> `3` France, `50..=59` -> `4` Japan, `60..=69` -> `5` USA).
+///
+/// Provenance: rbr_sse_non4gb:0x005b35c0
+#[must_use]
+pub const fn retail_rally_country_from_track_id(track_id: u32) -> Option<usize> {
+    match track_id / 10 {
+        1 => Some(0),
+        2 => Some(1),
+        3 => Some(2),
+        4 => Some(3),
+        5 => Some(4),
+        6 => Some(5),
+        _ => None,
+    }
+}
+
 /// Exact retail `C3DTrackLoaderDecorator` (`rbr_sse_non4gb:0x005b35c0`) Rally Season splash index:
 /// `load_02.dds` when transitioning between countries, or `load_03..=08.dds` for country `0..=5`.
 ///
@@ -301,23 +319,7 @@ fn read_single_splash_entry_bytes(path: &Path, load_id: u32) -> Result<Option<(u
     Ok(Some((effective_id, bytes)))
 }
 
-/// Loads the retail loading splash RGBA8 image for `track_id` (or `rally_country_idx` fallback)
-/// from loose `Textures/Splash/LOAD_%02d.dds` first, then `Textures/splash.dat` (`LOAD_%02d.dds`
-/// -> `LOAD_10.dds` default).
-#[must_use]
-pub fn load_retail_loading_splash_rgba(
-    game_root: &Path,
-    track_id: Option<u32>,
-    rally_country_idx: Option<usize>,
-) -> Option<DecodedSplashImage> {
-    let load_id = if let Some(tid) = track_id {
-        retail_loading_splash_id(tid)
-    } else if let Some(cidx) = rally_country_idx {
-        retail_rally_country_splash_id(cidx, false)
-    } else {
-        10
-    };
-
+fn load_retail_splash_by_id(game_root: &Path, load_id: u32) -> Option<DecodedSplashImage> {
     // Loose override check (`Textures/Splash/LOAD_XX.dds`) before `splash.dat`.
     let loose_rel = format!("Textures/Splash/LOAD_{load_id:02}.dds");
     if let Some(loose_path) = resolve_path_ci(game_root, &loose_rel)
@@ -343,6 +345,37 @@ pub fn load_retail_loading_splash_rgba(
         rgba,
         load_id: effective_id,
     })
+}
+
+/// Loads the retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`) Rally Season country splash
+/// (`LOAD_02.dds` when switching countries, else `LOAD_03..=08.dds`).
+#[must_use]
+pub fn load_retail_rally_splash_rgba(
+    game_root: &Path,
+    country_idx: usize,
+    switched_country: bool,
+) -> Option<DecodedSplashImage> {
+    let load_id = retail_rally_country_splash_id(country_idx, switched_country);
+    load_retail_splash_by_id(game_root, load_id)
+}
+
+/// Loads the retail loading splash RGBA8 image for `track_id` (or `rally_country_idx` fallback)
+/// from loose `Textures/Splash/LOAD_%02d.dds` first, then `Textures/splash.dat` (`LOAD_%02d.dds`
+/// -> `LOAD_10.dds` default).
+#[must_use]
+pub fn load_retail_loading_splash_rgba(
+    game_root: &Path,
+    track_id: Option<u32>,
+    rally_country_idx: Option<usize>,
+) -> Option<DecodedSplashImage> {
+    let load_id = if let Some(tid) = track_id {
+        retail_loading_splash_id(tid)
+    } else if let Some(cidx) = rally_country_idx {
+        retail_rally_country_splash_id(cidx, false)
+    } else {
+        10
+    };
+    load_retail_splash_by_id(game_root, load_id)
 }
 
 #[cfg(test)]

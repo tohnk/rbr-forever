@@ -920,5 +920,67 @@ mod tests {
             prop_xs, mono_xs,
             "A5-O1-3: retail FW_BOLD | FIXED_PITCH must lay out Arial and Courier New identically"
         );
+
+        // A5-R1-4: Discriminate `"%3d%s "` trailing space directly on `emit_gauger_hud` output!
+        // Compare the foreground right edge of Steering (`" 50 % "`) vs Throttle (`" 50 %"` at
+        // identical `0.50` value and slot 0): the trailing space shifts Steering's `'%'` glyph
+        // left by exactly 1 monospace cell (`cell_w`), canceling all SDF quad padding.
+        let mut cfg_steer = GaugerConfig::default_for_yres(768);
+        cfg_steer.positions = [-1; 16];
+        cfg_steer.positions[GaugerChannel::Steering as usize] = 0;
+        cfg_steer.num_visible_gauges = 1;
+        cfg_steer.indicator_offset = 200.0;
+        cfg_steer.font_name = "Arial".to_string();
+        let mut cfg_throt = cfg_steer.clone();
+        cfg_throt.positions = [-1; 16];
+        cfg_throt.positions[GaugerChannel::Throttle as usize] = 0;
+
+        let input_50 = GaugerTelemetryInput {
+            in_race: true,
+            throttle: 0.50,
+            steering: 0.50,
+            ..Default::default()
+        };
+        let st_steer = GaugerOverlayState {
+            enabled: true,
+            test_mode: false,
+            preset_name: "SteerOnly".to_string(),
+            config: cfg_steer.clone(),
+        };
+        let st_throt = GaugerOverlayState {
+            enabled: true,
+            test_mode: false,
+            preset_name: "ThrottleOnly".to_string(),
+            config: cfg_throt,
+        };
+        let (mut sv, mut si) = (Vec::new(), Vec::new());
+        let (mut tv, mut ti) = (Vec::new(), Vec::new());
+        let (cell_w, num_left) = {
+            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut sv, &mut si);
+            emit_gauger_hud(&mut b, &st_steer, &input_50, 1280.0, 720.0);
+            let lay = compute_gauger_layout(&cfg_steer, 1280.0, 720.0, true).expect("layout");
+            let s = cfg_steer.gauger_scale.clamp(0.1, 4.0);
+            let text_scale = ((cfg_steer.font_height.clamp(8, 48) as f32 * s) / 14.0).clamp(0.55, 3.0);
+            let cell = b.text_mono_width(" ", text_scale);
+            let x0 = lay.panel_rect[0] + cfg_steer.margin_left * s;
+            (cell, x0 + cfg_steer.gauge_length * s)
+        };
+        {
+            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut tv, &mut ti);
+            emit_gauger_hud(&mut b, &st_throt, &input_50, 1280.0, 720.0);
+        }
+        let max_fg_right = |verts: &[crate::hud::HudVertex]| -> f32 {
+            verts
+                .iter()
+                .filter(|v| v.params[0] == 1.0 && v.color[0] > 0.5)
+                .map(|v| (v.pos[0] + 1.0) * 0.5 * 1280.0)
+                .filter(|&px| px >= num_left)
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let shift_px = max_fg_right(&tv) - max_fg_right(&sv);
+        assert!(
+            (shift_px - cell_w).abs() < 0.5,
+            "A5-R1-4: Steering digits '\"%3d%s \"' must shift left by exactly 1 monospace cell ({cell_w:.2}px) vs Throttle '\"%3d%s\"', got shift={shift_px:.2}px"
+        );
     }
 }

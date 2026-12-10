@@ -4389,6 +4389,41 @@ fn surface_to_effect_kind(st: SurfaceType, surface_name: &str) -> EffectSurfaceK
     }
 }
 
+/// Live `NMrReplay::CMrReplayManager` per-step signal forwarder (`RBR!0x00615fb0`, `0x0061e1b0`,
+/// `0x0061f4d0`; `A6-O1-4`, `A6-R1-2`). Emits real gear transitions using `prev_gear_before_step`
+/// (captured before HUD `rig.prev_gear_idx` updates) while suppressing phantom shifts on stage
+/// restarts (`restarted_this_frame`) and Call-for-Help resets (`outside_assist_car_reset`).
+fn record_live_mr_replay_step_signals(
+    recorder: &mut rbr_formats::replay::MrReplayLiveRecorder,
+    state: &rbr_physics::VehicleState,
+    race_time_s: f32,
+    prev_gear_before_step: usize,
+    restarted_this_frame: bool,
+    outside_assist_car_reset: bool,
+) {
+    if restarted_this_frame {
+        return;
+    }
+    if !outside_assist_car_reset && state.gear_idx != prev_gear_before_step {
+        let _ = recorder.on_gear_change_signal(
+            1,
+            rbr_formats::replay::MrGearChangeEvent {
+                tick: state.physics_steps,
+                gear_state0: u32::from(state.gear_engaged),
+                prev_gear: prev_gear_before_step as i32,
+                shift_time_s: 0.08,
+                next_gear: state.gear_idx as i32,
+            },
+        );
+    }
+    if state.last_impact_impulse_ns > 500.0 {
+        let mut payload = [0u8; 80];
+        payload[16..20].copy_from_slice(&state.last_impact_impulse_ns.to_le_bytes());
+        let _ = recorder.on_car_damage_signal(payload);
+    }
+    recorder.flush_tick(state.physics_steps, race_time_s);
+}
+
 /// Updates filtered body-local `[lat_g, vert_g, long_g]` inertial crew shake acceleration
 /// from world-space velocity finite differences `(v_world(t) - v_world(t-dt)) / (dt * 9.81)`
 /// projected into the car's render-space body frame (`+X` left, `+Y` up, `-Z` forward).
@@ -7200,6 +7235,7 @@ fn run_window_app(
         stage_results_dismissed: false,
         school_tracker: None,
         prev_cam_eye: None,
+        last_campaign_splash_track_id: None,
         asset_cache: Arc::new(AssetCache::new(DEFAULT_MAX_CACHE_BYTES)),
         vfs_cache: WarmVfsCache::default(),
         async_loading: true,
@@ -8500,6 +8536,7 @@ struct ViewerApp {
     stage_results_dismissed: bool,
     school_tracker: Option<SchoolTriggerSession>,
     prev_cam_eye: Option<Vec3>,
+    last_campaign_splash_track_id: Option<u32>,
     asset_cache: Arc<AssetCache>,
     vfs_cache: WarmVfsCache,
     async_loading: bool,
@@ -12061,15 +12098,16 @@ impl ViewerApp {
         }
     }
 
-    /// Resolves the stage loading splash image (`A6-O1-5`):
+    /// Resolves the stage loading splash image (`A6-O1-5`, `A6-R1-1`):
     /// 1. BTB stage `track.ini` `splashscreen` (`.jpg`/`.png`/`.dds` inside `RX_CONTENT/Tracks/<stage>/`),
-    /// 2. Retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`) Rally Campaign country splash (`LOAD_03..=08.dds`),
+    /// 2. Retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`) Rally Campaign country splash
+    ///    (`LOAD_02.dds` on country switch, else `LOAD_03..=08.dds` from `track_id / 10`),
     /// 3. Retail `CQRTrackLoaderDecorator` (`RBR!0x0059acf0`) stage splash (`LOAD_10..=60.dds`).
     fn load_stage_loading_splash(
         game_root: &Path,
         stage_spec: Option<&str>,
         track_id: Option<u32>,
-        rally_country_idx: Option<usize>,
+        rally_splash: Option<(usize, bool)>,
     ) -> Option<rbr_formats::splash::DecodedSplashImage> {
         if let Some(spec) = stage_spec
             && let Some(btb_path) = rbr_formats::btb::resolve_btb_splashscreen_path(game_root, spec)
@@ -12083,11 +12121,11 @@ impl ViewerApp {
                 load_id: 0,
             });
         }
-        if let Some(cidx) = rally_country_idx {
-            return rbr_formats::splash::load_retail_loading_splash_rgba(
+        if let Some((cidx, switched_country)) = rally_splash {
+            return rbr_formats::splash::load_retail_rally_splash_rgba(
                 game_root,
-                None,
-                Some(cidx),
+                cidx,
+                switched_country,
             );
         }
         rbr_formats::splash::load_retail_loading_splash_rgba(game_root, track_id, None)
@@ -12102,7 +12140,7 @@ impl ViewerApp {
         condition_label: String,
         splash_track_id: Option<u32>,
         splash_stage_spec: Option<&str>,
-        splash_rally_country_idx: Option<usize>,
+        splash_rally: Option<(usize, bool)>,
         cancellable: bool,
         from_menu_launch: bool,
         is_drive_launch: bool,
@@ -12158,7 +12196,7 @@ impl ViewerApp {
             &self.cli.game_root,
             splash_stage_spec,
             splash_track_id,
-            splash_rally_country_idx,
+            splash_rally,
         );
         let load = ActiveAsyncLoad {
             mode_label,
@@ -12414,6 +12452,14 @@ impl ViewerApp {
                     .map(|r| r.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate)));
                 if from_menu_launch {
                     let committed_token = self.menu.commit_launched_drive();
+                    self.last_campaign_splash_track_id =
+                        if self.menu.active_run_mode == ActiveRunMode::RallyCampaign {
+                            new_rig.as_ref().and_then(|r| {
+                                rbr_formats::splash::track_id_from_stage_spec(&r.stage_spec)
+                            })
+                        } else {
+                            None
+                        };
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
                         r.launched_setup_name = self.menu.setup_slot_label();
@@ -12861,10 +12907,9 @@ impl ViewerApp {
                     let vfs_cache = self.vfs_cache.clone();
 
                     let splash_tid = rbr_formats::splash::track_id_from_stage_spec(&stage_spec);
-                    let splash_country =
-                        (self.menu.active_run_mode == ActiveRunMode::RallyCampaign)
-                            .then(|| self.menu.active_campaign.as_ref().map(|c| c.rally_index))
-                            .flatten();
+                    let splash_rally = self
+                        .menu
+                        .resolve_launch_rally_splash(splash_tid, self.last_campaign_splash_track_id);
                     self.spawn_async_load(
                         mode_label,
                         stage_name,
@@ -12872,7 +12917,7 @@ impl ViewerApp {
                         condition_label,
                         splash_tid,
                         Some(&stage_spec),
-                        splash_country,
+                        splash_rally,
                         true,
                         true,
                         true,
@@ -14880,29 +14925,14 @@ impl ViewerApp {
                     outside_assist_car_reset = true;
                 }
             }
-            if !restarted_this_frame {
-                // Live `NMrReplay::CMrReplayManager` signal forwarders (`0x00615fb0`/`e1b0`/`f4d0`).
-                if !outside_assist_car_reset && rig.sim.state.gear_idx != prev_gear_before_step {
-                    let _ = rig.mr_replay_recorder.on_gear_change_signal(
-                        1,
-                        rbr_formats::replay::MrGearChangeEvent {
-                            tick: rig.sim.state.physics_steps,
-                            gear_state0: u32::from(rig.sim.state.gear_engaged),
-                            prev_gear: prev_gear_before_step as i32,
-                            shift_time_s: 0.08,
-                            next_gear: rig.sim.state.gear_idx as i32,
-                        },
-                    );
-                }
-                if rig.sim.state.last_impact_impulse_ns > 500.0 {
-                    let mut payload = [0u8; 80];
-                    payload[16..20]
-                        .copy_from_slice(&rig.sim.state.last_impact_impulse_ns.to_le_bytes());
-                    let _ = rig.mr_replay_recorder.on_car_damage_signal(payload);
-                }
-                rig.mr_replay_recorder
-                    .flush_tick(rig.sim.state.physics_steps, rig.session.race_time_s);
-            }
+            record_live_mr_replay_step_signals(
+                &mut rig.mr_replay_recorder,
+                &rig.sim.state,
+                rig.session.race_time_s,
+                prev_gear_before_step,
+                restarted_this_frame,
+                outside_assist_car_reset,
+            );
             // Persist Championship rally false-start count immediately on jump-start (`RBR!0x005ce2e0`).
             if !restarted_this_frame
                 && self.menu.active_run_mode == ActiveRunMode::RallyCampaign
@@ -22772,6 +22802,7 @@ mod tests {
             stage_results_dismissed: false,
             school_tracker: None,
             prev_cam_eye: None,
+            last_campaign_splash_track_id: None,
             asset_cache: std::sync::Arc::new(rbr_render::AssetCache::new(
                 rbr_render::DEFAULT_MAX_CACHE_BYTES,
             )),
@@ -30077,6 +30108,7 @@ mod tests {
             stage_results_dismissed: false,
             school_tracker: None,
             prev_cam_eye: None,
+            last_campaign_splash_track_id: None,
             asset_cache: std::sync::Arc::new(rbr_render::AssetCache::new(
                 rbr_render::DEFAULT_MAX_CACHE_BYTES,
             )),
@@ -33861,19 +33893,80 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         if !root.join("Textures/splash.dat").is_file() {
             return;
         }
-        // A6-O1-5 (1): RallyCampaign country index overrides stock Quick Rally track_id (`RBR!0x005b35c0`).
+        // A6-O1-5 / A6-R1-1 (`RBR!0x005b35c0`):
+        // 1. `resolve_launch_rally_splash` must read `pending_launch_mode` (NOT pre-commit
+        //    `active_run_mode`) and map `track_id / 10` (`10..=69` -> Finland..USA), returning
+        //    `switched_country = true` -> `LOAD_02.dds` on country transitions!
+        let tmp_saves =
+            std::env::temp_dir().join(format!("rbr_a6_r1_1_splash_menu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let mut menu = crate::menu::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            None,
+            None,
+            "gravel",
+            false,
+            true,
+        );
+        // Active mode is SingleStage, staged pending mode is RallyCampaign (first launch to Canberra track-31).
+        menu.active_run_mode = crate::menu::ActiveRunMode::SingleStage;
+        menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(31), None),
+            Some((2, false)),
+            "A6-R1-1: staged RallyCampaign must use pending_launch_mode and map Canberra track-31 -> country 2 (LOAD_05)"
+        );
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(10), None),
+            Some((0, false)),
+            "A6-R1-1: Finland track-10 -> country 0 (LOAD_03)"
+        );
+        // Same-country advance (31 -> 32) keeps country splash (`switched_country = false`).
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(32), Some(31)),
+            Some((2, false)),
+            "A6-R1-1: same-country stage advance must keep country splash"
+        );
+        // Cross-country transition (Canberra 31 -> France 41) switches to LOAD_02.dds (`switched_country = true`).
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(41), Some(31)),
+            Some((3, true)),
+            "A6-R1-1: cross-country advance must set switched_country=true (LOAD_02)"
+        );
+        // Switching back to SingleStage clears RallyCampaign splash override BEFORE commit.
+        menu.active_run_mode = crate::menu::ActiveRunMode::RallyCampaign;
+        menu.prepare_launch_mode(crate::menu::ActiveRunMode::SingleStage);
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(41), Some(31)),
+            None,
+            "A6-R1-1: staged SingleStage must use CQRTrackLoaderDecorator even while active_run_mode is still RallyCampaign"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+
         let rally_sp = crate::ViewerApp::load_stage_loading_splash(
+            &root,
+            Some("Maps/track-31_O"),
+            Some(31),
+            Some((2, false)),
+        )
+        .expect("RallyCampaign Australia splash");
+        assert_eq!(
+            rally_sp.load_id, 5,
+            "A6-O1-5 / A6-R1-1: RallyCampaign Australia (country 2) must load LOAD_05.dds"
+        );
+        let switch_sp = crate::ViewerApp::load_stage_loading_splash(
             &root,
             Some("Maps/track-41_O"),
             Some(41),
-            Some(2),
+            Some((3, true)),
         )
-        .expect("RallyCampaign country 2 splash");
+        .expect("RallyCampaign country-switch splash");
         assert_eq!(
-            rally_sp.load_id, 5,
-            "A6-O1-5: RallyCampaign country 2 must load LOAD_05.dds (not track-41 LOAD_23.dds)"
+            switch_sp.load_id, 2,
+            "A6-R1-1: cross-country transition must load LOAD_02.dds per RBR!0x005b35f8"
         );
-        // SingleStage (rally_country_idx = None) loads stock track_id splash (`LOAD_23.dds`).
+        // SingleStage (rally_splash = None) loads stock track_id splash (`LOAD_23.dds`).
         let stage_sp =
             crate::ViewerApp::load_stage_loading_splash(&root, Some("Maps/track-41_O"), Some(41), None)
                 .expect("SingleStage track-41 splash");
@@ -33887,5 +33980,59 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             assert!(btb_sp.width > 0 && btb_sp.height > 0);
             assert_eq!(btb_sp.rgba.len(), (btb_sp.width * btb_sp.height * 4) as usize);
         }
+    }
+
+    #[test]
+    fn outer_r1_a6_live_mr_replay_step_records_gear_shift_and_suppresses_resets() {
+        // A6-R1-2 (`RBR!0x0061f4d0`): live `record_live_mr_replay_step_signals` must emit a real
+        // `MrGearChangeEvent` using `prev_gear_before_step` (even after `rig.prev_gear_idx` has
+        // already updated to `state.gear_idx`), while suppressing phantom shifts on CFH car resets
+        // (`outside_assist_car_reset = true`) and stage restarts (`restarted_this_frame = true`).
+        let mut rec = rbr_formats::replay::MrReplayLiveRecorder::new();
+        rec.register_car(1, 0);
+        rec.set_recording(true);
+        let mut st = rbr_physics::VehicleState {
+            physics_steps: 120,
+            gear_idx: 2,
+            gear_engaged: true,
+            ..Default::default()
+        };
+
+        let car_gear_events = |r: &rbr_formats::replay::MrReplayLiveRecorder| -> Vec<rbr_formats::replay::MrGearChangeEvent> {
+            r.items
+                .iter()
+                .find_map(|it| match it {
+                    rbr_formats::replay::MrReplayItem::Car { car, .. } => Some(car.gear_events.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+
+        // 1. Real shift 1 -> 2 records exactly one gear-change event with prev_gear=1, next_gear=2.
+        crate::record_live_mr_replay_step_signals(&mut rec, &st, 0.4, 1, false, false);
+        let evs = car_gear_events(&rec);
+        assert_eq!(evs.len(), 1, "real gear shift 1->2 must record 1 MrGearChangeEvent");
+        assert_eq!(evs[0].prev_gear, 1);
+        assert_eq!(evs[0].next_gear, 2);
+
+        // 2. Call-for-Help outside-assistance reset (`outside_assist_car_reset = true`) suppresses shift.
+        st.physics_steps = 121;
+        st.gear_idx = 1;
+        crate::record_live_mr_replay_step_signals(&mut rec, &st, 0.41, 2, false, true);
+        assert_eq!(
+            car_gear_events(&rec).len(),
+            1,
+            "outside_assist_car_reset must suppress phantom MrGearChangeEvent"
+        );
+
+        // 3. Stage restart (`restarted_this_frame = true`) suppresses all step signals.
+        st.physics_steps = 122;
+        st.gear_idx = 3;
+        crate::record_live_mr_replay_step_signals(&mut rec, &st, 0.42, 1, true, false);
+        assert_eq!(
+            car_gear_events(&rec).len(),
+            1,
+            "restarted_this_frame must suppress phantom MrGearChangeEvent"
+        );
     }
 }

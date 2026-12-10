@@ -1772,4 +1772,69 @@ diffuseTexture=grass.dds
             objs[0].lod_out
         );
     }
+
+    #[test]
+    fn outer_r1_a1_resolve_btb_splashscreen_path_validates_and_guards_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a1_r1_3_btb_splash_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let stage_dir = tmp.join("RX_CONTENT/Tracks/TestStage");
+        let sub_dir = stage_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(stage_dir.join("objectlist.ini"), "[OBJECTS]\ncount = 0\n").unwrap();
+        fs::write(stage_dir.join("materials.ini"), "[MATERIALS]\n").unwrap();
+        fs::write(sub_dir.join("img.JPG"), b"fakejpg").unwrap();
+        fs::write(tmp.join("RX_CONTENT/Tracks/escape.jpg"), b"outside").unwrap();
+
+        // 1. Valid case-insensitive backslash-separated subdir path resolves inside stage dir.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = sub\\IMG.jpg\n",
+        )
+        .unwrap();
+        let resolved = resolve_btb_splashscreen_path(&tmp, "TestStage")
+            .expect("valid BTB splashscreen must resolve case-insensitively");
+        assert_eq!(fs::read(&resolved).unwrap(), b"fakejpg");
+
+        // 2. Parent-directory traversal (`../escape.jpg`) must be rejected.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = ../escape.jpg\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_btb_splashscreen_path(&tmp, "TestStage").is_none(),
+            "parent traversal in BTB splashscreen must be rejected"
+        );
+
+        // 3. Absolute path must be rejected.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = /etc/passwd\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_btb_splashscreen_path(&tmp, "TestStage").is_none(),
+            "absolute path in BTB splashscreen must be rejected"
+        );
+
+        // 4. Empty splashscreen and missing file must return None.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen =   \n",
+        )
+        .unwrap();
+        assert!(resolve_btb_splashscreen_path(&tmp, "TestStage").is_none());
+
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = missing.png\n",
+        )
+        .unwrap();
+        assert!(resolve_btb_splashscreen_path(&tmp, "TestStage").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

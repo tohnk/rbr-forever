@@ -5715,9 +5715,9 @@ mod tests {
     fn outer_r1_a4_ai_service_park_pass3_adds_20_after_selection() {
         // A4-O1-2 (`RBR!0x005ca620..0x005ca650`): retail compares unpenalized `dmg + stat` against
         // `best`, then adds `+20` ONLY when storing a winning `dmg == 1` candidate.
-        // Here `part 3` has `dmg=2, speed=10` (score 12) and `part 6` has `dmg=1, tech=2` (raw
+        // Here `part 4` has `dmg=2, speed=10` (score 12) and `part 7` has `dmg=1, tech=2` (raw
         // score 3 < 12, whereas pre-penalized 23 > 12). With time for only 1 repair, retail MUST
-        // pick `part 6` over `part 3`.
+        // pick `part 7` over `part 4`.
         let roster = AiDriverRoster {
             drivers: vec![rbr_formats::season::AiDriverProfile {
                 name: "AiPass3".into(),

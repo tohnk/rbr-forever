@@ -1406,15 +1406,22 @@ mod linux_evdev {
             }
 
             // Seed initial axis states from `EVIOCGABS.value` (including mapped gamepad axes & hats).
+            let mut init_presses = Vec::new();
             for (code, norm) in initial_abs {
-                let _ = dev.apply_abs_sample(code, norm);
+                let _ = dev.apply_abs_sample(code, norm, &mut init_presses);
             }
 
             Some(dev)
         }
 
-        fn apply_abs_sample(&mut self, code: u16, norm: f32) -> bool {
-            let raw_key = HidAxisId::RawCode(encode_ev_code(EV_ABS, code));
+        fn apply_abs_sample(
+            &mut self,
+            code: u16,
+            norm: f32,
+            pressed_out: &mut Vec<(Option<MappedButton>, u32)>,
+        ) -> bool {
+            let raw_code = encode_ev_code(EV_ABS, code);
+            let raw_key = HidAxisId::RawCode(raw_code);
             let prev = self.axes.insert(raw_key, norm).unwrap_or(norm);
             let mut activity = (norm - prev).abs() > 0.25 && norm.abs() > 0.45;
             if let Some((mapped, negate_y)) = map_abs_code(code, self.has_abs_z, self.has_abs_rz) {
@@ -1428,6 +1435,9 @@ mod linux_evdev {
                             .is_some_and(|(p, _)| p);
                         if !prev_p && pressed {
                             activity = true;
+                            // `A6-R1-3`: latch rising POV hat D-pad edges so intra-frame taps on
+                            // Linux `evdev` fire `JoyToKey` bindings identically to `gilrs`.
+                            pressed_out.push((Some(btn), raw_code));
                         }
                     }
                 }
@@ -1442,8 +1452,15 @@ mod linux_evdev {
                         self.axes
                             .insert(HidAxisId::Mapped(MappedAxis::ButtonAnalog(mbtn)), v01);
                         if !has_digital {
-                            self.buttons
-                                .insert(HidButtonId::Mapped(mbtn), (v01 > 0.5, v01));
+                            let pressed = v01 > 0.5;
+                            let prev_p = self
+                                .buttons
+                                .insert(HidButtonId::Mapped(mbtn), (pressed, v01))
+                                .is_some_and(|(p, _)| p);
+                            if !prev_p && pressed {
+                                activity = true;
+                                pressed_out.push((Some(mbtn), raw_code));
+                            }
                         }
                     }
                 }
@@ -1486,7 +1503,9 @@ mod linux_evdev {
                             if ev.kind == EV_ABS {
                                 if let Some(&(min, max)) = self.abs_ranges.get(&ev.code) {
                                     let norm = normalize_abs(ev.value, min, max);
-                                    if norm.is_finite() && self.apply_abs_sample(ev.code, norm) {
+                                    if norm.is_finite()
+                                        && self.apply_abs_sample(ev.code, norm, &mut pressed_out)
+                                    {
                                         activity = true;
                                     }
                                 }
@@ -5101,5 +5120,39 @@ mod tests {
         let mut acts_next = PadActions::default();
         eval.update_with_latched_presses(&bindings, &released_devs, &[], false, 0.016, &mut acts_next);
         assert!(!acts_next.shift_up, "subsequent idle frame must not double-fire");
+
+        // A6-R1-3: Linux evdev POV hat (`ABS_HAT0X`/`ABS_HAT0Y`) rising edges push `(Some(DPad*), raw)`
+        // into `latched_presses` so intra-frame hat taps trigger MappedButton D-pad bindings too!
+        let dpad_dev_key = HidDeviceKey::new("Linux Wheel Hat".to_string(), Some((0x046d, 0xc24f)), 0);
+        let hat_released_devs = vec![LiveHidDevice {
+            key: dpad_dev_key.clone(),
+            axes: HashMap::new(),
+            buttons: HashMap::from([(HidButtonId::Mapped(MappedButton::DPadUp), (false, 0.0))]),
+            ff_supported: false,
+        }];
+        let hat_bindings = vec![JoyToKeyBinding {
+            action: JoyAction::CycleCamera,
+            button: ButtonBinding {
+                device: Some(dpad_dev_key),
+                button: HidButtonId::Mapped(MappedButton::DPadUp),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: rbr_formats::sim_rig::JoyContext::Driving,
+        }];
+        let mut hat_eval = JoyToKeyEvaluator::default();
+        let mut hat_acts = PadActions::default();
+        let hat_raw = (0x03u32 << 16) | u32::from(super::linux_evdev_map::ABS_HAT0Y);
+        let hat_fired = hat_eval.update_with_latched_presses(
+            &hat_bindings,
+            &hat_released_devs,
+            &[(0, Some(MappedButton::DPadUp), hat_raw)],
+            false,
+            0.016,
+            &mut hat_acts,
+        );
+        assert!(
+            hat_fired && hat_acts.cycle_cam,
+            "A6-R1-3: latched POV hat DPadUp edge must trigger CycleCamera on intra-frame tap"
+        );
     }
 }

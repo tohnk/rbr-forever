@@ -1037,6 +1037,9 @@ pub struct FmodModulator {
 pub struct FmodEventModulatorBinding {
     /// `Some(inst_idx)` when attached to `event.instruments[inst_idx]`; `None` for event-level (`MBUS`/`EVNT`).
     pub instrument_index: Option<usize>,
+    /// `Some(sample_idx)` when attached to a specific child `WAIT` entry `event.instruments[inst_idx].samples[sample_idx]`
+    /// inside a `MUIT` playlist (`A1-R1-2`); `None` for instrument-wide or event-level modulators.
+    pub sample_index: Option<usize>,
     /// Property ID targeted (`0` = volume dB, `1` = pitch semitones, `11` = start offset %, etc.).
     pub property_id: u32,
     pub modulator: FmodModulator,
@@ -2587,6 +2590,7 @@ fn flatten_muit_playlist(
     pitch_offset: f32,
     visited: &mut Vec<FmodGuid>,
     out: &mut Vec<FmodSampleRef>,
+    child_mods: &mut Vec<(usize, u32, FmodGuid)>,
 ) {
     if visited.len() >= 16 || visited.contains(&muit_guid) {
         return;
@@ -2605,16 +2609,22 @@ fn flatten_muit_playlist(
                     .and_then(|s| s.samples.get(smp_idx))
                     .map(|s| s.name.clone())
                     .unwrap_or_default();
+                let entry_idx = out.len();
                 out.push(FmodSampleRef {
                     snd_index: snd_idx,
                     sample_index: smp_idx,
                     sample_name: sname,
                     weight: w,
-                    volume_db: vol_db_offset + cw.inst.volume_db,
+                    volume_db: vol_db_offset
+                        + effective_automated_db(cw.inst.volume_db, &cw.props.volume_db_curves),
                     pitch_semitones: pitch_offset + cw.inst.pitch_semitones,
                 });
+                for &(pid, mg) in &cw.props.modulator_guids {
+                    child_mods.push((entry_idx, pid, mg));
+                }
             }
         } else if let Some(child_m) = muits.get(&child_g) {
+            let entry_start = out.len();
             flatten_muit_playlist(
                 child_g,
                 muits,
@@ -2622,11 +2632,18 @@ fn flatten_muit_playlist(
                 wavs,
                 bank,
                 w,
-                vol_db_offset + child_m.inst.volume_db,
+                vol_db_offset
+                    + effective_automated_db(child_m.inst.volume_db, &child_m.props.volume_db_curves),
                 pitch_offset + child_m.inst.pitch_semitones,
                 visited,
                 out,
+                child_mods,
             );
+            for entry_idx in entry_start..out.len() {
+                for &(pid, mg) in &child_m.props.modulator_guids {
+                    child_mods.push((entry_idx, pid, mg));
+                }
+            }
         }
     }
     visited.pop();
@@ -2672,6 +2689,7 @@ fn resolve_event(
     // Accumulate the FMOD Studio mixer routing chain (`IBUS` -> `bus:/internal/engine_int` -> `bus:/internal` -> `bus:/`)
     // and preserve separate `MBUS` pre-fader and post-fader + `IBUS` DSP chains.
     let mut mixer_bus_volume_db = 0.0f32;
+    let mut mixer_bus_volume_curves: Vec<FmodBoundCurve> = Vec::new();
     let mut event_bus_effects: Vec<FmodBusEffect> = Vec::new();
     let mut master_pre_effects: Vec<FmodBusEffect> = Vec::new();
     let mut master_post_effects: Vec<FmodBusEffect> = Vec::new();
@@ -2700,7 +2718,8 @@ fn resolve_event(
         let Some(b) = buses.get(&cur_bus) else {
             break;
         };
-        mixer_bus_volume_db += b.volume_db;
+        mixer_bus_volume_db += effective_automated_db(b.volume_db, &b.props.volume_db_curves);
+        mixer_bus_volume_curves.extend(b.props.volume_db_curves.iter().cloned());
         collect_effects(&b.pre_effects, &mut master_post_effects);
         collect_effects(&b.post_effects, &mut master_post_effects);
         collect_effects(&b.pre_effects, &mut event_bus_effects);
@@ -2765,6 +2784,7 @@ fn resolve_event(
         if let Some(m) = modulators.get(&mg) {
             ev_modulators.push(FmodEventModulatorBinding {
                 instrument_index: None,
+                sample_index: None,
                 property_id: pid,
                 modulator: m.clone(),
             });
@@ -2782,6 +2802,7 @@ fn resolve_event(
             if let Some(m) = modulators.get(&mg) {
                 ev_modulators.push(FmodEventModulatorBinding {
                     instrument_index: None,
+                    sample_index: None,
                     property_id: pid,
                     modulator: m.clone(),
                 });
@@ -2814,6 +2835,7 @@ fn resolve_event(
                 if let Some(m) = modulators.get(&mg) {
                     ev_modulators.push(FmodEventModulatorBinding {
                         instrument_index: Some(inst_idx),
+                        sample_index: None,
                         property_id: pid,
                         modulator: m.clone(),
                     });
@@ -2837,9 +2859,11 @@ fn resolve_event(
                 seffs,
                 mbus,
                 mixer_bus_volume_db,
+                &mixer_bus_volume_curves,
             ));
         } else if let Some(m) = muits.get(&ig) {
             let mut playlist = Vec::new();
+            let mut child_mods = Vec::new();
             let mut visited = Vec::with_capacity(4);
             flatten_muit_playlist(
                 ig,
@@ -2852,6 +2876,7 @@ fn resolve_event(
                 0.0,
                 &mut visited,
                 &mut playlist,
+                &mut child_mods,
             );
             if !playlist.is_empty() {
                 let inst_idx = instruments.len();
@@ -2859,6 +2884,17 @@ fn resolve_event(
                     if let Some(mmod) = modulators.get(&mg) {
                         ev_modulators.push(FmodEventModulatorBinding {
                             instrument_index: Some(inst_idx),
+                            sample_index: None,
+                            property_id: pid,
+                            modulator: mmod.clone(),
+                        });
+                    }
+                }
+                for (entry_idx, pid, mg) in child_mods {
+                    if let Some(mmod) = modulators.get(&mg) {
+                        ev_modulators.push(FmodEventModulatorBinding {
+                            instrument_index: Some(inst_idx),
+                            sample_index: Some(entry_idx),
                             property_id: pid,
                             modulator: mmod.clone(),
                         });
@@ -2882,6 +2918,7 @@ fn resolve_event(
                     seffs,
                     mbus,
                     mixer_bus_volume_db,
+                    &mixer_bus_volume_curves,
                 ));
             }
         }
@@ -3436,11 +3473,16 @@ fn build_layer_instrument(
     seffs: &HashMap<FmodGuid, RawSeff>,
     mbus: Option<&RawBus>,
     mixer_bus_volume_db: f32,
+    mixer_bus_volume_curves: &[FmodBoundCurve],
 ) -> FmodLayerInstrument {
-    let mut base_volume_db = inst.volume_db + mixer_bus_volume_db;
+    // Per `fmodstudio.dll!0x180017b40..0x180017d24` (`A1-O1-2`, `A1-R1-1`): automated `PROP pid=0`
+    // curves replace the static `INST`/`MBUS`/`IBUS` volume knob with `0.0 + sum(curves)`.
+    let mut base_volume_db =
+        effective_automated_db(inst.volume_db, &inst_props.volume_db_curves) + mixer_bus_volume_db;
     let mut base_pitch_semitones = inst.pitch_semitones;
     let fade_curves = inst_props.fade_curves.clone();
     let mut volume_db_curves = inst_props.volume_db_curves.clone();
+    volume_db_curves.extend(mixer_bus_volume_curves.iter().cloned());
     let mut pitch_semitone_curves = inst_props.pitch_semitone_curves.clone();
 
     if let Some(gb) = buses.get(&output_gbus) {
@@ -3448,7 +3490,7 @@ fn build_layer_instrument(
         pitch_semitone_curves.extend(gb.props.pitch_semitone_curves.iter().cloned());
     }
     if let Some(mb) = mbus {
-        base_volume_db += mb.volume_db;
+        base_volume_db += effective_automated_db(mb.volume_db, &mb.props.volume_db_curves);
         base_pitch_semitones += mb.pitch_semitones;
         volume_db_curves.extend(mb.props.volume_db_curves.iter().cloned());
         pitch_semitone_curves.extend(mb.props.pitch_semitone_curves.iter().cloned());
@@ -4055,5 +4097,82 @@ mod tests {
             .flatten()
             .any(|c| c.instrument_index.is_some() && c.property_id == 11);
         assert!(r2_pid11, "208_R2 must retain WAIT pid=11 start-offset curves");
+
+        // A1-R1-1 (`fmodstudio.dll!0x180017b40`): automated `MBUS` and `MUIT` properties replace
+        // static `volume_db` with `0.0 + sum(curves)` instead of double-counting static trims.
+        // In `Ascona_400.bank` `event:/engine_ext`, `MBUS` has static `+7.0 dB` AND a volume curve;
+        // every layer with `inst.volume_db == 0` must therefore have `base_volume_db <= 0.5` (not `+7 dB`).
+        let ascona_ext = ascona.event("event:/engine_ext").expect("Ascona_400 engine_ext");
+        assert!(
+            ascona_ext
+                .instruments
+                .iter()
+                .all(|inst| inst.base_volume_db < 6.0),
+            "A1-R1-1: automated MBUS +7 dB static knob on Ascona_400 engine_ext must be replaced by 0.0, got {:?}",
+            ascona_ext
+                .instruments
+                .iter()
+                .map(|i| i.base_volume_db)
+                .collect::<Vec<_>>()
+        );
+        let i20_bank = fs::read(fmod_dir.join("i20_WRC_2021.bank")).unwrap();
+        let i20_str = fs::read(fmod_dir.join("i20_WRC_2021.strings.bank")).unwrap();
+        let i20 = FmodStudioProject::parse(&i20_bank, Some(&i20_str)).unwrap();
+        let i20_ext = i20.event("event:/engine_ext").expect("i20_WRC_2021 engine_ext");
+        let i20_muit = i20_ext
+            .instruments
+            .iter()
+            .find(|i| i.is_playlist && !i.volume_db_curves.is_empty())
+            .expect("i20_WRC_2021 automated MUIT");
+        // `i20_WRC_2021` `event:/engine_ext` has ancestor `IBUS` trim `-16.0 dB`, automated `MBUS`
+        // (`+4 dB` static knob), and automated `MUIT` (`-3 dB` static knob): replacing both automated
+        // static values with `0.0` yields `-16.0 dB` (pre-fix double-counted `+4 - 3 => -15.0 dB`).
+        assert!(
+            (i20_muit.base_volume_db - (-16.0)).abs() < 1e-3,
+            "A1-R1-1: automated MUIT + MBUS on i20_WRC_2021 must resolve to ancestor IBUS -16.0 dB (not -15.0 dB), got {}",
+            i20_muit.base_volume_db
+        );
+
+        // A1-R1-2: child `WAIT` modulators inside `MUIT` playlists must be bound with `sample_index: Some(_)`.
+        let skoda_bank = fs::read(fmod_dir.join("Skoda_130_LR.bank")).unwrap();
+        let skoda_str = fs::read(fmod_dir.join("Skoda_130_LR.strings.bank")).unwrap();
+        let skoda = FmodStudioProject::parse(&skoda_bank, Some(&skoda_str)).unwrap();
+        let skoda_tx_child_ahdsr = skoda
+            .event_modulators
+            .get("event:/transmission")
+            .map_or(0, |v| {
+                v.iter()
+                    .filter(|b| {
+                        b.instrument_index.is_some()
+                            && b.sample_index.is_some()
+                            && matches!(b.modulator.kind, FmodModulatorKind::Ahdsr { .. })
+                    })
+                    .count()
+            });
+        assert!(
+            skoda_tx_child_ahdsr >= 2,
+            "A1-R1-2: Skoda_130_LR event:/transmission must preserve child WAIT AHDSR modulators inside MUIT (got {skoda_tx_child_ahdsr})"
+        );
+
+        let aston_bank = fs::read(fmod_dir.join("Aston_Vantage_RGT.bank")).unwrap();
+        let aston_str = fs::read(fmod_dir.join("Aston_Vantage_RGT.strings.bank")).unwrap();
+        let aston = FmodStudioProject::parse(&aston_bank, Some(&aston_str)).unwrap();
+        let aston_ext_child_rand = aston
+            .event_modulators
+            .get("event:/engine_ext")
+            .map_or(0, |v| {
+                v.iter()
+                    .filter(|b| {
+                        b.instrument_index.is_some()
+                            && b.sample_index.is_some()
+                            && b.property_id == 11
+                            && matches!(b.modulator.kind, FmodModulatorKind::Randomizer { .. })
+                    })
+                    .count()
+            });
+        assert!(
+            aston_ext_child_rand >= 2,
+            "A1-R1-2: Aston_Vantage_RGT event:/engine_ext must preserve child WAIT pid=11 Randomizer modulators inside MUIT (got {aston_ext_child_rand})"
+        );
     }
 }

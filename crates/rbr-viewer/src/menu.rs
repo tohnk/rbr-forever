@@ -3285,11 +3285,39 @@ impl LauncherMenu {
         self.pending_launch_campaign = None;
     }
 
+    /// Returns the staged launch mode if a `LaunchDrive` is in flight, else the active run mode.
+    #[must_use]
+    pub fn effective_launch_mode(&self) -> &ActiveRunMode {
+        self.pending_launch_mode
+            .as_ref()
+            .unwrap_or(&self.active_run_mode)
+    }
+
+    /// Resolves retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`, `A6-R1-1`) Rally Campaign
+    /// splash parameters `(country_idx, switched_country)` using the staged launch mode (NOT the
+    /// stale pre-commit `active_run_mode`) and `track_id / 10` (`10..=69` -> Finland..USA).
+    #[must_use]
+    pub fn resolve_launch_rally_splash(
+        &self,
+        next_track_id: Option<u32>,
+        prev_campaign_track_id: Option<u32>,
+    ) -> Option<(usize, bool)> {
+        if *self.effective_launch_mode() != ActiveRunMode::RallyCampaign {
+            return None;
+        }
+        let cur_country =
+            next_track_id.and_then(rbr_formats::splash::retail_rally_country_from_track_id)?;
+        let switched_country = prev_campaign_track_id
+            .and_then(rbr_formats::splash::retail_rally_country_from_track_id)
+            .is_some_and(|prev_country| prev_country != cur_country);
+        Some((cur_country, switched_country))
+    }
+
     /// Returns a human-readable headline badge for the loading progress overlay based on the
     /// staged launch mode (falling back to the active run mode).
     #[must_use]
     pub fn loading_mode_label(&self) -> &'static str {
-        match self.pending_launch_mode.as_ref().unwrap_or(&self.active_run_mode) {
+        match self.effective_launch_mode() {
             ActiveRunMode::SingleStage => "SINGLE STAGE",
             ActiveRunMode::RallyCampaign => "RALLY CHAMPIONSHIP",
             ActiveRunMode::RallySchool { .. } => "RALLY SCHOOL",
@@ -16058,6 +16086,8 @@ mod stage_minimap_tests {
     fn outer_r1_a6_seed_telemetry_from_ngp_ini_parses_endpoints_and_tics() {
         // A6-O1-2: `seed_telemetry_from_ngp_ini` must honor `[NGP]` `udpTelemetry`,
         // `udpTelemetryEndpoints`, `telemetryRecording`, and `telemetryTics` (`300 / tics` Hz).
+        // Use `telemetryTics = 3` (`100 Hz`, distinct from default `50 Hz`) so the rate assertion
+        // genuinely discriminates `telemetryTics` parsing!
         let tmp = std::env::temp_dir().join(format!(
             "rbr_a6_o1_2_ngp_telem_{}",
             std::process::id()
@@ -16071,7 +16101,7 @@ mod stage_minimap_tests {
 udpTelemetry = 1
 udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
 telemetryRecording = 1
-telemetryTics = 6
+telemetryTics = 3
 ",
         )
         .unwrap();
@@ -16082,7 +16112,7 @@ telemetryTics = 6
         assert_eq!(seeded.udp_port, 7000);
         assert_eq!(seeded.extra_udp_endpoints, vec!["127.0.0.1:6777".to_string()]);
         assert!(seeded.record_tsv, "telemetryRecording=1 must enable TSV recording");
-        assert_eq!(seeded.record_rate_hz, 50, "telemetryTics=6 => 300/6 = 50 Hz");
+        assert_eq!(seeded.record_rate_hz, 100, "telemetryTics=3 => 300/3 = 100 Hz");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

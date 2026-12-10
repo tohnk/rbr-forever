@@ -3687,7 +3687,9 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, base_s: f32, s: 
     if let Some(sp) = b.generic.and_then(|g| g.sprite(hud_sprites::STAGE_PROGRESS_MARKER)) {
         let mh = (bar_h + 6.0 * s).max(10.0 * s);
         let mw = (mh * (sp.size_px[0] / sp.size_px[1].max(1.0))).max(6.0 * s);
-        let mx = (marker_cx - mw * 0.5).clamp(bar_x - mw * 0.25, bar_x + bar_w - mw * 0.75);
+        let mx_min = bar_x - mw * 0.25;
+        let mx_max = (bar_x + bar_w - mw * 0.75).max(mx_min);
+        let mx = (marker_cx - mw * 0.5).clamp(mx_min, mx_max);
         let my = bar_y + (bar_h - mh) * 0.5;
         b.generic_sprite(
             hud_sprites::STAGE_PROGRESS_MARKER,
@@ -4434,17 +4436,18 @@ fn draw_digidash_cluster(
         let (lbl, lamp_state) = warn_specs[wi];
         let px = clamp_x(map_x(wx) - 10.0 * s, 16.0 * s);
         let py = clamp_y(map_y(wy) - 12.0 * s, 13.0 * s);
-        let (bg, fg) = match (wi, lamp_state) {
-            (4, HudLampState::Warn) => (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0)),
-            (_, HudLampState::Critical) => {
+        let (bg, fg) = match lamp_state {
+            HudLampState::Critical => {
                 if blink_on {
                     (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0))
                 } else {
                     (srgb(72, 24, 24, 0.72), srgb(180, 120, 120, 0.80))
                 }
             }
-            (_, HudLampState::Warn) => (srgb(255, 180, 36, 1.0), srgb(12, 14, 18, 1.0)),
-            (_, HudLampState::Off) => (srgb(32, 38, 48, 0.65), srgb(112, 124, 140, 0.72)),
+            // Match retail `RBR!0x0055b479..0x0055b4ee` (`A5-O1-2`, `A5-R1-3`): active warning lamps
+            // light pure red across all 6 slots in both sprite and vector fallback paths.
+            HudLampState::Warn => (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0)),
+            HudLampState::Off => (srgb(32, 38, 48, 0.65), srgb(112, 124, 140, 0.72)),
         };
         b.rect(px, py, 16.0 * s, 13.0 * s, bg);
         let lw_txt = b.text_width(lbl, 1.05 * s);
@@ -4904,12 +4907,24 @@ fn draw_minidash_cluster(
             .unwrap_or(45)
     };
 
-    let mut ref_max_x = (base_w * 1.45).max(160.0);
-    let mut ref_max_y = (base_h * 1.65).max(125.0);
+    let res_scale_x = (base_w / 205.0).clamp(0.45, 1.5);
+    let res_scale_y = (base_h / 147.0).clamp(0.45, 1.5);
+    let default_digi;
+    let (digi_for_bounds, digi_scale_x, digi_scale_y): (&DigidashLayout, f32, f32) =
+        match hud.digidash_layout.as_deref() {
+            Some(d) => (d, 1.0, 1.0),
+            None => {
+                default_digi = DigidashLayout::default_1280();
+                (&default_digi, res_scale_x, res_scale_y)
+            }
+        };
+
+    let mut ref_max_x = (base_w * 1.45).max(160.0 * res_scale_x);
+    let mut ref_max_y = (base_h * 1.65).max(125.0 * res_scale_y);
     let mut include_pt = |pt: [i32; 2], pad_x: f32, pad_y: f32| {
         if (0..600).contains(&pt[0]) && (0..600).contains(&pt[1]) {
-            ref_max_x = ref_max_x.max(pt[0] as f32 + pad_x);
-            ref_max_y = ref_max_y.max(pt[1] as f32 + pad_y);
+            ref_max_x = ref_max_x.max(pt[0] as f32 + pad_x * res_scale_x);
+            ref_max_y = ref_max_y.max(pt[1] as f32 + pad_y * res_scale_y);
         }
     };
     for &pt in &layout.shift_led_pos {
@@ -4923,6 +4938,20 @@ fn draw_minidash_cluster(
     include_pt(layout.rpm_label_pos, 40.0, 22.0);
     include_pt(layout.x1000_label_pos, 48.0, 22.0);
     include_pt([base_gx, base_gy], 36.0, 40.0);
+    // Include Minidash curved RPM arc (`rev_led_pos[2..25]`) and RPM numbers `'2'..='7'`
+    // (`rpm_number_pos[1..7]`) in `ref_max_x`/`ref_max_y` (`A5-R1-1`).
+    for &[rx, ry] in &digi_for_bounds.rev_led_pos[2..25] {
+        if (0..600).contains(&rx) && (0..600).contains(&ry) {
+            ref_max_x = ref_max_x.max(rx as f32 * digi_scale_x + 24.0 * res_scale_x);
+            ref_max_y = ref_max_y.max(ry as f32 * digi_scale_y + 20.0 * res_scale_y);
+        }
+    }
+    for &[nx, ny] in &digi_for_bounds.rpm_number_pos[1..7] {
+        if (0..600).contains(&nx) && (0..600).contains(&ny) {
+            ref_max_x = ref_max_x.max(nx as f32 * digi_scale_x + 18.0 * res_scale_x);
+            ref_max_y = ref_max_y.max(ny as f32 * digi_scale_y + 18.0 * res_scale_y);
+        }
+    }
 
     let aspect = (base_w / base_h.max(1.0)).clamp(1.15, 2.0);
     let panel_w = 244.0 * s;
@@ -5173,17 +5202,18 @@ fn draw_minidash_cluster(
         let lh = 12.0 * s;
         let px = (map_x(wx) - lw * 0.5).clamp(ox + 6.0 * s, ox + panel_w - lw - 6.0 * s);
         let py = (map_y(wy) - lh * 0.5).clamp(oy + 6.0 * s, oy + dash_h - lh - 4.0 * s);
-        let (bg, fg) = match (wi, lamp_state) {
-            (4, HudLampState::Warn) => (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0)),
-            (_, HudLampState::Critical) => {
+        let (bg, fg) = match lamp_state {
+            HudLampState::Critical => {
                 if blink_on {
                     (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0))
                 } else {
                     (srgb(72, 24, 24, 0.72), srgb(180, 120, 120, 0.80))
                 }
             }
-            (_, HudLampState::Warn) => (srgb(255, 180, 36, 1.0), srgb(12, 14, 18, 1.0)),
-            (_, HudLampState::Off) => (srgb(32, 38, 48, 0.65), srgb(112, 124, 140, 0.72)),
+            // Match retail `RBR!0x0055b479..0x0055b4ee` (`A5-O1-2`, `A5-R1-3`): active warning lamps
+            // light pure red across all 6 slots in both sprite and vector fallback paths.
+            HudLampState::Warn => (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0)),
+            HudLampState::Off => (srgb(32, 38, 48, 0.65), srgb(112, 124, 140, 0.72)),
         };
         b.rect(px, py, lw, lh, bg);
         let lw_txt = b.text_width(lbl, 0.95 * s);
@@ -5216,14 +5246,27 @@ fn draw_minidash_cluster_sprites(
     let Some(generic) = b.generic else {
         return;
     };
-    let default_digi;
-    let digi: &DigidashLayout = match hud.digidash_layout.as_deref() {
-        Some(d) => d,
-        None => {
-            default_digi = DigidashLayout::default_1280();
-            &default_digi
-        }
+    let base_w = if (64..=420).contains(&layout.hud_size[0]) {
+        layout.hud_size[0] as f32
+    } else {
+        205.0
     };
+    let base_h = if (48..=320).contains(&layout.hud_size[1]) {
+        layout.hud_size[1] as f32
+    } else {
+        147.0
+    };
+    let res_scale_x = (base_w / 205.0).clamp(0.45, 1.5);
+    let res_scale_y = (base_h / 147.0).clamp(0.45, 1.5);
+    let default_digi;
+    let (digi, digi_scale_x, digi_scale_y): (&DigidashLayout, f32, f32) =
+        match hud.digidash_layout.as_deref() {
+            Some(d) => (d, 1.0, 1.0),
+            None => {
+                default_digi = DigidashLayout::default_1280();
+                (&default_digi, res_scale_x, res_scale_y)
+            }
+        };
 
     let gear_bg_h = generic
         .sprite(hud_sprites::GEAR_BACKLIGHT)
@@ -5231,10 +5274,14 @@ fn draw_minidash_cluster_sprites(
     let spr_norm = 110.0 / gear_bg_h;
     let unit_x = (panel_w - 8.0 * s) / 304.0;
     let unit_y = (dash_h - 6.0 * s) / 240.0;
-    let sx_scale = (panel_w - 8.0 * s) / ref_max_x.max(296.0);
-    let sy_scale = (dash_h - 6.0 * s) / ref_max_y.max(232.0);
+    // Scale reference extents proportionally to the active resolution tier (`minidash_{640..1600}.ini`,
+    // `A5-R1-1`) so 640/800/1024 layouts fill the bezel cleanly without top-left crushing or overlap.
+    let sx_scale = (panel_w - 8.0 * s) / ref_max_x.max(296.0 * res_scale_x);
+    let sy_scale = (dash_h - 6.0 * s) / ref_max_y.max(232.0 * res_scale_y);
     let map_x = |vx: i32| ox + 4.0 * s + vx as f32 * sx_scale;
     let map_y = |vy: i32| oy + 3.0 * s + vy as f32 * sy_scale;
+    let map_digi_x = |vx: i32| ox + 4.0 * s + vx as f32 * digi_scale_x * sx_scale;
+    let map_digi_y = |vy: i32| oy + 3.0 * s + vy as f32 * digi_scale_y * sy_scale;
     let spr_sz = |sid: usize| -> Option<[f32; 2]> {
         generic
             .sprite(sid)
@@ -5353,7 +5400,13 @@ fn draw_minidash_cluster_sprites(
             && (0..600).contains(&ny)
             && let Some([rw, rh]) = spr_sz(sid)
         {
-            b.generic_sprite(sid, clamp_rect(map_x(nx), map_y(ny), rw, rh), false, false, label_col);
+            b.generic_sprite(
+                sid,
+                clamp_rect(map_digi_x(nx), map_digi_y(ny), rw, rh),
+                false,
+                false,
+                label_col,
+            );
         }
     }
 
@@ -5414,7 +5467,13 @@ fn draw_minidash_cluster_sprites(
         };
         let lit = engine_rpm >= RETAIL_MINIDASH_RPM_THRESHOLDS[i];
         let col = if lit { lit_white } else { dim_white };
-        b.generic_sprite(sid, clamp_rect(map_x(rx), map_y(ry), bw, bh), false, false, col);
+        b.generic_sprite(
+            sid,
+            clamp_rect(map_digi_x(rx), map_digi_y(ry), bw, bh),
+            false,
+            false,
+            col,
+        );
     }
 
     // 4. Gear backlight (`0xe1`) + bright red active gear (`R/N/1..6`) at `layout.gear_x/gear_y`.
@@ -7166,8 +7225,10 @@ fn draw_menumap3d_ribbon(
             if let Some(spr) = split_spr {
                 let mh = (12.0 * s).min(pad_m * 1.4).max(7.0 * s);
                 let mw = mh * (spr.size_px[0] / spr.size_px[1].max(1.0));
-                let sx = (pt[0] - mw * 0.5).clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x));
-                let sy = (pt[1] - mh * 0.5).clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y));
+                let sx = (pt[0] - mw * 0.5)
+                    .clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x + 1.0));
+                let sy = (pt[1] - mh * 0.5)
+                    .clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y + 1.0));
                 b.generic_sprite(hud_sprites::MENU_MAP_SPLIT, [sx, sy, mw, mh], false, false, [1.0, 1.0, 1.0, 1.0]);
             } else {
                 b.circle_aa(pt[0], pt[1], split_outer_r, srgb(245, 248, 255, 0.95));
@@ -7185,8 +7246,10 @@ fn draw_menumap3d_ribbon(
         if let Some(spr) = b.generic.and_then(|g| g.sprite(hud_sprites::MENU_MAP_START)) {
             let mh = (14.0 * s).min(pad_m * 1.6).max(8.0 * s);
             let mw = mh * (spr.size_px[0] / spr.size_px[1].max(1.0));
-            let sx = (start_p[0] - mw * 0.5).clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x));
-            let sy = (start_p[1] - mh * 0.5).clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y));
+            let sx = (start_p[0] - mw * 0.5)
+                .clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x + 1.0));
+            let sy = (start_p[1] - mh * 0.5)
+                .clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y + 1.0));
             b.generic_sprite(hud_sprites::MENU_MAP_START, [sx, sy, mw, mh], false, false, [1.0, 1.0, 1.0, 1.0]);
         } else {
             let start_outer_r = (4.4 * s).min(pad_m * 0.65);
@@ -7200,8 +7263,10 @@ fn draw_menumap3d_ribbon(
         if let Some(spr) = b.generic.and_then(|g| g.sprite(hud_sprites::MENU_MAP_FINISH)) {
             let mh = (14.0 * s).min(pad_m * 1.6).max(8.0 * s);
             let mw = mh * (spr.size_px[0] / spr.size_px[1].max(1.0));
-            let fx = (finish_p[0] - mw * 0.5).clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x));
-            let fy = (finish_p[1] - mh * 0.5).clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y));
+            let fx = (finish_p[0] - mw * 0.5)
+                .clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x + 1.0));
+            let fy = (finish_p[1] - mh * 0.5)
+                .clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y + 1.0));
             b.generic_sprite(hud_sprites::MENU_MAP_FINISH, [fx, fy, mw, mh], false, false, [1.0, 1.0, 1.0, 1.0]);
         } else {
             let cell = (3.2 * s).max(2.0).min(pad_m * 0.42);
@@ -13627,15 +13692,145 @@ mod tests {
             off_q[0].color
         );
 
-        // A5-O1-4: Stage timer progress bar renders `STAGE_PROGRESS_MARKER` (`0x4df`).
+        // A5-O1-4: Stage timer progress bar renders `STAGE_PROGRESS_MARKER` (`0x4df`), and must not
+        // panic even at tiny HUD scales (`A5-R1-2`).
         let (mut tv, mut ti) = (Vec::new(), Vec::new());
         {
             let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut tv, &mut ti, Some(&atlas));
             draw_stage_timer_panel(&mut b, &hud, 1.0, 1.0);
+            draw_stage_timer_panel(&mut b, &hud, 0.05, 1.0);
         }
         assert!(
             find_sprite_quad(&tv, rbr_formats::generic_bnk::hud_sprites::STAGE_PROGRESS_MARKER).is_some(),
             "A5-O1-4: stage progress bar must emit retail sprite 0x4df"
         );
+
+        // A5-R1-1: Minidash across ALL shipped resolutions (`640/800/1024/1280/1600`) AND with
+        // `minidash_layout = Some(640), digidash_layout = None` keeps RPM arc/numbers inside the
+        // full bezel without top-left crushing (`ref_max_x` must not be clamped to 1280's 296 px).
+        let mini_640 = rbr_formats::digidash::load_minidash_layout(&game_root, 640);
+        let digi_640 = rbr_formats::digidash::load_digidash_layout(&game_root, 640);
+        for (res_w, pass_digi) in [(640u32, true), (640, false), (800, true), (1024, true), (1280, true), (1600, true)] {
+            let mut h_res = hud.clone();
+            let ml = if res_w == 640 {
+                mini_640.clone()
+            } else {
+                rbr_formats::digidash::load_minidash_layout(&game_root, res_w)
+            };
+            h_res.minidash_layout = Some(std::sync::Arc::new(ml));
+            h_res.digidash_layout = if pass_digi {
+                Some(std::sync::Arc::new(if res_w == 640 {
+                    digi_640.clone()
+                } else {
+                    rbr_formats::digidash::load_digidash_layout(&game_root, res_w)
+                }))
+            } else {
+                None
+            };
+            let (mut rv, mut ri) = (Vec::new(), Vec::new());
+            {
+                let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut rv, &mut ri, Some(&atlas));
+                draw_minidash_cluster(&mut b, &h_res, 200.0, 1280.0, 720.0, 1.0, 1.0);
+            }
+            let gear_q = find_sprite_quad(&rv, rbr_formats::generic_bnk::hud_sprites::GEAR_BACKLIGHT)
+                .expect("GEAR_BACKLIGHT quad");
+            let rpm7_q = find_sprite_quad(&rv, rbr_formats::generic_bnk::hud_sprites::RPM_NUMBERS[6])
+                .expect("RPM '7' quad");
+            // Convert NDC `[-1, 1]` vertex X back to screen pixels (`sw = 1280.0`).
+            let ndc_x_to_px = |nx: f32| (nx + 1.0) * 0.5 * 1280.0;
+            let gear_px = ndc_x_to_px(gear_q[0].pos[0]);
+            let rpm7_left_px = ndc_x_to_px(rpm7_q[0].pos[0]);
+            let rpm7_right_px = ndc_x_to_px(rpm7_q[1].pos[0]);
+            // Gear backlight left edge must sit past 35% of the right-aligned bezel width (not crushed left).
+            let ox = 1280.0 - 244.0 - 18.0;
+            assert!(
+                gear_px > ox + 80.0,
+                "A5-R1-1 ({res_w}px, digi={pass_digi}): GEAR_BACKLIGHT x={gear_px:.1}px must not crush into left bezel (ox={ox})"
+            );
+            assert!(
+                rpm7_left_px >= ox && rpm7_right_px <= ox + 244.0 + 1.0,
+                "A5-R1-1 ({res_w}px, digi={pass_digi}): RPM '7' x=[{rpm7_left_px:.1}, {rpm7_right_px:.1}]px must fit inside bezel"
+            );
+        }
+
+        // A5-R1-3: Digidash sprite mode matches retail unlit SHIFT_LED (`0.30`), Warn (`[1,0,0,1]`),
+        // Off (`0.50`), and Critical blink-on (`[1,0,0,1]`) vs blink-off (`0.50`) across both modes.
+        for blink_off in [false, true] {
+            let mut h_digi = hud.clone();
+            h_digi.dash_mode = HudDashMode::Digidash;
+            h_digi.warnings = HudWarnings {
+                coolant: HudLampState::Warn,
+                alternator: HudLampState::Off,
+                oil_pressure: HudLampState::Critical,
+                critical_blink_off: blink_off,
+                ..HudWarnings::default()
+            };
+            let (mut dv, mut di) = (Vec::new(), Vec::new());
+            {
+                let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut dv, &mut di, Some(&atlas));
+                super::draw_digidash_cluster(&mut b, &h_digi, 200.0, 1280.0, 720.0, 1.0, 1.0);
+            }
+            let d_shift = find_sprite_quad(&dv, rbr_formats::generic_bnk::hud_sprites::SHIFT_LED).unwrap();
+            assert!((d_shift[0].color[3] - 0.30).abs() < 1e-3);
+            let d_warn = find_sprite_quad(&dv, rbr_formats::generic_bnk::hud_sprites::WARNING_LAMPS[0]).unwrap();
+            assert_eq!(d_warn[0].color, [1.0, 0.0, 0.0, 1.0]);
+            let d_off = find_sprite_quad(&dv, rbr_formats::generic_bnk::hud_sprites::WARNING_LAMPS[1]).unwrap();
+            assert!((d_off[0].color[3] - 0.50).abs() < 1e-3);
+            let d_crit = find_sprite_quad(&dv, rbr_formats::generic_bnk::hud_sprites::WARNING_LAMPS[2]).unwrap();
+            if blink_off {
+                assert!((d_crit[0].color[3] - 0.50).abs() < 1e-3, "Digidash critical blink-off alpha must be 0.50");
+            } else {
+                assert_eq!(d_crit[0].color, [1.0, 0.0, 0.0, 1.0], "Digidash critical blink-on must be pure red");
+            }
+        }
+
+        // A5-R1-2: `draw_menumap3d_ribbon` with `Some(&atlas)` emits `0x022`/`0x4e9`/`0x4eb` AND
+        // does not panic on a tiny 4×4 bounding rect (`min <= max` clamp guard).
+        let sample_m3d = super::MenuMap3DPreview {
+            ribbon_verts: vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [0.0, 5.0, 100.0],
+                [10.0, 5.0, 100.0],
+                [50.0, 10.0, 200.0],
+                [60.0, 10.0, 200.0],
+            ],
+            ribbon_v: vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+            start_pos: Some([5.0, 0.0, 0.0]),
+            finish_pos: Some([55.0, 10.0, 200.0]),
+            split_positions: vec![[5.0, 5.0, 100.0]],
+            is_reversed: false,
+        };
+        let (mut m3v, mut m3i) = (Vec::new(), Vec::new());
+        {
+            let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut m3v, &mut m3i, Some(&atlas));
+            assert!(super::draw_menumap3d_ribbon(
+                &mut b,
+                &sample_m3d,
+                [20.0, 20.0, 220.0, 160.0],
+                8.0,
+                1.0,
+                0.3,
+            ));
+            // Tiny rect smaller than marker sprite must not panic!
+            let _ = super::draw_menumap3d_ribbon(
+                &mut b,
+                &sample_m3d,
+                [20.0, 20.0, 4.0, 4.0],
+                1.0,
+                1.0,
+                0.3,
+            );
+        }
+        for sid in [
+            rbr_formats::generic_bnk::hud_sprites::MENU_MAP_SPLIT,
+            rbr_formats::generic_bnk::hud_sprites::MENU_MAP_START,
+            rbr_formats::generic_bnk::hud_sprites::MENU_MAP_FINISH,
+        ] {
+            assert!(
+                find_sprite_quad(&m3v, sid).is_some(),
+                "A5-R1-2: draw_menumap3d_ribbon must emit retail sprite 0x{sid:03x}"
+            );
+        }
     }
 }
