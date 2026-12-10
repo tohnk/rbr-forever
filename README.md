@@ -11,8 +11,8 @@ A native, cross-platform Rust + `wgpu` reimplementation of offline **RallySimFan
 
 - **Physics & Damage (`rbr-physics`):** Deterministic 300 Hz rigid-body vehicle dynamics, MacPherson/strut suspension, all 7 NGP 7.5 rev 779 tyre compounds, two-chamber adiabatic turbo/wastegate/BOV & thermostat/coolant ODEs, mechanical/viscous/active differentials, retail 64-zone body damage graph, 1-DOF hinged/detaching body panels, `RBRControls` synchro & dogbox clutch-bite physics, and dynamic tearing `.fnc` fence cloth.
 - **Faithful Direct-LDR Renderer (`rbr-render`):** Hardware MSAA (`1×` / `4×`) `wgpu` renderer for classic `.lbs` and BTB `.x`/`.rbr_rx` stages, retail `SkyDome`/`Clouds`/Hoffman-Preetham scattering, foliage wind sway, ground-conforming under-car drop shadow, sun flares, windscreen droplets/wipers/cracks, progressive car mud/scrape/env-cubemap/hot brake discs/whip antennas, `LocoMotion` 2-bone driver IK, `filter.rbz` post-process filters, `RBRHUD` 3D cockpit gauges & 2D overlays, `RBRCountdown`, `openRBRTriples`, `GaugerPlugin`, and `openRBRVR` (stereo/horizon-lock + zero-C-SDK `VrRuntimeBackend` trait).
-- **Real-Time Audio (`rbr-audio`):** Zero-allocation real-time mixer (`cpal`), 57-bank FMOD Studio synthesizer with pure-Rust UPOLS FFT convolution reverb, legacy `.eng` engine synth, 10-band car EQ, 7-locale co-driver pacenotes & Rally School voiceovers, wall reflections, and ambient/incident SFX.
-- **Modes, Garage, Replays & Telemetry (`rbr-gameplay`, `rbr-viewer`):** Single Stage, Championship Season (with Service Park `NRepair` & RSF AI Theme Packs), Hotseat (2–4 players), Rally School (17 lessons + `.arp` demos), full 6-page retail + NGP Garage (127 setup slots), Replay Theater (`.rbrrpl`, retail v8 `.rpl`, `.gho`/`.ghc`, `.arp`, clean-room Replay Director), Split-Wings Pacenote Editor, PaceNote per-car Camera Editor, Instant Sector Practice & Quick Rewind, 8-language UI localization, multi-USB HID + Force Feedback (DirectInput8 / Linux `evdev` / macOS IOKit) + TrackIR/OpenTrack head tracking, and live 664-byte NGP UDP, 190-column TSV, and MoTeC i2 Pro `.ld`/`.ldx` telemetry export.
+- **Real-Time Audio (`rbr-audio`):** Zero-allocation real-time mixer (pure-Rust PipeWire-Pulse/PulseAudio Unix socket + runtime `dlopen` ALSA fallback on Linux; `cpal` CoreAudio/WASAPI on macOS/Windows), 57-bank FMOD Studio synthesizer with pure-Rust UPOLS FFT convolution reverb, legacy `.eng` engine synth, 10-band car EQ, 7-locale co-driver pacenotes & Rally School voiceovers, wall reflections, and ambient/incident SFX.
+- **Modes, Garage, Replays & Telemetry (`rbr-gameplay`, `rbr-viewer`):** Single Stage, Championship Season (with Service Park `NRepair` & RSF AI Theme Packs), Hotseat (2–4 players), Rally School (17 lessons + `.arp` demos), full 10-page retail + NGP Garage (127 setup slots), Replay Theater (`.rbrrpl`, retail v8 `.rpl`, `.gho`/`.ghc`, `.arp`, clean-room Replay Director), Split-Wings Pacenote Editor, PaceNote per-car Camera Editor, 8-language UI localization, multi-USB HID + Force Feedback (DirectInput8 / Linux `evdev` / macOS IOKit) + TrackIR/OpenTrack head tracking, and live 664-byte NGP UDP, 190-column TSV, and MoTeC i2 Pro `.ld`/`.ldx` telemetry export.
 
 ---
 
@@ -22,7 +22,7 @@ A native, cross-platform Rust + `wgpu` reimplementation of offline **RallySimFan
 
 - **Rust toolchain** (Edition 2024; verified with `rustc 1.99.1`) and Cargo.
 - **macOS:** Metal is built in (Apple Silicon / arm64 supported natively).
-- **Linux:** Vulkan driver (`vulkan-loader` / `libvulkan1`), udev (`systemd-devel` / `libudev-dev`), ALSA (`alsa-lib-devel` / `libasound2-dev`), and PipeWire (`pipewire-devel` + `clang-devel` on Fedora; `libpipewire-0.3-dev` + `libclang-dev` on Debian/Ubuntu) for the default **`PipeWire → PulseAudio → ALSA`** audio stack. *(To build without native `libpipewire` C headers, pass `--no-default-features` to keep the pure-Rust `PulseAudio → ALSA` stack.)* Optional: `zenity` or `kdialog` for the native folder browser and `wl-clipboard`/`xclip` for `Ctrl+V` path paste.
+- **Linux:** Zero C/`-devel` or `pkg-config` build dependencies — only Rust + Cargo are required to compile. Runtime: Vulkan driver (`vulkan-loader` / `libvulkan1`), PipeWire (`pipewire-pulse`) or PulseAudio socket (automatic runtime `dlopen` `libasound.so.2` ALSA fallback), and Linux `evdev` (`/dev/input/event*`) for wheels, pedals, shifters, handbrakes, gamepads, and FFB/rumble. Optional: `zenity` or `kdialog` for the native folder browser and `wl-clipboard`/`xclip` for `Ctrl+V` path paste.
 - **Windows:** DirectX 12 or Vulkan GPU driver (DirectInput8 FFB and TrackIR `NPClient64.dll` are loaded natively on Windows).
 
 ### Build
@@ -103,25 +103,17 @@ All driving controls, wheel/pedal/H-shifter USB HID axes, and Joy-to-Key binding
 | Ignition / Spare Tyre / Call for Help | `X` / `P` / `F` | Call-for-Help enforces retail speed, timing & `.col` rules |
 | Wipers / Headlights / Cycle Camera | `V` / `L` / `C` | Retail + extended camera modes |
 | Pause / Launcher Menu | `Esc` / `Tab` | Pause menu preserves stage state |
-| Quick Rewind / Custom Checkpoint | `Z` / `[` (drop) / `]` (recall) | Practice mode; monotonically isolates PBs & campaign records |
 | Pacenote Editor / Camera Editor | `O` / `F6` | Split-Wings pacenote editor & PaceNote per-car seat/FOV editor |
-| HUD Telemetry Graph / Dash / Minimal | `G` / `H` / `I` | Replay Clean-Video toggle: `U` |
+| HUD Dash / Minimal | `H` / `I` | Replay Clean-Video toggle: `U` |
 | RBRHUD Overlay / 3D Gauge Mode | `F4` / `End` | `Shift+F4` cycles `filter.rbz` post-process filters (when enabled) |
 | Gauger / Triples / VR / VR Recenter | `F7` / `F8` / `F10` / `F12` | Companion RSF display plugins (configured in `[5] CONTROLS` Page 6) |
 | Screenshot | `F11` | Saves sequential BMP/PNG screenshots in `saves/` |
 
 ---
 
-## Fidelity Modes (Stage A, Stage B & Experimental)
+## Strict 1:1 Offline Fidelity
 
-RBR Forever keeps the default simulation **1:1 faithful** to offline RBR 1.02 SSE + NGP 7.5 rev 779, while offering explicit opt-in toggles for original-game bugs:
-
-| Toggle | Location | Default | HUD / Results Badge | What It Changes |
-| --- | --- | --- | --- | --- |
-| **Rules Fidelity Mode** | `[5] CONTROLS` Page 1 Row `15` | `AUTHENTIC (NGP 7.5)` | `STAGE B` (when `StageBEnhanced`) | Opt-in fixes for unambiguous original-game bugs (double outside-assistance `f32` charge, `f64` stage clock, rear-wheel gyro steer-rate guard, 64-zone deform neighbor short-circuit, Service Park `NRepair` & `pid 90/91` diff-slot bugs, AI damage/injury/Pass-3 bugs, co-driver shake & `CPassenger` gravity sign, symmetric static-scrub relaxation, closest-point chase sphere push, Imperial HUD distance factor, Season weather ramp & snow temp, midnight clock wrap, 3D particle wind Z-drag, `map_id 94` Tarmac fallback). |
-| **ALS Exhaust Enthalpy `[EXPERIMENTAL]`** | `[5] CONTROLS` Page 5 Row `22` | `OFF (RETAIL)` | `EXP ALS` (when `ON`) | Separate opt-in toggle **independent of `FidelityMode`** (`false` in both modes by default) that injects bounded off-throttle ALS exhaust enthalpy into the pre-turbine chamber on turbo + ALS cars. Kept separate because NGP 7.5 cars were balanced around retail's acoustic-only ALS pops. |
-
-Both settings persist under `[FIDELITY]` in `controls.ini`, latch monotonically on `StageSession` / `StageResult` so toggling off mid-stage cannot launder run provenance, and reset to defaults via `[R]`.
+`main` targets strict **1:1 behavioral and visual fidelity** to offline RBR 1.02 SSE + NGP 7.5 rev 779 + RSF offline plugins and BTB/RX stages (direct-LDR hardware MSAA `1×`/`4×`, retail shaders/post-process filters, and retail physics/gameplay rules, with original-game quirks cataloged in [stage-b-backlog.md](stage-b-backlog.md)).
 
 ---
 
@@ -136,8 +128,8 @@ crates/
 │                  #   diffs, 64-zone damage graph, hinged panels, collision & TOI rollback
 ├── rbr-gameplay/  # Stage loop, driveline, pacenotes, Rally Championship, Service Park,
 │                  #   Hotseat, Rally School, Trophy Room, weather daemon, replays, telemetry
-├── rbr-audio/     # Zero-RT-alloc cpal mixer, FMOD Studio synth, UPOLS FFT convolution reverb,
-│                  #   .eng synth, 10-band car EQ, co-driver & ambient/incident audio
+├── rbr-audio/     # Zero-RT-alloc mixer (Linux PipeWire-Pulse/ALSA-dlopen, macOS/Windows cpal),
+│                  #   FMOD Studio synth, UPOLS FFT convolution reverb, .eng synth, 10-band EQ, co-driver & SFX
 ├── rbr-render/    # Direct-LDR wgpu renderer, classic/BTB loaders, shaders, sky/clouds,
 │                  #   particles/windscreen/cloth, driver IK, HUD, RBRHUD, Triples, Gauger, VR
 ├── rbr-viewer/    # Native winit desktop app, menus, input/HID/FFB, head tracking, CLI
@@ -167,7 +159,7 @@ cargo build --release -p rbr-viewer
 
 - [plan.md](plan.md) — Roadmap, completed milestones, and Stage A / Stage B policy
 - [parity-roadmap.md](parity-roadmap.md) — Bottom-up binary recovery & parity coverage ledger
-- [stage-b-backlog.md](stage-b-backlog.md) — Catalog of original-game bugs & Stage B / Experimental toggles
+- [stage-b-backlog.md](stage-b-backlog.md) — Catalog of original-game quirks preserved 1:1 on `main`
 - [workflow.md](workflow.md) — Clean-room reverse-engineering & verification workflow
 - [audit-archive.md](audit-archive.md) — Completed audit history and test/oracle records
 - [packaging/README.md](packaging/README.md) — Desktop packaging, portable mode, and icon generation

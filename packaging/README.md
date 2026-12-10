@@ -57,7 +57,7 @@ packaging/linux/package_linux.sh
 ```
 
 - Stages `out/dist/rsf-rbr-linux-<arch>/` (`rsf-rbr`, `rsf-rbr.desktop`, `rsf-rbr.png`, `rsf-rbr-512.png`, `install-desktop.sh`, `LicenseDejaVu.txt`, `README.txt`) and `out/dist/rsf-rbr-linux-<arch>.tar.gz`.
-- Runtime prerequisites: Vulkan driver (`libvulkan1`), ALSA (`libasound2`), udev (`libudev1`), and optionally `zenity` or `kdialog` for native browse (drag-and-drop & paste always work).
+- Runtime prerequisites: Vulkan driver (`libvulkan1`), PipeWire (`pipewire-pulse`) or PulseAudio socket (with optional runtime `dlopen` `libasound.so.2` ALSA fallback), Linux `evdev` input access (`/dev/input/event*`), and optionally `zenity` or `kdialog` for native browse (drag-and-drop & paste always work). Zero `-devel` / `pkg-config` build dependencies are required to compile.
 
 ### Windows (Portable `.zip`)
 
