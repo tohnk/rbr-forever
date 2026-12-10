@@ -228,12 +228,15 @@ pub fn load_btb_stage_with_cache(
         arc
     };
 
-    let objs_zip_path = btb.dir.join("Objects.zip");
+    let objs_zip_path = rbr_formats::vfs::resolve_path_ci(&btb.dir, "Objects.zip")
+        .unwrap_or_else(|| btb.dir.join("Objects.zip"));
+    let objs_loose_dir = rbr_formats::vfs::resolve_path_ci(&btb.dir, "Objects")
+        .unwrap_or_else(|| btb.dir.join("Objects"));
     let objs_stamp = StampedPath::from_path(&objs_zip_path);
     let objs_cached_dir = objs_stamp.as_ref().and_then(|sp| cache.get_archive_dir(sp));
     let mut objs_zip = BtbZipBundle::open_with_cached_entries(
         &objs_zip_path,
-        &btb.dir.join("Objects"),
+        &objs_loose_dir,
         objs_cached_dir.as_deref(),
     )?;
     if objs_cached_dir.is_none()
@@ -242,12 +245,15 @@ pub fn load_btb_stage_with_cache(
         cache.insert_archive_dir(sp, objs_zip.entry_names().into());
     }
 
-    let tex_zip_path = btb.dir.join("Textures.zip");
+    let tex_zip_path = rbr_formats::vfs::resolve_path_ci(&btb.dir, "Textures.zip")
+        .unwrap_or_else(|| btb.dir.join("Textures.zip"));
+    let tex_loose_dir = rbr_formats::vfs::resolve_path_ci(&btb.dir, "Textures")
+        .unwrap_or_else(|| btb.dir.join("Textures"));
     let tex_stamp = StampedPath::from_path(&tex_zip_path);
     let tex_cached_dir = tex_stamp.as_ref().and_then(|sp| cache.get_archive_dir(sp));
     let mut tex_zip = BtbZipBundle::open_with_cached_entries(
         &tex_zip_path,
-        &btb.dir.join("Textures"),
+        &tex_loose_dir,
         tex_cached_dir.as_deref(),
     )?;
     if tex_cached_dir.is_none()

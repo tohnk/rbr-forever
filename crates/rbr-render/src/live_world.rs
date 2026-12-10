@@ -1262,7 +1262,9 @@ fn resolve_rel_ci(base: &Path, rel: &str) -> Option<PathBuf> {
 fn index_sgs_textures(game_root: &Path) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
     for rel in ["SGS/textures", "Textures"] {
-        let dir = game_root.join(rel);
+        let Some(dir) = rbr_formats::vfs::resolve_path_ci(game_root, rel) else {
+            continue;
+        };
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
@@ -2831,15 +2833,13 @@ fn upload_live_rgba8(
 }
 
 fn load_sunflare02_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
-    if let Some(root) = game_root {
-        for rel in ["Textures/flare/sunflare02.dds", "Textures/Flare/sunflare02.dds"] {
-            if let Ok(bytes) = std::fs::read(root.join(rel))
-                && let Ok(dds) = DdsImage::parse(&bytes)
-                && let Ok(rgba) = dds.decode_rgba8(0)
-            {
-                return (rgba, dds.width, dds.height, true);
-            }
-        }
+    if let Some(root) = game_root
+        && let Some(path) = rbr_formats::vfs::resolve_path_ci(root, "Textures/flare/sunflare02.dds")
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(dds) = DdsImage::parse(&bytes)
+        && let Ok(rgba) = dds.decode_rgba8(0)
+    {
+        return (rgba, dds.width, dds.height, true);
     }
     let size = 64u32;
     let mut out = vec![0u8; (size * size * 4) as usize];
@@ -2859,14 +2859,12 @@ fn load_sunflare02_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
 }
 
 fn load_reflection_flare_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
-    if let Some(root) = game_root {
-        for rel in ["Textures/reflection_flare.tga", "Textures/Reflection_flare.tga"] {
-            if let Ok(bytes) = std::fs::read(root.join(rel))
-                && let Some((w, h, rgba)) = crate::particle_atlas::decode_tga_rgba8(&bytes)
-            {
-                return (rgba, w, h, true);
-            }
-        }
+    if let Some(root) = game_root
+        && let Some(path) = rbr_formats::vfs::resolve_path_ci(root, "Textures/reflection_flare.tga")
+        && let Ok(bytes) = std::fs::read(path)
+        && let Some((w, h, rgba)) = crate::particle_atlas::decode_tga_rgba8(&bytes)
+    {
+        return (rgba, w, h, true);
     }
     let w = 32u32;
     let h = 64u32;
@@ -2886,14 +2884,12 @@ fn load_reflection_flare_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, b
 }
 
 fn load_car_drop_shadow_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
-    if let Some(root) = game_root {
-        for rel in ["Textures/car_dpshad2.tga", "Textures/CAR_DPSHAD2.TGA"] {
-            if let Ok(bytes) = std::fs::read(root.join(rel))
-                && let Some((w, h, rgba)) = crate::particle_atlas::decode_tga_rgba8(&bytes)
-            {
-                return (rgba, w, h, true);
-            }
-        }
+    if let Some(root) = game_root
+        && let Some(path) = rbr_formats::vfs::resolve_path_ci(root, "Textures/car_dpshad2.tga")
+        && let Ok(bytes) = std::fs::read(path)
+        && let Some((w, h, rgba)) = crate::particle_atlas::decode_tga_rgba8(&bytes)
+    {
+        return (rgba, w, h, true);
     }
     let w = 64u32;
     let h = 128u32;

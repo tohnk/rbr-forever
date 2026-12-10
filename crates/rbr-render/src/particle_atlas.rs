@@ -96,7 +96,7 @@ impl ShippedSpriteAtlases {
     #[must_use]
     pub fn load_for_region(game_root: Option<&Path>, region: &str) -> Self {
         let dat_bytes = game_root
-            .map(|r| r.join("Textures/particles.dat"))
+            .and_then(|r| rbr_formats::vfs::resolve_path_ci(r, "Textures/particles.dat"))
             .and_then(|p| fs::read(p).ok());
         let archive = dat_bytes
             .as_deref()
@@ -105,10 +105,12 @@ impl ShippedSpriteAtlases {
         // Optional `Misc/particletextures.ini` table validation (`0x005ef450`).
         let ptex_table = game_root
             .and_then(|r| {
-                let loose = r.join("Misc/particletextures.ini");
-                fs::read(loose)
-                    .ok()
-                    .or_else(|| rbr_formats::vfs::read_rbz_entry(&r.join("misc.rbz"), "Misc/particletextures.ini").ok())
+                let loose = rbr_formats::vfs::resolve_path_ci(r, "Misc/particletextures.ini")
+                    .and_then(|p| fs::read(p).ok());
+                loose.or_else(|| {
+                    let misc_rbz = rbr_formats::vfs::resolve_path_ci(r, "misc.rbz")?;
+                    rbr_formats::vfs::read_rbz_entry(&misc_rbz, "Misc/particletextures.ini").ok()
+                })
             })
             .map(|b| rbr_formats::ini::parse_particle_textures_ini(&b));
         let has_in_table = |name: &str| -> bool {
@@ -223,7 +225,7 @@ impl ShippedSpriteAtlases {
 
         // Layer 7: `Textures/splashalpha.tga` (`256×256` L8 -> `[255, 255, 255, luma]`, `RBR!0x005f0320`).
         let splash_alpha_tga = game_root
-            .map(|r| r.join("Textures/splashalpha.tga"))
+            .and_then(|r| rbr_formats::vfs::resolve_path_ci(r, "Textures/splashalpha.tga"))
             .and_then(|p| fs::read(p).ok())
             .and_then(|b| decode_tga_rgba8(&b))
             .map(|(w, h, rgba)| resample_rgba8(&rgba, w, h, PARTICLE_LAYER_SIZE, PARTICLE_LAYER_SIZE));
@@ -289,7 +291,7 @@ impl ShippedSpriteAtlases {
 
         // Layer 4: `Textures/WS_Broken.dds` (try loose file first, then `particles.dat`, then procedural).
         let broken_loose = game_root
-            .map(|r| r.join("Textures/WS_Broken.dds"))
+            .and_then(|r| rbr_formats::vfs::resolve_path_ci(r, "Textures/WS_Broken.dds"))
             .and_then(|p| fs::read(p).ok())
             .and_then(|b| DdsImage::parse(&b).ok())
             .and_then(|dds| {

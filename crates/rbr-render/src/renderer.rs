@@ -826,12 +826,14 @@ impl Renderer {
         let (device, queue, supports_bc) = request_device(&adapter)?;
         let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
         let requested_msaa = sanitize_msaa_samples(config.msaa_samples);
-        config.msaa_samples =
-            if requested_msaa > 1 && adapter_supports_msaa_4x(&adapter, config.color_format) {
-                requested_msaa
-            } else {
-                1
-            };
+        config.msaa_samples = if requested_msaa > 1
+            && adapter_supports_msaa_4x(&adapter, config.color_format)
+            && adapter_supports_msaa_4x(&adapter, wgpu::TextureFormat::Rgba8UnormSrgb)
+        {
+            requested_msaa
+        } else {
+            1
+        };
         Self::from_device(device, queue, supports_bc, adapter_name, config, scene)
     }
 
@@ -1857,7 +1859,8 @@ impl Renderer {
         let post_process_renderer = PostProcessRenderer::new(&device, config.color_format);
         let hud_renderer =
             HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
-        let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
+        let turntable_renderer =
+            CarTurntableRenderer::new(&device, &queue, config.color_format, msaa_samples);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
         // all persistent sub-renderers (`44` at MSAA 1×, `52` at MSAA 4× with 1× mirror/env variants).
@@ -9112,7 +9115,7 @@ pub fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Qu
         &wgpu::DeviceDescriptor {
             label: Some("rbr_device"),
             required_features,
-            required_limits: wgpu::Limits::default(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::Performance,
         },
         None,

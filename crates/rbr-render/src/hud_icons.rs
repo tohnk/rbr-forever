@@ -420,7 +420,9 @@ fn find_file_case_insensitive(dir: &Path, filename: &str) -> Option<std::path::P
 }
 
 fn try_overlay_shipped_icons(game_root: &Path, atlas_rgba: &mut [u8]) -> usize {
-    let generic_dir = game_root.join("Generic");
+    let Some(generic_dir) = rbr_formats::vfs::resolve_path_ci(game_root, "Generic") else {
+        return 0;
+    };
     if !generic_dir.is_dir() {
         return 0;
     }

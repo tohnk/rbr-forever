@@ -2457,12 +2457,19 @@ impl HudRenderer {
                 {
                     draw_pacenote_card(&mut b, pn, sw, top_s, pn_y);
                 }
+                let show_fps_box = cfg.show_fps
+                    && fps_readout.is_some_and(|fps| fps.is_finite() && fps > 0.0);
                 if hud.stage_results.is_none()
                     && (hud.practice_badge.any()
                         || hud.fidelity_mode.hud_badge().is_some()
                         || hud.experimental_als_enthalpy)
                 {
-                    draw_top_right_mode_badges(&mut b, hud, sw, base_s, top_s);
+                    let badge_top_y = if show_fps_box {
+                        38.0 * base_s
+                    } else {
+                        16.0 * base_s
+                    };
+                    draw_top_right_mode_badges(&mut b, hud, sw, base_s, top_s, badge_top_y);
                 }
                 if let Some(telem) = hud.telemetry_graph.as_deref()
                     && let Some(rect) = telemetry_graph_rect(viewport, hud)
@@ -5066,6 +5073,7 @@ fn draw_top_right_mode_badges(
     sw: f32,
     base_s: f32,
     top_s: f32,
+    top_y: f32,
 ) {
     struct ModeBadgePill {
         label: String,
@@ -5124,7 +5132,7 @@ fn draw_top_right_mode_badges(
     let text_s = 1.05 * top_s;
 
     let mut cur_right = x_right;
-    let mut cur_y = 16.0 * base_s;
+    let mut cur_y = top_y;
     for (idx, pill) in pills.into_iter().enumerate() {
         let label = truncate_hud_text_to_width(&pill.label, text_s, (max_row_w - 14.0 * top_s).max(40.0 * base_s));
         let pw = (b.text_width(&label, text_s) + 14.0 * top_s).min(max_row_w);
@@ -11996,7 +12004,7 @@ mod tests {
                 verts: &mut verts,
                 inds: &mut inds,
             };
-            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0);
+            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0, 16.0);
         }
         assert!(verts.is_empty(), "clean Authentic HUD must emit 0 mode-badge quads");
 
@@ -12011,10 +12019,18 @@ mod tests {
                 verts: &mut v_exp,
                 inds: &mut i_exp,
             };
-            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0);
+            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0, 38.0);
             assert!(
                 !v_exp.is_empty(),
                 "experimental_als_enthalpy=true must emit EXP ALS badge even in AuthenticNgp75"
+            );
+            let min_y_fps = v_exp
+                .iter()
+                .map(|p| (0.5 - p.pos[1] * 0.5) * 720.0)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_y_fps >= 36.0,
+                "RND-04: top_y=38.0 must clear FPS box bottom (y=32.0), got min_y={min_y_fps}"
             );
         }
 
@@ -12039,7 +12055,7 @@ mod tests {
                     verts: &mut v,
                     inds: &mut i,
                 };
-                draw_top_right_mode_badges(&mut batch, &hud, sw, s, s);
+                draw_top_right_mode_badges(&mut batch, &hud, sw, s, s, 38.0 * s);
             }
             assert!(!v.is_empty());
             let min_x = v
