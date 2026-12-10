@@ -200,7 +200,6 @@ fn make_editor_hud() -> HudState {
         dash_mode: HudDashMode::Digidash,
         warnings: HudWarnings::default(),
         // Intentionally enable virtual mirror to prove editor suppresses it so center road is 0-diff!
-        virtual_mirror_active: true,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: None,
@@ -214,7 +213,6 @@ fn make_editor_hud() -> HudState {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     }
 }
@@ -260,8 +258,7 @@ fn p6_pacenote_editor_split_wings_and_zero_diff_center_corridor_gpu() {
     );
 
     // 1. Prime dynamic 6-face env cubemap & Metal 4× MSAA pipeline state, then capture the
-    //    steady-state baseline 3D render with NO HUD and NO virtual mirror.
-    renderer.set_rearview_mirror(true, false);
+    //    steady-state baseline 3D render with NO HUD.
     renderer.set_hud(None);
     let _prime = renderer
         .render_to_rgba8(1280, 720, &cam)
@@ -270,8 +267,7 @@ fn p6_pacenote_editor_split_wings_and_zero_diff_center_corridor_gpu() {
         .render_to_rgba8(1280, 720, &cam)
         .expect("render baseline");
 
-    // 2. Pacenote Editor render WITH virtual mirror enabled (must be suppressed while editor open!).
-    renderer.set_rearview_mirror(true, true);
+    // 2. Pacenote Editor render.
     renderer.set_hud(Some(make_editor_hud()));
     let editor_img = renderer
         .render_to_rgba8(1280, 720, &cam)
@@ -291,8 +287,7 @@ fn p6_pacenote_editor_split_wings_and_zero_diff_center_corridor_gpu() {
     assert!(right_diff > 80_000, "right wing diff too small: {right_diff}");
 
     // Assert the ENTIRE center 3D road corridor (`x=360..900, y=64..700`) is pixel-identical (`0` diff)
-    // to baseline `set_hud(None)` — proving zero full-screen dimming, zero driving HUD bleed,
-    // and complete Virtual Mirror suppression!
+    // to baseline `set_hud(None)` — proving zero full-screen dimming and zero driving HUD bleed!
     let center_diff = count_region_diff(&baseline, &editor_img, 1280, [360, 64, 900, 700], 0);
     assert_eq!(
         center_diff, 0,

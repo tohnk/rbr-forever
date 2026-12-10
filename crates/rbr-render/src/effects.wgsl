@@ -3,8 +3,7 @@
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    cascade_view_proj: array<mat4x4<f32>, 3>,
-    cascade_splits: vec4<f32>,
+    shadow_view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient_color: vec4<f32>,
@@ -21,6 +20,9 @@ struct FrameUniform {
     headlight_dir_r: vec4<f32>,
     headlight_color: vec4<f32>,
     headlight_params: vec4<f32>,
+    car_wear_mud: vec4<f32>,
+    car_window_cracks: vec4<f32>,
+    env_params: vec4<f32>,
     models: array<mat4x4<f32>, 64>,
 };
 

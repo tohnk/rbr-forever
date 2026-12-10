@@ -24,7 +24,7 @@ use rbr_formats::vfs::{OpenRbzArchive, list_rbz_entries};
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
     Atmosphere, BtbShaderMode, CAMERA_FOLLOW_SLOT, DrawSurface, GpuInstance, GpuVertex,
-    InstancedDrawGroup, LodClass, RenderLayer, SceneData, ShadowMode, StageStartPose,
+    InstancedDrawGroup, LodClass, RenderLayer, SceneData, StageStartPose,
     StaticInstance, TextureAsset, transform_aabb,
 };
 use crate::{RenderError, Result};
@@ -237,7 +237,6 @@ pub fn load_stage_with_cache(
 
     let mut scene = SceneData::new();
     scene.game_root = Some(game_root.to_path_buf());
-    scene.shadow_mode = ShadowMode::RetailClassic;
     scene.atmosphere = load_stage_atmosphere(game_root, &stem_path, &opts.condition);
     scene.atmosphere.scatter_mode = 1;
     scene.start_pose = compute_start_pose(&stem_path, &stage);
@@ -542,7 +541,6 @@ pub fn load_stage_with_cache(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: None,
-                is_rearview_mirror: false,
                 is_player_car: false,
                 start_clock_lamp: None,
                 animated_char_idx: None,
@@ -1063,7 +1061,6 @@ pub fn load_stage_with_cache(
                     light_switch: None,
                     detachable_panel: None,
                     crew_role: None,
-                    is_rearview_mirror: false,
                     is_player_car: false,
                     start_clock_lamp: None,
                     animated_char_idx: None,
@@ -1230,7 +1227,6 @@ fn push_simple_mesh(
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: spec.start_clock_lamp,
         animated_char_idx: None,
@@ -1655,7 +1651,6 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: None,
-                is_rearview_mirror: false,
                 is_player_car: false,
                 start_clock_lamp: None,
                 animated_char_idx: None,
@@ -1714,7 +1709,6 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: None,
-                is_rearview_mirror: false,
                 is_player_car: false,
                 start_clock_lamp: None,
                 animated_char_idx: None,
@@ -2687,7 +2681,6 @@ mod tests {
         let s1 = load_stage_with_cache(&root, &opts, &mut |_, _| {}, None, &cache)
             .expect("cold load track-41_M");
         let st1 = cache.stats();
-        assert_eq!(s1.shadow_mode, crate::scene::ShadowMode::RetailClassic);
         assert_eq!(s1.atmosphere.scatter_mode, 1);
 
         let cloud_stems: Vec<&str> = s1

@@ -3,9 +3,7 @@
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    cascade_view_proj: array<mat4x4<f32>, 3>,
-    // x,y,z: cascade half-extents (m); w: cascade count (3.0)
-    cascade_splits: vec4<f32>,
+    shadow_view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient_color: vec4<f32>,
@@ -27,7 +25,7 @@ struct FrameUniform {
     headlight_dir_r: vec4<f32>,
     // rgb: warm rally headlamp beam color, w: cos(outer_cone_angle)
     headlight_color: vec4<f32>,
-    // x: cos(inner_cone_angle), y: night_dusk_factor (0..1), z: wet_flare_strength, w: mirror_rtt_active
+    // x: cos(inner_cone_angle), y: night_dusk_factor (0..1), z: wet_flare_strength, w: reserved
     headlight_params: vec4<f32>,
     // Progressive car mud tint & amount (`HedgeHog3D.dll!0x10001230`, `0x1007d3de`):
     // rgb: linear mud albedo tint, w: mud_amount (0.0..=0.9).
@@ -79,7 +77,7 @@ struct DrawUniform {
     base_color: vec4<f32>,
     // x: second_tex_mode (0=none, 1=RLDoubleTexture, 2=BTB_VertLerp), y: alpha_cutout, z: alpha_ref, w: lit
     flags: vec4<f32>,
-    // x: is_sky (0=normal, 1=superbowl sky, 2=rearview mirror, 3=cloud dome), y: shininess / SpecularPower,
+    // x: is_sky (0=normal, 1=superbowl sky, 3=cloud dome), y: shininess / SpecularPower,
     // z: transform_slot (0..28), w: btb_shader_mode (0..7)
     extra: vec4<f32>,
     // rgb: SpecularColor (BTB materials.ini) or car (Ka, Kd, Kf), w: emissive_boost (>= 0.0 for active `_lit` car light meshes)
@@ -99,7 +97,7 @@ struct DrawUniform {
 @group(0) @binding(0)
 var<uniform> frame: FrameUniform;
 @group(0) @binding(1)
-var shadow_map: texture_depth_2d_array;
+var shadow_map: texture_depth_2d;
 @group(0) @binding(2)
 var shadow_sampler: sampler_comparison;
 @group(0) @binding(3)
@@ -460,14 +458,12 @@ fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
 
 // Single-cascade 3x3 hardware-PCF sample via `textureSampleCompareLevel` (explicit mip 0,
 // valid in non-uniform control flow). Returns `vec2(pcf_visibility, coverage_weight)`.
-fn sample_cascade_pcf(
-    world_pos: vec3<f32>,
-    world_n: vec3<f32>,
-    sun_dir: vec3<f32>,
-    cascade_idx: i32,
-    bias_scale: f32,
-) -> vec2<f32> {
-    // Match `renderer.rs` lifted `shadow_sun_dir` so CSM normal/sun bias aligns with the actual
+// Single retail car-only directional shadow map lookup (`2048x2048` ~20 m half-extent, 3x3 PCF).
+fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (frame.shadow_params.x < 0.5) {
+        return 1.0;
+    }
+    // Match `renderer.rs` lifted `shadow_sun_dir` so normal/sun bias aligns with the actual
     // shadow-caster direction on low-elevation Arctic winter stages (`sun_dir.y < 0.25`).
     let shadow_dir = select(
         sun_dir,
@@ -475,19 +471,19 @@ fn sample_cascade_pcf(
         sun_dir.y < 0.25,
     );
     let ndl = max(dot(world_n, shadow_dir), 0.0);
-    let bias = frame.shadow_params.w * bias_scale * (1.0 - 0.5 * ndl);
-    let biased_p = world_pos + world_n * bias + shadow_dir * (0.025 * bias_scale);
-    let light_clip = frame.cascade_view_proj[cascade_idx] * vec4<f32>(biased_p, 1.0);
+    let bias = frame.shadow_params.w * (1.0 - 0.5 * ndl);
+    let biased_p = world_pos + world_n * bias + shadow_dir * 0.025;
+    let light_clip = frame.shadow_view_proj * vec4<f32>(biased_p, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let in_xy = step(0.002, uv.x) * step(uv.x, 0.998) * step(0.002, uv.y) * step(uv.y, 0.998);
     let in_z = step(0.0005, ndc.z) * step(ndc.z, 0.9995);
     if (in_xy * in_z < 0.5) {
-        return vec2<f32>(1.0, 0.0);
+        return 1.0;
     }
 
     let texel = frame.shadow_params.y;
-    let z_ref = clamp(ndc.z - 0.00035 * bias_scale, 0.0, 1.0);
+    let z_ref = clamp(ndc.z - 0.00035, 0.0, 1.0);
     let uv_c = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
 
     var sum = 0.0;
@@ -498,7 +494,6 @@ fn sample_cascade_pcf(
                 shadow_map,
                 shadow_sampler,
                 uv_c + off,
-                cascade_idx,
                 z_ref,
             );
         }
@@ -506,38 +501,7 @@ fn sample_cascade_pcf(
     let pcf = sum * (1.0 / 9.0);
     let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
     let fade = 1.0 - smoothstep(0.41, 0.495, edge);
-    return vec2<f32>(pcf, fade);
-}
-
-// 3-cascade directional CSM shadow map lookup with smooth cascade-border cross-fading.
-// In `ShadowMode::RetailClassic` (`cascade_splits.w < 1.5`), samples ONLY cascade 0 (car-only).
-fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
-    if (frame.shadow_params.x < 0.5) {
-        return 1.0;
-    }
-    // Cascade 0: near crisp car/road shadows (~20 m half-extent, ~2 cm/texel).
-    let c0 = sample_cascade_pcf(world_pos, world_n, sun_dir, 0, 1.0);
-    if (frame.cascade_splits.w < 1.5) {
-        return mix(1.0, c0.x, c0.y);
-    }
-    if (c0.y > 0.99) {
-        return c0.x;
-    }
-    // Cascade 1: mid-range roadside trees/buildings/road ahead (~80 m half-extent).
-    let c1 = sample_cascade_pcf(world_pos, world_n, sun_dir, 1, 2.8);
-    if (c0.y > 0.001) {
-        return mix(mix(1.0, c1.x, c1.y), c0.x, c0.y);
-    }
-    if (c1.y > 0.99) {
-        return c1.x;
-    }
-    // Cascade 2: far forest canopy and hills (~240 m half-extent) with smooth outer fade.
-    let c2 = sample_cascade_pcf(world_pos, world_n, sun_dir, 2, 6.2);
-    let far_vis = mix(1.0, c2.x, c2.y);
-    if (c1.y > 0.001) {
-        return mix(far_vis, c1.x, c1.y);
-    }
-    return far_vis;
+    return mix(1.0, pcf, fade);
 }
 
 // Cotangent-frame tangent-space normal perturbation (`BTB_DiffuseBump.fx` / `BTB_DiffuseBumpSpecular.fx`).
@@ -734,21 +698,6 @@ fn shade_surface(
         }
         let cloud_alpha = clamp(in.color.a * alpha_in, 0.0, 1.0);
         return finish_ldr_output(cloud_lin, cloud_alpha);
-    }
-
-    // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
-    // active (`frame.headlight_params.w > 0.5`), pass direct LDR RTT colour through with a subtle
-    // cool anti-glare tint (already sRGB-encoded when `color_format` is non-sRGB). When mirror
-    // RTT is disabled, output a night-adapted dark neutral glass surface rather than exposing an
-    // unshaded daylight interior-atlas texture.
-    if (draw.extra.x > 1.5) {
-        if (frame.headlight_params.w > 0.5) {
-            let tinted = s0.rgb * vec3<f32>(0.94, 0.97, 1.0);
-            return vec4<f32>(tinted, 1.0);
-        }
-        let night_m = clamp(frame.headlight_params.y, 0.0, 1.0);
-        let day_scale_m = pow(clamp(1.0 - 0.84 * night_m, 0.12, 1.0), 2.2);
-        return finish_ldr_output(vec3<f32>(0.05, 0.06, 0.08) * day_scale_m, 1.0);
     }
 
     let n_len2 = dot(in.world_normal, in.world_normal);

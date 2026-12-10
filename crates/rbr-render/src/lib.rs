@@ -15,7 +15,6 @@ pub mod hud_countdown;
 pub mod hud_font;
 pub mod hud_icons;
 pub mod live_world;
-pub mod mirror;
 pub mod particle_atlas;
 pub mod post_process;
 pub mod rbrhud;
@@ -24,7 +23,6 @@ pub mod scene;
 pub mod stage_loader;
 mod sun_flares;
 pub mod triples;
-pub mod turntable;
 pub mod vr;
 pub mod windscreen;
 
@@ -55,23 +53,21 @@ pub use gauger_hud::{
     synthesize_gauger_test_input,
 };
 pub use hud::{
-    AttractModeOverlay, CameraEditorOverlay, CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM,
-    HUD_SCALE_MAX, HUD_SCALE_MIN, HUD_SCALE_STEP, HudBannerDisplay, HudBannerKind,
-    HudCustomization, HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity,
-    HudPacenoteDisplay, HudPracticeBadge, HudPreset, HudState, HudWarnings, LoadingOverlayState,
-    MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
-    MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels,
-    PaceNoteEditorModifier, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
-    PostStageResultsOverlay, REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill,
-    ReplayKeyframeMarker, ReplayMusicBannerOverlay, ReplayResetMarker, ReplayTheaterHit,
-    ReplayTheaterLabels, ReplayTheaterOverlay, SetupCheckRow, SetupCheckStatus, SetupHit,
-    SetupOverlayState, ShiftLedColor, StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY,
-    TelemetryGraphOverlay, TelemetryGraphSample, TurntableCardRects, UiLocaleLabels,
-    car_turntable_rects, format_digidash_trip_distances, format_off_track_cfh_prompt,
-    format_stage_remaining_label, menu_hit_test, ngp_shift_indicator_colors,
-    pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
-    replay_theater_scrub_fraction, sanitize_hud_scale, setup_hit_test, stage_minimap_rect,
-    telemetry_graph_rect,
+    AttractModeOverlay, CameraEditorOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM, HUD_SCALE_MAX,
+    HUD_SCALE_MIN, HUD_SCALE_STEP, HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode,
+    HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPracticeBadge,
+    HudPreset, HudState, HudWarnings, LoadingOverlayState, MenuCarItem, MenuDetailLine,
+    MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
+    MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels, PaceNoteEditorModifier,
+    PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay,
+    REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayKeyframeMarker,
+    ReplayMusicBannerOverlay, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    ReplayTheaterOverlay, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
+    ShiftLedColor, StageMinimapPreview, UiLocaleLabels, format_digidash_trip_distances,
+    format_off_track_cfh_prompt, format_stage_remaining_label, menu_hit_test,
+    ngp_shift_indicator_colors, pacenote_editor_hit_test, pause_menu_hit_test,
+    replay_theater_hit_test, replay_theater_scrub_fraction, sanitize_hud_scale, setup_hit_test,
+    stage_minimap_rect,
 };
 pub use hud_countdown::{
     COUNTDOWN_ATLAS_HEIGHT, COUNTDOWN_ATLAS_WIDTH, CountdownLayout, HudCountdownAtlas,
@@ -96,7 +92,6 @@ pub use live_world::{
     lookup_pacenote_3d_style, spawn_backdrop_scene_actors_with_cache, spawn_stage_start_marshals,
     spawn_stage_start_marshals_with_cache, spawn_stage_start_marshals_with_options,
 };
-pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
 pub use renderer::{
     CarShadowRingBuffer, DriverAnimInput, RenderQualityConfig, Renderer, RendererConfig,
@@ -114,7 +109,7 @@ pub use scene::{
     CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats,
     GRUNK_SLOT_BASE, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS,
     RenderLayer, RetailScatteringConstants, Rgba8MipLevel, SUSP_LINK_SLOT_BASE, SceneData,
-    ShadowMode, StageStartPose, StartClockDisplayState, StaticInstance, VehicleLightState,
+    StageStartPose, StartClockDisplayState, StaticInstance, VehicleLightState,
     WindscreenShaderParams, build_rgba8_mip_chain, compute_linkage_aim_basis,
     eval_articulated_link_local_matrix,
 };
@@ -126,7 +121,6 @@ pub use triples::{
     TriplesFramePlan, TriplesRenderState, TriplesScreenSlot, TriplesTuningOverlay,
     TriplesViewSlice, build_triples_frame_plan, compute_triples_screen_view_proj,
 };
-pub use turntable::{TurntableCarKey, TurntablePose};
 pub use vr::{
     DEFAULT_VR_FOV_DEG, DEFAULT_VR_IPD_M, DesktopMirrorCrop, HorizonLockFilter,
     SimulatedHeadTrackerVrBackend, VR_FAR_PLANE_M, VR_NEAR_PLANE_M, VrEyePose, VrEyeViewSlice,

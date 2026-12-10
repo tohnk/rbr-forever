@@ -74,11 +74,11 @@ use rbr_physics::{
     part_severity_bstrings_key, resolve_physics_for_car,
 };
 use rbr_render::{
-    CarTurntableOverlay, CockpitPartVisibility, CockpitVisibilityOverrides, HUD_SCALE_MAX,
-    HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind, HudCustomization, MenuCarItem, MenuDetailLine,
-    MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
-    MenuTone, PaceNoteEditorLabels, PostStageResultsOverlay, ReplayTheaterLabels,
-    StageMinimapPreview, StageWear, TurntableCarKey, TyreKind, UiLocaleLabels, menu_hit_test,
+    CockpitPartVisibility, CockpitVisibilityOverrides, HUD_SCALE_MAX, HUD_SCALE_MIN,
+    HudBannerDisplay, HudBannerKind, HudCustomization, MenuCarItem, MenuDetailLine, MenuFocusPane,
+    MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
+    PaceNoteEditorLabels, PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview,
+    StageWear, UiLocaleLabels, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -103,15 +103,12 @@ pub const CONTROL_ROW_HUD_SCALE: usize = 17;
 pub const CONTROL_ROW_HUD_TIMER: usize = 18;
 pub const CONTROL_ROW_HUD_PACENOTES: usize = 19;
 pub const CONTROL_ROW_HUD_DASH: usize = 20;
-pub const CONTROL_ROW_HUD_TELEMETRY: usize = 21;
-pub const CONTROL_ROW_HUD_STATUS: usize = 22;
-pub const CONTROL_ROW_HUD_MIRROR: usize = 23;
 /// Row index cycling RSF `Plugins/RBRHUD/Overlays/` preset packs (`F4` hotkey) inside `[5] CONTROLS`.
-pub const CONTROL_ROW_HUD_RBRHUD: usize = 24;
+pub const CONTROL_ROW_HUD_RBRHUD: usize = 21;
 /// Row index opening the interactive Game-Folder Setup / Asset Validation screen inside `[5] CONTROLS`.
-pub const CONTROL_ROW_GAME_ROOT: usize = 25;
+pub const CONTROL_ROW_GAME_ROOT: usize = 22;
 /// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
-pub const CONTROL_KEYBIND_ROW_START: usize = 26;
+pub const CONTROL_KEYBIND_ROW_START: usize = 23;
 /// Total interactive rows in `[5] CONTROLS` Page 0 (`GeneralAndKeys`).
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
@@ -1112,12 +1109,6 @@ pub struct LauncherMenu {
     /// Bounded 64-entry LRU cache of 2D stage minimap & elevation previews (caches misses too)
     /// so redraws and mouse hit-testing are O(1) `Arc::clone` with zero disk I/O.
     stage_preview_cache: RefCell<StagePreviewCache>,
-    /// Live 3D car turntable showroom state (synced from `ViewerApp`'s debounced async loader).
-    pub preview_headlights: bool,
-    pub hovered_car_preview: bool,
-    pub preview_loading: bool,
-    pub preview_has_model: bool,
-    pub preview_error: Option<String>,
     /// True when a live 3D retail `.arp` backdrop (`frontend`, `service`, `prize`) is loaded.
     pub backdrop_active: bool,
 }
@@ -1483,11 +1474,6 @@ impl LauncherMenu {
             pending_school_post_run_vo: None,
             pending_stop_school_vo: false,
             stage_preview_cache: RefCell::new(StagePreviewCache::default()),
-            preview_headlights: false,
-            hovered_car_preview: false,
-            preview_loading: false,
-            preview_has_model: false,
-            preview_error: None,
             backdrop_active: false,
         };
         menu.reload_setup_for_selected_car();
@@ -1654,11 +1640,6 @@ impl LauncherMenu {
             pending_school_post_run_vo: None,
             pending_stop_school_vo: false,
             stage_preview_cache: RefCell::new(StagePreviewCache::default()),
-            preview_headlights: false,
-            hovered_car_preview: false,
-            preview_loading: false,
-            preview_has_model: false,
-            preview_error: None,
             backdrop_active: false,
         }
     }
@@ -4186,10 +4167,6 @@ impl LauncherMenu {
                 self.ghost_enabled = !self.ghost_enabled;
                 MenuCommand::None
             }
-            KeyCode::KeyH => {
-                self.preview_headlights = !self.preview_headlights;
-                MenuCommand::None
-            }
             KeyCode::KeyT => {
                 self.countdown_enabled = !self.countdown_enabled;
                 MenuCommand::None
@@ -5214,9 +5191,6 @@ impl LauncherMenu {
                     self.setup_slot_label()
                 ));
             }
-            KeyCode::KeyH => {
-                self.preview_headlights = !self.preview_headlights;
-            }
             KeyCode::Enter => {
                 if can_resume {
                     self.open = false;
@@ -6221,18 +6195,6 @@ impl LauncherMenu {
                     }
                     CONTROL_ROW_HUD_DASH => {
                         self.hud_config.show_dash = !self.hud_config.show_dash;
-                        let _ = self.persist_controls_ini();
-                    }
-                    CONTROL_ROW_HUD_TELEMETRY => {
-                        self.hud_config.show_telemetry_graph = !self.hud_config.show_telemetry_graph;
-                        let _ = self.persist_controls_ini();
-                    }
-                    CONTROL_ROW_HUD_STATUS => {
-                        self.hud_config.show_status_bar = !self.hud_config.show_status_bar;
-                        let _ = self.persist_controls_ini();
-                    }
-                    CONTROL_ROW_HUD_MIRROR => {
-                        self.hud_config.show_virtual_mirror = !self.hud_config.show_virtual_mirror;
                         let _ = self.persist_controls_ini();
                     }
                     CONTROL_ROW_HUD_RBRHUD => {
@@ -7488,7 +7450,6 @@ impl LauncherMenu {
         };
 
         let stage_minimap = self.stage_minimap_for_active_tab();
-        let car_preview = self.car_preview_for_active_tab();
 
         MenuOverlayState {
             active_tab: self.active_tab,
@@ -7513,101 +7474,8 @@ impl LauncherMenu {
             hovered_row: self.hovered_row,
             panel,
             stage_minimap,
-            car_preview,
             has_3d_backdrop: self.backdrop_active,
         }
-    }
-
-    /// Resolves the desired `(TurntableCarKey, display_name)` for the active Launcher tab
-    /// (`SingleStage` or `Garage`), returning `None` on tabs without a 3D car showroom.
-    #[must_use]
-    pub fn desired_turntable_car(&self) -> Option<(TurntableCarKey, String)> {
-        if !matches!(self.active_tab, MenuTab::SingleStage | MenuTab::Garage) {
-            return None;
-        }
-        let car = self.current_car()?;
-        let surf_str = if self.setup_identity.is_some() {
-            self.setup_surface.as_str()
-        } else {
-            self.current_stage().map_or(self.setup_surface.as_str(), |s| {
-                self.catalog.stage_surface_hint(s, self.fidelity_mode)
-            })
-        };
-        let tyre = if surf_str.eq_ignore_ascii_case("tarmac") {
-            TyreKind::Tarmac
-        } else if surf_str.eq_ignore_ascii_case("snow") {
-            TyreKind::Snow
-        } else {
-            TyreKind::Gravel
-        };
-        Some((
-            TurntableCarKey {
-                sgc_path: car.sgc_rel_path.clone(),
-                tyre,
-            },
-            car.display_name.to_uppercase(),
-        ))
-    }
-
-    /// Computes live Garage suspension stance `(front_camber_rad, front_ride_delta_m, rear_ride_delta_m)`
-    /// for the 3D turntable showroom at zero reload cost.
-    #[must_use]
-    pub fn garage_turntable_stance(&self) -> (f32, f32, f32) {
-        let base_surface_offset = if self.setup_surface.eq_ignore_ascii_case("tarmac") {
-            -0.010
-        } else {
-            0.0
-        };
-        if self.active_tab != MenuTab::Garage {
-            return (0.0, base_surface_offset, base_surface_offset);
-        }
-        let s = &self.setup_doc;
-        let r = &self.setup_ranges;
-        let camber = s.corners[0].wheel_axis_inclination;
-        let spring_delta = |k: f32, lo: f32, hi: f32| -> f32 {
-            let span = (hi - lo).abs();
-            if !k.is_finite() || span < 1.0 {
-                0.0
-            } else {
-                let mid = 0.5 * (lo + hi);
-                ((k - mid) / span).clamp(-0.5, 0.5) * 0.026
-            }
-        };
-        let front_ride = (base_surface_offset
-            + (s.corners[0].strut_platform_height - 0.025).clamp(-0.02, 0.02)
-            + spring_delta(
-                s.corners[0].spring_stiffness,
-                r.corners[0].spring_stiffness.min,
-                r.corners[0].spring_stiffness.max,
-            ))
-        .clamp(-0.035, 0.035);
-        let rear_ride = (base_surface_offset
-            + (s.corners[2].strut_platform_height - 0.025).clamp(-0.02, 0.02)
-            + spring_delta(
-                s.corners[2].spring_stiffness,
-                r.corners[2].spring_stiffness.min,
-                r.corners[2].spring_stiffness.max,
-            ))
-        .clamp(-0.035, 0.035);
-        (camber, front_ride, rear_ride)
-    }
-
-    fn car_preview_for_active_tab(&self) -> Option<CarTurntableOverlay> {
-        let (key, car_name) = self.desired_turntable_car()?;
-        let tyre_label = match key.tyre {
-            TyreKind::Tarmac => self.tr_surface("TARMAC"),
-            TyreKind::Gravel => self.tr_surface("GRAVEL"),
-            TyreKind::Snow => self.tr_surface("SNOW"),
-        };
-        Some(CarTurntableOverlay {
-            car_name,
-            tyre_label,
-            headlights_on: self.preview_headlights,
-            loading: self.preview_loading,
-            has_model: self.preview_has_model,
-            error_text: self.preview_error.clone(),
-            hovered: self.hovered_car_preview,
-        })
     }
 
     fn catalog_stage_for_spec(&self, spec: &str) -> Option<&CatalogStage> {
@@ -7733,18 +7601,11 @@ impl LauncherMenu {
             MenuHit::StageRow(i) => (None, Some((MenuFocusPane::Stages, i))),
             MenuHit::CarRow(i) => (None, Some((MenuFocusPane::Cars, i))),
             MenuHit::PanelRow(i) => (None, Some((MenuFocusPane::Stages, i))),
-            MenuHit::PanelSubTab(_)
-            | MenuHit::CarPreview
-            | MenuHit::None
-            | MenuHit::FooterLaunch => (None, None),
+            MenuHit::PanelSubTab(_) | MenuHit::None | MenuHit::FooterLaunch => (None, None),
         };
-        let next_car_hover = hit == MenuHit::CarPreview;
-        let changed = self.hovered_tab != next_tab
-            || self.hovered_row != next_row
-            || self.hovered_car_preview != next_car_hover;
+        let changed = self.hovered_tab != next_tab || self.hovered_row != next_row;
         self.hovered_tab = next_tab;
         self.hovered_row = next_row;
-        self.hovered_car_preview = next_car_hover;
         changed
     }
 
@@ -8142,7 +8003,7 @@ impl LauncherMenu {
                 (cmd, true)
             }
             MenuHit::FooterLaunch => (self.handle_key(KeyCode::Enter, can_resume), true),
-            MenuHit::CarPreview | MenuHit::None => (MenuCommand::None, false),
+            MenuHit::None => (MenuCommand::None, false),
         }
     }
 
@@ -11190,40 +11051,6 @@ impl LauncherMenu {
                 checked: Some(self.hud_config.show_dash),
             },
             MenuPanelRow {
-                label: "HUD: TELEMETRY GRAPH [G]".to_string(),
-                value_text: if self.hud_config.show_telemetry_graph {
-                    "ON"
-                } else {
-                    "OFF"
-                }
-                .to_string(),
-                badge: None,
-                badge_tone: MenuTone::Accent,
-                bar_01: None,
-                checked: Some(self.hud_config.show_telemetry_graph),
-            },
-            MenuPanelRow {
-                label: "HUD: STATUS BAR".to_string(),
-                value_text: if self.hud_config.show_status_bar { "ON" } else { "OFF" }.to_string(),
-                badge: None,
-                badge_tone: MenuTone::Normal,
-                bar_01: None,
-                checked: Some(self.hud_config.show_status_bar),
-            },
-            MenuPanelRow {
-                label: "HUD: VIRTUAL MIRROR [I]".to_string(),
-                value_text: if self.hud_config.show_virtual_mirror {
-                    "ON"
-                } else {
-                    "OFF"
-                }
-                .to_string(),
-                badge: None,
-                badge_tone: MenuTone::Normal,
-                bar_01: None,
-                checked: Some(self.hud_config.show_virtual_mirror),
-            },
-            MenuPanelRow {
                 label: "HUD: RBRHUD OVERLAY [F4]".to_string(),
                 value_text: self.hud_config.rbrhud_overlay_pack.label().to_string(),
                 badge: Some("F4".to_string()),
@@ -11320,11 +11147,7 @@ impl LauncherMenu {
                         ""
                     }
                 ),
-                right: if self.hud_config.show_telemetry_graph {
-                    "TELEM ON".to_string()
-                } else {
-                    "TELEM OFF".to_string()
-                },
+                right: self.hud_config.rbrhud_overlay_pack.label().to_string(),
                 tone: if self.experimental_als_enthalpy {
                     MenuTone::Warning
                 } else {
@@ -16006,9 +15829,9 @@ mod stage_minimap_tests {
         } else {
             LauncherMenu::empty_unconfigured(tmp_saves.clone())
         };
-        // Layout invariants strictly preserved: 6 top tabs, 40 controls rows.
+        // Layout invariants strictly preserved: 6 top tabs, 37 controls rows.
         assert_eq!(MenuTab::ALL.len(), 6);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 40);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 37);
 
         // Rally -> Trophy Room sub-tab switch (`[Q]/[E]`) & 151-award cabinet.
         menu.active_tab = MenuTab::Rally;

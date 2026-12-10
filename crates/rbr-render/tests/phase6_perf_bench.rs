@@ -330,7 +330,6 @@ fn make_base_draw(
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -769,24 +768,14 @@ fn p6_perf_synthetic_instancing_sorting_hsr_and_reload_parity() {
         "expected >=4 culled instances (out-of-frustum + max_draw_dist), got {}",
         stats.instances_culled
     );
-    let shadow_inst_total: usize = stats.shadow_instanced_draws.iter().sum();
-    assert!(
-        shadow_inst_total >= 1,
-        "expected instanced shadow draws >= 1, got {:?}",
-        stats.shadow_instanced_draws
-    );
     assert!(
         stats.pipeline_switches <= 20,
         "pipeline_switches {} exceeded bound 20",
         stats.pipeline_switches
     );
-    let shadow_draws_total: usize = stats.shadow_cascade_draws.iter().sum();
-    assert!(shadow_draws_total > 0, "expected shadow draws > 0");
-    assert!(
-        stats.shadow_bind_group_switches < shadow_draws_total * 2,
-        "expected shadow_bind_group_switches ({}) < 2 * shadow_draws ({})",
-        stats.shadow_bind_group_switches,
-        shadow_draws_total * 2
+    assert_eq!(
+        stats.shadow_draws_submitted, 0,
+        "world-only instanced scene must emit 0 car-only shadow draws"
     );
 
     // 3. Zero-pipeline-rebuild & zero-stale-state `reload_scene` gate (incl. lazy game_root atlas).
@@ -1196,10 +1185,9 @@ fn p6_perf_shipped_bareyo_and_harwood_regression_gate() {
         bareyo_stats.instances_culled > 0,
         "Bareyo instances_culled must be > 0"
     );
-    let bareyo_shadow_inst: usize = bareyo_stats.shadow_instanced_draws.iter().sum();
     assert!(
-        bareyo_shadow_inst >= 1,
-        "Bareyo shadow_instanced_draws sum must be >= 1"
+        bareyo_stats.shadow_draws_submitted > 0,
+        "Bareyo car-only directional shadow pass must submit player car draws"
     );
     assert!(
         bareyo_stats.total_draws < 2_000,
@@ -1218,9 +1206,7 @@ fn p6_perf_shipped_bareyo_and_harwood_regression_gate() {
         "Bareyo pipeline_switches {} > 22",
         bareyo_stats.pipeline_switches
     );
-    let bareyo_total_sub = bareyo_stats.main_draws_submitted
-        + bareyo_stats.shadow_cascade_draws.iter().sum::<usize>()
-        + bareyo_stats.mirror_draws_submitted;
+    let bareyo_total_sub = bareyo_stats.main_draws_submitted + bareyo_stats.shadow_draws_submitted;
     assert!(
         bareyo_stats.bind_group_switches < bareyo_total_sub * 2,
         "Bareyo bind_group_switches ({}) >= 2 * submitted ({})",

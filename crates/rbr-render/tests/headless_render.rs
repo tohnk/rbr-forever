@@ -243,7 +243,6 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -257,7 +256,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         ..DrawSurface::default()
     });
 
-    // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
+    // Overhead car occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
     let (o_v, o_i) = push_cw_horizontal_quad(&mut scene, 3.0, 3.0, 5.5, [1.0, 1.0, 1.0, 1.0]);
     scene.draws.push(DrawSurface {
         layer: RenderLayer::Opaque,
@@ -285,12 +284,11 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         emissive_boost: 0.0,
         base_color: [0.2, 0.2, 0.2, 1.0],
         shininess: 8.0,
-        transform_slot: 0,
+        transform_slot: 1,
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
-        is_player_car: false,
+        is_player_car: true,
         start_clock_lamp: None,
         animated_char_idx: None,
         source_prop_id: None,
@@ -381,7 +379,6 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             light_switch: None,
             detachable_panel: None,
             crew_role: None,
-            is_rearview_mirror: false,
             is_player_car: false,
             start_clock_lamp: None,
             animated_char_idx: None,
@@ -516,7 +513,6 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -909,108 +905,51 @@ fn push_cw_quad_at(
 }
 
 #[test]
-fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
+fn car_directional_shadow_casts_near_shadow_and_leaves_world_uncast() {
     let mut scene = SceneData::new();
     scene.atmosphere.sun_to_dir = Vec3::new(0.0, 0.99, 0.12).normalize();
     scene.atmosphere.fog_start = 800.0;
     scene.atmosphere.fog_end = 4000.0;
 
-    // Long flat ground strip from z = -10 to z = 240 m.
-    let (g_v, g_i) = push_cw_quad_at(&mut scene, 0.0, 0.0, 115.0, 25.0, 125.0);
+    // Long flat ground strip from z = -10 to z = 120 m.
+    let (g_v, g_i) = push_cw_quad_at(&mut scene, 0.0, 0.0, 55.0, 25.0, 65.0);
     scene.draws.push(DrawSurface {
         layer: RenderLayer::Opaque,
         lod: LodClass::Always,
-        bounds_center: Vec3::new(0.0, 0.0, 115.0),
-        bounds_min: Vec3::splat(f32::INFINITY),
-        bounds_max: Vec3::splat(f32::NEG_INFINITY),
-        min_draw_dist: 0.0,
-        max_draw_dist: 0.0,
+        bounds_center: Vec3::new(0.0, 0.0, 55.0),
         vertex_offset: g_v,
         first_index: g_i,
         index_count: 6,
         tex0: 0,
-        tex1: None,
-        tex2: None,
-        tex3: None,
-        has_second_tex: false,
-        vert_lerp_blend: false,
-        btb_shader_mode: BtbShaderMode::Standard,
         specular_color: [0.2, 0.2, 0.2],
-        alpha_cutout: false,
         alpha_ref: 0.5,
-        lit: false,
-        is_sky: false,
-        emissive_boost: 0.0,
         base_color: [0.85, 0.85, 0.85, 1.0],
         shininess: 8.0,
-        transform_slot: 0,
-        light_switch: None,
-        detachable_panel: None,
-        crew_role: None,
-        is_rearview_mirror: false,
-        is_player_car: false,
-        start_clock_lamp: None,
-        animated_char_idx: None,
-        source_prop_id: None,
-        car_wear_flags: 0,
-        car_view_scope: rbr_render::CarViewScope::Both,
-        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
-        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
-        lamp_role: None,
-        car_plastic_opacity: false,
         ..DrawSurface::default()
     });
 
-    // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
-    // mid (68 m, cascade 1), and far (175 m, cascade 2) distances!
-    for (cz, half_w, y) in [(8.0, 4.0, 14.0), (68.0, 8.0, 28.0), (175.0, 14.0, 52.0)] {
+    // Near player-car occluder (`is_player_car: true`, z = 8 m) MUST cast a directional shadow;
+    // static world occluder (`is_player_car: false`, z = 20 m) MUST NOT double-shadow baked stages.
+    for (cz, half_w, y, is_player_car) in [(8.0, 4.0, 14.0, true), (20.0, 4.0, 14.0, false)] {
         let (ov, oi) = push_cw_quad_at(&mut scene, 0.0, y, cz, half_w, half_w);
         scene.draws.push(DrawSurface {
             layer: RenderLayer::Opaque,
             lod: LodClass::Always,
             bounds_center: Vec3::new(0.0, y, cz),
-            bounds_min: Vec3::splat(f32::INFINITY),
-            bounds_max: Vec3::splat(f32::NEG_INFINITY),
-            min_draw_dist: 0.0,
-        max_draw_dist: 0.0,
             vertex_offset: ov,
             first_index: oi,
             index_count: 6,
             tex0: 0,
-            tex1: None,
-            tex2: None,
-            tex3: None,
-            has_second_tex: false,
-            vert_lerp_blend: false,
-            btb_shader_mode: BtbShaderMode::Standard,
             specular_color: [0.2, 0.2, 0.2],
-            alpha_cutout: false,
             alpha_ref: 0.5,
-            lit: false,
-            is_sky: false,
-            emissive_boost: 0.0,
             base_color: [0.5, 0.5, 0.5, 1.0],
             shininess: 8.0,
-            transform_slot: 0,
-            light_switch: None,
-            detachable_panel: None,
-            crew_role: None,
-            is_rearview_mirror: false,
-            is_player_car: false,
-            start_clock_lamp: None,
-            animated_char_idx: None,
-            source_prop_id: None,
-            car_wear_flags: 0,
-        car_view_scope: rbr_render::CarViewScope::Both,
-        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
-        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
-        lamp_role: None,
-        car_plastic_opacity: false,
-        ..DrawSurface::default()
+            is_player_car,
+            ..DrawSurface::default()
         });
     }
 
-    let mut renderer = Renderer::new_headless(&scene).expect("init CSM test renderer");
+    let mut renderer = Renderer::new_headless(&scene).expect("init car shadow test renderer");
     let cam = Camera::look_at(Vec3::new(0.0, 11.0, -12.0), Vec3::new(0.0, 0.0, 36.0), 68.0);
     let w = 320u32;
     let h = 240u32;
@@ -1018,41 +957,42 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
     renderer.set_shadows_enabled(false);
     let unshadowed = renderer.render_to_rgba8(w, h, &cam).expect("render unshadowed");
     renderer.set_shadows_enabled(true);
-    let shadowed = renderer.render_to_rgba8(w, h, &cam).expect("render 3-cascade CSM");
+    let shadowed = renderer.render_to_rgba8(w, h, &cam).expect("render car directional shadow");
     let stats = renderer.last_frame_stats();
 
     let vp = cam.view_projection(w as f32 / h as f32);
-    for (label, z_ground) in [("cascade0_near", 6.5), ("cascade1_mid", 64.5), ("cascade2_far", 168.5)] {
+    let sample_at = |buf: &[u8], z_ground: f32| -> f32 {
         let ndc = vp.project_point3(Vec3::new(0.0, 0.0, z_ground));
-        assert!(ndc.x.abs() < 0.9 && ndc.y.abs() < 0.9, "{label} projected outside view: {ndc}");
+        assert!(ndc.x.abs() < 0.9 && ndc.y.abs() < 0.9, "projected outside view: {ndc}");
         let px = (((ndc.x * 0.5 + 0.5) * w as f32) as u32).clamp(2, w - 3);
         let py = (((0.5 - ndc.y * 0.5) * h as f32) as u32).clamp(2, h - 3);
-        let sample_luma = |buf: &[u8]| -> f32 {
-            let mut sum = 0.0;
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let i = (((py as i32 + dy) as u32 * w + (px as i32 + dx) as u32) * 4) as usize;
-                    sum += 0.299 * f32::from(buf[i])
-                        + 0.587 * f32::from(buf[i + 1])
-                        + 0.114 * f32::from(buf[i + 2]);
-                }
+        let mut sum = 0.0;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let i = (((py as i32 + dy) as u32 * w + (px as i32 + dx) as u32) * 4) as usize;
+                sum += 0.299 * f32::from(buf[i])
+                    + 0.587 * f32::from(buf[i + 1])
+                    + 0.114 * f32::from(buf[i + 2]);
             }
-            sum / 9.0
-        };
-        let l_off = sample_luma(&unshadowed);
-        let l_on = sample_luma(&shadowed);
-        assert!(
-            l_on + 12.0 < l_off,
-            "{label} (z={z_ground}m, px=({px},{py})) should darken under CSM shadow: off={l_off:.1}, on={l_on:.1}"
-        );
-    }
-    assert!(stats.shadow_cascade_draws[0] >= 2);
-    assert!(stats.shadow_cascade_draws[1] >= 2);
-    assert!(stats.shadow_cascade_draws[2] >= 2);
-    eprintln!(
-        "  [P3P5 CSM]: all 3 cascades verified (draws={:?}, shadow_culled={})",
-        stats.shadow_cascade_draws, stats.shadow_draws_culled
+        }
+        sum / 9.0
+    };
+
+    let l_car_off = sample_at(&unshadowed, 6.5);
+    let l_car_on = sample_at(&shadowed, 6.5);
+    assert!(
+        l_car_on + 12.0 < l_car_off,
+        "player car occluder (z=6.5m) should darken ground under car shadow: off={l_car_off:.1}, on={l_car_on:.1}"
     );
+
+    let l_world_off = sample_at(&unshadowed, 18.5);
+    let l_world_on = sample_at(&shadowed, 18.5);
+    assert!(
+        (l_world_off - l_world_on).abs() < 2.0,
+        "static world occluder (z=18.5m) must NOT cast dynamic shadow: off={l_world_off:.1}, on={l_world_on:.1}"
+    );
+
+    assert_eq!(stats.shadow_draws_submitted, 1, "only player car draw casts directional shadow");
 }
 
 #[test]
@@ -1142,7 +1082,7 @@ fn heavy_btb_frustum_and_lod_culling_reduces_draws_with_zero_visual_loss() {
     let _ = rbr_render::save_png(out_dir.join("p3p5_lochard_csm_overview.png"), 640, 360, &rgba_loch);
 
     eprintln!(
-        "  [P3P5 Bareyo]: draws {}/{} ({:.1}% culled: {} frustum, {} lod) | tris {} -> {} | shadow_cascades={:?} | diff_px={} ({:.3}%)",
+        "  [P3P5 Bareyo]: draws {}/{} ({:.1}% culled: {} frustum, {} lod) | tris {} -> {} | car_shadow_draws={} | diff_px={} ({:.3}%)",
         stats_culled.main_draws_submitted,
         stats_culled.total_draws,
         culled_pct,
@@ -1150,17 +1090,17 @@ fn heavy_btb_frustum_and_lod_culling_reduces_draws_with_zero_visual_loss() {
         stats_culled.main_draws_culled_lod,
         stats_unc.main_tris_submitted,
         stats_culled.main_tris_submitted,
-        stats_culled.shadow_cascade_draws,
+        stats_culled.shadow_draws_submitted,
         diff_px,
         diff_pct,
     );
     eprintln!(
-        "  [P3P5 Loch Ard]: draws {}/{} (frustum={}, lod={}) | shadow_cascades={:?}",
+        "  [P3P5 Loch Ard]: draws {}/{} (frustum={}, lod={}) | car_shadow_draws={}",
         loch_stats.main_draws_submitted,
         loch_stats.total_draws,
         loch_stats.main_draws_culled_frustum,
         loch_stats.main_draws_culled_lod,
-        loch_stats.shadow_cascade_draws,
+        loch_stats.shadow_draws_submitted,
     );
 }
 
@@ -1517,7 +1457,6 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         46.0,
     );
     renderer.set_hud(None);
-    renderer.set_rearview_mirror(false, false);
     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(5.0, false));
     let clock_red = renderer
         .render_to_rgba8(w, h, &clock_cam)
@@ -1535,7 +1474,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         "3D START_CLOCK digits & red/green launch light must visibly change on GO! (diff={clock_diff_px}px)"
     );
 
-    // 2. Driver-Eye Cockpit Camera: Authentic WRC Digidash + Virtual Rearview Mirror RTT + Driver Hide
+    // 2. Driver-Eye Cockpit Camera: Authentic WRC Digidash + Minidash + Driver Hide
     let digi = Arc::new(load_digidash_layout(&root, 1280));
     let mini = Arc::new(load_minidash_layout(&root, 1280));
     let shift = Vec3::Y * scene.car_ground_offset_y;
@@ -1549,7 +1488,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         Camera::look_at(pos + Vec3::Y * 1.12, pos + fwd * 25.0 + Vec3::Y * 0.9, 72.0)
     };
 
-    let make_hud = |mode: HudDashMode, mirror_on: bool| HudState {
+    let make_hud = |mode: HudDashMode| HudState {
         stage_name: "KAIHUAVAARA".to_string(),
         surface_name: "SNOW".to_string(),
         race_time_text: "00:14.82".to_string(),
@@ -1584,7 +1523,6 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
             oil_pressure: rbr_render::HudLampState::Critical,
             ..HudWarnings::default()
         },
-        virtual_mirror_active: mirror_on,
         digidash_layout: Some(Arc::clone(&digi)),
         minidash_layout: Some(Arc::clone(&mini)),
         mechanical_alert: None,
@@ -1606,56 +1544,29 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     };
 
     renderer.set_hide_driver_in_cockpit(true);
-    renderer.set_rearview_mirror(true, true);
-    renderer.set_hud(Some(make_hud(HudDashMode::Digidash, true)));
-    let cockpit_digi_mirror = renderer
+    renderer.set_hud(Some(make_hud(HudDashMode::Digidash)));
+    let cockpit_digi = renderer
         .render_to_rgba8(w, h, &cockpit_cam)
-        .expect("render cockpit digidash + mirror");
-    let _ = rbr_render::save_png(
-        out_dir.join("p4p2_cockpit_digidash_mirror.png"),
-        w,
-        h,
-        &cockpit_digi_mirror,
-    );
+        .expect("render cockpit digidash");
+    let _ = rbr_render::save_png(out_dir.join("p4p2_cockpit_digidash.png"), w, h, &cockpit_digi);
 
-    // Verify rearview mirror RTT region is non-uniform (real sky + stage geometry, not flat blank!)
-    let mut mirror_min_luma = 255.0f32;
-    let mut mirror_max_luma = 0.0f32;
-    for py in (h * 4 / 100)..(h * 13 / 100) {
-        for px in (w * 36 / 100)..(w * 64 / 100) {
-            let idx = ((py * w + px) * 4) as usize;
-            let l = 0.299 * f32::from(cockpit_digi_mirror[idx])
-                + 0.587 * f32::from(cockpit_digi_mirror[idx + 1])
-                + 0.114 * f32::from(cockpit_digi_mirror[idx + 2]);
-            mirror_min_luma = mirror_min_luma.min(l);
-            mirror_max_luma = mirror_max_luma.max(l);
-        }
-    }
-    assert!(
-        mirror_max_luma - mirror_min_luma > 35.0,
-        "rearview mirror RTT must display real contrast from rear stage (min={mirror_min_luma:.1}, max={mirror_max_luma:.1})"
-    );
-
-    renderer.set_rearview_mirror(false, false);
-    renderer.set_hud(Some(make_hud(HudDashMode::Minidash, false)));
+    renderer.set_hud(Some(make_hud(HudDashMode::Minidash)));
     let cockpit_mini = renderer
         .render_to_rgba8(w, h, &cockpit_cam)
         .expect("render cockpit minidash");
     let _ = rbr_render::save_png(out_dir.join("p4p2_cockpit_minidash.png"), w, h, &cockpit_mini);
-    let mode_diff_px = count_diff_pixels(&cockpit_digi_mirror, &cockpit_mini, 14);
+    let mode_diff_px = count_diff_pixels(&cockpit_digi, &cockpit_mini, 14);
     assert!(
-        mode_diff_px > 25_000,
-        "switching Digidash+Mirror -> Minidash without mirror must visibly change frame (diff={mode_diff_px}px)"
+        mode_diff_px > 5_000,
+        "switching Digidash -> Minidash must visibly change frame (diff={mode_diff_px}px)"
     );
 
     // 3. Exterior 3/4 View showing Interior Driver & Co-Driver Crew + Start Clock + Trackside Marshals
     renderer.set_hide_driver_in_cockpit(false);
-    renderer.set_rearview_mirror(false, false);
     renderer.set_hud(None);
     let car_pos = scene.start_pose.position;
     let car_fwd = Vec3::new(scene.start_pose.forward.x, 0.0, scene.start_pose.forward.z)
@@ -1694,65 +1605,8 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
     );
 
     eprintln!(
-        "  [P4P2 GPU]: start_clock_diff={clock_diff_px}px (shipped_dds=true) | mirror_contrast={:.1} | digi_vs_mini_diff={mode_diff_px}px | crew=2 (anim_diff={crew_anim_diff}px) | trackside_spawned={trackside_spawned} triggered={}",
-        mirror_max_luma - mirror_min_luma,
+        "  [P4P2 GPU]: start_clock_diff={clock_diff_px}px (shipped_dds=true) | digi_vs_mini_diff={mode_diff_px}px | crew=2 (anim_diff={crew_anim_diff}px) | trackside_spawned={trackside_spawned} triggered={}",
         renderer.triggered_character_count(),
-    );
-}
-
-#[test]
-fn physical_cockpit_mirror_stays_live_when_virtual_overlay_disabled() {
-    let Some(root) = game_root() else {
-        return;
-    };
-    let mut scene = load_stage(&root, &StageLoadOptions::new("Maps/track-10_O"))
-        .expect("load track-10_O");
-    let mut car_opts = CarLoadOptions::new("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc");
-    car_opts.dynamic_car = true;
-    load_car_into_scene(&root, &car_opts, &mut scene).expect("load 124_Abarth_RGT");
-
-    let mirror_local = scene
-        .car_crew_anchors
-        .interior_mirror_pos
-        .expect("124_Abarth_RGT must expose physical i_mirror_intglass anchor");
-
-    let mut renderer = Renderer::new_headless(&scene).expect("init mirror test renderer");
-    let body_mat = scene.car_initial_body_matrix;
-    renderer.set_vehicle_pose(body_mat, [0.0; 4], [0.0; 4], [0.0; 4]);
-    renderer.set_hide_driver_in_cockpit(true);
-    renderer.set_hud(None);
-
-    // Aim cockpit camera directly at the physical 3D rearview mirror on the upper windshield.
-    let mirror_world = body_mat.transform_point3(mirror_local);
-    let eye_world = body_mat.transform_point3(mirror_local + Vec3::new(0.22, -0.10, 0.55));
-    let cam = Camera::look_at(eye_world, mirror_world, 52.0);
-    let (w, h) = (640u32, 360u32);
-
-    renderer.set_rearview_mirror(true, true);
-    let both_on = renderer
-        .render_to_rgba8(w, h, &cam)
-        .expect("render both virtual and physical mirror");
-
-    renderer.set_rearview_mirror(true, false);
-    let physical_only = renderer
-        .render_to_rgba8(w, h, &cam)
-        .expect("render physical 3D mirror with virtual overlay hidden");
-
-    renderer.set_rearview_mirror(false, false);
-    let both_off = renderer
-        .render_to_rgba8(w, h, &cam)
-        .expect("render mirrors off");
-
-    let virtual_overlay_diff = count_diff_pixels(&both_on, &physical_only, 12);
-    let physical_mirror_diff = count_diff_pixels(&physical_only, &both_off, 12);
-    // At 640x360 (`hud_ui_scale = 0.50`), the top-center virtual mirror bezel is ~145x46 (~6,670 px).
-    assert!(
-        virtual_overlay_diff > 4_000,
-        "disabling virtual overlay must hide top-center HUD mirror (diff={virtual_overlay_diff}px)"
-    );
-    assert!(
-        physical_mirror_diff > 200,
-        "physical 3D i_mirror_intglass must keep live reflection when virtual overlay is disabled (diff={physical_mirror_diff}px)"
     );
 }
 
@@ -1800,7 +1654,6 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         hovered_row: Some((MenuFocusPane::Stages, 1)),
         panel: None,
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     };
     // Tab 5 (`Controls`, index 4 of 6) sits around x = 860, y = 85 in 1280x720.
@@ -1850,7 +1703,6 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         audio_label: "LIVE".to_string(),
         dash_mode: HudDashMode::Digidash,
         warnings: HudWarnings::default(),
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: None,
@@ -1864,7 +1716,6 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     };
 
@@ -1988,7 +1839,6 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
             footer_actions: "[ENTER] LAUNCH STAGE   [TAB] RESUME   [ESC] CLOSE".to_string(),
         }),
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     };
 
@@ -2023,7 +1873,6 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         audio_label: "FMOD".to_string(),
         dash_mode: HudDashMode::Digidash,
         warnings: HudWarnings::default(),
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: Some("PUNCTURE [LF] - STOP & CHANGE TYRE".to_string()),
@@ -2047,7 +1896,6 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
         pause_menu: None,
         stage_results: Some(PostStageResultsOverlay {
@@ -2218,28 +2066,17 @@ fn batch2_rh5_clear_effects_resets_triggered_characters_and_break_skid_anchors_s
 }
 
 #[test]
-fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_dynamic_quads() {
+fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quads() {
     use std::sync::Arc;
 
     use rbr_formats::digidash::MinidashLayout;
     use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
     use rbr_render::{
         HudDashMode, HudState, HudWarnings, MenuDetailLine, MenuFocusPane, MenuOverlayState,
-        MenuPanelRow, MenuPanelView, MenuTab, MenuTone, VehicleLightState, compute_rearview_camera,
+        MenuPanelRow, MenuPanelView, MenuTab, MenuTone, VehicleLightState,
     };
 
-    // 1. Rearview mirror camera preserves chassis roll (`car_up`).
-    let rolled_body = glam::Mat4::from_rotation_z(35.0f32.to_radians());
-    let mirror_cam = compute_rearview_camera(rolled_body, None);
-    let expected_up = rolled_body.transform_vector3(Vec3::Y).normalize();
-    assert!(
-        mirror_cam.up_vector().dot(expected_up) > 0.99,
-        "compute_rearview_camera must align up_vector with rolled car body: got {:?}, expected {:?}",
-        mirror_cam.up_vector(),
-        expected_up
-    );
-
-    // 2. Headlight flares attenuate and extinguish cleanly per side under `set_headlight_damage`.
+    // 1. Headlight flares attenuate and extinguish cleanly per side under `set_headlight_damage`.
     let mut scene = SceneData::new();
     scene.car_light_flares = vec![
         CarLightFlareDef {
@@ -2332,7 +2169,6 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         audio_label: "FMOD".to_string(),
         dash_mode: HudDashMode::Minidash,
         warnings: HudWarnings::default(),
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: Some(Arc::new(MinidashLayout::default_1280())),
         mechanical_alert: Some("RADIATOR LEAK".to_string()),
@@ -2346,7 +2182,6 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     };
 
@@ -2366,7 +2201,6 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         hovered_row: None,
         panel: None,
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     };
 
@@ -2437,7 +2271,6 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
             footer_actions: "[ENTER] CONFIRM   [ESC] BACK".to_string(),
         }),
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     };
 
@@ -2496,11 +2329,9 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         hovered_row: None,
         panel: None,
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     };
     renderer.set_hud(None);
-    renderer.set_rearview_mirror(false, false);
     renderer.set_menu(Some(clean_menu.clone()));
     let frame_menu_only = renderer
         .render_to_rgba8(1280, 720, &front_cam)
@@ -2541,7 +2372,6 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         audio_label: "FMOD".to_string(),
         dash_mode: HudDashMode::Digidash,
         warnings: HudWarnings::default(),
-        virtual_mirror_active: true,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: Some("PUNCTURE".to_string()),
@@ -2553,7 +2383,6 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
         pause_menu: Some(PauseMenuOverlay {
             stage_name: "HARWOOD".to_string(),
@@ -2579,15 +2408,14 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         }),
     };
     renderer.set_hud(Some(noisy_hud));
-    renderer.set_rearview_mirror(true, true);
     renderer.set_menu(Some(clean_menu));
     let frame_menu_suppressed = renderer
         .render_to_rgba8(1280, 720, &front_cam)
-        .expect("render menu with pause/results/mirror suppressed");
+        .expect("render menu with pause/results suppressed");
     assert_eq!(
         count_diff_pixels(&frame_menu_only, &frame_menu_suppressed, 0),
         0,
-        "menu.is_some() must suppress pause_menu, stage_results, and virtual_mirror pixel-for-pixel"
+        "menu.is_some() must suppress pause_menu and stage_results pixel-for-pixel"
     );
 }
 
@@ -2672,7 +2500,6 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -2772,7 +2599,6 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         audio_label: "OFF".to_string(),
         dash_mode: HudDashMode::Digidash,
         warnings: HudWarnings::default(),
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: None,
@@ -2786,7 +2612,6 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     };
     renderer.set_hud(Some(clean_hud.clone()));
@@ -3048,7 +2873,6 @@ fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: true,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -3124,7 +2948,6 @@ fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
         audio_label: "OFF".to_string(),
         dash_mode: HudDashMode::Off,
         warnings: HudWarnings::default(),
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: None,
@@ -3144,7 +2967,6 @@ fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: rem,
     };
 
@@ -3308,7 +3130,6 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
             light_switch: None,
             detachable_panel: None,
             crew_role: None,
-            is_rearview_mirror: false,
             is_player_car: false,
             start_clock_lamp: None,
             animated_char_idx: None,
@@ -3364,7 +3185,6 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: None,
-                is_rearview_mirror: false,
                 is_player_car: true,
                 start_clock_lamp: None,
                 animated_char_idx: None,
@@ -3475,7 +3295,6 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -3523,7 +3342,6 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -3788,7 +3606,6 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: true,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -4069,7 +3886,6 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         audio_label: "FMOD".to_string(),
         dash_mode: rbr_render::HudDashMode::Digidash,
         warnings: rbr_render::HudWarnings::default(),
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: None,
@@ -4083,7 +3899,6 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: hud_cfg,
-        telemetry_graph: None,
         countdown_overlay: None,
     };
     r_ov.set_hud(Some(hud_partial));
@@ -4652,7 +4467,6 @@ fn retail_rbrhud_windscreen_opacity_car_classes_beckmann_and_water_reflections_g
 fn retail_car_drop_shadow_classic_shadow_mode_sun_flares_and_water_splash_sheets_gpu() {
     use glam::Mat4;
     use rbr_formats::ini::{TrackWeatherPreset, WeatherPresetKind};
-    use rbr_render::ShadowMode;
 
     let Some(root) = game_root() else {
         return;
@@ -4760,8 +4574,8 @@ fn retail_car_drop_shadow_classic_shadow_mode_sun_flares_and_water_splash_sheets
     assert!(!r_ds.car_drop_shadow_active());
     assert_eq!(count_diff_pixels(&img_zero_deep, &img_airborne, 2), 0);
 
-    // 2. `ShadowMode::RetailClassic` skips cascades 1 & 2 (car-only cascade 0) and skips ALL
-    //    shadow cascades (`[0, 0, 0]`) when `Car_Shadow_Alpha == 0.0` (overcast).
+    // 2. Retail car-only directional shadow casts on sunny stages and emits 0 shadow draws
+    //    when `Car_Shadow_Alpha == 0.0` (overcast).
     if root.join("Maps/track-41_M.lbs").is_file() && root.join("Cars/xsara/xsara.sgc").is_file() {
         let mut st = load_stage(&root, &StageLoadOptions::new("Maps/track-41_M"))
             .expect("load track-41_M");
@@ -4769,7 +4583,6 @@ fn retail_car_drop_shadow_classic_shadow_mode_sun_flares_and_water_splash_sheets
         co.dynamic_car = true;
         load_car_into_scene(&root, &co, &mut st).expect("load xsara");
         let mut r_cls = Renderer::new_headless(&st).expect("classic renderer");
-        assert_eq!(r_cls.shadow_mode(), ShadowMode::RetailClassic);
         let cam_st = Camera::look_at(
             st.start_pose.position - st.start_pose.forward * 6.0 + Vec3::Y * 2.5,
             st.start_pose.position + Vec3::Y * 0.8,
@@ -4779,19 +4592,19 @@ fn retail_car_drop_shadow_classic_shadow_mode_sun_flares_and_water_splash_sheets
         p_sun.car_shadow_alpha = 0.30;
         r_cls.set_weather_preset(&p_sun);
         let _ = r_cls.render_to_rgba8(64, 64, &cam_st).expect("sunny classic");
-        let sunny_draws = r_cls.last_frame_stats().shadow_cascade_draws;
+        let sunny_draws = r_cls.last_frame_stats().shadow_draws_submitted;
         assert!(
-            sunny_draws[0] > 0 && sunny_draws[1] == 0 && sunny_draws[2] == 0,
-            "RetailClassic sunny must cast car-only cascade 0 (draws={sunny_draws:?})"
+            sunny_draws > 0,
+            "Retail sunny stage must cast car-only directional shadow (draws={sunny_draws})"
         );
         let mut p_ov = TrackWeatherPreset::default_for(WeatherPresetKind::Overcast, 0.0);
         p_ov.car_shadow_alpha = 0.0;
         r_cls.set_weather_preset(&p_ov);
         let _ = r_cls.render_to_rgba8(64, 64, &cam_st).expect("overcast classic");
         assert_eq!(
-            r_cls.last_frame_stats().shadow_cascade_draws,
-            [0, 0, 0],
-            "RetailClassic with Car_Shadow_Alpha=0.0 must emit 0 shadow cascade draws"
+            r_cls.last_frame_stats().shadow_draws_submitted,
+            0,
+            "Overcast stage with Car_Shadow_Alpha=0.0 must emit 0 shadow draws"
         );
     }
 
@@ -6083,4 +5896,196 @@ fn stage1d_b4_pacenote_3d_billboards_overlays_and_articulated_wheel_linkages_gpu
         (moved_link - rest_link_mat).to_cols_array().iter().map(|v| v.abs()).sum::<f32>() > 0.02,
         "e_wheelhang_lf must articulate under jounce/steer"
     );
+}
+
+#[test]
+fn sescenes_3d_backdrop_spawns_actors_and_renders_all_three_scenes() {
+    use rbr_render::{MenuFocusPane, MenuOverlayState, MenuTab};
+
+    let Some(root) = game_root() else {
+        return;
+    };
+    let maps = root.join("Maps");
+    let sescenes = root.join("sescenes");
+    if !(maps.join("track-4_M.lbs").is_file()
+        && maps.join("track-69_M.lbs").is_file()
+        && maps.join("track-68_M.lbs").is_file()
+        && sescenes.join("frontend.arp").is_file()
+        && sescenes.join("service.arp").is_file()
+        && sescenes.join("prize.arp").is_file())
+    {
+        return;
+    }
+
+    let car_sgc = ["Cars/XSARA/XSARA.sgc", "Cars/xsara/xsara.sgc"]
+        .into_iter()
+        .find(|rel| root.join(rel).is_file())
+        .map(str::to_string);
+    let Some(car_sgc) = car_sgc else {
+        return;
+    };
+
+    let (w, h) = (1280u32, 720u32);
+    let mut renderer = Renderer::new_headless(&SceneData::new()).expect("headless renderer");
+    let initial_pipelines = renderer.pipelines_compiled();
+
+    let cases = [
+        (
+            "frontend",
+            "Maps/track-4_M",
+            "Maps/track-4_M.dls",
+            "sescenes/frontend.arp",
+            "MainMenu",
+            "main_menu",
+        ),
+        (
+            "service",
+            "Maps/track-69_M",
+            "Maps/track-69_M.dls",
+            "sescenes/service.arp",
+            "Driveline",
+            "service_main",
+        ),
+        (
+            "prize",
+            "Maps/track-68_M",
+            "Maps/track-68_M.dls",
+            "sescenes/prize.arp",
+            "Driveline",
+            "first",
+        ),
+    ];
+
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    for (tag, stage_stem, dls_rel, arp_rel, dls_set, dls_event) in cases {
+        let mut sopts = StageLoadOptions::new(stage_stem);
+        sopts.backdrop_scene = true;
+        let mut scene = load_stage(&root, &sopts)
+            .unwrap_or_else(|e| panic!("load backdrop {stage_stem}: {e}"));
+
+        assert!(
+            !scene.animated_characters.is_empty(),
+            "{tag}: expected retail LBS backdrop actors"
+        );
+        assert!(
+            !scene.animated_characters.iter().any(|c| matches!(
+                c.behavior,
+                rbr_render::scene::CharacterBehaviorKind::RescueHelicopter
+                    | rbr_render::scene::CharacterBehaviorKind::CarFlipSpectator { .. }
+            )),
+            "{tag}: backdrop scene must exclude RescueHelicopter and CarFlipSpectator"
+        );
+
+        let mut copts = CarLoadOptions::new(car_sgc.clone());
+        copts.dynamic_car = true;
+        copts.preview_only = true;
+        copts.enable_rbrhud_gauges = false;
+        copts.tyre = TyreKind::Tarmac;
+        load_car_into_scene(&root, &copts, &mut scene)
+            .unwrap_or_else(|e| panic!("load backdrop car {tag}: {e}"));
+
+        let arp = rbr_formats::arp::ArpFile::parse(
+            &std::fs::read(root.join(arp_rel)).expect("read arp"),
+        )
+        .expect("parse arp");
+        let pose = arp.sample_pose_at(0.5, true).expect("sample arp pose");
+        let col_floor_z = rbr_render::sample_backdrop_col_floor_z(
+            &root,
+            stage_stem,
+            pose.position_phys[0],
+            pose.position_phys[1],
+            pose.position_phys[2] + 0.5,
+        );
+        assert!(
+            col_floor_z.is_some(),
+            "{tag}: expected valid .col surface beneath backdrop car"
+        );
+        let (body_mat, ground_y) =
+            rbr_render::arp_pose_to_backdrop_body_matrix(&pose, col_floor_z);
+
+        let dls = rbr_formats::dls::DlsFile::parse(
+            &std::fs::read(root.join(dls_rel)).expect("read dls"),
+        )
+        .expect("parse dls");
+        let mut cam_player =
+            rbr_formats::dls::DlsCameraTimelinePlayer::from_dls(&dls, dls_set, dls_event)
+                .unwrap_or_else(|| panic!("{tag}: missing DLS event {dls_set}/{dls_event}"));
+        cam_player.advance(3.0);
+        let dls_pose = cam_player
+            .evaluate(&dls, Some(pose.position_phys))
+            .expect("eval DLS camera pose");
+
+        renderer.reload_scene_keep_overlays(&scene);
+        assert_eq!(
+            renderer.pipelines_compiled(),
+            initial_pipelines,
+            "{tag}: reload_scene_keep_overlays must compile 0 new pipelines"
+        );
+        renderer.set_vehicle_pose(body_mat, pose.wheel_steer, pose.wheel_spin, pose.wheel_jounce);
+        renderer.update_car_drop_shadow_ground(|_x, _z, _fallback| ground_y);
+        renderer.update_animated_characters(1.5);
+
+        let mut cam = Camera::look_at(
+            Vec3::from(dls_pose.eye_render),
+            Vec3::from(dls_pose.target_render),
+            dls_pose.fov_h_deg,
+        );
+        cam.near_plane = dls_pose.near_clip.clamp(0.15, 1.0);
+
+        renderer.set_menu(None);
+        let clean_rgba = renderer
+            .render_to_rgba8(w, h, &cam)
+            .unwrap_or_else(|e| panic!("render {tag} backdrop: {e}"));
+        rbr_render::save_png(
+            out_dir.join(format!("sescene_backdrop_{tag}_1280.png")),
+            w,
+            h,
+            &clean_rgba,
+        )
+        .expect("save backdrop png");
+
+        if tag == "frontend" {
+            let mut menu = MenuOverlayState {
+                active_tab: MenuTab::SingleStage,
+                stages: Vec::new(),
+                cars: Vec::new(),
+                selected_stage: 0,
+                selected_car: 0,
+                focus: MenuFocusPane::Stages,
+                condition_label: "DRY".to_string(),
+                countdown_enabled: true,
+                ghost_enabled: false,
+                has_pb_replay: false,
+                status_message: None,
+                hovered_tab: None,
+                hovered_row: None,
+                panel: None,
+                stage_minimap: None,
+                has_3d_backdrop: false,
+            };
+            renderer.set_menu(Some(menu.clone()));
+            let opaque_scrim = renderer.render_to_rgba8(w, h, &cam).expect("opaque scrim");
+            menu.has_3d_backdrop = true;
+            renderer.set_menu(Some(menu));
+            let glass_scrim = renderer.render_to_rgba8(w, h, &cam).expect("glass scrim");
+            let mut border_diff = 0usize;
+            for y in 0..24u32 {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let d = (opaque_scrim[i] as i32 - glass_scrim[i] as i32).abs()
+                        + (opaque_scrim[i + 1] as i32 - glass_scrim[i + 1] as i32).abs()
+                        + (opaque_scrim[i + 2] as i32 - glass_scrim[i + 2] as i32).abs();
+                    if d > 18 {
+                        border_diff += 1;
+                    }
+                }
+            }
+            assert!(
+                border_diff > 2000,
+                "has_3d_backdrop=true must visibly reveal 3D scene around Launcher borders (border_diff={border_diff})"
+            );
+        }
+    }
 }

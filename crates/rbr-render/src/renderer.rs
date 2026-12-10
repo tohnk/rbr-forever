@@ -28,15 +28,12 @@ use crate::fence_cloth::{
 use crate::gauger_hud::{GaugerOverlayState, GaugerTelemetryInput};
 use crate::hud::{
     AttractModeOverlay, HudDashMode, HudRenderer, HudState, LoadingOverlayState, MenuOverlayState,
-    SetupOverlayState, UiLocaleLabels, car_turntable_rects,
+    SetupOverlayState, UiLocaleLabels,
 };
 use crate::hud_icons::HudIconAtlas;
 use crate::live_world::{
     LiveWorldRenderer, PacenoteBillboardInput, PacenoteBillboardManager, contains_ascii_ci,
     eval_character_bone_world_pos, generate_rounded_plate_rgba,
-};
-use crate::mirror::{
-    MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
 };
 use crate::particle_atlas::ShippedSpriteAtlases;
 use crate::post_process::{PostProcessRenderer, RetailImageFilter};
@@ -51,7 +48,7 @@ use crate::scene::{
     DetachedPanelPose, DynamicPropRenderItem, FrameRenderStats, GRUNK_SLOT_BASE, GpuInstance,
     GpuVertex, INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT,
     LodClass, MAX_MODEL_SLOTS, RenderLayer, Rgba8MipLevel, STEERING_WHEEL_SLOT,
-    SUSP_LINK_SLOT_BASE, SceneData, ShadowMode, StartClockDisplayState, TextureAsset,
+    SUSP_LINK_SLOT_BASE, SceneData, StartClockDisplayState, TextureAsset,
     VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, WindscreenShaderParams,
     downsample_rgba8_box, eval_articulated_link_local_matrix, transform_aabb,
 };
@@ -59,24 +56,20 @@ use crate::sun_flares::SunFlareRenderer;
 use crate::triples::{
     TriplesHalfHzCache, TriplesRenderState, TriplesScreenSlot, build_triples_frame_plan,
 };
-use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
 use crate::vr::{
     VrOutputMode, VrQuadGeometry, VrQuadRenderer, VrRenderState, build_vr_frame_plan,
 };
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
 
-/// Number of directional shadow-map cascades (near car/road, mid trees/buildings, far terrain).
-pub const SHADOW_CASCADE_COUNT: usize = 3;
-/// Resolution per cascade of the directional CSM shadow array (`2048 × 2048 × 3` `Depth32Float`).
+/// Resolution of the retail car-only directional shadow map (`2048 × 2048` `Depth32Float`).
 const SHADOW_MAP_SIZE: u32 = 2048;
-/// Orthographic half-extents (meters) for `[near, mid, far]` directional shadow cascades.
-const SHADOW_CASCADE_HALF_EXTENTS: [f32; SHADOW_CASCADE_COUNT] = [20.0, 80.0, 240.0];
-/// Forward offsets (meters) ahead of focus along flat camera view direction for each cascade.
-const SHADOW_CASCADE_FWD_OFFSETS: [f32; SHADOW_CASCADE_COUNT] = [5.0, 48.0, 155.0];
-/// Light-space depth ranges `(pullback_toward_sun, push_past_focus)` per cascade (meters).
-const SHADOW_CASCADE_DEPTH_SPANS: [(f32, f32); SHADOW_CASCADE_COUNT] =
-    [(180.0, 110.0), (260.0, 170.0), (380.0, 260.0)];
+/// Orthographic half-extent (meters) for the retail car-only directional shadow pass.
+const SHADOW_HALF_EXTENT: f32 = 20.0;
+/// Forward offset (meters) ahead of focus along flat camera view direction when no car is near.
+const SHADOW_FWD_OFFSET: f32 = 5.0;
+/// Light-space depth range `(pullback_toward_sun, push_past_focus)` (meters).
+const SHADOW_DEPTH_SPAN: (f32, f32) = (180.0, 110.0);
 
 /// Sanitizes requested MSAA sample count to a core-WebGPU-valid value (`4` or `1`).
 #[must_use]
@@ -144,8 +137,7 @@ struct FrameTargets {
 struct FrameUniform {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
-    cascade_view_proj: [[[f32; 4]; 4]; SHADOW_CASCADE_COUNT],
-    cascade_splits: [f32; 4],
+    shadow_view_proj: [[f32; 4]; 4],
     eye_pos: [f32; 4],
     sun_dir: [f32; 4],
     ambient_color: [f32; 4],
@@ -486,7 +478,6 @@ struct GpuDraw {
     light_switch: Option<(CarLightKind, bool)>,
     lamp_role: Option<CarLampRole>,
     crew_role: Option<CrewRole>,
-    is_rearview_mirror: bool,
     is_player_car: bool,
     car_view_scope: CarViewScope,
     cockpit_part: crate::scene::CockpitPartKind,
@@ -542,8 +533,6 @@ struct GpuInstancedGroup {
 
 #[derive(Default, Clone)]
 struct InstancedPassSlices {
-    shadow: [Range<u32>; SHADOW_CASCADE_COUNT],
-    mirror: Range<u32>,
     env_cube: [Range<u32>; 6],
     main: Range<u32>,
     main_vis_min: glam::Vec3,
@@ -564,7 +553,6 @@ struct SceneGpuResources {
     draw_uniform_bind_group: wgpu::BindGroup,
     static_shadow_uniform_offset: u32,
     static_sway_shadow_uniform_offset: u32,
-    instanced_shadow_uniform_offset: u32,
     tex_set_bind_groups: Vec<wgpu::BindGroup>,
     white_tex_set_idx: usize,
     unique_tex_sets: usize,
@@ -593,7 +581,6 @@ struct SceneGpuResources {
     char_draw_indices: Vec<Vec<usize>>,
     orig_draw_to_sorted: Vec<Option<usize>>,
     headlight_anchors: HeadlightAnchors,
-    has_3d_mirror_mesh: bool,
     has_interior_cockpit_draws: bool,
     has_player_car: bool,
 }
@@ -645,13 +632,13 @@ pub struct Renderer {
     /// Depth-only backface-culled Z-write pipeline (`CULL=CCW`, `GreaterEqual`, `ColorWrites::empty()`)
     /// used by `.lbs` `(1, 4)` `ClipPlanes` Pass 2 (`0x10028ed0`).
     depth_only_ccw_pipeline: wgpu::RenderPipeline,
-    /// 1× depth-only `(none, ccw)` pair for rearview mirror & env-cubemap passes when `msaa_samples > 1`.
+    /// 1× depth-only `(none, ccw)` pair for env-cubemap passes when `msaa_samples > 1`.
     depth_only_pipelines_1x: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-    /// Single-pass 1× LDR cutout pipeline used by the 1× rearview mirror RTT pass.
-    mirror_cutout_pipeline_1x: wgpu::RenderPipeline,
+    /// Single-pass 1× LDR cutout pipeline used by the 1× env-cubemap RTT pass.
+    env_cube_cutout_pipeline_1x: wgpu::RenderPipeline,
     /// 1× LDR pipelines `(sky, cloud, superbowl_solid, superbowl_cutout, opaque, double_sided_opaque)`
-    /// used for the 1× rearview mirror & env-cubemap RTT passes when `msaa_samples > 1`.
-    mirror_pipelines_1x: Option<(
+    /// used for the 1× env-cubemap RTT pass when `msaa_samples > 1`.
+    env_cube_pipelines_1x: Option<(
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
@@ -668,11 +655,10 @@ pub struct Renderer {
     extra_frame_buffers: [wgpu::Buffer; 2],
     extra_frame_bind_groups: [wgpu::BindGroup; 2],
     extra_shadow_frame_bind_groups: [wgpu::BindGroup; 2],
-    shadow_cascade_buffers: [wgpu::Buffer; SHADOW_CASCADE_COUNT],
-    shadow_cascade_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT],
-    shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
+    shadow_pass_buffer: wgpu::Buffer,
+    shadow_pass_bind_group: wgpu::BindGroup,
+    shadow_map_view: wgpu::TextureView,
     shadows_enabled: bool,
-    shadow_mode: ShadowMode,
     render_quality_config: RenderQualityConfig,
     windscreen_params_override: Option<WindscreenShaderParams>,
     /// Retail 5-sample car ground-shadow moving average (`HedgeHog3D.dll!0x10001510`).
@@ -765,11 +751,6 @@ pub struct Renderer {
     cockpit_visibility: crate::scene::CockpitVisibilityOverrides,
     start_clock_matrix: Option<glam::Mat4>,
     start_clock_state: StartClockDisplayState,
-    car_interior_mirror_pos: Option<glam::Vec3>,
-    has_3d_mirror_mesh: bool,
-    mirror_enabled: bool,
-    virtual_mirror_visible: bool,
-    mirror_renderer: RearviewMirrorRenderer,
     env_cubemap: EnvCubemapRenderer,
     ghost_wheel_pivots: [glam::Vec3; 4],
     frame_targets: Option<FrameTargets>,
@@ -790,7 +771,6 @@ pub struct Renderer {
     rbrhud_overlay_pack: RbrHudOverlayPack,
     rbrhud_dt_s: f32,
     frame_dt_s: f32,
-    turntable_renderer: CarTurntableRenderer,
     hud_state: Option<HudState>,
     camera_editor_state: Option<crate::hud::CameraEditorOverlay>,
     menu_state: Option<MenuOverlayState>,
@@ -915,7 +895,7 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
@@ -1329,8 +1309,8 @@ impl Renderer {
         } else {
             None
         };
-        let mirror_cutout_pipeline_1x = make_geom_pipeline(
-            "mirror_cutout_pipeline_1x",
+        let env_cube_cutout_pipeline_1x = make_geom_pipeline(
+            "env_cube_cutout_pipeline_1x",
             "fs_main_cutout",
             None,
             true,
@@ -1339,11 +1319,11 @@ impl Renderer {
             None,
             1,
         );
-        let mirror_pipelines_1x = if msaa_samples > 1 {
+        let env_cube_pipelines_1x = if msaa_samples > 1 {
             Some((
-                make_sky_pipeline("mirror_sky_pipeline_1x", 1),
+                make_sky_pipeline("env_cube_sky_pipeline_1x", 1),
                 make_geom_pipeline(
-                    "mirror_cloud_pipeline_1x",
+                    "env_cube_cloud_pipeline_1x",
                     "fs_main_opaque",
                     None,
                     false,
@@ -1353,7 +1333,7 @@ impl Renderer {
                     1,
                 ),
                 make_geom_pipeline(
-                    "mirror_superbowl_solid_pipeline_1x",
+                    "env_cube_superbowl_solid_pipeline_1x",
                     "fs_main_opaque",
                     None,
                     false,
@@ -1363,7 +1343,7 @@ impl Renderer {
                     1,
                 ),
                 make_geom_pipeline(
-                    "mirror_superbowl_cutout_pipeline_1x",
+                    "env_cube_superbowl_cutout_pipeline_1x",
                     "fs_main_cutout",
                     None,
                     false,
@@ -1373,7 +1353,7 @@ impl Renderer {
                     1,
                 ),
                 make_geom_pipeline(
-                    "mirror_opaque_pipeline_1x",
+                    "env_cube_opaque_pipeline_1x",
                     "fs_main_opaque",
                     Some(wgpu::Face::Back),
                     true,
@@ -1383,7 +1363,7 @@ impl Renderer {
                     1,
                 ),
                 make_geom_pipeline(
-                    "mirror_double_sided_opaque_pipeline_1x",
+                    "env_cube_double_sided_opaque_pipeline_1x",
                     "fs_main_opaque",
                     None,
                     true,
@@ -1397,13 +1377,13 @@ impl Renderer {
             None
         };
 
-        // 3-cascade directional CSM shadow map (`2048 × 2048 × 3` `Depth32Float` array).
+        // Single retail car-only directional shadow map (`2048 × 2048` `Depth32Float`).
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow_csm_array_tex"),
+            label: Some("shadow_car_tex"),
             size: wgpu::Extent3d {
                 width: SHADOW_MAP_SIZE,
                 height: SHADOW_MAP_SIZE,
-                depth_or_array_layers: SHADOW_CASCADE_COUNT as u32,
+                depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1413,23 +1393,11 @@ impl Renderer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let shadow_array_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("shadow_csm_array_view"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_array_layer: 0,
-            array_layer_count: Some(SHADOW_CASCADE_COUNT as u32),
+        let shadow_map_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("shadow_car_view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
             ..Default::default()
         });
-        let shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT] =
-            std::array::from_fn(|layer| {
-                shadow_tex.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("shadow_cascade_layer_view"),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: layer as u32,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                })
-            });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow_cmp_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1456,37 +1424,31 @@ impl Renderer {
                 resource: frame_buffer.as_entire_binding(),
             }],
         });
-        let shadow_cascade_buffers: [wgpu::Buffer; SHADOW_CASCADE_COUNT] =
-            std::array::from_fn(|_| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("shadow_cascade_uniform_buf"),
-                    size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            });
-        let shadow_cascade_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT] =
-            std::array::from_fn(|c| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("shadow_cascade_pass_bg"),
-                    layout: &shadow_pass_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: frame_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: shadow_cascade_buffers[c].as_entire_binding(),
-                        },
-                    ],
-                })
-            });
+        let shadow_pass_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_pass_uniform_buf"),
+            size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_pass_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_pass_bg"),
+            layout: &shadow_pass_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: shadow_pass_buffer.as_entire_binding(),
+                },
+            ],
+        });
         let env_cubemap = EnvCubemapRenderer::new(
             &device,
             &queue,
             &frame_bgl,
-            &shadow_array_view,
+            &shadow_map_view,
             &shadow_sampler,
             config.color_format,
             std::mem::size_of::<FrameUniform>() as u64,
@@ -1501,7 +1463,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_array_view),
+                    resource: wgpu::BindingResource::TextureView(&shadow_map_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1540,7 +1502,7 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&shadow_array_view),
+                        resource: wgpu::BindingResource::TextureView(&shadow_map_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1619,7 +1581,6 @@ impl Renderer {
             scene,
             &mut rbrhud_gauge_views,
         );
-        let has_3d_mirror_mesh = scene_gpu.has_3d_mirror_mesh;
 
         let instance_gpu_capacity = INITIAL_INSTANCE_CAPACITY;
         let instance_gpu_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1667,19 +1628,6 @@ impl Renderer {
             bytemuck::bytes_of(&prop_draw_uniform),
             bytemuck::bytes_of(&clock_draw_uniform),
             scene.game_root.as_deref(),
-        );
-        let mirror_renderer = RearviewMirrorRenderer::new(
-            &device,
-            &frame_bgl,
-            &tex_bgl,
-            &shadow_array_view,
-            &shadow_sampler,
-            &env_cubemap.env_cube_view,
-            &env_cubemap.env_sampler,
-            &samplers[0],
-            &default_white_view,
-            config.color_format,
-            std::mem::size_of::<FrameUniform>() as u64,
         );
         let lm_driver_config = scene
             .game_root
@@ -1865,13 +1813,11 @@ impl Renderer {
         let post_process_renderer = PostProcessRenderer::new(&device, config.color_format);
         let hud_renderer =
             HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
-        let turntable_renderer =
-            CarTurntableRenderer::new(&device, &queue, config.color_format, msaa_samples);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`44` at MSAA 1×, `52` at MSAA 4× with 1× mirror/env variants).
-        let core_pipelines = if mirror_pipelines_1x.is_some() { 24u64 } else { 16u64 };
-        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 3 + 10 + 2 + PostProcessRenderer::PIPELINE_COUNT as u64;
+        // all persistent sub-renderers (`39` at MSAA 1×, `47` at MSAA 4× with 1× env-cube variants).
+        let core_pipelines = if env_cube_pipelines_1x.is_some() { 24u64 } else { 16u64 };
+        let sub_pipelines = 2 + 1 + 1 + 2 + 1 + 3 + 6 + 2 + PostProcessRenderer::PIPELINE_COUNT as u64;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1911,19 +1857,18 @@ impl Renderer {
             depth_only_none_pipeline,
             depth_only_ccw_pipeline,
             depth_only_pipelines_1x,
-            mirror_cutout_pipeline_1x,
-            mirror_pipelines_1x,
+            env_cube_cutout_pipeline_1x,
+            env_cube_pipelines_1x,
             frame_buffer,
             frame_bind_group,
             shadow_frame_bind_group,
             extra_frame_buffers,
             extra_frame_bind_groups,
             extra_shadow_frame_bind_groups,
-            shadow_cascade_buffers,
-            shadow_cascade_bind_groups,
-            shadow_cascade_views,
+            shadow_pass_buffer,
+            shadow_pass_bind_group,
+            shadow_map_view,
             shadows_enabled: true,
-            shadow_mode: scene.shadow_mode,
             render_quality_config: RenderQualityConfig::default(),
             windscreen_params_override: None,
             car_shadow_ring: CarShadowRingBuffer::new(),
@@ -2009,11 +1954,6 @@ impl Renderer {
             cockpit_visibility: crate::scene::CockpitVisibilityOverrides::default(),
             start_clock_matrix: scene.start_clock_matrix,
             start_clock_state: StartClockDisplayState::default(),
-            car_interior_mirror_pos: scene.car_crew_anchors.interior_mirror_pos,
-            has_3d_mirror_mesh,
-            mirror_enabled: true,
-            virtual_mirror_visible: false,
-            mirror_renderer,
             env_cubemap,
             ghost_wheel_pivots: scene.ghost_wheel_pivots,
             frame_targets: None,
@@ -2034,7 +1974,6 @@ impl Renderer {
             rbrhud_overlay_pack: RbrHudOverlayPack::Off,
             rbrhud_dt_s: 0.0,
             frame_dt_s: 0.0,
-            turntable_renderer,
             hud_state: None,
             camera_editor_state: None,
             menu_state: None,
@@ -2050,21 +1989,20 @@ impl Renderer {
     }
 
     /// Swaps the active stage/car GPU scene in place while reusing all compiled render pipelines,
-    /// bind group layouts, samplers, shadow CSM targets, direct-LDR MSAA frame targets, mirror
-    /// RTT, HUD font/icon atlases, and shipped sprite arrays (zero pipeline recompilation and
+    /// bind group layouts, samplers, car shadow target, direct-LDR MSAA frame targets,
+    /// HUD font/icon atlases, and shipped sprite arrays (zero pipeline recompilation and
     /// zero peak-VRAM doubling).
     pub fn reload_scene(&mut self, scene: &SceneData) {
         self.reload_scene_inner(scene, true);
     }
 
     /// Swaps the active 3D Launcher/Service Park/Podium backdrop scene in place with **zero**
-    /// pipeline recompilation while preserving `turntable_renderer` and `menu_state` so the live
-    /// 3D turntable showroom card stays uninterrupted across backdrop transitions.
-    pub fn reload_scene_keep_turntable(&mut self, scene: &SceneData) {
+    /// pipeline recompilation while preserving `menu_state` and UI overlays across backdrop transitions.
+    pub fn reload_scene_keep_overlays(&mut self, scene: &SceneData) {
         self.reload_scene_inner(scene, false);
     }
 
-    fn reload_scene_inner(&mut self, scene: &SceneData, clear_turntable_and_overlays: bool) {
+    fn reload_scene_inner(&mut self, scene: &SceneData, clear_overlays: bool) {
         // 1. Release old stage/car GPU buffers & textures BEFORE allocating the new scene so
         //    switching between heavy BTB stages never doubles peak VRAM.
         self.scene_gpu = None;
@@ -2141,7 +2079,6 @@ impl Renderer {
         );
         let fence_cloth_sim =
             build_remapped_fence_sim(&scene.fence_chains, &scene_gpu.orig_draw_to_sorted);
-        self.has_3d_mirror_mesh = scene_gpu.has_3d_mirror_mesh;
         self.scene_gpu = Some(scene_gpu);
 
         // Ensure slot 0 of the persistent instance VB remains valid `IDENTITY` for non-instanced draws.
@@ -2165,7 +2102,6 @@ impl Renderer {
         self.last_frame_stats = FrameRenderStats::default();
 
         self.atmosphere = scene.atmosphere;
-        self.shadow_mode = scene.shadow_mode;
         self.models = initial_models_for_scene(scene);
         self.car_static_body_matrix = scene.car_initial_body_matrix;
         self.car_is_dynamic = scene.car_is_dynamic;
@@ -2218,12 +2154,9 @@ impl Renderer {
         self.bumper_camera_mode = false;
         self.start_clock_matrix = scene.start_clock_matrix;
         self.start_clock_state = StartClockDisplayState::default();
-        self.car_interior_mirror_pos = scene.car_crew_anchors.interior_mirror_pos;
-        self.mirror_enabled = true;
-        self.virtual_mirror_visible = false;
         self.ghost_wheel_pivots = scene.ghost_wheel_pivots;
 
-        if clear_turntable_and_overlays {
+        if clear_overlays {
             self.hud_state = None;
             self.menu_state = None;
             self.loading_state = None;
@@ -2255,9 +2188,6 @@ impl Renderer {
             0.0
         };
         self.hud_renderer.clear_last_quad_count();
-        if clear_turntable_and_overlays {
-            self.turntable_renderer.clear_car();
-        }
         self.env_cubemap.reset_for_scene();
 
         self.scene_reloads += 1;
@@ -3154,47 +3084,6 @@ impl Renderer {
         self.setup_state = setup;
     }
 
-    /// Uploads an isolated preview car onto the Launcher/Garage 3D studio turntable without
-    /// modifying any loaded stage geometry, textures, or dynamic vehicle matrices.
-    pub fn set_turntable_car(
-        &mut self,
-        key: TurntableCarKey,
-        scene: &SceneData,
-        bounds: (glam::Vec3, glam::Vec3),
-    ) {
-        self.turntable_renderer.set_car(
-            &self.device,
-            &self.queue,
-            self.supports_bc,
-            key,
-            scene,
-            bounds,
-        );
-    }
-
-    /// Releases the turntable preview car's GPU buffers and offscreen RTT targets immediately
-    /// (called on menu close or stage launch for `0` driving VRAM / GPU overhead).
-    pub fn clear_turntable_car(&mut self) {
-        self.turntable_renderer.clear_car();
-    }
-
-    /// Updates live 3D turntable orbit yaw/pitch/zoom, headlights, and Garage camber/ride stance.
-    pub fn set_turntable_pose(&mut self, pose: TurntablePose) {
-        self.turntable_renderer.set_pose(pose);
-    }
-
-    /// Returns the `(sgc_path, tyre)` key currently loaded on the turntable, if any.
-    #[must_use]
-    pub fn turntable_car_key(&self) -> Option<&TurntableCarKey> {
-        self.turntable_renderer.car_key()
-    }
-
-    /// Returns `true` if a preview car is currently uploaded to the isolated turntable renderer.
-    #[must_use]
-    pub const fn has_turntable_car(&self) -> bool {
-        self.turntable_renderer.has_car()
-    }
-
     /// Updates per-wheel dynamic camber angles `[LF, RF, LB, RB]` (radians; negative = top inward)
     /// applied to wheels and hub-mounted `e_brakedisc_*` assemblies (`RR-2`).
     pub fn set_vehicle_wheel_camber(&mut self, camber_rad: [f32; 4]) {
@@ -3495,17 +3384,6 @@ impl Renderer {
         };
         self.atmosphere.precipitation_intensity = clamped;
         self.effects_renderer.set_precipitation(is_snow, clamped);
-    }
-
-    /// Selects the directional shadow strategy (`ShadowMode::RetailClassic` vs `ShadowMode::FullCsm`).
-    pub fn set_shadow_mode(&mut self, mode: ShadowMode) {
-        self.shadow_mode = mode;
-    }
-
-    /// Returns the active directional shadow strategy.
-    #[must_use]
-    pub const fn shadow_mode(&self) -> ShadowMode {
-        self.shadow_mode
     }
 
     /// Overrides RSF `RBRHUD` `CarGlassInternal.pso` windscreen opacity controls (`None` reverts to
@@ -4054,13 +3932,6 @@ impl Renderer {
     #[must_use]
     pub const fn ngp_shift_delta_rpm(&self) -> f32 {
         self.hud_renderer.ngp_shift_delta_rpm()
-    }
-
-    /// Enables or disables the offscreen rearview mirror RTT pass and top-center virtual interior
-    /// mirror overlay.
-    pub fn set_rearview_mirror(&mut self, enabled: bool, show_virtual_overlay: bool) {
-        self.mirror_enabled = enabled;
-        self.virtual_mirror_visible = show_virtual_overlay;
     }
 
     /// Returns total retail gear-shift Bezier duration (`len_steer_to_gear * 2 + len_gear_to_pushed`,
@@ -4974,59 +4845,37 @@ impl Renderer {
         let skip_detail_objblocks = quality_cutoffs.skip_detail_objblocks;
         let shadows_active = self.shadows_enabled
             && self.render_quality_config.render_car_shadow
-            && (self.shadow_mode == ShadowMode::FullCsm || atmo.car_shadow_alpha > 0.005);
-        let shadow_cascade_count = if self.shadow_mode == ShadowMode::RetailClassic {
-            1
-        } else {
-            SHADOW_CASCADE_COUNT
-        };
-        let mut cascade_vps = [glam::Mat4::IDENTITY; SHADOW_CASCADE_COUNT];
-        let mut cascade_frustums = [FrustumPlanes::from_standard_ortho_view_proj(glam::Mat4::IDENTITY); SHADOW_CASCADE_COUNT];
+            && atmo.car_shadow_alpha > 0.005;
+        let mut shadow_vp = glam::Mat4::IDENTITY;
+        let mut shadow_frustum = FrustumPlanes::from_standard_ortho_view_proj(glam::Mat4::IDENTITY);
         if shadows_active {
-            for c in 0..shadow_cascade_count {
-                let fwd_off = if c == 0 && !(has_car && car_pos.distance(camera.eye) < 110.0) {
-                    10.0
-                } else {
-                    SHADOW_CASCADE_FWD_OFFSETS[c]
-                };
-                let focus = base_focus + cam_fwd_flat * fwd_off;
-                let (depth_back, depth_front) = SHADOW_CASCADE_DEPTH_SPANS[c];
-                cascade_vps[c] = compute_shadow_view_proj(
-                    focus,
-                    shadow_sun_dir,
-                    SHADOW_CASCADE_HALF_EXTENTS[c],
-                    depth_back,
-                    depth_front,
-                );
-                cascade_frustums[c] = FrustumPlanes::from_standard_ortho_view_proj(cascade_vps[c]);
-                let cascade_u = ShadowCascadeUniform {
-                    light_view_proj: cascade_vps[c].to_cols_array_2d(),
-                    meta: [c as u32, 0, 0, 0],
-                };
-                self.queue.write_buffer(
-                    &self.shadow_cascade_buffers[c],
-                    0,
-                    bytemuck::bytes_of(&cascade_u),
-                );
-            }
+            let fwd_off = if !(has_car && car_pos.distance(camera.eye) < 110.0) {
+                10.0
+            } else {
+                SHADOW_FWD_OFFSET
+            };
+            let focus = base_focus + cam_fwd_flat * fwd_off;
+            let (depth_back, depth_front) = SHADOW_DEPTH_SPAN;
+            shadow_vp = compute_shadow_view_proj(
+                focus,
+                shadow_sun_dir,
+                SHADOW_HALF_EXTENT,
+                depth_back,
+                depth_front,
+            );
+            shadow_frustum = FrustumPlanes::from_standard_ortho_view_proj(shadow_vp);
+            let shadow_u = ShadowCascadeUniform {
+                light_view_proj: shadow_vp.to_cols_array_2d(),
+                meta: [0, 0, 0, 0],
+            };
+            self.queue.write_buffer(
+                &self.shadow_pass_buffer,
+                0,
+                bytemuck::bytes_of(&shadow_u),
+            );
         }
 
         let overlay_active = self.menu_state.is_some() || self.loading_state.is_some();
-        let pacenote_editor_active = self
-            .hud_state
-            .as_ref()
-            .is_some_and(|h| h.pacenote_editor.is_some());
-        let hud_allows_virtual_mirror = self
-            .hud_state
-            .as_ref()
-            .is_none_or(|h| h.hud_config.show_virtual_mirror);
-        let virtual_mirror_drawn = self.virtual_mirror_visible
-            && hud_allows_virtual_mirror
-            && !overlay_active
-            && !pacenote_editor_active;
-        let render_mirror_rtt = self.mirror_enabled
-            && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
-            && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
         let use_env_cube = self.render_quality_config.effective_cubic_env_maps()
             && self.scene_gpu.as_ref().is_some_and(|s| s.has_player_car);
@@ -5048,13 +4897,7 @@ impl Renderer {
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
-            cascade_view_proj: cascade_vps.map(|m| m.to_cols_array_2d()),
-            cascade_splits: [
-                SHADOW_CASCADE_HALF_EXTENTS[0],
-                SHADOW_CASCADE_HALF_EXTENTS[1],
-                SHADOW_CASCADE_HALF_EXTENTS[2],
-                shadow_cascade_count as f32,
-            ],
+            shadow_view_proj: shadow_vp.to_cols_array_2d(),
             eye_pos: v0_cam.eye.extend(1.0).to_array(),
             // `sun_dir.w = 1.0` enables software sRGB encoding on non-sRGB targets (`Audit C M9b`).
             sun_dir: sun_dir
@@ -5116,7 +4959,7 @@ impl Renderer {
                 hl.params[0],
                 hl.params[1],
                 hl.params[2],
-                if render_mirror_rtt { 1.0 } else { 0.0 },
+                0.0,
             ],
             car_wear_mud: self.car_wear_mud,
             car_window_cracks: self.car_window_cracks,
@@ -5274,36 +5117,6 @@ impl Renderer {
             );
         }
 
-        let mirror_cam_info = if render_mirror_rtt {
-            let mirror_cam = compute_rearview_camera(flare_body, self.car_interior_mirror_pos);
-            let mirror_aspect = MIRROR_RTT_WIDTH as f32 / MIRROR_RTT_HEIGHT as f32;
-            let mirror_vp = mirror_cam.view_projection(mirror_aspect);
-            let mirror_frustum = FrustumPlanes::from_reversed_z_view_proj(mirror_vp);
-            let mirror_fwd = mirror_cam.forward();
-            let mut mirror_u = frame_u;
-            mirror_u.view_proj = mirror_vp.to_cols_array_2d();
-            mirror_u.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
-            mirror_u.eye_pos = mirror_cam.eye.extend(1.0).to_array();
-            mirror_u.env_params = [0.0, 0.0, 0.0, self.water_anim_time_s];
-            mirror_u.cam_fwd = [
-                mirror_fwd.x,
-                mirror_fwd.y,
-                mirror_fwd.z,
-                atmo.scatter_mode as f32,
-            ];
-            mirror_u.models[CAMERA_FOLLOW_SLOT as usize] =
-                glam::Mat4::from_translation(mirror_cam.eye).to_cols_array_2d();
-            mirror_u.windscreen_params[3] = 0.0;
-            self.queue.write_buffer(
-                &self.mirror_renderer.frame_buffer,
-                0,
-                bytemuck::bytes_of(&mirror_u),
-            );
-            Some((mirror_cam.eye, mirror_frustum))
-        } else {
-            None
-        };
-
         // Dynamic 128×128 HDR car environment cubemap scheduling & per-face uniform upload
         // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`): 6-face prime on load/teleport/weather change,
         // 1 face/frame round-robin otherwise (`0` while full-screen menu/loading overlay is active).
@@ -5370,8 +5183,8 @@ impl Renderer {
             ..FrameRenderStats::default()
         };
 
-        // Pre-pass Model A chunked CPU culling for all instanced groups across Shadow (×3),
-        // Mirror RTT, and Main passes packed into ONE persistent `instance_cpu_scratch` buffer
+        // Pre-pass Model A chunked CPU culling for all instanced groups across Env-Cubemap and
+        // Main passes packed into ONE persistent `instance_cpu_scratch` buffer
         // (`[0] = GpuInstance::IDENTITY`) + ONE `queue.write_buffer` before command encoding.
         let has_knocked = !self.knocked_props.is_empty();
         let has_knocked_deltas = !self.knocked_prop_deltas.is_empty();
@@ -5406,116 +5219,6 @@ impl Renderer {
             };
             for (gi, g) in scene_gpu.instanced_groups.iter().enumerate() {
                 let slices = &mut self.instance_pass_slices[gi];
-                if shadows_active && self.shadow_mode == ShadowMode::FullCsm {
-                    for (c, c_frustum) in cascade_frustums.iter().enumerate() {
-                        let start = self.instance_cpu_scratch.len() as u32;
-                        let skip_short_c2 = c == 2 && g.alpha_cutout;
-                        for ch in &g.chunks {
-                            if !ch.has_non_far {
-                                continue;
-                            }
-                            let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
-                            if frustum_culling
-                                && !bypass_chunk_aabb
-                                && !c_frustum
-                                    .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
-                            {
-                                continue;
-                            }
-                            let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
-                            for inst in slice {
-                                if inst.lod == LodClass::Far {
-                                    continue;
-                                }
-                                let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
-                                    continue;
-                                };
-                                if lod_culling {
-                                    if skip_short_c2
-                                        && inst.max_draw_dist_sq > 0.0
-                                        && inst.max_draw_dist_sq <= 225.0 * 225.0
-                                    {
-                                        continue;
-                                    }
-                                    if inst.min_draw_dist_sq > 0.0
-                                        && aabb_distance_sq(camera.eye, bmin, bmax)
-                                            < inst.min_draw_dist_sq
-                                    {
-                                        continue;
-                                    }
-                                }
-                                if frustum_culling
-                                    && !c_frustum.intersects_aabb_center_extents(bctr, bhalf)
-                                {
-                                    continue;
-                                }
-                                self.instance_cpu_scratch.push(gpu);
-                            }
-                        }
-                        let end = self.instance_cpu_scratch.len() as u32;
-                        if end == start {
-                            stats.shadow_draws_culled += 1;
-                        }
-                        slices.shadow[c] = start..end;
-                    }
-                }
-
-                if let Some((mirror_eye, mirror_frustum)) = mirror_cam_info {
-                    let start = self.instance_cpu_scratch.len() as u32;
-                    for ch in &g.chunks {
-                        if !ch.has_non_far {
-                            continue;
-                        }
-                        let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
-                        if !bypass_chunk_aabb {
-                            if frustum_culling
-                                && !mirror_frustum
-                                    .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
-                            {
-                                continue;
-                            }
-                            let ch_d2 = aabb_distance_sq(mirror_eye, ch.bounds_min, ch.bounds_max);
-                            if ch_d2 > 420.0 * 420.0 {
-                                continue;
-                            }
-                            if lod_culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
-                                continue;
-                            }
-                        }
-                        let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
-                        for inst in slice {
-                            if inst.lod == LodClass::Far {
-                                continue;
-                            }
-                            let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
-                                continue;
-                            };
-                            if frustum_culling
-                                && !mirror_frustum.intersects_aabb_center_extents(bctr, bhalf)
-                            {
-                                continue;
-                            }
-                            let d2 = aabb_distance_sq(mirror_eye, bmin, bmax);
-                            if d2 > 420.0 * 420.0 {
-                                continue;
-                            }
-                            if lod_culling
-                                && inst.min_draw_dist_sq > 0.0
-                                && d2 < inst.min_draw_dist_sq
-                            {
-                                continue;
-                            }
-                            if lod_culling
-                                && inst.max_draw_dist_sq > 0.0
-                                && d2 > inst.max_draw_dist_sq
-                            {
-                                continue;
-                            }
-                            self.instance_cpu_scratch.push(gpu);
-                        }
-                    }
-                    slices.mirror = start..(self.instance_cpu_scratch.len() as u32);
-                }
 
                 let env_dist_sq_cap = if g.alpha_cutout {
                     90.0 * 90.0
@@ -5791,346 +5494,19 @@ impl Renderer {
                 .map(|(_, d)| d)
         };
 
-        // 0. Real-time directional sunlight shadow map depth passes (`2048×2048`):
-        //    - `ShadowMode::RetailClassic`: cascade 0 car-only when `Car_Shadow_Alpha > 0.005`
-        //      (eliminates double-shadowing of baked `.lbs` hills & overcast shadow pass overhead).
-        //    - `ShadowMode::FullCsm`: full 3-cascade world + car CSM (BTB stages & CSM tests).
+        // 0. Retail car-only directional sunlight shadow map depth pass (`2048×2048`) when
+        //    `Car_Shadow_Alpha > 0.005` (leaves baked `.lbs` lightmaps and BTB world geometry untouched).
         if shadows_active {
-            let retail_car_only = self.shadow_mode == ShadowMode::RetailClassic;
             let opaque_shadow_slice =
                 scene_gpu.opaque_range.start..scene_gpu.cutout_solid_range.end;
-            let inst_opaque_shadow_slice =
-                scene_gpu.inst_opaque_range.start..scene_gpu.inst_cutout_solid_range.end;
-            for (c, cascade_frustum) in cascade_frustums[..shadow_cascade_count].iter().enumerate() {
-                let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("rbr_shadow_csm_pass"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.shadow_cascade_views[c],
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                spass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
-                spass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
-                spass.set_index_buffer(scene_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                spass.set_bind_group(0, &self.shadow_cascade_bind_groups[c], &[]);
-                stats.bind_group_switches += 1;
-                stats.shadow_bind_group_switches += 1;
-
-                // 0.1 Shadow opaque subpass (`opaque` + `cutout_solid` + instanced opaque/solid):
-                // `fragment: None` reads 0 textures -> bind `white_tex_set_idx` ONCE & reuse shared
-                // `static_shadow_uniform_offset` / `static_sway_shadow_uniform_offset` / `instanced_shadow_uniform_offset`!
-                let mut opaque_pipe_bound = false;
-                let mut cur_tex_set: Option<usize> = None;
-                let mut cur_uniform_offset: Option<u32> = None;
-                for d in &scene_gpu.draws[opaque_shadow_slice.clone()] {
-                    if d.lod == LodClass::Far
-                        || (6..=10).contains(&d.transform_slot)
-                        || d.transform_slot == CAMERA_FOLLOW_SLOT
-                        || d.car_view_scope == CarViewScope::InteriorOnly
-                    {
-                        continue;
-                    }
-                    if retail_car_only && !d.is_player_car && d.transform_slot == 0 {
-                        continue;
-                    }
-                    if let Some(want_green) = d.start_clock_lamp
-                        && (!self.start_clock_state.active
-                            || self.start_clock_state.green_light != want_green)
-                    {
-                        continue;
-                    }
-                    if has_knocked
-                        && let Some(pid) = d.source_prop_id
-                        && self.knocked_props.contains(&pid)
-                    {
-                        continue;
-                    }
-                    if !is_draw_light_switch_visible(
-                        car_lights,
-                        car_light_damage,
-                        headlight_damage,
-                        night_dusk,
-                        self.brake_disc_temps_k,
-                        d,
-                    ) {
-                        continue;
-                    }
-                    if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
-                        && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
-                    {
-                        continue;
-                    }
-                    if d.transform_slot == 0 {
-                        if lod_culling_enabled
-                            && d.min_draw_dist_sq > 0.0
-                            && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
-                                < d.min_draw_dist_sq
-                        {
-                            stats.shadow_draws_culled += 1;
-                            continue;
-                        }
-                        if frustum_culling_enabled
-                            && !cascade_frustum
-                                .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
-                        {
-                            stats.shadow_draws_culled += 1;
-                            continue;
-                        }
-                    }
-                    if !opaque_pipe_bound {
-                        spass.set_pipeline(&self.shadow_opaque_pipeline);
-                        stats.pipeline_switches += 1;
-                        spass.set_bind_group(
-                            1,
-                            &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
-                            &[],
-                        );
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_tex_set = Some(scene_gpu.white_tex_set_idx);
-                        opaque_pipe_bound = true;
-                    }
-                    let u_off = if d.transform_slot == 0 {
-                        if d.is_foliage_sway {
-                            scene_gpu.static_sway_shadow_uniform_offset
-                        } else {
-                            scene_gpu.static_shadow_uniform_offset
-                        }
-                    } else {
-                        d.uniform_offset
-                    };
-                    if cur_uniform_offset != Some(u_off) {
-                        spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_uniform_offset = Some(u_off);
-                    }
-                    spass.draw_indexed(
-                        d.first_index..d.first_index + d.index_count,
-                        d.vertex_offset,
-                        0..1,
-                    );
-                    stats.shadow_cascade_draws[c] += 1;
-                }
-                if !retail_car_only {
-                    for gi in inst_opaque_shadow_slice.clone() {
-                        let range = self.instance_pass_slices[gi].shadow[c].clone();
-                        if range.is_empty() {
-                            continue;
-                        }
-                        if !opaque_pipe_bound {
-                            spass.set_pipeline(&self.shadow_opaque_pipeline);
-                            stats.pipeline_switches += 1;
-                            spass.set_bind_group(
-                                1,
-                                &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
-                                &[],
-                            );
-                            stats.bind_group_switches += 1;
-                            stats.shadow_bind_group_switches += 1;
-                            cur_tex_set = Some(scene_gpu.white_tex_set_idx);
-                            opaque_pipe_bound = true;
-                        }
-                        let u_off = scene_gpu.instanced_shadow_uniform_offset;
-                        if cur_uniform_offset != Some(u_off) {
-                            spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
-                            stats.bind_group_switches += 1;
-                            stats.shadow_bind_group_switches += 1;
-                            cur_uniform_offset = Some(u_off);
-                        }
-                        let g = &scene_gpu.instanced_groups[gi];
-                        spass.draw_indexed(
-                            g.first_index..g.first_index + g.index_count,
-                            g.vertex_offset,
-                            range,
-                        );
-                        stats.shadow_cascade_draws[c] += 1;
-                        stats.shadow_instanced_draws[c] += 1;
-                    }
-                }
-
-                // 0.2 Shadow alpha-cutout subpass (`cutout_alpha` + `inst_cutout_alpha`):
-                let mut cutout_pipe_bound = false;
-                for d in &scene_gpu.draws[scene_gpu.cutout_alpha_range.clone()] {
-                    if d.lod == LodClass::Far
-                        || (6..=10).contains(&d.transform_slot)
-                        || d.transform_slot == CAMERA_FOLLOW_SLOT
-                        || d.car_view_scope == CarViewScope::InteriorOnly
-                    {
-                        continue;
-                    }
-                    if retail_car_only && !d.is_player_car && d.transform_slot == 0 {
-                        continue;
-                    }
-                    if let Some(want_green) = d.start_clock_lamp
-                        && (!self.start_clock_state.active
-                            || self.start_clock_state.green_light != want_green)
-                    {
-                        continue;
-                    }
-                    if has_knocked
-                        && let Some(pid) = d.source_prop_id
-                        && self.knocked_props.contains(&pid)
-                    {
-                        continue;
-                    }
-                    if !is_draw_light_switch_visible(
-                        car_lights,
-                        car_light_damage,
-                        headlight_damage,
-                        night_dusk,
-                        self.brake_disc_temps_k,
-                        d,
-                    ) {
-                        continue;
-                    }
-                    if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
-                        && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
-                    {
-                        continue;
-                    }
-                    if d.transform_slot == 0 {
-                        if lod_culling_enabled {
-                            if c == 2
-                                && d.max_draw_dist_sq > 0.0
-                                && d.max_draw_dist_sq <= 225.0 * 225.0
-                            {
-                                stats.shadow_draws_culled += 1;
-                                continue;
-                            }
-                            if d.min_draw_dist_sq > 0.0
-                                && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
-                                    < d.min_draw_dist_sq
-                            {
-                                stats.shadow_draws_culled += 1;
-                                continue;
-                            }
-                        }
-                        if frustum_culling_enabled
-                            && !cascade_frustum
-                                .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
-                        {
-                            stats.shadow_draws_culled += 1;
-                            continue;
-                        }
-                    }
-                    if !cutout_pipe_bound {
-                        spass.set_pipeline(&self.shadow_cutout_pipeline);
-                        stats.pipeline_switches += 1;
-                        cutout_pipe_bound = true;
-                    }
-                    if cur_tex_set != Some(d.tex_set_idx) {
-                        spass.set_bind_group(
-                            1,
-                            &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
-                            &[],
-                        );
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_tex_set = Some(d.tex_set_idx);
-                    }
-                    if cur_uniform_offset != Some(d.uniform_offset) {
-                        spass.set_bind_group(
-                            2,
-                            &scene_gpu.draw_uniform_bind_group,
-                            &[d.uniform_offset],
-                        );
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_uniform_offset = Some(d.uniform_offset);
-                    }
-                    spass.draw_indexed(
-                        d.first_index..d.first_index + d.index_count,
-                        d.vertex_offset,
-                        0..1,
-                    );
-                    stats.shadow_cascade_draws[c] += 1;
-                }
-                if !retail_car_only {
-                    for gi in scene_gpu.inst_cutout_alpha_range.clone() {
-                        let range = self.instance_pass_slices[gi].shadow[c].clone();
-                        if range.is_empty() {
-                            continue;
-                        }
-                        let g = &scene_gpu.instanced_groups[gi];
-                        if !cutout_pipe_bound {
-                            spass.set_pipeline(&self.shadow_cutout_pipeline);
-                            stats.pipeline_switches += 1;
-                            cutout_pipe_bound = true;
-                        }
-                        if cur_tex_set != Some(g.tex_set_idx) {
-                            spass.set_bind_group(
-                                1,
-                                &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
-                                &[],
-                            );
-                            stats.bind_group_switches += 1;
-                            stats.shadow_bind_group_switches += 1;
-                            cur_tex_set = Some(g.tex_set_idx);
-                        }
-                        if cur_uniform_offset != Some(g.uniform_offset) {
-                            spass.set_bind_group(
-                                2,
-                                &scene_gpu.draw_uniform_bind_group,
-                                &[g.uniform_offset],
-                            );
-                            stats.bind_group_switches += 1;
-                            stats.shadow_bind_group_switches += 1;
-                            cur_uniform_offset = Some(g.uniform_offset);
-                        }
-                        spass.draw_indexed(
-                            g.first_index..g.first_index + g.index_count,
-                            g.vertex_offset,
-                            range,
-                        );
-                        stats.shadow_cascade_draws[c] += 1;
-                        stats.shadow_instanced_draws[c] += 1;
-                    }
-                }
-            }
-        }
-
-        // 0b. Offscreen Rearview Mirror RTT pass (`384 × 112`) feeding both 3D interior mirror
-        // glass (`i_mirror_intglass`) and the top-center virtual interior mirror overlay.
-        if let Some((mirror_eye, mirror_frustum)) = mirror_cam_info {
-            let (m_sky_pipe, m_sb_solid_pipe, m_sb_cutout_pipe, m_opaque_pipe, m_ds_opaque_pipe, m_cutout_pipe) =
-                match self.mirror_pipelines_1x.as_ref() {
-                    Some((sky, _cloud, sb_s, sb_c, opq, ds_opq)) => {
-                        (sky, sb_s, sb_c, opq, ds_opq, &self.mirror_cutout_pipeline_1x)
-                    }
-                    None => (
-                        &self.sky_pipeline,
-                        &self.superbowl_solid_pipeline,
-                        &self.superbowl_cutout_pipeline,
-                        &self.opaque_pipeline,
-                        &self.double_sided_opaque_pipeline,
-                        &self.mirror_cutout_pipeline_1x,
-                    ),
-                };
-            let mut mpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rbr_rearview_mirror_rtt_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.mirror_renderer.color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rbr_car_shadow_pass"),
+                color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.mirror_renderer.depth_view,
+                    view: &self.shadow_map_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Discard,
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -6138,167 +5514,204 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            mpass.set_pipeline(m_sky_pipe);
-            stats.pipeline_switches += 1;
-            mpass.set_bind_group(0, &self.mirror_renderer.frame_bind_group, &[]);
+            spass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+            spass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
+            spass.set_index_buffer(scene_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            spass.set_bind_group(0, &self.shadow_pass_bind_group, &[]);
             stats.bind_group_switches += 1;
-            mpass.draw(0..3, 0..1);
+            stats.shadow_bind_group_switches += 1;
 
-            mpass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
-            mpass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
-            mpass.set_index_buffer(scene_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            let mut m_tex: Option<usize> = None;
-            let mut m_uniform: Option<u32> = None;
+            // 0.1 Car opaque shadow subpass (`opaque` + `cutout_solid`):
+            let mut opaque_pipe_bound = false;
+            let mut cur_tex_set: Option<usize> = None;
+            let mut cur_uniform_offset: Option<u32> = None;
+            for d in &scene_gpu.draws[opaque_shadow_slice] {
+                if d.lod == LodClass::Far
+                    || (6..=10).contains(&d.transform_slot)
+                    || d.transform_slot == CAMERA_FOLLOW_SLOT
+                    || d.car_view_scope == CarViewScope::InteriorOnly
+                {
+                    continue;
+                }
+                if !d.is_player_car && d.transform_slot == 0 {
+                    continue;
+                }
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
+                {
+                    continue;
+                }
+                if has_knocked
+                    && let Some(pid) = d.source_prop_id
+                    && self.knocked_props.contains(&pid)
+                {
+                    continue;
+                }
+                if !is_draw_light_switch_visible(
+                    car_lights,
+                    car_light_damage,
+                    headlight_damage,
+                    night_dusk,
+                    self.brake_disc_temps_k,
+                    d,
+                ) {
+                    continue;
+                }
+                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                {
+                    continue;
+                }
+                if d.transform_slot == 0 {
+                    if lod_culling_enabled
+                        && d.min_draw_dist_sq > 0.0
+                        && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
+                            < d.min_draw_dist_sq
+                    {
+                        stats.shadow_draws_culled += 1;
+                        continue;
+                    }
+                    if frustum_culling_enabled
+                        && !shadow_frustum
+                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                    {
+                        stats.shadow_draws_culled += 1;
+                        continue;
+                    }
+                }
+                if !opaque_pipe_bound {
+                    spass.set_pipeline(&self.shadow_opaque_pipeline);
+                    stats.pipeline_switches += 1;
+                    spass.set_bind_group(
+                        1,
+                        &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
+                        &[],
+                    );
+                    stats.bind_group_switches += 1;
+                    stats.shadow_bind_group_switches += 1;
+                    cur_tex_set = Some(scene_gpu.white_tex_set_idx);
+                    opaque_pipe_bound = true;
+                }
+                let u_off = if d.transform_slot == 0 {
+                    if d.is_foliage_sway {
+                        scene_gpu.static_sway_shadow_uniform_offset
+                    } else {
+                        scene_gpu.static_shadow_uniform_offset
+                    }
+                } else {
+                    d.uniform_offset
+                };
+                if cur_uniform_offset != Some(u_off) {
+                    spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
+                    stats.bind_group_switches += 1;
+                    stats.shadow_bind_group_switches += 1;
+                    cur_uniform_offset = Some(u_off);
+                }
+                spass.draw_indexed(
+                    d.first_index..d.first_index + d.index_count,
+                    d.vertex_offset,
+                    0..1,
+                );
+                stats.shadow_draws_submitted += 1;
+            }
 
-            let (m_depth_none_pipe, m_depth_ccw_pipe) = match &self.depth_only_pipelines_1x {
-                Some((n, c)) => (n, c),
-                None => (&self.depth_only_none_pipeline, &self.depth_only_ccw_pipeline),
-            };
-            let mirror_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>); 7] = [
-                (m_sb_solid_pipe, scene_gpu.sky_solid_range.clone(), 0..0),
-                (m_sb_cutout_pipe, scene_gpu.sky_cutout_range.clone(), 0..0),
-                (m_depth_none_pipe, scene_gpu.clip_planes_none_range.clone(), 0..0),
-                (m_depth_ccw_pipe, scene_gpu.clip_planes_ccw_range.clone(), 0..0),
-                (
-                    m_opaque_pipe,
-                    scene_gpu.opaque_range.clone(),
-                    scene_gpu.inst_opaque_range.clone(),
-                ),
-                (
-                    m_ds_opaque_pipe,
-                    scene_gpu.cutout_solid_range.clone(),
-                    scene_gpu.inst_cutout_solid_range.clone(),
-                ),
-                (
-                    m_cutout_pipe,
-                    scene_gpu.cutout_alpha_range.clone(),
-                    scene_gpu.inst_cutout_alpha_range.clone(),
-                ),
-            ];
-            for (pipe, draw_range, inst_range) in mirror_buckets {
-                let mut pipe_bound = false;
-                for d in &scene_gpu.draws[draw_range] {
-                    if d.hidden
-                        || d.lod == LodClass::Far
-                        || d.crew_role.is_some()
-                        || d.is_rearview_mirror
-                        || d.is_player_car
-                        || d.car_view_scope == CarViewScope::InteriorOnly
-                        || (1..=5).contains(&d.transform_slot)
-                        || d.transform_slot >= STEERING_WHEEL_SLOT
-                    {
-                        continue;
-                    }
-                    if let Some(want_green) = d.start_clock_lamp
-                        && (!self.start_clock_state.active
-                            || self.start_clock_state.green_light != want_green)
-                    {
-                        continue;
-                    }
-                    if has_knocked
-                        && let Some(pid) = d.source_prop_id
-                        && self.knocked_props.contains(&pid)
-                    {
-                        continue;
-                    }
-                    if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
-                        if frustum_culling_enabled
-                            && !mirror_frustum
-                                .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
-                        {
-                            continue;
-                        }
-                        let dist_sq = aabb_distance_sq(mirror_eye, d.bounds_min, d.bounds_max);
-                        if dist_sq > 420.0 * 420.0 {
-                            continue;
-                        }
-                        if lod_culling_enabled
-                            && d.min_draw_dist_sq > 0.0
-                            && dist_sq < d.min_draw_dist_sq
-                        {
-                            continue;
-                        }
-                        if lod_culling_enabled
-                            && d.max_draw_dist_sq > 0.0
-                            && dist_sq > d.max_draw_dist_sq
-                        {
-                            continue;
-                        }
-                    }
-                    if !pipe_bound {
-                        mpass.set_pipeline(pipe);
-                        stats.pipeline_switches += 1;
-                        pipe_bound = true;
-                    }
-                    if m_tex != Some(d.tex_set_idx) {
-                        mpass.set_bind_group(
-                            1,
-                            &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
-                            &[],
-                        );
-                        stats.bind_group_switches += 1;
-                        m_tex = Some(d.tex_set_idx);
-                    }
-                    if m_uniform != Some(d.uniform_offset) {
-                        mpass.set_bind_group(
-                            2,
-                            &scene_gpu.draw_uniform_bind_group,
-                            &[d.uniform_offset],
-                        );
-                        stats.bind_group_switches += 1;
-                        m_uniform = Some(d.uniform_offset);
-                    }
-                    mpass.draw_indexed(
-                        d.first_index..d.first_index + d.index_count,
-                        d.vertex_offset,
-                        0..1,
-                    );
-                    stats.mirror_draws_submitted += 1;
+            // 0.2 Car alpha-cutout shadow subpass:
+            let mut cutout_pipe_bound = false;
+            for d in &scene_gpu.draws[scene_gpu.cutout_alpha_range.clone()] {
+                if d.lod == LodClass::Far
+                    || (6..=10).contains(&d.transform_slot)
+                    || d.transform_slot == CAMERA_FOLLOW_SLOT
+                    || d.car_view_scope == CarViewScope::InteriorOnly
+                {
+                    continue;
                 }
-                for gi in inst_range {
-                    let range = self.instance_pass_slices[gi].mirror.clone();
-                    if range.is_empty() {
+                if !d.is_player_car && d.transform_slot == 0 {
+                    continue;
+                }
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
+                {
+                    continue;
+                }
+                if has_knocked
+                    && let Some(pid) = d.source_prop_id
+                    && self.knocked_props.contains(&pid)
+                {
+                    continue;
+                }
+                if !is_draw_light_switch_visible(
+                    car_lights,
+                    car_light_damage,
+                    headlight_damage,
+                    night_dusk,
+                    self.brake_disc_temps_k,
+                    d,
+                ) {
+                    continue;
+                }
+                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                {
+                    continue;
+                }
+                if d.transform_slot == 0 {
+                    if lod_culling_enabled
+                        && d.min_draw_dist_sq > 0.0
+                        && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
+                            < d.min_draw_dist_sq
+                    {
+                        stats.shadow_draws_culled += 1;
                         continue;
                     }
-                    let g = &scene_gpu.instanced_groups[gi];
-                    if !pipe_bound {
-                        mpass.set_pipeline(pipe);
-                        stats.pipeline_switches += 1;
-                        pipe_bound = true;
+                    if frustum_culling_enabled
+                        && !shadow_frustum
+                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                    {
+                        stats.shadow_draws_culled += 1;
+                        continue;
                     }
-                    if m_tex != Some(g.tex_set_idx) {
-                        mpass.set_bind_group(
-                            1,
-                            &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
-                            &[],
-                        );
-                        stats.bind_group_switches += 1;
-                        m_tex = Some(g.tex_set_idx);
-                    }
-                    if m_uniform != Some(g.uniform_offset) {
-                        mpass.set_bind_group(
-                            2,
-                            &scene_gpu.draw_uniform_bind_group,
-                            &[g.uniform_offset],
-                        );
-                        stats.bind_group_switches += 1;
-                        m_uniform = Some(g.uniform_offset);
-                    }
-                    mpass.draw_indexed(
-                        g.first_index..g.first_index + g.index_count,
-                        g.vertex_offset,
-                        range,
-                    );
-                    stats.mirror_draws_submitted += 1;
                 }
+                if !cutout_pipe_bound {
+                    spass.set_pipeline(&self.shadow_cutout_pipeline);
+                    stats.pipeline_switches += 1;
+                    cutout_pipe_bound = true;
+                }
+                if cur_tex_set != Some(d.tex_set_idx) {
+                    spass.set_bind_group(
+                        1,
+                        &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                        &[],
+                    );
+                    stats.bind_group_switches += 1;
+                    stats.shadow_bind_group_switches += 1;
+                    cur_tex_set = Some(d.tex_set_idx);
+                }
+                if cur_uniform_offset != Some(d.uniform_offset) {
+                    spass.set_bind_group(
+                        2,
+                        &scene_gpu.draw_uniform_bind_group,
+                        &[d.uniform_offset],
+                    );
+                    stats.bind_group_switches += 1;
+                    stats.shadow_bind_group_switches += 1;
+                    cur_uniform_offset = Some(d.uniform_offset);
+                }
+                spass.draw_indexed(
+                    d.first_index..d.first_index + d.index_count,
+                    d.vertex_offset,
+                    0..1,
+                );
+                stats.shadow_draws_submitted += 1;
             }
         }
 
-        // 0c. Dynamic time-sliced `128 × 128` LDR car environment cubemap RTT passes
+        // 0b. Dynamic time-sliced `128 × 128` LDR car environment cubemap RTT passes
         // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`) + 5-level 4-tap bilinear mip chain generation.
         if use_env_cube {
             let (e_sky_pipe, e_cloud_pipe, e_sb_solid_pipe, e_sb_cutout_pipe, e_opaque_pipe, e_ds_opaque_pipe, e_cutout_pipe) =
-                match self.mirror_pipelines_1x.as_ref() {
+                match self.env_cube_pipelines_1x.as_ref() {
                     Some((sky, cloud, sb_s, sb_c, opq, ds_opq)) => (
                         sky,
                         cloud,
@@ -6306,7 +5719,7 @@ impl Renderer {
                         sb_c,
                         opq,
                         ds_opq,
-                        &self.mirror_cutout_pipeline_1x,
+                        &self.env_cube_cutout_pipeline_1x,
                     ),
                     None => (
                         &self.sky_pipeline,
@@ -6315,7 +5728,7 @@ impl Renderer {
                         &self.superbowl_cutout_pipeline,
                         &self.opaque_pipeline,
                         &self.double_sided_opaque_pipeline,
-                        &self.mirror_cutout_pipeline_1x,
+                        &self.env_cube_cutout_pipeline_1x,
                     ),
                 };
             for &(face, face_frustum) in env_cube_plan.iter().flatten() {
@@ -6446,7 +5859,6 @@ impl Renderer {
                             if d.hidden
                                 || lod_skip
                                 || d.crew_role.is_some()
-                                || d.is_rearview_mirror
                                 || d.is_player_car
                                 || d.car_view_scope == CarViewScope::InteriorOnly
                                 || (1..=10).contains(&d.transform_slot)
@@ -6814,12 +6226,7 @@ impl Renderer {
                         stats.pipeline_switches += 1;
                         *pipe_bound = true;
                     }
-                    if d.is_rearview_mirror && render_mirror_rtt {
-                        pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
-                        stats.bind_group_switches += 1;
-                        stats.main_bind_group_switches += 1;
-                        *cur_tex_set = None;
-                    } else if *cur_tex_set != Some(d.tex_set_idx) {
+                    if *cur_tex_set != Some(d.tex_set_idx) {
                         pass.set_bind_group(
                             1,
                             &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
@@ -7292,12 +6699,7 @@ impl Renderer {
                 stats.pipeline_switches += 1;
                 for &draw_idx in &self.cutout_vis_scratch {
                     let d = &scene_gpu.draws[draw_idx];
-                    if d.is_rearview_mirror && render_mirror_rtt {
-                        pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
-                        stats.bind_group_switches += 1;
-                        stats.main_bind_group_switches += 1;
-                        cur_tex_set = None;
-                    } else if cur_tex_set != Some(d.tex_set_idx) {
+                    if cur_tex_set != Some(d.tex_set_idx) {
                         pass.set_bind_group(
                             1,
                             &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
@@ -7596,12 +6998,7 @@ impl Renderer {
                                     scene_vb_bound = true;
                                 }
                             }
-                            if d.is_rearview_mirror && render_mirror_rtt {
-                                pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
-                                stats.bind_group_switches += 1;
-                                stats.main_bind_group_switches += 1;
-                                cur_tex_set = None;
-                            } else if cur_tex_set != Some(d.tex_set_idx) {
+                            if cur_tex_set != Some(d.tex_set_idx) {
                                 pass.set_bind_group(
                                     1,
                                     &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
@@ -7864,68 +7261,8 @@ impl Renderer {
             );
         }
 
-        // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
-        let vr_floating_quad = vr_plan_opt
-            .as_ref()
-            .is_some_and(|p| p.use_floating_quad);
-        let hud_scale = self
-            .hud_state
-            .as_ref()
-            .map_or(1.0, |h| h.hud_config.sanitized_scale());
-        let vr_mirror_overlay = vr_floating_quad && render_mirror_rtt && virtual_mirror_drawn;
-        if render_mirror_rtt && virtual_mirror_drawn && !vr_floating_quad {
-            self.mirror_renderer.render_overlay(
-                &self.queue,
-                &mut encoder,
-                target_view,
-                width,
-                height,
-                ui_viewport_rect,
-                hud_scale,
-            );
-        }
-
         let vr_ov_w = (width / 2).clamp(320, 1280);
         let vr_ov_h = height.clamp(240, 1080);
-        let turntable_overlay = if self.loading_state.is_none()
-            && self.turntable_renderer.has_car()
-            && let Some(menu) = self.menu_state.as_ref()
-            && let Some(cp) = menu.car_preview.as_ref()
-            && cp.has_model
-            && let Some(rects) = car_turntable_rects(
-                if vr_floating_quad {
-                    (vr_ov_w, vr_ov_h)
-                } else {
-                    ui_viewport_rect.map_or((width, height), |r| (r[2], r[3]))
-                },
-                menu,
-            )
-        {
-            let shifted_vp = if vr_floating_quad {
-                rects.viewport
-            } else if let Some([vx, vy, _, _]) = ui_viewport_rect {
-                [
-                    rects.viewport[0] + vx as f32,
-                    rects.viewport[1] + vy as f32,
-                    rects.viewport[2],
-                    rects.viewport[3],
-                ]
-            } else {
-                rects.viewport
-            };
-            if self.turntable_renderer.render_offscreen(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                shifted_vp,
-            ) {
-                Some((shifted_vp, cp.hovered))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
         let rbrhud_overlay_visible = self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
             && self.menu_state.is_none()
@@ -7959,11 +7296,7 @@ impl Renderer {
         if let Some(ref vr_plan) = vr_plan_opt
             && vr_plan.use_floating_quad
         {
-            if rbrhud_overlay_visible
-                || has_hud_draw
-                || vr_mirror_overlay
-                || turntable_overlay.is_some()
-            {
+            if rbrhud_overlay_visible || has_hud_draw {
                 let ov_w = vr_ov_w;
                 let ov_h = vr_ov_h;
                 let ov_view = self
@@ -7986,17 +7319,6 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                }
-                if vr_mirror_overlay {
-                    self.mirror_renderer.render_overlay(
-                        &self.queue,
-                        &mut encoder,
-                        ov_view,
-                        ov_w,
-                        ov_h,
-                        None,
-                        hud_scale,
-                    );
                 }
                 self.rbrhud_overlay_renderer.render(
                     &self.device,
@@ -8050,16 +7372,6 @@ impl Renderer {
                     );
                 } else {
                     self.hud_renderer.clear_last_quad_count();
-                }
-                if let Some((viewport_rect, hovered)) = turntable_overlay {
-                    self.turntable_renderer.render_overlay(
-                        &self.queue,
-                        &mut encoder,
-                        ov_view,
-                        (ov_w, ov_h),
-                        viewport_rect,
-                        hovered,
-                    );
                 }
                 let ov_aspect = ov_w as f32 / ov_h.max(1) as f32;
                 let is_menu_quad = self.menu_state.is_some()
@@ -8149,19 +7461,6 @@ impl Renderer {
             } else {
                 self.hud_renderer.clear_last_quad_count();
             }
-        }
-
-        if !vr_floating_quad
-            && let Some((viewport_rect, hovered)) = turntable_overlay
-        {
-            self.turntable_renderer.render_overlay(
-                &self.queue,
-                &mut encoder,
-                target_view,
-                (width, height),
-                viewport_rect,
-                hovered,
-            );
         }
 
         self.last_frame_stats = stats;
@@ -8525,7 +7824,7 @@ fn build_scene_gpu_resources(
         })
     };
 
-    // Reserve shared opaque shadow-pass uniforms (slot 0 static, slot 0 swaying foliage, & instanced).
+    // Reserve shared opaque shadow-pass uniforms (slot 0 static & slot 0 swaying foliage).
     let static_shadow_uniform_offset = intern_uniform(&DrawUniform {
         base_color: [1.0; 4],
         flags: [0.0; 4],
@@ -8542,16 +7841,6 @@ fn build_scene_gpu_resources(
         extra: [0.0, 0.0, 0.0, BtbShaderMode::LbsFoliageSway as u32 as f32],
         spec_color: [0.0; 4],
         inst_flags: [0.0; 4],
-        uv_scroll_01: [0.0; 4],
-        uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
-        car_shader_params: [0.0, 1.0, 3.0, 0.55],
-    });
-    let instanced_shadow_uniform_offset = intern_uniform(&DrawUniform {
-        base_color: [1.0; 4],
-        flags: [0.0; 4],
-        extra: [0.0; 4],
-        spec_color: [0.0; 4],
-        inst_flags: [1.0, 0.0, 0.0, 0.0],
         uv_scroll_01: [0.0; 4],
         uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
         car_shader_params: [0.0, 1.0, 3.0, 0.55],
@@ -8650,8 +7939,6 @@ fn build_scene_gpu_resources(
             extra: [
                 if d.cloud_name.is_some() {
                     3.0
-                } else if d.is_rearview_mirror {
-                    2.0
                 } else if d.is_sky {
                     1.0
                 } else {
@@ -8725,7 +8012,6 @@ fn build_scene_gpu_resources(
             light_switch: d.light_switch,
             lamp_role: d.lamp_role,
             crew_role: d.crew_role,
-            is_rearview_mirror: d.is_rearview_mirror,
             is_player_car: d.is_player_car,
             car_view_scope: d.car_view_scope,
             cockpit_part: d.cockpit_part,
@@ -8782,7 +8068,6 @@ fn build_scene_gpu_resources(
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut orig_draw_to_sorted: Vec<Option<usize>> = vec![None; scene.draws.len()];
     let mut gpu_draws: Vec<GpuDraw> = Vec::with_capacity(pending_draws.len());
-    let mut has_3d_mirror_mesh = false;
     let mut has_interior_cockpit_draws = false;
     let mut has_player_car = false;
     for (draw_idx, p) in pending_draws.into_iter().enumerate() {
@@ -8794,7 +8079,6 @@ fn build_scene_gpu_resources(
         {
             char_draw_indices[ci].push(draw_idx);
         }
-        has_3d_mirror_mesh |= p.gpu.is_rearview_mirror;
         has_interior_cockpit_draws |= p.gpu.car_view_scope == CarViewScope::InteriorOnly;
         has_player_car |= p.gpu.is_player_car;
         gpu_draws.push(p.gpu);
@@ -9039,7 +8323,6 @@ fn build_scene_gpu_resources(
         draw_uniform_bind_group,
         static_shadow_uniform_offset,
         static_sway_shadow_uniform_offset,
-        instanced_shadow_uniform_offset,
         tex_set_bind_groups,
         white_tex_set_idx,
         unique_tex_sets,
@@ -9066,7 +8349,6 @@ fn build_scene_gpu_resources(
         char_draw_indices,
         orig_draw_to_sorted,
         headlight_anchors,
-        has_3d_mirror_mesh,
         has_interior_cockpit_draws,
         has_player_car,
     }
@@ -9197,15 +8479,6 @@ fn initial_models_for_scene(scene: &SceneData) -> [glam::Mat4; MAX_MODEL_SLOTS] 
         .or(scene.car_wiper_right_node)
         .map_or(initial_body, |(n, _)| initial_body * n);
     models
-}
-
-pub(crate) fn upload_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    asset: &TextureAsset,
-    supports_bc: bool,
-) -> wgpu::TextureView {
-    upload_texture_with_space(device, queue, asset, supports_bc, false)
 }
 
 fn upload_texture_with_space(
@@ -9546,7 +8819,7 @@ mod tests {
     fn csm_texel_snapping_eliminates_subtexel_shadow_swim() {
         let sun_dir = glam::Vec3::new(0.42, 0.78, -0.46).normalize();
         let world_pt = glam::Vec3::new(12.3, 1.5, -7.8);
-        let half_ext = SHADOW_CASCADE_HALF_EXTENTS[0];
+        let half_ext = SHADOW_HALF_EXTENT;
         let vp_a = compute_shadow_view_proj(glam::Vec3::new(10.0, 0.0, -5.0), sun_dir, half_ext, 180.0, 110.0);
         let vp_b = compute_shadow_view_proj(glam::Vec3::new(11.37, 0.25, -4.19), sun_dir, half_ext, 180.0, 110.0);
 

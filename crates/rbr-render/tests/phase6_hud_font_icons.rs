@@ -402,7 +402,6 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
             coolant: rbr_render::HudLampState::Warn,
             ..HudWarnings::default()
         },
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: None,
@@ -416,7 +415,6 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     }
 }
@@ -694,7 +692,6 @@ fn p6_hud_sdf_typography_and_pacenote_icons_gpu() {
         hovered_row: Some((MenuFocusPane::Stages, 1)),
         panel: None,
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     }));
     let img_menu = renderer.render_to_rgba8(1280, 720, &cam).expect("render menu");
