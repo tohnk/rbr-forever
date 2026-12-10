@@ -887,10 +887,6 @@ pub struct VehicleSim {
     pub powertrain: PowertrainState,
     pub state: VehicleState,
     pub ffb_settings: FfbSettings,
-    /// Stage A/B fidelity mode (`AuthenticNgp75` default; `StageBEnhanced` fixes `STAGE-B-S2-1`).
-    fidelity_mode: rbr_formats::FidelityMode,
-    /// Opt-in experimental `STAGE-B-S2-3` toggle (`false` default): off-throttle ALS exhaust enthalpy.
-    experimental_als_enthalpy: bool,
     ffb_torque_filtered: f32,
     gravity_z: f32,
     smoothed_steer: f32,
@@ -960,8 +956,6 @@ impl VehicleSim {
             powertrain,
             state: VehicleState::default(),
             ffb_settings: FfbSettings::default(),
-            fidelity_mode: rbr_formats::FidelityMode::default(),
-            experimental_als_enthalpy: false,
             ffb_torque_filtered: 0.0,
             gravity_z,
             smoothed_steer: 0.0,
@@ -1162,8 +1156,6 @@ impl VehicleSim {
             };
             damage.set_panel_state(panel, st);
         }
-        damage.stage_b_deform_propagate_all =
-            self.fidelity_mode.fixes_deform_neighbor_propagation();
         self.state.damage = damage;
         self.state.panel_loose_angle_rad = [0.0; 7];
         self.state.panel_loose_vel_rads = [0.0; 7];
@@ -1547,37 +1539,6 @@ impl VehicleSim {
         self.hinged_spring_pos = snap.hinged_spring_pos;
         self.passenger_gforce = snap.passenger_gforce;
         self.panel_loosen_cooldown_s = snap.panel_loosen_cooldown_s;
-        self.state.damage.stage_b_deform_propagate_all =
-            self.fidelity_mode.fixes_deform_neighbor_propagation();
-        self.powertrain.experimental_als_enthalpy = self.experimental_als_enthalpy;
-    }
-
-    /// Updates the Stage A/B simulation fidelity mode (default `AuthenticNgp75`, preserved across
-    /// [`Self::reset`] and [`Self::restore_snapshot`]).
-    pub fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
-        self.fidelity_mode = mode;
-        let prop_all = mode.fixes_deform_neighbor_propagation();
-        self.state.damage.stage_b_deform_propagate_all = prop_all;
-        self.stage_start_damage.stage_b_deform_propagate_all = prop_all;
-    }
-
-    /// Returns the active Stage A/B simulation fidelity mode.
-    #[must_use]
-    pub const fn fidelity_mode(&self) -> rbr_formats::FidelityMode {
-        self.fidelity_mode
-    }
-
-    /// Updates the opt-in experimental `STAGE-B-S2-3` ALS exhaust-chamber enthalpy toggle
-    /// (default `false`, independent of [`FidelityMode`], preserved across reset/restore).
-    pub fn set_experimental_als_enthalpy(&mut self, enabled: bool) {
-        self.experimental_als_enthalpy = enabled;
-        self.powertrain.experimental_als_enthalpy = enabled;
-    }
-
-    /// Returns whether experimental ALS exhaust-chamber enthalpy injection is active.
-    #[must_use]
-    pub const fn experimental_als_enthalpy(&self) -> bool {
-        self.experimental_als_enthalpy
     }
 
     /// Resets the car to the stage start line, snapped flush onto the `.col` terrain surface
@@ -1679,13 +1640,11 @@ impl VehicleSim {
         } else {
             std::array::from_fn(|i| self.state.wheels[i].unwrapped_spin_angle)
         };
-        let mut target_damage = if reset_sim_time {
+        let target_damage = if reset_sim_time {
             self.stage_start_damage
         } else {
             self.state.damage
         };
-        target_damage.stage_b_deform_propagate_all =
-            self.fidelity_mode.fixes_deform_neighbor_propagation();
         let engine_alive = target_damage.is_engine_alive();
 
         if reset_sim_time {
@@ -1709,7 +1668,6 @@ impl VehicleSim {
             self.powertrain.clutch_bite_threshold = preserved_bite_thresh;
             self.powertrain.neutral_lock = preserved_neutral_lock;
             self.powertrain.gear_protection = preserved_gear_protection;
-            self.powertrain.experimental_als_enthalpy = self.experimental_als_enthalpy;
             if target_damage.hydrolocked {
                 self.powertrain.water_intake_load = 1.0;
             }
@@ -2649,7 +2607,6 @@ impl VehicleSim {
                     tf.mu_lat,
                     v_hub_mag,
                     dt,
-                    self.fidelity_mode.fixes_static_scrub_symmetry(),
                 );
                 tf.aligning_torque_mz += scrub_mz;
                 // Rolling resistance acts as wheel-spin torque inside `step_tyre_forces` and already
@@ -2716,14 +2673,8 @@ impl VehicleSim {
             // `CWheel::ComputeGyroscopicTorqueLocal` (`0x0053afb0`, called at `0x0053e879..0x0053e8ba`,
             // unpatched in `NGP.dll` rev 779): subtracts `omega_knuckle × (0.14 * omega_w * axle)`
             // from chassis torque on all 4 wheels (grounded + airborne), after kingpin FFB projection.
-            // Stage A (`AuthenticNgp75`) reproduces retail's missing `is_steered` guard on rear toe
-            // links (`0x0053aef0`); Stage B (`StageBEnhanced`, `STAGE-B-S2-1`) gates `steer_omega`
-            // strictly to `wcfg.is_steered`.
             const WHEEL_GYRO_SPIN_INERTIA_KG_M2: f32 = 0.14;
-            let allow_steer_gyro =
-                !self.fidelity_mode.fixes_rear_wheel_gyro_steer_rate() || wcfg.is_steered;
-            let steer_omega = if allow_steer_gyro && wcfg.strut.valid && pose.inv_rack.abs() > 0.001
-            {
+            let steer_omega = if wcfg.strut.valid && pose.inv_rack.abs() > 0.001 {
                 rack_vel * (pose.inv_arm / pose.inv_rack)
             } else {
                 0.0
@@ -3205,19 +3156,9 @@ impl VehicleSim {
             }
             let local_accel = new_rot.conjugate() * a_world_phys;
             // Exact retail `RBR!0x00523160` (`0x0052319f..0x005231db`): `R_car^T * (a_world + g_world)`
-            // preserves Warthog's retail `+ g` sign in Stage A (`STAGE-B-S2-5`); Stage B applies
-            // physically exact proper acceleration `R_car^T * (a_world - g_world)` so gravity
-            // settles the passenger downward (`-Z`) into the seat rather than floating upward (`+Z`).
+            // preserves Warthog's retail `+ g` sign.
             let g_world = Vec3::new(0.0, 0.0, self.gravity_z);
-            let passenger_world_accel = if self
-                .fidelity_mode
-                .fixes_passenger_proper_accel_and_codriver_shake()
-            {
-                a_world_phys - g_world
-            } else {
-                a_world_phys + g_world
-            };
-            let passenger_accel_local = new_rot.conjugate() * passenger_world_accel;
+            let passenger_accel_local = new_rot.conjugate() * (a_world_phys + g_world);
             self.passenger_gforce.step(passenger_accel_local, dt);
             self.state.passenger_head_pos_vf = self.passenger_gforce.head_pos;
             self.state.passenger_torso_pos_vf = self.passenger_gforce.torso_pos;
@@ -5438,10 +5379,7 @@ mod snapshot_tests {
             "open coast must not latch fatal_acceleration_triggered"
         );
 
-        // `STAGE-B-S2-2` & `STAGE-B-S2-5`: `set_fidelity_mode(StageBEnhanced)` propagates
-        // `stage_b_deform_propagate_all` across `set_damage`/`reset`/`restore_snapshot` AND flips
-        // `CPassenger` resting vertical equilibrium from Stage A upward float (`+Z`) to Stage B
-        // proper-acceleration downward seat settle (`-Z`).
+        // Retail `0x0052319f` `a_world + g` floats passenger upward (`+Z`) at rest.
         let mut sim_a = VehicleSim::new(
             sim_open.config.clone(),
             TyreCompound::default_for(StageSurface::Tarmac),
@@ -5449,46 +5387,13 @@ mod snapshot_tests {
             Vec3::new(0.0, 0.0, 0.1),
             Vec3::NEG_Y,
         );
-        let mut sim_b = sim_a.clone();
-        sim_b.set_fidelity_mode(rbr_formats::FidelityMode::StageBEnhanced);
-        assert!(!sim_a.state.damage.stage_b_deform_propagate_all);
-        assert!(sim_b.state.damage.stage_b_deform_propagate_all);
-        // `STAGE-B-S2-3` experimental ALS toggle stays OFF under StageBEnhanced by default and
-        // survives reset / snapshot restore independently when enabled.
-        assert!(!sim_b.experimental_als_enthalpy());
-        assert!(!sim_b.powertrain.experimental_als_enthalpy);
-        sim_b.set_experimental_als_enthalpy(true);
-        assert!(sim_b.experimental_als_enthalpy());
-        assert!(sim_b.powertrain.experimental_als_enthalpy);
-        sim_b.set_damage(VehicleDamageState::default());
-        assert!(sim_b.state.damage.stage_b_deform_propagate_all);
-        sim_b.reset(&open_stage);
-        assert!(sim_b.state.damage.stage_b_deform_propagate_all);
-        assert!(sim_b.powertrain.experimental_als_enthalpy);
-        let snap_a = sim_a.capture_snapshot();
-        sim_b.restore_snapshot(&snap_a);
-        assert!(
-            sim_b.state.damage.stage_b_deform_propagate_all,
-            "restore_snapshot must keep StageBEnhanced deform propagation enabled"
-        );
-        assert!(
-            sim_b.powertrain.experimental_als_enthalpy,
-            "restore_snapshot must keep experimental_als_enthalpy enabled"
-        );
-        sim_b.set_experimental_als_enthalpy(false);
         for _ in 0..300 {
             sim_a.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);
-            sim_b.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);
         }
         assert!(
             sim_a.state.passenger_head_pos_vf.z > 0.001,
-            "Stage A retail `a_world + g` must float passenger upward (+Z): {:?}",
+            "Retail `a_world + g` must float passenger upward (+Z): {:?}",
             sim_a.state.passenger_head_pos_vf
-        );
-        assert!(
-            sim_b.state.passenger_head_pos_vf.z < -0.001,
-            "Stage B proper-accel `a_world - g` must settle passenger downward (-Z): {:?}",
-            sim_b.state.passenger_head_pos_vf
         );
     }
 

@@ -455,11 +455,9 @@ fn update_single_deform_zone(damage: &mut VehicleDamageState, zone: usize, raw: 
 }
 
 /// Accumulates monotonic plastic body deformation on `zone` and its `deform_neighbors`
-/// (`rbr_sse_non4gb:0x004edee0`).
-///
-/// In Stage A (default: `damage.stage_b_deform_propagate_all == false`), faithfully reproduces the
-/// binary's C++ short-circuit `||` at `0x004edf66`: neighbor propagation only executes when the
-/// primary zone (and earlier neighbors) failed to exceed their previous `deform_raw`.
+/// (`rbr_sse_non4gb:0x004edee0`), reproducing retail's C++ short-circuit `||` at `0x004edf66`:
+/// neighbor propagation only executes when the primary zone (and earlier neighbors) failed to
+/// exceed their previous `deform_raw`.
 ///
 /// Provenance: rbr_sse_non4gb:0x004edee0
 pub fn accumulate_deform_zone(
@@ -483,10 +481,8 @@ pub fn accumulate_deform_zone(
         if nb_zone == 0 {
             break;
         }
-        if damage.stage_b_deform_propagate_all {
-            any_updated |= update_single_deform_zone(damage, usize::from(nb_zone), weight * raw);
-        } else if !any_updated {
-            // Exact Stage A binary short-circuit (`0x004edf66: test eax, eax; jne 0x4edfb7`).
+        if !any_updated {
+            // Exact retail binary short-circuit (`0x004edf66: test eax, eax; jne 0x4edfb7`).
             any_updated = update_single_deform_zone(damage, usize::from(nb_zone), weight * raw);
         }
     }
@@ -979,32 +975,20 @@ mod tests {
     }
 
     #[test]
-    fn deform_0x004edee0_stage_a_short_circuit_vs_stage_b_neighbor_propagation() {
-        // Stage A (`0x004edf66` short-circuit `||`): first hit on zone 8 increases zone 8,
+    fn deform_0x004edee0_retail_short_circuit_neighbor_propagation() {
+        // Retail (`0x004edf66` short-circuit `||`): first hit on zone 8 increases zone 8,
         // so deform neighbors (14, 10, 7, 1) do NOT update on the first hit.
         let mut dmg_a = VehicleDamageState::default();
         assert!(accumulate_deform_zone(&mut dmg_a, 8, 1_500.0, 1.0));
         assert!((dmg_a.deform_zones[8] - 0.75).abs() < 1e-5);
-        assert_eq!(dmg_a.deform_zones[14], 0.0, "Stage A skips neighbor 14 on first hit");
-        assert_eq!(dmg_a.deform_zones[10], 0.0, "Stage A skips neighbor 10 on first hit");
+        assert_eq!(dmg_a.deform_zones[14], 0.0, "retail skips neighbor 14 on first hit");
+        assert_eq!(dmg_a.deform_zones[10], 0.0, "retail skips neighbor 10 on first hit");
 
         // Second equal hit fails to beat zone 8's `deform_raw`, so first neighbor (14, w=0.7) updates,
         // and short-circuits before neighbor 10!
         assert!(accumulate_deform_zone(&mut dmg_a, 8, 1_500.0, 1.0));
         assert!((dmg_a.deform_zones[14] - 0.525).abs() < 1e-5);
-        assert_eq!(dmg_a.deform_zones[10], 0.0, "Stage A stops after first updated neighbor");
-
-        // Stage B (`stage_b_deform_propagate_all = true`): updates all 4 neighbors on first hit.
-        let mut dmg_b = VehicleDamageState {
-            stage_b_deform_propagate_all: true,
-            ..VehicleDamageState::default()
-        };
-        assert!(accumulate_deform_zone(&mut dmg_b, 8, 1_500.0, 1.0));
-        assert!((dmg_b.deform_zones[8] - 0.75).abs() < 1e-5);
-        assert!((dmg_b.deform_zones[14] - 0.525).abs() < 1e-5);
-        assert!((dmg_b.deform_zones[10] - 0.525).abs() < 1e-5);
-        assert!((dmg_b.deform_zones[7] - 0.30).abs() < 1e-5);
-        assert!((dmg_b.deform_zones[1] - 0.30).abs() < 1e-5);
+        assert_eq!(dmg_a.deform_zones[10], 0.0, "retail stops after first updated neighbor");
     }
 
     #[test]

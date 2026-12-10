@@ -615,8 +615,6 @@ impl RallySchoolCurriculum {
                 ..SchoolPassOutcome::default()
             };
         }
-        let prev_basic_dip = self.basic_diploma();
-        let prev_adv_dip = self.advanced_diploma();
         let prev_all_gold = self.is_advanced_all_gold();
         let next_was_unpassed = self
             .lessons
@@ -641,15 +639,11 @@ impl RallySchoolCurriculum {
         let unlocked_car_slot = (!prev_all_gold && self.is_advanced_all_gold())
             .then_some(SCHOOL_ALL_GOLD_CAR_SLOT);
 
-        let new_basic_dip = self.basic_diploma();
-        let new_adv_dip = self.advanced_diploma();
-        let awarded_diploma = if new_adv_dip > prev_adv_dip {
-            Some((SchoolDiplomaTrack::Advanced, new_adv_dip))
-        } else if new_basic_dip > prev_basic_dip {
-            Some((SchoolDiplomaTrack::Basic, new_basic_dip))
-        } else {
-            None
-        };
+        // Retail `0x00565a80` (`STAGE-B-S4-5`): computes the diploma tier but writes `0xFFFFFFFF`
+        // to the award slot, so `CSchoolAwardUI` never renders `RS_DIP_B` / `RS_DIP_A` diplomas
+        // (while `basic_diploma()` / `advanced_diploma()` / `is_advanced_all_gold()` still drive
+        // Car 07 unlock and `school.ini` persistence).
+        let awarded_diploma = None;
 
         SchoolPassOutcome {
             old_medal,
@@ -2162,16 +2156,14 @@ mod tests {
         assert_eq!(SCHOOL_OOB_FAULT_KEYS[13], "OOB_TTFAIL"); // A9 tickertapes
 
         // 3. Progression & Unlocks (`0x005699ba` + `0x00565a80`):
-        //    Passing B5 (`idx 4`) backfills B1..B4 and awards Basic Diploma!
+        //    Passing B5 (`idx 4`) backfills B1..B4 and computes Basic Diploma (while retail
+        //    `0x00565a80` suppresses the UI award banner via `0xFFFFFFFF`).
         let b5_out = school.record_lesson_pass(4, 85.0, SchoolMedal::Silver);
         assert_eq!(b5_out.unlocked_lesson_idx, Some(5)); // B6
-        assert_eq!(
-            b5_out.awarded_diploma,
-            Some((SchoolDiplomaTrack::Basic, SchoolMedal::Silver))
-        );
+        assert_eq!(b5_out.awarded_diploma, None);
         assert_eq!(school.basic_diploma(), SchoolMedal::Silver);
 
-        // Passing A1 (`idx 6`) unlocks stage 53 (Bisanne); all-Gold A1..A12 unlocks Car 07 + Advanced Gold Diploma!
+        // Passing A1 (`idx 6`) unlocks stage 53 (Bisanne); all-Gold A1..A12 unlocks Car 07.
         let a1_out = school.record_lesson_pass(6, 15.0, SchoolMedal::Gold);
         assert_eq!(a1_out.unlocked_stage_id, Some(53));
         assert_eq!(a1_out.unlocked_car_slot, None);
@@ -2181,10 +2173,8 @@ mod tests {
         let a12_out = school.record_lesson_pass(16, 70.0, SchoolMedal::Gold);
         assert_eq!(a12_out.unlocked_stage_id, Some(71));
         assert_eq!(a12_out.unlocked_car_slot, Some(SCHOOL_ALL_GOLD_CAR_SLOT));
-        assert_eq!(
-            a12_out.awarded_diploma,
-            Some((SchoolDiplomaTrack::Advanced, SchoolMedal::Gold))
-        );
+        assert_eq!(a12_out.awarded_diploma, None);
+        assert_eq!(school.advanced_diploma(), SchoolMedal::Gold);
     }
 
     #[test]

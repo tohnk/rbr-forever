@@ -100,8 +100,7 @@ pub struct GameCatalog {
     pub stages: Vec<CatalogStage>,
     pub cars: Vec<CatalogCar>,
     /// `Maps/Tracks*.ini` `[MapNNN] Surface=` overrides (`0=Tarmac, 1=Gravel, 2=Snow`), retained
-    /// so [`Self::stage_surface_hint`] can dynamically apply `STAGE-B-S6-10` (`map_id == 94`)
-    /// when `FidelityMode` toggles live.
+    /// for [`Self::stage_surface_hint`] (which faithfully follows retail `0x004968c0` `10..=86`).
     pub tracks_ini_overrides: HashMap<u32, u32>,
 }
 
@@ -135,15 +134,9 @@ impl GameCatalog {
         }
     }
 
-    /// Returns the effective surface hint (`"TARMAC"`, `"GRAVEL"`, `"SNOW"`) for `stage` under
-    /// `fidelity` (`STAGE-B-S6-10`: `map_id == 94` without a `Tracks.ini` override resolves to
-    /// `"GRAVEL"` in Stage A `AuthenticNgp75` and `"TARMAC"` in `StageBEnhanced`).
+    /// Returns the effective retail surface hint (`"TARMAC"`, `"GRAVEL"`, `"SNOW"`) for `stage`.
     #[must_use]
-    pub fn stage_surface_hint<'a>(
-        &self,
-        stage: &'a CatalogStage,
-        fidelity: crate::fidelity::FidelityMode,
-    ) -> &'a str {
+    pub fn stage_surface_hint<'a>(&self, stage: &'a CatalogStage) -> &'a str {
         if stage.kind == StageFormatKind::ClassicLbs {
             let stem_low = Path::new(&stage.spec)
                 .file_stem()
@@ -153,10 +146,9 @@ impl GameCatalog {
             if let Some(track_id) = extract_vanilla_track_id(&stem_low)
                 && track_id <= 94
             {
-                return match crate::ini::ngp_resolve_stage_surface_code_with_fidelity(
+                return match crate::ini::ngp_resolve_stage_surface_code(
                     track_id,
                     self.tracks_ini_overrides.get(&track_id).copied(),
-                    fidelity,
                 ) {
                     1 => "TARMAC",
                     2 => "SNOW",
@@ -412,20 +404,6 @@ fn resolve_classic_surface_hint(
     stem: &Path,
     overrides: &HashMap<u32, u32>,
 ) -> String {
-    resolve_classic_surface_hint_with_fidelity(
-        name,
-        stem,
-        overrides,
-        crate::fidelity::FidelityMode::AuthenticNgp75,
-    )
-}
-
-fn resolve_classic_surface_hint_with_fidelity(
-    name: &str,
-    stem: &Path,
-    overrides: &HashMap<u32, u32>,
-    fidelity: crate::fidelity::FidelityMode,
-) -> String {
     let stem_low = stem
         .file_stem()
         .and_then(|s| s.to_str())
@@ -438,9 +416,7 @@ fn resolve_classic_surface_hint_with_fidelity(
             return hint.to_string();
         }
         if track_id <= 94 {
-            return match crate::ini::ngp_resolve_stage_surface_code_with_fidelity(
-                track_id, None, fidelity,
-            ) {
+            return match crate::ini::ngp_resolve_stage_surface_code(track_id, None) {
                 1 => "TARMAC",
                 2 => "SNOW",
                 _ => "GRAVEL",
@@ -1220,8 +1196,7 @@ mod tests {
             "SNOW"
         );
 
-        // FMT-7 / STAGE-B-S6-10: map_id == 94 without Tracks.ini override is GRAVEL in Stage A
-        // (matching NGP 0x100d12b3 10..=86 switch) and TARMAC in Stage B (`StageBEnhanced`).
+        // Retail NGP 0x100d12b3 10..=86 switch resolves map_id == 94 without Tracks.ini override to GRAVEL.
         assert_eq!(
             resolve_classic_surface_hint("track-94_M", Path::new("Maps/track-94_M"), &overrides),
             "GRAVEL"
@@ -1237,13 +1212,6 @@ mod tests {
             cars: Vec::new(),
             tracks_ini_overrides: HashMap::new(),
         };
-        assert_eq!(
-            cat.stage_surface_hint(&cat.stages[0], crate::fidelity::FidelityMode::AuthenticNgp75),
-            "GRAVEL"
-        );
-        assert_eq!(
-            cat.stage_surface_hint(&cat.stages[0], crate::fidelity::FidelityMode::StageBEnhanced),
-            "TARMAC"
-        );
+        assert_eq!(cat.stage_surface_hint(&cat.stages[0]), "GRAVEL");
     }
 }

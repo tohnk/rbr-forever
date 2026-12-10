@@ -1883,27 +1883,6 @@ impl StageCollision {
     /// Provenance: rbr_sse_non4gb:0x004fe5e0, rbr_sse_non4gb:0x00488840
     #[must_use]
     pub fn push_sphere_out_of_triangles(&self, pos_phys: Vec3, radius_m: f32) -> (Vec3, bool) {
-        self.push_sphere_out_of_triangles_with_fidelity(
-            pos_phys,
-            radius_m,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        )
-    }
-
-    /// Fidelity-aware chase-camera sphere push-out (`RBR!0x004fe5e0`, `STAGE-B-S2-4`):
-    /// - Stage A (`AuthenticNgp75`): pushes along `tri.normal` by `(r - plane_d)` when `0 < plane_d < r`.
-    /// - Stage B (`StageBEnhanced`): pushes along the exact closest-point separation vector
-    ///   `(cur - closest).normalize()` by `(r - dist)`, avoiding sudden lateral snaps when skimming
-    ///   triangle edges/corners while keeping backfaces ignored (`plane_d <= 0`).
-    ///
-    /// Provenance: rbr_sse_non4gb:0x004fe5e0, rbr_sse_non4gb:0x00488840
-    #[must_use]
-    pub fn push_sphere_out_of_triangles_with_fidelity(
-        &self,
-        pos_phys: Vec3,
-        radius_m: f32,
-        fidelity: rbr_formats::FidelityMode,
-    ) -> (Vec3, bool) {
         if !pos_phys.is_finite() || !radius_m.is_finite() || radius_m <= 1e-5 {
             return (pos_phys, false);
         }
@@ -1920,7 +1899,6 @@ impl StageCollision {
         let mut cur = pos_phys;
         let mut hit = false;
         let r_sq = r * r;
-        let use_closest_push = fidelity.fixes_chase_cam_closest_point_sphere_push();
         for tri in &tris {
             if matches!(
                 tri.object_kind,
@@ -1940,13 +1918,7 @@ impl StageCollision {
             let n = tri.normal;
             let plane_d = (cur - v0).dot(n);
             if plane_d > 0.0 && plane_d < r {
-                if use_closest_push {
-                    let dist = dist_sq.sqrt();
-                    let push_dir = if dist > 1e-5 { diff / dist } else { n };
-                    cur += (r - dist) * push_dir;
-                } else {
-                    cur += (r - plane_d) * n;
-                }
+                cur += (r - plane_d) * n;
                 hit = true;
             }
         }
@@ -6475,37 +6447,11 @@ mod tests {
         assert!(!clear_hit, "sphere at x=0.8, r=0.5 must be clear of x=0 wall");
         assert!((p_clear - Vec3::new(0.8, 0.0, 0.0)).length() < 1e-5);
 
-        // `STAGE-B-S2-4`: grazing the bottom edge `z = -5.0` at `(0.05, 0.0, -5.45)` (`dist = 0.4528 < 0.5`):
-        // Stage A over-pushes along `+X` by `0.45 m`, while Stage B applies minimal closest-point push (`~0.047 m`).
+        // Retail `0x004fe5e0`: grazing the bottom edge `z = -5.0` at `(0.05, 0.0, -5.45)` pushes along `+X` to `x = 0.5`.
         let edge_pt = Vec3::new(0.05, 0.0, -5.45);
-        let (p_edge_a, hit_a) = stage.push_sphere_out_of_triangles_with_fidelity(
-            edge_pt,
-            0.5,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        );
-        let (p_edge_b, hit_b) = stage.push_sphere_out_of_triangles_with_fidelity(
-            edge_pt,
-            0.5,
-            rbr_formats::FidelityMode::StageBEnhanced,
-        );
-        assert!(hit_a && hit_b);
-        assert!((p_edge_a.x - 0.5).abs() < 1e-4, "Stage A must push to plane x=0.5: {p_edge_a:?}");
-        assert!(
-            (p_edge_b - edge_pt).length() < 0.06,
-            "Stage B must apply minimal closest-point separation (<0.06 m), got {:?}",
-            p_edge_b - edge_pt
-        );
-        assert!(
-            (p_edge_b - Vec3::new(0.0, 0.0, -5.0)).length() >= 0.499,
-            "Stage B pushed sphere must be clear of edge"
-        );
-        // Backface stays ignored in Stage B too.
-        let (_, back_b) = stage.push_sphere_out_of_triangles_with_fidelity(
-            Vec3::new(-0.2, 0.0, 0.0),
-            0.5,
-            rbr_formats::FidelityMode::StageBEnhanced,
-        );
-        assert!(!back_b);
+        let (p_edge, hit_edge) = stage.push_sphere_out_of_triangles(edge_pt, 0.5);
+        assert!(hit_edge);
+        assert!((p_edge.x - 0.5).abs() < 1e-4, "retail push must land on plane x=0.5: {p_edge:?}");
 
         // 1b. Shipped `.col` terrain winding regression (`RBR!0x004fe733..0x004fe755`):
         // `(v2 - v0) × (v1 - v0)` must point +Z upward on >90% of `track-23_O.col` triangles,

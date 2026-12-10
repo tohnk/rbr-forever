@@ -394,7 +394,6 @@ pub struct PadActions {
     pub wipers: bool,
     pub headlights: bool,
     pub call_for_help: bool,
-    pub quick_rewind: bool,
     pub restart: bool,
     pub pause: bool,
     pub toggle_auto_shift: bool,
@@ -726,7 +725,6 @@ fn apply_joy_action(action: JoyAction, actions: &mut PadActions) {
         JoyAction::Wipers => actions.wipers = true,
         JoyAction::Headlights => actions.headlights = true,
         JoyAction::CallForHelp => actions.call_for_help = true,
-        JoyAction::QuickRewind => actions.quick_rewind = true,
         JoyAction::Pause => actions.pause = true,
         JoyAction::PacenoteEarlier => actions.pacenote_earlier = true,
         JoyAction::PacenoteLater => actions.pacenote_later = true,
@@ -2960,7 +2958,6 @@ impl InputManager {
                 actions.wipers |= joy_actions.wipers;
                 actions.headlights |= joy_actions.headlights;
                 actions.call_for_help |= joy_actions.call_for_help;
-                actions.quick_rewind |= joy_actions.quick_rewind;
                 actions.restart |= joy_actions.restart;
                 actions.pause |= joy_actions.pause;
                 actions.pacenote_earlier |= joy_actions.pacenote_earlier;

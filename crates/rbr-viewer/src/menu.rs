@@ -25,7 +25,6 @@ use std::sync::Arc;
 use rbr_audio::AudioMixerGains;
 use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKind};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
-use rbr_formats::fidelity::FidelityMode;
 use rbr_formats::gauger::{GaugerConfig, GaugerPresetEntry, discover_gauger_presets};
 use rbr_formats::ini::{
     IniDoc, InputFilterConfig, ParticleQualityPreset, RbrIniSettings, RenderQualityPreset,
@@ -93,27 +92,25 @@ pub const DEFAULT_FFB_DEADZONE_THRESHOLD: f32 = 0.08;
 
 /// Row index of the interactive 8-language `Strings/bstrings.*` selector inside `[5] CONTROLS`.
 pub const CONTROL_ROW_LANGUAGE: usize = 14;
-/// Row index of the Stage A / Stage B rules fidelity mode toggle inside `[5] CONTROLS`.
-pub const CONTROL_ROW_FIDELITY_MODE: usize = 15;
 /// Row index of the HUD layout preset cycler inside `[5] CONTROLS`.
-pub const CONTROL_ROW_HUD_PRESET: usize = 16;
+pub const CONTROL_ROW_HUD_PRESET: usize = 15;
 /// Row index of the HUD uniform scale slider (`75%..135%`) inside `[5] CONTROLS`.
-pub const CONTROL_ROW_HUD_SCALE: usize = 17;
+pub const CONTROL_ROW_HUD_SCALE: usize = 16;
 /// Per-widget HUD visibility checkbox rows inside `[5] CONTROLS`.
-pub const CONTROL_ROW_HUD_TIMER: usize = 18;
-pub const CONTROL_ROW_HUD_PACENOTES: usize = 19;
-pub const CONTROL_ROW_HUD_DASH: usize = 20;
+pub const CONTROL_ROW_HUD_TIMER: usize = 17;
+pub const CONTROL_ROW_HUD_PACENOTES: usize = 18;
+pub const CONTROL_ROW_HUD_DASH: usize = 19;
 /// Row index cycling RSF `Plugins/RBRHUD/Overlays/` preset packs (`F4` hotkey) inside `[5] CONTROLS`.
-pub const CONTROL_ROW_HUD_RBRHUD: usize = 21;
+pub const CONTROL_ROW_HUD_RBRHUD: usize = 20;
 /// Row index opening the interactive Game-Folder Setup / Asset Validation screen inside `[5] CONTROLS`.
-pub const CONTROL_ROW_GAME_ROOT: usize = 22;
+pub const CONTROL_ROW_GAME_ROOT: usize = 21;
 /// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
-pub const CONTROL_KEYBIND_ROW_START: usize = 23;
+pub const CONTROL_KEYBIND_ROW_START: usize = 22;
 /// Total interactive rows in `[5] CONTROLS` Page 0 (`GeneralAndKeys`).
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
 /// High-value Joy-to-Key wheel/button-box actions exposed on `[5] CONTROLS` Page 1 (`SimRigAndAxes`).
-pub const SIMRIG_JOY_ACTIONS: [JoyAction; 10] = [
+pub const SIMRIG_JOY_ACTIONS: [JoyAction; 9] = [
     JoyAction::ShiftUp,
     JoyAction::ShiftDown,
     JoyAction::Neutral,
@@ -122,7 +119,6 @@ pub const SIMRIG_JOY_ACTIONS: [JoyAction; 10] = [
     JoyAction::Wipers,
     JoyAction::Headlights,
     JoyAction::CallForHelp,
-    JoyAction::QuickRewind,
     JoyAction::Pause,
 ];
 
@@ -138,7 +134,7 @@ pub const SIMRIG_ROW_GRIND_VOLUME: usize = 27;
 pub const SIMRIG_ROW_SEQ_DEBOUNCE: usize = 28;
 pub const SIMRIG_ROW_GATE_START: usize = 29;
 pub const SIMRIG_ROW_JOY_START: usize = SIMRIG_ROW_GATE_START + 7; // 36
-pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 46
+pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 45
 
 /// Row offsets on `[5] CONTROLS` Page 2 (`Telemetry` + `NGPCarMenu` Global Cockpit/QoL).
 pub const TELEM_ROW_UDP_ENABLED: usize = 0;
@@ -208,8 +204,7 @@ pub const CAM_FFB_ROW_NEUTRAL_LOCK: usize = 18;
 pub const CAM_FFB_ROW_CLUTCH_HELP: usize = 19;
 pub const CAM_FFB_ROW_GEAR_PROT: usize = 20;
 pub const CAM_FFB_ROW_ENABLE_FILTERS: usize = 21;
-pub const CAM_FFB_ROW_EXPERIMENTAL_ALS: usize = 22;
-pub const CAMERA_FFB_ROW_COUNT: usize = 23;
+pub const CAMERA_FFB_ROW_COUNT: usize = 22;
 
 /// Snapshot of actual driven stage conditions passed from `DrivingRig` into `race_history.tsv`
 /// recording so history entries reflect the completed run rather than mutable menu cursors (`D1-13`).
@@ -858,8 +853,6 @@ pub enum MenuCommand {
         voice_pack: String,
         pacenote_style: String,
         pacenote_lead_s: f32,
-        fidelity_mode: FidelityMode,
-        experimental_als_enthalpy: bool,
         hud_config: HudCustomization,
         sim_rig: Box<SimRigConfig>,
         telemetry: TelemetryConfig,
@@ -906,7 +899,6 @@ pub enum ActiveRunMode {
 pub enum SchoolAttemptOutcome {
     Failed(String),
     Medal(SchoolMedal),
-    PracticeOnly,
 }
 
 /// Stateful 6-tab native launcher, campaign, school, garage, controls & replay controller.
@@ -1026,9 +1018,6 @@ pub struct LauncherMenu {
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs, Sim-Rig & Telemetry
     pub input_filter: InputFilterConfig,
     pub ffb_settings: FfbSettings,
-    pub fidelity_mode: FidelityMode,
-    /// Opt-in experimental `STAGE-B-S2-3` toggle (`false` default, independent of `fidelity_mode`).
-    pub experimental_als_enthalpy: bool,
     pub hud_config: HudCustomization,
     pub sim_rig_config: SimRigConfig,
     pub telemetry_config: TelemetryConfig,
@@ -1132,7 +1121,6 @@ impl LauncherMenu {
             input_filter,
             ffb_settings,
             locale_code,
-            fidelity_mode,
             mut hud_config,
             sim_rig_config,
             telemetry_config,
@@ -1400,8 +1388,6 @@ impl LauncherMenu {
             setup_slot: 0,
             input_filter,
             ffb_settings,
-            fidelity_mode,
-            experimental_als_enthalpy: saved_extras.experimental_als_enthalpy,
             hud_config,
             sim_rig_config,
             telemetry_config,
@@ -1491,7 +1477,6 @@ impl LauncherMenu {
             input_filter,
             ffb_settings,
             locale_code,
-            fidelity_mode,
             hud_config,
             sim_rig_config,
             telemetry_config,
@@ -1590,8 +1575,6 @@ impl LauncherMenu {
             setup_slot: 0,
             input_filter,
             ffb_settings,
-            fidelity_mode,
-            experimental_als_enthalpy: saved_extras.experimental_als_enthalpy,
             hud_config,
             sim_rig_config,
             telemetry_config,
@@ -1752,19 +1735,6 @@ impl LauncherMenu {
         let _ = self.persist_controls_ini();
     }
 
-    /// Switches the Stage A / Stage B rules fidelity mode live and immediately persists
-    /// `[FIDELITY] mode = ...` to `controls.ini`, propagating into any active or staged campaign.
-    pub fn set_fidelity_mode(&mut self, mode: FidelityMode) {
-        self.fidelity_mode = mode;
-        if let Some(camp) = self.active_campaign.as_mut() {
-            camp.set_fidelity_mode(mode);
-        }
-        if let Some((_, camp)) = self.pending_launch_campaign.as_mut() {
-            camp.set_fidelity_mode(mode);
-        }
-        let _ = self.persist_controls_ini();
-    }
-
     /// Returns the currently selected [`AiThemePack`] (`Stock RBR 2004` or a shipped/custom RSF theme).
     #[must_use]
     pub fn active_ai_theme(&self) -> &AiThemePack {
@@ -1856,7 +1826,7 @@ impl LauncherMenu {
         });
     }
 
-    /// Persists the current `controls.ini` (including `[UI]`, `[AI]`, `[FIDELITY]`, `[HUD]`, `[Filter]`,
+    /// Persists the current `controls.ini` (including `[UI]`, `[AI]`, `[HUD]`, `[Filter]`,
     /// `[FFB]`, `[AXIS::*]`, `[HSHIFTER]`, `[JOY_TO_KEY]`, `[TELEMETRY]`) atomically in UTF-8.
     pub fn persist_controls_ini(&self) -> std::io::Result<()> {
         save_controls(
@@ -1864,8 +1834,6 @@ impl LauncherMenu {
             &self.input_filter,
             &self.ffb_settings,
             self.locale_code,
-            self.fidelity_mode,
-            self.experimental_als_enthalpy,
             &self.hud_config,
             &self.sim_rig_config,
             &self.telemetry_config,
@@ -2299,37 +2267,14 @@ impl LauncherMenu {
         }
     }
 
-    /// Builds the 10 Pause Menu action labels for the active locale while keeping dynamic CFH penalty.
-    #[cfg(test)]
+    /// Builds the 7 Pause Menu action labels for the active locale while keeping dynamic CFH penalty.
     #[must_use]
     pub fn build_pause_menu_items(&self, cfh_penalty_s: f32) -> Vec<String> {
-        self.build_pause_menu_items_with_splits(cfh_penalty_s, None, None)
-    }
-
-    /// Builds the 10 Pause Menu action labels with optional Split 1 / Split 2 distance labels.
-    #[must_use]
-    pub fn build_pause_menu_items_with_splits(
-        &self,
-        cfh_penalty_s: f32,
-        split1_km: Option<f32>,
-        split2_km: Option<f32>,
-    ) -> Vec<String> {
-        let s1_label = match split1_km {
-            Some(km) => format!("PRACTICE: SPLIT 1 ({km:.1} KM) [8]"),
-            None => "PRACTICE: SPLIT 1 [8]".to_string(),
-        };
-        let s2_label = match split2_km {
-            Some(km) => format!("PRACTICE: SPLIT 2 ({km:.1} KM) [9]"),
-            None => "PRACTICE: SPLIT 2 [9]".to_string(),
-        };
         vec![
             self.tr_ui("RESUME", "RESUME STAGE"),
             self.tr_ui("RESTART", "RESTART STAGE"),
             format!("{} (+{cfh_penalty_s:.0}S)", self.tr_ui("HELPCALL", "CALL FOR HELP")),
             format!("{} [O]", self.tr_ui("PACENOTES", "PACENOTE EDITOR")),
-            "PRACTICE: JUMP TO START [7]".to_string(),
-            s1_label,
-            s2_label,
             self.tr_ui("INPUT", "CONTROLS & KEYBINDINGS"),
             self.tr_ui("EXIT2MM", "STAGE & CAR LAUNCHER"),
             self.tr_ui("RETIRE", "RETIRE / QUIT"),
@@ -2635,10 +2580,7 @@ impl LauncherMenu {
     fn stage_hint_surface_stem(&self) -> &'static str {
         self.current_stage()
             .map(|s| {
-                let h = self
-                    .catalog
-                    .stage_surface_hint(s, self.fidelity_mode)
-                    .to_ascii_lowercase();
+                let h = self.catalog.stage_surface_hint(s).to_ascii_lowercase();
                 if h.contains("tarmac") {
                     "tarmac"
                 } else if h.contains("snow") {
@@ -3172,8 +3114,6 @@ impl LauncherMenu {
             voice_pack: self.active_voice_pack_id(),
             pacenote_style: self.active_pacenote_style(),
             pacenote_lead_s: self.pacenote_lead_s,
-            fidelity_mode: self.fidelity_mode,
-            experimental_als_enthalpy: self.experimental_als_enthalpy,
             hud_config: self.hud_config,
             sim_rig: Box::new(self.sim_rig_config.clone()),
             telemetry: self.telemetry_config.sanitized(),
@@ -3241,8 +3181,7 @@ impl LauncherMenu {
             .unwrap_or(ActiveRunMode::SingleStage);
         self.active_run_mode = mode;
         if self.active_run_mode == ActiveRunMode::RallyCampaign {
-            if let Some((rally_idx, mut camp)) = self.pending_launch_campaign.take() {
-                camp.set_fidelity_mode(self.fidelity_mode);
+            if let Some((rally_idx, camp)) = self.pending_launch_campaign.take() {
                 self.selected_rally_idx = rally_idx;
                 self.active_campaign = Some(camp);
             }
@@ -3330,9 +3269,8 @@ impl LauncherMenu {
         self.active_run_attempt_token = None;
     }
 
-    /// Returns whether a finish with `total_time_s`, `school_trigger_result`, `attempt_token`,
-    /// and `practice_tainted` is a valid clean non-failed attempt that beats the current personal
-    /// best for `stage_spec`.
+    /// Returns whether a finish with `total_time_s`, `school_trigger_result`, and `attempt_token`
+    /// is a valid clean non-failed attempt that beats the current personal best for `stage_spec`.
     #[must_use]
     pub fn would_record_pb(
         &self,
@@ -3340,9 +3278,8 @@ impl LauncherMenu {
         total_time_s: f32,
         school_trigger_result: &Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
-        practice_tainted: bool,
     ) -> bool {
-        if practice_tainted || !total_time_s.is_finite() || total_time_s <= 0.0 {
+        if !total_time_s.is_finite() || total_time_s <= 0.0 {
             return false;
         }
         let valid = match self.active_run_mode {
@@ -3397,7 +3334,6 @@ impl LauncherMenu {
             damage_after_stage,
             school_trigger_result,
             attempt_token,
-            false,
         )
     }
 
@@ -3415,12 +3351,11 @@ impl LauncherMenu {
             None,
             VehicleDamageState::default(),
             token,
-            false,
         )
     }
 
     /// Full retirement submission with active `car_sgc`, post-crash `damage_after_stage`,
-    /// one-shot `attempt_token`, and `practice_tainted` guard (`RBR!0x0048086a..0x004808a8`).
+    /// and one-shot `attempt_token` (`RBR!0x0048086a..0x004808a8`).
     #[cfg(test)]
     pub fn record_retirement_for_context_full(
         &mut self,
@@ -3428,7 +3363,6 @@ impl LauncherMenu {
         car_sgc: Option<&str>,
         damage_after_stage: VehicleDamageState,
         attempt_token: Option<u64>,
-        practice_tainted: bool,
     ) -> String {
         self.record_retirement_for_context_with_wear(
             reason,
@@ -3436,7 +3370,6 @@ impl LauncherMenu {
             damage_after_stage,
             None,
             attempt_token,
-            practice_tainted,
         )
     }
 
@@ -3449,7 +3382,6 @@ impl LauncherMenu {
         damage_after_stage: VehicleDamageState,
         wear_after_stage: Option<StageWearState>,
         attempt_token: Option<u64>,
-        practice_tainted: bool,
     ) -> String {
         let label = reason.label();
         self.last_school_outcome =
@@ -3458,11 +3390,6 @@ impl LauncherMenu {
             } else {
                 None
             };
-        if practice_tainted {
-            let note = format!("{label} (PRACTICE) — PRESS [R] FOR CLEAN ATTEMPT");
-            self.last_finish_note = Some(note.clone());
-            return note;
-        }
         let note = match self.active_run_mode {
             ActiveRunMode::RallyCampaign => {
                 let valid_attempt = attempt_token.is_some()
@@ -3521,11 +3448,6 @@ impl LauncherMenu {
 
     /// Submits a completed stage time using the actual driven `car_sgc` (for Service Park
     /// `repair.ini`) and `launching_profile_name` (for `stages_completed` attribution).
-    ///
-    /// When `practice_tainted` is `true` (Quick Rewind, Checkpoint Recall, or Instant Sector Jump
-    /// used during the run), short-circuits immediately with zero writes to PBs, ghosts, profiles,
-    /// Championship standings/Service Park, Hotseat turns, or Rally School medals, while keeping
-    /// any active `active_run_attempt_token` unconsumed for a subsequent clean `[R]` attempt.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish_for_context(
@@ -3542,7 +3464,6 @@ impl LauncherMenu {
         damage_after_stage: VehicleDamageState,
         school_trigger_result: Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
-        practice_tainted: bool,
     ) -> (bool, Option<String>) {
         self.submit_finish_for_context_with_wear(
             stage_spec,
@@ -3558,7 +3479,6 @@ impl LauncherMenu {
             None,
             school_trigger_result,
             attempt_token,
-            practice_tainted,
         )
     }
 
@@ -3581,7 +3501,6 @@ impl LauncherMenu {
         wear_after_stage: Option<StageWearState>,
         school_trigger_result: Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
-        practice_tainted: bool,
     ) -> (bool, Option<String>) {
         self.submit_finish_for_context_with_meta(
             stage_spec,
@@ -3597,7 +3516,6 @@ impl LauncherMenu {
             wear_after_stage,
             school_trigger_result,
             attempt_token,
-            practice_tainted,
             None,
         )
     }
@@ -3618,20 +3536,8 @@ impl LauncherMenu {
         wear_after_stage: Option<StageWearState>,
         school_trigger_result: Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
-        practice_tainted: bool,
         run_meta: Option<&DrivenRunMetadata>,
     ) -> (bool, Option<String>) {
-        if practice_tainted {
-            self.last_school_outcome = if matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. }) {
-                Some(SchoolAttemptOutcome::PracticeOnly)
-            } else {
-                None
-            };
-            let note = "PRACTICE RUN (REWIND/SECTOR USED) - NOT RECORDED. PRESS [R] FOR CLEAN ATTEMPT"
-                .to_string();
-            self.last_finish_note = Some(note.clone());
-            return (false, Some(note));
-        }
         let total_time_s = raw_time_s + penalties_s;
         let mut banner_note = None;
         let mut counts_for_pb_and_stats = total_time_s.is_finite() && total_time_s > 0.0;
@@ -3888,7 +3794,7 @@ impl LauncherMenu {
                     .map_or_else(|| stage_spec.to_string(), |s| s.display_name.clone()),
                 surface: matched_stage.map_or_else(
                     || "Gravel".to_string(),
-                    |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                    |s| self.catalog.stage_surface_hint(s).to_string(),
                 ),
                 length_km: matched_stage.map_or(0.0, |s| s.length_km),
                 format: matched_stage.map_or_else(
@@ -4691,11 +4597,10 @@ impl LauncherMenu {
                                 self.ai_config.clone(),
                             )
                             .with_synthesized_par_pace_ratio(theme_ratio);
-                        let mut camp = match carried_points.as_ref() {
+                        let camp = match carried_points.as_ref() {
                             Some(pts) => camp.with_prior_championship_points(pts),
                             None => camp,
                         };
-                        camp.set_fidelity_mode(self.fidelity_mode);
                         for st in &camp.itinerary {
                             self.record_stage_sidecar_expectation(&st.stage_spec);
                         }
@@ -6154,15 +6059,6 @@ impl LauncherMenu {
                             next.ext().to_ascii_uppercase()
                         ));
                     }
-                    CONTROL_ROW_FIDELITY_MODE => {
-                        let next = self.fidelity_mode.toggle();
-                        self.set_fidelity_mode(next);
-                        self.status_message = Some(format!(
-                            "RULES FIDELITY MODE: {} [{}]",
-                            next.menu_label(),
-                            next.menu_badge()
-                        ));
-                    }
                     CONTROL_ROW_HUD_PRESET => {
                         let next = if dir > 0.0 {
                             self.hud_config.preset().next()
@@ -6232,23 +6128,15 @@ impl LauncherMenu {
             KeyCode::KeyR => {
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
-                self.fidelity_mode = FidelityMode::AuthenticNgp75;
-                self.experimental_als_enthalpy = false;
-                if let Some(camp) = self.active_campaign.as_mut() {
-                    camp.set_fidelity_mode(FidelityMode::AuthenticNgp75);
-                }
-                if let Some((_, camp)) = self.pending_launch_campaign.as_mut() {
-                    camp.set_fidelity_mode(FidelityMode::AuthenticNgp75);
-                }
                 self.hud_config = HudCustomization::default();
                 self.bindings = ControlBindings::default();
                 self.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
-                // Preserve active UI language across controls/FFB/HUD/fidelity defaults reset.
+                // Preserve active UI language across controls/FFB/HUD defaults reset.
                 let _ = self.persist_controls_ini();
                 let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
                 self.save_active_profile();
                 self.status_message =
-                    Some("RESET CONTROLS, FFB, HUD, FIDELITY & KEYBINDINGS TO DEFAULTS".to_string());
+                    Some("RESET CONTROLS, FFB, HUD & KEYBINDINGS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
             KeyCode::Enter | KeyCode::Space => {
@@ -6277,15 +6165,6 @@ impl LauncherMenu {
                         self.tr_ui("LANGUAGE", "UI LANGUAGE"),
                         next.native_label(),
                         next.ext().to_ascii_uppercase()
-                    ));
-                    return self.apply_controls_cmd();
-                } else if self.selected_control_row == CONTROL_ROW_FIDELITY_MODE {
-                    let next = self.fidelity_mode.toggle();
-                    self.set_fidelity_mode(next);
-                    self.status_message = Some(format!(
-                        "RULES FIDELITY MODE: {} [{}]",
-                        next.menu_label(),
-                        next.menu_badge()
                     ));
                     return self.apply_controls_cmd();
                 } else if self.selected_control_row == CONTROL_ROW_HUD_PRESET {
@@ -6848,10 +6727,9 @@ impl LauncherMenu {
                 self.gear_settings = RbrGearSettings::default();
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
-                self.experimental_als_enthalpy = false;
                 let _ = self.persist_controls_ini();
                 self.status_message =
-                    Some("RESET CHASE CAMERA, FFB, INPUT FILTERS, GEARS & EXPERIMENTAL ALS TO DEFAULTS".to_string());
+                    Some("RESET CHASE CAMERA, FFB, INPUT FILTERS & GEARS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
             KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space => {
@@ -6983,16 +6861,6 @@ impl LauncherMenu {
                     }
                     CAM_FFB_ROW_ENABLE_FILTERS => {
                         self.rbr_ini_settings.enable_filters = !self.rbr_ini_settings.enable_filters;
-                    }
-                    CAM_FFB_ROW_EXPERIMENTAL_ALS => {
-                        self.experimental_als_enthalpy = !self.experimental_als_enthalpy;
-                        self.status_message = Some(if self.experimental_als_enthalpy {
-                            "EXPERIMENTAL ALS EXHAUST ENTHALPY: ON (ALTERS TURBO CAR BALANCE)"
-                                .to_string()
-                        } else {
-                            "EXPERIMENTAL ALS EXHAUST ENTHALPY: OFF (RETAIL ACOUSTIC ALS)"
-                                .to_string()
-                        });
                     }
                     _ => return MenuCommand::None,
                 }
@@ -7418,7 +7286,7 @@ impl LauncherMenu {
                 };
                 MenuStageItem {
                     name: s.display_name.clone(),
-                    surface: self.tr_surface(self.catalog.stage_surface_hint(s, self.fidelity_mode)),
+                    surface: self.tr_surface(self.catalog.stage_surface_hint(s)),
                     length_text,
                     is_btb: s.kind == StageFormatKind::BtbRx,
                     pb_text,
@@ -7499,7 +7367,7 @@ impl LauncherMenu {
                 Some((
                     st.spec.clone(),
                     title,
-                    self.tr_surface(self.catalog.stage_surface_hint(st, self.fidelity_mode)),
+                    self.tr_surface(self.catalog.stage_surface_hint(st)),
                 ))
             }
             MenuTab::Rally => {
@@ -7509,7 +7377,7 @@ impl LauncherMenu {
                 if let Some(hs) = &self.active_hotseat {
                     let surface = self.catalog_stage_for_spec(&hs.stage_spec).map_or_else(
                         || "GRAVEL".to_string(),
-                        |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                        |s| self.catalog.stage_surface_hint(s).to_string(),
                     );
                     return Some((
                         hs.stage_spec.clone(),
@@ -7525,7 +7393,7 @@ impl LauncherMenu {
                     let spec = self.stage_spec_for_id(st.stage_id);
                     let surface = self.catalog_stage_for_spec(&spec).map_or_else(
                         || "GRAVEL".to_string(),
-                        |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                        |s| self.catalog.stage_surface_hint(s).to_string(),
                     );
                     let title = format!(
                         "SS{} {}",
@@ -7545,7 +7413,7 @@ impl LauncherMenu {
                 );
                 let surface = cat.map_or_else(
                     || "GRAVEL".to_string(),
-                    |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                    |s| self.catalog.stage_surface_hint(s).to_string(),
                 );
                 Some((spec, format!("SS1 {}", name.to_uppercase()), self.tr_surface(&surface)))
             }
@@ -7569,7 +7437,7 @@ impl LauncherMenu {
                     .to_uppercase();
                 let surface = cat.map_or_else(
                     || "GRAVEL".to_string(),
-                    |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                    |s| self.catalog.stage_surface_hint(s).to_string(),
                 );
                 Some((spec, title, self.tr_surface(&surface)))
             }
@@ -7960,7 +7828,6 @@ impl LauncherMenu {
                                         | CAM_FFB_ROW_CLUTCH_HELP
                                         | CAM_FFB_ROW_GEAR_PROT
                                         | CAM_FFB_ROW_ENABLE_FILTERS
-                                        | CAM_FFB_ROW_EXPERIMENTAL_ALS
                                 )
                             {
                                 self.handle_controls_camera_ffb_key(KeyCode::ArrowRight, can_resume)
@@ -8174,25 +8041,11 @@ impl LauncherMenu {
                                 MenuTone::Good,
                             ));
                         }
-                        Some(SchoolAttemptOutcome::PracticeOnly) => {
-                            standings_rows.push((
-                                "PRACTICE ATTEMPT".to_string(),
-                                "NOT RECORDED".to_string(),
-                                MenuTone::Warning,
-                            ));
-                        }
                         None if retired_reason.is_some() => {
                             standings_rows.push((
                                 self.tr_ui("PERF_EVAL", "ATTEMPT RESULT"),
                                 self.tr_ui("LESFAIL", "FAILED"),
                                 MenuTone::Danger,
-                            ));
-                        }
-                        None if res.practice_tainted => {
-                            standings_rows.push((
-                                "PRACTICE ATTEMPT".to_string(),
-                                "NOT RECORDED".to_string(),
-                                MenuTone::Warning,
                             ));
                         }
                         None => {
@@ -8394,7 +8247,7 @@ impl LauncherMenu {
                     );
                     let est_par = synthesize_stage_par_time_s(
                         st.length_km,
-                        self.catalog.stage_surface_hint(st, self.fidelity_mode),
+                        self.catalog.stage_surface_hint(st),
                         ratio,
                     );
                     standings_rows.push((
@@ -8431,15 +8284,6 @@ impl LauncherMenu {
         let mut mode_badges = Vec::new();
         if let Some(reason) = retired_reason {
             mode_badges.push((reason.label().to_string(), MenuTone::Danger));
-        }
-        if res.practice_tainted {
-            mode_badges.push(("PRACTICE - NO PB".to_string(), MenuTone::Warning));
-        }
-        if let Some(badge) = res.fidelity_mode.hud_badge() {
-            mode_badges.push((badge.to_string(), MenuTone::Accent));
-        }
-        if res.experimental_als_enthalpy {
-            mode_badges.push(("EXP ALS".to_string(), MenuTone::Warning));
         }
 
         PostStageResultsOverlay {
@@ -10996,17 +10840,6 @@ impl LauncherMenu {
                 checked: None,
             },
             MenuPanelRow {
-                label: "RULES FIDELITY MODE".to_string(),
-                value_text: self.fidelity_mode.menu_label().to_string(),
-                badge: Some(self.fidelity_mode.menu_badge().to_string()),
-                badge_tone: match self.fidelity_mode {
-                    FidelityMode::AuthenticNgp75 => MenuTone::Good,
-                    FidelityMode::StageBEnhanced => MenuTone::Warning,
-                },
-                bar_01: None,
-                checked: None,
-            },
-            MenuPanelRow {
                 label: "HUD LAYOUT PRESET".to_string(),
                 value_text: self.hud_config.preset().label().to_string(),
                 badge: Some("HUD".to_string()),
@@ -11137,25 +10970,12 @@ impl LauncherMenu {
             },
             MenuDetailLine {
                 left: format!(
-                    "HUD: {} ({:.0}%)  |  FIDELITY: {}{}",
+                    "HUD: {} ({:.0}%)",
                     self.hud_config.preset().label(),
-                    self.hud_config.sanitized_scale() * 100.0,
-                    self.fidelity_mode.menu_badge(),
-                    if self.experimental_als_enthalpy {
-                        " + EXP ALS"
-                    } else {
-                        ""
-                    }
+                    self.hud_config.sanitized_scale() * 100.0
                 ),
                 right: self.hud_config.rbrhud_overlay_pack.label().to_string(),
-                tone: if self.experimental_als_enthalpy {
-                    MenuTone::Warning
-                } else {
-                    match self.fidelity_mode {
-                        FidelityMode::AuthenticNgp75 => MenuTone::Good,
-                        FidelityMode::StageBEnhanced => MenuTone::Warning,
-                    }
-                },
+                tone: MenuTone::Good,
             },
             MenuDetailLine {
                 left: "ACTIVE DRIVING KEYS:".to_string(),
@@ -12051,21 +11871,6 @@ impl LauncherMenu {
                 Some("POST"),
                 if self.rbr_ini_settings.enable_filters { MenuTone::Good } else { MenuTone::Muted },
             ),
-            row(
-                "ALS EXHAUST ENTHALPY [EXPERIMENTAL]",
-                if self.experimental_als_enthalpy {
-                    "ON (EXPERIMENTAL)"
-                } else {
-                    "OFF (RETAIL)"
-                }
-                .to_string(),
-                Some("EXP"),
-                if self.experimental_als_enthalpy {
-                    MenuTone::Warning
-                } else {
-                    MenuTone::Muted
-                },
-            ),
         ];
 
         let right_lines = vec![
@@ -12099,19 +11904,6 @@ impl LauncherMenu {
                     "DISABLED (ZERO OVERHEAD)".to_string()
                 },
                 tone: if self.rbr_ini_settings.enable_filters { MenuTone::Good } else { MenuTone::Muted },
-            },
-            MenuDetailLine {
-                left: "EXPERIMENTAL ALS ENTHALPY (STAGE-B-S2-3):".to_string(),
-                right: if self.experimental_als_enthalpy {
-                    "ON — OFF-THROTTLE SPOOL (ALTERS CAR BALANCE)".to_string()
-                } else {
-                    "OFF — RETAIL ACOUSTIC ALS POPS ONLY".to_string()
-                },
-                tone: if self.experimental_als_enthalpy {
-                    MenuTone::Warning
-                } else {
-                    MenuTone::Good
-                },
             },
         ];
 
@@ -12619,7 +12411,6 @@ struct SavedControlsExtras {
     has_options_section: bool,
     has_hud_section: bool,
     has_gauger_scale: bool,
-    experimental_als_enthalpy: bool,
     display_plugins: DisplayPluginsConfig,
 }
 
@@ -12639,7 +12430,6 @@ impl Default for SavedControlsExtras {
             has_options_section: false,
             has_hud_section: false,
             has_gauger_scale: false,
-            experimental_als_enthalpy: false,
             display_plugins: DisplayPluginsConfig::default(),
         }
     }
@@ -12654,7 +12444,6 @@ fn load_saved_controls(
     InputFilterConfig,
     FfbSettings,
     LocaleCode,
-    FidelityMode,
     HudCustomization,
     SimRigConfig,
     TelemetryConfig,
@@ -12666,7 +12455,6 @@ fn load_saved_controls(
     let mut filter = base_filter;
     let mut ffb = game_root.map_or_else(FfbSettings::default, seed_ffb_from_ngp_ini);
     let mut locale = LocaleCode::Eng;
-    let mut fidelity = FidelityMode::AuthenticNgp75;
     let mut hud = HudCustomization::default();
     let mut sim_rig = SimRigConfig::default();
     let mut telemetry = TelemetryConfig::default();
@@ -12682,8 +12470,7 @@ fn load_saved_controls(
     }
     let Ok(bytes) = fs::read(path) else {
         return (
-            filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
-            extras,
+            filter, ffb, locale, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,
         );
     };
     let doc = IniDoc::parse_utf8_or_latin1(&bytes);
@@ -12705,16 +12492,6 @@ fn load_saved_controls(
             .and_then(|s| s.trim().parse::<i32>().ok())
         {
             ai_diff = raw_diff.clamp(0, 33) as u8;
-        }
-    }
-    if let Some(sec) = doc.section("FIDELITY") {
-        if let Some(raw_mode) = sec.get_unquoted("mode")
-            && let Some(parsed) = FidelityMode::from_ini_value(raw_mode)
-        {
-            fidelity = parsed;
-        }
-        if let Some(exp_als) = sec.get_bool("experimental_als_enthalpy") {
-            extras.experimental_als_enthalpy = exp_als;
         }
     }
     if let Some(sec) = doc.section("HUD") {
@@ -12895,7 +12672,7 @@ fn load_saved_controls(
         .is_some();
     extras.display_plugins.apply_from_ini(&doc);
     (
-        filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,
+        filter, ffb, locale, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,
     )
 }
 
@@ -12915,8 +12692,6 @@ fn save_controls(
     f: &InputFilterConfig,
     ffb: &FfbSettings,
     locale: LocaleCode,
-    fidelity: FidelityMode,
-    experimental_als_enthalpy: bool,
     hud: &HudCustomization,
     sim_rig: &SimRigConfig,
     telemetry: &TelemetryConfig,
@@ -12940,12 +12715,10 @@ fn save_controls(
         ai_theme_id.trim()
     };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\nexperimental_als_enthalpy = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
         locale.ext(),
         safe_theme,
         ai_difficulty_level.min(33),
-        fidelity.ini_value(),
-        experimental_als_enthalpy,
         hud.format_ini_section(),
         f.steer_digital.rise_rate,
         f.steer_digital.fall_rate,
@@ -14888,9 +14661,6 @@ mod stage_minimap_tests {
             resets_count: 0,
             tyres_changed: 0,
             retired_reason: None,
-            practice_tainted: false,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
             max_speed_kmh: 145.0,
             impact_count: 0,
         };
@@ -15800,9 +15570,6 @@ mod stage_minimap_tests {
             resets_count: 0,
             impact_count: 1,
             tyres_changed: 0,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         let overlay = menu.build_post_stage_results(&res, "Maps/track-83_M", "GRAVEL BRAKING", None);
@@ -15829,9 +15596,9 @@ mod stage_minimap_tests {
         } else {
             LauncherMenu::empty_unconfigured(tmp_saves.clone())
         };
-        // Layout invariants strictly preserved: 6 top tabs, 37 controls rows.
+        // Layout invariants strictly preserved: 6 top tabs, 36 controls rows.
         assert_eq!(MenuTab::ALL.len(), 6);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 37);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 36);
 
         // Rally -> Trophy Room sub-tab switch (`[Q]/[E]`) & 151-award cabinet.
         menu.active_tab = MenuTab::Rally;
@@ -15863,9 +15630,6 @@ mod stage_minimap_tests {
             resets_count: 0,
             impact_count: 0,
             tyres_changed: 0,
-            fidelity_mode: rbr_gameplay::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         let post = menu.build_post_stage_results(&res, "Maps/track-10_M", "HARWOOD", None);

@@ -1344,21 +1344,6 @@ impl HudCustomization {
     }
 }
 
-/// Compact top-right Practice / Checkpoint status badge state (`Default` = clean / 0 quads).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HudPracticeBadge {
-    pub practice_tainted: bool,
-    pub has_checkpoint: bool,
-    pub rewinds_used: u16,
-}
-
-impl HudPracticeBadge {
-    #[must_use]
-    pub const fn any(self) -> bool {
-        self.practice_tainted || self.has_checkpoint
-    }
-}
-
 /// Live in-stage `PaceNote.dll`-compatible Camera & Seat Editor overlay (`[F6]` in Driving/Replay).
 ///
 /// Renders a compact translucent right-hand card so the driver sees seat/FOV/target changes live
@@ -1441,12 +1426,6 @@ pub struct HudState {
     pub replay_theater: Option<ReplayTheaterOverlay>,
     /// Optional Split-Wings In-Game Pacenote Editor overlay (`[O]` or Pause Menu).
     pub pacenote_editor: Option<PaceNoteEditorOverlay>,
-    /// Active/latched Stage A/B fidelity mode (`AuthenticNgp75` renders 0 extra quads).
-    pub fidelity_mode: rbr_formats::fidelity::FidelityMode,
-    /// Opt-in experimental `STAGE-B-S2-3` ALS exhaust-chamber enthalpy provenance (`false` = 0 extra quads).
-    pub experimental_als_enthalpy: bool,
-    /// Practice / Quick Rewind / Custom Checkpoint status badge (`Default` renders 0 extra quads).
-    pub practice_badge: HudPracticeBadge,
     /// Per-widget HUD visibility flags and uniform HUD scale (`Default` = Stage A exact).
     pub hud_config: HudCustomization,
     /// Optional `Plugins/RBRCountdown/` start-light timer (`rem ∈ [-1.0, 5.0]`: `5..1` + `"GO"` in `[-1, 0]`).
@@ -1645,14 +1624,12 @@ impl Default for AttractModeOverlay {
     }
 }
 
-/// Formats Digidash driven/remaining trip distances (`RBR!0x0055c0f4`, `0x0055c158`,
-/// `0x00576d4e`, `0x00576d9b`).
+/// Formats retail Digidash driven/remaining trip distances (`RBR!0x0055c0f4`, `0x0055c158`,
+/// `0x00576d4e`, `0x00576d9b`, `0x007456ac = 0x3a2380b6`):
 ///
-/// - Metric (`metric_units == true`): `KM` (`* 0.001`).
-/// - Imperial Stage A (`AuthenticNgp75`): preserves retail's exact `0.000623714` remaining factor
-///   (`0x3a2380b6`) and `0.001` driven-distance quirk alongside `"MI"`.
-/// - Imperial Stage B (`Enhanced`): converts both driven and remaining distances with exact
-///   `1 / 1609.344 = 0.0006213712` (`"MI"`).
+/// - Metric (`metric_units == true`): driven `* 0.001` (`"KM"`), remaining `* 0.001`.
+/// - Imperial (`STAGE-B-S4-7`): driven preserves retail `* 0.001` (`"MI"`), remaining uses retail
+///   `f32::from_bits(0x3a23_80b6)` (`0.000_623_713_6`).
 ///
 /// Provenance: rbr_sse_non4gb:0x0055baf0, rbr_sse_non4gb:0x005768d0
 #[must_use]
@@ -1660,7 +1637,6 @@ pub fn format_digidash_trip_distances(
     driven_m: f32,
     remaining_m: f32,
     metric_units: bool,
-    fidelity_mode: rbr_formats::fidelity::FidelityMode,
 ) -> (String, String) {
     let d_m = finite_clamp(driven_m, 0.0, 999_999.0, 0.0);
     let r_m = finite_clamp(remaining_m, 0.0, 999_999.0, 0.0);
@@ -1668,12 +1644,8 @@ pub fn format_digidash_trip_distances(
         let driven_km = (d_m * 0.001).clamp(0.0, 999.99);
         let rem_km = (r_m * 0.001).clamp(0.0, 999.99);
         (format!("{driven_km:4.2}KM"), format!("-{rem_km:4.2}"))
-    } else if fidelity_mode.fixes_imperial_hud_distance() {
-        let driven_mi = (d_m * 0.000_621_371_2).clamp(0.0, 999.99);
-        let rem_mi = (r_m * 0.000_621_371_2).clamp(0.0, 999.99);
-        (format!("{driven_mi:4.2}MI"), format!("-{rem_mi:4.2}"))
     } else {
-        // Retail Stage A parity (`0x0055c0f4` / `0x0055c158`, `0x007456ac = 0x3a2380b6`):
+        // Retail parity (`0x0055c0f4` / `0x0055c158`, `0x007456ac = 0x3a2380b6`):
         // driven `* 0.001`, rem `* f32::from_bits(0x3a23_80b6)` (`0.000_623_713_6`).
         let driven_retail = (d_m * 0.001).clamp(0.0, 999.99);
         let rem_retail = (r_m * f32::from_bits(0x3a23_80b6)).clamp(0.0, 999.99);
@@ -1682,13 +1654,9 @@ pub fn format_digidash_trip_distances(
 }
 
 /// Formats top-left stage progress remaining-distance readout in metric (`KM`/`M LEFT`) or
-/// imperial (`MI`/`YD LEFT`, honoring Stage A `0.000623714` vs Stage B `0.0006213712`).
+/// retail imperial (`MI`/`YD LEFT`, using `0x007456ac = 0.000623714`, `STAGE-B-S4-7`).
 #[must_use]
-pub fn format_stage_remaining_label(
-    rem_m: f32,
-    metric_units: bool,
-    fidelity_mode: rbr_formats::fidelity::FidelityMode,
-) -> String {
+pub fn format_stage_remaining_label(rem_m: f32, metric_units: bool) -> String {
     let rem = finite_clamp(rem_m, 0.0, 999_999.0, 0.0);
     if metric_units {
         if rem >= 1000.0 {
@@ -1696,17 +1664,10 @@ pub fn format_stage_remaining_label(
         } else {
             format!("{rem:.0} M LEFT")
         }
+    } else if rem >= 160.9344 {
+        format!("{:.2} MI LEFT", rem * f32::from_bits(0x3a23_80b6))
     } else {
-        let mi_factor = if fidelity_mode.fixes_imperial_hud_distance() {
-            0.000_621_371_2
-        } else {
-            f32::from_bits(0x3a23_80b6)
-        };
-        if rem >= 160.9344 {
-            format!("{:.2} MI LEFT", rem * mi_factor)
-        } else {
-            format!("{:.0} YD LEFT", rem * 1.093_613_3)
-        }
+        format!("{:.0} YD LEFT", rem * 1.093_613_3)
     }
 }
 
@@ -2261,20 +2222,6 @@ impl HudRenderer {
                     && cfg.show_pacenotes
                 {
                     draw_pacenote_card(&mut b, pn, sw, top_s, pn_y);
-                }
-                let show_fps_box = cfg.show_fps
-                    && fps_readout.is_some_and(|fps| fps.is_finite() && fps > 0.0);
-                if hud.stage_results.is_none()
-                    && (hud.practice_badge.any()
-                        || hud.fidelity_mode.hud_badge().is_some()
-                        || hud.experimental_als_enthalpy)
-                {
-                    let badge_top_y = if show_fps_box {
-                        38.0 * base_s
-                    } else {
-                        16.0 * base_s
-                    };
-                    draw_top_right_mode_badges(&mut b, hud, sw, base_s, top_s, badge_top_y);
                 }
                 let effective_dash = if cfg.show_dash && !rbrhud_covers_dash {
                     match hud.dash_mode {
@@ -2961,7 +2908,6 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, base_s: f32, s: 
     let rem_txt = format_stage_remaining_label(
         hud.distance_remaining_m,
         hud.hud_config.metric_units,
-        hud.fidelity_mode,
     );
     let pct_txt = format!("{:3.0}%", fill * 100.0);
     b.text(bar_x, y + 75.0 * s, &rem_txt, 1.3 * s, text_dim);
@@ -3560,7 +3506,6 @@ fn draw_digidash_cluster(
         hud.distance_driven_m,
         hud.distance_remaining_m,
         hud.hud_config.metric_units,
-        hud.fidelity_mode,
     );
     let dist_w = b.text_width(&d1_txt, 1.3 * s).max(b.text_width(&d2_txt, 1.3 * s));
     let raw_d1_x = if (0..450).contains(&layout.dist1_pos[0]) {
@@ -4430,91 +4375,6 @@ fn draw_stage_results_overlay_localized(
         1.25 * s,
         srgb(130, 212, 255, 0.98),
     );
-}
-
-/// Draws compact top-right provenance/practice badges (`[PRACTICE // NO PB]`, `[CP SET []]`,
-/// `[STAGE B]`) right-aligned inside a `286 * top_s` budget matching the Stage Timer width so
-/// they always clear the top-center Pacenote Card and never overlap Mid-Left Telemetry or Digidash.
-fn draw_top_right_mode_badges(
-    b: &mut HudBatch<'_>,
-    hud: &HudState,
-    sw: f32,
-    base_s: f32,
-    top_s: f32,
-    top_y: f32,
-) {
-    struct ModeBadgePill {
-        label: String,
-        bg: [f32; 4],
-        border: [f32; 4],
-        fg: [f32; 4],
-    }
-
-    let mut pills: Vec<ModeBadgePill> = Vec::with_capacity(3);
-    if hud.practice_badge.practice_tainted {
-        let label = if hud.practice_badge.rewinds_used > 0 {
-            format!("PRACTICE · REW x{}", hud.practice_badge.rewinds_used)
-        } else {
-            "PRACTICE // NO PB".to_string()
-        };
-        pills.push(ModeBadgePill {
-            label,
-            bg: srgb(38, 24, 8, 0.90),
-            border: srgb(245, 168, 36, 0.96),
-            fg: srgb(255, 222, 130, 1.0),
-        });
-    }
-    if hud.practice_badge.has_checkpoint {
-        pills.push(ModeBadgePill {
-            label: "CP SET".to_string(),
-            bg: srgb(10, 28, 42, 0.90),
-            border: srgb(72, 198, 255, 0.94),
-            fg: srgb(154, 228, 255, 1.0),
-        });
-    }
-    if let Some(badge) = hud.fidelity_mode.hud_badge() {
-        pills.push(ModeBadgePill {
-            label: badge.to_string(),
-            bg: srgb(14, 30, 48, 0.90),
-            border: srgb(96, 192, 255, 0.95),
-            fg: srgb(176, 228, 255, 1.0),
-        });
-    }
-    if hud.experimental_als_enthalpy {
-        pills.push(ModeBadgePill {
-            label: "EXP ALS".to_string(),
-            bg: srgb(46, 20, 10, 0.92),
-            border: srgb(255, 132, 42, 0.98),
-            fg: srgb(255, 206, 148, 1.0),
-        });
-    }
-    if pills.is_empty() {
-        return;
-    }
-
-    let x_right = sw - 18.0 * base_s;
-    let max_row_w = (286.0 * top_s).max(90.0 * base_s);
-    let min_x = (x_right - max_row_w).max(18.0 * base_s);
-    let pill_h = 20.0 * top_s;
-    let gap = 6.0 * top_s;
-    let text_s = 1.05 * top_s;
-
-    let mut cur_right = x_right;
-    let mut cur_y = top_y;
-    for (idx, pill) in pills.into_iter().enumerate() {
-        let label = truncate_hud_text_to_width(&pill.label, text_s, (max_row_w - 14.0 * top_s).max(40.0 * base_s));
-        let pw = (b.text_width(&label, text_s) + 14.0 * top_s).min(max_row_w);
-        if idx > 0 && cur_right - pw < min_x {
-            cur_right = x_right;
-            cur_y += pill_h + 4.0 * top_s;
-        }
-        let px = cur_right - pw;
-        b.rect(px, cur_y, pw, pill_h, pill.bg);
-        b.rect(px, cur_y, 3.0 * top_s, pill_h, pill.border);
-        b.rect_outline(px, cur_y, pw, pill_h, 1.0 * top_s, pill.border);
-        b.text_shadow(px + 8.0 * top_s, cur_y + 4.5 * top_s, &label, text_s, pill.fg);
-        cur_right = px - gap;
-    }
 }
 
 /// Maps localized stage/tyre surface pills across all 8 `bstrings.*` languages to authentic colors.
@@ -8967,11 +8827,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        HUD_SCALE_MAX, HUD_SCALE_MIN, HudBatch, HudCustomization, HudDashMode, HudPracticeBadge,
-        HudPreset, HudState, HudWarnings, MenuPanelRow, MenuTone, StageMinimapPreview,
-        compute_panel_row_layout, draw_top_right_mode_badges, format_off_track_cfh_prompt,
-        hud_ui_scale, measure_hud_text_width, sanitize_hud_scale, stage_minimap_rect,
-        truncate_hud_text_to_width,
+        HUD_SCALE_MAX, HUD_SCALE_MIN, HudCustomization, HudPreset, MenuPanelRow, MenuTone,
+        StageMinimapPreview, compute_panel_row_layout, format_off_track_cfh_prompt,
+        measure_hud_text_width, sanitize_hud_scale, stage_minimap_rect, truncate_hud_text_to_width,
     };
 
     #[test]
@@ -9131,9 +8989,6 @@ mod tests {
             stage_results: None,
             replay_theater: None,
             pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             countdown_overlay: None,
         };
@@ -9243,9 +9098,6 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             countdown_overlay: None,
             };
@@ -9408,9 +9260,6 @@ mod tests {
                     stage_results: None,
                     replay_theater: None,
                     pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             countdown_overlay: None,
                 };
@@ -9629,9 +9478,6 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             countdown_overlay: None,
             };
@@ -9775,9 +9621,6 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             countdown_overlay: None,
             };
@@ -9872,9 +9715,6 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             countdown_overlay: None,
             };
@@ -10873,143 +10713,6 @@ mod tests {
     }
 
     #[test]
-    fn hud_top_right_mode_badges_clean_zero_and_clearance() {
-        // Clean Authentic state emits 0 quads.
-        let mut hud = HudState {
-            stage_name: "HARWOOD".to_string(),
-            surface_name: "GRAVEL".to_string(),
-            race_time_text: "00:42.10".to_string(),
-            penalty_text: None,
-            progress_01: 0.35,
-            distance_remaining_m: 1800.0,
-            distance_driven_m: 900.0,
-            speed_kmh: 120.0,
-            engine_rpm: 4000.0,
-            redline_rpm: 7500.0,
-            shift_upshift_rpm: None,
-            is_top_gear: false,
-            turbo_boost_01: 0.5,
-            turbo_pressure_pa: None,
-            engine_temp_c: 90.0,
-            gear_label: "4".to_string(),
-            auto_shift: true,
-            throttle: 0.7,
-            brake: 0.0,
-            handbrake: 0.0,
-            steer: 0.0,
-            ffb_output: 0.0,
-            off_track: false,
-            call_for_help_penalty_s: 10.0,
-            call_for_help_key_label: "F".to_string(),
-            camera_label: "CHASE".to_string(),
-            input_label: "KB".to_string(),
-            audio_label: "OFF".to_string(),
-            dash_mode: HudDashMode::Digidash,
-            warnings: HudWarnings::default(),
-            digidash_layout: None,
-            minidash_layout: None,
-            mechanical_alert: None,
-            pacenote: None,
-            banner: None,
-            pause_menu: None,
-            stage_results: None,
-            replay_theater: None,
-            pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
-            hud_config: HudCustomization::default(),
-            countdown_overlay: None,
-        };
-        let mut verts = Vec::new();
-        let mut inds = Vec::new();
-        {
-            let mut batch = HudBatch {
-                sw: 1280.0,
-                sh: 720.0,
-                verts: &mut verts,
-                inds: &mut inds,
-            };
-            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0, 16.0);
-        }
-        assert!(verts.is_empty(), "clean Authentic HUD must emit 0 mode-badge quads");
-
-        // Standalone EXP ALS pill in Authentic mode renders cleanly with non-zero quads.
-        hud.experimental_als_enthalpy = true;
-        {
-            let mut v_exp = Vec::new();
-            let mut i_exp = Vec::new();
-            let mut batch = HudBatch {
-                sw: 1280.0,
-                sh: 720.0,
-                verts: &mut v_exp,
-                inds: &mut i_exp,
-            };
-            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0, 38.0);
-            assert!(
-                !v_exp.is_empty(),
-                "experimental_als_enthalpy=true must emit EXP ALS badge even in AuthenticNgp75"
-            );
-            let min_y_fps = v_exp
-                .iter()
-                .map(|p| (0.5 - p.pos[1] * 0.5) * 720.0)
-                .fold(f32::INFINITY, f32::min);
-            assert!(
-                min_y_fps >= 36.0,
-                "RND-04: top_y=38.0 must clear FPS box bottom (y=32.0), got min_y={min_y_fps}"
-            );
-        }
-
-        // All 4 pills active simultaneously across 360p..4K must stay strictly right of Pacenote Card
-        // (`(sw + 408*s) * 0.5`) and inside viewport bounds.
-        hud.fidelity_mode = rbr_formats::fidelity::FidelityMode::StageBEnhanced;
-        hud.practice_badge = HudPracticeBadge {
-            practice_tainted: true,
-            has_checkpoint: true,
-            rewinds_used: 3,
-        };
-        for &(w, h) in &[(640u32, 360u32), (1280, 720), (1920, 1080), (3840, 2160)] {
-            let sw = w as f32;
-            let sh = h as f32;
-            let s = hud_ui_scale(sw, sh);
-            let mut v = Vec::new();
-            let mut i = Vec::new();
-            {
-                let mut batch = HudBatch {
-                    sw,
-                    sh,
-                    verts: &mut v,
-                    inds: &mut i,
-                };
-                draw_top_right_mode_badges(&mut batch, &hud, sw, s, s, 38.0 * s);
-            }
-            assert!(!v.is_empty());
-            let min_x = v
-                .iter()
-                .map(|p| (p.pos[0] * 0.5 + 0.5) * sw)
-                .fold(f32::INFINITY, f32::min);
-            let max_x = v
-                .iter()
-                .map(|p| (p.pos[0] * 0.5 + 0.5) * sw)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let min_y = v
-                .iter()
-                .map(|p| (0.5 - p.pos[1] * 0.5) * sh)
-                .fold(f32::INFINITY, f32::min);
-            let max_y = v
-                .iter()
-                .map(|p| (0.5 - p.pos[1] * 0.5) * sh)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let pacenote_right = (sw + 408.0 * s) * 0.5;
-            assert!(
-                min_x >= pacenote_right + 12.0 * s,
-                "badges must clear Pacenote Card at {w}x{h}: min_x={min_x}, pacenote_right={pacenote_right}"
-            );
-            assert!(max_x <= sw + 0.5 && min_y >= -0.5 && max_y <= sh * 0.35);
-        }
-    }
-
-    #[test]
     fn p6_hud_customization_presets_scale_clamping_and_ini_roundtrip() {
         let mut cfg = HudCustomization::default();
         assert_eq!(cfg.preset(), HudPreset::Full);
@@ -11370,9 +11073,6 @@ mod tests {
             stage_results: None,
             replay_theater: None,
             pacenote_editor: None,
-            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             countdown_overlay: None,
         };
@@ -11448,9 +11148,6 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
-                fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-                practice_badge: HudPracticeBadge::default(),
                 hud_config: HudCustomization::default(),
                 countdown_overlay: None,
             };
@@ -11518,9 +11215,6 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
-                fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-                practice_badge: HudPracticeBadge::default(),
                 hud_config: HudCustomization::default(),
                 countdown_overlay: None,
             };
@@ -11548,53 +11242,20 @@ mod tests {
     }
 
     #[test]
-    fn stage1d_b4_imperial_trip_distances_stage_a_vs_stage_b() {
+    fn stage1d_b4_imperial_trip_distances_retail_parity() {
         use super::{format_digidash_trip_distances, format_stage_remaining_label};
-        use rbr_formats::fidelity::FidelityMode;
         // Metric: 1609.344 m -> 1.61 KM
-        let (d1_km, d2_km) = format_digidash_trip_distances(
-            1609.344,
-            1609.344,
-            true,
-            FidelityMode::AuthenticNgp75,
-        );
+        let (d1_km, d2_km) = format_digidash_trip_distances(1609.344, 1609.344, true);
         assert_eq!(d1_km, "1.61KM");
         assert_eq!(d2_km, "-1.61");
-        assert_eq!(
-            format_stage_remaining_label(1609.344, true, FidelityMode::AuthenticNgp75),
-            "1.61 KM LEFT"
-        );
+        assert_eq!(format_stage_remaining_label(1609.344, true), "1.61 KM LEFT");
 
-        // Imperial Stage A: driven preserves retail 0.001 quirk (`1.61MI`), remaining uses 0.000623714 (`1.0038 -> 1.00`).
-        let (d1_a, d2_a) = format_digidash_trip_distances(
-            10_000.0,
-            10_000.0,
-            false,
-            FidelityMode::AuthenticNgp75,
-        );
+        // Retail Imperial (`0x0055c0f4` / `0x0055c158`, `0x007456ac = 0x3a2380b6`):
+        // driven preserves retail 0.001 quirk (`10.00MI`), remaining uses 0.000623714 (`-6.24`).
+        let (d1_a, d2_a) = format_digidash_trip_distances(10_000.0, 10_000.0, false);
         assert_eq!(d1_a, "10.00MI");
         assert_eq!(d2_a, "-6.24"); // 10000 * 0.000623714 = 6.23714 -> 6.24
-        assert_eq!(
-            format_stage_remaining_label(10_000.0, false, FidelityMode::AuthenticNgp75),
-            "6.24 MI LEFT"
-        );
-
-        // Imperial Stage B: exact 0.0006213712 for both driven & remaining (`6.21`).
-        let (d1_b, d2_b) = format_digidash_trip_distances(
-            10_000.0,
-            10_000.0,
-            false,
-            FidelityMode::StageBEnhanced,
-        );
-        assert_eq!(d1_b, "6.21MI");
-        assert_eq!(d2_b, "-6.21");
-        assert_eq!(
-            format_stage_remaining_label(10_000.0, false, FidelityMode::StageBEnhanced),
-            "6.21 MI LEFT"
-        );
-        assert_eq!(
-            format_stage_remaining_label(100.0, false, FidelityMode::StageBEnhanced),
-            "109 YD LEFT"
-        );
+        assert_eq!(format_stage_remaining_label(10_000.0, false), "6.24 MI LEFT");
+        assert_eq!(format_stage_remaining_label(100.0, false), "109 YD LEFT");
     }
 }

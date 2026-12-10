@@ -2756,8 +2756,10 @@ impl CarPhysicsConfig {
                 0.0
             };
             if d_pitch.abs() > 1e-5 || d_roll.abs() > 1e-5 {
+                // Exact retail `RBR!0x0048ed00`: applies `R_x(0.5 * d_pitch) * R_x(0.5 * d_roll)`
+                // (Warthog copy-paste of `R_x` instead of `R_y` on the lateral roll residual).
                 let rot_step =
-                    glam::Mat3::from_rotation_x(0.5 * d_pitch) * glam::Mat3::from_rotation_y(0.5 * d_roll);
+                    glam::Mat3::from_rotation_x(0.5 * d_pitch) * glam::Mat3::from_rotation_x(0.5 * d_roll);
                 r_car *= rot_step;
                 // Retail `0x0048e990` Newton-Schulz polar orthonormalization when `det ∉ [0.99, 1.01]`.
                 let det = r_car.determinant();

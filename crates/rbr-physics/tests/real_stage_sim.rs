@@ -3884,8 +3884,7 @@ fn stage_a_vs_stage_b_s2_1_wheel_gyroscopic_precession_on_real_xsara_and_lancer(
         let cfg = CarPhysicsConfig::load(&vfs, &pack_desc.name, &pack_desc.source, StageSurface::Tarmac)
             .expect("load stock car physics");
 
-        let run_case = |mode: rbr_formats::FidelityMode,
-                        front_omega: f32,
+        let run_case = |front_omega: f32,
                         rear_omega: f32,
                         init_ang_vel: Vec3,
                         steer: f32|
@@ -3897,7 +3896,6 @@ fn stage_a_vs_stage_b_s2_1_wheel_gyroscopic_precession_on_real_xsara_and_lancer(
                 Vec3::new(0.0, 0.0, 20.0),
                 Vec3::NEG_Y,
             );
-            sim.set_fidelity_mode(mode);
             sim.state.cog_pos_phys.z = 20.0;
             sim.state.car_origin_phys.z = 20.0;
             sim.state.angular_vel_phys = init_ang_vel;
@@ -3918,85 +3916,27 @@ fn stage_a_vs_stage_b_s2_1_wheel_gyroscopic_precession_on_real_xsara_and_lancer(
             sim.state.angular_vel_phys - init_ang_vel
         };
 
-        // 1. Rear wheels spinning + active left steer (fronts 0):
-        //    - Stage A (`AuthenticNgp75`) reproduces retail `0x0053aef0` phantom rear steer-rate roll
-        //      (`c_xsara` < 0, `m_lancer` > 0!).
-        //    - Stage B (`StageBEnhanced`, `STAGE-B-S2-1`) produces bit-exact 0.0 roll!
-        let rear_a = run_case(
-            rbr_formats::FidelityMode::AuthenticNgp75,
-            0.0,
-            100.0,
-            Vec3::ZERO,
-            1.0,
-        );
-        let rear_b = run_case(
-            rbr_formats::FidelityMode::StageBEnhanced,
-            0.0,
-            100.0,
-            Vec3::ZERO,
-            1.0,
-        );
-        let rear_zero = run_case(
-            rbr_formats::FidelityMode::AuthenticNgp75,
-            0.0,
-            0.0,
-            Vec3::ZERO,
-            1.0,
-        );
+        // 1. Rear wheels spinning + active left steer (fronts 0) reproduces retail `0x0053aef0`
+        //    phantom rear steer-rate roll (`c_xsara` < 0, `m_lancer` > 0).
+        let rear_a = run_case(0.0, 100.0, Vec3::ZERO, 1.0);
+        let rear_zero = run_case(0.0, 0.0, Vec3::ZERO, 1.0);
         let delta_a = rear_a.y - rear_zero.y;
-        let delta_b = rear_b.y - rear_zero.y;
         assert!(
             delta_a * expected_rear_sign > 5e-4,
-            "STAGE-B-S2-1 Stage A {pack}: expected retail phantom rear steer gyro sign {expected_rear_sign}, got delta_y={delta_a:.6}"
-        );
-        assert_eq!(
-            delta_b, 0.0,
-            "STAGE-B-S2-1 Stage B {pack}: unsteered rear wheels must inject 0.0 steer-rate gyro (got {delta_b:.6})"
+            "Retail 0x0053aef0 {pack}: expected phantom rear steer gyro sign {expected_rear_sign}, got delta_y={delta_a:.6}"
         );
 
-        // 2. Front wheels spinning + active left steer: BOTH Stage A and Stage B inject outward
-        //    right-roll (`delta_y < 0`) identically!
-        let front_a = run_case(
-            rbr_formats::FidelityMode::AuthenticNgp75,
-            100.0,
-            0.0,
-            Vec3::ZERO,
-            1.0,
-        );
-        let front_b = run_case(
-            rbr_formats::FidelityMode::StageBEnhanced,
-            100.0,
-            0.0,
-            Vec3::ZERO,
-            1.0,
-        );
+        // 2. Front wheels spinning + active left steer injects outward right-roll (`delta_y < 0`).
+        let front_a = run_case(100.0, 0.0, Vec3::ZERO, 1.0);
         assert!(
-            front_a.y < -5e-4 && front_a.y == front_b.y,
-            "Front wheel steer-rate gyro on {pack} must be negative and bit-identical across Stage A/B: A={:.6}, B={:.6}",
-            front_a.y,
-            front_b.y
+            front_a.y < -5e-4,
+            "Front wheel steer-rate gyro on {pack} must be negative: got {:.6}",
+            front_a.y
         );
 
-        // 3. Body-yaw precession with zero steer is bit-identical across Stage A and Stage B.
-        let yaw_a = run_case(
-            rbr_formats::FidelityMode::AuthenticNgp75,
-            100.0,
-            100.0,
-            Vec3::new(0.0, 0.0, 1.0),
-            0.0,
-        );
-        let yaw_b = run_case(
-            rbr_formats::FidelityMode::StageBEnhanced,
-            100.0,
-            100.0,
-            Vec3::new(0.0, 0.0, 1.0),
-            0.0,
-        );
-        assert_eq!(
-            yaw_a.to_array().map(f32::to_bits),
-            yaw_b.to_array().map(f32::to_bits),
-            "Body-yaw gyro precession with steer == 0 must be bit-identical across Stage A/B"
-        );
+        // 3. Body-yaw precession with zero steer stays finite and clean.
+        let yaw_a = run_case(100.0, 100.0, Vec3::new(0.0, 0.0, 1.0), 0.0);
+        assert!(yaw_a.is_finite());
     }
 }
 

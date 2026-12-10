@@ -55,7 +55,7 @@ pub use gauger_hud::{
 pub use hud::{
     AttractModeOverlay, CameraEditorOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM, HUD_SCALE_MAX,
     HUD_SCALE_MIN, HUD_SCALE_STEP, HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode,
-    HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPracticeBadge,
+    HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
     HudPreset, HudState, HudWarnings, LoadingOverlayState, MenuCarItem, MenuDetailLine,
     MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
     MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels, PaceNoteEditorModifier,
@@ -77,7 +77,6 @@ pub use post_process::{
     RETAIL_TRAIL_CRASH_IMPULSE_NS, RETAIL_TRAIL_DURATION_S, RetailImageFilter,
     compute_crash_trail_fade, compute_warp_speed_rad_width,
 };
-pub use rbr_formats::fidelity::FidelityMode;
 pub use rbrhud::{
     RbrHudGaugeSceneTarget, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot,
 };

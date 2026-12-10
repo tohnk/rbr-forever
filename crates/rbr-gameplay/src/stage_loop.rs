@@ -7,13 +7,11 @@ use std::path::{Path, PathBuf};
 use glam::Vec3;
 use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
 use rbr_formats::dls::{DlsFile, DlsSphere, DlsStageMarkers};
-use rbr_formats::fidelity::FidelityMode;
 use rbr_formats::pacenote::{PaceNoteCatalog, StagePaceNoteOverrides};
 use rbr_physics::{CarInputs, VehicleState};
 
 use crate::driveline::{DrivelineProjection, DrivelineTrack};
 use crate::pacenotes::{HudPaceNote, PaceNoteScheduler};
-use crate::practice::{PracticeSector, StageSessionSnapshot};
 
 /// Penalty seconds for rolling past the start threshold during countdown (non-Championship modes).
 pub const FALSE_START_PENALTY_S: f32 = 10.0;
@@ -224,15 +222,6 @@ pub struct StageResult {
     pub impact_count: u32,
     pub tyres_changed: u32,
     pub max_speed_kmh: f32,
-    /// Active/latched rules fidelity mode (`StageBEnhanced` if any running tick used Stage B).
-    pub fidelity_mode: FidelityMode,
-    /// True if opt-in experimental ALS exhaust-chamber enthalpy (`STAGE-B-S2-3`) was active
-    /// during any running tick of this run (latched monotonically so mid-stage toggle-off
-    /// cannot launder provenance).
-    pub experimental_als_enthalpy: bool,
-    /// True whenever Quick Rewind, Checkpoint Recall, or Instant Sector Jump was used during this
-    /// run (strictly blocks PB, ghost, Campaign, Hotseat, and Rally School record submission).
-    pub practice_tainted: bool,
     /// `Some(reason)` when the stage ended via an authentic retail retirement trigger rather than
     /// crossing the finish line (`RBR!0x00579df0`).
     pub retired_reason: Option<StageRetireReason>,
@@ -439,24 +428,6 @@ pub struct StageSession {
     pub stage_start_rng_seed: u32,
     /// Retail `RBR!0x00576710` outside-assistance penalty tier for Call-for-Help / spectator recovery.
     pub assistance_rule: OutsideAssistanceRule,
-    /// Stage A/B fidelity toggle (`AuthenticNgp75` default; preserved across `reset()`).
-    pub fidelity_mode: FidelityMode,
-    /// Monotonically latched once any `Running` tick executes in `FidelityMode::StageBEnhanced`
-    /// so toggling back mid-stage cannot launder provenance.
-    pub stage_b_active_during_run: bool,
-    /// Opt-in experimental `STAGE-B-S2-3` ALS exhaust-chamber enthalpy toggle (`false` default;
-    /// independent of `fidelity_mode`; preserved across `reset()`).
-    pub experimental_als_enthalpy: bool,
-    /// Monotonically latched once any `Running` tick executes with `experimental_als_enthalpy == true`
-    /// so toggling OFF mid-stage cannot launder provenance.
-    pub experimental_als_active_during_run: bool,
-    /// Monotonically latched when Quick Rewind, Checkpoint Recall, or Instant Sector Jump is used;
-    /// cleared ONLY by a full `[R]` `reset()`.
-    pub practice_tainted: bool,
-    /// Number of Quick Rewind / Checkpoint Recall operations performed in this run.
-    pub practice_rewinds_used: u32,
-    /// Most recent Instant Sector Practice launch target (`Start` for normal runs).
-    pub practice_sector: PracticeSector,
     pub driveline: DrivelineTrack,
     pub markers: DlsStageMarkers,
     pub pacenotes: PaceNoteScheduler,
@@ -466,18 +437,13 @@ pub struct StageSession {
     /// Retail single-`f32` `CHUD+0x140` combined stage clock + penalties accumulator
     /// (`rbr_sse_non4gb:0x0048260d -> 0x00576710 -> 0x00573d90`, `DEF-S4-2`).
     hud_clock_s: f32,
-    /// Drift-free `f64` driving time accumulator for opt-in `FidelityMode::StageBEnhanced` (`STAGE-B-S4-2`).
-    race_time_f64_s: f64,
     /// Last internally synchronized `race_time_s.to_bits()` / `penalties_s.to_bits()` so direct
-    /// public field mutations transparently re-anchor `hud_clock_s` and `race_time_f64_s`.
+    /// public field mutations transparently re-anchor `hud_clock_s`.
     synced_race_time_bits: u32,
     synced_penalties_bits: u32,
     pub false_start: bool,
     pub split1_s: Option<f32>,
     pub split2_s: Option<f32>,
-    /// Minimum split index still eligible to trigger (`0` = all, `1` = Split 2 only, `2` = none)
-    /// so jumping to Split 1/2 does not emit a bogus frame-1 `00:00.00` split chime.
-    split_trigger_min_index: u8,
     pub resets_count: u32,
     pub impact_count: u32,
     pub tyres_changed: u32,
@@ -534,9 +500,6 @@ pub struct StageSession {
     /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
     /// `RBR!0x005772e0` / `0x00573900` / `0x00576710`).
     outside_assistance_age_s: f32,
-    /// One-shot charge latch for `STAGE-B-S4-1` (`true` while idle or already charged; cleared to
-    /// `false` when a new CFH/spectator recovery signal arms `outside_assistance_age_s = 0.0`).
-    outside_assistance_charged: bool,
     /// Retail `car+0x9e8` rollover timer (`RBR!0x004e5cb9`: integrates `dt` while `< 3` wheels
     /// grounded, resets to `0.0` when `>= 3` wheels grounded).
     pub rollover_timer_s: f32,
@@ -735,13 +698,6 @@ impl StageSession {
             mode_allows_outside_assistance: true,
             stage_start_rng_seed: 1,
             assistance_rule: OutsideAssistanceRule::default(),
-            fidelity_mode: FidelityMode::default(),
-            stage_b_active_during_run: false,
-            experimental_als_enthalpy: false,
-            experimental_als_active_during_run: false,
-            practice_tainted: false,
-            practice_rewinds_used: 0,
-            practice_sector: PracticeSector::Start,
             driveline,
             markers,
             pacenotes,
@@ -749,13 +705,11 @@ impl StageSession {
             race_time_s: 0.0,
             penalties_s: 0.0,
             hud_clock_s: 0.0,
-            race_time_f64_s: 0.0,
             synced_race_time_bits: 0.0f32.to_bits(),
             synced_penalties_bits: 0.0f32.to_bits(),
             false_start: false,
             split1_s: None,
             split2_s: None,
-            split_trigger_min_index: 0,
             resets_count: 0,
             impact_count: 0,
             tyres_changed: 0,
@@ -792,7 +746,6 @@ impl StageSession {
             cfh_prompt_active: false,
             last_cfh_ground_probe: None,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
-            outside_assistance_charged: true,
             rollover_timer_s: 0.0,
             outside_assistance_flip_mode: None,
             outside_assistance_fade_alpha: 0.0,
@@ -827,7 +780,6 @@ impl StageSession {
 
     fn clear_outside_assistance_and_cinematics(&mut self) {
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
-        self.outside_assistance_charged = true;
         self.rollover_timer_s = 0.0;
         self.outside_assistance_flip_mode = None;
         self.outside_assistance_fade_alpha = 0.0;
@@ -860,12 +812,10 @@ impl StageSession {
         self.race_time_s = 0.0;
         self.penalties_s = 0.0;
         self.hud_clock_s = 0.0;
-        self.race_time_f64_s = 0.0;
         self.record_clock_sync();
         self.false_start = false;
         self.split1_s = None;
         self.split2_s = None;
-        self.split_trigger_min_index = 0;
         self.resets_count = 0;
         self.impact_count = 0;
         self.tyres_changed = 0;
@@ -885,11 +835,6 @@ impl StageSession {
         self.wrong_way_cooldown_s = 0.0;
         self.wrong_way_active = false;
         self.clear_outside_assistance_and_cinematics();
-        self.stage_b_active_during_run = false;
-        self.experimental_als_active_during_run = false;
-        self.practice_tainted = false;
-        self.practice_rewinds_used = 0;
-        self.practice_sector = PracticeSector::Start;
 
         if self.skip_countdown {
             self.phase = StagePhase::Running;
@@ -941,31 +886,15 @@ impl StageSession {
     fn sync_clocks_before_write(&mut self) {
         if self.is_clock_externally_mutated() {
             self.hud_clock_s = self.race_time_s + self.penalties_s;
-            self.race_time_f64_s = f64::from(self.race_time_s);
             self.record_clock_sync();
         }
     }
 
-    #[inline]
-    fn effective_raw_time_s(&self) -> f32 {
-        if self.is_clock_externally_mutated() {
-            self.race_time_s
-        } else if self.fidelity_mode.uses_f64_stage_clock() {
-            self.race_time_f64_s as f32
-        } else {
-            self.race_time_s
-        }
-    }
-
-    /// Total time including penalties:
-    /// - Stage A (`AuthenticNgp75`): exact retail single-`f32` `CHUD+0x140` accumulation (`DEF-S4-2`).
-    /// - Stage B (`StageBEnhanced`): drift-free `f64` stage clock + penalties (`STAGE-B-S4-2`).
+    /// Total time including penalties using retail single-`f32` `CHUD+0x140` accumulation (`DEF-S4-2`).
     #[must_use]
     pub fn total_time_s(&self) -> f32 {
         if self.is_clock_externally_mutated() {
             self.race_time_s + self.penalties_s
-        } else if self.fidelity_mode.uses_f64_stage_clock() {
-            (self.race_time_f64_s + f64::from(self.penalties_s)) as f32
         } else {
             self.hud_clock_s
         }
@@ -1039,288 +968,6 @@ impl StageSession {
     #[must_use]
     pub const fn is_retire_armed(&self) -> bool {
         self.offstage_retire_countdown_s.is_some() || self.rescue_heli_retire_countdown_s.is_some()
-    }
-
-    /// Updates the live Stage A/B fidelity mode without eagerly tainting provenance while paused
-    /// or mutating an already-finished `StagePhase::Finished(StageResult)`. Preserved across
-    /// [`Self::reset`].
-    pub fn set_fidelity_mode(&mut self, mode: FidelityMode) {
-        self.fidelity_mode = mode;
-    }
-
-    /// Effective fidelity mode for this run (`StageBEnhanced` if currently enabled or latched
-    /// during any previous running tick of the current run).
-    #[must_use]
-    pub const fn effective_fidelity_mode(&self) -> FidelityMode {
-        if self.stage_b_active_during_run || matches!(self.fidelity_mode, FidelityMode::StageBEnhanced)
-        {
-            FidelityMode::StageBEnhanced
-        } else {
-            FidelityMode::AuthenticNgp75
-        }
-    }
-
-    /// Updates the live opt-in experimental ALS exhaust-chamber enthalpy toggle (`STAGE-B-S2-3`)
-    /// without eagerly tainting provenance while paused or mutating an already-finished
-    /// `StagePhase::Finished(StageResult)`. Preserved across [`Self::reset`].
-    pub fn set_experimental_als_enthalpy(&mut self, enabled: bool) {
-        self.experimental_als_enthalpy = enabled;
-    }
-
-    /// Effective experimental ALS enthalpy provenance for this run (`true` if currently enabled
-    /// or latched during any previous running tick of the current run).
-    #[must_use]
-    pub const fn effective_experimental_als_enthalpy(&self) -> bool {
-        self.experimental_als_active_during_run || self.experimental_als_enthalpy
-    }
-
-    /// Captures all mutable stage-session timing, projection, cooldown, and pacenote cursor state
-    /// for Quick Rewind or Practice Checkpoints.
-    #[must_use]
-    pub fn capture_snapshot(&self) -> StageSessionSnapshot {
-        StageSessionSnapshot {
-            race_time_s: self.race_time_s,
-            penalties_s: self.penalties_s,
-            hud_clock_s: if self.is_clock_externally_mutated() {
-                self.race_time_s + self.penalties_s
-            } else {
-                self.hud_clock_s
-            },
-            race_time_f64_s: if self.is_clock_externally_mutated() {
-                f64::from(self.race_time_s)
-            } else {
-                self.race_time_f64_s
-            },
-            false_start: self.false_start,
-            split1_s: self.split1_s,
-            split2_s: self.split2_s,
-            split_trigger_min_index: self.split_trigger_min_index,
-            resets_count: self.resets_count,
-            impact_count: self.impact_count,
-            tyres_changed: self.tyres_changed,
-            max_speed_kmh: self.max_speed_kmh,
-            projection: self.projection,
-            total_steps: self.total_steps,
-            prev_car_pos_phys: self.prev_car_pos_phys,
-            last_beep_sent: self.last_beep_sent,
-            prev_gear_idx: self.prev_gear_idx,
-            prev_throttle: self.prev_throttle,
-            prev_vel_phys: self.prev_vel_phys,
-            bov_cooldown_s: self.bov_cooldown_s,
-            backfire_cooldown_s: self.backfire_cooldown_s,
-            overrun_fallback_cooldown_s: self.overrun_fallback_cooldown_s,
-            impact_cooldown_s: self.impact_cooldown_s,
-            suspension_hit_cooldown_s: self.suspension_hit_cooldown_s,
-            impact_speech_cooldown_s: self.impact_speech_cooldown_s,
-            spoken_damage_mask: self.spoken_damage_mask,
-            wrong_way_timer_s: self.wrong_way_timer_s,
-            wrong_way_cooldown_s: self.wrong_way_cooldown_s,
-            offstage_retire_countdown_s: self.offstage_retire_countdown_s,
-            rescue_heli_retire_countdown_s: self.rescue_heli_retire_countdown_s,
-            terminal_damage_timer_s: self.terminal_damage_timer_s,
-            outside_assistance_age_s: self.outside_assistance_age_s,
-            outside_assistance_charged: self.outside_assistance_charged,
-            rollover_timer_s: self.rollover_timer_s,
-            outside_assistance_flip_mode: self.outside_assistance_flip_mode,
-            outside_assistance_fade_alpha: self.outside_assistance_fade_alpha,
-            outside_assistance_flip_active: self.outside_assistance_flip_active,
-            outside_assistance_reset_target: self.outside_assistance_reset_target,
-            outside_assistance_reset_dispatched: self.outside_assistance_reset_dispatched,
-            outside_assistance_flip_started: self.outside_assistance_flip_started,
-            control_lock_remaining_s: self.control_lock_remaining_s,
-            rescue_heli_elapsed_s: self.rescue_heli_elapsed_s,
-            rescue_heli_fade_alpha: self.rescue_heli_fade_alpha,
-            stage_b_active_during_run: self.stage_b_active_during_run,
-            experimental_als_active_during_run: self.experimental_als_active_during_run,
-            pacenote_cursor: self.pacenotes.capture_cursor(),
-        }
-    }
-
-    /// Restores mutable session state from a practice snapshot, enforcing monotonic anti-laundering
-    /// on both `practice_tainted` (always becomes `true`) and `stage_b_active_during_run`
-    /// (monotonic OR), and resynchronizing pacenotes with zero audio bursts.
-    pub fn restore_snapshot(
-        &mut self,
-        snap: &StageSessionSnapshot,
-        speed_mps: f32,
-        banner_title: impl Into<String>,
-        banner_subtitle: impl Into<String>,
-    ) {
-        self.phase = StagePhase::Running;
-        self.race_time_s = snap.race_time_s;
-        self.penalties_s = snap.penalties_s;
-        self.hud_clock_s = snap.hud_clock_s;
-        self.race_time_f64_s = snap.race_time_f64_s;
-        self.record_clock_sync();
-        self.false_start = snap.false_start;
-        self.split1_s = snap.split1_s;
-        self.split2_s = snap.split2_s;
-        self.split_trigger_min_index = snap.split_trigger_min_index;
-        self.resets_count = snap.resets_count;
-        self.impact_count = snap.impact_count;
-        self.tyres_changed = snap.tyres_changed;
-        self.max_speed_kmh = snap.max_speed_kmh;
-        self.projection = snap.projection;
-        self.total_steps = snap.total_steps;
-        self.prev_car_pos_phys = snap.prev_car_pos_phys;
-        self.last_beep_sent = snap.last_beep_sent;
-        self.prev_gear_idx = snap.prev_gear_idx;
-        self.prev_throttle = snap.prev_throttle;
-        self.prev_vel_phys = snap.prev_vel_phys;
-        self.bov_cooldown_s = snap.bov_cooldown_s;
-        self.backfire_cooldown_s = snap.backfire_cooldown_s;
-        self.overrun_fallback_cooldown_s = snap.overrun_fallback_cooldown_s;
-        self.impact_cooldown_s = snap.impact_cooldown_s;
-        self.suspension_hit_cooldown_s = snap.suspension_hit_cooldown_s;
-        self.impact_speech_cooldown_s = snap.impact_speech_cooldown_s;
-        self.spoken_damage_mask = snap.spoken_damage_mask;
-        self.wrong_way_timer_s = snap.wrong_way_timer_s;
-        self.wrong_way_cooldown_s = snap.wrong_way_cooldown_s;
-        self.wrong_way_active = false;
-        self.offstage_retire_countdown_s = snap.offstage_retire_countdown_s;
-        self.rescue_heli_retire_countdown_s = snap.rescue_heli_retire_countdown_s;
-        self.terminal_damage_timer_s = snap.terminal_damage_timer_s;
-        self.outside_assistance_age_s = snap.outside_assistance_age_s;
-        self.outside_assistance_charged = snap.outside_assistance_charged;
-        self.rollover_timer_s = snap.rollover_timer_s;
-        self.outside_assistance_flip_mode = snap.outside_assistance_flip_mode;
-        self.outside_assistance_fade_alpha = snap.outside_assistance_fade_alpha;
-        self.outside_assistance_flip_active = snap.outside_assistance_flip_active;
-        self.control_lock_remaining_s = snap.control_lock_remaining_s;
-        self.rescue_heli_elapsed_s = snap.rescue_heli_elapsed_s;
-        self.rescue_heli_fade_alpha = snap.rescue_heli_fade_alpha;
-        self.outside_assistance_reset_target = snap.outside_assistance_reset_target;
-        self.outside_assistance_reset_dispatched = snap.outside_assistance_reset_dispatched;
-        self.outside_assistance_flip_started = snap.outside_assistance_flip_started;
-        // Monotonic anti-laundering flags: never cleared by rewind or checkpoint recall!
-        self.practice_tainted = true;
-        self.practice_rewinds_used = self.practice_rewinds_used.saturating_add(1);
-        self.stage_b_active_during_run |=
-            snap.stage_b_active_during_run || matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
-        self.experimental_als_active_during_run |=
-            snap.experimental_als_active_during_run || self.experimental_als_enthalpy;
-        self.pacenotes
-            .restore_cursor(&snap.pacenote_cursor, self.projection.distance_m, speed_mps);
-        self.banner = Some(StageBanner {
-            title: banner_title.into(),
-            subtitle: banner_subtitle.into(),
-            kind: BannerKind::Warning,
-            remaining_s: 1.8,
-        });
-    }
-
-    /// Resolves the driveline distance `(target_dist_m, is_authored_split)` for an Instant Sector
-    /// Practice launch (`Start`, `Split1`, `Split2`). Falls back to 1/3 and 2/3 stage length when
-    /// a stage lacks authored split markers (provided `stage_length_m() >= 60.0`).
-    #[must_use]
-    pub fn resolve_sector_target(&self, sector: PracticeSector) -> Option<(f32, bool)> {
-        let start = self.start_dist_m;
-        let finish = self.markers.finish_m;
-        let length = self.stage_length_m();
-        match sector {
-            PracticeSector::Start => Some((start, true)),
-            PracticeSector::Split1 => {
-                if let Some(s1) = self.markers.split1_m
-                    && s1.is_finite()
-                    && s1 > start + 15.0
-                    && s1 < finish - 25.0
-                {
-                    return Some((s1, true));
-                }
-                (length >= 60.0).then_some((start + length / 3.0, false))
-            }
-            PracticeSector::Split2 => {
-                if let Some(s2) = self.markers.split2_m
-                    && s2.is_finite()
-                    && s2 > start + 15.0
-                    && s2 < finish - 25.0
-                {
-                    return Some((s2, true));
-                }
-                (length >= 60.0).then_some((start + 2.0 * length / 3.0, false))
-            }
-        }
-    }
-
-    /// Jumps the stage session immediately into `StagePhase::Running` at `sector` (zero countdown),
-    /// anchoring on the exact driveline distance via `project_near_distance` (safe on looping
-    /// stages), setting `split_trigger_min_index` to prevent phantom frame-1 split chimes,
-    /// resynchronizing pacenotes without audio bursts, and tainting the run (`practice_tainted = true`).
-    ///
-    /// Returns `(spawn_pos_phys, spawn_fwd_phys, target_dist_m)` when the target sector is valid.
-    pub fn jump_to_sector(
-        &mut self,
-        sector: PracticeSector,
-        start_spawn_pose: (Vec3, Vec3),
-    ) -> Option<(Vec3, Vec3, f32)> {
-        let (target_dist_m, is_authored) = self.resolve_sector_target(sector)?;
-        let (pos, fwd) = match sector {
-            PracticeSector::Start => start_spawn_pose,
-            PracticeSector::Split1 | PracticeSector::Split2 => {
-                self.driveline.sample_at_distance(target_dist_m)?
-            }
-        };
-
-        self.projection = self
-            .driveline
-            .project_near_distance(pos, target_dist_m, 25.0);
-        self.prev_car_pos_phys = pos;
-        self.phase = StagePhase::Running;
-        self.race_time_s = 0.0;
-        self.penalties_s = 0.0;
-        self.hud_clock_s = 0.0;
-        self.race_time_f64_s = 0.0;
-        self.record_clock_sync();
-        self.false_start = false;
-        self.split1_s = None;
-        self.split2_s = None;
-        self.split_trigger_min_index = match sector {
-            PracticeSector::Start => 0,
-            PracticeSector::Split1 => 1,
-            PracticeSector::Split2 => 2,
-        };
-        self.resets_count = 0;
-        self.impact_count = 0;
-        self.tyres_changed = 0;
-        self.max_speed_kmh = 0.0;
-        self.last_beep_sent = Some(0);
-        self.prev_gear_idx = 2;
-        self.prev_throttle = 0.0;
-        self.prev_vel_phys = Vec3::ZERO;
-        self.bov_cooldown_s = 0.0;
-        self.backfire_cooldown_s = 0.0;
-        self.overrun_fallback_cooldown_s = 0.0;
-        self.impact_cooldown_s = 0.0;
-        self.suspension_hit_cooldown_s = 0.0;
-        self.impact_speech_cooldown_s = 0.0;
-        self.spoken_damage_mask = 0;
-        self.wrong_way_timer_s = 0.0;
-        self.wrong_way_cooldown_s = 0.0;
-        self.wrong_way_active = false;
-        self.total_steps = 0;
-        self.clear_outside_assistance_and_cinematics();
-        self.practice_tainted = true;
-        self.practice_sector = sector;
-        self.stage_b_active_during_run |= matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
-        self.experimental_als_active_during_run |= self.experimental_als_enthalpy;
-        self.pacenotes
-            .resync_for_practice(self.projection.distance_m, 0.0);
-
-        let km = ((target_dist_m - self.start_dist_m).max(0.0)) * 0.001;
-        let title = if sector == PracticeSector::Start {
-            "PRACTICE: START".to_string()
-        } else if is_authored {
-            format!("SECTOR: {} ({km:.2} KM)", sector.label())
-        } else {
-            format!("SECTOR: {} EST ({km:.2} KM)", sector.label())
-        };
-        self.banner = Some(StageBanner {
-            title,
-            subtitle: "PRACTICE MODE - NO PB".to_string(),
-            kind: BannerKind::Warning,
-            remaining_s: 2.2,
-        });
-        Some((pos, fwd, target_dist_m))
     }
 
     /// Active outside-assistance penalty in seconds (`10` / `20` / `35 s`, `RBR!0x00576710`).
@@ -1442,7 +1089,6 @@ impl StageSession {
         // to `0.0` so the penalty posts to `CHUD+0x140` (and UDP wire offset 12) when age crosses
         // `1.0 s` while running, and CFH remains locked out for `8.5 s` (`RBR!0x00573920`).
         self.outside_assistance_age_s = 0.0;
-        self.outside_assistance_charged = false;
         self.resets_count += 1;
 
         let flip_mode = compute_outside_assistance_flip_mode(
@@ -1531,7 +1177,6 @@ impl StageSession {
     fn trigger_spectator_recovery_inner(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         let penalty_s = self.assistance_rule.penalty_s();
         self.outside_assistance_age_s = 0.0;
-        self.outside_assistance_charged = false;
         self.resets_count += 1;
 
         let flip_mode = compute_outside_assistance_flip_mode(
@@ -1800,7 +1445,6 @@ impl StageSession {
         self.sync_clocks_before_write();
         let was_running = matches!(self.phase, StagePhase::Running);
         let mut jump_started_this_tick = false;
-        let mut crossed_go_this_tick = false;
         if let StagePhase::Countdown { remaining_s } = &mut self.phase {
             *remaining_s -= dt;
             let rem = *remaining_s;
@@ -1849,7 +1493,6 @@ impl StageSession {
                 self.race_time_s += rem;
                 self.penalties_s += penalty_s;
                 self.hud_clock_s = (self.hud_clock_s + rem) + penalty_s;
-                self.race_time_f64_s += f64::from(rem);
                 self.record_clock_sync();
                 self.phase = StagePhase::Running;
                 events.push(StageEvent::FalseStart { penalty_s });
@@ -1887,7 +1530,6 @@ impl StageSession {
                 self.phase = StagePhase::Running;
                 self.race_time_s += dt;
                 self.hud_clock_s += dt;
-                self.race_time_f64_s += f64::from(dt);
                 self.record_clock_sync();
                 self.last_beep_sent = Some(0);
                 events.push(StageEvent::CountdownBeep(0));
@@ -1897,18 +1539,6 @@ impl StageSession {
                     kind: BannerKind::Go,
                     remaining_s: 1.4,
                 });
-                crossed_go_this_tick = true;
-            }
-        }
-
-        if matches!(self.phase, StagePhase::Running)
-            && (was_running || jump_started_this_tick || crossed_go_this_tick)
-        {
-            if matches!(self.fidelity_mode, FidelityMode::StageBEnhanced) {
-                self.stage_b_active_during_run = true;
-            }
-            if self.experimental_als_enthalpy {
-                self.experimental_als_active_during_run = true;
             }
         }
 
@@ -1929,26 +1559,17 @@ impl StageSession {
             if was_running {
                 // Retail frame loop (`RBR!0x0048260d -> 0x00579df0 -> 0x00576710` BEFORE
                 // `0x00482619 -> 0x00573d90`): post outside-assistance penalty onto single-`f32`
-                // `CHUD+0x140` (`hud_clock_s`) BEFORE advancing the stage timer by `dt` (`DEF-S4-2`).
-                // Stage A (`AuthenticNgp75`): exact retail `addss` + `subss` crossing test.
-                // Stage B (`StageBEnhanced`, `STAGE-B-S4-1`): one-shot latch prevents double charge.
+                // `CHUD+0x140` (`hud_clock_s`) BEFORE advancing the stage timer by `dt` (`DEF-S4-2`),
+                // using exact retail `addss` + `subss` crossing test (`STAGE-B-S4-1`).
                 if self.outside_assistance_age_s < CALL_FOR_HELP_COOLDOWN_S {
                     let old_age = self.outside_assistance_age_s;
                     let new_age = old_age + dt;
                     self.outside_assistance_age_s = new_age;
-                    let should_charge =
-                        if self.fidelity_mode.fixes_outside_assistance_double_charge() {
-                            !self.outside_assistance_charged
-                                && old_age < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
-                                && (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
-                                    .contains(&new_age)
-                        } else {
-                            (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
-                                .contains(&new_age)
-                                && (new_age - dt) < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
-                        };
+                    let should_charge = (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
+                        ..OUTSIDE_ASSISTANCE_WINDOW_S)
+                        .contains(&new_age)
+                        && (new_age - dt) < OUTSIDE_ASSISTANCE_CHARGE_DELAY_S;
                     if should_charge {
-                        self.outside_assistance_charged = true;
                         let pen = self.assistance_rule.penalty_s();
                         self.penalties_s += pen;
                         self.hud_clock_s += pen;
@@ -1998,15 +1619,13 @@ impl StageSession {
                 }
                 self.race_time_s += dt;
                 self.hud_clock_s += dt;
-                self.race_time_f64_s += f64::from(dt);
                 self.record_clock_sync();
             }
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
             let dist = self.projection.distance_m;
 
-            // Check Split 1 & Split 2 crossings (guarded by `split_trigger_min_index` after Sector Jump).
-            if self.split_trigger_min_index < 1
-                && self.split1_s.is_none()
+            // Check Split 1 & Split 2 crossings.
+            if self.split1_s.is_none()
                 && let Some(s1_m) = self.markers.split1_m
                 && dist >= s1_m
             {
@@ -2024,8 +1643,7 @@ impl StageSession {
                 });
             }
 
-            if self.split_trigger_min_index < 2
-                && self.split2_s.is_none()
+            if self.split2_s.is_none()
                 && let Some(s2_m) = self.markers.split2_m
                 && dist >= s2_m
             {
@@ -2382,7 +2000,7 @@ impl StageSession {
         }
         self.clear_outside_assistance_and_cinematics();
         let result = StageResult {
-            raw_time_s: self.effective_raw_time_s(),
+            raw_time_s: self.race_time_s,
             penalties_s: self.penalties_s,
             total_time_s: self.total_time_s(),
             split1_s: self.split1_s,
@@ -2392,9 +2010,6 @@ impl StageSession {
             impact_count: self.impact_count,
             tyres_changed: self.tyres_changed,
             max_speed_kmh: self.max_speed_kmh,
-            fidelity_mode: self.effective_fidelity_mode(),
-            experimental_als_enthalpy: self.effective_experimental_als_enthalpy(),
-            practice_tainted: self.practice_tainted,
             retired_reason: None,
         };
         self.banner = Some(StageBanner {
@@ -2420,7 +2035,7 @@ impl StageSession {
         }
         self.clear_outside_assistance_and_cinematics();
         let result = StageResult {
-            raw_time_s: self.effective_raw_time_s(),
+            raw_time_s: self.race_time_s,
             penalties_s: self.penalties_s,
             total_time_s: self.total_time_s(),
             split1_s: self.split1_s,
@@ -2430,9 +2045,6 @@ impl StageSession {
             impact_count: self.impact_count,
             tyres_changed: self.tyres_changed,
             max_speed_kmh: self.max_speed_kmh,
-            fidelity_mode: self.effective_fidelity_mode(),
-            experimental_als_enthalpy: self.effective_experimental_als_enthalpy(),
-            practice_tainted: self.practice_tainted,
             retired_reason: Some(reason),
         };
         self.banner = Some(StageBanner {
@@ -2460,7 +2072,7 @@ impl StageSession {
         // Retail `RBR!0x00576791` skips charging once `CHUD+0x144` (clock stopped) is set.
         self.clear_outside_assistance_and_cinematics();
         let result = StageResult {
-            raw_time_s: self.effective_raw_time_s(),
+            raw_time_s: self.race_time_s,
             penalties_s: self.penalties_s,
             total_time_s: self.total_time_s(),
             split1_s: self.split1_s,
@@ -2470,9 +2082,6 @@ impl StageSession {
             impact_count: self.impact_count,
             tyres_changed: self.tyres_changed,
             max_speed_kmh: self.max_speed_kmh,
-            fidelity_mode: self.effective_fidelity_mode(),
-            experimental_als_enthalpy: self.effective_experimental_als_enthalpy(),
-            practice_tainted: self.practice_tainted,
             retired_reason: None,
         };
         let subtitle = if result.penalties_s > 0.0 {
@@ -2739,135 +2348,6 @@ mod tests {
     }
 
     #[test]
-    fn sector_jump_split_guards_and_monotonic_taint() {
-        let samples: Vec<DrivelineSample> = (0..=40)
-            .map(|i| DrivelineSample {
-                position: Vec3::new(0.0, -(i as f32) * 10.0, 0.0),
-                tangent: Vec3::NEG_Y,
-                distance_m: (i as f32) * 10.0,
-            })
-            .collect();
-        let dl = DrivelineTrack::from_samples(samples);
-        let markers = DlsStageMarkers {
-            start_m: 10.0,
-            split1_m: Some(150.0),
-            split2_m: Some(280.0),
-            finish_m: 380.0,
-            stop_control_m: Some(400.0),
-        };
-        let mut sched = PaceNoteScheduler::new(
-            Vec::new(),
-            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
-        );
-        sched.set_callout_lead_s(2.5);
-        let start_pose = (Vec3::new(0.0, -10.0, 0.0), Vec3::NEG_Y);
-        let mut sess = StageSession::from_parts(
-            "Sector Test".to_string(),
-            10,
-            dl,
-            markers,
-            sched,
-            start_pose.0,
-            false,
-        );
-
-        // Clean snapshot at t=5s before any practice action.
-        sess.phase = StagePhase::Running;
-        sess.race_time_s = 5.0;
-        let clean_snap = sess.capture_snapshot();
-        assert!(!sess.practice_tainted);
-
-        // Jump to Split 1 -> Running immediately, tainted, no frame-1 Split 1 chime!
-        let (pos1, _fwd1, d1) = sess
-            .jump_to_sector(PracticeSector::Split1, start_pose)
-            .expect("Split 1 target");
-        assert!((d1 - 150.0).abs() < 1e-3);
-        assert!(sess.practice_tainted);
-        assert!(matches!(sess.phase, StagePhase::Running));
-        let st1 = VehicleState {
-            cog_pos_phys: pos1,
-            ..VehicleState::default()
-        };
-        let ev1 = sess.update(&st1, &CarInputs::default(), 0.05);
-        assert!(
-            !ev1.iter()
-                .any(|e| matches!(e, StageEvent::SplitCrossed { split_index: 1, .. })),
-            "Split 1 jump must not fire phantom frame-1 Split 1 chime"
-        );
-        assert!(sess.split1_s.is_none());
-
-        // Advancing past Split 2 fires Split 2 normally.
-        let st2 = VehicleState {
-            cog_pos_phys: Vec3::new(0.0, -282.0, 0.0),
-            ..VehicleState::default()
-        };
-        // Step incrementally so project_continuous follows smoothly.
-        for y in (160..=285).step_by(20) {
-            let st = VehicleState {
-                cog_pos_phys: Vec3::new(0.0, -(y as f32), 0.0),
-                ..VehicleState::default()
-            };
-            sess.update(&st, &CarInputs::default(), 0.05);
-        }
-        sess.update(&st2, &CarInputs::default(), 0.05);
-        assert!(sess.split2_s.is_some());
-
-        // Jump to Split 2 -> neither Split 1 nor Split 2 fires on frame 1.
-        let (pos2, _fwd2, d2) = sess
-            .jump_to_sector(PracticeSector::Split2, start_pose)
-            .expect("Split 2 target");
-        assert!((d2 - 280.0).abs() < 1e-3);
-        let ev2 = sess.update(
-            &VehicleState {
-                cog_pos_phys: pos2,
-                ..VehicleState::default()
-            },
-            &CarInputs::default(),
-            0.05,
-        );
-        assert!(
-            !ev2.iter()
-                .any(|e| matches!(e, StageEvent::SplitCrossed { .. })),
-            "Split 2 jump must suppress both Split 1 and Split 2 chimes"
-        );
-
-        // Recalling the earlier clean snapshot keeps `practice_tainted == true`, Stage B,
-        // and experimental ALS provenance.
-        sess.set_fidelity_mode(FidelityMode::StageBEnhanced);
-        sess.set_experimental_als_enthalpy(true);
-        sess.update(
-            &VehicleState {
-                cog_pos_phys: pos2,
-                ..VehicleState::default()
-            },
-            &CarInputs::default(),
-            0.05,
-        );
-        assert!(sess.stage_b_active_during_run);
-        assert!(sess.experimental_als_active_during_run);
-        sess.set_fidelity_mode(FidelityMode::AuthenticNgp75);
-        sess.set_experimental_als_enthalpy(false);
-        sess.restore_snapshot(&clean_snap, 0.0, "CHECKPOINT", "RECALLED");
-        assert!(sess.practice_tainted);
-        assert!(
-            sess.stage_b_active_during_run,
-            "restoring clean Authentic snapshot must never launder Stage B provenance"
-        );
-        assert!(
-            sess.experimental_als_active_during_run,
-            "restoring clean snapshot must never launder experimental ALS provenance"
-        );
-
-        // Full reset clears practice_tainted and re-evaluates latches cleanly.
-        sess.reset();
-        assert!(!sess.practice_tainted);
-        assert!(!sess.stage_b_active_during_run);
-        assert!(!sess.experimental_als_active_during_run);
-        assert_eq!(sess.fidelity_mode, FidelityMode::AuthenticNgp75);
-        assert!(!sess.experimental_als_enthalpy);
-    }
-
-    #[test]
     fn audit_l4_retail_auto_retirement_time_limit_offstage_and_terminal_damage() {
         let samples: Vec<DrivelineSample> = (0..100)
             .map(|i| DrivelineSample {
@@ -2979,23 +2459,23 @@ mod tests {
             s_water.phase,
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
         ));
-        // Audit R2-L2: `jump_to_sector` clears `total_steps`, `offstage_retire_countdown_s`,
-        // `terminal_damage_timer_s`, and `water_stuck_timer_s`.
-        let mut s_jump = make_sess();
-        s_jump.update(&submerged, &CarInputs::default(), 0.2);
-        s_jump.arm_offstage_retire();
-        assert!(s_jump.total_steps > 0);
-        assert!(s_jump.offstage_retire_countdown_s.is_some());
-        assert!(s_jump.water_stuck_timer_s > 0.0);
-        assert!(s_jump.jump_to_sector(PracticeSector::Start, (Vec3::ZERO, Vec3::NEG_Y)).is_some());
-        assert_eq!(s_jump.total_steps, 0);
-        assert_eq!(s_jump.offstage_retire_countdown_s, None);
-        assert_eq!(s_jump.terminal_damage_timer_s, 0.0);
-        assert_eq!(s_jump.water_stuck_timer_s, 0.0);
+        // `reset()` clears `total_steps`, `offstage_retire_countdown_s`, `terminal_damage_timer_s`,
+        // and `water_stuck_timer_s`.
+        let mut s_rst = make_sess();
+        s_rst.update(&submerged, &CarInputs::default(), 0.2);
+        s_rst.arm_offstage_retire();
+        assert!(s_rst.total_steps > 0);
+        assert!(s_rst.offstage_retire_countdown_s.is_some());
+        assert!(s_rst.water_stuck_timer_s > 0.0);
+        s_rst.reset();
+        assert_eq!(s_rst.total_steps, 0);
+        assert_eq!(s_rst.offstage_retire_countdown_s, None);
+        assert_eq!(s_rst.terminal_damage_timer_s, 0.0);
+        assert_eq!(s_rst.water_stuck_timer_s, 0.0);
     }
 
     #[test]
-    fn damage_speech_dedup_snapshot_rewind_impact_reaction_wrong_way_and_send_heli() {
+    fn damage_speech_dedup_impact_reaction_wrong_way_and_send_heli() {
         let samples: Vec<DrivelineSample> = (0..100)
             .map(|i| DrivelineSample {
                 position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
@@ -3025,7 +2505,7 @@ mod tests {
             true,
         );
 
-        // Step 1 warm-up with healthy car + capture cool pre-overheat snapshot.
+        // Step 1 warm-up with healthy car.
         let mut st = VehicleState {
             engine_coolant_temp_k: 360.0,
             gearbox_health: 1.0,
@@ -3033,7 +2513,6 @@ mod tests {
         };
         let ev1 = sess.update(&st, &CarInputs::default(), 0.05);
         assert!(ev1.is_empty());
-        let snap_cool = sess.capture_snapshot();
 
         // Overheat coolant (> 393.15 K = 120°C): fires WaterTemp ONCE, never duplicates.
         st.engine_coolant_temp_k = 398.0;
@@ -3044,37 +2523,14 @@ mod tests {
                 .count(),
             1
         );
-        let snap_hot = sess.capture_snapshot();
         let ev3 = sess.update(&st, &CarInputs::default(), 0.05);
         assert!(
             !ev3.iter()
                 .any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp)))
         );
 
-        // Rewind into already-overheated snapshot: ZERO duplicate callout burst!
-        sess.restore_snapshot(&snap_hot, 0.0, "REWIND", "HOT");
-        let ev_after_hot_rewind = sess.update(&st, &CarInputs::default(), 0.05);
-        assert!(
-            !ev_after_hot_rewind
-                .iter()
-                .any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp)))
-        );
-
-        // Rewind to cool pre-overheat snapshot, then overheat again: callout re-arms and fires once!
-        sess.restore_snapshot(&snap_cool, 0.0, "REWIND", "COOL");
-        let ev_rearmed = sess.update(&st, &CarInputs::default(), 0.05);
-        assert_eq!(
-            ev_rearmed
-                .iter()
-                .filter(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp)))
-                .count(),
-            1
-        );
-
-        // Full reset & jump_to_sector clear spoken_damage_mask.
+        // Full reset clears spoken_damage_mask.
         sess.reset();
-        assert_eq!(sess.spoken_damage_mask, 0);
-        assert!(sess.jump_to_sector(PracticeSector::Split1, (Vec3::ZERO, Vec3::NEG_Y)).is_some());
         assert_eq!(sess.spoken_damage_mask, 0);
 
         // ImpactReaction: < 8000 N·s silent, >= 8000 N·s fires once then respects 2.5 s cooldown.
@@ -3339,7 +2795,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_c_h7_jump_to_sector_stop_control_and_finish_clear_cinematics_and_control_lock() {
+    fn audit_c_h7_reset_stop_control_and_finish_clear_cinematics_and_control_lock() {
         let samples: Vec<DrivelineSample> = (0..120)
             .map(|i| DrivelineSample {
                 position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
@@ -3369,16 +2825,13 @@ mod tests {
             true,
         );
 
-        // 1. Jump to sector during active Rescue Helicopter clears fade, heli elapsed, and control lock.
+        // 1. Reset during active Rescue Helicopter clears fade, heli elapsed, and control lock.
         sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
         assert!(sess.handle_spectator_incident().is_some());
         assert!(sess.is_rescue_helicopter_active());
         assert!(sess.control_lock_remaining_s > 0.0);
         assert!(sess.screen_fade_alpha() > 0.0);
-        assert!(
-            sess.jump_to_sector(PracticeSector::Split1, (Vec3::new(0.0, -10.0, 0.0), Vec3::NEG_Y))
-                .is_some()
-        );
+        sess.reset();
         assert!(!sess.is_rescue_helicopter_active());
         assert_eq!(sess.control_lock_remaining_s, 0.0);
         assert_eq!(sess.screen_fade_alpha(), 0.0);
@@ -3387,7 +2840,7 @@ mod tests {
 
         // 2. `finish_now()` during active Car-Flip clears flip/fade/control lock.
         let mut v_air = VehicleState {
-            cog_pos_phys: Vec3::new(0.0, -200.0, 0.5),
+            cog_pos_phys: Vec3::new(0.0, -15.0, 0.5),
             ..VehicleState::default()
         };
         for w in &mut v_air.wheels {
@@ -3416,11 +2869,10 @@ mod tests {
             center: [0.0, -590.0, 0.0],
             radius: 10.0,
         });
-        let _ = sess.jump_to_sector(PracticeSector::Split2, (Vec3::new(0.0, -10.0, 0.0), Vec3::NEG_Y));
         sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
         assert!(sess.handle_spectator_incident().is_some());
         assert!(sess.is_rescue_helicopter_active());
-        for y in (410..=590).step_by(15) {
+        for y in (25..=590).step_by(15) {
             let v_step = VehicleState {
                 cog_pos_phys: Vec3::new(0.0, -(y as f32), 0.0),
                 ..VehicleState::default()
@@ -4016,71 +3468,6 @@ mod tests {
         assert!(
             matches!((split1_pos, split2_pos, finish_pos), (Some(a), Some(b), Some(c)) if a < b && b < c),
             "single-tick jump past split1/split2/finish must fire in strict ascending order: {evs:?}"
-        );
-    }
-
-    #[test]
-    fn pre_playtest_ax3_5_reset_does_not_taint_countdown_and_go_frame_latches() {
-        let samples: Vec<DrivelineSample> = (0..=40)
-            .map(|i| DrivelineSample {
-                position: Vec3::new(0.0, -(i as f32) * 2.0, 0.0),
-                tangent: Vec3::NEG_Y,
-                distance_m: i as f32 * 2.0,
-            })
-            .collect();
-        let dl = DrivelineTrack::from_samples(samples);
-        let markers = DlsStageMarkers {
-            start_m: 0.0,
-            split1_m: Some(20.0),
-            split2_m: Some(40.0),
-            finish_m: 60.0,
-            stop_control_m: Some(120.0),
-        };
-        let mut sess = StageSession::from_parts(
-            "AX3-5".into(),
-            10,
-            dl,
-            markers,
-            PaceNoteScheduler::new(
-                Vec::new(),
-                PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
-            ),
-            Vec3::ZERO,
-            false,
-        );
-        // Enable Stage B + EXP ALS, reset, then turn both OFF during Countdown before GO!
-        sess.set_fidelity_mode(FidelityMode::StageBEnhanced);
-        sess.set_experimental_als_enthalpy(true);
-        sess.reset();
-        assert!(!sess.stage_b_active_during_run, "reset() must not taint before GO");
-        assert!(!sess.experimental_als_active_during_run, "reset() must not taint before GO");
-        sess.set_fidelity_mode(FidelityMode::AuthenticNgp75);
-        sess.set_experimental_als_enthalpy(false);
-        let idle = VehicleState {
-            is_mechanically_drivable: true,
-            ..VehicleState::default()
-        };
-        // Cross GO in Authentic / no-EXP-ALS (DEFAULT_COUNTDOWN_S = 7.0 s).
-        for _ in 0..80 {
-            sess.update(&idle, &CarInputs::default(), 0.1);
-        }
-        assert!(matches!(sess.phase, StagePhase::Running));
-        assert!(!sess.stage_b_active_during_run, "clean Authentic run after countdown toggle must not be tainted");
-        assert!(!sess.experimental_als_active_during_run);
-
-        // Now reset with Stage B + EXP ALS ON and verify the exact GO crossing frame latches both!
-        sess.set_fidelity_mode(FidelityMode::StageBEnhanced);
-        sess.set_experimental_als_enthalpy(true);
-        sess.reset();
-        let mut remaining_ticks = 0;
-        while matches!(sess.phase, StagePhase::Countdown { .. }) && remaining_ticks < 100 {
-            sess.update(&idle, &CarInputs::default(), 0.1);
-            remaining_ticks += 1;
-        }
-        assert!(matches!(sess.phase, StagePhase::Running));
-        assert!(
-            sess.stage_b_active_during_run && sess.experimental_als_active_during_run,
-            "exact GO-crossing tick must latch Stage B and EXP ALS taint flags"
         );
     }
 }

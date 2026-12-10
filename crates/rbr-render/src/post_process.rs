@@ -178,7 +178,6 @@ pub(crate) struct PostProcessRenderer {
     main_uniform_bufs: [wgpu::Buffer; MAX_PP_VIEWS],
     aux_uniform_buf: wgpu::Buffer,
     blur_v_uniform_bufs: [wgpu::Buffer; MAX_PP_VIEWS],
-    blur_h_uniform_bufs: [wgpu::Buffer; MAX_PP_VIEWS],
     targets: Option<PostProcessTargets>,
     active_filter: RetailImageFilter,
     car_speed_mps: f32,
@@ -322,7 +321,6 @@ impl PostProcessRenderer {
             main_uniform_bufs: std::array::from_fn(|_| make_ubo("pp_main_ubo")),
             aux_uniform_buf: make_ubo("pp_aux_ubo"),
             blur_v_uniform_bufs: std::array::from_fn(|_| make_ubo("pp_blur_v_ubo")),
-            blur_h_uniform_bufs: std::array::from_fn(|_| make_ubo("pp_blur_h_ubo")),
             targets: None,
             active_filter: RetailImageFilter::Off,
             car_speed_mps: 0.0,
@@ -674,19 +672,16 @@ impl PostProcessRenderer {
                         uv_bounds: uv_bounds_for(vp, full_w, full_h),
                     };
                     let q_bounds = uv_bounds_for(q_vps[i], gw, gh);
+                    // Retail `CGaussianFilter::Render` (`RBR!0x0062407b`, `STAGE-B-S6-6`): binds
+                    // `v_bloom` before the ping-pong branch so `h_bloom` is never bound (all 8
+                    // quarter-res ping-pong passes run vertical blur).
                     let u_v = PostProcessUniform {
                         params: [2.0, 0.0, q_inv_w, q_inv_h],
                         flags: [0.0, 1.0, 0.0, 0.0],
                         uv_bounds: q_bounds,
                     };
-                    let u_h = PostProcessUniform {
-                        params: [2.0, 0.0, q_inv_w, q_inv_h],
-                        flags: [1.0, 0.0, 0.0, 0.0],
-                        uv_bounds: q_bounds,
-                    };
                     queue.write_buffer(&self.main_uniform_bufs[i], 0, bytemuck::bytes_of(&u_main));
                     queue.write_buffer(&self.blur_v_uniform_bufs[i], 0, bytemuck::bytes_of(&u_v));
-                    queue.write_buffer(&self.blur_h_uniform_bufs[i], 0, bytemuck::bytes_of(&u_h));
                 }
 
                 // Pass 0: bright-pass downsample `scene -> glow_a`.
@@ -709,8 +704,8 @@ impl PostProcessRenderer {
                         i == 0,
                     );
                 }
-                // Separable V + H Gaussian blur ping-pong (4 pairs = 8 quarter-res passes matching retail).
-                let bg_vs: Vec<wgpu::BindGroup> = (0..effective_vps.len())
+                // Retail `0x0062407b`: 8 vertical-only `v_bloom` ping-pong passes (`glow_a <-> glow_b`).
+                let bg_ab: Vec<wgpu::BindGroup> = (0..effective_vps.len())
                     .map(|i| {
                         Self::make_bg(
                             &self.bgl,
@@ -722,7 +717,7 @@ impl PostProcessRenderer {
                         )
                     })
                     .collect();
-                let bg_hs: Vec<wgpu::BindGroup> = (0..effective_vps.len())
+                let bg_ba: Vec<wgpu::BindGroup> = (0..effective_vps.len())
                     .map(|i| {
                         Self::make_bg(
                             &self.bgl,
@@ -730,15 +725,15 @@ impl PostProcessRenderer {
                             device,
                             &glow.view_b,
                             &glow.view_b,
-                            &self.blur_h_uniform_bufs[i],
+                            &self.blur_v_uniform_bufs[i],
                         )
                     })
                     .collect();
                 for _ in 0..4 {
-                    for (i, bg_v) in bg_vs.iter().enumerate() {
+                    for (i, bg_v) in bg_ab.iter().enumerate() {
                         Self::run_fullscreen_pass(
                             encoder,
-                            "rbr_pp_glow_blur_v",
+                            "rbr_pp_glow_blur_v1",
                             &glow.view_b,
                             &self.glow_blur_pipeline,
                             bg_v,
@@ -746,13 +741,13 @@ impl PostProcessRenderer {
                             i == 0,
                         );
                     }
-                    for (i, bg_h) in bg_hs.iter().enumerate() {
+                    for (i, bg_v) in bg_ba.iter().enumerate() {
                         Self::run_fullscreen_pass(
                             encoder,
-                            "rbr_pp_glow_blur_h",
+                            "rbr_pp_glow_blur_v2",
                             &glow.view_a,
                             &self.glow_blur_pipeline,
-                            bg_h,
+                            bg_v,
                             if multi { Some(q_vps[i]) } else { None },
                             i == 0,
                         );

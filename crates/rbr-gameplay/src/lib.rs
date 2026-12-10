@@ -8,7 +8,6 @@ pub mod deterministic_replay;
 pub mod director;
 pub mod driveline;
 pub mod pacenotes;
-pub mod practice;
 pub mod rally;
 pub mod replay_session;
 pub mod school;
@@ -39,11 +38,6 @@ pub use pacenotes::{
     DEFAULT_CALLOUT_LEAD_S, DISTANCE_CALL_NOTE_ID, HudPaceNote, PaceNoteCursorSnapshot,
     PaceNoteLink, PaceNoteScheduler, PaceNoteTrigger, Upcoming3dPacenote,
 };
-pub use practice::{
-    PracticeCheckpoint, PracticeRewindBuffer, PracticeSector, PracticeSnapshot, REWIND_CAPACITY,
-    REWIND_SAMPLE_INTERVAL_S, REWIND_STEP_S, REWIND_WINDOW_S, StageSessionSnapshot,
-};
-pub use rbr_formats::fidelity::FidelityMode;
 pub use rally::{
     AI_FALSE_START_PENALTIES_S, AiBulletinKind, AiDriverRuntimeState, AiStageBulletin,
     AiTeamBudgetState, CHAMPIONSHIP_POINTS, HOTSEAT_FALLBACK_SPLIT1_S, HOTSEAT_FALLBACK_SPLIT2_S,

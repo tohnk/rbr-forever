@@ -87,16 +87,13 @@ use rbr_gameplay::{
     BannerKind, DIRECTOR_FOCUS_MAX_M, DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOV_DEFAULT_DEG,
     DIRECTOR_FOV_MAX_DEG, DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S,
     DIRECTOR_ROLL_MAX_DEG, DIRECTOR_SELECT_TOL_S, DeterministicReplayConfig, DirectorKeyframe,
-    DirectorTargetMode, DrivelineProjection, DrivelineTrack, DynamicWeatherDaemon, FidelityMode,
-    IncidentSpeechKind,
-    OutsideAssistanceRule, PaceNoteLink, PaceNoteScheduler, PracticeCheckpoint,
-    PracticeRewindBuffer, PracticeSector,
-    PracticeSnapshot, REWIND_STEP_S, ReplayDirectorTrack, ReplayDrivelineCursor, ReplayPlayer,
-    ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary, SchoolTriggerSession,
-    StageEvent, StagePhase, StageSession, TelemetryRecorder,
-    TelemetryRunMetadata, TracksideTvCameraController, TvCameraFrame, UdpTelemetryBroadcaster,
-    analyze_replay_timeline, format_stage_time, rolled_up_vector, simulate_rpl_deterministically,
-    verify_rpl_bitwise_determinism,
+    DirectorTargetMode, DrivelineProjection, DrivelineTrack, DynamicWeatherDaemon,
+    IncidentSpeechKind, OutsideAssistanceRule, PaceNoteLink, PaceNoteScheduler,
+    ReplayDirectorTrack, ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder,
+    ReplayResetKind, ReplayTimelineSummary, SchoolTriggerSession, StageEvent, StagePhase,
+    StageSession, TelemetryRecorder, TelemetryRunMetadata, TracksideTvCameraController,
+    TvCameraFrame, UdpTelemetryBroadcaster, analyze_replay_timeline, format_stage_time,
+    rolled_up_vector, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -111,7 +108,7 @@ use rbr_render::{
     DriverAnimInput, DynamicPropRenderItem, EffectSurfaceKind, FenceCarCollider, HudBannerDisplay,
     HudBannerKind, HudCustomization,
     HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
-    HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState,
+    HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudState,
     HudWarnings, LoadingOverlayState, MenuTab, MenuTone, PaceNoteEditorHit,
     PaceNoteEditorOverlay, PaceNoteEditorRow, PacenoteBillboardInput, PauseMenuOverlay,
     PostStageResultsOverlay,
@@ -146,30 +143,24 @@ use crate::menu::{
 };
 #[cfg(test)]
 use crate::menu::{
-    CONTROL_KEYBIND_ROW_START, CONTROL_ROW_FIDELITY_MODE, CONTROL_ROW_GAME_ROOT,
-    CONTROL_ROW_HUD_DASH, CONTROL_ROW_HUD_PACENOTES, CONTROL_ROW_HUD_PRESET,
-    CONTROL_ROW_HUD_SCALE, CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
+    CONTROL_KEYBIND_ROW_START, CONTROL_ROW_GAME_ROOT, CONTROL_ROW_HUD_DASH,
+    CONTROL_ROW_HUD_PACENOTES, CONTROL_ROW_HUD_PRESET, CONTROL_ROW_HUD_SCALE,
+    CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
 };
 
 const PAUSE_IDX_RESUME: usize = 0;
 const PAUSE_IDX_RESTART: usize = 1;
 const PAUSE_IDX_CFH: usize = 2;
 const PAUSE_IDX_PACENOTE_EDITOR: usize = 3;
-const PAUSE_IDX_PRACTICE_START: usize = 4;
-const PAUSE_IDX_PRACTICE_SPLIT1: usize = 5;
-const PAUSE_IDX_PRACTICE_SPLIT2: usize = 6;
-const PAUSE_IDX_CONTROLS: usize = 7;
-const PAUSE_IDX_LAUNCHER: usize = 8;
-const PAUSE_IDX_EXIT: usize = 9;
+const PAUSE_IDX_CONTROLS: usize = 4;
+const PAUSE_IDX_LAUNCHER: usize = 5;
+const PAUSE_IDX_EXIT: usize = 6;
 
-const PAUSE_MENU_ITEMS: [&str; 10] = [
+const PAUSE_MENU_ITEMS: [&str; 7] = [
     "RESUME STAGE",
     "RESTART STAGE",
     "CALL FOR HELP (+10S)",
     "PACENOTE EDITOR [O]",
-    "PRACTICE: JUMP TO START [7]",
-    "PRACTICE: SPLIT 1 [8]",
-    "PRACTICE: SPLIT 2 [9]",
     "CONTROLS & KEYBINDINGS",
     "STAGE & CAR LAUNCHER",
     "RETIRE / EXIT",
@@ -892,8 +883,6 @@ struct DrivingRig<A = Option<AudioEngine>> {
     /// Fingerprint of the last saved (or stage-default) pacenote list so reopening `[O]`
     /// accurately reports unsaved edits even when an older override file exists on disk.
     saved_notes_fingerprint: u64,
-    practice_rewind: PracticeRewindBuffer,
-    practice_checkpoint: Option<PracticeCheckpoint>,
     telemetry_recorder: Option<TelemetryRecorder>,
     /// Retail `CWeatherDaemon` dynamic precipitation ramp & `track_w.ini` wind gusts (`0x004a9a20`).
     weather_daemon: DynamicWeatherDaemon,
@@ -977,8 +966,6 @@ impl<A> DrivingRig<A> {
             active_pacenote_voice: self.active_pacenote_voice,
             pacenote_catalog_reloads: self.pacenote_catalog_reloads,
             saved_notes_fingerprint: self.saved_notes_fingerprint,
-            practice_rewind: self.practice_rewind,
-            practice_checkpoint: self.practice_checkpoint,
             telemetry_recorder: self.telemetry_recorder,
             weather_daemon: self.weather_daemon,
             initial_weather_daemon: self.initial_weather_daemon,
@@ -2676,8 +2663,6 @@ fn build_driving_rig_prepared(
                 .map(|(voice, style, _)| (voice.to_string(), style.to_string())),
             pacenote_catalog_reloads: 0,
             saved_notes_fingerprint,
-            practice_rewind: PracticeRewindBuffer::new(),
-            practice_checkpoint: None,
             telemetry_recorder: None,
             initial_weather_daemon: b4_res.weather_daemon.clone(),
             weather_daemon: b4_res.weather_daemon,
@@ -3979,23 +3964,6 @@ fn build_hud_state_localized(
         stage_results,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: match &sess.phase {
-            StagePhase::Finished(res) | StagePhase::StopControl { result: res, .. } => {
-                res.fidelity_mode
-            }
-            _ => sess.effective_fidelity_mode(),
-        },
-        experimental_als_enthalpy: match &sess.phase {
-            StagePhase::Finished(res) | StagePhase::StopControl { result: res, .. } => {
-                res.experimental_als_enthalpy
-            }
-            _ => sess.effective_experimental_als_enthalpy(),
-        },
-        practice_badge: HudPracticeBadge {
-            practice_tainted: sess.practice_tainted,
-            has_checkpoint: rig.practice_checkpoint.is_some(),
-            rewinds_used: sess.practice_rewinds_used.min(u16::MAX as u32) as u16,
-        },
         hud_config,
         countdown_overlay,
     }
@@ -4245,9 +4213,6 @@ fn build_replay_hud_state_localized(
         stage_results: None,
         replay_theater: Some(build_replay_theater_overlay_localized(rig, menu)),
         pacenote_editor: None,
-        fidelity_mode: FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: HudPracticeBadge::default(),
         hud_config,
         countdown_overlay: None,
     }
@@ -4313,9 +4278,6 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         stage_results: None,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: HudPracticeBadge::default(),
         hud_config: HudCustomization::default(),
         countdown_overlay: None,
     }
@@ -5835,10 +5797,8 @@ fn compute_chase_camera_with_stage_and_settings(
             break;
         }
     }
-    // Stage 3 (`0x004890d4..0x004891a7`): single `push_sphere_out_of_triangles(eye, near + 0.3)`
-    // (`STAGE-B-S2-4`: Stage B uses minimal closest-point-on-triangle push on grazing edges).
-    let (final_p, _) =
-        stage.push_sphere_out_of_triangles_with_fidelity(eye_p, near_m + 0.3, sim.fidelity_mode());
+    // Stage 3 (`0x004890d4..0x004891a7`): retail `push_sphere_out_of_triangles(eye, near + 0.3)` (`STAGE-B-S2-4`).
+    let (final_p, _) = stage.push_sphere_out_of_triangles(eye_p, near_m + 0.3);
     let final_eye = phys_to_render(final_p);
     // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane.
     Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(near_m)
@@ -7161,14 +7121,6 @@ fn run_window_app(
         );
         r.launching_profile_name = menu.active_profile_name().to_string();
         r.launched_setup_name = menu.setup_slot_label();
-        r.session.set_fidelity_mode(menu.fidelity_mode);
-        r.session
-            .set_experimental_als_enthalpy(menu.experimental_als_enthalpy);
-        r.sim.set_fidelity_mode(menu.fidelity_mode);
-        r.sim
-            .set_experimental_als_enthalpy(menu.experimental_als_enthalpy);
-        r.weather_daemon.set_fidelity_mode(menu.fidelity_mode);
-        r.initial_weather_daemon.set_fidelity_mode(menu.fidelity_mode);
     }
     // Lightweight frontend AudioEngine when opening directly into `--menu` or async startup with no
     // stage AudioEngine active yet (deferred while unconfigured first-run Setup screen is active).
@@ -7736,7 +7688,7 @@ fn desired_backdrop_for_menu(
     } else {
         menu.current_stage()
             .map_or(menu.setup_surface.as_str(), |s| {
-                menu.catalog.stage_surface_hint(s, menu.fidelity_mode)
+                menu.catalog.stage_surface_hint(s)
             })
     };
     let frontend_event = match menu.active_tab {
@@ -8686,8 +8638,7 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         rbr_physics::DamageDifficulty::Realistic,
         season_diff,
     ));
-    // Forward generated Season weather row, temperature & precipitation ramp (`RBR!0x005cea80`, `STAGE-B-S4-7`).
-    rig.weather_daemon.set_fidelity_mode(menu.fidelity_mode);
+    // Forward generated Season weather row, temperature & flat precipitation ramp (`RBR!0x005cea80`, `STAGE-B-S4-7`).
     if menu.active_run_mode == ActiveRunMode::RallyCampaign
         && let Some((row_opt, start_p, target_p, temp_c)) = menu.active_campaign_stage_weather()
     {
@@ -8699,17 +8650,8 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
             rig.weather_daemon.surface_cond = row.surface_cond.min(2);
         }
         rig.weather_daemon.temperature_c = temp_c;
-        if menu.fidelity_mode.fixes_weather_and_wind_bugs()
-            && (target_p - start_p).abs() < 1e-3
-            && start_p >= 0.1
-        {
-            rig.weather_daemon.set_precip_with_random_drift(start_p);
-        } else {
-            rig.weather_daemon.set_precip_ramp(start_p, target_p, 300.0);
-        }
+        rig.weather_daemon.set_precip_ramp(start_p, target_p, 300.0);
         rig.initial_weather_daemon = rig.weather_daemon.clone();
-    } else {
-        rig.initial_weather_daemon.set_fidelity_mode(menu.fidelity_mode);
     }
 }
 
@@ -8873,21 +8815,7 @@ impl ViewerApp {
             || outside_assistance_rule_for_menu(&self.menu).penalty_s(),
             |r| r.session.outside_assistance_penalty_s(),
         );
-        let (split1_km, split2_km) = self.rig.as_ref().map_or((None, None), |r| {
-            let start = r.session.markers.start_m;
-            let s1 = r
-                .session
-                .resolve_sector_target(PracticeSector::Split1)
-                .map(|(d, _)| ((d - start).max(0.0)) * 0.001);
-            let s2 = r
-                .session
-                .resolve_sector_target(PracticeSector::Split2)
-                .map(|(d, _)| ((d - start).max(0.0)) * 0.001);
-            (s1, s2)
-        });
-        let items = self
-            .menu
-            .build_pause_menu_items_with_splits(cfh_penalty_s, split1_km, split2_km);
+        let items = self.menu.build_pause_menu_items(cfh_penalty_s);
         Some(PauseMenuOverlay {
             stage_name,
             subtitle,
@@ -10605,30 +10533,6 @@ impl ViewerApp {
                 self.pause_menu_hovered = None;
                 self.open_pacenote_editor();
             }
-            PAUSE_IDX_PRACTICE_START => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.close_pacenote_editor();
-                self.trigger_sector_jump(PracticeSector::Start);
-                self.keys_down.clear();
-                self.last_frame = Instant::now();
-            }
-            PAUSE_IDX_PRACTICE_SPLIT1 => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.close_pacenote_editor();
-                self.trigger_sector_jump(PracticeSector::Split1);
-                self.keys_down.clear();
-                self.last_frame = Instant::now();
-            }
-            PAUSE_IDX_PRACTICE_SPLIT2 => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.close_pacenote_editor();
-                self.trigger_sector_jump(PracticeSector::Split2);
-                self.keys_down.clear();
-                self.last_frame = Instant::now();
-            }
             PAUSE_IDX_CONTROLS => {
                 // Controls & Keybindings
                 self.pause_menu_open = false;
@@ -12127,7 +12031,7 @@ impl ViewerApp {
             let surf_up = self
                 .menu
                 .catalog
-                .stage_surface_hint(st, self.menu.fidelity_mode)
+                .stage_surface_hint(st)
                 .to_ascii_uppercase();
             let cond = if st.length_km > 0.05 {
                 format!("{}  |  {}  |  {:.1} KM", surf_up, cond_up, st.length_km)
@@ -12451,29 +12355,11 @@ impl ViewerApp {
                         r.run_attempt_token = committed_token;
                         apply_gear_settings_to_rig(r, self.menu.gear_settings);
                         configure_rig_rules_for_menu(r, &self.menu);
-                        r.session.set_fidelity_mode(self.menu.fidelity_mode);
-                        r.session
-                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
-                        r.sim.set_fidelity_mode(self.menu.fidelity_mode);
-                        r.sim
-                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
-                        r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
-                        r.initial_weather_daemon
-                            .set_fidelity_mode(self.menu.fidelity_mode);
                     }
                 } else {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
                         apply_gear_settings_to_rig(r, self.menu.gear_settings);
-                        r.session.set_fidelity_mode(self.menu.fidelity_mode);
-                        r.session
-                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
-                        r.sim.set_fidelity_mode(self.menu.fidelity_mode);
-                        r.sim
-                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
-                        r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
-                        r.initial_weather_daemon
-                            .set_fidelity_mode(self.menu.fidelity_mode);
                     }
                 }
                 let preset = if from_menu_launch {
@@ -12739,8 +12625,6 @@ impl ViewerApp {
                 voice_pack,
                 pacenote_style,
                 pacenote_lead_s,
-                fidelity_mode,
-                experimental_als_enthalpy,
                 hud_config,
                 sim_rig,
                 telemetry,
@@ -12781,14 +12665,6 @@ impl ViewerApp {
                         &self.cli.game_root,
                         resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc),
                     );
-                    rig.session.set_fidelity_mode(fidelity_mode);
-                    rig.session
-                        .set_experimental_als_enthalpy(experimental_als_enthalpy);
-                    rig.sim.set_fidelity_mode(fidelity_mode);
-                    rig.sim
-                        .set_experimental_als_enthalpy(experimental_als_enthalpy);
-                    rig.weather_daemon.set_fidelity_mode(fidelity_mode);
-                    rig.initial_weather_daemon.set_fidelity_mode(fidelity_mode);
                     let widget_reenabled = (hud_config.show_dash && !prev_hud.show_dash)
                         || (hud_config.show_timer && !prev_hud.show_timer);
                     if !self.cli.no_hud && rig.dash_mode == HudDashMode::Off && widget_reenabled {
@@ -13041,15 +12917,6 @@ impl ViewerApp {
                         rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
                         apply_gear_settings_to_rig(rig, self.menu.gear_settings);
-                        rig.session.set_fidelity_mode(self.menu.fidelity_mode);
-                        rig.session
-                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
-                        rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
-                        rig.sim
-                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
-                        rig.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
-                        rig.initial_weather_daemon
-                            .set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.ffb_settings = effective_ffb_for_car_slot(
                             self.menu.ffb_settings,
                             &self.cli.game_root,
@@ -13726,8 +13593,6 @@ impl ViewerApp {
             rig.mr_replay_recorder.set_recording(true);
             rig.last_mr_replay_trailer = None;
             rig.finish_elapsed_s = 0.0;
-            rig.practice_rewind.clear();
-            rig.practice_checkpoint = None;
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
                 rec.reset_for_new_run();
             }
@@ -13761,281 +13626,6 @@ impl ViewerApp {
             }
             self.seek_replay_to(0.0);
         }
-    }
-
-    fn capture_practice_snapshot(&self) -> Option<PracticeSnapshot> {
-        let rig = self.rig.as_ref()?;
-        Some(PracticeSnapshot {
-            vehicle: rig.sim.capture_snapshot(),
-            session: rig.session.capture_snapshot(),
-            school: self.school_tracker.clone(),
-            race_time_s: rig.session.race_time_s,
-            distance_m: rig.session.projection.distance_m,
-        })
-    }
-
-    fn sync_after_practice_restore(&mut self, clear_effects: bool) {
-        self.prev_cam_eye = None;
-        self.input_mgr.stop_ffb();
-        self.input_mgr.reset_steering_state();
-        self.last_frame = Instant::now();
-        if let Some(rig) = self.rig.as_mut() {
-            rig.prev_gear_idx = rig.sim.state.gear_idx;
-            rig.gear_shift_timer_s = 0.0;
-            rig.prev_world_vel_render = None;
-            rig.filtered_shake_g = [0.0; 3];
-            rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
-            rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
-            rig.spectator_reset_cooldown_s = 0.0;
-            rig.last_inputs = CarInputs {
-                auto_shift: rig.auto_shift,
-                manual_clutch: rig.manual_clutch,
-                ..CarInputs::default()
-            };
-            rig.smooth_cam_eye = Vec3::NAN;
-            rig.smooth_cam_target = Vec3::NAN;
-            rig.tv_cam.reset();
-            if let Some(telem) = rig.telemetry.as_mut() {
-                telem.reset();
-            }
-            if let Some(audio) = rig.audio.as_mut() {
-                audio.reset_stage_audio_for_state(&rig.sim.state);
-            }
-        }
-        let fade_alpha_after_restore = self
-            .rig
-            .as_ref()
-            .map_or(0.0, |rig| rig.session.screen_fade_alpha());
-        let heli_active_after_restore = self
-            .rig
-            .as_ref()
-            .is_some_and(|rig| rig.session.is_rescue_helicopter_active());
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.break_skid_anchors();
-            renderer.invalidate_car_deformation();
-            renderer.reset_triggered_characters();
-            renderer.reset_fence_cloth();
-            renderer.hide_car_flip();
-            if !heli_active_after_restore {
-                renderer.set_rescue_helicopter_state(false, 0.0, Vec3::ZERO, 0.0);
-            }
-            renderer.set_screen_fade_alpha(fade_alpha_after_restore);
-            if clear_effects {
-                renderer.clear_effects();
-            }
-        }
-    }
-
-    /// Rewinds the active `Running` stage by ~4.0 s from the rolling ring buffer (`[Z]`),
-    /// monotonically tainting the run (`practice_tainted = true`) so it never records official PBs.
-    fn trigger_quick_rewind(&mut self) -> bool {
-        if self.menu.open
-            || self.pause_menu_open
-            || self.pacenote_editor.is_some()
-            || self.replay_rig.is_some()
-        {
-            return false;
-        }
-        let restored = {
-            let Some(rig) = self.rig.as_mut() else {
-                return false;
-            };
-            if rig.cam_mode == DriveCameraMode::FreeFly
-                || !matches!(rig.session.phase, StagePhase::Running)
-            {
-                return false;
-            }
-            let Some(snap) = rig
-                .practice_rewind
-                .rewind_by(rig.session.race_time_s, REWIND_STEP_S)
-            else {
-                rig.session.show_notice(
-                    "QUICK REWIND",
-                    "NO EARLIER HISTORY AVAILABLE",
-                    BannerKind::Warning,
-                );
-                return false;
-            };
-            rig.sim.restore_snapshot(&snap.vehicle);
-            rig.session.restore_snapshot(
-                &snap.session,
-                rig.sim.state.forward_speed_mps,
-                "QUICK REWIND",
-                format!("REWOUND TO {} (PRACTICE - NO PB)", format_stage_time(snap.race_time_s)),
-            );
-            rig.recorder.truncate_to_time(rig.session.race_time_s);
-            if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                rec.truncate_after(rig.session.total_time_s());
-            }
-            snap.school
-        };
-        self.school_tracker = restored;
-        self.sync_after_practice_restore(false);
-        true
-    }
-
-    /// Drops a repeatable custom practice checkpoint (`[`) at the current live position without
-    /// tainting the run until recalled.
-    fn trigger_drop_checkpoint(&mut self) -> bool {
-        if self.menu.open
-            || self.pause_menu_open
-            || self.pacenote_editor.is_some()
-            || self.replay_rig.is_some()
-        {
-            return false;
-        }
-        let can_drop = self.rig.as_ref().is_some_and(|r| {
-            r.cam_mode != DriveCameraMode::FreeFly && matches!(r.session.phase, StagePhase::Running)
-        });
-        if !can_drop {
-            return false;
-        }
-        let Some(snap) = self.capture_practice_snapshot() else {
-            return false;
-        };
-        if let Some(rig) = self.rig.as_mut() {
-            let km = ((snap.distance_m - rig.session.markers.start_m).max(0.0)) * 0.001;
-            let label = format!("CP @ {km:.2} KM");
-            rig.practice_checkpoint = Some(PracticeCheckpoint {
-                snapshot: snap,
-                label: label.clone(),
-            });
-            rig.session.show_notice(
-                "CHECKPOINT SET",
-                format!("{label} - PRESS []] TO RECALL"),
-                BannerKind::Split,
-            );
-            return true;
-        }
-        false
-    }
-
-    /// Recalls the saved custom checkpoint (`]`) repeatedly without deleting it, tainting the run
-    /// (`practice_tainted = true`). Allowed during `Running` or a practice-tainted `Finished` run.
-    fn trigger_recall_checkpoint(&mut self) -> bool {
-        if self.menu.open
-            || self.pause_menu_open
-            || self.pacenote_editor.is_some()
-            || self.replay_rig.is_some()
-        {
-            return false;
-        }
-        let restored_school = {
-            let Some(rig) = self.rig.as_mut() else {
-                return false;
-            };
-            if rig.cam_mode == DriveCameraMode::FreeFly {
-                return false;
-            }
-            let allowed_phase = matches!(rig.session.phase, StagePhase::Running)
-                || matches!(rig.session.phase, StagePhase::Finished(ref res) if res.practice_tainted);
-            if !allowed_phase {
-                return false;
-            }
-            let Some(cp) = rig.practice_checkpoint.clone() else {
-                rig.session.show_notice(
-                    "NO CHECKPOINT",
-                    "PRESS [[] FIRST TO DROP CHECKPOINT",
-                    BannerKind::Warning,
-                );
-                return false;
-            };
-            rig.sim.restore_snapshot(&cp.snapshot.vehicle);
-            rig.session.restore_snapshot(
-                &cp.snapshot.session,
-                rig.sim.state.forward_speed_mps,
-                "CHECKPOINT RECALLED",
-                format!("{} (PRACTICE - NO PB)", cp.label),
-            );
-            rig.pb_submitted = false;
-            rig.finish_frame_recorded = false;
-            rig.fly_in_dist_m = 0.0;
-            rig.dls_start_anims_fired = false;
-            rig.dls_end_anims_fired = false;
-            rig.recorder.truncate_to_time(rig.session.race_time_s);
-            rig.practice_rewind.clear();
-            rig.practice_rewind.push_immediate(cp.snapshot.clone());
-            if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                if rec.is_flushed() {
-                    // Recalling a checkpoint from a practice-tainted `Finished` run re-arms the
-                    // recorder instead of silently dropping all subsequent telemetry samples.
-                    rec.reset_for_new_run();
-                } else {
-                    rec.truncate_after(rig.session.total_time_s());
-                }
-            }
-            cp.snapshot.school
-        };
-        self.stage_results_dismissed = false;
-        self.menu.clear_finish_outcome();
-        self.school_tracker = restored_school;
-        self.sync_after_practice_restore(false);
-        true
-    }
-
-    /// Jumps instantly to `Start`, `Split1`, or `Split2` (`7`/`8`/`9` or Pause Menu items `4/5/6`)
-    /// with zero countdown, grounded pose, safe split guards, and `practice_tainted = true`.
-    fn trigger_sector_jump(&mut self, sector: PracticeSector) -> bool {
-        if self.menu.open || self.pacenote_editor.is_some() || self.replay_rig.is_some() {
-            return false;
-        }
-        // Validate FreeFly/phase/sector availability BEFORE flushing telemetry so a rejected jump
-        // (e.g. short Rally School/SSS stage without Split 1/2) never latches `rec.flushed = true`.
-        let jumped_pose = {
-            let Some(rig) = self.rig.as_mut() else {
-                return false;
-            };
-            if rig.cam_mode == DriveCameraMode::FreeFly {
-                return false;
-            }
-            if matches!(
-                rig.session.phase,
-                StagePhase::Finished(ref res) | StagePhase::StopControl { result: ref res, .. }
-                    if !res.practice_tainted
-            ) {
-                return false;
-            }
-            let start_pose = rig.sim.spawn_pose_phys();
-            let Some(pose) = rig.session.jump_to_sector(sector, start_pose) else {
-                rig.session.show_notice(
-                    "SECTOR JUMP UNAVAILABLE",
-                    "STAGE TOO SHORT FOR SPLIT SECTOR",
-                    BannerKind::Warning,
-                );
-                return false;
-            };
-            pose
-        };
-        self.flush_active_telemetry_recorder("SectorJump");
-        if let Some(rig) = self.rig.as_mut() {
-            let (pos, fwd, _dist_m) = jumped_pose;
-            rig.sim.reset_to_pose(&rig.stage_collision, pos, fwd, true);
-            rig.pb_submitted = false;
-            rig.finish_frame_recorded = false;
-            rig.fly_in_dist_m = 0.0;
-            rig.dls_start_anims_fired = false;
-            rig.dls_end_anims_fired = false;
-            rig.recorder.reset();
-            if sector == PracticeSector::Start {
-                rig.recorder.mark_reset_to_start();
-            } else {
-                rig.recorder.mark_reset_on_track();
-            }
-            rig.practice_rewind.clear();
-            if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                rec.reset_for_new_run();
-            }
-        }
-        self.stage_results_dismissed = false;
-        self.menu.clear_finish_outcome();
-        self.reset_school_tracker_if_active();
-        if let Some(snap) = self.capture_practice_snapshot()
-            && let Some(rig) = self.rig.as_mut()
-        {
-            rig.practice_rewind.push_immediate(snap);
-        }
-        self.sync_after_practice_restore(true);
-        true
     }
 
     fn update_frame(&mut self, dt: f32) {
@@ -15040,9 +14630,6 @@ impl ViewerApp {
             self.input_mgr.reset_steering_state();
             return;
         }
-        if pad_actions.quick_rewind {
-            self.trigger_quick_rewind();
-        }
         if pad_actions.call_for_help {
             self.trigger_call_for_help();
         }
@@ -15224,7 +14811,6 @@ impl ViewerApp {
             }
             // Persist Championship rally false-start count immediately on jump-start (`RBR!0x005ce2e0`).
             if !restarted_this_frame
-                && !rig.session.practice_tainted
                 && self.menu.active_run_mode == ActiveRunMode::RallyCampaign
                 && events.iter().any(|e| matches!(e, StageEvent::FalseStart { .. }))
                 && let Some(camp) = self.menu.active_campaign.as_mut()
@@ -15308,18 +14894,6 @@ impl ViewerApp {
                             let _ = audio.play_school_dls_cue(&self.cli.game_root, &clip_ids);
                         }
                     }
-                }
-                if matches!(rig.session.phase, StagePhase::Running) {
-                    let school_ref = &self.school_tracker;
-                    let sim_ref = &rig.sim;
-                    let sess_ref = &rig.session;
-                    rig.practice_rewind.maybe_capture(drive_dt, || PracticeSnapshot {
-                        vehicle: sim_ref.capture_snapshot(),
-                        session: sess_ref.capture_snapshot(),
-                        school: school_ref.clone(),
-                        race_time_s: sess_ref.race_time_s,
-                        distance_m: sess_ref.projection.distance_m,
-                    });
                 }
             }
 
@@ -15436,22 +15010,15 @@ impl ViewerApp {
                     // Authentic retail stage retirement (`RBR!0x0048086a..0x004808a8`): never save
                     // a PB/ghost, consume the one-shot attempt token for Championship/Hotseat so
                     // terminal retirements advance Hotseat turns / retire from Championship rally!
-                    let attempt_token = if res.practice_tainted {
-                        None
-                    } else {
-                        rig.run_attempt_token.take()
-                    };
+                    let attempt_token = rig.run_attempt_token.take();
                     let _ = self.menu.record_retirement_for_context_with_wear(
                         reason,
                         Some(&rig.car_sgc),
                         rig.sim.state.damage,
                         Some(rig.sim.stage_wear()),
                         attempt_token,
-                        res.practice_tainted,
                     );
-                    if !res.practice_tainted
-                        && let ActiveRunMode::RallySchool { lesson_idx } = self.menu.active_run_mode
-                    {
+                    if let ActiveRunMode::RallySchool { lesson_idx } = self.menu.active_run_mode {
                         self.menu.finalize_school_post_run_report(
                             self.school_tracker.as_ref(),
                             lesson_idx,
@@ -15480,21 +15047,13 @@ impl ViewerApp {
                         self.school_tracker.as_ref(),
                         res.total_time_s,
                     );
-                    let practice_tainted = res.practice_tainted;
-                    // CRITICAL: never consume the Campaign/Hotseat one-shot attempt token on a
-                    // practice-tainted finish so pressing `[R]` still retains an official attempt!
-                    let attempt_token = if practice_tainted {
-                        None
-                    } else {
-                        rig.run_attempt_token.take()
-                    };
+                    let attempt_token = rig.run_attempt_token.take();
                     let mut saved_pb_replay_path: Option<String> = None;
                     if self.menu.would_record_pb(
                         &rig.stage_spec,
                         res.total_time_s,
                         &school_eval,
                         attempt_token,
-                        practice_tainted,
                     ) {
                         match rec.save_to_file(&pb_rpl_path) {
                             Ok(()) => {
@@ -15581,7 +15140,6 @@ impl ViewerApp {
                         Some(rig.sim.stage_wear()),
                         school_eval,
                         attempt_token,
-                        practice_tainted,
                         Some(&run_meta),
                     );
                     if is_pb && let Some(b) = rig.session.banner.as_mut() {
@@ -15590,9 +15148,7 @@ impl ViewerApp {
                     if let (Some(note), Some(b)) = (mode_banner, rig.session.banner.as_mut()) {
                         b.subtitle = note;
                     }
-                    if !practice_tainted
-                        && let ActiveRunMode::RallySchool { lesson_idx } = self.menu.active_run_mode
-                    {
+                    if let ActiveRunMode::RallySchool { lesson_idx } = self.menu.active_run_mode {
                         self.menu.finalize_school_post_run_report(
                             self.school_tracker.as_ref(),
                             lesson_idx,
@@ -15754,7 +15310,6 @@ impl ViewerApp {
                 rig.weather_daemon.step(drive_dt);
                 let live_wind_r = Vec3::from(rig.weather_daemon.current_wind_render());
                 renderer.set_wind_render(live_wind_r);
-                renderer.set_fidelity_mode(self.menu.fidelity_mode);
                 renderer.set_passenger_gforce_vf(Some((
                     rig.sim.state.passenger_torso_pos_vf,
                     rig.sim.state.passenger_head_pos_vf,
@@ -16846,7 +16401,6 @@ impl ViewerApp {
             .unwrap_or(dp.triples_horizon_adj);
 
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.set_fidelity_mode(self.menu.fidelity_mode);
             let snap = renderer.rbrhud_telemetry().clone();
             let trip_m = if in_race || gauger_is_replay {
                 // Clamp negative countdown `race_time_s` to `0.0` so countdown never triggers the
@@ -17692,44 +17246,6 @@ impl ViewerApp {
                                         matches!(r.session.phase, StagePhase::Finished(_))
                                     });
                                 if !results_blocking && self.open_pacenote_editor() {
-                                    self.play_ui_sfx(UiSfxKind::Confirm);
-                                }
-                                return false;
-                            }
-                            // Stage B Instant Sector Practice & Quick Rewind hotkeys (all guarded
-                            // by `!self.input_mgr.is_any_bound_action(code)` so user rebinds win).
-                            if code == KeyCode::KeyZ {
-                                if self.trigger_quick_rewind() {
-                                    self.play_ui_sfx(UiSfxKind::Back);
-                                }
-                                return false;
-                            }
-                            if code == KeyCode::BracketLeft {
-                                if self.trigger_drop_checkpoint() {
-                                    self.play_ui_sfx(UiSfxKind::Confirm);
-                                }
-                                return false;
-                            }
-                            if code == KeyCode::BracketRight {
-                                if self.trigger_recall_checkpoint() {
-                                    self.play_ui_sfx(UiSfxKind::Confirm);
-                                }
-                                return false;
-                            }
-                            if code == KeyCode::Digit7 {
-                                if self.trigger_sector_jump(PracticeSector::Start) {
-                                    self.play_ui_sfx(UiSfxKind::Confirm);
-                                }
-                                return false;
-                            }
-                            if code == KeyCode::Digit8 {
-                                if self.trigger_sector_jump(PracticeSector::Split1) {
-                                    self.play_ui_sfx(UiSfxKind::Confirm);
-                                }
-                                return false;
-                            }
-                            if code == KeyCode::Digit9 {
-                                if self.trigger_sector_jump(PracticeSector::Split2) {
                                     self.play_ui_sfx(UiSfxKind::Confirm);
                                 }
                                 return false;
@@ -25583,9 +25099,6 @@ mod tests {
             resets_count: 0,
             impact_count: 0,
             tyres_changed: 0,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         let overlay =
@@ -26236,9 +25749,6 @@ mod tests {
             resets_count: 0,
             impact_count: 0,
             tyres_changed: 0,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         let ss_overlay =
@@ -26281,7 +25791,6 @@ mod tests {
                 dmg,
                 None,
                 tok,
-                false,
             );
             if menu.in_service_park() {
                 break;
@@ -26330,7 +25839,6 @@ mod tests {
             rbr_physics::VehicleDamageState::default(),
             None,
             None,
-            false,
         );
         assert_eq!(menu.profiles[0].stages_completed, alice_stages_before + 1);
         assert_eq!(menu.profiles[1].stages_completed, bob_stages_before);
@@ -26390,7 +25898,6 @@ mod tests {
             rbr_physics::VehicleDamageState::default(),
             None,
             None,
-            false,
         );
         let res = rbr_gameplay::StageResult {
             raw_time_s: 120.0,
@@ -26403,9 +25910,6 @@ mod tests {
             resets_count: 0,
             impact_count: 0,
             tyres_changed: 0,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         let overlay = menu.build_post_stage_results(&res, "Maps/track-40_O", "TRACK 40", None);
@@ -27315,8 +26819,6 @@ mod tests {
                 voice_pack: "english/male/steve".to_string(),
                 pacenote_style: "Numeric".to_string(),
                 pacenote_lead_s: 3.0,
-                fidelity_mode: super::FidelityMode::AuthenticNgp75,
-                experimental_als_enthalpy: false,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(app.menu.sim_rig_config.clone()),
                 telemetry: app.menu.telemetry_config.clone(),
@@ -27336,8 +26838,6 @@ mod tests {
                 voice_pack: "english/male/steve".to_string(),
                 pacenote_style: "Descriptive".to_string(),
                 pacenote_lead_s: 3.0,
-                fidelity_mode: super::FidelityMode::AuthenticNgp75,
-                experimental_als_enthalpy: false,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(app.menu.sim_rig_config.clone()),
                 telemetry: app.menu.telemetry_config.clone(),
@@ -28385,7 +27885,6 @@ mod tests {
                 carry_dmg,
                 None,
                 tok,
-                false,
             );
             assert!(pb || leg > 0);
             // Duplicate submit with None token must NOT advance campaign or overwrite PB.
@@ -28403,7 +27902,6 @@ mod tests {
                 carry_dmg,
                 None,
                 None,
-                false,
             );
             assert!(!dup_pb);
             assert_eq!(
@@ -28795,8 +28293,6 @@ mod tests {
             voice_pack: next_voice,
             pacenote_style: "Descriptive".to_string(),
             pacenote_lead_s: 4.5,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
             hud_config: app.menu.hud_config,
             sim_rig: Box::new(app.menu.sim_rig_config.clone()),
             telemetry: app.menu.telemetry_config.clone(),
@@ -28826,9 +28322,6 @@ mod tests {
             resets_count: 0,
             impact_count: 0,
             tyres_changed: 0,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         let overlay = app.menu.build_post_stage_results(
@@ -29806,9 +29299,6 @@ mod tests {
             tyres_changed: 0,
             max_speed_kmh: 162.0,
             impact_count: 0,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         let post_res = menu.build_post_stage_results(&res, "Maps/track-41_O", "Harwood", None);
@@ -30173,618 +29663,21 @@ mod tests {
         assert!(!app.handle_key_input_headless(KeyCode::KeyO, ElementState::Pressed, false));
         assert!(app.pacenote_editor.is_none());
 
-        // 6. Localized labels & 10-item Pause Menu across Eng / Cze / Ger.
+        // 6. Localized labels & 7-item Pause Menu across Eng / Cze / Ger.
         let eng_pause = app.menu.build_pause_menu_items(10.0);
-        assert_eq!(eng_pause.len(), 10);
+        assert_eq!(eng_pause.len(), 7);
         assert!(eng_pause[super::PAUSE_IDX_PACENOTE_EDITOR].contains("[O]"));
         app.menu.set_locale(LocaleCode::Cze);
         let cze_labels = app.menu.build_pacenote_editor_labels();
         assert_ne!(cze_labels, rbr_render::PaceNoteEditorLabels::default());
         let cze_pause = app.menu.build_pause_menu_items(20.0);
-        assert_eq!(cze_pause.len(), 10);
+        assert_eq!(cze_pause.len(), 7);
         assert!(cze_pause[super::PAUSE_IDX_PACENOTE_EDITOR].contains("[O]"));
         assert_ne!(cze_pause[super::PAUSE_IDX_PACENOTE_EDITOR], eng_pause[super::PAUSE_IDX_PACENOTE_EDITOR]);
         app.menu.set_locale(LocaleCode::Ger);
         let ger_labels = app.menu.build_pacenote_editor_labels();
         assert_ne!(ger_labels, rbr_render::PaceNoteEditorLabels::default());
         assert_ne!(ger_labels, cze_labels);
-
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-    }
-
-    #[test]
-    fn p6_stage_b_fidelity_controls_persistence_and_live_propagation() {
-        use rbr_formats::locale::LocaleCode;
-        use rbr_gameplay::FidelityMode;
-        use winit::keyboard::KeyCode;
-
-        let root = std::path::PathBuf::from("../../out/rbr_game");
-        if !root.join("Maps/track-41_O.col").is_file() {
-            return;
-        }
-        let tmp_saves = std::env::temp_dir().join(format!(
-            "rbr_p6_fidelity_e2e_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-        std::fs::create_dir_all(&tmp_saves).unwrap();
-
-        // 1. Legacy & corrupt controls.ini default cleanly to AuthenticNgp75.
-        std::fs::write(
-            tmp_saves.join("controls.ini"),
-            "[UI]\nlanguage = cze\n[FIDELITY]\nmode = totally_invalid\n",
-        )
-        .unwrap();
-        let mut menu = super::LauncherMenu::new(
-            &root,
-            tmp_saves.clone(),
-            Some("Maps/track-41_O"),
-            Some("Cars/XSARA/XSARA.sgc"),
-            "dry",
-            false,
-            true,
-        );
-        assert_eq!(menu.locale_code, LocaleCode::Cze);
-        assert_eq!(menu.fidelity_mode, FidelityMode::AuthenticNgp75);
-
-        // 2. Toggle row CONTROL_ROW_FIDELITY_MODE (15) via ArrowRight + Enter (must NOT close menu)
-        //    and verify auto-save to controls.ini + round-trip reload.
-        menu.active_tab = super::MenuTab::Controls;
-        menu.selected_control_row = super::CONTROL_ROW_FIDELITY_MODE;
-        let cmd1 = menu.handle_key(KeyCode::ArrowRight, true);
-        assert!(menu.open);
-        assert_eq!(menu.fidelity_mode, FidelityMode::StageBEnhanced);
-        assert!(matches!(
-            cmd1,
-            super::MenuCommand::ApplyLiveControls {
-                fidelity_mode: FidelityMode::StageBEnhanced,
-                ..
-            }
-        ));
-        let reloaded = super::LauncherMenu::new(
-            &root,
-            tmp_saves.clone(),
-            Some("Maps/track-41_O"),
-            Some("Cars/XSARA/XSARA.sgc"),
-            "dry",
-            false,
-            true,
-        );
-        assert_eq!(reloaded.fidelity_mode, FidelityMode::StageBEnhanced);
-        assert_eq!(reloaded.locale_code, LocaleCode::Cze);
-
-        // 3. [R] Reset restores AuthenticNgp75 while preserving non-English locale_code (Cze).
-        let _ = menu.handle_key(KeyCode::KeyR, true);
-        assert_eq!(menu.fidelity_mode, FidelityMode::AuthenticNgp75);
-        assert_eq!(menu.locale_code, LocaleCode::Cze);
-
-        // 4. Live propagation through ViewerApp Pause -> Controls -> toggle row 15 -> live rig,
-        //    and clean StageBEnhanced finish STILL records PB while showing STAGE B badge!
-        let mut cli = test_cli_args(root.clone());
-        cli.saves_dir = tmp_saves.clone();
-        cli.stage = Some("Maps/track-41_O".to_string());
-        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
-        cli.drive = true;
-        cli.no_countdown = true;
-        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
-        let rig = rig.expect("rig present");
-        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, Some(rig), None);
-        assert_eq!(
-            app.rig.as_ref().unwrap().session.fidelity_mode,
-            FidelityMode::AuthenticNgp75
-        );
-        // Pause -> Controls -> row 15 -> Enter toggles to StageBEnhanced live.
-        app.pause_menu_open = true;
-        assert!(!app.activate_pause_menu_choice_headless(super::PAUSE_IDX_CONTROLS));
-        assert!(app.menu.open);
-        assert_eq!(app.menu.active_tab, super::MenuTab::Controls);
-        app.menu.selected_control_row = super::CONTROL_ROW_FIDELITY_MODE;
-        let cmd = app.menu.handle_key(KeyCode::Enter, true);
-        assert!(app.menu.open, "toggling fidelity row must keep Controls open");
-        app.execute_menu_command_headless(cmd);
-        {
-            let r = app.rig.as_ref().unwrap();
-            assert_eq!(r.session.fidelity_mode, FidelityMode::StageBEnhanced);
-            assert_eq!(r.sim.fidelity_mode(), FidelityMode::StageBEnhanced);
-            assert!(
-                r.sim.state.damage.stage_b_deform_propagate_all,
-                "live Stage B toggle must sync 64-zone deform propagation hook"
-            );
-            assert_eq!(r.weather_daemon.fidelity_mode, FidelityMode::StageBEnhanced);
-            assert_eq!(
-                r.initial_weather_daemon.fidelity_mode,
-                FidelityMode::StageBEnhanced
-            );
-        }
-        app.menu.open = false;
-
-        // Drive 1 frame in StageBEnhanced -> latches provenance; finish -> records PB + STAGE B badge!
-        app.update_frame(0.016);
-        assert!(app.rig.as_ref().unwrap().session.stage_b_active_during_run);
-        let hud = super::build_hud_state_localized(
-            app.rig.as_ref().unwrap(),
-            None,
-            None,
-            None,
-            &app.menu.bindings,
-            Some(&app.menu),
-        );
-        assert_eq!(hud.fidelity_mode, FidelityMode::StageBEnhanced);
-
-        {
-            let r = app.rig.as_mut().unwrap();
-            r.session.race_time_s = 128.4;
-            assert!(r.session.finish_now().is_some());
-        }
-        app.update_frame(0.016);
-        assert!(
-            app.menu.records.get("Maps/track-41_O").is_some(),
-            "clean StageBEnhanced finish must still record offline PB"
-        );
-        let res = match &app.rig.as_ref().unwrap().session.phase {
-            super::StagePhase::Finished(r) => r.clone(),
-            _ => panic!("expected Finished"),
-        };
-        assert_eq!(res.fidelity_mode, FidelityMode::StageBEnhanced);
-        assert!(!res.practice_tainted);
-        let overlay = app
-            .menu
-            .build_post_stage_results(&res, "Maps/track-41_O", "HARWOOD", None);
-        assert!(
-            overlay.mode_badges.iter().any(|(b, _)| b == "STAGE B"),
-            "StageBEnhanced results must show STAGE B badge: {:?}",
-            overlay.mode_badges
-        );
-        assert!(
-            !overlay.mode_badges.iter().any(|(b, _)| b == "EXP ALS"),
-            "StageBEnhanced alone must NOT activate EXP ALS badge: {:?}",
-            overlay.mode_badges
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-    }
-
-    #[test]
-    fn stage_b_s2_3_experimental_als_toggle_persistence_live_propagation_and_provenance() {
-        use super::FidelityMode;
-        use winit::keyboard::KeyCode;
-
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
-        if !root.join("Maps/track-41_O.col").is_file() || !root.join("Cars/XSARA/XSARA.sgc").is_file() {
-            return;
-        }
-        let tmp_saves = std::env::temp_dir().join(format!(
-            "rbr_exp_als_toggle_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-        std::fs::create_dir_all(&tmp_saves).unwrap();
-
-        // 1. Corrupt experimental_als_enthalpy value falls back safely to false, and
-        //    StageBEnhanced alone keeps experimental_als_enthalpy == false.
-        std::fs::write(
-            tmp_saves.join("controls.ini"),
-            "[FIDELITY]\nmode = stage_b_enhanced\nexperimental_als_enthalpy = definitely_corrupt\n",
-        )
-        .unwrap();
-        let mut menu = super::LauncherMenu::new(
-            &root,
-            tmp_saves.clone(),
-            Some("Maps/track-41_O"),
-            Some("Cars/XSARA/XSARA.sgc"),
-            "dry",
-            false,
-            true,
-        );
-        assert_eq!(menu.fidelity_mode, FidelityMode::StageBEnhanced);
-        assert!(!menu.experimental_als_enthalpy);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 37);
-
-        // 2. Toggle row CAM_FFB_ROW_EXPERIMENTAL_ALS (22) on Controls Page 5 -> persists to
-        //    controls.ini and survives reload independently of FidelityMode.
-        menu.set_fidelity_mode(FidelityMode::AuthenticNgp75);
-        menu.active_tab = super::MenuTab::Controls;
-        menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
-        menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS;
-        let cmd_on = menu.handle_key(KeyCode::Enter, true);
-        assert!(menu.open);
-        assert!(menu.experimental_als_enthalpy);
-        assert_eq!(menu.fidelity_mode, FidelityMode::AuthenticNgp75);
-        assert!(matches!(
-            cmd_on,
-            super::MenuCommand::ApplyLiveControls {
-                fidelity_mode: FidelityMode::AuthenticNgp75,
-                experimental_als_enthalpy: true,
-                ..
-            }
-        ));
-        let ov_p5 = menu.to_overlay_state();
-        let panel_p5 = ov_p5.panel.expect("controls page 5 panel");
-        assert_eq!(panel_p5.left_rows.len(), crate::menu::CAMERA_FFB_ROW_COUNT);
-        assert_eq!(
-            panel_p5.left_rows[crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS].label,
-            "ALS EXHAUST ENTHALPY [EXPERIMENTAL]"
-        );
-        assert_eq!(
-            panel_p5.left_rows[crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS].badge.as_deref(),
-            Some("EXP")
-        );
-        let reloaded = super::LauncherMenu::new(
-            &root,
-            tmp_saves.clone(),
-            Some("Maps/track-41_O"),
-            Some("Cars/XSARA/XSARA.sgc"),
-            "dry",
-            false,
-            true,
-        );
-        assert!(reloaded.experimental_als_enthalpy);
-        assert_eq!(reloaded.fidelity_mode, FidelityMode::AuthenticNgp75);
-
-        // 3. [R] Reset on Page 5 restores experimental_als_enthalpy = false.
-        let _ = menu.handle_key(KeyCode::KeyR, true);
-        assert!(!menu.experimental_als_enthalpy);
-
-        // 4. Live propagation through ViewerApp while staying in AuthenticNgp75:
-        //    running 1 frame with EXP ALS ON then toggling OFF mid-stage still latches
-        //    HUD + StageResult provenance and emits "EXP ALS" (without "STAGE B").
-        let mut cli = test_cli_args(root.clone());
-        cli.saves_dir = tmp_saves.clone();
-        cli.stage = Some("Maps/track-41_O".to_string());
-        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
-        cli.drive = true;
-        cli.no_countdown = true;
-        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
-        let rig = rig.expect("rig present");
-        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, Some(rig), None);
-        assert!(!app.rig.as_ref().unwrap().sim.experimental_als_enthalpy());
-        assert!(!app.rig.as_ref().unwrap().session.experimental_als_enthalpy);
-
-        app.menu.open = true;
-        app.menu.active_tab = super::MenuTab::Controls;
-        app.menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
-        app.menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS;
-        let cmd = app.menu.handle_key(KeyCode::ArrowRight, true);
-        app.execute_menu_command_headless(cmd);
-        {
-            let r = app.rig.as_ref().unwrap();
-            assert_eq!(r.session.fidelity_mode, FidelityMode::AuthenticNgp75);
-            assert!(r.session.experimental_als_enthalpy);
-            assert!(r.sim.experimental_als_enthalpy());
-            assert!(r.sim.powertrain.experimental_als_enthalpy);
-        }
-        app.menu.open = false;
-        app.update_frame(0.016);
-        assert!(
-            app.rig
-                .as_ref()
-                .unwrap()
-                .session
-                .experimental_als_active_during_run
-        );
-
-        // Toggle OFF mid-stage: provenance must stay latched on HUD and final StageResult!
-        app.menu.open = true;
-        let cmd_off = app.menu.handle_key(KeyCode::ArrowLeft, true);
-        app.execute_menu_command_headless(cmd_off);
-        assert!(!app.rig.as_ref().unwrap().sim.experimental_als_enthalpy());
-        assert!(
-            app.rig
-                .as_ref()
-                .unwrap()
-                .session
-                .experimental_als_active_during_run
-        );
-        app.menu.open = false;
-        let hud = super::build_hud_state_localized(
-            app.rig.as_ref().unwrap(),
-            None,
-            None,
-            None,
-            &app.menu.bindings,
-            Some(&app.menu),
-        );
-        assert_eq!(hud.fidelity_mode, FidelityMode::AuthenticNgp75);
-        assert!(hud.experimental_als_enthalpy);
-
-        {
-            let r = app.rig.as_mut().unwrap();
-            r.session.race_time_s = 131.2;
-            assert!(r.session.finish_now().is_some());
-        }
-        app.update_frame(0.016);
-        let res = match &app.rig.as_ref().unwrap().session.phase {
-            super::StagePhase::Finished(r) => r.clone(),
-            _ => panic!("expected Finished"),
-        };
-        assert_eq!(res.fidelity_mode, FidelityMode::AuthenticNgp75);
-        assert!(res.experimental_als_enthalpy);
-        let overlay = app
-            .menu
-            .build_post_stage_results(&res, "Maps/track-41_O", "HARWOOD", None);
-        assert!(
-            overlay.mode_badges.iter().any(|(b, _)| b == "EXP ALS"),
-            "experimental ALS run must show EXP ALS badge: {:?}",
-            overlay.mode_badges
-        );
-        assert!(
-            !overlay.mode_badges.iter().any(|(b, _)| b == "STAGE B"),
-            "AuthenticNgp75 + EXP ALS run must NOT show STAGE B badge: {:?}",
-            overlay.mode_badges
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-    }
-
-    #[test]
-    fn p6_practice_rewind_checkpoint_sector_jump_and_pb_isolation() {
-        use rbr_gameplay::PracticeSector;
-        use winit::event::ElementState;
-        use winit::keyboard::KeyCode;
-
-        let root = std::path::PathBuf::from("../../out/rbr_game");
-        if !root.join("Maps/track-41_O.col").is_file() {
-            return;
-        }
-        let tmp_saves = std::env::temp_dir().join(format!(
-            "rbr_p6_practice_e2e_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-        std::fs::create_dir_all(&tmp_saves).unwrap();
-
-        let mut cli = test_cli_args(root.clone());
-        cli.saves_dir = tmp_saves.clone();
-        cli.stage = Some("Maps/track-41_O".to_string());
-        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
-        cli.drive = true;
-        cli.no_countdown = true;
-        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
-        let rig = rig.expect("rig present");
-        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, Some(rig), None);
-
-        // 1. Drive 1.2 s forward (accumulating rewind buffer snapshots), drop custom checkpoint `[`
-        //    (must NOT taint run), then drive 5.0 s more and trigger Quick Rewind `KeyZ`.
-        app.keys_down.insert(KeyCode::KeyW);
-        for _ in 0..24 {
-            app.update_frame(0.05);
-        }
-        assert!(!app.handle_key_input_headless(KeyCode::BracketLeft, ElementState::Pressed, false));
-        assert!(
-            !app.rig.as_ref().unwrap().session.practice_tainted,
-            "dropping a checkpoint must NOT taint run until recalled"
-        );
-        assert!(app.rig.as_ref().unwrap().practice_checkpoint.is_some());
-        let cp_time = app.rig.as_ref().unwrap().session.race_time_s;
-
-        for _ in 0..100 {
-            app.update_frame(0.05);
-        }
-        let pre_rewind_t = app.rig.as_ref().unwrap().session.race_time_s;
-        assert!(pre_rewind_t > cp_time + 4.5);
-
-        assert!(!app.handle_key_input_headless(KeyCode::KeyZ, ElementState::Pressed, false));
-        let post_rewind_t = app.rig.as_ref().unwrap().session.race_time_s;
-        assert!(
-            post_rewind_t < pre_rewind_t - 3.0,
-            "KeyZ must rewind ~4 s: pre={pre_rewind_t}, post={post_rewind_t}"
-        );
-        assert!(app.rig.as_ref().unwrap().session.practice_tainted);
-        assert_eq!(app.rig.as_ref().unwrap().session.practice_rewinds_used, 1);
-
-        // 2. Recall checkpoint `]` twice cleanly without deleting checkpoint.
-        assert!(!app.handle_key_input_headless(KeyCode::BracketRight, ElementState::Pressed, false));
-        assert!(
-            (app.rig.as_ref().unwrap().session.race_time_s - cp_time).abs() < 1e-4,
-            "BracketRight must recall saved checkpoint"
-        );
-        assert!(app.rig.as_ref().unwrap().practice_checkpoint.is_some());
-        app.update_frame(0.05);
-        assert!(!app.handle_key_input_headless(KeyCode::BracketRight, ElementState::Pressed, false));
-        assert!((app.rig.as_ref().unwrap().session.race_time_s - cp_time).abs() < 1e-4);
-
-        // 3. Instant Sector Jumps via Digit8 (Split 1), Digit9 (Split 2), Digit7 (Start), and
-        //    Pause Menu items 4/5/6 -> grounded pose, 0 speed, no phantom frame-1 split trigger.
-        let s1_target = app
-            .rig
-            .as_ref()
-            .unwrap()
-            .session
-            .resolve_sector_target(PracticeSector::Split1)
-            .expect("Harwood Split 1")
-            .0;
-        assert!(!app.handle_key_input_headless(KeyCode::Digit8, ElementState::Pressed, false));
-        assert!(
-            (app.rig.as_ref().unwrap().session.projection.distance_m - s1_target).abs() < 25.0
-        );
-        assert!(app.rig.as_ref().unwrap().sim.state.speed_kmh < 1.0);
-        app.keys_down.clear();
-        app.update_frame(0.02);
-        assert!(
-            app.rig.as_ref().unwrap().session.split1_s.is_none(),
-            "Split 1 sector jump must not fire phantom Split 1 chime"
-        );
-        assert!(!app.activate_pause_menu_choice_headless(super::PAUSE_IDX_PRACTICE_SPLIT2));
-        assert_eq!(
-            app.rig.as_ref().unwrap().session.practice_sector,
-            PracticeSector::Split2
-        );
-        assert!(!app.activate_pause_menu_choice_headless(super::PAUSE_IDX_PRACTICE_START));
-        assert_eq!(
-            app.rig.as_ref().unwrap().session.practice_sector,
-            PracticeSector::Start
-        );
-
-        // 4. Competitive Isolation — Single Stage: tainted finish writes NO PB, NO ghost, NO stages_completed.
-        let stages_before = app.menu.active_profile().unwrap().stages_completed;
-        {
-            let r = app.rig.as_mut().unwrap();
-            r.session.race_time_s = 77.7;
-            assert!(r.session.finish_now().is_some());
-        }
-        app.update_frame(0.016);
-        assert!(app.menu.records.get("Maps/track-41_O").is_none());
-        assert!(!app.menu.replay_path_for_stage("Maps/track-41_O").exists());
-        assert!(
-            !app.menu
-                .replay_path_for_stage("Maps/track-41_O")
-                .with_extension("gho")
-                .exists()
-        );
-        assert_eq!(
-            app.menu.active_profile().unwrap().stages_completed,
-            stages_before
-        );
-        let tainted_res = match &app.rig.as_ref().unwrap().session.phase {
-            super::StagePhase::Finished(r) => r.clone(),
-            _ => panic!("expected Finished"),
-        };
-        assert!(tainted_res.practice_tainted);
-        let post_ov = app
-            .menu
-            .build_post_stage_results(&tainted_res, "Maps/track-41_O", "HARWOOD", None);
-        assert!(
-            post_ov
-                .mode_badges
-                .iter()
-                .any(|(b, _)| b.contains("PRACTICE")),
-            "tainted results must show Practice badge: {:?}",
-            post_ov.mode_badges
-        );
-
-        // 5. Competitive Isolation — Rally Championship: tainted finish does NOT advance campaign
-        //    AND keeps `rig.run_attempt_token` alive so `[R]` restart -> clean finish SUCCEEDS!
-        app.menu.active_tab = super::MenuTab::Rally;
-        let cmd = app.menu.handle_key(KeyCode::Enter, false);
-        assert!(matches!(cmd, super::MenuCommand::LaunchDrive { .. }));
-        let tok = app.menu.commit_launched_drive();
-        assert!(tok.is_some());
-        {
-            let r = app.rig.as_mut().unwrap();
-            r.run_attempt_token = tok;
-            r.pb_submitted = false;
-            r.finish_frame_recorded = false;
-            r.session.reset();
-            r.session.practice_tainted = true;
-            r.session.phase = super::StagePhase::Running;
-            r.session.race_time_s = 99.0;
-            assert!(r.session.finish_now().is_some());
-        }
-        app.update_frame(0.016);
-        assert_eq!(
-            app.menu.active_campaign.as_ref().unwrap().current_stage_idx,
-            0,
-            "tainted practice finish must not advance Championship stage"
-        );
-        assert_eq!(
-            app.rig.as_ref().unwrap().run_attempt_token,
-            tok,
-            "tainted practice finish must preserve run_attempt_token for subsequent [R] clean run"
-        );
-        // Now press [R] full restart -> taint cleared -> clean finish advances Championship!
-        app.trigger_full_restart();
-        assert!(!app.rig.as_ref().unwrap().session.practice_tainted);
-        assert!(app.rig.as_ref().unwrap().practice_checkpoint.is_none());
-        {
-            let r = app.rig.as_mut().unwrap();
-            r.session.phase = super::StagePhase::Running;
-            r.session.race_time_s = 125.0;
-            assert!(r.session.finish_now().is_some());
-        }
-        app.update_frame(0.016);
-        assert!(
-            app.menu.active_campaign.as_ref().unwrap().current_stage_idx >= 1
-                || app.menu.active_campaign.as_ref().unwrap().active_service_park.is_some(),
-            "clean [R] attempt after practice must officially record Championship stage"
-        );
-
-        // 6. Competitive Isolation — Hotseat: tainted finish does NOT record active driver turn
-        //    AND keeps `active_run_attempt_token` alive until `[R]` clean attempt.
-        app.menu.active_campaign = None;
-        app.menu.active_tab = super::MenuTab::Rally;
-        let _ = app.menu.handle_key(KeyCode::KeyH, false);
-        assert!(app.menu.active_hotseat.is_some());
-        let hs_cmd = app.menu.handle_key(KeyCode::Enter, false);
-        assert!(matches!(hs_cmd, super::MenuCommand::LaunchDrive { .. }));
-        let hs_tok = app.menu.commit_launched_drive();
-        assert!(hs_tok.is_some());
-        let hs_idx_before = app.menu.active_hotseat.as_ref().unwrap().active_driver_idx;
-        let (hs_pb, _) = app.menu.submit_finish_for_context(
-            "Maps/track-41_O",
-            88.0,
-            0.0,
-            None,
-            None,
-            "XSARA",
-            None,
-            None,
-            None,
-            rbr_physics::VehicleDamageState::default(),
-            None,
-            None,
-            true,
-        );
-        assert!(!hs_pb);
-        assert_eq!(
-            app.menu.active_hotseat.as_ref().unwrap().active_driver_idx,
-            hs_idx_before,
-            "tainted practice finish must not advance Hotseat driver turn"
-        );
-        assert!(
-            app.menu.would_record_pb("Maps/track-41_O", 50.0, &None, hs_tok, false),
-            "Hotseat attempt token must remain unconsumed after tainted practice finish"
-        );
-
-        // 7. Competitive Isolation — Rally School: tainted finish never writes medal or leaks
-        //    prior historical Gold medal on PostStageResultsOverlay!
-        app.menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
-        app.menu.school.lessons[0].medal = rbr_gameplay::SchoolMedal::Gold;
-        let (pb, _) = app.menu.submit_finish_for_context(
-            "Maps/track-41_O",
-            15.0,
-            0.0,
-            None,
-            None,
-            "XSARA",
-            None,
-            None,
-            None,
-            rbr_physics::VehicleDamageState::default(),
-            Some(Ok(rbr_gameplay::SchoolMedal::Gold)),
-            None,
-            true,
-        );
-        assert!(!pb);
-        let school_ov = app.menu.build_post_stage_results(
-            &tainted_res,
-            "Maps/track-41_O",
-            "SCHOOL LESSON",
-            None,
-        );
-        assert!(
-            school_ov
-                .standings_rows
-                .iter()
-                .any(|(k, v, _)| k == "PRACTICE ATTEMPT" && v == "NOT RECORDED"),
-            "tainted School results must show PRACTICE ATTEMPT / NOT RECORDED instead of historical Gold: {:?}",
-            school_ov.standings_rows
-        );
-
-        // 7. Guard Isolation: user rebinding KeyZ wins over Quick Rewind, and repeat/FreeFly are no-ops.
-        app.trigger_full_restart();
-        app.rig.as_mut().unwrap().session.phase = super::StagePhase::Running;
-        app.rig.as_mut().unwrap().cam_mode = super::DriveCameraMode::FreeFly;
-        assert!(!app.trigger_drop_checkpoint());
-        assert!(!app.trigger_sector_jump(PracticeSector::Split1));
-        app.rig.as_mut().unwrap().cam_mode = super::DriveCameraMode::Chase;
-        let mut custom_binds = app.menu.bindings.clone();
-        custom_binds.set(rbr_formats::profile::BindAction::Handbrake, "KeyZ");
-        app.input_mgr.set_bindings(custom_binds);
-        assert!(!app.handle_key_input_headless(KeyCode::KeyZ, ElementState::Pressed, false));
-        assert!(
-            !app.rig.as_ref().unwrap().session.practice_tainted,
-            "rebound KeyZ action must win over Quick Rewind"
-        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
@@ -30825,9 +29718,9 @@ mod tests {
         assert_eq!(menu.locale_code, LocaleCode::Cze);
         assert_eq!(menu.hud_config, HudCustomization::default());
         assert_eq!(menu.hud_config.preset(), HudPreset::Full);
-        assert_eq!(super::CONTROL_ROW_GAME_ROOT, 22);
-        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 23);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 37);
+        assert_eq!(super::CONTROL_ROW_GAME_ROOT, 21);
+        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 22);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 36);
 
         // 2. Keyboard edit of [5] CONTROLS rows 16..=20 (Preset, Scale, 3 widget toggles) +
         //    controls.ini auto-save & fresh LauncherMenu reload round-trip.
@@ -30932,8 +29825,6 @@ mod tests {
             voice_pack: app.menu.active_voice_pack_id(),
             pacenote_style: app.menu.active_pacenote_style(),
             pacenote_lead_s: app.menu.pacenote_lead_s,
-            fidelity_mode: app.menu.fidelity_mode,
-            experimental_als_enthalpy: app.menu.experimental_als_enthalpy,
             hud_config: live_cfg,
             sim_rig: Box::new(app.menu.sim_rig_config.clone()),
             telemetry: app.menu.telemetry_config.clone(),
@@ -31208,9 +30099,6 @@ mod tests {
             impact_count: 1,
             tyres_changed: 0,
             max_speed_kmh: 140.0,
-            fidelity_mode: super::FidelityMode::AuthenticNgp75,
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: Some(rbr_gameplay::StageRetireReason::TerminalDamage),
         };
         let ov = menu.build_post_stage_results(&retired_res, "Maps/track-41_O", "Harwood", None);
@@ -31233,7 +30121,7 @@ mod tests {
 
         // RG-11: Passing Rally School lesson must NEVER write Quick Race PBs (`records`) or pass `would_record_pb`!
         assert!(
-            !menu.would_record_pb("Maps/track-83_M", 8.5, &Some(Ok(rbr_gameplay::SchoolMedal::Gold)), None, false),
+            !menu.would_record_pb("Maps/track-83_M", 8.5, &Some(Ok(rbr_gameplay::SchoolMedal::Gold)), None),
             "RG-11: Rally School must never write Quick Race PB/ghost"
         );
         let (school_pb, _) = menu.submit_finish(
@@ -31282,7 +30170,6 @@ mod tests {
             None,
             rbr_physics::VehicleDamageState::default(),
             hs_tok,
-            false,
         );
         assert!(
             hs_note.contains("BOB") && hs_menu.active_run_attempt_token().is_none(),
@@ -31328,9 +30215,9 @@ mod tests {
         let mut menu = super::LauncherMenu::empty_unconfigured(tmp_dir.clone());
         assert_eq!(menu.locale_code, LocaleCode::Cze);
         assert_eq!(menu.controls_sub_page, ControlsSubPage::GeneralAndKeys);
-        assert_eq!(CONTROL_ROW_GAME_ROOT, 22);
-        assert_eq!(CONTROL_KEYBIND_ROW_START, 23);
-        assert_eq!(CONTROLS_ROW_COUNT, 37);
+        assert_eq!(CONTROL_ROW_GAME_ROOT, 21);
+        assert_eq!(CONTROL_KEYBIND_ROW_START, 22);
+        assert_eq!(CONTROLS_ROW_COUNT, 36);
         assert!(!menu.sim_rig_config.hshifter.enabled);
         assert!(!menu.telemetry_config.udp_enabled);
         assert!(!menu.telemetry_config.any_disk_recording());
@@ -31610,8 +30497,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 voice_pack: app.menu.active_voice_pack_id(),
                 pacenote_style: app.menu.active_pacenote_style(),
                 pacenote_lead_s: app.menu.pacenote_lead_s,
-                fidelity_mode: app.menu.fidelity_mode,
-                experimental_als_enthalpy: app.menu.experimental_als_enthalpy,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(sim_rig.clone()),
                 telemetry: telem_cfg.clone(),
@@ -31656,8 +30541,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 voice_pack: app.menu.active_voice_pack_id(),
                 pacenote_style: app.menu.active_pacenote_style(),
                 pacenote_lead_s: app.menu.pacenote_lead_s,
-                fidelity_mode: app.menu.fidelity_mode,
-                experimental_als_enthalpy: app.menu.experimental_als_enthalpy,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(sim_rig),
                 telemetry: off_cfg,
@@ -31853,12 +30736,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         cli.saves_dir = tmp_dir.clone();
         let mut app = make_headless_viewer_app(&root, tmp_dir.clone(), cli, None, None);
 
-        // V-8, V-13, V-15: Arm live telemetry recorder (`record_tsv = true`) so assertions NEVER
+        // V-8, V-13: Arm live telemetry recorder (`record_tsv = true`) so assertions NEVER
         // silently skip:
         // 1. `trigger_call_for_help` records a `"CFH"` beacon + resets motion baseline;
-        // 2. Rejected `trigger_sector_jump(Split2)` on short Rally School stage does NOT flush/kill recording;
-        // 3. `trigger_full_restart` clears beacons without injecting a bogus `"CFH"` beacon;
-        // 4. `trigger_recall_checkpoint` after a practice-tainted finish re-arms `telemetry_recorder`!
+        // 2. `trigger_full_restart` clears beacons without injecting a bogus `"CFH"` beacon.
         app.menu.open = true;
         app.menu.telemetry_config.record_tsv = true;
         app.menu.active_tab = rbr_render::MenuTab::School;
@@ -31898,38 +30779,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             );
             assert!(!rec.is_flushed());
         }
-        // V-15a: Rejected sector jump (e.g. FreeFly or missing split sector) must NOT flush
-        // telemetry_recorder!
-        app.rig.as_mut().unwrap().cam_mode = DriveCameraMode::FreeFly;
-        assert!(
-            !app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
-            "V-15: sector jump in FreeFly must be rejected"
-        );
-        assert!(
-            !app.rig
-                .as_ref()
-                .unwrap()
-                .telemetry_recorder
-                .as_ref()
-                .unwrap()
-                .is_flushed(),
-            "V-15: rejected FreeFly trigger_sector_jump must not prematurely flush telemetry_recorder"
-        );
-        app.rig.as_mut().unwrap().cam_mode = DriveCameraMode::Chase;
-        let jumped_split2 = app.trigger_sector_jump(rbr_gameplay::PracticeSector::Split2);
-        if !jumped_split2 {
-            let rec = app
-                .rig
-                .as_ref()
-                .unwrap()
-                .telemetry_recorder
-                .as_ref()
-                .unwrap();
-            assert!(
-                !rec.is_flushed(),
-                "V-15: rejected Split2 trigger_sector_jump must not prematurely flush telemetry_recorder"
-            );
-        }
         // V-8: Full restart MUST NOT inject a bogus `"CFH"` beacon!
         app.trigger_full_restart();
         {
@@ -31946,46 +30795,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             );
             assert!(!rec.is_flushed());
         }
-        // V-15b: Checkpoint recall from a practice-tainted `Finished` run re-arms flushed recorder!
-        assert!(app.trigger_drop_checkpoint());
-        app.step_live_drive_frame(
-            0.05,
-            rbr_physics::CarInputs::default(),
-            crate::input::PadActions::default(),
-            false,
-        );
-        app.flush_active_telemetry_recorder("Finished");
-        {
-            let rig = app.rig.as_mut().unwrap();
-            rig.session.phase = rbr_gameplay::StagePhase::Finished(rbr_gameplay::StageResult {
-                raw_time_s: 12.0,
-                penalties_s: 0.0,
-                total_time_s: 12.0,
-                split1_s: None,
-                split2_s: None,
-                false_start: false,
-                resets_count: 0,
-                impact_count: 0,
-                tyres_changed: 0,
-                max_speed_kmh: 50.0,
-                fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
-                experimental_als_enthalpy: false,
-                practice_tainted: true,
-                retired_reason: None,
-            });
-            assert!(rig.telemetry_recorder.as_ref().unwrap().is_flushed());
-        }
-        assert!(app.trigger_recall_checkpoint());
-        assert!(
-            !app.rig
-                .as_ref()
-                .unwrap()
-                .telemetry_recorder
-                .as_ref()
-                .unwrap()
-                .is_flushed(),
-            "V-15: recalling checkpoint after practice-tainted finish must re-arm telemetry_recorder"
-        );
 
         // V-6 & V-7: Replay Director syncs `director_focus_dist_m`, clamps manual focus to
         // `DIRECTOR_FOCUS_MAX_M` (500 m), and does NOT latch `director_pose_edited` while playing
@@ -32415,9 +31224,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             impact_count: 0,
             tyres_changed: 0,
             max_speed_kmh: 126.0,
-            fidelity_mode: rbr_gameplay::FidelityMode::default(),
-            experimental_als_enthalpy: false,
-            practice_tainted: false,
             retired_reason: None,
         };
         rig.session.phase = super::StagePhase::StopControl {
@@ -32451,26 +31257,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "RG2-3: final replay frame must retain Finish pose {:?}, not post-StopControl {:?}",
             finish_pos,
             last_pos
-        );
-
-        // 3. Sector jump must be blocked during untainted StopControl, and allowed once practice-tainted.
-        app.rig.as_mut().unwrap().session.phase = super::StagePhase::StopControl {
-            result: result.clone(),
-            remaining_s: 15.0,
-        };
-        assert!(
-            !app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
-            "RG2-3: untainted StopControl must block trigger_sector_jump"
-        );
-        let mut tainted_res = result;
-        tainted_res.practice_tainted = true;
-        app.rig.as_mut().unwrap().session.phase = super::StagePhase::StopControl {
-            result: tainted_res,
-            remaining_s: 15.0,
-        };
-        assert!(
-            app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
-            "RG2-3: practice-tainted StopControl should still permit practice sector jump"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
@@ -34523,10 +33309,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert_eq!(cli.vr_world_scale, Some(1100));
         assert_eq!(cli.vr_horizon_lock, Some(3));
 
-        // 2. Menu Page 6 (`ControlsSubPage::DisplayPlugins`) preserves Page 0 == 37 rows &
+        // 2. Menu Page 6 (`ControlsSubPage::DisplayPlugins`) preserves Page 0 == 36 rows &
         //    MenuTab::ALL.len() == 6, defaults all 3 plugins Off, and persists cleanly to controls.ini.
         assert_eq!(super::MenuTab::ALL.len(), 6);
-        assert_eq!(crate::menu::CONTROLS_ROW_COUNT, 37);
+        assert_eq!(crate::menu::CONTROLS_ROW_COUNT, 36);
         let tmp_saves = std::env::temp_dir().join(format!(
             "rbr_display_plugins_menu_test_{}",
             std::process::id()
