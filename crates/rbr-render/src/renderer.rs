@@ -705,6 +705,9 @@ pub struct Renderer {
     car_grunk_pivots: [glam::Vec3; 4],
     car_articulated_links: Vec<ArticulatedWheelLink>,
     passenger_gforce_vf: Option<(glam::Vec3, glam::Vec3)>,
+    /// Stage A/B fidelity mode governing co-driver G-force shake (`STAGE-B-S2-4`) and 3D particle
+    /// wind drag (`STAGE-B-S6-8`).
+    fidelity_mode: rbr_formats::FidelityMode,
     pacenote_3d_mgr: PacenoteBillboardManager,
     pacenote_3d_vb: wgpu::Buffer,
     pacenote_3d_ib: wgpu::Buffer,
@@ -1941,6 +1944,7 @@ impl Renderer {
             car_grunk_pivots: scene.car_grunk_pivots,
             car_articulated_links: scene.car_articulated_links.clone(),
             passenger_gforce_vf: None,
+            fidelity_mode: rbr_formats::FidelityMode::default(),
             pacenote_3d_mgr: PacenoteBillboardManager::new(),
             pacenote_3d_vb,
             pacenote_3d_ib,
@@ -3367,6 +3371,19 @@ impl Renderer {
         self.passenger_gforce_vf = vf;
     }
 
+    /// Updates Stage A/B fidelity mode across the renderer and particle effects (`STAGE-B-S2-4`,
+    /// `STAGE-B-S6-8`).
+    pub fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
+        self.fidelity_mode = mode;
+        self.effects_renderer.set_fidelity_mode(mode);
+    }
+
+    /// Returns the active renderer Stage A/B fidelity mode.
+    #[must_use]
+    pub const fn fidelity_mode(&self) -> rbr_formats::FidelityMode {
+        self.fidelity_mode
+    }
+
     /// Updates and uploads 3D in-world floating pacenote billboards (`RBR!0x00576680`, `0x00574440`)
     /// rendered on existing `&self.transparent_pipeline` (`0` new GPU pipelines).
     pub fn set_3d_pacenote_billboards(
@@ -4269,8 +4286,10 @@ impl Renderer {
                     )
                 }
                 CharacterBehaviorKind::InteriorCoDriver => {
-                    // Exact `LocoMotion.dll!0x1001e360` (`14.133 s` wrap) + `0x10023000` `InCarShake`.
-                    crate::driver_ik::evaluate_codriver_pose_with_passenger(
+                    // Exact `LocoMotion.dll!0x1001e360` (`14.133 s` wrap): retail `RBR!0x00523210`
+                    // hardcodes `car_id = 0` leaving the co-driver's shake buffer zeroed in Stage A;
+                    // Stage B (`STAGE-B-S2-4`) restores live co-driver G-force shake (`0x10023000`).
+                    crate::driver_ik::evaluate_codriver_pose_with_fidelity(
                         &ch.character,
                         ch.animation.as_ref(),
                         elapsed_s,
@@ -4278,6 +4297,7 @@ impl Renderer {
                         drv,
                         ch.unit_scale,
                         self.passenger_gforce_vf,
+                        self.fidelity_mode,
                     )
                 }
                 _ => {

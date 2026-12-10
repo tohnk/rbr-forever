@@ -392,6 +392,25 @@ pub struct TrackCatalogEntry {
 /// Provenance: ngp_dll:0x100d1280, rbr_sse_non4gb:0x004a1330
 #[must_use]
 pub const fn ngp_resolve_stage_surface_code(map_id: u32, tracks_ini_surface: Option<u32>) -> u32 {
+    ngp_resolve_stage_surface_code_with_fidelity(
+        map_id,
+        tracks_ini_surface,
+        crate::fidelity::FidelityMode::AuthenticNgp75,
+    )
+}
+
+/// Fidelity-aware variant of [`ngp_resolve_stage_surface_code`] (`STAGE-B-S6-10`):
+/// under `FidelityMode::StageBEnhanced`, vanilla `map_id == 94` (omitted from NGP's `10..=86`
+/// switch at `ngp_dll:0x100d12b3`) restores vanilla `rbr_sse_non4gb:0x004a1330` Tarmac (`1`)
+/// when no `Tracks.ini` override exists.
+///
+/// Provenance: ngp_dll:0x100d1280, rbr_sse_non4gb:0x004a1330
+#[must_use]
+pub const fn ngp_resolve_stage_surface_code_with_fidelity(
+    map_id: u32,
+    tracks_ini_surface: Option<u32>,
+    fidelity: crate::fidelity::FidelityMode,
+) -> u32 {
     match tracks_ini_surface {
         Some(0) => 1, // Tarmac
         Some(1) => 0, // Gravel
@@ -399,6 +418,7 @@ pub const fn ngp_resolve_stage_surface_code(map_id: u32, tracks_ini_surface: Opt
         _ => match map_id {
             10..=18 => 2,
             41..=49 | 73 | 85 | 86 => 1,
+            94 if fidelity.fixes_tracks_ini_map94_tarmac() => 1,
             _ => 0,
         },
     }
@@ -6940,6 +6960,31 @@ AmbientRed = 0.6
         assert_eq!(ngp_resolve_stage_surface_code(10, Some(99)), 2); // Fallback -> Snow
         assert_eq!(ngp_resolve_stage_surface_code(41, Some(99)), 1); // Fallback -> Tarmac
         assert_eq!(ngp_resolve_stage_surface_code(20, None), 0); // Fallback -> Gravel
+        // `STAGE-B-S6-10`: `map_id == 94` drops to Gravel in Stage A NGP switch vs Tarmac in Stage B.
+        assert_eq!(
+            ngp_resolve_stage_surface_code_with_fidelity(
+                94,
+                None,
+                crate::fidelity::FidelityMode::AuthenticNgp75,
+            ),
+            0
+        );
+        assert_eq!(
+            ngp_resolve_stage_surface_code_with_fidelity(
+                94,
+                None,
+                crate::fidelity::FidelityMode::StageBEnhanced,
+            ),
+            1
+        );
+        assert_eq!(
+            ngp_resolve_stage_surface_code_with_fidelity(
+                94,
+                Some(1),
+                crate::fidelity::FidelityMode::StageBEnhanced,
+            ),
+            0
+        );
         assert_eq!(ngp_surface_hint_from_tracks_ini(Some(0)), Some("TARMAC"));
         assert_eq!(ngp_surface_hint_from_tracks_ini(Some(1)), Some("GRAVEL"));
         assert_eq!(ngp_surface_hint_from_tracks_ini(Some(2)), Some("SNOW"));

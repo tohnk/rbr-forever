@@ -1853,7 +1853,7 @@ pub fn format_digidash_trip_distances(
         let driven_km = (d_m * 0.001).clamp(0.0, 999.99);
         let rem_km = (r_m * 0.001).clamp(0.0, 999.99);
         (format!("{driven_km:4.2}KM"), format!("-{rem_km:4.2}"))
-    } else if matches!(fidelity_mode, rbr_formats::fidelity::FidelityMode::StageBEnhanced) {
+    } else if fidelity_mode.fixes_imperial_hud_distance() {
         let driven_mi = (d_m * 0.000_621_371_2).clamp(0.0, 999.99);
         let rem_mi = (r_m * 0.000_621_371_2).clamp(0.0, 999.99);
         (format!("{driven_mi:4.2}MI"), format!("-{rem_mi:4.2}"))
@@ -1882,7 +1882,7 @@ pub fn format_stage_remaining_label(
             format!("{rem:.0} M LEFT")
         }
     } else {
-        let mi_factor = if matches!(fidelity_mode, rbr_formats::fidelity::FidelityMode::StageBEnhanced) {
+        let mi_factor = if fidelity_mode.fixes_imperial_hud_distance() {
             0.000_621_371_2
         } else {
             f32::from_bits(0x3a23_80b6)

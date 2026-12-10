@@ -1158,6 +1158,8 @@ impl VehicleSim {
             };
             damage.set_panel_state(panel, st);
         }
+        damage.stage_b_deform_propagate_all =
+            self.fidelity_mode.fixes_deform_neighbor_propagation();
         self.state.damage = damage;
         self.state.panel_loose_angle_rad = [0.0; 7];
         self.state.panel_loose_vel_rads = [0.0; 7];
@@ -1524,12 +1526,17 @@ impl VehicleSim {
         self.hinged_vel_rads = snap.hinged_vel_rads;
         self.hinged_spring_pos = snap.hinged_spring_pos;
         self.passenger_gforce = snap.passenger_gforce;
+        self.state.damage.stage_b_deform_propagate_all =
+            self.fidelity_mode.fixes_deform_neighbor_propagation();
     }
 
     /// Updates the Stage A/B simulation fidelity mode (default `AuthenticNgp75`, preserved across
     /// [`Self::reset`] and [`Self::restore_snapshot`]).
     pub fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
         self.fidelity_mode = mode;
+        let prop_all = mode.fixes_deform_neighbor_propagation();
+        self.state.damage.stage_b_deform_propagate_all = prop_all;
+        self.stage_start_damage.stage_b_deform_propagate_all = prop_all;
     }
 
     /// Returns the active Stage A/B simulation fidelity mode.
@@ -1637,11 +1644,13 @@ impl VehicleSim {
         } else {
             std::array::from_fn(|i| self.state.wheels[i].unwrapped_spin_angle)
         };
-        let target_damage = if reset_sim_time {
+        let mut target_damage = if reset_sim_time {
             self.stage_start_damage
         } else {
             self.state.damage
         };
+        target_damage.stage_b_deform_propagate_all =
+            self.fidelity_mode.fixes_deform_neighbor_propagation();
         let engine_alive = target_damage.is_engine_alive();
 
         if reset_sim_time {
@@ -2596,7 +2605,7 @@ impl VehicleSim {
                     tf.mu_lat,
                     v_hub_mag,
                     dt,
-                    self.fidelity_mode == rbr_formats::FidelityMode::StageBEnhanced,
+                    self.fidelity_mode.fixes_static_scrub_symmetry(),
                 );
                 tf.aligning_torque_mz += scrub_mz;
                 // Rolling resistance acts as wheel-spin torque inside `step_tyre_forces` and already
@@ -3146,9 +3155,19 @@ impl VehicleSim {
             }
             let local_accel = new_rot.conjugate() * a_world_phys;
             // Exact retail `RBR!0x00523160` (`0x0052319f..0x005231db`): `R_car^T * (a_world + g_world)`
-            // (preserving Warthog's retail `+ g` sign in Stage A; documented in `stage-b-backlog.md`).
-            let passenger_accel_local =
-                new_rot.conjugate() * (a_world_phys + Vec3::new(0.0, 0.0, self.gravity_z));
+            // preserves Warthog's retail `+ g` sign in Stage A (`STAGE-B-S2-5`); Stage B applies
+            // physically exact proper acceleration `R_car^T * (a_world - g_world)` so gravity
+            // settles the passenger downward (`-Z`) into the seat rather than floating upward (`+Z`).
+            let g_world = Vec3::new(0.0, 0.0, self.gravity_z);
+            let passenger_world_accel = if self
+                .fidelity_mode
+                .fixes_passenger_proper_accel_and_codriver_shake()
+            {
+                a_world_phys - g_world
+            } else {
+                a_world_phys + g_world
+            };
+            let passenger_accel_local = new_rot.conjugate() * passenger_world_accel;
             self.passenger_gforce.step(passenger_accel_local, dt);
             self.state.passenger_head_pos_vf = self.passenger_gforce.head_pos;
             self.state.passenger_torso_pos_vf = self.passenger_gforce.torso_pos;
@@ -5338,6 +5357,46 @@ mod snapshot_tests {
         assert!(
             !sim_open.state.fatal_acceleration_triggered,
             "open coast must not latch fatal_acceleration_triggered"
+        );
+
+        // `STAGE-B-S2-2` & `STAGE-B-S2-5`: `set_fidelity_mode(StageBEnhanced)` propagates
+        // `stage_b_deform_propagate_all` across `set_damage`/`reset`/`restore_snapshot` AND flips
+        // `CPassenger` resting vertical equilibrium from Stage A upward float (`+Z`) to Stage B
+        // proper-acceleration downward seat settle (`-Z`).
+        let mut sim_a = VehicleSim::new(
+            sim_open.config.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &open_stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        let mut sim_b = sim_a.clone();
+        sim_b.set_fidelity_mode(rbr_formats::FidelityMode::StageBEnhanced);
+        assert!(!sim_a.state.damage.stage_b_deform_propagate_all);
+        assert!(sim_b.state.damage.stage_b_deform_propagate_all);
+        sim_b.set_damage(VehicleDamageState::default());
+        assert!(sim_b.state.damage.stage_b_deform_propagate_all);
+        sim_b.reset(&open_stage);
+        assert!(sim_b.state.damage.stage_b_deform_propagate_all);
+        let snap_a = sim_a.capture_snapshot();
+        sim_b.restore_snapshot(&snap_a);
+        assert!(
+            sim_b.state.damage.stage_b_deform_propagate_all,
+            "restore_snapshot must keep StageBEnhanced deform propagation enabled"
+        );
+        for _ in 0..300 {
+            sim_a.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);
+            sim_b.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);
+        }
+        assert!(
+            sim_a.state.passenger_head_pos_vf.z > 0.001,
+            "Stage A retail `a_world + g` must float passenger upward (+Z): {:?}",
+            sim_a.state.passenger_head_pos_vf
+        );
+        assert!(
+            sim_b.state.passenger_head_pos_vf.z < -0.001,
+            "Stage B proper-accel `a_world - g` must settle passenger downward (-Z): {:?}",
+            sim_b.state.passenger_head_pos_vf
         );
     }
 

@@ -5967,8 +5967,10 @@ fn compute_chase_camera_with_stage_and_settings(
             break;
         }
     }
-    // Stage 3 (`0x004890d4..0x004891a7`): single `push_sphere_out_of_triangles(eye, near + 0.3)`.
-    let (final_p, _) = stage.push_sphere_out_of_triangles(eye_p, near_m + 0.3);
+    // Stage 3 (`0x004890d4..0x004891a7`): single `push_sphere_out_of_triangles(eye, near + 0.3)`
+    // (`STAGE-B-S2-4`: Stage B uses minimal closest-point-on-triangle push on grazing edges).
+    let (final_p, _) =
+        stage.push_sphere_out_of_triangles_with_fidelity(eye_p, near_m + 0.3, sim.fidelity_mode());
     let final_eye = phys_to_render(final_p);
     // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane.
     Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(near_m)
@@ -7296,6 +7298,8 @@ fn run_window_app(
         r.launched_setup_name = menu.setup_slot_label();
         r.session.set_fidelity_mode(menu.fidelity_mode);
         r.sim.set_fidelity_mode(menu.fidelity_mode);
+        r.weather_daemon.set_fidelity_mode(menu.fidelity_mode);
+        r.initial_weather_daemon.set_fidelity_mode(menu.fidelity_mode);
         r.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
     }
     if let Some(rr) = replay_rig.as_mut() {
@@ -9135,9 +9139,10 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         rbr_physics::DamageDifficulty::Realistic,
         season_diff,
     ) as u8;
-    // Forward generated Season weather row & precipitation intensity (`RBR!0x005cea80`, Phase 2 L2).
+    // Forward generated Season weather row, temperature & precipitation ramp (`RBR!0x005cea80`, `STAGE-B-S4-7`).
+    rig.weather_daemon.set_fidelity_mode(menu.fidelity_mode);
     if menu.active_run_mode == ActiveRunMode::RallyCampaign
-        && let Some((row_opt, precip_intensity)) = menu.active_campaign_stage_weather()
+        && let Some((row_opt, start_p, target_p, temp_c)) = menu.active_campaign_stage_weather()
     {
         if let Some(row) = row_opt {
             rig.weather_daemon.sky = row.sky;
@@ -9146,9 +9151,18 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
             rig.weather_daemon.weather = row.weather;
             rig.weather_daemon.surface_cond = row.surface_cond.min(2);
         }
-        rig.weather_daemon
-            .set_precip_ramp(precip_intensity, precip_intensity, 300.0);
+        rig.weather_daemon.temperature_c = temp_c;
+        if menu.fidelity_mode.fixes_weather_and_wind_bugs()
+            && (target_p - start_p).abs() < 1e-3
+            && start_p >= 0.1
+        {
+            rig.weather_daemon.set_precip_with_random_drift(start_p);
+        } else {
+            rig.weather_daemon.set_precip_ramp(start_p, target_p, 300.0);
+        }
         rig.initial_weather_daemon = rig.weather_daemon.clone();
+    } else {
+        rig.initial_weather_daemon.set_fidelity_mode(menu.fidelity_mode);
     }
 }
 
@@ -12997,6 +13011,9 @@ impl ViewerApp {
                         configure_rig_rules_for_menu(r, &self.menu);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
                         r.sim.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.initial_weather_daemon
+                            .set_fidelity_mode(self.menu.fidelity_mode);
                         r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 } else {
@@ -13004,6 +13021,9 @@ impl ViewerApp {
                     if let Some(r) = new_rig.as_mut() {
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
                         r.sim.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.initial_weather_daemon
+                            .set_fidelity_mode(self.menu.fidelity_mode);
                         r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 }
@@ -13314,6 +13334,8 @@ impl ViewerApp {
                     );
                     rig.session.set_fidelity_mode(fidelity_mode);
                     rig.sim.set_fidelity_mode(fidelity_mode);
+                    rig.weather_daemon.set_fidelity_mode(fidelity_mode);
+                    rig.initial_weather_daemon.set_fidelity_mode(fidelity_mode);
                     rig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
                     let widget_reenabled = (hud_config.show_dash && !prev_hud.show_dash)
                         || (hud_config.show_timer && !prev_hud.show_timer)
@@ -13577,6 +13599,9 @@ impl ViewerApp {
                         configure_rig_rules_for_menu(rig, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
+                        rig.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
+                        rig.initial_weather_daemon
+                            .set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.ffb_settings = effective_ffb_for_car_slot(
                             self.menu.ffb_settings,
                             &self.cli.game_root,
@@ -16300,6 +16325,7 @@ impl ViewerApp {
                 rig.weather_daemon.step(drive_dt);
                 let live_wind_r = Vec3::from(rig.weather_daemon.current_wind_render());
                 renderer.set_wind_render(live_wind_r);
+                renderer.set_fidelity_mode(self.menu.fidelity_mode);
                 renderer.set_passenger_gforce_vf(Some((
                     rig.sim.state.passenger_torso_pos_vf,
                     rig.sim.state.passenger_head_pos_vf,
@@ -17390,6 +17416,7 @@ impl ViewerApp {
             .unwrap_or(dp.triples_horizon_adj);
 
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_fidelity_mode(self.menu.fidelity_mode);
             let snap = renderer.rbrhud_telemetry().clone();
             let trip_m = if in_race || gauger_is_replay {
                 // Clamp negative countdown `race_time_s` to `0.0` so countdown never triggers the
@@ -31061,10 +31088,20 @@ mod tests {
         let cmd = app.menu.handle_key(KeyCode::Enter, true);
         assert!(app.menu.open, "toggling fidelity row must keep Controls open");
         app.execute_menu_command_headless(cmd);
-        assert_eq!(
-            app.rig.as_ref().unwrap().session.fidelity_mode,
-            FidelityMode::StageBEnhanced
-        );
+        {
+            let r = app.rig.as_ref().unwrap();
+            assert_eq!(r.session.fidelity_mode, FidelityMode::StageBEnhanced);
+            assert_eq!(r.sim.fidelity_mode(), FidelityMode::StageBEnhanced);
+            assert!(
+                r.sim.state.damage.stage_b_deform_propagate_all,
+                "live Stage B toggle must sync 64-zone deform propagation hook"
+            );
+            assert_eq!(r.weather_daemon.fidelity_mode, FidelityMode::StageBEnhanced);
+            assert_eq!(
+                r.initial_weather_daemon.fidelity_mode,
+                FidelityMode::StageBEnhanced
+            );
+        }
         app.menu.open = false;
 
         // Drive 1 frame in StageBEnhanced -> latches provenance; finish -> records PB + STAGE B badge!
