@@ -115,8 +115,9 @@ pub const CONTROL_KEYBIND_ROW_START: usize = 22;
 /// Total interactive rows in `[5] CONTROLS` Page 0 (`GeneralAndKeys`).
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
-/// High-value Joy-to-Key wheel/button-box actions exposed on `[5] CONTROLS` Page 1 (`SimRigAndAxes`).
-pub const SIMRIG_JOY_ACTIONS: [JoyAction; 9] = [
+/// All 13 Joy-to-Key wheel/button-box actions exposed on `[5] CONTROLS` Page 1 (`SimRigAndAxes`),
+/// matching `RBRControls.dll!0x10150d20` (`A6-O2-4`).
+pub const SIMRIG_JOY_ACTIONS: [JoyAction; 13] = [
     JoyAction::ShiftUp,
     JoyAction::ShiftDown,
     JoyAction::Neutral,
@@ -126,6 +127,10 @@ pub const SIMRIG_JOY_ACTIONS: [JoyAction; 9] = [
     JoyAction::Headlights,
     JoyAction::CallForHelp,
     JoyAction::Pause,
+    JoyAction::PacenoteEarlier,
+    JoyAction::PacenoteLater,
+    JoyAction::IgnitionStarter,
+    JoyAction::RestartStage,
 ];
 
 /// Row offsets on `[5] CONTROLS` Page 1 (`SimRigAndAxes`).
@@ -140,7 +145,7 @@ pub const SIMRIG_ROW_GRIND_VOLUME: usize = 27;
 pub const SIMRIG_ROW_SEQ_DEBOUNCE: usize = 28;
 pub const SIMRIG_ROW_GATE_START: usize = 29;
 pub const SIMRIG_ROW_JOY_START: usize = SIMRIG_ROW_GATE_START + 7; // 36
-pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 45
+pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 49
 
 /// Row offsets on `[5] CONTROLS` Page 2 (`Telemetry` + `NGPCarMenu` Global Cockpit/QoL).
 pub const TELEM_ROW_UDP_ENABLED: usize = 0;

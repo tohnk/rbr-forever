@@ -299,7 +299,10 @@ impl DlsCameraDescriptor {
     #[must_use]
     pub const fn tv_mode(&self) -> DlsTvCameraMode {
         match self.target_id {
-            0xffff_fff0 | 0xffff_fff1 => DlsTvCameraMode::CutToOnboardMode4,
+            // Exact `RBR!0x00489f8c..0x0048a010` (`A6-O2-1`): `-16` (`0xffff_fff0`) = Mode 4
+            // (`Bonnet`, `0x00485120`), `-15` (`0xffff_fff1`) = Mode 6 (`Backseat`, `0x00486290`).
+            0xffff_fff0 => DlsTvCameraMode::CutToOnboardMode4,
+            0xffff_fff1 => DlsTvCameraMode::CutToBackseatMode6,
             0xffff_fff2 => DlsTvCameraMode::CutToChaseMode1,
             u32::MAX if self.is_helicopter_cam() => DlsTvCameraMode::Helicopter,
             u32::MAX => DlsTvCameraMode::TracksideFollowCar,
@@ -392,19 +395,24 @@ pub enum DlsTvCameraMode {
     TracksideFollowCar,
     /// Helicopter chase camera (`target_id == 0xffff_ffff` with `flags & 0x2 != 0`).
     Helicopter,
-    /// Broadcast cut to onboard/bumper Mode 4 (`target_id == 0xffff_fff0 (-16)` or `0xffff_fff1 (-15)`).
+    /// Broadcast cut to onboard/bonnet Mode 4 (`target_id == 0xffff_fff0 (-16)`, `RBR!0x00485120`).
     CutToOnboardMode4,
+    /// Broadcast cut to interior backseat Mode 6 (`target_id == 0xffff_fff1 (-15)`, `RBR!0x00486290`).
+    CutToBackseatMode6,
     /// Broadcast cut to chase Mode 1 (`target_id == 0xffff_fff2 (-14)`).
     CutToChaseMode1,
 }
 
 impl DlsTvCameraMode {
-    /// Returns `true` when this zone cuts away from trackside TV to an onboard/chase car camera
-    /// (`RBR!0x00474ee0` returns `-16` or `-14`, rejecting roadside spectator sirens in `0x004d5d6f`).
+    /// Returns `true` when this zone cuts away from trackside TV to an onboard/backseat/chase car
+    /// camera (`RBR!0x00474ee0` returns `-16`/`-15`/`-14`, rejecting roadside spectator sirens).
     #[inline]
     #[must_use]
     pub const fn is_car_cut(self) -> bool {
-        matches!(self, Self::CutToOnboardMode4 | Self::CutToChaseMode1)
+        matches!(
+            self,
+            Self::CutToOnboardMode4 | Self::CutToBackseatMode6 | Self::CutToChaseMode1
+        )
     }
 }
 

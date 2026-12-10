@@ -303,8 +303,13 @@ pub struct AudioVehicleParams {
     /// Foot brake pedal (`0.0..=1.0`, drives FMOD `event:/wheel` brake squeal).
     pub brake: f32,
     pub speed_mps: f32,
-    /// Normalized turbocharger boost (`0.0..=1.0`, drives `event:/turbo` `boost`).
+    /// Normalized turbocharger boost (`0.0..=1.0`, gauge boost for legacy `EngineSynth`).
     pub boost_norm: f32,
+    /// When `true`, `FmodBankSynth` reads `fmod_boost_norm` (`((intake_pressure_pa / 101300) / 3).clamp(0, 1)`
+    /// per `NGP.dll!0x100b373a..0x100b377d` & `NgpFmodDaemon.exe!0x14000ab2b`, `~0.333` at atmospheric
+    /// idle on turbo cars, `0.0` on NA cars) instead of legacy `boost_norm` (`A3-O2-2`).
+    pub has_fmod_boost: bool,
+    pub fmod_boost_norm: f32,
     /// Aggregate wheel linear speed (km/h, used when `has_per_wheel_state == false`).
     pub wheel_speed_kmh: f32,
     /// Active gear index (`0` = Reverse, `1` = Neutral, `2` = 1st, ...; drives shift `fluctuation`).
@@ -413,6 +418,8 @@ impl Default for AudioVehicleParams {
             brake: 0.0,
             speed_mps: 0.0,
             boost_norm: 0.0,
+            has_fmod_boost: false,
+            fmod_boost_norm: 0.0,
             wheel_speed_kmh: 0.0,
             gear_idx: 1,
             camera_distance_m: 4.5,
@@ -2494,9 +2501,16 @@ impl MixerState {
 
             // 1. Engine (FMOD Studio bank or stock `.eng`): evaluate with PHYSICAL telemetry,
             //    and pass `self.smooth_doppler` strictly to playback pitch!
+            //    `A3-O2-3`: FMOD Studio events apply their own authored `PRMB` `seekSpeed` /
+            //    `seekSpeedDescending` slewing (`fmodstudio.dll!0x180014e74`), so feed raw
+            //    `p.throttle` to FMOD banks (avoiding double-smoothing asymmetric instant lift-off).
             let mut engine_params = p;
             engine_params.engine_rpm = self.smooth_rpm;
-            engine_params.throttle = self.smooth_throttle;
+            engine_params.throttle = if self.engine.fmod_synth().is_some() {
+                p.throttle
+            } else {
+                self.smooth_throttle
+            };
             let (eng_l, eng_r, turbo_l, turbo_r) = if self.smooth_vehicle_gate > 1e-4 {
                 // `FmodBankSynth::next_stereo_sample` renders continuous events AND stereo/DSP/view-aware
                 // discrete gear/backfire/blowoff runtimes with zero RT heap allocs or Arc refcount drops.
@@ -3399,6 +3413,7 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.brake = sanitize_f32(p.brake, 0.0).clamp(0.0, 1.0);
     p.speed_mps = sanitize_f32(p.speed_mps, 0.0).clamp(0.0, 150.0);
     p.boost_norm = sanitize_f32(p.boost_norm, 0.0).clamp(0.0, 1.0);
+    p.fmod_boost_norm = sanitize_f32(p.fmod_boost_norm, 0.0).clamp(0.0, 1.0);
     p.wheel_speed_kmh = sanitize_f32(p.wheel_speed_kmh, 0.0).clamp(0.0, 350.0);
     p.camera_distance_m = sanitize_f32(p.camera_distance_m, 4.5).clamp(0.0, 1500.0);
     p.camera_cone_deg = sanitize_f32(p.camera_cone_deg, 0.0).clamp(0.0, 180.0);

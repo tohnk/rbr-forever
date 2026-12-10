@@ -888,7 +888,8 @@ fn shade_surface(
             let ndv = clamp(ndotv_raw, 0.0, 1.0);
             let fmin = draw.car_shader_params.x;
             let fmax = draw.car_shader_params.y;
-            let fpow = max(draw.car_shader_params.z, 0.5);
+            // Exact `HedgeHog3D.dll!0x1007b5db` (`A5-O2-1`): preserve authored `FresnelPower >= 0.0` verbatim.
+            let fpow = max(draw.car_shader_params.z, 0.0);
             let ct_ks = max(draw.car_shader_params.w, 0.0);
             let ct_spec_zero = has_ct_authored && (ct_b <= 1e-4 || ct_ks <= 1e-4);
 
@@ -940,7 +941,8 @@ fn shade_surface(
                     // clamp-bound Fresnel `clamp(0.04 + 0.96 * (1 - N.V)^p, fmin, fmax) * Kf`,
                     // clearcoat masked by `tex0.a * (1 - dirt.b) * (1 - 0.8 * mud)`.
                     let clearcoat_mask = s0.a * (1.0 - wear_mud_b) * (1.0 - 0.8 * mud_w);
-                    let fresnel_curve = clamp(0.04 + 0.96 * pow(1.0 - ndv, fpow), f_lo, f_hi);
+                    let fresnel_pow = select(pow(max(1.0 - ndv, 0.0), fpow), 1.0, fpow <= 1e-4);
+                    let fresnel_curve = clamp(0.04 + 0.96 * fresnel_pow, f_lo, f_hi);
                     let fresnel = clamp(
                         fresnel_curve * (1.0 + wetness * 0.25) * mat_kf * clearcoat_mask,
                         0.0,
@@ -959,7 +961,8 @@ fn shade_surface(
                 } else if (shader_class == 2u) {
                     // `CarPaintInt` (`CarPaintInternal.vso` / `CarPaintInternal.pso`): clamp-bound
                     // Fresnel, unmasked clearcoat, no mud.
-                    let fresnel_curve = clamp(0.04 + 0.96 * pow(1.0 - ndv, fpow), f_lo, f_hi);
+                    let fresnel_pow = select(pow(max(1.0 - ndv, 0.0), fpow), 1.0, fpow <= 1e-4);
+                    let fresnel_curve = clamp(0.04 + 0.96 * fresnel_pow, f_lo, f_hi);
                     let fresnel = clamp(fresnel_curve * mat_kf, 0.0, 1.0);
                     let raw_spec = select(0.16 + 0.28 * ct_ks, 0.56 * ct_ks, has_ct_authored);
                     let spec_s = select(clamp(raw_spec, 0.0, 0.80), 0.0, ct_spec_zero);

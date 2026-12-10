@@ -1923,7 +1923,7 @@ impl BusDspChain {
                         self.stages.push(DspStage::Gain(g));
                     }
                 }
-                FmodDspEffectKind::Other { .. } => {}
+                FmodDspEffectKind::Pan { .. } | FmodDspEffectKind::Other { .. } => {}
             }
         }
     }
@@ -2179,6 +2179,94 @@ fn is_identity_2x2(m: &[[f32; 2]; 2]) -> bool {
         && m[1][0].abs() < 1e-4
 }
 
+/// Exact `fmod.dll!0x1800f6300..0x1800f63c8` distance rolloff (`modes 0..=4`) and
+/// `fmod.dll!0x1800e89c0..0x1800e8a89` stereo extent spread (`0=Auto`, `1=User`, `2=Off`) +
+/// `3D Pan Blend` (`A3-O2-1`). Returns `(gain_atten, stereo_width)` in `[0.0, 1.0]`.
+#[inline]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fmod_pan_rolloff_and_width(
+    rolloff: i32,
+    min_distance: f32,
+    max_distance: f32,
+    extent_mode: i32,
+    sound_size: f32,
+    min_extent: f32,
+    pan_blend: f32,
+    distance_m: f32,
+) -> (f32, f32) {
+    let blend = sanitize_f32(pan_blend, 1.0).clamp(0.0, 1.0);
+    if blend <= 1e-4 {
+        return (1.0, 1.0);
+    }
+    let d = sanitize_f32(distance_m, 0.0).max(0.0);
+    let max_d = sanitize_f32(max_distance, 20.0).max(0.0);
+    let min_d = sanitize_f32(min_distance, 1.0).max(0.0).min(max_d);
+
+    let gain = if d <= min_d {
+        1.0
+    } else {
+        match rolloff {
+            // Mode 0 (`LinearSquared`): `((max - d) / (max - min))^2`, 0 at `d >= max`.
+            0 => {
+                if d >= max_d {
+                    0.0
+                } else {
+                    let t = ((max_d - d) / (max_d - min_d).max(1e-6)).clamp(0.0, 1.0);
+                    t * t
+                }
+            }
+            // Mode 1 (`Linear`): `(max - d) / (max - min)`, 0 at `d >= max`.
+            1 => {
+                if d >= max_d {
+                    0.0
+                } else {
+                    ((max_d - d) / (max_d - min_d).max(1e-6)).clamp(0.0, 1.0)
+                }
+            }
+            // Mode 2 (`Inverse`): `min / min(d, max)`.
+            2 => (min_d / d.min(max_d).max(1e-6)).clamp(0.0, 1.0),
+            // Mode 3 (`InverseTapered`): `min(min / d, ((max - d) / (max - min))^2)`, 0 at `d >= max`.
+            3 => {
+                if d >= max_d {
+                    0.0
+                } else {
+                    let t = ((max_d - d) / (max_d - min_d).max(1e-6)).clamp(0.0, 1.0);
+                    (min_d / d.max(1e-6)).min(t * t).clamp(0.0, 1.0)
+                }
+            }
+            // Mode 4 (`Custom` / no DSP rolloff): unity.
+            _ => 1.0,
+        }
+    };
+
+    let extent_deg = match extent_mode {
+        // 0 = Auto (`r = 2 * min_dist`)
+        0 => {
+            let r = 2.0 * min_d;
+            if r > 0.0 && d < 2.0 * r {
+                360.0 / (1.0 + 3.0 * (d * d) / (r * r))
+            } else {
+                0.0
+            }
+        }
+        // 1 = User (`sound_size`, clamped `>= min_extent`)
+        1 => {
+            let r = sanitize_f32(sound_size, 0.0).max(0.0);
+            let raw = if r > 0.0 && d < 2.0 * r {
+                360.0 / (1.0 + 3.0 * (d * d) / (r * r))
+            } else {
+                0.0
+            };
+            raw.max(sanitize_f32(min_extent, 0.0).clamp(0.0, 360.0))
+        }
+        // 2 = Off (point source)
+        _ => 0.0,
+    };
+    let width = 1.0 - blend * (1.0 - (extent_deg / 360.0).clamp(0.0, 1.0));
+    (gain, width.clamp(0.0, 1.0))
+}
+
 #[derive(Debug, Clone)]
 enum StereoDspSegment {
     DualMono {
@@ -2188,6 +2276,17 @@ enum StereoDspSegment {
     Convolution(Box<StereoPartitionedConvolver>),
     ChannelMix {
         matrix: [[f32; 2]; 2],
+    },
+    Pan {
+        rolloff: i32,
+        min_distance: f32,
+        max_distance: f32,
+        extent_mode: i32,
+        sound_size: f32,
+        min_extent: f32,
+        pan_blend: f32,
+        gain: f32,
+        width: f32,
     },
 }
 
@@ -2324,6 +2423,32 @@ impl StereoBusDspChain {
                     idx += 1;
                     continue;
                 }
+                FmodDspEffectKind::Pan {
+                    rolloff,
+                    min_distance,
+                    max_distance,
+                    extent_mode,
+                    sound_size,
+                    min_extent,
+                    pan_blend,
+                } => {
+                    if *pan_blend > 1e-4 {
+                        self.flush_pending_dual_mono(&mut pending, sr);
+                        self.segments.push(StereoDspSegment::Pan {
+                            rolloff: *rolloff,
+                            min_distance: *min_distance,
+                            max_distance: *max_distance,
+                            extent_mode: *extent_mode,
+                            sound_size: *sound_size,
+                            min_extent: *min_extent,
+                            pan_blend: *pan_blend,
+                            gain: 1.0,
+                            width: 1.0,
+                        });
+                    }
+                    idx += 1;
+                    continue;
+                }
                 _ => {}
             }
             pending.push(eff.clone());
@@ -2341,6 +2466,10 @@ impl StereoBusDspChain {
                 }
                 StereoDspSegment::Convolution(conv) => conv.reset(),
                 StereoDspSegment::ChannelMix { .. } => {}
+                StereoDspSegment::Pan { gain, width, .. } => {
+                    *gain = 1.0;
+                    *width = 1.0;
+                }
             }
         }
     }
@@ -2354,6 +2483,31 @@ impl StereoBusDspChain {
                 }
                 StereoDspSegment::Convolution(conv) => conv.update_params(&eval_param),
                 StereoDspSegment::ChannelMix { .. } => {}
+                StereoDspSegment::Pan {
+                    rolloff,
+                    min_distance,
+                    max_distance,
+                    extent_mode,
+                    sound_size,
+                    min_extent,
+                    pan_blend,
+                    gain,
+                    width,
+                } => {
+                    let dist = eval_param("distance");
+                    let (g, w) = fmod_pan_rolloff_and_width(
+                        *rolloff,
+                        *min_distance,
+                        *max_distance,
+                        *extent_mode,
+                        *sound_size,
+                        *min_extent,
+                        *pan_blend,
+                        dist,
+                    );
+                    *gain = g;
+                    *width = w;
+                }
             }
         }
     }
@@ -2363,7 +2517,9 @@ impl StereoBusDspChain {
             .iter()
             .map(|seg| match seg {
                 StereoDspSegment::DualMono { left, .. } => left.stage_count(),
-                StereoDspSegment::Convolution(_) | StereoDspSegment::ChannelMix { .. } => 1,
+                StereoDspSegment::Convolution(_)
+                | StereoDspSegment::ChannelMix { .. }
+                | StereoDspSegment::Pan { .. } => 1,
             })
             .sum()
     }
@@ -2372,7 +2528,7 @@ impl StereoBusDspChain {
         self.segments.iter().any(|seg| match seg {
             StereoDspSegment::DualMono { left, .. } => left.has_stateful_stages(),
             StereoDspSegment::Convolution(_) => true,
-            StereoDspSegment::ChannelMix { .. } => false,
+            StereoDspSegment::ChannelMix { .. } | StereoDspSegment::Pan { .. } => false,
         })
     }
 
@@ -2388,7 +2544,7 @@ impl StereoBusDspChain {
                 let s = match seg {
                     StereoDspSegment::DualMono { left, .. } => left.ringout_samples(),
                     StereoDspSegment::Convolution(conv) => conv.ringout_samples(),
-                    StereoDspSegment::ChannelMix { .. } => 0,
+                    StereoDspSegment::ChannelMix { .. } | StereoDspSegment::Pan { .. } => 0,
                 };
                 acc.saturating_add(s)
             })
@@ -2401,7 +2557,7 @@ impl StereoBusDspChain {
             .map(|seg| match seg {
                 StereoDspSegment::DualMono { left, .. } => left.max_delay_samples(),
                 StereoDspSegment::Convolution(conv) => conv.block_size(),
-                StereoDspSegment::ChannelMix { .. } => 0,
+                StereoDspSegment::ChannelMix { .. } | StereoDspSegment::Pan { .. } => 0,
             })
             .sum()
     }
@@ -2448,6 +2604,14 @@ impl StereoBusDspChain {
                 StereoDspSegment::ChannelMix { matrix } => {
                     let nl = matrix[0][0] * xl + matrix[0][1] * xr;
                     let nr = matrix[1][0] * xl + matrix[1][1] * xr;
+                    xl = if nl.is_finite() { nl } else { 0.0 };
+                    xr = if nr.is_finite() { nr } else { 0.0 };
+                }
+                StereoDspSegment::Pan { gain, width, .. } => {
+                    let mid = 0.5 * (xl + xr);
+                    let side = 0.5 * (xl - xr) * *width;
+                    let nl = (mid + side) * *gain;
+                    let nr = (mid - side) * *gain;
                     xl = if nl.is_finite() { nl } else { 0.0 };
                     xr = if nr.is_finite() { nr } else { 0.0 };
                 }
@@ -3272,5 +3436,61 @@ mod tests {
             (ratio - db_to_lin(-6.0)).abs() < 0.05,
             "ChannelMix gain_db[5]=-6 dB after 8ch ConvolutionReverb must attenuate R by ~0.501 (got ratio={ratio:.4})"
         );
+    }
+
+    #[test]
+    fn outer_r2_a3_fmod_pan_rolloff_and_stereo_width() {
+        use rbr_formats::fmod_studio::FmodGuid;
+        let make_pan = |rolloff: i32, extent_mode: i32, pan_blend: f32| FmodBusEffect {
+            guid: FmodGuid([9; 16]),
+            dsp_type: 27,
+            bypassed: false,
+            kind: FmodDspEffectKind::Pan {
+                rolloff,
+                min_distance: 2.0,
+                max_distance: 20.0,
+                extent_mode,
+                sound_size: 4.0,
+                min_extent: 0.0,
+                pan_blend,
+            },
+            param_curves: Vec::new(),
+        };
+
+        // 1. Linear rolloff (`rolloff=1`) attenuates monotonically from min..max even at `pan_blend=0.7`.
+        let mut chain = StereoBusDspChain::from_effects_for_sr(&[make_pan(1, 0, 0.7)], 48_000.0);
+        chain.update_params(|n| if n == "distance" { 1.0 } else { 0.0 });
+        let (l_near, r_near) = chain.process_stereo(1.0, 1.0, 48_000.0);
+        let (sl_near, sr_near) = chain.process_stereo(1.0, -1.0, 48_000.0);
+        chain.update_params(|n| if n == "distance" { 11.0 } else { 0.0 });
+        let (l_mid, r_mid) = chain.process_stereo(1.0, 1.0, 48_000.0);
+        let (sl_mid, sr_mid) = chain.process_stereo(1.0, -1.0, 48_000.0);
+        chain.update_params(|n| if n == "distance" { 25.0 } else { 0.0 });
+        let (l_far, r_far) = chain.process_stereo(1.0, 1.0, 48_000.0);
+        assert!((l_near - 1.0).abs() < 1e-4 && (r_near - 1.0).abs() < 1e-4, "near mono must stay unity");
+        assert!(
+            (l_mid - 0.5).abs() < 1e-3 && (r_mid - 0.5).abs() < 1e-3,
+            "mid distance (11 m of 2..20 m) must linearly attenuate mono to 0.5 (got l={l_mid}, r={r_mid})"
+        );
+        assert!(
+            sl_near > 0.4 && (sl_near + sr_near).abs() < 1e-4 && sl_mid.abs() < sl_near * 0.5 && (sl_mid + sr_mid).abs() < 1e-4,
+            "Auto extent must narrow stereo side separation as distance grows (near={sl_near}, mid={sl_mid})"
+        );
+        assert!(l_far.abs() < 1e-4 && r_far.abs() < 1e-4, "beyond max_distance linear rolloff must mute");
+
+        // 2. InverseTapered (`rolloff=3`) approaches 0 at max_distance, Custom (`rolloff=4`) stays unity.
+        let (g_taper_mid, _) = fmod_pan_rolloff_and_width(3, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 10.0);
+        let (g_taper_max, _) = fmod_pan_rolloff_and_width(3, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 20.0);
+        let (g_custom, _) = fmod_pan_rolloff_and_width(4, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 100.0);
+        assert!(g_taper_mid > 0.05 && g_taper_mid < 0.5);
+        assert!(g_taper_max <= 1e-4, "InverseTapered must reach 0 at max_distance (got {g_taper_max})");
+        assert!((g_custom - 1.0).abs() < 1e-5, "Custom rolloff must not double-attenuate");
+
+        // 3. Auto extent collapses stereo width smoothly as distance exceeds sound_size, while pan_blend=0 bypasses.
+        let (_, w_close) = fmod_pan_rolloff_and_width(0, 2.0, 100.0, 0, 10.0, 0.0, 1.0, 1.0);
+        let (_, w_far) = fmod_pan_rolloff_and_width(0, 2.0, 100.0, 0, 10.0, 0.0, 1.0, 50.0);
+        let (g_2d, w_2d) = fmod_pan_rolloff_and_width(1, 2.0, 20.0, 0, 4.0, 0.0, 0.0, 500.0);
+        assert!(w_close > 0.5 && w_far < 0.25, "Auto extent must narrow with distance ({w_close} -> {w_far})");
+        assert!((g_2d - 1.0).abs() < 1e-5 && (w_2d - 1.0).abs() < 1e-5, "pan_blend=0 must stay 2D unity");
     }
 }

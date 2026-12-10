@@ -711,6 +711,7 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         return_buses: Vec::new(),
         master_pre_effects: Vec::new(),
         master_post_effects: Vec::new(),
+        param_seek_speeds: Vec::new(),
     };
     let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, 48_000.0).unwrap();
     let p = FmodEvalParams {
@@ -1702,6 +1703,7 @@ fn rt_discrete_multi_hop_return_reopen_and_gen_reclaim_zero_allocs() {
         master_pre_effects: vec![],
         master_post_effects: vec![],
         fluctuation_length_s: 0.0,
+        param_seek_speeds: Vec::new(),
     };
     let mut pool = HashMap::new();
     pool.insert(

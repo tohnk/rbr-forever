@@ -2925,145 +2925,215 @@ impl InputManager {
         self.window_focused
     }
 
-    /// Drains queued `gilrs` events while preserving hotplug connect/disconnect tracking and
-    /// discarding buffered `ButtonPressed` actions (called during pause, menu open, replay
-    /// playback, and while unfocused so stale presses never fire on resume).
+    /// Drains queued HID/`gilrs` events while preserving hotplug connect/disconnect tracking and
+    /// discarding buffered `ButtonPressed` actions (called while unfocused, loading, or in the
+    /// Controls calibration monitor so stale presses never fire on resume).
     pub fn drain_events(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            let delta = self.linux_evdev.poll(false);
-            for name in &delta.removed_names {
-                if is_dedicated_shifter_name(name) {
-                    self.hshifter.reset();
-                } else {
-                    self.maybe_disconnect_constant_force(name);
-                }
-            }
-            if !delta.removed_paths.is_empty()
-                && self
-                    .linux_rumble
-                    .as_ref()
-                    .is_some_and(|r| delta.removed_paths.iter().any(|p| p == r.device_path()))
-                && let Some(mut old) = self.linux_rumble.take()
-            {
-                old.stop();
-            }
-            for name in &delta.added_names {
-                if !is_dedicated_shifter_name(name) {
-                    self.try_reprobe_constant_force(Some(name));
-                }
-            }
-            if !delta.removed_names.is_empty() || !delta.added_names.is_empty() {
-                let live = self.linux_evdev.live_devices();
-                self.active_pad_name = select_primary_device(
-                    live.iter()
-                        .enumerate()
-                        .map(|(idx, d)| (idx, d.key.name.as_str())),
-                )
-                .map(|(_, name)| name.to_string());
-                if self.active_pad_name.is_none() {
-                    self.pad_steer_state = 0.0;
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            for (k, v) in self.deferred_raw_axes.drain() {
-                self.raw_axes.insert(k, v);
-            }
-            let mut connected_name: Option<String> = None;
-            let mut disconnected_names: Vec<String> = Vec::new();
-            let mut newly_seen_axes: HashSet<(GamepadId, u32)> = HashSet::new();
-            if let Some(gilrs) = self.gilrs.as_mut() {
-                while let Some(ev) = next_gilrs_event_filtered(gilrs) {
-                    match ev.event {
-                        EventType::Connected => {
-                            let gp = gilrs.gamepad(ev.id);
-                            let name = gp.name().to_string();
-                            eprintln!("Controller connected: {name}");
-                            if !is_dedicated_shifter_name(&name) {
-                                connected_name = Some(name.clone());
-                                if self.primary_pad_id.is_none() {
-                                    self.primary_pad_id = Some(ev.id);
-                                    self.active_pad_name = Some(name);
-                                }
-                            }
-                        }
-                        EventType::Disconnected => {
-                            self.raw_axes.retain(|&(gid, _), _| gid != ev.id);
-                            self.deferred_raw_axes.retain(|&(gid, _), _| gid != ev.id);
-                            self.raw_buttons.retain(|&(gid, _), _| gid != ev.id);
-                            let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
-                            if is_dedicated_shifter_name(&disconnected_name) {
-                                self.hshifter.reset();
-                            } else {
-                                disconnected_names.push(disconnected_name);
-                            }
-                            if self.primary_pad_id == Some(ev.id) {
-                                self.pad_steer_state = 0.0;
-                                self.primary_pad_id = None;
-                            }
-                            if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
-                                && let Some(mut old) = self.ff_state.take()
-                            {
-                                old.stop_motors();
-                            }
-                            let next_primary = select_primary_device(
-                                gilrs
-                                    .gamepads()
-                                    .filter(|(_, gp)| gp.is_connected())
-                                    .map(|(id, gp)| (id, gp.name().to_string())),
-                            );
-                            self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
-                            self.active_pad_name = next_primary.map(|(_, name)| name);
-                            if self.primary_pad_id.is_none() {
-                                self.pad_steer_state = 0.0;
-                            }
-                        }
-                        EventType::AxisChanged(_, val, code) => {
-                            if val.is_finite() {
-                                let key = (ev.id, code.into_u32());
-                                match self.raw_axes.entry(key) {
-                                    std::collections::hash_map::Entry::Vacant(e) => {
-                                        e.insert(val);
-                                        newly_seen_axes.insert(key);
-                                    }
-                                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                                        if newly_seen_axes.contains(&key) {
-                                            // Preserve the very first sample for Frame-0 capture baseline
-                                            // and defer later burst samples to next frame (`AX5-6`).
-                                            self.deferred_raw_axes.insert(key, val);
-                                        } else {
-                                            e.insert(val);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        EventType::ButtonPressed(_, code) => {
-                            self.raw_buttons.insert((ev.id, code.into_u32()), (true, 1.0));
-                        }
-                        EventType::ButtonReleased(_, code) => {
-                            self.raw_buttons
-                                .insert((ev.id, code.into_u32()), (false, 0.0));
-                        }
-                        EventType::ButtonChanged(_, val, code) => {
-                            let v = if val.is_finite() { val } else { 0.0 };
-                            self.raw_buttons
-                                .insert((ev.id, code.into_u32()), (v > 0.5, v));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            for name in &disconnected_names {
+        let _ = self.drain_events_inner();
+        self.joy_eval.reset();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_events_inner(&mut self) -> Vec<(usize, Option<MappedButton>, u32)> {
+        let delta = self.linux_evdev.poll(false);
+        for name in &delta.removed_names {
+            if is_dedicated_shifter_name(name) {
+                self.hshifter.reset();
+            } else {
                 self.maybe_disconnect_constant_force(name);
             }
-            if let Some(name) = connected_name {
-                self.try_reprobe_constant_force(Some(&name));
+        }
+        if !delta.removed_paths.is_empty()
+            && self
+                .linux_rumble
+                .as_ref()
+                .is_some_and(|r| delta.removed_paths.iter().any(|p| p == r.device_path()))
+            && let Some(mut old) = self.linux_rumble.take()
+        {
+            old.stop();
+        }
+        for name in &delta.added_names {
+            if !is_dedicated_shifter_name(name) {
+                self.try_reprobe_constant_force(Some(name));
             }
         }
-        self.joy_eval.reset();
+        if !delta.removed_names.is_empty() || !delta.added_names.is_empty() {
+            let live = self.linux_evdev.live_devices();
+            self.active_pad_name = select_primary_device(
+                live.iter()
+                    .enumerate()
+                    .map(|(idx, d)| (idx, d.key.name.as_str())),
+            )
+            .map(|(_, name)| name.to_string());
+            if self.active_pad_name.is_none() {
+                self.pad_steer_state = 0.0;
+            }
+        }
+        delta.pressed_buttons
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn drain_events_inner(&mut self) -> Vec<(GamepadId, Button, u32)> {
+        for (k, v) in self.deferred_raw_axes.drain() {
+            self.raw_axes.insert(k, v);
+        }
+        let mut connected_name: Option<String> = None;
+        let mut disconnected_names: Vec<String> = Vec::new();
+        let mut newly_seen_axes: HashSet<(GamepadId, u32)> = HashSet::new();
+        let mut pressed_ev: Vec<(GamepadId, Button, u32)> = Vec::new();
+        if let Some(gilrs) = self.gilrs.as_mut() {
+            while let Some(ev) = next_gilrs_event_filtered(gilrs) {
+                match ev.event {
+                    EventType::Connected => {
+                        let gp = gilrs.gamepad(ev.id);
+                        let name = gp.name().to_string();
+                        eprintln!("Controller connected: {name}");
+                        if !is_dedicated_shifter_name(&name) {
+                            connected_name = Some(name.clone());
+                            if self.primary_pad_id.is_none() {
+                                self.primary_pad_id = Some(ev.id);
+                                self.active_pad_name = Some(name);
+                            }
+                        }
+                    }
+                    EventType::Disconnected => {
+                        self.raw_axes.retain(|&(gid, _), _| gid != ev.id);
+                        self.deferred_raw_axes.retain(|&(gid, _), _| gid != ev.id);
+                        self.raw_buttons.retain(|&(gid, _), _| gid != ev.id);
+                        let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
+                        if is_dedicated_shifter_name(&disconnected_name) {
+                            self.hshifter.reset();
+                        } else {
+                            disconnected_names.push(disconnected_name);
+                        }
+                        if self.primary_pad_id == Some(ev.id) {
+                            self.pad_steer_state = 0.0;
+                            self.primary_pad_id = None;
+                        }
+                        if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
+                            && let Some(mut old) = self.ff_state.take()
+                        {
+                            old.stop_motors();
+                        }
+                        let next_primary = select_primary_device(
+                            gilrs
+                                .gamepads()
+                                .filter(|(_, gp)| gp.is_connected())
+                                .map(|(id, gp)| (id, gp.name().to_string())),
+                        );
+                        self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
+                        self.active_pad_name = next_primary.map(|(_, name)| name);
+                        if self.primary_pad_id.is_none() {
+                            self.pad_steer_state = 0.0;
+                        }
+                    }
+                    EventType::AxisChanged(_, val, code) => {
+                        if val.is_finite() {
+                            let key = (ev.id, code.into_u32());
+                            match self.raw_axes.entry(key) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(val);
+                                    newly_seen_axes.insert(key);
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                    if newly_seen_axes.contains(&key) {
+                                        // Preserve the very first sample for Frame-0 capture baseline
+                                        // and defer later burst samples to next frame (`AX5-6`).
+                                        self.deferred_raw_axes.insert(key, val);
+                                    } else {
+                                        e.insert(val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    EventType::ButtonPressed(btn, code) => {
+                        let raw_code = code.into_u32();
+                        self.raw_buttons.insert((ev.id, raw_code), (true, 1.0));
+                        pressed_ev.push((ev.id, btn, raw_code));
+                    }
+                    EventType::ButtonReleased(_, code) => {
+                        self.raw_buttons
+                            .insert((ev.id, code.into_u32()), (false, 0.0));
+                    }
+                    EventType::ButtonChanged(_, val, code) => {
+                        let v = if val.is_finite() { val } else { 0.0 };
+                        self.raw_buttons
+                            .insert((ev.id, code.into_u32()), (v > 0.5, v));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for name in &disconnected_names {
+            self.maybe_disconnect_constant_force(name);
+        }
+        if let Some(name) = connected_name {
+            self.try_reprobe_constant_force(Some(&name));
+        }
+        pressed_ev
+    }
+
+    /// Evaluates configured `JoyToKey` bindings (`RBRControls.dll!0x100169d2..0x10016a14`,
+    /// `A6-O2-3`) during non-driving states (`in_menu == true` enables `JoyContext::All` and
+    /// `JoyContext::Menu`, gating out `JoyContext::Driving`) without resetting `joy_eval`
+    /// edge/repeat timers across frames.
+    pub fn poll_joy_to_key(&mut self, in_menu: bool, dt: f32) -> PadActions {
+        if !self.window_focused {
+            self.drain_events();
+            return PadActions::default();
+        }
+        let pressed_ev = self.drain_events_inner();
+        if self.sim_rig.joy_to_key.is_empty() {
+            return PadActions::default();
+        }
+        let dt_clamped = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        #[cfg(target_os = "linux")]
+        let live_devices: Vec<LiveHidDevice> = self.linux_evdev.live_devices();
+        #[cfg(target_os = "linux")]
+        let joy_latched_presses = &pressed_ev;
+
+        #[cfg(not(target_os = "linux"))]
+        let live_pairs: Vec<(GamepadId, LiveHidDevice)> = if let Some(gilrs) = self.gilrs.as_ref() {
+            snapshot_connected_gilrs_devices(
+                gilrs,
+                &self.raw_axes,
+                &self.deferred_raw_axes,
+                &self.raw_buttons,
+            )
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let live_devices: Vec<LiveHidDevice> =
+            live_pairs.iter().map(|(_, d)| d.clone()).collect();
+        #[cfg(not(target_os = "linux"))]
+        let joy_latched_presses_owned: Vec<(usize, Option<MappedButton>, u32)> = pressed_ev
+            .iter()
+            .filter_map(|&(ev_id, btn, raw_code)| {
+                live_pairs
+                    .iter()
+                    .position(|(id, _)| *id == ev_id)
+                    .map(|dev_idx| (dev_idx, map_gilrs_button(btn), raw_code))
+            })
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        let joy_latched_presses = &joy_latched_presses_owned;
+
+        let mut actions = PadActions::default();
+        let _ = self.joy_eval.update_with_latched_presses(
+            &self.sim_rig.joy_to_key,
+            &live_devices,
+            joy_latched_presses,
+            in_menu,
+            dt_clamped,
+            &mut actions,
+        );
+        actions
     }
 
     /// Non-driving HID monitor poll used while `[5] CONTROLS` is open: updates cached raw axes &

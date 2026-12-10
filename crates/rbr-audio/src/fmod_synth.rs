@@ -2034,6 +2034,173 @@ impl EventModulatorRuntime {
     }
 }
 
+/// Parameter slot selector for per-event FMOD `PRMB` `seekSpeed` / `seekSpeedDescending` slewing
+/// (`fmodstudio.dll!0x180014e74`, `A3-O2-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlewParamSlot {
+    Rpms,
+    Throttle,
+    Brake,
+    Fluctuation,
+    Boost,
+    WheelSpeedKmh,
+    CarSpeedKmh,
+    Gear,
+    DistanceM,
+    ConeAngleDeg,
+    State,
+    Exhaustpop,
+    Valve,
+    Startup,
+    Battery,
+    SuspensionDamage,
+}
+
+impl SlewParamSlot {
+    fn from_name_lower(name: &str) -> Option<Self> {
+        match name {
+            "rpms" | "rpm" => Some(Self::Rpms),
+            "throttle" => Some(Self::Throttle),
+            "brake" => Some(Self::Brake),
+            "fluctuation" => Some(Self::Fluctuation),
+            "boost" => Some(Self::Boost),
+            "wheel_speed" => Some(Self::WheelSpeedKmh),
+            "car_speed" | "speed" => Some(Self::CarSpeedKmh),
+            "gear" => Some(Self::Gear),
+            "distance" => Some(Self::DistanceM),
+            "event cone angle" => Some(Self::ConeAngleDeg),
+            "state" => Some(Self::State),
+            "exhaustpop" => Some(Self::Exhaustpop),
+            "valve" => Some(Self::Valve),
+            "startup" => Some(Self::Startup),
+            "battery" => Some(Self::Battery),
+            "suspension_damage" => Some(Self::SuspensionDamage),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn get(self, p: &FmodEvalParams) -> f32 {
+        match self {
+            Self::Rpms => p.rpms,
+            Self::Throttle => p.throttle,
+            Self::Brake => p.brake,
+            Self::Fluctuation => p.fluctuation,
+            Self::Boost => p.boost,
+            Self::WheelSpeedKmh => p.wheel_speed_kmh,
+            Self::CarSpeedKmh => p.car_speed_kmh,
+            Self::Gear => p.gear,
+            Self::DistanceM => p.distance_m,
+            Self::ConeAngleDeg => p.cone_angle_deg,
+            Self::State => p.state,
+            Self::Exhaustpop => p.exhaustpop,
+            Self::Valve => p.valve,
+            Self::Startup => p.startup,
+            Self::Battery => p.battery,
+            Self::SuspensionDamage => p.suspension_damage,
+        }
+    }
+
+    #[inline]
+    fn set(self, p: &mut FmodEvalParams, v: f32) {
+        match self {
+            Self::Rpms => p.rpms = v,
+            Self::Throttle => p.throttle = v,
+            Self::Brake => p.brake = v,
+            Self::Fluctuation => p.fluctuation = v,
+            Self::Boost => p.boost = v,
+            Self::WheelSpeedKmh => p.wheel_speed_kmh = v,
+            Self::CarSpeedKmh => p.car_speed_kmh = v,
+            Self::Gear => p.gear = v,
+            Self::DistanceM => p.distance_m = v,
+            Self::ConeAngleDeg => p.cone_angle_deg = v,
+            Self::State => p.state = v,
+            Self::Exhaustpop => p.exhaustpop = v,
+            Self::Valve => p.valve = v,
+            Self::Startup => p.startup = v,
+            Self::Battery => p.battery = v,
+            Self::SuspensionDamage => p.suspension_damage = v,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EventParamSlewSlot {
+    slot: SlewParamSlot,
+    seek_up: f32,
+    seek_down: f32,
+    current: f32,
+    initialized: bool,
+}
+
+/// Zero-RT-allocation linear parameter slewer matching FMOD Studio `PRMB` `seekSpeed` and
+/// `seekSpeedDescending` (`fmodstudio.dll!0x180014e74`, `0.0` = instant jump).
+#[derive(Debug, Clone, Default)]
+struct EventParamSlewer {
+    slots: Vec<EventParamSlewSlot>,
+}
+
+impl EventParamSlewer {
+    fn from_event_seek_speeds(speeds: &[(String, f32, f32)]) -> Self {
+        let mut slots = Vec::new();
+        for (name, up, down) in speeds {
+            let seek_up = sanitize_f32(*up, 0.0).max(0.0);
+            let seek_down = sanitize_f32(*down, 0.0).max(0.0);
+            if seek_up <= 0.0 && seek_down <= 0.0 {
+                continue;
+            }
+            if let Some(slot) = SlewParamSlot::from_name_lower(&name.to_ascii_lowercase())
+                && !slots.iter().any(|s: &EventParamSlewSlot| s.slot == slot)
+            {
+                slots.push(EventParamSlewSlot {
+                    slot,
+                    seek_up,
+                    seek_down,
+                    current: 0.0,
+                    initialized: false,
+                });
+            }
+        }
+        Self { slots }
+    }
+
+    fn reset(&mut self) {
+        for s in &mut self.slots {
+            s.current = 0.0;
+            s.initialized = false;
+        }
+    }
+
+    #[inline]
+    fn slew(&mut self, mut p: FmodEvalParams, dt: f32) -> FmodEvalParams {
+        if self.slots.is_empty() {
+            return p;
+        }
+        let step_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        for s in &mut self.slots {
+            let target = sanitize_f32(s.slot.get(&p), s.current);
+            if !s.initialized || step_dt <= 0.0 {
+                s.current = target;
+                s.initialized = true;
+            } else if target > s.current {
+                if s.seek_up > 0.0 {
+                    s.current = (s.current + s.seek_up * step_dt).min(target);
+                } else {
+                    s.current = target;
+                }
+            } else if target < s.current {
+                if s.seek_down > 0.0 {
+                    s.current = (s.current - s.seek_down * step_dt).max(target);
+                } else {
+                    s.current = target;
+                }
+            }
+            s.slot.set(&mut p, s.current);
+        }
+        p
+    }
+}
+
 /// Evaluable continuous FMOD Studio event (e.g. `event:/engine_int`, `event:/wheel`, `event:/ignition`).
 #[derive(Debug, Clone)]
 pub struct FmodContinuousEvent {
@@ -2045,6 +2212,7 @@ pub struct FmodContinuousEvent {
     master_pre_dsp: StereoBusDspChain,
     master_post_dsp: StereoBusDspChain,
     modulators: EventModulatorRuntime,
+    param_slewer: EventParamSlewer,
     // Pre-allocated RT bus accumulators (zero per-sample allocations)
     track_acc: Vec<[f32; 2]>,
     return_acc: Vec<[f32; 2]>,
@@ -2125,6 +2293,7 @@ impl FmodContinuousEvent {
         let track_acc = vec![[0.0; 2]; tracks.len()];
         let return_acc = vec![[0.0; 2]; returns.len()];
         let modulators = EventModulatorRuntime::from_bindings(mod_bindings, extra_curves);
+        let param_slewer = EventParamSlewer::from_event_seek_speeds(&ev.param_seek_speeds);
 
         Some(Self {
             fluctuation_length_s: sanitize_f32(ev.fluctuation_length_s, 0.0).max(0.0),
@@ -2135,6 +2304,7 @@ impl FmodContinuousEvent {
             master_pre_dsp,
             master_post_dsp,
             modulators,
+            param_slewer,
             track_acc,
             return_acc,
         })
@@ -2166,6 +2336,7 @@ impl FmodContinuousEvent {
         self.master_pre_dsp.reset();
         self.master_post_dsp.reset();
         self.modulators.reset();
+        self.param_slewer.reset();
         self.track_acc.fill([0.0; 2]);
         self.return_acc.fill([0.0; 2]);
     }
@@ -2191,8 +2362,15 @@ impl FmodContinuousEvent {
         bus_stages + self.master_pre_dsp.stage_count() + self.master_post_dsp.stage_count()
     }
 
-    pub fn update_targets(&mut self, mut p: FmodEvalParams) {
+    pub fn update_targets(&mut self, p: FmodEvalParams) {
+        self.update_targets_with_dt(p, 0.0);
+    }
+
+    /// Updates continuous event voice/bus/DSP targets with per-event `PRMB` linear parameter
+    /// slewing over elapsed control-block `dt` seconds (`dt <= 0.0` snaps immediately).
+    pub fn update_targets_with_dt(&mut self, mut p: FmodEvalParams, dt: f32) {
         p.fluctuation = self.fluctuation;
+        let p = self.param_slewer.slew(p, dt);
         self.modulators.update_params(&p);
         for layer in &mut self.layers {
             layer.update_targets(&p, &mut self.modulators);
@@ -3795,6 +3973,7 @@ pub struct FmodDiscreteRuntime {
     master_pre_dsp: StereoBusDspChain,
     master_post_dsp: StereoBusDspChain,
     modulators: EventModulatorRuntime,
+    param_slewer: EventParamSlewer,
     track_acc: Vec<[f32; 2]>,
     return_acc: Vec<[f32; 2]>,
     /// Pre-allocated per-bus conservative ringout windows (samples) derived strictly from authored
@@ -3993,6 +4172,7 @@ impl FmodDiscreteRuntime {
             master_pre_dsp,
             master_post_dsp,
             modulators: EventModulatorRuntime::from_bindings(mod_bindings, extra_curves),
+            param_slewer: EventParamSlewer::from_event_seek_speeds(&ev.param_seek_speeds),
             track_acc,
             return_acc,
             track_ringout_samples,
@@ -4199,6 +4379,7 @@ impl FmodDiscreteRuntime {
         self.master_pre_dsp.reset();
         self.master_post_dsp.reset();
         self.modulators.reset();
+        self.param_slewer.reset();
         self.track_acc.fill([0.0; 2]);
         self.return_acc.fill([0.0; 2]);
     }
@@ -4234,6 +4415,7 @@ impl FmodDiscreteRuntime {
         self.any_tail_remaining = 0;
         self.tail_active = false;
         self.quiet_samples = 0;
+        self.param_slewer.reset();
         self.reset_dsp_only();
         self.refresh_bus_ringout_windows();
     }
@@ -4242,9 +4424,15 @@ impl FmodDiscreteRuntime {
     /// `event cone angle`, etc.) while an active discrete voice or its DSP tail is playing,
     /// preserving each voice's trigger-time discrete controls (`exhaustpop`/`valve`/`gear`/`state`).
     pub fn update_listener_bus_gains(&mut self, live: &FmodEvalParams) {
+        self.update_listener_bus_gains_with_dt(live, 0.0);
+    }
+
+    pub fn update_listener_bus_gains_with_dt(&mut self, live: &FmodEvalParams, dt: f32) {
         if !self.is_active() {
             return;
         }
+        let slewed_live = self.param_slewer.slew(*live, dt);
+        let live = &slewed_live;
         let mut newest_promoted: Option<(u64, FmodEvalParams)> = None;
         let mut newest_audible: Option<(u64, FmodEvalParams)> = None;
         let mut owner_voice_audible = false;
@@ -5562,7 +5750,11 @@ impl FmodBankSynth {
         self.last_eval.rpms = sanitize_f32(params.engine_rpm, 0.0).clamp(0.0, 20_000.0);
         self.last_eval.throttle = sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0);
         self.last_eval.brake = sanitize_f32(params.brake, 0.0).clamp(0.0, 1.0);
-        self.last_eval.boost = sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0);
+        self.last_eval.boost = if params.has_fmod_boost {
+            sanitize_f32(params.fmod_boost_norm, 0.0).clamp(0.0, 1.0)
+        } else {
+            sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0)
+        };
         self.last_eval.car_speed_kmh =
             (sanitize_f32(params.speed_mps, 0.0) * 3.6).clamp(0.0, 500.0);
         self.last_eval.distance_m = sanitize_f32(params.camera_distance_m, 4.5).clamp(0.0, 1500.0);
@@ -5868,12 +6060,17 @@ impl FmodBankSynth {
                 sanitize_f32(params.wheel_speed_kmh, 0.0).clamp(0.0, 350.0)
             };
 
+            let fmod_boost = if params.has_fmod_boost {
+                sanitize_f32(params.fmod_boost_norm, 0.0).clamp(0.0, 1.0)
+            } else {
+                sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0)
+            };
             let mut eval = FmodEvalParams {
                 rpms: sanitize_f32(params.engine_rpm, 0.0).clamp(0.0, 20_000.0),
                 throttle: sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0),
                 brake: sanitize_f32(params.brake, 0.0).clamp(0.0, 1.0),
                 fluctuation: 0.0,
-                boost: sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0),
+                boost: fmod_boost,
                 wheel_speed_kmh: trans_wheel_kmh,
                 car_speed_kmh: (sanitize_f32(params.speed_mps, 0.0) * 3.6).clamp(0.0, 500.0),
                 gear: (self.last_gear_idx - 1) as f32,
@@ -5894,28 +6091,33 @@ impl FmodBankSynth {
             }
 
             if let Some(ev) = &mut self.engine_int {
-                ev.update_targets(eval);
+                ev.update_targets_with_dt(eval, block_dt);
             }
             if let Some(ev) = &mut self.engine_ext {
-                ev.update_targets(eval);
+                ev.update_targets_with_dt(eval, block_dt);
             }
             if let Some(ev) = &mut self.turbo {
-                ev.update_targets(eval);
+                ev.update_targets_with_dt(eval, block_dt);
             }
             if let Some(ev) = &mut self.transmission {
-                ev.update_targets(eval);
+                ev.update_targets_with_dt(eval, block_dt);
             }
             if let Some(ev) = &mut self.wind {
-                ev.update_targets(eval);
+                // `NgpFmodDaemon.exe!0x140009530..0x1400095a0` (`A3-O2-1`): `event:/wind` is
+                // non-3D/head-relative (`distance = 0.0`), so external/TV cameras do not roll off
+                // wind through its `BEFB 27` `FMOD Pan` DSP.
+                let mut wind_eval = eval;
+                wind_eval.distance_m = 0.0;
+                ev.update_targets_with_dt(wind_eval, block_dt);
             }
             if let Some(ev) = &mut self.ignition {
-                ev.update_targets(eval);
+                ev.update_targets_with_dt(eval, block_dt);
             }
             for (wi, w_ev) in self.wheels.iter_mut().enumerate() {
                 if let Some(ev) = w_ev {
                     let mut weval = eval;
                     weval.wheel_speed_kmh = wheel_speeds[wi];
-                    ev.update_targets(weval);
+                    ev.update_targets_with_dt(weval, block_dt);
                 }
             }
             for drt in [
@@ -5929,7 +6131,7 @@ impl FmodBankSynth {
             .into_iter()
             .flatten()
             {
-                drt.update_listener_bus_gains(&eval);
+                drt.update_listener_bus_gains_with_dt(&eval, block_dt);
             }
         }
         self.control_countdown -= 1;
@@ -6361,6 +6563,7 @@ mod unsorted_lookup_tests {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: vec![master_conv],
+            param_seek_speeds: Vec::new(),
         };
 
         // Run at 192 kHz so pre-delay (40 ms = 7680 samples) + UPOLS block latency exceeds old 4096 floor!
@@ -6463,6 +6666,7 @@ mod unsorted_lookup_tests {
                 return_buses: Vec::new(),
                 master_pre_effects: Vec::new(),
                 master_post_effects: Vec::new(),
+                param_seek_speeds: Vec::new(),
             };
             FmodDiscreteRuntime::from_graph(&graph, &pool, sr).expect("runtime")
         };
@@ -6601,6 +6805,7 @@ mod unsorted_lookup_tests {
             bus_effects: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
         };
 
         let lfo_binding = FmodEventModulatorBinding {
@@ -7268,6 +7473,177 @@ mod unsorted_lookup_tests {
             cont_fin.modulators.ahdsrs[0].elapsed_s == 0.0,
             "A3-R2-3: zero-sample gate close/re-entry must reset layer AHDSR elapsed_s to 0.0 (got {})",
             cont_fin.modulators.ahdsrs[0].elapsed_s
+        );
+    }
+
+    #[test]
+    fn outer_r2_a3_wind_2d_fmod_boost_and_prmb_slew() {
+        use rbr_formats::fmod_studio::{
+            FmodBoundCurve, FmodBusEffect, FmodCurve, FmodCurvePoint, FmodDspEffectKind,
+            FmodEventGraph, FmodGuid, FmodLayerInstrument, FmodSampleRef,
+        };
+        let mut pool = HashMap::new();
+        pool.insert(
+            (0, 0),
+            Arc::new(FmodPcmLoop {
+                sample_rate: 48_000.0,
+                samples: vec![0.5; 256],
+                stereo: None,
+                loop_start: 0.0,
+                loop_end: 256.0,
+                fade_len: 0.0,
+                has_explicit_loop_points: true,
+            }),
+        );
+        let mk_inst = |vol_curves: Vec<FmodBoundCurve>| FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "tone".into(),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: Vec::new(),
+            looping: true,
+            loop_count: -1,
+            probability_pct: 100.0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: vol_curves,
+            gain_paths: Vec::new(),
+            pitch_semitone_curves: Vec::new(),
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            output_bus: FmodGuid::default(),
+            has_authored_routing: false,
+        };
+
+        // 1. `A3-O2-1`: `event:/wind` stays at `distance_m = 0.0` even when listener is 500 m away.
+        let wind_graph = FmodEventGraph {
+            guid: FmodGuid([11; 16]),
+            path: "event:/wind".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![mk_inst(Vec::new())],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: vec![FmodBusEffect {
+                guid: FmodGuid([12; 16]),
+                dsp_type: 27,
+                bypassed: false,
+                kind: FmodDspEffectKind::Pan {
+                    rolloff: 1,
+                    min_distance: 1.0,
+                    max_distance: 20.0,
+                    extent_mode: 2,
+                    sound_size: 0.0,
+                    min_extent: 0.0,
+                    pan_blend: 1.0,
+                },
+                param_curves: Vec::new(),
+            }],
+            param_seek_speeds: Vec::new(),
+        };
+        let wind_ev = FmodContinuousEvent::from_graph(&wind_graph, &pool, 48_000.0).unwrap();
+        let mut synth_wind_far = FmodBankSynth::from_engine_event("test".into(), wind_ev.clone());
+        synth_wind_far.engine_int = None;
+        synth_wind_far.wind = Some(wind_ev.clone());
+        let mut synth_wind_near = synth_wind_far.clone();
+        let mut synth_ext_far = FmodBankSynth::from_engine_event("test".into(), wind_ev.clone());
+        synth_ext_far.engine_int = None;
+        synth_ext_far.engine_ext = Some(wind_ev);
+        let p_far = AudioVehicleParams {
+            engine_running: true,
+            interior_view: false,
+            camera_distance_m: 500.0,
+            has_fmod_boost: true,
+            fmod_boost_norm: 0.3333,
+            boost_norm: 0.0,
+            ..Default::default()
+        };
+        let p_near = AudioVehicleParams {
+            camera_distance_m: 0.0,
+            ..p_far
+        };
+        let mut peak_wind_far = 0.0f32;
+        let mut peak_wind_near = 0.0f32;
+        let mut peak_ext_far = 0.0f32;
+        for _ in 0..256 {
+            let (lf, rf) = synth_wind_far.next_stereo_sample(&p_far, 48_000.0, 1.0);
+            let (ln, rn) = synth_wind_near.next_stereo_sample(&p_near, 48_000.0, 1.0);
+            let (le, re) = synth_ext_far.next_stereo_sample(&p_far, 48_000.0, 1.0);
+            peak_wind_far = peak_wind_far.max(lf.abs().max(rf.abs()));
+            peak_wind_near = peak_wind_near.max(ln.abs().max(rn.abs()));
+            peak_ext_far = peak_ext_far.max(le.abs().max(re.abs()));
+        }
+        assert!(
+            peak_wind_far > 0.1 && (peak_wind_far - peak_wind_near).abs() < 1e-4,
+            "A3-O2-1: event:/wind must stay pinned at distance_m=0.0 (far={peak_wind_far}, near={peak_wind_near})"
+        );
+        assert!(
+            peak_ext_far < 1e-4,
+            "A3-O2-1: 3D event:/engine_ext with identical BEFB 27 Linear Pan (max=20m) must mute at 500 m (got {peak_ext_far})"
+        );
+        // 2. `A3-O2-2`: `has_fmod_boost` routes absolute intake pressure norm (~0.333 at idle) to FMOD `boost`.
+        assert!(
+            (synth_wind_far.last_eval.boost - 0.3333).abs() < 1e-4,
+            "A3-O2-2: FMOD boost must honor fmod_boost_norm (~0.333 idle), got {}",
+            synth_wind_far.last_eval.boost
+        );
+
+        // 3. `A3-O2-3`: Asymmetric `PRMB` seekSpeed (up=2.0/s, down=0.0 instant) vs symmetric (2.0/s both ways).
+        let th_curve = FmodBoundCurve {
+            param_name: "throttle".into(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: -60.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 0.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let mk_slew_ev = |down: f32| {
+            let g = FmodEventGraph {
+                guid: FmodGuid([13; 16]),
+                path: "event:/engine_int".into(),
+                fluctuation_length_s: 0.0,
+                instruments: vec![mk_inst(vec![th_curve.clone()])],
+                bus_effects: Vec::new(),
+                track_buses: Vec::new(),
+                return_buses: Vec::new(),
+                master_pre_effects: Vec::new(),
+                master_post_effects: Vec::new(),
+                param_seek_speeds: vec![("throttle".into(), 2.0, down)],
+            };
+            FmodContinuousEvent::from_graph(&g, &pool, 48_000.0).unwrap()
+        };
+        let mut asym = mk_slew_ev(0.0);
+        let mut sym = mk_slew_ev(2.0);
+        let p0 = FmodEvalParams { throttle: 0.0, ..Default::default() };
+        let p1 = FmodEvalParams { throttle: 1.0, ..Default::default() };
+        asym.update_targets_with_dt(p0, 0.01);
+        sym.update_targets_with_dt(p0, 0.01);
+        // Ramp up 0.1 s at 2.0/s -> throttle reaches 0.2 (not 1.0).
+        asym.update_targets_with_dt(p1, 0.1);
+        assert!((asym.param_slewer.slots[0].current - 0.2).abs() < 1e-4);
+        // Jump to 1.0 over 0.5 s, then lift off to 0.0 over 0.05 s:
+        asym.update_targets_with_dt(p1, 0.5);
+        sym.update_targets_with_dt(p1, 0.6);
+        asym.update_targets_with_dt(p0, 0.05);
+        sym.update_targets_with_dt(p0, 0.05);
+        assert!(
+            asym.param_slewer.slots[0].current.abs() < 1e-5,
+            "A3-O2-3: seek_down==0.0 must snap instantaneously to 0.0 on lift-off (got {})",
+            asym.param_slewer.slots[0].current
+        );
+        assert!(
+            (sym.param_slewer.slots[0].current - 0.9).abs() < 1e-4,
+            "A3-O2-3: symmetric seek_down=2.0/s must slew to 0.9 after 0.05 s (got {})",
+            sym.param_slewer.slots[0].current
         );
     }
 }

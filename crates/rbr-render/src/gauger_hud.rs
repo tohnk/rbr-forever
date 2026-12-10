@@ -602,9 +602,11 @@ pub(crate) fn emit_gauger_hud(
                         };
                         (f, s_txt)
                     }
+                    // Retail `GaugerPlugin.dll!0x1000454e` (`A5-O2-3`): all 6 percentage channels
+                    // share `"%3d%s "` (`0x1006d454`) trailing space.
                     GaugerChannel::LockSlip => (
                         (lock_slip_pct / 100.0).clamp(0.0, 1.0),
-                        format!("{:>3} %", round_half_up_i32(lock_slip_pct)),
+                        format!("{:>3} % ", round_half_up_i32(lock_slip_pct)),
                     ),
                     GaugerChannel::BoostPressure => {
                         let denom = (cfg.max_boost_pressure - cfg.min_boost_pressure).max(1.0);
@@ -628,19 +630,19 @@ pub(crate) fn emit_gauger_hud(
                     }
                     GaugerChannel::Throttle => {
                         let v = input.throttle.clamp(0.0, 1.0);
-                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} % ", round_half_up_i32(v * 100.0)))
                     }
                     GaugerChannel::Brake => {
                         let v = input.brake.clamp(0.0, 1.0);
-                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} % ", round_half_up_i32(v * 100.0)))
                     }
                     GaugerChannel::HandBrake => {
                         let v = input.handbrake.clamp(0.0, 1.0);
-                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} % ", round_half_up_i32(v * 100.0)))
                     }
                     GaugerChannel::Clutch => {
                         let v = input.clutch.clamp(0.0, 1.0);
-                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} % ", round_half_up_i32(v * 100.0)))
                     }
                     _ => (0.0, String::new()),
                 };
@@ -977,10 +979,18 @@ mod tests {
                 .filter(|&px| px >= num_left)
                 .fold(f32::NEG_INFINITY, f32::max)
         };
-        let shift_px = max_fg_right(&tv) - max_fg_right(&sv);
+        let shift_px = (max_fg_right(&tv) - max_fg_right(&sv)).abs();
         assert!(
-            (shift_px - cell_w).abs() < 0.5,
-            "A5-R1-4: Steering digits '\"%3d%s \"' must shift left by exactly 1 monospace cell ({cell_w:.2}px) vs Throttle '\"%3d%s\"', got shift={shift_px:.2}px"
+            shift_px < 0.5 && cell_w > 1.0,
+            "A5-O2-3: Steering and Throttle share retail '\"%3d%s \"' format and must right-align (<0.5px), got diff={shift_px:.2}px"
+        );
+        // Also verify digits stay 1 monospace cell left of right edge (trailing space preserved).
+        let num_right_edge = num_left + cfg_steer.indicator_offset * cfg_steer.gauger_scale.clamp(0.1, 4.0);
+        assert!(
+            max_fg_right(&tv) <= num_right_edge - cell_w * 0.5,
+            "A5-O2-3: trailing space must keep '%' shifted left of right edge ({:.2} vs {:.2}, cell={cell_w:.2})",
+            max_fg_right(&tv),
+            num_right_edge
         );
     }
 }

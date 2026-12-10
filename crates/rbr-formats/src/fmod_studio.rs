@@ -38,15 +38,22 @@ impl FmodGuid {
     }
 }
 
-/// FMOD Studio parameter metadata (`PRMB`).
+/// FMOD Studio parameter metadata (`PRMB`, `fmodstudio.dll!0x1800aaf2b..0x1800ab387`).
 #[derive(Debug, Clone)]
 pub struct FmodParameterDef {
     pub guid: FmodGuid,
     pub name: String,
+    /// `PRMB` `@16` parameter flags (`bit 2 = 0x4` enables asymmetric `seek_speed_descending`).
+    pub flags: u32,
+    /// `PRMB` `@20` parameter type (`0` = User, `1` = Distance, `2` = Direction, `7` = EventConeAngle).
     pub param_type: u32,
     pub min: f32,
     pub max: f32,
     pub default_value: f32,
+    /// Ascending linear slew rate (units/s; `0.0` = instant jump per `fmodstudio.dll!0x180014e88`).
+    pub seek_speed: f32,
+    /// Descending linear slew rate (units/s; equals `seek_speed` unless `flags & 4 != 0`).
+    pub seek_speed_descending: f32,
 }
 
 /// Single control point on an FMOD Studio automation curve (`CURV`).
@@ -953,7 +960,18 @@ pub enum FmodDspEffectKind {
         gain_db: [f32; 8],
         output_ch: [i32; 2],
     },
-    /// Spatial panner (`27`), send (`30`), or other unhandled routing DSP type.
+    /// `FMOD_DSP_TYPE_PAN` (27): 3D spatial panner rolloff & stereo extent spread
+    /// (`fmod.dll!0x1801b3ca0`, `0x1800f6300`, `0x1800e89c0`, `A3-O2-1`).
+    Pan {
+        rolloff: i32,
+        min_distance: f32,
+        max_distance: f32,
+        extent_mode: i32,
+        sound_size: f32,
+        min_extent: f32,
+        pan_blend: f32,
+    },
+    /// Send (`30`) or other unhandled routing DSP type.
     Other { dsp_type: u32 },
 }
 
@@ -988,6 +1006,9 @@ pub struct FmodEventGraph {
     pub master_pre_effects: Vec<FmodBusEffect>,
     /// Event master (`MBUS`) post-fader + ancestor `IBUS` DSP effects.
     pub master_post_effects: Vec<FmodBusEffect>,
+    /// Event-owned parameter slew speeds `(param_name_lower, seek_speed_up, seek_speed_down)`
+    /// resolved from this event's `PMLO` -> `PRMB` descriptors (`fmodstudio.dll!0x18003bd74`, `A3-O2-3`).
+    pub param_seek_speeds: Vec<(String, f32, f32)>,
 }
 
 /// One parsed FMOD Studio modulator (`LIST[MODS]` -> `LIST[MODU]` -> `MODB`, `fmodstudio.dll!0x1800b2340`).
@@ -1210,10 +1231,15 @@ impl FmodStudioProject {
                             }
                         }
 
+                        let (seek_speed, seek_speed_descending) = param_map
+                            .get(&param_g)
+                            .map_or((0.0, 0.0), |p| (p.seek_speed, p.seek_speed_descending));
                         pmlos.insert(
                             pg,
                             RawPmlo {
                                 param_name,
+                                seek_speed,
+                                seek_speed_descending,
                                 triggers,
                             },
                         );
@@ -2254,7 +2280,10 @@ fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
         return None;
     }
     let guid = FmodGuid::from_slice(&b[0..16])?;
-    let param_type = u32::from_le_bytes(b[16..20].try_into().ok()?);
+    // Exact `fmodstudio.dll!0x1800aaf2b..0x1800ab387` & `0x18003bd74` (`A3-O2-3`):
+    // `@16` = flags (`bit 2 = 0x4` enables asymmetric `seekSpeedDescending`), `@20` = param_type.
+    let flags = u32::from_le_bytes(b[16..20].try_into().ok()?);
+    let param_type = u32::from_le_bytes(b[20..24].try_into().ok()?);
     let name_len = usize::from(u16::from_le_bytes(b[24..26].try_into().ok()?));
     let tail_off = 26 + name_len;
     if tail_off + 12 > b.len() {
@@ -2264,13 +2293,28 @@ fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
     let min = f32::from_le_bytes(b[tail_off..tail_off + 4].try_into().ok()?);
     let max = f32::from_le_bytes(b[tail_off + 4..tail_off + 8].try_into().ok()?);
     let default_value = f32::from_le_bytes(b[tail_off + 8..tail_off + 12].try_into().ok()?);
+    let seek_speed = if tail_off + 20 <= b.len() {
+        let v = f32::from_le_bytes(b[tail_off + 16..tail_off + 20].try_into().ok()?);
+        if v.is_finite() && v > 0.0 { v } else { 0.0 }
+    } else {
+        0.0
+    };
+    let seek_speed_descending = if (flags & 4) != 0 && tail_off + 24 <= b.len() {
+        let v = f32::from_le_bytes(b[tail_off + 20..tail_off + 24].try_into().ok()?);
+        if v.is_finite() && v > 0.0 { v } else { 0.0 }
+    } else {
+        seek_speed
+    };
     Some(FmodParameterDef {
         guid,
         name,
+        flags,
         param_type,
         min,
         max,
         default_value,
+        seek_speed,
+        seek_speed_descending,
     })
 }
 
@@ -2546,6 +2590,8 @@ fn parse_inst_chunk(
 
 struct RawPmlo {
     param_name: String,
+    seek_speed: f32,
+    seek_speed_descending: f32,
     triggers: Vec<(FmodGuid, f32, f32)>,
 }
 
@@ -2749,6 +2795,7 @@ fn resolve_event(
     let mut inst_order: Vec<FmodGuid> = Vec::new();
     let mut inst_ranges: HashMap<FmodGuid, Vec<(String, f32, f32)>> = HashMap::new();
     let mut seen_pmlos: std::collections::HashSet<FmodGuid> = std::collections::HashSet::new();
+    let mut param_seek_speeds: Vec<(String, f32, f32)> = Vec::new();
     let mut total_gates = 0usize;
     for pi in pmlo_items {
         let Some(pg) = FmodGuid::from_slice(pi) else {
@@ -2760,6 +2807,16 @@ fn resolve_event(
         let Some(pmlo) = pmlos.get(&pg) else {
             continue;
         };
+        if !pmlo.param_name.is_empty()
+            && (pmlo.seek_speed > 0.0 || pmlo.seek_speed_descending > 0.0)
+            && !param_seek_speeds.iter().any(|(n, _, _)| n == &pmlo.param_name)
+        {
+            param_seek_speeds.push((
+                pmlo.param_name.clone(),
+                pmlo.seek_speed,
+                pmlo.seek_speed_descending,
+            ));
+        }
         for &(ig, x0, x1) in &pmlo.triggers {
             if total_gates >= MAX_EVENT_TRIGGER_GATES {
                 break;
@@ -3032,6 +3089,7 @@ fn resolve_event(
             return_buses,
             master_pre_effects,
             master_post_effects,
+            param_seek_speeds,
         },
         ev_modulators,
         ev_extra_curves,
@@ -3306,6 +3364,16 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
                 wet_db_curves,
             }
         }
+        // Exact `fmod.dll!0x1801b3ca0` / `0x1800ea5e0` (`A3-O2-1`): FMOD Pan (`BEFB 27`).
+        27 => FmodDspEffectKind::Pan {
+            rolloff: i(11, 0).clamp(0, 4),
+            min_distance: f(12, 1.0).max(0.0),
+            max_distance: f(13, 20.0).max(0.0),
+            extent_mode: i(14, 0).clamp(0, 2),
+            sound_size: f(15, 0.0).max(0.0),
+            min_extent: f(16, 0.0).clamp(0.0, 360.0),
+            pan_blend: f(17, 1.0).clamp(0.0, 1.0),
+        },
         33 => FmodDspEffectKind::ChannelMix {
             output_grouping: i(0, 0).clamp(0, 6),
             gain_db: std::array::from_fn(|ch| f(1 + ch, 0.0).clamp(-80.0, 10.0)),
@@ -4174,5 +4242,75 @@ mod tests {
             aston_ext_child_rand >= 2,
             "A1-R1-2: Aston_Vantage_RGT event:/engine_ext must preserve child WAIT pid=11 Randomizer modulators inside MUIT (got {aston_ext_child_rand})"
         );
+    }
+
+    #[test]
+    fn outer_r2_a3_befb27_pan_and_prmb_seek_speeds() {
+        let fmod_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/AudioFMOD");
+        if !fmod_dir.is_dir() {
+            return;
+        }
+        let bank = fs::read(fmod_dir.join("Aston_Vantage_RGT.bank")).unwrap();
+        let strings = fs::read(fmod_dir.join("Aston_Vantage_RGT.strings.bank")).unwrap();
+        let proj = FmodStudioProject::parse(&bank, Some(&strings)).unwrap();
+
+        let mut pan_count = 0usize;
+        let mut other_27 = 0usize;
+        for eff in proj.bus_effects.values() {
+            match eff.kind {
+                FmodDspEffectKind::Pan {
+                    rolloff,
+                    min_distance,
+                    max_distance,
+                    pan_blend,
+                    ..
+                } => {
+                    pan_count += 1;
+                    assert!((0..=4).contains(&rolloff), "invalid Pan rolloff {rolloff}");
+                    assert!(min_distance >= 0.0 && max_distance >= min_distance);
+                    assert!((0.0..=1.0).contains(&pan_blend));
+                }
+                FmodDspEffectKind::Other { dsp_type: 27 } => other_27 += 1,
+                _ => {}
+            }
+        }
+        assert!(pan_count > 0, "A3-O2-1: bank must decode BEFB 27 Pan effects");
+        assert_eq!(other_27, 0, "A3-O2-1: no dsp_type 27 may remain in Other");
+
+        // Verify PRMB flags/seekSpeed/seekSpeedDescending decoding across all shipped banks.
+        let mut found_nonzero_seek = false;
+        let mut found_asymmetric = false;
+        for entry in fs::read_dir(&fmod_dir).unwrap().flatten() {
+            let p = entry.path();
+            if !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                n.ends_with(".bank") && !n.ends_with(".strings.bank") && !n.starts_with("Master")
+            }) {
+                continue;
+            }
+            let bytes = fs::read(&p).unwrap();
+            let sp = p.with_file_name(
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace(".bank", ".strings.bank"),
+            );
+            let sbytes = fs::read(&sp).ok();
+            let Ok(pr) = FmodStudioProject::parse(&bytes, sbytes.as_deref()) else {
+                continue;
+            };
+            for ev in pr.events.values() {
+                for (_, up, down) in &ev.param_seek_speeds {
+                    if *up > 0.0 || *down > 0.0 {
+                        found_nonzero_seek = true;
+                        if (*up - *down).abs() > 1e-4 {
+                            found_asymmetric = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found_nonzero_seek, "A3-O2-3: shipped banks must decode nonzero PRMB seekSpeed");
+        assert!(found_asymmetric, "A3-O2-3: shipped banks must decode asymmetric flags&4 seekSpeedDescending");
     }
 }

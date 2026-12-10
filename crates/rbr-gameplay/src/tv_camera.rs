@@ -45,7 +45,9 @@ impl TvCameraFrame {
     pub const fn is_car_cut(&self) -> bool {
         matches!(
             self.mode,
-            DlsTvCameraMode::CutToOnboardMode4 | DlsTvCameraMode::CutToChaseMode1
+            DlsTvCameraMode::CutToOnboardMode4
+                | DlsTvCameraMode::CutToBackseatMode6
+                | DlsTvCameraMode::CutToChaseMode1
         )
     }
 }
@@ -311,7 +313,9 @@ impl TracksideTvCameraController {
                     car_pos_phys
                 }
             }
-            DlsTvCameraMode::CutToOnboardMode4 | DlsTvCameraMode::CutToChaseMode1 => {
+            DlsTvCameraMode::CutToOnboardMode4
+            | DlsTvCameraMode::CutToBackseatMode6
+            | DlsTvCameraMode::CutToChaseMode1 => {
                 // Car-mounted cut sentinel (`-16/-15` onboard Mode 4, `-14` chase Mode 1): viewer
                 // replaces the camera pose directly from the live/replay car mount; supply a sane
                 // car-tracking fallback pose for headless callers.

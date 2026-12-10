@@ -207,6 +207,8 @@ struct AtomicVehicleParams {
     brake: AtomicU32,
     speed_mps: AtomicU32,
     boost_norm: AtomicU32,
+    has_fmod_boost: AtomicBool,
+    fmod_boost_norm: AtomicU32,
     wheel_speed_kmh: AtomicU32,
     /// Generation-tagged gear token `pack_reset_token(gen_num, gear_idx)` so RT callbacks never
     /// observe a stale pre-reset gear across any number of callbacks while a reset is in flight.
@@ -278,6 +280,8 @@ impl AtomicVehicleParams {
             brake: AtomicU32::new(init.brake.to_bits()),
             speed_mps: AtomicU32::new(init.speed_mps.to_bits()),
             boost_norm: AtomicU32::new(init.boost_norm.to_bits()),
+            has_fmod_boost: AtomicBool::new(init.has_fmod_boost),
+            fmod_boost_norm: AtomicU32::new(init.fmod_boost_norm.to_bits()),
             wheel_speed_kmh: AtomicU32::new(init.wheel_speed_kmh.to_bits()),
             gear_token: AtomicU64::new(pack_reset_token(0, init.gear_idx)),
             camera_distance_m: AtomicU32::new(init.camera_distance_m.to_bits()),
@@ -360,6 +364,10 @@ impl AtomicVehicleParams {
             .store(sanitize_f32(p.speed_mps, 0.0).to_bits(), Ordering::Relaxed);
         self.boost_norm
             .store(sanitize_f32(p.boost_norm, 0.0).to_bits(), Ordering::Relaxed);
+        self.has_fmod_boost
+            .store(p.has_fmod_boost, Ordering::Relaxed);
+        self.fmod_boost_norm
+            .store(sanitize_f32(p.fmod_boost_norm, 0.0).to_bits(), Ordering::Relaxed);
         self.wheel_speed_kmh
             .store(sanitize_f32(p.wheel_speed_kmh, 0.0).to_bits(), Ordering::Relaxed);
         self.gear_token
@@ -617,6 +625,8 @@ impl AtomicVehicleParams {
                 brake: f32::from_bits(self.brake.load(Ordering::Relaxed)),
                 speed_mps: f32::from_bits(self.speed_mps.load(Ordering::Relaxed)),
                 boost_norm: f32::from_bits(self.boost_norm.load(Ordering::Relaxed)),
+                has_fmod_boost: self.has_fmod_boost.load(Ordering::Relaxed),
+                fmod_boost_norm: f32::from_bits(self.fmod_boost_norm.load(Ordering::Relaxed)),
                 wheel_speed_kmh: f32::from_bits(self.wheel_speed_kmh.load(Ordering::Relaxed)),
                 gear_idx,
                 camera_distance_m: f32::from_bits(self.camera_distance_m.load(Ordering::Relaxed)),
@@ -2446,6 +2456,15 @@ impl AudioEngine {
         let boost_norm = sanitize_f32(vehicle.turbo_spool, 0.0)
             .max((sanitize_f32(vehicle.boost_bar, 0.0) / 2.2).clamp(0.0, 1.0))
             .clamp(0.0, 1.0);
+        // Retail `NGP.dll!0x100b373a..0x100b377d` & `NgpFmodDaemon.exe!0x14000ab2b` (`A3-O2-2`):
+        // FMOD `event:/turbo` `boost` is absolute intake pressure normalized by `101300 * 3`
+        // (`~0.333` at atmospheric idle on turbo cars, `0.0` on naturally aspirated cars).
+        let fmod_boost_norm = if vehicle.has_turbo {
+            ((sanitize_f32(vehicle.intake_pressure_pa, 101_300.0) / 101_300.0) / 3.0)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         let water_depth = (sanitize_f32(vehicle.water_depth_m, 0.0) / 0.45).clamp(0.0, 1.0);
         if !self.muted && water_depth > 0.12 && self.prev_water_depth <= 0.08 && speed_mps > 3.5 {
@@ -2583,6 +2602,8 @@ impl AudioEngine {
                 brake: sanitize_f32(inputs.brake, 0.0).clamp(0.0, 1.0),
                 speed_mps,
                 boost_norm,
+                has_fmod_boost: true,
+                fmod_boost_norm,
                 wheel_speed_kmh: avg_wheel_kmh,
                 gear_idx: vehicle.gear_idx as i32,
                 camera_distance_m: sanitize_f32(camera_distance_m, 4.5).clamp(0.0, 1500.0),
@@ -2708,6 +2729,13 @@ impl AudioEngine {
                 speed_mps,
                 boost_norm: if frame.has_turbo {
                     ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle
+                } else {
+                    0.0
+                },
+                has_fmod_boost: true,
+                fmod_boost_norm: if frame.has_turbo {
+                    let gauge = ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle;
+                    (((101_300.0 + gauge * 200_000.0) / 101_300.0) / 3.0).clamp(0.0, 1.0)
                 } else {
                     0.0
                 },

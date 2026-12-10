@@ -495,7 +495,9 @@ fn draw_replay_music_banner(
     let text_px = 14.5 * u;
     let w_song = b.text_width(&banner.song_line, text_px);
     let w_artist = b.text_width(&banner.artist_line, text_px);
-    let w = (w_song.max(w_artist) + 72.0 * u).clamp(160.0 * u, sw * 0.75);
+    let max_w = (sw * 0.75).max(1.0);
+    let min_w = (160.0 * u).min(max_w);
+    let w = (w_song.max(w_artist) + 72.0 * u).clamp(min_w, max_w);
 
     // Translucent dark backdrop (`0x004b4658`: color case 5 `(0, 0, 0, 0.5)`).
     b.rect(x, y, w, h, [0.0, 0.0, 0.0, 0.55]);
@@ -13962,5 +13964,28 @@ mod tests {
                 "A5-R1-2: draw_menumap3d_ribbon must emit retail sprite 0x{sid:03x}"
             );
         }
+    }
+
+    #[test]
+    fn outer_r2_a5_replay_music_banner_narrow_viewport_no_panic() {
+        // A5-O2-2 (`hud.rs:498`): narrow viewport where `sw * 0.75 < 160.0 * u` must never panic
+        // in `f32::clamp(min_w, max_w)`.
+        let banner = super::ReplayMusicBannerOverlay {
+            song_line: "Track 01".to_string(),
+            artist_line: "Artist".to_string(),
+            slide_01: 0.9,
+        };
+        let (mut verts, mut inds) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch::new_for_test_with_generic(100.0, 720.0, &mut verts, &mut inds, None);
+            super::draw_replay_music_banner(&mut b, &banner, 100.0, 720.0);
+        }
+        assert!(!verts.is_empty(), "narrow banner must still draw cleanly without panicking");
+        let (mut verts0, mut inds0) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch::new_for_test_with_generic(0.5, 720.0, &mut verts0, &mut inds0, None);
+            super::draw_replay_music_banner(&mut b, &banner, 0.5, 720.0);
+        }
+        assert!(!verts0.is_empty());
     }
 }

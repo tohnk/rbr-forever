@@ -1472,11 +1472,9 @@ pub fn load_car_into_scene_with_cache(
                     } else {
                         1.0
                     };
-                    let fpow = if p.fresnel_power.is_finite() && p.fresnel_power > 0.1 {
-                        p.fresnel_power.clamp(0.5, 16.0)
-                    } else {
-                        3.0
-                    };
+                    // Exact `HedgeHog3D.dll!0x1007b5db..0x1007b608` (`A5-O2-1`): accepts `FresnelPower >= 0.0`
+                    // verbatim (12 shipped cars author `0.0`, 6 Group B cars author `0.36`); default `3.0`.
+                    let fpow = resolve_car_fresnel_power(p.fresnel_power);
                     let ct_ks = if p.cook_torrance_ks.is_finite() {
                         p.cook_torrance_ks.clamp(0.0, 4.0)
                     } else {
@@ -3043,6 +3041,18 @@ fn resolve_car_wear_textures(
     })
 }
 
+/// Maps a car `<car>.ini` `FresnelPower` entry to its runtime shader exponent matching
+/// `HedgeHog3D.dll!0x1007b5db..0x1007b608` (`A5-O2-1`): accepts `>= 0.0` verbatim (including `0.0`
+/// on 12 shipped cars and `0.36` on 6 Group B cars), falling back to `3.0` only for negative/NaN.
+#[inline]
+fn resolve_car_fresnel_power(raw: f32) -> f32 {
+    if raw.is_finite() && raw >= 0.0 {
+        raw.clamp(0.0, 16.0)
+    } else {
+        3.0
+    }
+}
+
 /// Maps a car face-block's `<car>.ini` `FaceBlock*_Shader` to its retail `CShaderCar*`
 /// material class (`CAR_SHADER_CLASS_*`, `HedgeHog3D.dll!0x101b210c..0x101b23e0`) and whether
 /// it uses hemisphere ambient (`true` for `CarPaint`, `CarPaintInt`, `CarTexture`, `CarTire`).
@@ -4241,5 +4251,29 @@ ShineStrength = 0.5
         let resolved_folder = resolve_car_sgc(&tmp, "impreza03").expect("CI folder .sgc");
         assert!(resolved_folder.is_file());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r2_a5_fresnel_zero_verbatim_and_wgsl_pow_guard() {
+        // A5-O2-1 (`HedgeHog3D!0x1007b5db..0x1007b608`): `FresnelPower = 0.0` (12 shipped cars)
+        // and `0.36` (6 Group B cars) must pass through verbatim without `0.5` floor or `pow(0, 0)`.
+        assert_eq!(resolve_car_fresnel_power(0.0), 0.0);
+        assert!((resolve_car_fresnel_power(0.36) - 0.36).abs() < 1e-6);
+        assert_eq!(resolve_car_fresnel_power(-0.5), 3.0);
+        assert_eq!(resolve_car_fresnel_power(f32::NAN), 3.0);
+
+        let main_wgsl = include_str!("shader.wgsl");
+        assert!(
+            !main_wgsl.contains("max(draw.car_shader_params.z, 0.5)"),
+            "shader.wgsl must not clamp FresnelPower to 0.5"
+        );
+        assert!(
+            main_wgsl.contains("let fpow = max(draw.car_shader_params.z, 0.0);"),
+            "shader.wgsl must preserve FresnelPower down to 0.0"
+        );
+        assert!(
+            main_wgsl.contains("fpow <= 1e-4"),
+            "shader.wgsl must guard pow(0.0, 0.0) when FresnelPower == 0.0"
+        );
     }
 }

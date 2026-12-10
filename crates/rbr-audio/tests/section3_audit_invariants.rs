@@ -573,6 +573,7 @@ fn t1_5_finite_instruments_and_weighted_playlists_in_continuous_events() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         FmodContinuousEvent::from_graph(&graph, pool, 48_000.0).unwrap()
     };
@@ -1193,6 +1194,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
         }],
         master_pre_effects: Vec::new(),
         master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
     };
 
     let mut ev = FmodContinuousEvent::from_graph(&graph_wet_only, &pool, 48_000.0).unwrap();
@@ -1284,6 +1286,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut e = FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap();
         e.update_targets(FmodEvalParams::default());
@@ -1821,6 +1824,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         return_buses: Vec::new(),
         master_pre_effects: Vec::new(),
         master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
     };
     let mut ev_1 = FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap();
     let mut ev_dop = ev_1.clone();
@@ -2274,6 +2278,7 @@ fn t2_12_and_t2_13_band_limited_resampling_dual_wave_eng_rain_tail_and_wipers() 
         return_buses: Vec::new(),
         master_pre_effects: Vec::new(),
         master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
     };
     let mut sev = FmodContinuousEvent::from_graph(&sgraph, &sp_pool, 48_000.0).unwrap();
     sev.update_targets(FmodEvalParams::default());
@@ -2530,6 +2535,7 @@ fn r2_3_discrete_fmod_stereo_bus_dsp_reverb_view_pause_and_unclamped_master_volu
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut drt = rbr_audio::FmodDiscreteRuntime::from_graph(&dgraph, &dpool, 48_000.0).unwrap();
         assert!(drt.trigger(&FmodEvalParams::default(), 0.5, 1.0));
@@ -2743,6 +2749,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
             },
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut ev = FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap();
         ev.update_targets(FmodEvalParams::default());
@@ -2832,6 +2839,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
             }],
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut ev = FmodContinuousEvent::from_graph(&graph, &pool, 48_000.0).unwrap();
         ev.update_targets(FmodEvalParams::default());
@@ -3106,6 +3114,7 @@ fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
         return_buses: Vec::new(),
         master_pre_effects: Vec::new(),
         master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
     };
     let open = FmodEvalParams {
         fluctuation: 0.8,
@@ -3856,6 +3865,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut drt = rbr_audio::FmodDiscreteRuntime::from_graph(&dgraph, &dpool, 48_000.0).unwrap();
         let p_imp = FmodEvalParams {
@@ -4125,6 +4135,7 @@ fn r4_closes_all_signoff_r3_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
 
         // (a) Trigger near, mute via distance=500 during [1, 36000), return near at 36000 ->
@@ -4447,6 +4458,7 @@ fn r4_closes_all_signoff_r3_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut drt_perm =
             rbr_audio::FmodDiscreteRuntime::from_graph(&graph_perm, &pool, 48_000.0).unwrap();
@@ -4521,6 +4533,7 @@ fn r4_closes_all_signoff_r3_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut drt_lift =
             rbr_audio::FmodDiscreteRuntime::from_graph(&graph_lift, &pool, 48_000.0).unwrap();
@@ -4635,6 +4648,7 @@ fn r4_closes_all_signoff_r3_findings() {
                 return_buses: Vec::new(),
                 master_pre_effects: Vec::new(),
                 master_post_effects: Vec::new(),
+                            param_seek_speeds: Vec::new(),
             }
         };
 
@@ -4746,6 +4760,7 @@ fn r4_closes_all_signoff_r3_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let g_narrow = make_single_inst_graph(178, vec![narrow_ramp_curve]);
         let mut drt_narrow =
@@ -6402,6 +6417,7 @@ fn r4_closes_all_signoff_r3_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut drt_vi = rbr_audio::FmodDiscreteRuntime::from_graph(&g_virt_iso, &pool, 48_000.0).unwrap();
         let p_aud = FmodEvalParams { state: 0.9, distance_m: 0.0, ..Default::default() };
@@ -6503,6 +6519,7 @@ fn r14_closes_all_six_signoff_r13_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &base_pool, SR).unwrap();
         assert!(rt.trigger(&witness, 0.0, 0.85), "{label}: witness must trigger");
@@ -6640,6 +6657,7 @@ fn r14_closes_all_six_signoff_r13_findings() {
                 post_effects: Vec::new(),
                 post_sends: Vec::new(),
             }],
+                    param_seek_speeds: Vec::new(),
         };
         FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap()
     };
@@ -6783,6 +6801,7 @@ fn r15_closes_all_five_signoff_r14_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &base_pool, SR).unwrap();
         assert!(rt.trigger(&witness, 0.0, 0.85), "{label}: witness must trigger");
@@ -6835,6 +6854,7 @@ fn r15_closes_all_five_signoff_r14_findings() {
                 post_effects: Vec::new(),
                 post_sends: Vec::new(),
             }],
+                    param_seek_speeds: Vec::new(),
         };
         FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap()
     };
@@ -7057,6 +7077,7 @@ fn r16_closes_all_three_signoff_r15_regressions() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         assert!(rt.trigger(&make_params(1.0, 0.0), 0.0, 1.0));
@@ -7124,6 +7145,7 @@ fn r16_closes_all_three_signoff_r15_regressions() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         let far = make_params(1.0, 500.0);
@@ -7174,6 +7196,7 @@ fn r16_closes_all_three_signoff_r15_regressions() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         let far = make_params(0.0, 500.0);
@@ -7333,6 +7356,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
                 return_buses: Vec::new(),
                 master_pre_effects: Vec::new(),
                 master_post_effects: Vec::new(),
+                            param_seek_speeds: Vec::new(),
             };
             match loc {
                 "control" => {}
@@ -7401,6 +7425,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
             return_buses: Vec::new(),
             master_pre_effects: Vec::new(),
             master_post_effects: Vec::new(),
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         for _ in 0..8 {
@@ -7570,6 +7595,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
             return_buses,
             master_pre_effects: Vec::new(),
             master_post_effects,
+                    param_seek_speeds: Vec::new(),
         };
         let pool: HashMap<_, _> = samples
             .into_iter()
@@ -8675,6 +8701,7 @@ fn heldout_rerbr_wave3_audio_parity() {
                     return_buses: Vec::new(),
                     master_pre_effects: Vec::new(),
                     master_post_effects: Vec::new(),
+                                    param_seek_speeds: Vec::new(),
                 },
                 &HashMap::from([(
                     (0, 0),
@@ -8780,6 +8807,7 @@ fn heldout_rerbr_wave3_audio_parity() {
                     return_buses: Vec::new(),
                     master_pre_effects: Vec::new(),
                     master_post_effects: Vec::new(),
+                                    param_seek_speeds: Vec::new(),
                 },
                 &pool,
                 48_000.0,
@@ -8863,6 +8891,7 @@ fn heldout_rerbr_wave3_audio_parity() {
                 return_buses: Vec::new(),
                 master_pre_effects: Vec::new(),
                 master_post_effects: Vec::new(),
+                            param_seek_speeds: Vec::new(),
             },
             &pool,
             48_000.0,
@@ -9189,6 +9218,7 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
                 return_buses: Vec::new(),
                 master_pre_effects: Vec::new(),
                 master_post_effects: Vec::new(),
+                            param_seek_speeds: Vec::new(),
             },
             &HashMap::from([((0, 0), pcm_a), ((0, 1), pcm_b)]),
             48_000.0,
@@ -9605,6 +9635,7 @@ fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
             master_pre_effects: vec![],
             master_post_effects: vec![],
             fluctuation_length_s: 0.0,
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         assert!(rt.trigger(&params(0.0, 100.0), 0.0, 1.0)); // Gen 1 survivor (mutes R2)
@@ -9687,6 +9718,7 @@ fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
             master_pre_effects: vec![],
             master_post_effects: vec![conv_ir_effect(480)],
             fluctuation_length_s: 0.0,
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt_f = FmodDiscreteRuntime::from_graph(&graph_fader, &pool, SR).unwrap();
         assert!(rt_f.trigger(&params(0.0, 100.0), 0.0, 1.0));
@@ -9787,6 +9819,7 @@ fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
             master_pre_effects: vec![],
             master_post_effects: vec![],
             fluctuation_length_s: 0.0,
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         assert!(rt.trigger(&params(0.0, 0.0), 0.0, 1.0)); // Gen 1 survivor (0.5 on T_DRY)
@@ -9856,6 +9889,7 @@ fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
             master_pre_effects: vec![],
             master_post_effects: vec![],
             fluctuation_length_s: 0.0,
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         assert!(rt.trigger(&params(0.0, 0.0), 0.0, 1.0)); // Gen 1 survivor (mutes T_WET)
@@ -9926,6 +9960,7 @@ fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
             master_pre_effects: vec![],
             master_post_effects: vec![],
             fluctuation_length_s: 0.0,
+                    param_seek_speeds: Vec::new(),
         };
         let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
         assert!(rt.trigger(&params(0.0, 0.0), 0.0, 1.0)); // Gen 1 survivor

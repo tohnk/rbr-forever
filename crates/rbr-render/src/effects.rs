@@ -614,8 +614,8 @@ pub(crate) struct EffectsRenderer {
     precip_is_snow: bool,
     precip_intensity: f32,
     precip_time: f32,
-    /// Integrated horizontal wind displacement in XZ (`∫ wind_render.{x,z} dt`, wrapped mod `440.0`
-    /// = `20 * 22` so both rain `span_xz=20` and snow `span_xz=22` wrap smoothly without strobing).
+    /// Integrated horizontal wind displacement in XZ (`∫ wind_render.{x,z} dt`, wrapped mod `300.0`
+    /// = common multiple of retail `15.0 m` rain and `10.0 m` snow spans, `A5-O2-4`).
     precip_wind_offset_xz: Vec2,
     precip_vehicle_vel: Vec3,
     /// Stage `Misc/track_w.ini` precipitation emitter configs (`RBR!0x004a0910`).
@@ -954,9 +954,9 @@ impl EffectsRenderer {
             // Integrate gusting wind per frame (`RBR!0x005e2850`) instead of `t * wind(t)` so
             // time-varying wind gusts never cause runaway horizontal precipitation strobing.
             self.precip_wind_offset_xz.x =
-                (self.precip_wind_offset_xz.x + self.wind_render.x * dt_c).rem_euclid(440.0);
+                (self.precip_wind_offset_xz.x + self.wind_render.x * dt_c).rem_euclid(300.0);
             self.precip_wind_offset_xz.y =
-                (self.precip_wind_offset_xz.y + self.wind_render.z * dt_c).rem_euclid(440.0);
+                (self.precip_wind_offset_xz.y + self.wind_render.z * dt_c).rem_euclid(300.0);
         }
         if vehicle_vel_render.is_finite() {
             self.precip_vehicle_vel = vehicle_vel_render;
@@ -3360,11 +3360,27 @@ mod tests {
         fx.set_wind_render(Vec3::new(-5.0, 0.0, -2.0));
         fx.step_precipitation(1.0 / 60.0, Vec3::ZERO);
         let off_b = fx.precip_wind_offset_xz;
-        let step_dx = (off_b.x - off_a.x).abs().min(440.0 - (off_b.x - off_a.x).abs());
+        let step_dx = (off_b.x - off_a.x).abs().min(300.0 - (off_b.x - off_a.x).abs());
         assert!(
             step_dx < 0.25,
             "wind gust reversal at t=250s must shift precip smoothly (<0.25m), got {step_dx}"
         );
+        // A5-O2-4: wrapping `precip_wind_offset_xz` across `300.0` must be continuous mod BOTH
+        // retail `15.0 m` rain and `10.0 m` snow spans (pre-fix `440 % 15 == 5 m` jump).
+        fx.precip_wind_offset_xz = Vec2::new(299.9, 0.0);
+        fx.set_wind_render(Vec3::new(12.0, 0.0, 0.0));
+        fx.step_precipitation(1.0 / 60.0, Vec3::ZERO);
+        let wrapped_x = fx.precip_wind_offset_xz.x;
+        assert!(wrapped_x < 1.0, "expected wrap past 300.0, got {wrapped_x}");
+        for span in [15.0_f32, 10.0_f32] {
+            let a = 299.9_f32.rem_euclid(span);
+            let b = wrapped_x.rem_euclid(span);
+            let diff = (b - a).abs().min(span - (b - a).abs());
+            assert!(
+                (diff - 0.2).abs() < 1e-3,
+                "A5-O2-4: wrap across 300.0 must be continuous mod {span} m (got diff={diff})"
+            );
+        }
 
         // Regression A-M2: `clear()` resets DLS emitter gain & headlights; `reset_for_scene` clears skidmark_table.
         fx.set_skidmark_table(Some(SkidmarkTable::from_particle_system_ini(

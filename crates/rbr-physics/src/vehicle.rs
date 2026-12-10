@@ -423,10 +423,13 @@ pub struct VehicleState {
     pub speed_kmh: f32,
     pub engine_rpm: f32,
     pub engine_torque_nm: f32,
-    /// Live turbocharger rotor spool (`0..1`), shaft speed (RPM), and manifold gauge boost (bar).
+    /// Live turbocharger rotor spool (`0..1`), shaft speed (RPM), gauge boost (bar),
+    /// turbocharger presence flag, and absolute intake-chamber pressure (Pa; `RBR!0x517e4e`).
     pub turbo_spool: f32,
     pub turbo_rpm: f32,
     pub boost_bar: f32,
+    pub has_turbo: bool,
+    pub intake_pressure_pa: f32,
     /// Effective clutch engagement (`0.0` disengaged .. `1.0` locked).
     pub clutch_engagement: f32,
     /// Active gear index: `0` = Reverse, `1` = Neutral, `2` = 1st, `3` = 2nd, ...
@@ -565,6 +568,8 @@ impl Default for VehicleState {
             turbo_spool: 0.0,
             turbo_rpm: 0.0,
             boost_bar: 0.0,
+            has_turbo: false,
+            intake_pressure_pa: 101_300.0,
             clutch_engagement: 0.0,
             gear_idx: 2,
             target_gear: 2,
@@ -1770,6 +1775,8 @@ impl VehicleSim {
             turbo_spool: self.powertrain.turbo_spool,
             turbo_rpm: self.powertrain.turbo_rpm,
             boost_bar: self.powertrain.boost_bar,
+            has_turbo: self.config.engine.is_turbo,
+            intake_pressure_pa: self.powertrain.intake_chamber.pressure,
             clutch_engagement: self.powertrain.clutch_engagement,
             gear_idx: self.powertrain.current_gear,
             target_gear: self.powertrain.target_gear,
@@ -3289,6 +3296,8 @@ impl VehicleSim {
         self.state.turbo_spool = self.powertrain.turbo_spool;
         self.state.turbo_rpm = self.powertrain.turbo_rpm;
         self.state.boost_bar = self.powertrain.boost_bar;
+        self.state.has_turbo = self.config.engine.is_turbo;
+        self.state.intake_pressure_pa = self.powertrain.intake_chamber.pressure;
         self.state.clutch_engagement = self.powertrain.clutch_engagement;
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
