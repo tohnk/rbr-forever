@@ -1517,6 +1517,8 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
                 damage.radiator_damage = (damage.radiator_damage + mech_sev * 0.95).clamp(0.0, 1.0);
                 damage.engine_health = (damage.engine_health - mech_sev * 0.55).clamp(0.0, 1.0);
                 damage.turbo_damage = (damage.turbo_damage + mech_sev * 0.45).clamp(0.0, 1.0);
+                damage.turbo_hosing_damage =
+                    (damage.turbo_hosing_damage + mech_sev * 0.45).clamp(0.0, 1.0);
                 if sev > 0.30 {
                     let cyl_add = (sev - 0.30) * 0.70 * mech_scale;
                     for c in &mut damage.cylinder_damage {

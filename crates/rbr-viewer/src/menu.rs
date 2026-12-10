@@ -6527,7 +6527,7 @@ impl LauncherMenu {
                 };
             }
             KeyCode::KeyR => {
-                self.telemetry_config = TelemetryConfig::default();
+                self.telemetry_config = seed_telemetry_from_ngp_ini(&self.game_root);
                 self.cockpit_config = CockpitConfig::default();
                 let _ = self.persist_controls_ini();
                 self.status_message =
@@ -12679,6 +12679,28 @@ fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
     ffb
 }
 
+/// Seeds [`TelemetryConfig`] defaults from `RichardBurnsRally.ini` `[NGP]` keys (`udpTelemetry`,
+/// `udpTelemetryEndpoints`, `telemetryRecording`, `telemetryTics`, `A6-O1-2`), before any
+/// user-saved `controls.ini` `[Telemetry]` overrides are applied.
+pub(crate) fn seed_telemetry_from_ngp_ini(game_root: &Path) -> TelemetryConfig {
+    let mut cfg = TelemetryConfig::default();
+    let ngp = load_ngp_ini_settings(game_root);
+    cfg.udp_enabled = ngp.udp_telemetry;
+    cfg.record_tsv = ngp.telemetry_recording;
+    cfg.record_rate_hz = (300u32 / ngp.telemetry_tics.max(1)).clamp(1, 300) as u16;
+    if let Some(endpoints) = ngp.udp_telemetry_endpoints
+        && let Some((first_host, first_port)) = endpoints.first()
+    {
+        cfg.udp_host = first_host.clone();
+        cfg.udp_port = *first_port;
+        cfg.extra_udp_endpoints = endpoints[1..]
+            .iter()
+            .map(|(h, p)| format!("{h}:{p}"))
+            .collect();
+    }
+    cfg.sanitized()
+}
+
 #[derive(Debug, Clone)]
 struct SavedControlsExtras {
     audio_mixer: AudioMixerGains,
@@ -12740,7 +12762,7 @@ fn load_saved_controls(
     let mut locale = LocaleCode::Eng;
     let mut hud = HudCustomization::default();
     let mut sim_rig = SimRigConfig::default();
-    let mut telemetry = TelemetryConfig::default();
+    let mut telemetry = game_root.map_or_else(TelemetryConfig::default, seed_telemetry_from_ngp_ini);
     let mut ai_theme = "stock".to_string();
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let mut cockpit = CockpitConfig::default();
@@ -16030,5 +16052,38 @@ mod stage_minimap_tests {
             assert!(menu.active_hotseat.is_none());
         }
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn outer_r1_a6_seed_telemetry_from_ngp_ini_parses_endpoints_and_tics() {
+        // A6-O1-2: `seed_telemetry_from_ngp_ini` must honor `[NGP]` `udpTelemetry`,
+        // `udpTelemetryEndpoints`, `telemetryRecording`, and `telemetryTics` (`300 / tics` Hz).
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a6_o1_2_ngp_telem_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("RichardBurnsRally.ini"),
+            "\
+[NGP]
+udpTelemetry = 1
+udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
+telemetryRecording = 1
+telemetryTics = 6
+",
+        )
+        .unwrap();
+
+        let seeded = super::seed_telemetry_from_ngp_ini(&tmp);
+        assert!(seeded.udp_enabled, "udpTelemetry=1 must enable UDP telemetry");
+        assert_eq!(seeded.udp_host, "192.168.1.50");
+        assert_eq!(seeded.udp_port, 7000);
+        assert_eq!(seeded.extra_udp_endpoints, vec!["127.0.0.1:6777".to_string()]);
+        assert!(seeded.record_tsv, "telemetryRecording=1 must enable TSV recording");
+        assert_eq!(seeded.record_rate_hz, 50, "telemetryTics=6 => 300/6 = 50 Hz");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

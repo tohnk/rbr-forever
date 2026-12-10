@@ -2157,12 +2157,10 @@ impl AudioEngine {
                 return;
             }
         }
-        let dist_bus = match kind {
-            ImpactAudioKind::HardWall => DistanceBus::ImpactHard,
-            ImpactAudioKind::WoodFence => DistanceBus::ImpactBranch,
-            ImpactAudioKind::PanelDetach => DistanceBus::ImpactSoftMetal,
-            ImpactAudioKind::SoftBank => DistanceBus::ImpactSoft,
-        };
+        // Retail `CCollisionSnd` (`RBR!0x004b2ed0`) routes active collision impacts through
+        // `[SOUNDDEF::RANGED]` (`Volume = 1.0` in shipped `Ingame.ini`, whereas unused legacy
+        // `HARDHIT`/`BRANCH`/`SOFTMETAL`/`MEDIUMHIT` sections carry `Volume = 0.0`, `A3-O1-3`).
+        let dist_bus = DistanceBus::ImpactRanged;
         let fallback_len = {
             let pool = match kind {
                 ImpactAudioKind::HardWall => &self.sfx.impacts_hard,
@@ -6275,5 +6273,96 @@ mod tests {
         assert_eq!(attempted, vec!["pipewire", "pulseaudio", "alsa"]);
         assert_eq!(chosen_host, "alsa");
         assert_eq!(sr, 48_000);
+    }
+
+    #[test]
+    fn outer_r1_a3_ingame_ini_sounddef_volume_mutes_glass_and_scales_buses() {
+        // A3-O1-3 (`STAGE-B-S6-5`): `Audio/Ingame.ini` `[SOUNDDEF::GLASS]` / `[SOUNDDEF::SHATTER]`
+        // carry `Volume = 0.0` in shipped retail `audio.dat`, which must mute them while keeping
+        // `[SOUNDDEF::RANGED]` (`Volume = 1.0`) audible and scaling custom `Volume` values cleanly.
+        let ini_src = "\
+[SOUNDDEF::GLASS]
+Volume = 0.0
+MinDistance = 10.0
+MaxDistance = 30.0
+OutsideVolume = 0.0
+
+[SOUNDDEF::SHATTER]
+Volume = 0.0
+MinDistance = 10.0
+MaxDistance = 50.0
+OutsideVolume = 0.0
+
+[SOUNDDEF::RANGED]
+Volume = 0.5
+MinDistance = 3.0
+MaxDistance = 100.0
+OutsideVolume = 0.0
+";
+        let defs = rbr_formats::ini::IngameSoundDefs::from_ini(
+            &rbr_formats::ini::IniDoc::parse_str(ini_src),
+        );
+
+        let make_eng = || {
+            let mut eng = AudioEngine::new(Path::new(""), "", true);
+            eng.set_mixer_gains(AudioMixerGains {
+                engine: 0.0,
+                tyres: 0.0,
+                effects: 1.0,
+                codriver: 0.0,
+                music: 0.0,
+                replay_music: 0.0,
+                force_in_car_sound: false,
+            });
+            // Settle engine/tyres smoothers to 0 before triggering impact one-shots.
+            let _ = eng.mix_offline(4096);
+            let tone = Arc::new(AudioClip {
+                sample_rate: 48_000,
+                samples: (0..2400).map(|i| ((i as f32) * 0.15).sin() * 0.5).collect(),
+            });
+            eng.sfx.impacts_glass = vec![Arc::clone(&tone)];
+            eng.sfx.impacts_shatter = vec![Arc::clone(&tone)];
+            eng.sfx.impacts_ranged = vec![tone];
+            eng
+        };
+
+        let mut eng_muted_glass = make_eng();
+        if let Some(m) = eng_muted_glass.headless_mixer.as_ref() {
+            m.lock().unwrap().set_ingame_sound_defs(&defs);
+        }
+        assert!(eng_muted_glass.trigger_glass_crack(0.0));
+        assert!(eng_muted_glass.trigger_glass_shatter(0.0));
+        let glass_buf = eng_muted_glass.mix_offline(1024);
+        let glass_peak = glass_buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert_eq!(
+            glass_peak, 0.0,
+            "A3-O1-3: GLASS/SHATTER with Ingame.ini Volume=0.0 must output silence (got peak={glass_peak})"
+        );
+
+        // Compare RANGED impact at Volume=1.0 (default) vs Volume=0.5 (custom Ingame.ini override).
+        let mut eng_full = make_eng();
+        eng_full.trigger_impact(0.8, ImpactAudioKind::HardWall, 0.0);
+        let peak_full = eng_full
+            .mix_offline(1024)
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+
+        let mut eng_half = make_eng();
+        if let Some(m) = eng_half.headless_mixer.as_ref() {
+            m.lock().unwrap().set_ingame_sound_defs(&defs);
+        }
+        eng_half.trigger_impact(0.8, ImpactAudioKind::HardWall, 0.0);
+        let peak_half = eng_half
+            .mix_offline(1024)
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+
+        assert!(peak_full > 0.05, "RANGED impact at Volume=1.0 must be audible");
+        assert!(
+            ((peak_half / peak_full) - 0.5).abs() < 0.05,
+            "RANGED impact at Volume=0.5 must scale amplitude by 0.5x (full={peak_full:.4}, half={peak_half:.4})"
+        );
     }
 }

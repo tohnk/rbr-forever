@@ -990,6 +990,67 @@ pub struct FmodEventGraph {
     pub master_post_effects: Vec<FmodBusEffect>,
 }
 
+/// One parsed FMOD Studio modulator (`LIST[MODS]` -> `LIST[MODU]` -> `MODB`, `fmodstudio.dll!0x1800b2340`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FmodModulatorKind {
+    /// `mtype == 0`: AHDSR envelope modulator (`fmodstudio.dll!0x1800a93c0`, `sz = 90`).
+    Ahdsr {
+        initial_value: f32,
+        peak_value: f32,
+        sustain_value: f32,
+        final_value: f32,
+        attack_time_ms: f32,
+        hold_time_ms: f32,
+        decay_time_ms: f32,
+        release_time_ms: f32,
+        attack_shape: f32,
+        decay_shape: f32,
+        release_shape: f32,
+    },
+    /// `mtype == 1`: Randomizer modulator (`fmodstudio.dll!0x1800b2799`, `sz = 50`).
+    Randomizer { amount: f32 },
+    /// `mtype == 3`: LFO modulator (`fmodstudio.dll!0x1800b295d`, `sz = 70`).
+    Lfo {
+        shape: u32,
+        rate_hz: f32,
+        depth: f32,
+        phase_deg: f32,
+        direction: f32,
+    },
+    /// Any other modulator type.
+    Other { mtype: u32 },
+}
+
+/// Parsed `MODU` (`MODB` + optional `LIST[PRPS]` parameter curves such as `pid = 23` AHDSR / `pid = 27` LFO rate).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FmodModulator {
+    pub guid: FmodGuid,
+    pub owner_guid: FmodGuid,
+    pub property_id: u32,
+    pub kind: FmodModulatorKind,
+    /// Automation curves targeting this modulator's own parameters (`MODU/LIST[PRPS]`, e.g. `pid = 23, 27`).
+    pub param_curves: Vec<(u32, FmodBoundCurve)>,
+}
+
+/// Binding of a resolved [`FmodModulator`] onto an event's instrument layer or event-level bus/send.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FmodEventModulatorBinding {
+    /// `Some(inst_idx)` when attached to `event.instruments[inst_idx]`; `None` for event-level (`MBUS`/`EVNT`).
+    pub instrument_index: Option<usize>,
+    /// Property ID targeted (`0` = volume dB, `1` = pitch semitones, `11` = start offset %, etc.).
+    pub property_id: u32,
+    pub modulator: FmodModulator,
+}
+
+/// Non-standard `PROP` automation curve (`pid` outside `{0, 1, 4, >=1000}`, e.g. `WAIT` `pid = 8`/`11`, `EVNT` `pid = 10`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FmodExtraPropCurve {
+    /// `Some(inst_idx)` when attached to `event.instruments[inst_idx]`; `None` for event-level (`EVNT`).
+    pub instrument_index: Option<usize>,
+    pub property_id: u32,
+    pub curve: FmodBoundCurve,
+}
+
 /// Complete parsed FMOD Studio bank (FSB5 sound headers + `RIFF/FEV` Studio project graph + strings).
 #[derive(Debug, Clone)]
 pub struct FmodStudioProject {
@@ -1000,6 +1061,12 @@ pub struct FmodStudioProject {
     pub events: HashMap<String, FmodEventGraph>,
     /// All parsed bus DSP effects from `LIST[BEFX]` keyed by GUID.
     pub bus_effects: HashMap<FmodGuid, FmodBusEffect>,
+    /// All parsed `LIST[MODS]` -> `MODU` (`MODB` + `PRPS`) modulators keyed by GUID (`A1-O1-3`).
+    pub modulators: HashMap<FmodGuid, FmodModulator>,
+    /// Resolved modulator bindings keyed by event path (`A1-O1-3`).
+    pub event_modulators: HashMap<String, Vec<FmodEventModulatorBinding>>,
+    /// Resolved extra `PROP` curves (`pid = 8, 10, 11`, etc.) keyed by event path (`A1-O1-4`).
+    pub event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>>,
 }
 
 impl FmodStudioProject {
@@ -1416,29 +1483,83 @@ impl FmodStudioProject {
             }
         }
 
-        // 10. Parse EVTS (`EVNT` -> `EVTB`) and resolve every event into flat `FmodLayerInstrument`s!
+        // 9b. Parse MODS (`MODU` -> `MODB` + optional `PRPS`, `fmodstudio.dll!0x1800b2340`, `A1-O1-3`).
+        let mut modulators: HashMap<FmodGuid, FmodModulator> = HashMap::new();
+        if let Some((s, e)) = list_ranges.get(b"MODS") {
+            for ch in iter_riff_chunks(bank_bytes, *s, *e) {
+                if ch.id == *b"LIST" && ch.list_type == Some(*b"MODU") {
+                    let mut mod_opt: Option<FmodModulator> = None;
+                    let mut mod_props = ParsedProps::default();
+                    for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
+                        if sub.id == *b"MODB" {
+                            mod_opt = parse_modb_chunk(&bank_bytes[sub.body_start..sub.body_end]);
+                        } else if sub.id == *b"LIST" && sub.list_type == Some(*b"PRPS") {
+                            mod_props = parse_prps_list(
+                                bank_bytes,
+                                sub.body_start,
+                                sub.body_end,
+                                &maps,
+                                &curves,
+                                &ctrls,
+                                &ctrl_to_param,
+                            );
+                        }
+                    }
+                    if let Some(mut m) = mod_opt {
+                        m.param_curves = mod_props.extra_curves;
+                        modulators.insert(m.guid, m);
+                    }
+                }
+            }
+        }
+
+        // 10. Parse EVTS (`EVNT` -> `EVTB` + optional `PRPS`) and resolve every event into flat `FmodLayerInstrument`s!
         let mut events = HashMap::new();
+        let mut event_modulators: HashMap<String, Vec<FmodEventModulatorBinding>> = HashMap::new();
+        let mut event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>> = HashMap::new();
         if let Some((s, e)) = list_ranges.get(b"EVTS") {
             for ch in iter_riff_chunks(bank_bytes, *s, *e) {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"EVNT") {
+                    let mut evtb_opt: Option<&[u8]> = None;
+                    let mut ev_props = ParsedProps::default();
                     for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
                         if sub.id == *b"EVTB" {
-                            let evtb = &bank_bytes[sub.body_start..sub.body_end];
-                            if let Some(ev) = resolve_event(
-                                evtb,
-                                &bank,
-                                &strings,
-                                &pmlos,
-                                &wavs,
-                                &buses,
-                                &seffs,
-                                &bus_effects,
-                                &waits,
-                                &muits,
-                            ) {
-                                events.insert(ev.path.clone(), ev);
-                            }
+                            evtb_opt = Some(&bank_bytes[sub.body_start..sub.body_end]);
+                        } else if sub.id == *b"LIST" && sub.list_type == Some(*b"PRPS") {
+                            ev_props = parse_prps_list(
+                                bank_bytes,
+                                sub.body_start,
+                                sub.body_end,
+                                &maps,
+                                &curves,
+                                &ctrls,
+                                &ctrl_to_param,
+                            );
                         }
+                    }
+                    if let Some(evtb) = evtb_opt
+                        && let Some((ev, ev_mods, ev_extra)) = resolve_event(
+                            evtb,
+                            &ev_props,
+                            &bank,
+                            &strings,
+                            &pmlos,
+                            &wavs,
+                            &buses,
+                            &seffs,
+                            &bus_effects,
+                            &waits,
+                            &muits,
+                            &modulators,
+                        )
+                    {
+                        if !ev_mods.is_empty() {
+                            event_modulators.insert(ev.path.clone(), ev_mods);
+                        }
+                        if !ev_extra.is_empty() {
+                            event_extra_prop_curves.insert(ev.path.clone(), ev_extra);
+                        }
+                        events.insert(ev.path.clone(), ev);
                     }
                 }
             }
@@ -1450,6 +1571,9 @@ impl FmodStudioProject {
             parameters,
             events,
             bus_effects,
+            modulators,
+            event_modulators,
+            event_extra_prop_curves,
         })
     }
 
@@ -2228,6 +2352,70 @@ struct ParsedProps {
     pitch_semitone_curves: Vec<FmodBoundCurve>,
     /// Bus DSP parameter automation curves (`pid >= 1000`, e.g. `1001` = ConvolutionReverb `Wet Level`).
     dsp_param_curves: Vec<(u32, FmodBoundCurve)>,
+    /// Non-standard `PROP` curves (`pid` outside `{0, 1, 4, >=1000}`, e.g. `8`, `10`, `11`, `23`, `27`).
+    extra_curves: Vec<(u32, FmodBoundCurve)>,
+    /// Resolved modulator GUIDs from `PROP` packed array `a2` (`(pid, mod_guid)`).
+    modulator_guids: Vec<(u32, FmodGuid)>,
+}
+
+fn parse_modb_chunk(b: &[u8]) -> Option<FmodModulator> {
+    if b.len() < 46 {
+        return None;
+    }
+    // `fmodstudio.dll!0x1800b23cc..0x1800b245e`: bank ver >= 0x55 prefixes `MODB` with a 2-byte
+    // subheader (`0x002c`) before `guid` (`[2..18]`) and `owner_guid` (`[18..34]`).
+    let guid = FmodGuid::from_slice(&b[2..18])?;
+    let owner_guid = FmodGuid::from_slice(&b[18..34]).unwrap_or_default();
+    let property_id = u32::from_le_bytes(b[34..38].try_into().ok()?);
+    let mtype = u32::from_le_bytes(b[38..42].try_into().ok()?);
+    let read_f32 = |off: usize, def: f32| -> f32 {
+        if off + 4 <= b.len() {
+            let v = f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+            if v.is_finite() { v } else { def }
+        } else {
+            def
+        }
+    };
+    let kind = match mtype {
+        0 => FmodModulatorKind::Ahdsr {
+            initial_value: read_f32(46, -80.0),
+            peak_value: read_f32(50, 0.0),
+            sustain_value: read_f32(54, 0.0),
+            attack_time_ms: read_f32(58, 0.0).max(0.0),
+            hold_time_ms: read_f32(62, 0.0).max(0.0),
+            decay_time_ms: read_f32(66, 0.0).max(0.0),
+            release_time_ms: read_f32(70, 0.0).max(0.0),
+            attack_shape: read_f32(74, 0.0),
+            decay_shape: read_f32(78, 0.0),
+            release_shape: read_f32(82, 0.0),
+            final_value: read_f32(86, -80.0),
+        },
+        1 => FmodModulatorKind::Randomizer {
+            amount: read_f32(46, 0.0),
+        },
+        3 => {
+            let shape = if b.len() >= 50 {
+                u32::from_le_bytes(b[46..50].try_into().unwrap())
+            } else {
+                0
+            };
+            FmodModulatorKind::Lfo {
+                shape,
+                rate_hz: read_f32(54, 0.0).max(0.0),
+                depth: read_f32(58, 0.0),
+                phase_deg: read_f32(62, 0.0),
+                direction: read_f32(66, 0.0),
+            }
+        }
+        other => FmodModulatorKind::Other { mtype: other },
+    };
+    Some(FmodModulator {
+        guid,
+        owner_guid,
+        property_id,
+        kind,
+        param_curves: Vec::new(),
+    })
 }
 
 fn parse_prps_list(
@@ -2251,7 +2439,7 @@ fn parse_prps_list(
         let pid = u32::from_le_bytes(b[0..4].try_into().unwrap());
         let map_g = FmodGuid::from_slice(&b[8..24]).unwrap_or_default();
         let map = maps.get(&map_g).cloned();
-        let Some((ctrl_items, _)) = read_packed_fixed_array(b, 24) else {
+        let Some((ctrl_items, after_ctrls)) = read_packed_fixed_array(b, 24) else {
             continue;
         };
         for ci in ctrl_items {
@@ -2277,7 +2465,14 @@ fn parse_prps_list(
                 1 => out.pitch_semitone_curves.push(bound),
                 4 => out.fade_curves.push(bound),
                 p if p >= 1000 => out.dsp_param_curves.push((p, bound)),
-                _ => {}
+                other => out.extra_curves.push((other, bound)),
+            }
+        }
+        if let Some((mod_items, _)) = read_packed_fixed_array(b, after_ctrls) {
+            for mi in mod_items {
+                if let Some(mg) = FmodGuid::from_slice(mi) {
+                    out.modulator_guids.push((pid, mg));
+                }
             }
         }
     }
@@ -2378,9 +2573,78 @@ struct RawMuit {
     props: ParsedProps,
 }
 
+/// Recursively flattens a `MUIT` playlist (including nested `MUIT` sub-playlists such as
+/// `Escort_Cosworth_GrpA.bank` `event:/backfire_int`, `A1-O1-1`) with a cycle guard.
+#[allow(clippy::too_many_arguments)]
+fn flatten_muit_playlist(
+    muit_guid: FmodGuid,
+    muits: &HashMap<FmodGuid, RawMuit>,
+    waits: &HashMap<FmodGuid, RawWait>,
+    wavs: &HashMap<FmodGuid, (usize, usize)>,
+    bank: &FmodBank,
+    weight_scale: f32,
+    vol_db_offset: f32,
+    pitch_offset: f32,
+    visited: &mut Vec<FmodGuid>,
+    out: &mut Vec<FmodSampleRef>,
+) {
+    if visited.len() >= 16 || visited.contains(&muit_guid) {
+        return;
+    }
+    let Some(m) = muits.get(&muit_guid) else {
+        return;
+    };
+    visited.push(muit_guid);
+    for &(child_g, raw_weight) in &m.entries {
+        let w = raw_weight.max(1.0) * weight_scale;
+        if let Some(cw) = waits.get(&child_g) {
+            if let Some(&(snd_idx, smp_idx)) = wavs.get(&cw.wav_g) {
+                let sname = bank
+                    .fsb5_sections
+                    .get(snd_idx)
+                    .and_then(|s| s.samples.get(smp_idx))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                out.push(FmodSampleRef {
+                    snd_index: snd_idx,
+                    sample_index: smp_idx,
+                    sample_name: sname,
+                    weight: w,
+                    volume_db: vol_db_offset + cw.inst.volume_db,
+                    pitch_semitones: pitch_offset + cw.inst.pitch_semitones,
+                });
+            }
+        } else if let Some(child_m) = muits.get(&child_g) {
+            flatten_muit_playlist(
+                child_g,
+                muits,
+                waits,
+                wavs,
+                bank,
+                w,
+                vol_db_offset + child_m.inst.volume_db,
+                pitch_offset + child_m.inst.pitch_semitones,
+                visited,
+                out,
+            );
+        }
+    }
+    visited.pop();
+}
+
+/// Per `fmodstudio.dll!0x180017b40..0x180017d24`, `0x18006a14a`, and `0x180062dd9` (`A1-O1-2`):
+/// when a `SEFF` send level or `BUS` fader has non-empty `PROP pid=0` automation curves, FMOD
+/// initializes the additive dB accumulator at `0.0` and replaces the static `level_db`/`volume_db`
+/// (including `-80.0 dB` rest knobs on `200` RSF sends) with the evaluated curves.
+#[inline]
+fn effective_automated_db(static_db: f32, curves: &[FmodBoundCurve]) -> f32 {
+    if curves.is_empty() { static_db } else { 0.0 }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_event(
     evtb: &[u8],
+    ev_props: &ParsedProps,
     bank: &FmodBank,
     strings: &HashMap<FmodGuid, String>,
     pmlos: &HashMap<FmodGuid, RawPmlo>,
@@ -2390,7 +2654,12 @@ fn resolve_event(
     bus_effects_map: &HashMap<FmodGuid, FmodBusEffect>,
     waits: &HashMap<FmodGuid, RawWait>,
     muits: &HashMap<FmodGuid, RawMuit>,
-) -> Option<FmodEventGraph> {
+    modulators: &HashMap<FmodGuid, FmodModulator>,
+) -> Option<(
+    FmodEventGraph,
+    Vec<FmodEventModulatorBinding>,
+    Vec<FmodExtraPropCurve>,
+)> {
     if evtb.len() < 95 {
         return None;
     }
@@ -2489,6 +2758,36 @@ fn resolve_event(
 
     let mbus = buses.get(&mbus_g);
     let mut instruments = Vec::new();
+    let mut ev_modulators: Vec<FmodEventModulatorBinding> = Vec::new();
+    let mut ev_extra_curves: Vec<FmodExtraPropCurve> = Vec::new();
+
+    for &(pid, mg) in &ev_props.modulator_guids {
+        if let Some(m) = modulators.get(&mg) {
+            ev_modulators.push(FmodEventModulatorBinding {
+                instrument_index: None,
+                property_id: pid,
+                modulator: m.clone(),
+            });
+        }
+    }
+    for (pid, c) in &ev_props.extra_curves {
+        ev_extra_curves.push(FmodExtraPropCurve {
+            instrument_index: None,
+            property_id: *pid,
+            curve: c.clone(),
+        });
+    }
+    if let Some(mb) = mbus {
+        for &(pid, mg) in &mb.props.modulator_guids {
+            if let Some(m) = modulators.get(&mg) {
+                ev_modulators.push(FmodEventModulatorBinding {
+                    instrument_index: None,
+                    property_id: pid,
+                    modulator: m.clone(),
+                });
+            }
+        }
+    }
 
     for ig in inst_order {
         let range_gates = inst_ranges.remove(&ig).unwrap_or_default();
@@ -2510,6 +2809,23 @@ fn resolve_event(
                 volume_db: 0.0,
                 pitch_semitones: 0.0,
             };
+            let inst_idx = instruments.len();
+            for &(pid, mg) in &w.props.modulator_guids {
+                if let Some(m) = modulators.get(&mg) {
+                    ev_modulators.push(FmodEventModulatorBinding {
+                        instrument_index: Some(inst_idx),
+                        property_id: pid,
+                        modulator: m.clone(),
+                    });
+                }
+            }
+            for (pid, c) in &w.props.extra_curves {
+                ev_extra_curves.push(FmodExtraPropCurve {
+                    instrument_index: Some(inst_idx),
+                    property_id: *pid,
+                    curve: c.clone(),
+                });
+            }
             instruments.push(build_layer_instrument(
                 vec![sample_ref],
                 false,
@@ -2524,27 +2840,37 @@ fn resolve_event(
             ));
         } else if let Some(m) = muits.get(&ig) {
             let mut playlist = Vec::new();
-            for &(child_g, weight) in &m.entries {
-                if let Some(cw) = waits.get(&child_g)
-                    && let Some(&(snd_idx, smp_idx)) = wavs.get(&cw.wav_g)
-                {
-                    let sname = bank
-                        .fsb5_sections
-                        .get(snd_idx)
-                        .and_then(|s| s.samples.get(smp_idx))
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default();
-                    playlist.push(FmodSampleRef {
-                        snd_index: snd_idx,
-                        sample_index: smp_idx,
-                        sample_name: sname,
-                        weight: weight.max(1.0),
-                        volume_db: cw.inst.volume_db,
-                        pitch_semitones: cw.inst.pitch_semitones,
+            let mut visited = Vec::with_capacity(4);
+            flatten_muit_playlist(
+                ig,
+                muits,
+                waits,
+                wavs,
+                bank,
+                1.0,
+                0.0,
+                0.0,
+                &mut visited,
+                &mut playlist,
+            );
+            if !playlist.is_empty() {
+                let inst_idx = instruments.len();
+                for &(pid, mg) in &m.props.modulator_guids {
+                    if let Some(mmod) = modulators.get(&mg) {
+                        ev_modulators.push(FmodEventModulatorBinding {
+                            instrument_index: Some(inst_idx),
+                            property_id: pid,
+                            modulator: mmod.clone(),
+                        });
+                    }
+                }
+                for (pid, c) in &m.props.extra_curves {
+                    ev_extra_curves.push(FmodExtraPropCurve {
+                        instrument_index: Some(inst_idx),
+                        property_id: *pid,
+                        curve: c.clone(),
                     });
                 }
-            }
-            if !playlist.is_empty() {
                 instruments.push(build_layer_instrument(
                     playlist,
                     true,
@@ -2577,7 +2903,7 @@ fn resolve_event(
             } else if let Some(seff) = seffs.get(eg) {
                 let route = FmodSendRoute {
                     target_bus: seff.target_rbus,
-                    level_db: seff.level_db,
+                    level_db: effective_automated_db(seff.level_db, &seff.props.volume_db_curves),
                     volume_db_curves: seff.props.volume_db_curves.clone(),
                 };
                 pre_ops.push(FmodBusOp::Send(route.clone()));
@@ -2597,7 +2923,7 @@ fn resolve_event(
             } else if let Some(seff) = seffs.get(eg) {
                 let route = FmodSendRoute {
                     target_bus: seff.target_rbus,
-                    level_db: seff.level_db,
+                    level_db: effective_automated_db(seff.level_db, &seff.props.volume_db_curves),
                     volume_db_curves: seff.props.volume_db_curves.clone(),
                 };
                 post_ops.push(FmodBusOp::Send(route.clone()));
@@ -2609,7 +2935,7 @@ fn resolve_event(
             pre_ops,
             pre_effects,
             pre_sends,
-            volume_db: raw.volume_db,
+            volume_db: effective_automated_db(raw.volume_db, &raw.props.volume_db_curves),
             volume_db_curves: raw.props.volume_db_curves.clone(),
             post_ops,
             post_effects,
@@ -2658,17 +2984,21 @@ fn resolve_event(
     }
     let return_buses = topological_sort_returns(raw_returns);
 
-    Some(FmodEventGraph {
-        guid,
-        path,
-        fluctuation_length_s,
-        instruments,
-        bus_effects: event_bus_effects,
-        track_buses,
-        return_buses,
-        master_pre_effects,
-        master_post_effects,
-    })
+    Some((
+        FmodEventGraph {
+            guid,
+            path,
+            fluctuation_length_s,
+            instruments,
+            bus_effects: event_bus_effects,
+            track_buses,
+            return_buses,
+            master_pre_effects,
+            master_post_effects,
+        },
+        ev_modulators,
+        ev_extra_curves,
+    ))
 }
 
 /// Topologically sorts reachable `RBUS` return nodes via Kahn's algorithm so any acyclic send
@@ -2986,26 +3316,30 @@ fn collect_bus_gain_paths(
         if out.len() >= MAX_BUS_GAIN_PATHS {
             break;
         }
-        if let Some(seff) = seffs.get(eff_g)
-            && seff.level_db > -79.5
-        {
-            let mut next_curves = acc_curves.to_vec();
-            next_curves.extend(seff.props.volume_db_curves.iter().cloned());
-            collect_bus_gain_paths(
-                seff.target_rbus,
-                buses,
-                seffs,
-                acc_db + seff.level_db,
-                &next_curves,
-                visited,
-                out,
-            );
+        if let Some(seff) = seffs.get(eff_g) {
+            let eff_level_db = effective_automated_db(seff.level_db, &seff.props.volume_db_curves);
+            if eff_level_db > -79.5 || !seff.props.volume_db_curves.is_empty() {
+                let mut next_curves = acc_curves.to_vec();
+                next_curves.extend(seff.props.volume_db_curves.iter().cloned());
+                collect_bus_gain_paths(
+                    seff.target_rbus,
+                    buses,
+                    seffs,
+                    acc_db + eff_level_db,
+                    &next_curves,
+                    visited,
+                    out,
+                );
+            }
         }
     }
 
     // 2. Dry fader path + post-fader send effects (`a2` in `BUS `).
-    if bus.volume_db > -79.5 && out.len() < MAX_BUS_GAIN_PATHS {
-        let dry_db = acc_db + bus.volume_db;
+    let eff_bus_db = effective_automated_db(bus.volume_db, &bus.props.volume_db_curves);
+    if (eff_bus_db > -79.5 || !bus.props.volume_db_curves.is_empty())
+        && out.len() < MAX_BUS_GAIN_PATHS
+    {
+        let dry_db = acc_db + eff_bus_db;
         let mut dry_curves = acc_curves.to_vec();
         dry_curves.extend(bus.props.volume_db_curves.iter().cloned());
 
@@ -3018,20 +3352,22 @@ fn collect_bus_gain_paths(
             if out.len() >= MAX_BUS_GAIN_PATHS {
                 break;
             }
-            if let Some(seff) = seffs.get(eff_g)
-                && seff.level_db > -79.5
-            {
-                let mut post_curves = dry_curves.clone();
-                post_curves.extend(seff.props.volume_db_curves.iter().cloned());
-                collect_bus_gain_paths(
-                    seff.target_rbus,
-                    buses,
-                    seffs,
-                    dry_db + seff.level_db,
-                    &post_curves,
-                    visited,
-                    out,
-                );
+            if let Some(seff) = seffs.get(eff_g) {
+                let eff_level_db =
+                    effective_automated_db(seff.level_db, &seff.props.volume_db_curves);
+                if eff_level_db > -79.5 || !seff.props.volume_db_curves.is_empty() {
+                    let mut post_curves = dry_curves.clone();
+                    post_curves.extend(seff.props.volume_db_curves.iter().cloned());
+                    collect_bus_gain_paths(
+                        seff.target_rbus,
+                        buses,
+                        seffs,
+                        dry_db + eff_level_db,
+                        &post_curves,
+                        visited,
+                        out,
+                    );
+                }
             }
         }
     }
@@ -3638,5 +3974,86 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r1_a1_fmod_nested_muit_automated_seff_modulators_and_extra_prop_curves() {
+        let fmod_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/AudioFMOD");
+        if !fmod_dir.is_dir() {
+            return;
+        }
+        // A1-O1-1: Escort_Cosworth_GrpA.bank nested MUIT inside event:/backfire_int resolves 7 WAIT samples.
+        let escort_bank = fs::read(fmod_dir.join("Escort_Cosworth_GrpA.bank")).unwrap();
+        let escort_str = fs::read(fmod_dir.join("Escort_Cosworth_GrpA.strings.bank")).unwrap();
+        let escort = FmodStudioProject::parse(&escort_bank, Some(&escort_str)).unwrap();
+        let bf_int = escort
+            .event("event:/backfire_int")
+            .expect("Escort_Cosworth_GrpA event:/backfire_int");
+        assert!(
+            bf_int.instruments.iter().any(|inst| inst.samples.len() == 7),
+            "nested MUIT in Escort_Cosworth_GrpA event:/backfire_int must flatten all 7 WAIT samples"
+        );
+
+        // A1-O1-2: Ascona_400.bank automated -80 dB SEFFs must NOT be pruned or left at -80 dB base.
+        let ascona_bank = fs::read(fmod_dir.join("Ascona_400.bank")).unwrap();
+        let ascona_str = fs::read(fmod_dir.join("Ascona_400.strings.bank")).unwrap();
+        let ascona = FmodStudioProject::parse(&ascona_bank, Some(&ascona_str)).unwrap();
+        let mut automated_sends_zero_base = 0usize;
+        for ev in ascona.events.values() {
+            for bus in ev.track_buses.iter().chain(&ev.return_buses) {
+                for s in bus.pre_sends.iter().chain(&bus.post_sends) {
+                    if !s.volume_db_curves.is_empty() {
+                        assert!(
+                            s.level_db.abs() < 1e-4,
+                            "automated SEFF must use 0.0 base per fmodstudio.dll!0x180017b40, got {}",
+                            s.level_db
+                        );
+                        automated_sends_zero_base += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            automated_sends_zero_base >= 21,
+            "expected >=21 automated sends in Ascona_400, got {automated_sends_zero_base}"
+        );
+
+        // A1-O1-3 & A1-O1-4: MODB modulators parsed across Ascona_400 + Impreza_GC8_555 (with MODU pid=23/27 curves)
+        // and Citroen_C2_S1600 (EVNT pid=10 Cone Angle curve) + 208_R2 (WAIT pid=11 curve).
+        assert!(
+            !ascona.modulators.is_empty(),
+            "Ascona_400.bank must parse MODB modulators"
+        );
+        assert!(
+            ascona.event_modulators.values().map(Vec::len).sum::<usize>() > 0,
+            "Ascona_400.bank must bind PROP a2 modulators to events"
+        );
+        let imp_bank = fs::read(fmod_dir.join("Impreza_GC8_555.bank")).unwrap();
+        let imp_str = fs::read(fmod_dir.join("Impreza_GC8_555.strings.bank")).unwrap();
+        let imp = FmodStudioProject::parse(&imp_bank, Some(&imp_str)).unwrap();
+        let modu_param_curves: usize = imp.modulators.values().map(|m| m.param_curves.len()).sum();
+        assert!(
+            modu_param_curves >= 30,
+            "expected >=30 MODU pid=23/27 curves in Impreza_GC8_555, got {modu_param_curves}"
+        );
+
+        let c2_bank = fs::read(fmod_dir.join("Citroen_C2_S1600.bank")).unwrap();
+        let c2_str = fs::read(fmod_dir.join("Citroen_C2_S1600.strings.bank")).unwrap();
+        let c2 = FmodStudioProject::parse(&c2_bank, Some(&c2_str)).unwrap();
+        let c2_evnt_pid10 = c2
+            .event_extra_prop_curves
+            .get("event:/engine_ext")
+            .is_some_and(|v| v.iter().any(|c| c.instrument_index.is_none() && c.property_id == 10));
+        assert!(c2_evnt_pid10, "Citroen_C2_S1600 event:/engine_ext must retain EVNT pid=10 curve");
+
+        let r2_bank = fs::read(fmod_dir.join("208_R2.bank")).unwrap();
+        let r2_str = fs::read(fmod_dir.join("208_R2.strings.bank")).unwrap();
+        let r2 = FmodStudioProject::parse(&r2_bank, Some(&r2_str)).unwrap();
+        let r2_pid11 = r2
+            .event_extra_prop_curves
+            .values()
+            .flatten()
+            .any(|c| c.instrument_index.is_some() && c.property_id == 11);
+        assert!(r2_pid11, "208_R2 must retain WAIT pid=11 start-offset curves");
     }
 }

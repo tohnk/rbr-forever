@@ -1912,13 +1912,13 @@ impl BusDspChain {
                     }
                 }
                 FmodDspEffectKind::ChannelMix {
+                    output_grouping,
                     gain_db,
-                    ..
+                    output_ch,
                 } => {
-                    // Mono bus fallback: average authored L/R linear gain trims.
-                    let gl = db_to_lin(sanitize_f32(gain_db[0], 0.0).clamp(-80.0, 10.0));
-                    let gr = db_to_lin(sanitize_f32(gain_db[1], 0.0).clamp(-80.0, 10.0));
-                    let g = 0.5 * (gl + gr);
+                    // Mono bus fallback: honor `output_grouping` and `output_ch` via exact stereo matrix fold (`A3-O1-1`).
+                    let m = build_channel_mix_stereo_matrix(output_grouping, &gain_db, output_ch);
+                    let g = 0.5 * (m[0][0] + m[0][1] + m[1][0] + m[1][1]);
                     if (g - 1.0).abs() > 1e-4 {
                         self.stages.push(DspStage::Gain(g));
                     }
@@ -2111,6 +2111,9 @@ impl BusDspChain {
 
 /// Computes the stereo 2×2 downmix/trim matrix `[[m_ll, m_lr], [m_rl, m_rr]]` for an FMOD
 /// `FMOD_DSP_TYPE_CHANNELMIX` (`33`) stage (`output_grouping`, `gain_db[0..8]`, `output_ch[0..2]`).
+///
+/// Exact channel counts, modulo wrapping, and speaker-downmix weights per
+/// `fmod.dll!0x180106f7b..0x18010703b`, `0x180107314`, and `0x1801b3fc0` (`A3-O1-1`).
 fn build_channel_mix_stereo_matrix(
     output_grouping: i32,
     gain_db: &[f32; 8],
@@ -2122,15 +2125,46 @@ fn build_channel_mix_stereo_matrix(
         // `FMOD_DSP_CHANNELMIX_OUTPUT_ALLMONO`: equal-power/average fold into both stereo channels.
         return [[0.5 * g0, 0.5 * g1], [0.5 * g0, 0.5 * g1]];
     }
+    let num_out = match output_grouping {
+        0 | 2 => 2,      // DEFAULT (stereo) / ALLSTEREO
+        3 => 4,          // ALLQUAD
+        4 | 6 => 6,      // ALL5POINT1 / ALLLFE (6ch layout in `fmod.dll!0x180106f7b`)
+        5 => 8,          // ALL7POINT1
+        7 => 12,         // ALL7POINT1POINT4
+        _ => 2,
+    };
     let mut m = [[0.0f32; 2]; 2];
-    for (in_ch, (&g, &dst)) in [g0, g1].iter().zip(&output_ch).enumerate() {
+    for (in_ch, (&g, &dst_raw)) in [g0, g1].iter().zip(&output_ch).enumerate() {
+        let dst = if dst_raw >= 0 {
+            dst_raw.rem_euclid(num_out)
+        } else {
+            in_ch as i32
+        };
         let (wl, wr) = match (output_grouping, dst) {
-            // 5.1 / 7.1 center (`2`) or LFE (`3`) folds symmetrically at -3 dB (`0.7071`).
-            (4 | 5, 2 | 3) => (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
-            // Surround/Quad odd channels route right; even channels route left.
-            (_, d) if d >= 0 && (d & 1) == 1 => (0.0, 1.0),
-            (_, d) if d >= 0 => (1.0, 0.0),
-            _ => (if in_ch == 0 { 1.0 } else { 0.0 }, if in_ch == 1 { 1.0 } else { 0.0 }),
+            // Stereo / default: FL -> L, FR -> R.
+            (0 | 2, 0) => (1.0, 0.0),
+            (0 | 2, 1) => (0.0, 1.0),
+            // Quad (`3`): FL=0, FR=1, BL=2 (-3.01 dB L), BR=3 (-3.01 dB R) (`fmod.dll!0x1800f5e50`).
+            (3, 0) => (1.0, 0.0),
+            (3, 1) => (0.0, 1.0),
+            (3, 2) => (std::f32::consts::FRAC_1_SQRT_2, 0.0),
+            (3, 3) => (0.0, std::f32::consts::FRAC_1_SQRT_2),
+            // 5.1 (`4`), 7.1 (`5`), ALLLFE (`6`), 7.1.4 (`7`) per `fmod.dll!0x1801b3fc0`:
+            // FL=0, FR=1, C=2 (-3.01 dB L+R), LFE=3 (dropped on stereo speaker output),
+            // BL=4 (-3.01 dB L), BR=5 (-3.01 dB R), SL=6 (0.596 L), SR=7 (0.596 R).
+            (4..=7, 0) => (1.0, 0.0),
+            (4..=7, 1) => (0.0, 1.0),
+            (4..=7, 2) => (
+                std::f32::consts::FRAC_1_SQRT_2,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ),
+            (4..=7, 3) => (0.0, 0.0),
+            (4..=7, 4) => (std::f32::consts::FRAC_1_SQRT_2, 0.0),
+            (4..=7, 5) => (0.0, std::f32::consts::FRAC_1_SQRT_2),
+            (4..=7, 6 | 8 | 10) => (0.596, 0.0),
+            (4..=7, 7 | 9 | 11) => (0.0, 0.596),
+            (_, d) if (d & 1) == 1 => (0.0, 1.0),
+            _ => (1.0, 0.0),
         };
         m[0][in_ch] += g * wl;
         m[1][in_ch] += g * wr;
@@ -2206,8 +2240,12 @@ impl StereoBusDspChain {
         self.built_sr = sr;
         self.segments.clear();
         let mut pending: Vec<FmodBusEffect> = Vec::new();
-        for eff in self.defs.clone() {
+        let defs = self.defs.clone();
+        let mut idx = 0usize;
+        while idx < defs.len() {
+            let eff = &defs[idx];
             if eff.bypassed {
+                idx += 1;
                 continue;
             }
             match &eff.kind {
@@ -2222,19 +2260,50 @@ impl StereoBusDspChain {
                     let wet_clamped = sanitize_f32(*wet_db, 0.0).clamp(-80.0, 10.0);
                     let dry_clamped = sanitize_f32(*dry_db, -80.0).clamp(-80.0, 10.0);
                     let wet_possible = wet_clamped > -79.5 || !wet_db_curves.is_empty();
+                    // Check if the next active effect is an 8-channel `ChannelMix` trimming the
+                    // multi-channel IR channels before stereo downmix (`A3-O1-1`: 7 RSF banks apply
+                    // `gain_db[5] = -4 dB` / `gain_db[7] = +2/+4 dB` right after 8ch ConvolutionReverb).
+                    let mut folded_ch_gains: Option<[f32; 8]> = None;
+                    let mut consumed_next_cm = None;
+                    if ir_data.channels > 2 && dry_clamped <= -79.5 {
+                        for (next_i, next_eff) in defs.iter().enumerate().skip(idx + 1) {
+                            if next_eff.bypassed {
+                                continue;
+                            }
+                            if let FmodDspEffectKind::ChannelMix {
+                                output_grouping,
+                                gain_db,
+                                output_ch,
+                            } = &next_eff.kind
+                                && matches!(*output_grouping, 0 | 3 | 4 | 5 | 6)
+                                && *output_ch == [0, 1]
+                                && gain_db[2..].iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
+                            {
+                                let mut g = [1.0f32; 8];
+                                for k in 0..8 {
+                                    g[k] = db_to_lin(sanitize_f32(gain_db[k], 0.0).clamp(-80.0, 10.0));
+                                }
+                                folded_ch_gains = Some(g);
+                                consumed_next_cm = Some(next_i);
+                            }
+                            break;
+                        }
+                    }
                     if wet_possible
-                        && let Some(conv) = StereoPartitionedConvolver::new(
+                        && let Some(conv) = StereoPartitionedConvolver::new_with_channel_gains(
                             ir_data,
                             sr,
                             wet_clamped,
                             dry_clamped,
                             *linked,
                             wet_db_curves,
+                            folded_ch_gains.as_ref(),
                         )
                     {
                         self.flush_pending_dual_mono(&mut pending, sr);
                         self.segments
                             .push(StereoDspSegment::Convolution(Box::new(conv)));
+                        idx = consumed_next_cm.map_or(idx + 1, |ci| ci + 1);
                         continue;
                     }
                 }
@@ -2252,11 +2321,13 @@ impl StereoBusDspChain {
                         self.flush_pending_dual_mono(&mut pending, sr);
                         self.segments.push(StereoDspSegment::ChannelMix { matrix });
                     }
+                    idx += 1;
                     continue;
                 }
                 _ => {}
             }
-            pending.push(eff);
+            pending.push(eff.clone());
+            idx += 1;
         }
         self.flush_pending_dual_mono(&mut pending, sr);
     }
@@ -3110,5 +3181,96 @@ mod tests {
             assert!(cm_count > 0, "Aston_Vantage_RGT.bank must decode ChannelMix (33) effects");
             assert_eq!(other_33, 0, "no dsp_type 33 may remain in FmodDspEffectKind::Other");
         }
+    }
+
+    #[test]
+    fn outer_r1_a3_channel_mix_surround_downmix_and_conv_reverb_trims() {
+        use rbr_formats::fmod_studio::FmodGuid;
+        use std::sync::Arc;
+
+        // 1. Quad (`output_grouping = 3`) routing ch0->2 (BL), ch1->3 (BR) must apply -3.01 dB
+        //    (`FRAC_1_SQRT_2`), NOT identity `1.0` (`BMW_M1_GrpB`/`BMW_M3_E30` rear downmix).
+        let cm_quad_rear = FmodBusEffect {
+            guid: FmodGuid([1; 16]),
+            dsp_type: 33,
+            bypassed: false,
+            kind: FmodDspEffectKind::ChannelMix {
+                output_grouping: 3,
+                gain_db: [0.0; 8],
+                output_ch: [2, 3],
+            },
+            param_curves: Vec::new(),
+        };
+        let mut stereo_q =
+            StereoBusDspChain::from_effects_for_sr(std::slice::from_ref(&cm_quad_rear), 48_000.0);
+        assert_eq!(stereo_q.stage_count(), 1, "Quad rear downmix must NOT be elided as identity");
+        let (ql, qr) = stereo_q.process_stereo(1.0, 1.0, 48_000.0);
+        assert!((ql - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4, "ql={ql}");
+        assert!((qr - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4, "qr={qr}");
+
+        // Mono `BusDspChain` also honors `output_grouping` + `output_ch` (no longer ignoring them).
+        let mut mono_q = BusDspChain::from_effects_for_sr(&[cm_quad_rear], 48_000.0);
+        let qm = mono_q.process(1.0, 48_000.0);
+        assert!((qm - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4, "qm={qm}");
+
+        // 2. 7.1 (`output_grouping = 5`) LFE (`dst = 3`) drops to 0.0 on stereo output;
+        //    SL/SR (`dst = 6/7`) apply FMOD's `0.596` surround weight (`fmod.dll!0x1801b3fc0`).
+        let m_lfe = build_channel_mix_stereo_matrix(5, &[0.0; 8], [3, 3]);
+        assert_eq!(m_lfe, [[0.0, 0.0], [0.0, 0.0]]);
+        let m_side = build_channel_mix_stereo_matrix(5, &[0.0; 8], [6, 7]);
+        assert!((m_side[0][0] - 0.596).abs() < 1e-4 && (m_side[1][1] - 0.596).abs() < 1e-4);
+
+        // 3. `ALLLFE` (`output_grouping = 6`) wraps modulo 6 channels (dst=6 -> 0 FL, dst=7 -> 1 FR).
+        let m_lfe_grp = build_channel_mix_stereo_matrix(6, &[0.0; 8], [6, 7]);
+        assert!((m_lfe_grp[0][0] - 1.0).abs() < 1e-4 && (m_lfe_grp[1][1] - 1.0).abs() < 1e-4);
+
+        // 4. 8-channel `ConvolutionReverb` followed by `ChannelMix` with `gain_db[5] = -6 dB`
+        //    folds channel-5 trim into the multi-channel IR stereo downmix instead of discarding it!
+        let mut pcm = vec![0i16; 8 * 8];
+        pcm[5] = 16_384;
+        let ir = Arc::new(rbr_formats::fmod_studio::FmodConvolutionIr {
+            channels: 8,
+            pcm_i16: pcm,
+        });
+        let conv_eff = FmodBusEffect {
+            guid: FmodGuid([2; 16]),
+            dsp_type: 27,
+            bypassed: false,
+            kind: FmodDspEffectKind::ConvolutionReverb {
+                ir: Some(ir),
+                ir_bytes_len: 8 * 8 * 2,
+                wet_db: 0.0,
+                dry_db: -80.0,
+                linked: true,
+                wet_db_curves: Vec::new(),
+            },
+            param_curves: Vec::new(),
+        };
+        let cm_trim = FmodBusEffect {
+            guid: FmodGuid([3; 16]),
+            dsp_type: 33,
+            bypassed: false,
+            kind: FmodDspEffectKind::ChannelMix {
+                output_grouping: 0,
+                gain_db: [0.0, 0.0, 0.0, 0.0, 0.0, -6.0, 0.0, 0.0],
+                output_ch: [0, 1],
+            },
+            param_curves: Vec::new(),
+        };
+        let mut c_plain =
+            StereoBusDspChain::from_effects_for_sr(std::slice::from_ref(&conv_eff), 48_000.0);
+        let mut c_trim = StereoBusDspChain::from_effects_for_sr(&[conv_eff, cm_trim], 48_000.0);
+        let mut r_plain = 0.0f32;
+        let mut r_trim = 0.0f32;
+        for s in 0..2048 {
+            let x = if s == 0 { 1.0 } else { 0.0 };
+            r_plain = r_plain.max(c_plain.process_stereo(x, x, 48_000.0).1.abs());
+            r_trim = r_trim.max(c_trim.process_stereo(x, x, 48_000.0).1.abs());
+        }
+        let ratio = r_trim / r_plain.max(1e-6);
+        assert!(
+            (ratio - db_to_lin(-6.0)).abs() < 0.05,
+            "ChannelMix gain_db[5]=-6 dB after 8ch ConvolutionReverb must attenuate R by ~0.501 (got ratio={ratio:.4})"
+        );
     }
 }

@@ -1542,9 +1542,11 @@ fn heldout_rerbr_wave1_formats_parity() {
     assert!((chrome.fresnel_max - 5.0).abs() < 1e-4);
     assert!(chrome.fresnel_power.abs() < 1e-6);
 
-    // RF2-3: `quantize_callout_distance` agrees with `snap_retail_distance` across `[22.5, 30.0) m`.
+    // RF2-3 / A1-O1-8: `quantize_callout_distance` agrees with `PaceNote.dll!0x10042070`
+    // (`floor(meters)` before midpoint lookup: `[22.0, 23.0) -> 15 -> None`, `[23.0, 30.0) -> 30`).
     assert_eq!(quantize_callout_distance(22.4), None);
-    assert_eq!(quantize_callout_distance(22.5), Some(30));
+    assert_eq!(quantize_callout_distance(22.9), None);
+    assert_eq!(quantize_callout_distance(23.0), Some(30));
     assert_eq!(quantize_callout_distance(25.0), Some(30));
     assert_eq!(quantize_callout_distance(29.9), Some(30));
 }

@@ -1786,12 +1786,12 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
         let cross_idx = probe_res
             .recording
             .frames
-            .windows(2)
-            .position(|w| w[0].speed_kmh > 5.45 && w[1].speed_kmh <= 5.40)
+            .windows(4)
+            .position(|w| w[0].speed_kmh > 5.45 && w[3].speed_kmh <= 5.35)
             .expect("braking trace must cross 1.5 m/s (5.4 km/h)");
-        // Start the 4-tick `0x20` window on the tick BEFORE crossing so tick 0 (`rep == 0`) is
+        // Start the 4-tick `0x20` window on `w[0]` (`cross_idx`) so tick 0 (`rep == 0`) is
         // strictly > 1.5 m/s and tick 1..3 drop <= 1.5 m/s.
-        let brake_before_cfh = (cross_idx as u16).saturating_sub(151).max(1);
+        let brake_before_cfh = (cross_idx as u16).saturating_sub(150).max(1);
         let run_rle_split = |cfh_splits: &[u16], use_cfh: bool| {
             let mut pkts = vec![
                 RplInputPacket {

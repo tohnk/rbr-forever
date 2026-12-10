@@ -552,6 +552,37 @@ pub(crate) fn is_legacy_button_overridden_by_sim_rig(
     false
 }
 
+/// Checks whether a bound digital button received an intra-frame rising press edge
+/// (`A6-O1-3`: prevents press+release taps within one frame from being dropped).
+#[must_use]
+fn bound_button_had_latched_press(
+    devices: &[LiveHidDevice],
+    binding: &ButtonBinding,
+    latched_presses: &[(usize, Option<MappedButton>, u32)],
+) -> bool {
+    if latched_presses.is_empty() {
+        return false;
+    }
+    let matches_btn = |mapped: Option<MappedButton>, raw_code: u32| -> bool {
+        match binding.button {
+            HidButtonId::Mapped(m) => mapped == Some(m),
+            HidButtonId::RawCode(c) => raw_code == c,
+            HidButtonId::AxisThreshold { .. } => false,
+        }
+    };
+    if let Some(dev_idx) = resolve_device_index(devices, &binding.device) {
+        return latched_presses
+            .iter()
+            .any(|&(di, m, rc)| di == dev_idx && matches_btn(m, rc));
+    }
+    if binding.device.is_none() {
+        return latched_presses
+            .iter()
+            .any(|&(_, m, rc)| matches_btn(m, rc));
+    }
+    false
+}
+
 /// Reads whether a bound digital button / shifter gate / POV hat threshold is pressed across `devices`.
 #[must_use]
 pub(crate) fn read_bound_button(devices: &[LiveHidDevice], binding: &ButtonBinding) -> bool {
@@ -626,10 +657,23 @@ impl JoyToKeyEvaluator {
         self.slots.clear();
     }
 
+    #[allow(dead_code)]
     pub fn update(
         &mut self,
         bindings: &[JoyToKeyBinding],
         devices: &[LiveHidDevice],
+        in_menu: bool,
+        dt_s: f32,
+        actions: &mut PadActions,
+    ) -> bool {
+        self.update_with_latched_presses(bindings, devices, &[], in_menu, dt_s, actions)
+    }
+
+    pub fn update_with_latched_presses(
+        &mut self,
+        bindings: &[JoyToKeyBinding],
+        devices: &[LiveHidDevice],
+        latched_presses: &[(usize, Option<MappedButton>, u32)],
         in_menu: bool,
         dt_s: f32,
         actions: &mut PadActions,
@@ -651,11 +695,13 @@ impl JoyToKeyEvaluator {
                 continue;
             }
             let pressed = read_bound_button(devices, &bind.button);
-            if pressed {
+            let latched_press =
+                bound_button_had_latched_press(devices, &bind.button, latched_presses);
+            if pressed || latched_press {
                 any_active = true;
             }
             if bind.action.is_held_action() {
-                if pressed {
+                if pressed || latched_press {
                     apply_joy_action(bind.action, actions);
                 }
                 slot.was_pressed = pressed;
@@ -671,7 +717,7 @@ impl JoyToKeyEvaluator {
             let mut fire = false;
             match bind.trigger {
                 JoyTriggerType::Instant => {
-                    if pressed && !slot.was_pressed {
+                    if (pressed && !slot.was_pressed) || latched_press {
                         fire = true;
                     }
                 }
@@ -2094,6 +2140,9 @@ impl InputManager {
         #[cfg(target_os = "linux")]
         let hid_active = self.linux_evdev.is_enabled();
         self.async_poller = AsyncInputPoller::new(input_rate_hz, hid_active);
+        if hid_active {
+            self.try_reprobe_constant_force(None);
+        }
     }
 
     /// Initializes the input manager, loading `PC_InputFilter.ini` (fallback `PC_InputFilter.ini.bak`)
@@ -2330,13 +2379,28 @@ impl InputManager {
     }
 
     /// Applies updated multi-USB sim-rig configuration (`controls.ini`) live, resetting transient
-    /// H-shifter & joy-to-key latches so menu capture presses never leak into driving.
+    /// H-shifter & joy-to-key latches so menu capture presses never leak into driving, and
+    /// re-probing native constant-force FFB whenever the bound steering device changes (`A6-O1-1`).
     pub fn set_sim_rig_config(&mut self, cfg: SimRigConfig) {
+        let prev_steer = self
+            .sim_rig
+            .steer
+            .device
+            .as_ref()
+            .map(|d| d.name.clone());
+        let next_steer = cfg.steer.device.as_ref().map(|d| d.name.clone());
         self.sim_rig = cfg;
         self.hshifter.reset();
         self.joy_eval.reset();
         self.seq_up_cooldown_s = 0.0;
         self.seq_down_cooldown_s = 0.0;
+        #[cfg(not(target_os = "linux"))]
+        let hid_active = self.gilrs.is_some();
+        #[cfg(target_os = "linux")]
+        let hid_active = self.linux_evdev.is_enabled();
+        if hid_active && prev_steer != next_steer {
+            self.try_reprobe_constant_force(None);
+        }
     }
 
     /// Returns the active sim-rig configuration.
@@ -2541,9 +2605,6 @@ impl InputManager {
     }
 
     fn try_reprobe_constant_force(&mut self, preferred_name: Option<&str>) {
-        if self.constant_force.is_connected() {
-            return;
-        }
         let pref = self
             .sim_rig
             .steer
@@ -2551,6 +2612,34 @@ impl InputManager {
             .as_ref()
             .map(|d| d.name.as_str())
             .or(preferred_name);
+        if self.constant_force.is_connected() {
+            // If a specific steering device is preferred (`sim_rig.steer.device`) and the
+            // currently connected FFB backend targets a different wheel, probe for the preferred
+            // wheel and switch only if it is actually present (`A6-O1-1`).
+            if let Some(want) = pref
+                && !self
+                    .constant_force
+                    .device_name()
+                    .is_some_and(|cf| Self::constant_force_matches_name(cf, want))
+            {
+                let probed = ConstantForceController::probe_native_with_hwnd_and_name(
+                    self.ffb_rate_hz,
+                    self.attached_hwnd,
+                    Some(want),
+                );
+                if let Some(cf_name) = probed.device_name()
+                    && Self::constant_force_matches_name(cf_name, want)
+                {
+                    eprintln!(
+                        "Constant-force FFB wheel switched to preferred device: {cf_name} ({} Hz)",
+                        probed.rate_hz()
+                    );
+                    probed.set_autocenter(self.ffb_autocenter);
+                    self.constant_force = probed;
+                }
+            }
+            return;
+        }
         let probed = ConstantForceController::probe_native_with_hwnd_and_name(
             self.ffb_rate_hz,
             self.attached_hwnd,
@@ -3195,7 +3284,7 @@ impl InputManager {
             // Legacy hardcoded gamepad button actions — suppressed per button/device whenever
             // claimed by an active `sim_rig.joy_to_key` binding or `sim_rig.hshifter` gate.
             #[cfg(target_os = "linux")]
-            for (dev_idx, mapped_btn, raw_code) in legacy_pressed_events {
+            for &(dev_idx, mapped_btn, raw_code) in &legacy_pressed_events {
                 let Some(dev) = live_devices.get(dev_idx) else {
                     continue;
                 };
@@ -3222,7 +3311,7 @@ impl InputManager {
                 }
             }
             #[cfg(not(target_os = "linux"))]
-            for (ev_id, btn, raw_code) in legacy_pressed_events {
+            for &(ev_id, btn, raw_code) in &legacy_pressed_events {
                 let Some(dev_idx) = live_pairs.iter().position(|(id, _)| *id == ev_id) else {
                     continue;
                 };
@@ -3249,12 +3338,30 @@ impl InputManager {
                 }
             }
 
-            // 1. Multi-USB Joy-to-Key dispatch (driving context).
+            // 1. Multi-USB Joy-to-Key dispatch (driving context), forwarding intra-frame rising
+            //    presses (`A6-O1-3`) so rapid press+release taps within one frame never drop.
             if !self.sim_rig.joy_to_key.is_empty() {
+                #[cfg(target_os = "linux")]
+                let joy_latched_presses = &legacy_pressed_events;
+                #[cfg(not(target_os = "linux"))]
+                let joy_latched_presses_owned: Vec<(usize, Option<MappedButton>, u32)> =
+                    legacy_pressed_events
+                        .iter()
+                        .filter_map(|&(ev_id, btn, raw_code)| {
+                            live_pairs
+                                .iter()
+                                .position(|(id, _)| *id == ev_id)
+                                .map(|dev_idx| (dev_idx, map_gilrs_button(btn), raw_code))
+                        })
+                        .collect();
+                #[cfg(not(target_os = "linux"))]
+                let joy_latched_presses = &joy_latched_presses_owned;
+
                 let mut joy_actions = PadActions::default();
-                let joy_active = self.joy_eval.update(
+                let joy_active = self.joy_eval.update_with_latched_presses(
                     &self.sim_rig.joy_to_key,
                     &live_devices,
+                    joy_latched_presses,
                     false,
                     dt_clamped,
                     &mut joy_actions,
@@ -4949,5 +5056,50 @@ mod tests {
             hat_axis_to_buttons(MappedAxis::DPadY, 1.0),
             Some([(MappedButton::DPadUp, true), (MappedButton::DPadDown, false)])
         );
+    }
+
+    #[test]
+    fn outer_r1_a6_joy_to_key_latches_intra_frame_press_release_tap() {
+        // A6-O1-3: a rapid press+release within a single poll frame leaves the live button state
+        // `false`, but `latched_presses` carries the rising press edge so `Instant` actions fire!
+        let dev_key = HidDeviceKey::new("Wheel Button Box".to_string(), Some((0x1234, 0x5678)), 0);
+        let released_devs = vec![LiveHidDevice {
+            key: dev_key.clone(),
+            axes: HashMap::new(),
+            buttons: HashMap::from([(HidButtonId::RawCode(42), (false, 0.0))]),
+            ff_supported: false,
+        }];
+        let bindings = vec![JoyToKeyBinding {
+            action: JoyAction::ShiftUp,
+            button: ButtonBinding {
+                device: Some(dev_key),
+                button: HidButtonId::RawCode(42),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: rbr_formats::sim_rig::JoyContext::Driving,
+        }];
+        let mut eval = JoyToKeyEvaluator::default();
+
+        // Without latched press, released snapshot does NOT fire.
+        let mut acts_plain = PadActions::default();
+        eval.update(&bindings, &released_devs, false, 0.016, &mut acts_plain);
+        assert!(!acts_plain.shift_up);
+
+        // With intra-frame latched press on device 0 raw_code 42, Instant action FIRES!
+        let mut acts_tap = PadActions::default();
+        let active = eval.update_with_latched_presses(
+            &bindings,
+            &released_devs,
+            &[(0, None, 42)],
+            false,
+            0.016,
+            &mut acts_tap,
+        );
+        assert!(active && acts_tap.shift_up, "A6-O1-3: intra-frame tap must trigger ShiftUp");
+
+        // Subsequent frame with no press must NOT double-fire.
+        let mut acts_next = PadActions::default();
+        eval.update_with_latched_presses(&bindings, &released_devs, &[], false, 0.016, &mut acts_next);
+        assert!(!acts_next.shift_up, "subsequent idle frame must not double-fire");
     }
 }

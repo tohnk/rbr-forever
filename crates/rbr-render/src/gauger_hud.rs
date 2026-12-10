@@ -335,21 +335,13 @@ struct GaugerFontStyle {
 }
 
 impl GaugerFontStyle {
-    fn from_font_name(name: &str) -> Self {
-        let low = name.trim().to_ascii_lowercase();
-        let monospace = low.contains("courier")
-            || low.contains("consolas")
-            || low.contains("lucida console")
-            || low.contains("ms gothic")
-            || low.contains("ms mincho")
-            || low.contains("mono")
-            || low.contains("fixed")
-            || low.contains("terminal");
-        let bold = low.contains("bold")
-            || low.contains("black")
-            || low.contains("heavy")
-            || low.contains("impact");
-        Self { monospace, bold }
+    /// Retail `GaugerPlugin.dll!0x10003478` (`A5-O1-3`): `D3DXCreateFont` unconditionally passes
+    /// `FW_BOLD (700)` and `FIXED_PITCH (1)` regardless of `FontName`.
+    fn from_font_name(_name: &str) -> Self {
+        Self {
+            monospace: true,
+            bold: true,
+        }
     }
 
     fn measure(&self, b: &crate::hud::HudBatch<'_>, text: &str, scale: f32) -> f32 {
@@ -547,7 +539,8 @@ pub(crate) fn emit_gauger_hud(
                 }
                 if draw_digits {
                     let pct = round_half_up_i32(steer.abs() * 100.0).clamp(0, 100);
-                    let txt = format!("{pct:>3} %");
+                    // Retail `GaugerPlugin.dll!0x1006d454` (`A5-O1-3`): `"%3d%s "` trailing space.
+                    let txt = format!("{pct:>3} % ");
                     let tw = font_style.measure(b, &txt, text_scale);
                     font_style.draw_shadow(
                         b,
@@ -866,11 +859,14 @@ mod tests {
 
     #[test]
     fn tier3_gauger_font_name_selects_monospace_vs_proportional_and_bold() {
-        assert!(!GaugerFontStyle::from_font_name("Arial").monospace);
-        assert!(GaugerFontStyle::from_font_name("Courier New").monospace);
-        assert!(GaugerFontStyle::from_font_name("Consolas").monospace);
-        assert!(GaugerFontStyle::from_font_name("MS Gothic").monospace);
-        assert!(GaugerFontStyle::from_font_name("Arial Bold").bold);
+        // A5-O1-3 (`GaugerPlugin.dll!0x10003478`): retail `D3DXCreateFont` unconditionally passes
+        // `FW_BOLD (700)` and `FIXED_PITCH (1)` regardless of `FontName`, and Steering digits
+        // format with trailing space (`"%3d%s "`, `0x1006d454`).
+        for name in ["Arial", "Courier New", "Consolas", "MS Gothic", "Arial Bold"] {
+            let st = GaugerFontStyle::from_font_name(name);
+            assert!(st.monospace, "{name} must resolve FIXED_PITCH monospace");
+            assert!(st.bold, "{name} must resolve FW_BOLD");
+        }
 
         let mut verts_prop = Vec::new();
         let mut inds_prop = Vec::new();
@@ -879,6 +875,7 @@ mod tests {
         let input = GaugerTelemetryInput {
             in_race: true,
             throttle: 0.75,
+            steering: 0.50,
             rpm: 6200.0,
             speed_kmh: 120.0,
             ..Default::default()
@@ -907,6 +904,10 @@ mod tests {
                 (w_i - w_w).abs() < 1e-4,
                 "monospace text_mono_width must assign identical cell width to 'i' and 'W': {w_i} vs {w_w}"
             );
+            // Verify Steering trailing space shifts digits left by 1 monospace cell.
+            let w_no_sp = b.text_mono_width(" 50 %", 1.2);
+            let w_sp = b.text_mono_width(" 50 % ", 1.2);
+            assert!(w_sp > w_no_sp + 1.0, "trailing space must widen Steering digits cell");
             emit_gauger_hud(&mut b, &st_prop, &input, 1280.0, 720.0);
         }
         {
@@ -915,10 +916,9 @@ mod tests {
         }
         let prop_xs: Vec<f32> = verts_prop.iter().filter(|v| v.params[0] == 1.0).map(|v| v.pos[0]).collect();
         let mono_xs: Vec<f32> = verts_mono.iter().filter(|v| v.params[0] == 1.0).map(|v| v.pos[0]).collect();
-        assert_eq!(prop_xs.len(), mono_xs.len());
-        assert_ne!(
+        assert_eq!(
             prop_xs, mono_xs,
-            "Courier New monospace Gauger font must place glyphs at distinct fixed-pitch coordinates vs Arial"
+            "A5-O1-3: retail FW_BOLD | FIXED_PITCH must lay out Arial and Courier New identically"
         );
     }
 }

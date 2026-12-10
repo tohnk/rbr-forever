@@ -3681,9 +3681,25 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, base_s: f32, s: 
     b.rect(bar_x, bar_y, bar_w, bar_h, srgb(255, 255, 255, 0.14));
     let fill = finite_clamp(hud.progress_01, 0.0, 1.0, 0.0);
     b.rect(bar_x, bar_y, bar_w * fill, bar_h, srgb(245, 166, 35, 0.95));
-    // Car marker pip on progress bar
-    let pip_x = (bar_x + bar_w * fill - 2.0 * s).clamp(bar_x, (bar_x + bar_w - 4.0 * s).max(bar_x));
-    b.rect(pip_x, bar_y - 2.0 * s, 4.0 * s, bar_h + 4.0 * s, srgb(255, 255, 255, 1.0));
+    // Car marker icon on progress bar: retail `PC_Generic_*.bnk` `STAGE_PROGRESS_MARKER` (`0x4df`,
+    // `RBR!0x00577590`, `A5-O1-4`), falling back to a crisp 4×11 white pip when bank absent.
+    let marker_cx = (bar_x + bar_w * fill).clamp(bar_x, bar_x + bar_w);
+    if let Some(sp) = b.generic.and_then(|g| g.sprite(hud_sprites::STAGE_PROGRESS_MARKER)) {
+        let mh = (bar_h + 6.0 * s).max(10.0 * s);
+        let mw = (mh * (sp.size_px[0] / sp.size_px[1].max(1.0))).max(6.0 * s);
+        let mx = (marker_cx - mw * 0.5).clamp(bar_x - mw * 0.25, bar_x + bar_w - mw * 0.75);
+        let my = bar_y + (bar_h - mh) * 0.5;
+        b.generic_sprite(
+            hud_sprites::STAGE_PROGRESS_MARKER,
+            [mx, my, mw, mh],
+            false,
+            false,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+    } else {
+        let pip_x = (marker_cx - 2.0 * s).clamp(bar_x, (bar_x + bar_w - 4.0 * s).max(bar_x));
+        b.rect(pip_x, bar_y - 2.0 * s, 4.0 * s, bar_h + 4.0 * s, srgb(255, 255, 255, 1.0));
+    }
 
     let rem_txt = format_stage_remaining_label(
         hud.distance_remaining_m,
@@ -4622,7 +4638,8 @@ fn draw_digidash_cluster_sprites(
             let col = if st.is_lit() {
                 st.rgba()
             } else {
-                [0.0, 0.0, 0.0, 0.42]
+                // Retail `RBR!0x0055c79e` (`A5-O1-2`): unlit `SHIFT_LED` alpha `0x4c/255 ≈ 0.30`.
+                [0.0, 0.0, 0.0, 0.30]
             };
             b.generic_sprite(
                 hud_sprites::SHIFT_LED,
@@ -4796,17 +4813,18 @@ fn draw_digidash_cluster_sprites(
         let Some([ww, wh]) = spr_sz(sid) else {
             continue;
         };
-        let col = match (wi, warn_states[wi]) {
-            (4, HudLampState::Warn) => srgb(255, 42, 34, 1.0),
-            (_, HudLampState::Critical) => {
+        // Retail `RBR!0x0055b479..0x0055b4ee` (`A5-O1-2`): active warning/critical lamps tint pure
+        // red (`0xffff0000`), while unlit & blink-off lamps draw at `0x80ffffff` (`alpha = 0.50`).
+        let col = match warn_states[wi] {
+            HudLampState::Critical => {
                 if blink_on {
-                    srgb(255, 42, 34, 1.0)
+                    [1.0, 0.0, 0.0, 1.0]
                 } else {
-                    [1.0, 1.0, 1.0, unlit_alpha]
+                    [1.0, 1.0, 1.0, 0.50]
                 }
             }
-            (_, HudLampState::Warn) => srgb(255, 180, 36, 1.0),
-            (_, HudLampState::Off) => [1.0, 1.0, 1.0, (unlit_alpha * 1.15).clamp(0.22, 0.48)],
+            HudLampState::Warn => [1.0, 0.0, 0.0, 1.0],
+            HudLampState::Off => [1.0, 1.0, 1.0, 0.50],
         };
         // Retail `0x0055b41e` sets alignment flag `0x3` (center X & Y) on warning lamp icons.
         let rect = clamp_rect(map_x(wx) - ww * 0.5, map_y(wy) - wh * 0.5, ww, wh);
@@ -5322,12 +5340,20 @@ fn draw_minidash_cluster_sprites(
             && (0..600).contains(&ly)
             && let Some([rw, rh]) = spr_sz(sid)
         {
-            let draw_y = if sid == hud_sprites::LABEL_X1000 {
-                (oy + 24.0 * s).min(map_y(ly))
-            } else {
-                map_y(ly)
-            };
-            b.generic_sprite(sid, clamp_rect(map_x(lx), draw_y, rw, rh), false, false, label_col);
+            // Retail `RBR!0x0055c625..0x0055c6f9` (`A5-O1-1`): place `LABEL_X1000` directly in
+            // the INI coordinate frame without ad-hoc vertical clamping.
+            b.generic_sprite(sid, clamp_rect(map_x(lx), map_y(ly), rw, rh), false, false, label_col);
+        }
+    }
+    // Retail `RBR!0x0055c677..0x0055c6f9` (`A5-O1-1`): Minidash draws RPM numbers `'2'..='7'`
+    // (`0x107..=0x10c`) at `digi.rpm_number_pos[1..7]` in the shared INI coordinate frame.
+    for (i, &[nx, ny]) in digi.rpm_number_pos.iter().enumerate().skip(1).take(6) {
+        let sid = hud_sprites::RPM_NUMBERS[i];
+        if (0..600).contains(&nx)
+            && (0..600).contains(&ny)
+            && let Some([rw, rh]) = spr_sz(sid)
+        {
+            b.generic_sprite(sid, clamp_rect(map_x(nx), map_y(ny), rw, rh), false, false, label_col);
         }
     }
 
@@ -5351,7 +5377,8 @@ fn draw_minidash_cluster_sprites(
             let col = if st.is_lit() {
                 st.rgba()
             } else {
-                [0.0, 0.0, 0.0, 0.42]
+                // Retail `RBR!0x0055c79e` (`A5-O1-2`): unlit `SHIFT_LED` alpha `0x4c/255 ≈ 0.30`.
+                [0.0, 0.0, 0.0, 0.30]
             };
             b.generic_sprite(
                 hud_sprites::SHIFT_LED,
@@ -5363,8 +5390,9 @@ fn draw_minidash_cluster_sprites(
         }
     }
 
-    // 3. Authentic 23-bar Minidash curved RPM arc (`esi in 2..25`, `RBR!0x0055b295..0x0055b2a6`)
-    //    using `digi.rev_led_pos[2..25]` mapped cleanly into the Minidash arc envelope.
+    // 3. Authentic 23-bar Minidash curved RPM arc (`esi in 2..25`, `RBR!0x0055b295..0x0055b2a6`,
+    //    `A5-O1-1`): place `digi.rev_led_pos[2..25]` directly via `map_x`/`map_y` in the authentic
+    //    INI coordinate frame (aligning with RPM numbers `'2'..='7'`, `RPM`, and `X1000`).
     const RETAIL_MINIDASH_RPM_THRESHOLDS: [f32; 23] = [
         2666.0, 3000.0, 3250.0, 3500.0, 3750.0, 4000.0, 4250.0, 4500.0, 4750.0, 5000.0, 5250.0,
         5500.0, 5750.0, 6000.0, 6250.0, 6500.0, 6750.0, 7000.0, 7250.0, 7500.0, 7750.0, 8000.0,
@@ -5375,30 +5403,18 @@ fn draw_minidash_cluster_sprites(
     } else {
         0.0
     };
-    let slice_pts = &digi.rev_led_pos[2..25];
-    let min_rx = slice_pts.iter().map(|p| p[0]).min().unwrap_or(36) as f32;
-    let max_rx = slice_pts.iter().map(|p| p[0]).max().unwrap_or(285) as f32;
-    let min_ry = slice_pts.iter().map(|p| p[1]).min().unwrap_or(54) as f32;
-    let max_ry = slice_pts.iter().map(|p| p[1]).max().unwrap_or(186) as f32;
-    let span_rx = (max_rx - min_rx).max(1.0);
-    let span_ry = (max_ry - min_ry).max(1.0);
-    let arc_x0 = ox + 12.0 * s;
-    let arc_y0 = oy + 40.0 * s;
-    let arc_w = (panel_w - 30.0 * s).max(80.0 * s);
-    let arc_h = (dash_h - 60.0 * s).max(52.0 * s);
-    for (i, &[rx, ry]) in slice_pts.iter().enumerate() {
+    for (i, &[rx, ry]) in digi.rev_led_pos[2..25].iter().enumerate() {
+        if !(0..600).contains(&rx) || !(0..600).contains(&ry) {
+            continue;
+        }
         let bar_idx = i + 2;
         let sid = hud_sprites::RPM_SEGMENTS[bar_idx];
         let Some([bw, bh]) = spr_sz(sid) else {
             continue;
         };
-        let nx = (rx as f32 - min_rx) / span_rx;
-        let ny = (ry as f32 - min_ry) / span_ry;
-        let px = arc_x0 + nx * (arc_w - bw).max(0.0);
-        let py = arc_y0 + ny * (arc_h - bh).max(0.0);
         let lit = engine_rpm >= RETAIL_MINIDASH_RPM_THRESHOLDS[i];
         let col = if lit { lit_white } else { dim_white };
-        b.generic_sprite(sid, clamp_rect(px, py, bw, bh), false, false, col);
+        b.generic_sprite(sid, clamp_rect(map_x(rx), map_y(ry), bw, bh), false, false, col);
     }
 
     // 4. Gear backlight (`0xe1`) + bright red active gear (`R/N/1..6`) at `layout.gear_x/gear_y`.
@@ -5471,17 +5487,18 @@ fn draw_minidash_cluster_sprites(
         let Some([ww, wh]) = spr_sz(sid) else {
             continue;
         };
-        let col = match (wi, warn_states[wi]) {
-            (4, HudLampState::Warn) => srgb(255, 42, 34, 1.0),
-            (_, HudLampState::Critical) => {
+        // Retail `RBR!0x0055b479..0x0055b4ee` (`A5-O1-2`): active warning/critical lamps tint pure
+        // red (`0xffff0000`), while unlit & blink-off lamps draw at `0x80ffffff` (`alpha = 0.50`).
+        let col = match warn_states[wi] {
+            HudLampState::Critical => {
                 if blink_on {
-                    srgb(255, 42, 34, 1.0)
+                    [1.0, 0.0, 0.0, 1.0]
                 } else {
-                    [1.0, 1.0, 1.0, unlit_alpha]
+                    [1.0, 1.0, 1.0, 0.50]
                 }
             }
-            (_, HudLampState::Warn) => srgb(255, 180, 36, 1.0),
-            (_, HudLampState::Off) => [1.0, 1.0, 1.0, (unlit_alpha * 1.15).clamp(0.22, 0.48)],
+            HudLampState::Warn => [1.0, 0.0, 0.0, 1.0],
+            HudLampState::Off => [1.0, 1.0, 1.0, 0.50],
         };
         let rect = clamp_rect(map_x(wx) - ww * 0.5, map_y(wy) - wh * 0.5, ww, wh);
         b.generic_sprite(sid, rect, false, false, col);
@@ -7139,46 +7156,72 @@ fn draw_menumap3d_ribbon(
         b.push_poly4(q.pts, zero_uv, q.color, solid_params);
     }
 
-    // Pass 3: Split pins (`marker_type == 23`), Start (green), Finish (checkered).
+    // Pass 3: Split pins (`0x022`), Start (`0x4e9`), Finish (`0x4eb`) (`RBR!0x005834c0`, `A5-O1-4`),
+    // rendering shipped `PC_Generic_*.bnk` sprites when loaded and falling back to vector markers.
     let split_outer_r = (3.4 * s).min(pad_m * 0.55);
     let split_inner_r = (2.2 * s).min(split_outer_r * 0.72);
+    let split_spr = b.generic.and_then(|g| g.sprite(hud_sprites::MENU_MAP_SPLIT));
     for (idx, sp) in m3d.split_positions.iter().enumerate() {
         if let Some((pt, _)) = project(*sp) {
-            b.circle_aa(pt[0], pt[1], split_outer_r, srgb(245, 248, 255, 0.95));
-            let col = if idx % 2 == 0 {
-                srgb(58, 196, 255, 1.0)
+            if let Some(spr) = split_spr {
+                let mh = (12.0 * s).min(pad_m * 1.4).max(7.0 * s);
+                let mw = mh * (spr.size_px[0] / spr.size_px[1].max(1.0));
+                let sx = (pt[0] - mw * 0.5).clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x));
+                let sy = (pt[1] - mh * 0.5).clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y));
+                b.generic_sprite(hud_sprites::MENU_MAP_SPLIT, [sx, sy, mw, mh], false, false, [1.0, 1.0, 1.0, 1.0]);
             } else {
-                srgb(255, 204, 46, 1.0)
-            };
-            b.circle_aa(pt[0], pt[1], split_inner_r, col);
+                b.circle_aa(pt[0], pt[1], split_outer_r, srgb(245, 248, 255, 0.95));
+                let col = if idx % 2 == 0 {
+                    srgb(58, 196, 255, 1.0)
+                } else {
+                    srgb(255, 204, 46, 1.0)
+                };
+                b.circle_aa(pt[0], pt[1], split_inner_r, col);
+            }
         }
     }
 
     if let Some(start_p) = m3d.start_pos.and_then(project).map(|(p, _)| p) {
-        let start_outer_r = (4.4 * s).min(pad_m * 0.65);
-        let start_inner_r = (3.0 * s).min(start_outer_r * 0.72);
-        b.circle_aa(start_p[0], start_p[1], start_outer_r, srgb(248, 252, 255, 0.98));
-        b.circle_aa(start_p[0], start_p[1], start_inner_r, srgb(42, 224, 108, 1.0));
+        if let Some(spr) = b.generic.and_then(|g| g.sprite(hud_sprites::MENU_MAP_START)) {
+            let mh = (14.0 * s).min(pad_m * 1.6).max(8.0 * s);
+            let mw = mh * (spr.size_px[0] / spr.size_px[1].max(1.0));
+            let sx = (start_p[0] - mw * 0.5).clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x));
+            let sy = (start_p[1] - mh * 0.5).clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y));
+            b.generic_sprite(hud_sprites::MENU_MAP_START, [sx, sy, mw, mh], false, false, [1.0, 1.0, 1.0, 1.0]);
+        } else {
+            let start_outer_r = (4.4 * s).min(pad_m * 0.65);
+            let start_inner_r = (3.0 * s).min(start_outer_r * 0.72);
+            b.circle_aa(start_p[0], start_p[1], start_outer_r, srgb(248, 252, 255, 0.98));
+            b.circle_aa(start_p[0], start_p[1], start_inner_r, srgb(42, 224, 108, 1.0));
+        }
     }
 
     if let Some(finish_p) = m3d.finish_pos.and_then(project).map(|(p, _)| p) {
-        let cell = (3.2 * s).max(2.0).min(pad_m * 0.42);
-        let fx = (finish_p[0] - cell).clamp(map_x + 2.0 * s, map_x + map_w - cell * 2.0 - 2.0 * s);
-        let fy = (finish_p[1] - cell).clamp(map_y + 2.0 * s, map_y + map_h - cell * 2.0 - 2.0 * s);
-        let w_sq = srgb(246, 250, 255, 0.98);
-        let b_sq = srgb(12, 16, 24, 0.98);
-        b.rect(fx, fy, cell, cell, w_sq);
-        b.rect(fx + cell, fy, cell, cell, b_sq);
-        b.rect(fx, fy + cell, cell, cell, b_sq);
-        b.rect(fx + cell, fy + cell, cell, cell, w_sq);
-        b.rect_outline(
-            fx - 1.0 * s,
-            fy - 1.0 * s,
-            cell * 2.0 + 2.0 * s,
-            cell * 2.0 + 2.0 * s,
-            (1.1 * s).max(0.8),
-            srgb(236, 52, 42, 0.98),
-        );
+        if let Some(spr) = b.generic.and_then(|g| g.sprite(hud_sprites::MENU_MAP_FINISH)) {
+            let mh = (14.0 * s).min(pad_m * 1.6).max(8.0 * s);
+            let mw = mh * (spr.size_px[0] / spr.size_px[1].max(1.0));
+            let fx = (finish_p[0] - mw * 0.5).clamp(map_x + 1.0, (map_x + map_w - mw - 1.0).max(map_x));
+            let fy = (finish_p[1] - mh * 0.5).clamp(map_y + 1.0, (map_y + map_h - mh - 1.0).max(map_y));
+            b.generic_sprite(hud_sprites::MENU_MAP_FINISH, [fx, fy, mw, mh], false, false, [1.0, 1.0, 1.0, 1.0]);
+        } else {
+            let cell = (3.2 * s).max(2.0).min(pad_m * 0.42);
+            let fx = (finish_p[0] - cell).clamp(map_x + 2.0 * s, map_x + map_w - cell * 2.0 - 2.0 * s);
+            let fy = (finish_p[1] - cell).clamp(map_y + 2.0 * s, map_y + map_h - cell * 2.0 - 2.0 * s);
+            let w_sq = srgb(246, 250, 255, 0.98);
+            let b_sq = srgb(12, 16, 24, 0.98);
+            b.rect(fx, fy, cell, cell, w_sq);
+            b.rect(fx + cell, fy, cell, cell, b_sq);
+            b.rect(fx, fy + cell, cell, cell, b_sq);
+            b.rect(fx + cell, fy + cell, cell, cell, w_sq);
+            b.rect_outline(
+                fx - 1.0 * s,
+                fy - 1.0 * s,
+                cell * 2.0 + 2.0 * s,
+                cell * 2.0 + 2.0 * s,
+                (1.1 * s).max(0.8),
+                srgb(236, 52, 42, 0.98),
+            );
+        }
     }
 
     true
@@ -13460,5 +13503,139 @@ mod tests {
             .count();
         assert_eq!(mode6_glyphs, 4, "ÉÁÖN must emit 4 mode-6 retail bitmap glyphs");
         assert_eq!(mode1_glyphs, 3, "'|', 'я', and unmapped 'Í' must fall back per-glyph to 3 mode-1 SDF quads");
+    }
+
+    #[test]
+    fn outer_r1_a5_minidash_rpm_numbers_warning_colors_and_map_progress_sprites() {
+        use super::{
+            HudBatch, HudCustomization, HudDashMode, HudLampState, HudState, HudVertex,
+            HudWarnings, draw_minidash_cluster, draw_stage_timer_panel,
+        };
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let atlas = crate::hud_generic::GenericHudAtlas::load(Some(&game_root));
+        if !atlas.available {
+            return;
+        }
+        // A5-O1-4: GenericHudAtlas must load `0x022`, `0x4df`, `0x4e9`, `0x4eb`.
+        for sid in [
+            rbr_formats::generic_bnk::hud_sprites::MENU_MAP_SPLIT,
+            rbr_formats::generic_bnk::hud_sprites::STAGE_PROGRESS_MARKER,
+            rbr_formats::generic_bnk::hud_sprites::MENU_MAP_START,
+            rbr_formats::generic_bnk::hud_sprites::MENU_MAP_FINISH,
+        ] {
+            assert!(
+                atlas.sprite(sid).is_some(),
+                "A5-O1-4: GenericHudAtlas must load sprite 0x{sid:03x}"
+            );
+        }
+
+        // A5-O1-1 & A5-O1-2: Minidash renders RPM numbers `'2'..='7'`, pure-red active Warn lamp,
+        // `0.50` Off lamp alpha, and `0.30` unlit SHIFT_LED alpha.
+        let hud = HudState {
+            stage_name: "HARWOOD FOREST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:45.12".to_string(),
+            penalty_text: None,
+            progress_01: 0.45,
+            distance_remaining_m: 2000.0,
+            distance_driven_m: 1600.0,
+            speed_kmh: 95.0,
+            engine_rpm: 4500.0,
+            redline_rpm: 8000.0,
+            shift_upshift_rpm: Some(7500.0),
+            is_top_gear: false,
+            turbo_boost_01: 0.4,
+            turbo_pressure_pa: Some(120_000.0),
+            engine_temp_c: 90.0,
+            gear_label: "3".to_string(),
+            auto_shift: false,
+            throttle: 0.5,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.0,
+            ffb_output: 0.0,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "COCKPIT".to_string(),
+            input_label: "WHEEL".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: HudDashMode::Minidash,
+            warnings: HudWarnings {
+                coolant: HudLampState::Warn,
+                alternator: HudLampState::Off,
+                ..HudWarnings::default()
+            },
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            hud_config: HudCustomization::default(),
+            countdown_overlay: None,
+        };
+        let (mut mv, mut mi) = (Vec::new(), Vec::new());
+        {
+            let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut mv, &mut mi, Some(&atlas));
+            draw_minidash_cluster(&mut b, &hud, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        let find_sprite_quad = |verts: &[HudVertex], sid: usize| -> Option<[HudVertex; 4]> {
+            let uv0 = atlas.sprite(sid)?.uv0;
+            verts
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .find(|q| {
+                    (q[0].params[0] - 6.0).abs() < 1e-4
+                        && (q[0].uv[0] - uv0[0]).abs() < 1e-5
+                        && (q[0].uv[1] - uv0[1]).abs() < 1e-5
+                })
+                .copied()
+        };
+        // A5-O1-1: Minidash RPM numbers `'2'..='7'` (`RPM_NUMBERS[1..7]`) must all be emitted.
+        for (i, &sid) in rbr_formats::generic_bnk::hud_sprites::RPM_NUMBERS[1..7].iter().enumerate() {
+            assert!(
+                find_sprite_quad(&mv, sid).is_some(),
+                "A5-O1-1: Minidash must emit RPM number '{}' sprite 0x{sid:03x}",
+                i + 2
+            );
+        }
+        // A5-O1-2: Unlit SHIFT_LED alpha == 0.30, Warn lamp == pure red `[1, 0, 0, 1]`, Off lamp alpha == 0.50.
+        let shift_q = find_sprite_quad(&mv, rbr_formats::generic_bnk::hud_sprites::SHIFT_LED)
+            .expect("SHIFT_LED quad");
+        assert!(
+            (shift_q[0].color[3] - 0.30).abs() < 1e-3,
+            "A5-O1-2: unlit SHIFT_LED alpha must be 0.30, got {:?}",
+            shift_q[0].color
+        );
+        let warn_q = find_sprite_quad(&mv, rbr_formats::generic_bnk::hud_sprites::WARNING_LAMPS[0])
+            .expect("coolant Warn lamp quad");
+        assert_eq!(
+            warn_q[0].color,
+            [1.0, 0.0, 0.0, 1.0],
+            "A5-O1-2: retail Warn lamp must tint pure red [1, 0, 0, 1]"
+        );
+        let off_q = find_sprite_quad(&mv, rbr_formats::generic_bnk::hud_sprites::WARNING_LAMPS[1])
+            .expect("alternator Off lamp quad");
+        assert!(
+            (off_q[0].color[3] - 0.50).abs() < 1e-3,
+            "A5-O1-2: retail Off lamp alpha must be 0.50, got {:?}",
+            off_q[0].color
+        );
+
+        // A5-O1-4: Stage timer progress bar renders `STAGE_PROGRESS_MARKER` (`0x4df`).
+        let (mut tv, mut ti) = (Vec::new(), Vec::new());
+        {
+            let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut tv, &mut ti, Some(&atlas));
+            draw_stage_timer_panel(&mut b, &hud, 1.0, 1.0);
+        }
+        assert!(
+            find_sprite_quad(&tv, rbr_formats::generic_bnk::hud_sprites::STAGE_PROGRESS_MARKER).is_some(),
+            "A5-O1-4: stage progress bar must emit retail sprite 0x4df"
+        );
     }
 }

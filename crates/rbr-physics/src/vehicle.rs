@@ -1177,6 +1177,7 @@ impl VehicleSim {
             self.powertrain.engine_omega = 0.0;
             self.powertrain.stalled = true;
             self.powertrain.low_rpm_steps = self.powertrain.low_rpm_steps.max(120);
+            self.powertrain.low_rpm_steps_f = self.powertrain.low_rpm_steps_f.max(120.0);
             self.powertrain.starter_active = false;
         }
         for c in 0..4 {
@@ -1675,6 +1676,7 @@ impl VehicleSim {
                 self.powertrain.engine_omega = 0.0;
                 self.powertrain.stalled = true;
                 self.powertrain.low_rpm_steps = 120;
+                self.powertrain.low_rpm_steps_f = 120.0;
             }
             // Clear any pre-reset queued wiper stroke edge and reset mid-sweep blade phase back to
             // park (`0.0`) so `Renderer::clear_effects()` never sees a frame-1 discontinuous sweep
@@ -1717,10 +1719,12 @@ impl VehicleSim {
                     self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
                 self.powertrain.stalled = false;
                 self.powertrain.low_rpm_steps = 0;
+                self.powertrain.low_rpm_steps_f = 0.0;
             } else {
                 self.powertrain.engine_omega = 0.0;
                 self.powertrain.stalled = true;
                 self.powertrain.low_rpm_steps = 120;
+                self.powertrain.low_rpm_steps_f = 120.0;
             }
         }
         self.ffb_torque_filtered = 0.0;
@@ -2702,9 +2706,9 @@ impl VehicleSim {
                 (f_spring_bump + se.damper_offset_n + c_damp_total * v_next).max(0.0);
 
             // Exact RBR 1.02 + NGP 7.5 mass-scaled damper impact fade (`RBR!0x0052e2c0..0x0052e315`,
-            // `NGP!0x100599d0`, scaled by `DamageDifficulty::shock_scale()` `RBR!0x004f1000`):
-            // triggers when `f_bumpstop_spring + f_damper > 27000 * mass_scale`,
-            // normalized to NGP 7.5's `MaxTimeStep = 1/720 s` (`dt * 720.0`).
+            // `NGP!0x100599d0`, scaled by `DamageDifficulty::shock_scale()` `RBR!0x004f1000`, `A2-O1-2`):
+            // tests `shock_scale * load > thresh`, then squares unscaled `((load - thresh) * inv_span)^2`
+            // with NO outer `* shock_scale`, normalized to NGP 7.5's `MaxTimeStep = 1/720 s`.
             let dmg_diff = crate::damage_graph::DamageDifficulty::from_u8(
                 self.state.damage.damage_difficulty,
             );
@@ -2712,23 +2716,25 @@ impl VehicleSim {
             let wheel_scale = dmg_diff.wheel_scale();
             let rbr_step_scale = dt * 720.0;
             let damper_impact_load = f_bumpstop_spring.max(0.0) + f_damper_imp;
-            if shock_scale > 0.0 && damper_impact_load > damper_fade_thresh_n {
-                let excess = (damper_impact_load - damper_fade_thresh_n) * damper_fade_inv_span;
+            if shock_scale * damper_impact_load > damper_fade_thresh_n {
+                let excess = ((damper_impact_load - damper_fade_thresh_n) * damper_fade_inv_span)
+                    .max(0.0);
                 self.state.damage.damper_fade[i] = (self.state.damage.damper_fade[i]
-                    + excess * excess * rbr_step_scale * shock_scale)
+                    + excess * excess * rbr_step_scale)
                     .clamp(0.0, 1.0);
             }
 
-            // Strut top-mount vertical overload damage (`RBR!0x0053dd30` asm `0x53e6bf..0x53e6ca` &
-            // `0x53e957..0x53e9b6` -> `0x0053ab90` `[+0x00]`) and pinch-flat trigger.
-            // Unclamped `ratio` before squaring allows single massive landings to saturate `[0, 1]`.
-            if shock_scale > 0.0 && f_top_mount_overload > wcfg.top_mount_dmg_force_thresh_n {
+            // Strut top-mount vertical overload damage (`RBR!0x0053dd30` asm `0x53e958..0x53e9b6`
+            // -> `0x0053ab90`, `A2-O1-2`): scales `f_top_mount_overload` by **`wheel_scale`**
+            // (`CWheelDamage+0x34`: `0.0/0.5/0.8/1.0`) BEFORE thresholding, with no outer scale.
+            let scaled_top_mount = f_top_mount_overload * wheel_scale;
+            if scaled_top_mount > wcfg.top_mount_dmg_force_thresh_n {
                 let span = (wcfg.top_mount_dmg_force_max_n - wcfg.top_mount_dmg_force_thresh_n)
                     .max(1_000.0);
-                let ratio = ((f_top_mount_overload - wcfg.top_mount_dmg_force_thresh_n) / span)
-                    .max(0.0);
+                let ratio =
+                    ((scaled_top_mount - wcfg.top_mount_dmg_force_thresh_n) / span).max(0.0);
                 self.state.damage.top_mount_damage[i] = (self.state.damage.top_mount_damage[i]
-                    + ratio * ratio * rbr_step_scale * shock_scale)
+                    + ratio * ratio * rbr_step_scale)
                     .clamp(0.0, 1.0);
             }
             let pinch_load = f_chassis_axial.max(f_top_mount_overload);
@@ -2795,23 +2801,27 @@ impl VehicleSim {
                     } else if f_axial_in > 22_000.0 {
                         self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
                     }
-                    if f_axial_in > axle_dmg_low_n {
-                        let axial_dmg = (if f_axial_in <= axle_dmg_high_n {
-                            (f_axial_in - axle_dmg_low_n) * axle_dmg_inv_span
+                    // Retail `RBR!0x0053ea11..0x0053ea54` (`A2-O1-2`): multiply `f_axial_in * wheel_scale`
+                    // BEFORE thresholding `[28k*ms, 60k*ms]` and allow saturation to `1.0`.
+                    let scaled_axial = f_axial_in * wheel_scale;
+                    if scaled_axial > axle_dmg_low_n {
+                        let axial_dmg = if scaled_axial <= axle_dmg_high_n {
+                            (scaled_axial - axle_dmg_low_n) * axle_dmg_inv_span
                         } else {
                             1.0
-                        } * wheel_scale)
-                            .clamp(0.0, 1.0);
+                        }
+                        .clamp(0.0, 1.0);
                         if axial_dmg > self.state.damage.wheel_axial_damage[i] {
                             self.state.damage.wheel_axial_damage[i] = axial_dmg;
                         }
                     }
-                    let hub_bend_torque = f_axial_in * eff_r;
-                    if hub_bend_torque > wcfg.hub_dmg_torque_thresh_nm {
+                    // Retail `RBR!0x0053e9cb..0x0053e9de -> 0x0053ac50..0x0053acb0` (`A2-O1-2`):
+                    // multiply `wheel_scale * hub_bend_torque` BEFORE thresholding, with no outer scale.
+                    let scaled_hub_torque = f_axial_in * eff_r * wheel_scale;
+                    if scaled_hub_torque > wcfg.hub_dmg_torque_thresh_nm {
                         let span = (wcfg.hub_dmg_torque_max_nm - wcfg.hub_dmg_torque_thresh_nm)
                             .max(1_000.0);
-                        let delta =
-                            ((hub_bend_torque - wcfg.hub_dmg_torque_thresh_nm) / span) * wheel_scale;
+                        let delta = (scaled_hub_torque - wcfg.hub_dmg_torque_thresh_nm) / span;
                         self.state.damage.hub_damage[i] =
                             (self.state.damage.hub_damage[i] - delta).clamp(-1.0, 1.0);
                     }
@@ -5577,5 +5587,119 @@ mod snapshot_tests {
         assert_eq!(dmg_off.radiator_damage, 0.0, "DamageDifficulty::Off must skip radiator damage");
         assert_eq!(dmg_off.engine_health, 1.0, "DamageDifficulty::Off must skip engine wear");
         assert!(detached_off.is_empty(), "DamageDifficulty::Off must not detach aero panels");
+    }
+
+    #[test]
+    fn outer_r1_a2_suspension_wheel_damage_pre_threshold_scaling_and_ceiling() {
+        // A2-O1-2 (`RBR!0x0052e2c0`, `0x0053e958`, `0x0053ea11`, `0x0053ac50`):
+        // Verify Safe (`shock_scale = 0.25`, `wheel_scale = 0.50`) scales forces BEFORE thresholding
+        // so moderate impacts below `thresh / scale` inflict zero damage, and large impacts under
+        // Safe can still saturate `wheel_axial_damage` all the way to `1.0` (no `0.5` ceiling).
+        let empty = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let stage = flat_test_stage(37);
+        let run_lateral_tick = |diff: crate::damage_graph::DamageDifficulty, grip_mult: f32, dz: f32| {
+            let mut cfg = CarPhysicsConfig::from_documents(
+                "outer_r1_a2_susp_test".to_string(),
+                StageSurface::Tarmac,
+                &empty,
+                &empty,
+                None,
+                None,
+            )
+            .unwrap();
+            cfg.mass = 1_280.0;
+            for w in &mut cfg.wheels {
+                w.strut.valid = false;
+                w.unsprung_mass = 35.0;
+                w.spring_stiffness = 1_000_000.0;
+            }
+            let mut tyre = TyreCompound::default_for(StageSurface::Tarmac);
+            tyre.carcass_stiffness_vertical = 500_000.0;
+            tyre.carcass_stiffness_lateral = 2_000_000.0;
+            tyre.cornering_grip_factor = [grip_mult; 8];
+            tyre.surface_friction = [grip_mult; 6];
+            let mut sim = VehicleSim::new(cfg, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+            sim.set_damage_difficulty(diff);
+            sim.state.cog_pos_phys.z -= dz;
+            sim.state.linear_vel_phys = Vec3::new(30.0, 0.0, 0.0);
+            sim.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+            sim.state.damage
+        };
+
+        // 1. Severe lateral load under Safe (`wheel_scale = 0.50`): `wheel_axial_damage` must
+        //    saturate past 0.5 up to 1.0 (pre-fix cap was `0.5`).
+        let dmg_severe_safe = run_lateral_tick(crate::damage_graph::DamageDifficulty::Safe, 6.0, 0.14);
+        let max_axial_safe = dmg_severe_safe
+            .wheel_axial_damage
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_axial_safe > 0.70,
+            "A2-O1-2: wheel_axial_damage under Safe must exceed old 0.50 cap (got {max_axial_safe})"
+        );
+
+        // 2. Moderate lateral load (`f_axial_in` between `28k * ms` and `56k * ms`): Realistic fires
+        //    `wheel_axial_damage` & `hub_damage`, while Safe (`wheel_scale = 0.5`) stays strictly 0.0.
+        let dmg_mod_real = run_lateral_tick(crate::damage_graph::DamageDifficulty::Realistic, 1.0, 0.105);
+        let dmg_mod_safe = run_lateral_tick(crate::damage_graph::DamageDifficulty::Safe, 1.0, 0.105);
+        let real_ax = dmg_mod_real.wheel_axial_damage.iter().copied().fold(0.0_f32, f32::max);
+        let safe_ax = dmg_mod_safe.wheel_axial_damage.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            real_ax > 0.01 && safe_ax == 0.0,
+            "A2-O1-2: Safe must scale before axial threshold (real={real_ax}, safe={safe_ax})"
+        );
+
+        // 3. Top-mount vertical overload (`RBR!0x0053e958 -> 0x0053ab90`):
+        //    Uses `wheel_scale` (`0.50` under Safe, NOT `shock_scale = 0.25`) BEFORE thresholding.
+        let run_top_mount = |diff: crate::damage_graph::DamageDifficulty, thresh_frac: f32| {
+            let mut cfg = CarPhysicsConfig::from_documents(
+                "outer_r1_a2_tm".to_string(),
+                StageSurface::Tarmac,
+                &empty,
+                &empty,
+                None,
+                None,
+            )
+            .unwrap();
+            let w0 = &cfg.wheels[0];
+            let travel = w0.outer_droop_pos - 0.12;
+            let se = w0.evaluate_suspension(travel, 0.0, 0.0);
+            let damp = se.damper_coeff_ns_m + se.bumpstop_damp_coeff_ns_m;
+            let f_static = se.spring_force_n + se.bumpstop_spring_n + se.damper_offset_n;
+            let v_next = (f_static * FIXED_DT / w0.unsprung_mass)
+                / (1.0 + damp * FIXED_DT / w0.unsprung_mass);
+            let f_peak = (f_static + damp * v_next).max(1_000.0);
+            let thresh_n = f_peak * thresh_frac;
+            for w in &mut cfg.wheels {
+                w.strut.valid = false;
+                w.top_mount_dmg_force_thresh_n = thresh_n;
+                w.top_mount_dmg_force_max_n = thresh_n + 20_000.0;
+            }
+            let mut sim = VehicleSim::new(
+                cfg,
+                TyreCompound::default_for(StageSurface::Tarmac),
+                &stage,
+                Vec3::new(0.0, 0.0, 5.0),
+                Vec3::NEG_Y,
+            );
+            sim.set_damage_difficulty(diff);
+            sim.strut_travel = [travel; 4];
+            sim.strut_vel = [0.0; 4];
+            sim.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+            sim.state.damage.top_mount_damage[0]
+        };
+        let safe_fires_wheel_scale =
+            run_top_mount(crate::damage_graph::DamageDifficulty::Safe, 0.35);
+        let real_mid = run_top_mount(crate::damage_graph::DamageDifficulty::Realistic, 0.65);
+        let safe_mid = run_top_mount(crate::damage_graph::DamageDifficulty::Safe, 0.65);
+        assert!(
+            safe_fires_wheel_scale > 0.0,
+            "A2-O1-2: top_mount_damage under Safe must use wheel_scale=0.50 (not shock_scale=0.25)"
+        );
+        assert!(
+            real_mid > 0.0 && safe_mid == 0.0,
+            "A2-O1-2: top_mount_damage must scale before threshold (real={real_mid}, safe={safe_mid})"
+        );
     }
 }

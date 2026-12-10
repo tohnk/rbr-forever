@@ -2637,8 +2637,10 @@ pub struct PowertrainState {
     pub pending_reverse_wear_charged: bool,
     /// True once the active in-flight shift has already incurred an unclutched crunch charge.
     pub shift_crunch_charged: bool,
-    /// Consecutive steps with engine omega below stall threshold (`NGP!0x1004b9d0` 107-sample ring).
+    /// Consecutive NGP-720Hz-equivalent steps with engine omega below stall threshold (`NGP!0x1004b9d0` 107-sample ring).
     pub low_rpm_steps: u32,
+    /// Continuous `dt`-normalized `720 Hz` stall ring accumulator (`107 / 720 = 0.148611 s`, `A2-O1-5`).
+    pub low_rpm_steps_f: f32,
     pub stalled: bool,
     pub starter_active: bool,
     /// Continuous ignition-starter hold duration (s) for NGP's `0.5..=2.5 s` crank window (`NGP!0x100457ab`).
@@ -2767,6 +2769,7 @@ impl PowertrainState {
             pending_reverse_wear_charged: false,
             shift_crunch_charged: false,
             low_rpm_steps: 0,
+            low_rpm_steps_f: 0.0,
             stalled: false,
             starter_active: false,
             starter_hold_s: 0.0,
@@ -3944,7 +3947,9 @@ fn step_turbocharger(
     };
     state.turbo_bov_flow = mdot_bov;
 
-    let hosing_dmg = damage.turbo_damage.clamp(0.0, 1.0);
+    // Exact `RBR!0x00517ddc..0x00517e24` (`A2-O1-1`): intake boost leak reads `[CEngineDamage+0x64]`
+    // (`turbo_hosing_damage`), decoupled from `turbo_damage` (`+0x6c`).
+    let hosing_dmg = damage.turbo_hosing_damage.clamp(0.0, 1.0);
     let mdot_leak = if hosing_dmg > 0.0 && state.intake_chamber.pressure > p_amb {
         tc.hosing_damage_loss_coeff * hosing_dmg * (state.intake_chamber.pressure - p_amb) * 0.05
     } else {
@@ -4914,6 +4919,7 @@ pub fn step_powertrain(
             damage.hydrolocked = true;
             state.stalled = true;
             state.low_rpm_steps = 120;
+            state.low_rpm_steps_f = 120.0;
             state.engine_omega *= 0.15;
             damage.engine_health = (damage.engine_health - 0.45).clamp(0.0, 1.0);
             for cyl in &mut damage.cylinder_damage {
@@ -4948,20 +4954,28 @@ pub fn step_powertrain(
     if damage.hydrolocked {
         state.stalled = true;
         state.low_rpm_steps = state.low_rpm_steps.max(107);
+        state.low_rpm_steps_f = state.low_rpm_steps_f.max(state.low_rpm_steps as f32);
     }
 
-    // 3. Stall ring & NGP starter motor (`NGP!0x1004b9d0` lines 620-634, `0x10045770`).
+    // 3. Stall ring & NGP starter motor (`NGP!0x1004b9d0`, `0x1000199b` 107-sample ring at
+    //    `MaxTimeStep = 1/720 s` -> `0.148611 s`, `0x10045770`, `A2-O1-5`).
     //    In manual-clutch mode (`!auto_clutch`), a stalled engine requires holding the Ignition
     //    Starter button (`ignition_starter = true`) to crank at `80 Nm` (`0x10045770`).
     let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
     let stall_omega = idle_omega * 0.5;
     if state.engine_omega < stall_omega {
-        state.low_rpm_steps = state.low_rpm_steps.saturating_add(1);
-        if state.low_rpm_steps >= 107 {
+        // Respect any external pre-stall initialization on `state.low_rpm_steps`.
+        if (state.low_rpm_steps as f32) > state.low_rpm_steps_f + 1.0 {
+            state.low_rpm_steps_f = state.low_rpm_steps as f32;
+        }
+        state.low_rpm_steps_f = (state.low_rpm_steps_f + (dt * 720.0).max(0.0)).min(1_000_000.0);
+        state.low_rpm_steps = state.low_rpm_steps_f.floor() as u32;
+        if state.low_rpm_steps_f >= 107.0 {
             state.stalled = true;
         }
     } else {
         state.low_rpm_steps = 0;
+        state.low_rpm_steps_f = 0.0;
         if engine_alive {
             state.stalled = false;
         }
@@ -5076,18 +5090,13 @@ pub fn step_powertrain(
             * cfg.engine.max_torque_nm
             - oil_friction_drag_nm * drag_dir
     } else if state.stalled {
-        let drag_dir = if state.engine_omega > 1.0 {
-            1.0
-        } else if state.engine_omega < -1.0 {
-            -1.0
-        } else {
-            0.0
-        };
+        // Exact `NGP.dll!0x1004bcbc..0x1004bcf2 -> 0x1004be28` (`A2-O1-3`): stalled engine applies
+        // ONLY `stall_drag + starter_torque`, jumping past `0x1004bd9d` oil/overheat friction subtraction.
         let stall_drag = -state.engine_omega.signum()
             * 0.1
             * cfg.engine.max_torque_nm
             * if cfg.engine.is_turbo { 0.5 } else { 1.0 };
-        stall_drag + starter_torque - oil_friction_drag_nm * drag_dir
+        stall_drag + starter_torque
     } else {
         // `evaluate_engine_torque_ngp` subtracts `oil_friction_drag_nm` before the idle/throttle
         // blend when `EngineType_NGP & 8 != 0` (`NGP.dll!0x1004bd96..0x1004bda5`).
@@ -5112,51 +5121,22 @@ pub fn step_powertrain(
     if !state.gear_engaged || ratio.abs() <= 1e-4 {
         eff_clutch = 1.0;
     } else if input.auto_clutch {
-        // Exact `NGP.dll!0x1004ac30` (`0x1004acda..0x1004ad20`): linear `0.85..0.95 * idle_omega`
-        // anti-stall band when `EngineType_NGP & 2 != 0` (otherwise vanilla `200..275 rad/s`),
-        // combined with RBR's standstill launch-slip band (`vcu/gear.rs` / `vcu/clutch.rs`) when
-        // launching in-gear from below `idle_omega` so low-idle (`1000 RPM`) NGP cars rev above
-        // the `< 0.95 * idle_omega` lug clamp instead of bogging at standstill.
+        // Exact `RBR!0x005375b0..0x005376d6` patched by `NGP.dll!0x1004ae12`/`0x1004b47a`/
+        // `0x100f6df9` (`A2-O1-4`): maps ONLY `state.engine_omega` linearly across
+        // `[0.85, 0.95] * idle_omega` (NGP) or `[200.0, 275.0]` rad/s (vanilla) to `[1.0, 0.0]`,
+        // depressing immediately and slew-limiting downward release by `clutch_help_decrement * dt`.
         let (base_lo, base_hi) = if cfg.engine.is_ngp_engine {
             let lo = (idle_omega * 0.85).max(10.0);
             (lo, (idle_omega * 0.95).max(lo + 1.0))
         } else {
             (200.0, 275.0)
         };
-        let target_auto_pedal = if (throttle < 0.05
-            && shaft_omega.abs() < base_lo
-            && (state.auto_clutch_pedal >= 0.99 || car_speed_mps.abs() > 0.05))
-            || (throttle < 0.05 && state.engine_omega <= base_lo)
-            || (brake > 0.20
-                && throttle < 0.05
-                && (car_speed_mps.abs() < 3.5 || state.engine_omega < base_lo))
-        {
+        let target_auto_pedal = if state.engine_omega <= base_lo {
             1.0
+        } else if state.engine_omega < base_hi {
+            ((base_hi - state.engine_omega) / (base_hi - base_lo).max(1.0)).clamp(0.0, 1.0)
         } else {
-            let (launch_lo, launch_hi) = if cfg.engine.is_ngp_engine
-                && state.auto_clutch_pedal > 0.05
-                && throttle >= 0.05
-                && shaft_omega.abs() < idle_omega
-            {
-                let slip_w = (1.0 - shaft_omega.abs() / idle_omega.max(1.0)).clamp(0.0, 1.0);
-                let target_lo = (idle_omega * (1.10 + 1.15 * throttle))
-                    .min(rev_limit * 0.40);
-                let target_hi = (target_lo * 1.18).min(rev_limit * 0.48);
-                (
-                    base_lo + (target_lo - base_lo) * slip_w,
-                    base_hi + (target_hi - base_hi) * slip_w,
-                )
-            } else {
-                (base_lo, base_hi)
-            };
-            let ref_omega = state.engine_omega.max(shaft_omega.abs());
-            if ref_omega <= launch_lo {
-                1.0
-            } else if ref_omega < launch_hi {
-                ((launch_hi - ref_omega) / (launch_hi - launch_lo).max(1.0)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
+            0.0
         };
         // Exact `RBR!0x005375b0` `ClutchHelpDecrement_NGP` slew-rate limit on auto-clutch release:
         // depressing clutch happens immediately; releasing toward lock decrements at `clutch_help_decrement * dt`.
@@ -7331,5 +7311,204 @@ mod rpl_damage_snapshot_tests {
         assert_eq!(st_neg.current_gear, 2);
         assert!(!st_neg.gear_engaged);
         assert!(st_neg.gear_popped_out);
+    }
+
+    #[test]
+    fn outer_r1_a2_turbo_hosing_stalled_crank_auto_clutch_and_stall_timer() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "OuterR1A2Test".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.engine.is_turbo = true;
+        cfg.engine.turbo.hosing_damage_loss_coeff = 0.25;
+
+        // A2-O1-1: `step_turbocharger` reads `turbo_hosing_damage`, NOT `turbo_damage`.
+        let mut st_hosing = PowertrainState::new(&cfg);
+        let mut st_turbo_only = PowertrainState::new(&cfg);
+        st_hosing.intake_chamber.pressure = 220_000.0;
+        st_hosing.intake_chamber.mass = 0.015;
+        st_hosing.intake_manifold_pressure_pa = 220_000.0;
+        st_turbo_only.intake_chamber.pressure = 220_000.0;
+        st_turbo_only.intake_chamber.mass = 0.015;
+        st_turbo_only.intake_manifold_pressure_pa = 220_000.0;
+        let dmg_hosing = VehicleDamageState {
+            turbo_hosing_damage: 1.0,
+            turbo_damage: 0.0,
+            ..VehicleDamageState::default()
+        };
+        let dmg_turbo_only = VehicleDamageState {
+            turbo_hosing_damage: 0.0,
+            turbo_damage: 1.0,
+            ..VehicleDamageState::default()
+        };
+        let _ = step_turbocharger(&cfg, &mut st_hosing, &dmg_hosing, 101_325.0, 1.0 / 300.0);
+        let _ = step_turbocharger(&cfg, &mut st_turbo_only, &dmg_turbo_only, 101_325.0, 1.0 / 300.0);
+        assert!(
+            st_hosing.intake_chamber.mass < st_turbo_only.intake_chamber.mass - 1e-6,
+            "turbo_hosing_damage=1.0 must bleed intake chamber mass while turbo_damage=1.0 alone must not"
+        );
+        // Also verify `DamageCallbackKind::TurboHosing` writes `turbo_hosing_damage` without overwriting `turbo_damage`.
+        let mut dmg_cb = VehicleDamageState::default();
+        let mut detached = Vec::new();
+        crate::damage_graph::execute_damage_callback(
+            &mut dmg_cb,
+            crate::damage_graph::DamageCallbackKind::TurboHosing,
+            2.0,
+            1.0,
+            0.7,
+            0,
+            &mut detached,
+        );
+        assert!((dmg_cb.turbo_hosing_damage - 0.7).abs() < 1e-6);
+        assert_eq!(dmg_cb.turbo_damage, 0.0);
+
+        // A2-O1-3: Stalled cranking must NOT apply `oil_friction_drag_nm` (`NGP!0x1004bcbc -> 0x1004be28`).
+        // Keep `oil_level >= 0.15` so `engine_alive` stays true while `oil_friction_drag_nm` is very large
+        // on the overheated/low-oil engine (`engine_temp_k = 540 K`, `oil_level = 0.15`).
+        let mut st_high_oil_drag = PowertrainState::new(&cfg);
+        let mut st_zero_oil_drag = PowertrainState::new(&cfg);
+        st_high_oil_drag.stalled = true;
+        st_zero_oil_drag.stalled = true;
+        st_high_oil_drag.starter_hold_s = 0.6;
+        st_zero_oil_drag.starter_hold_s = 0.6;
+        st_high_oil_drag.engine_omega = 20.0;
+        st_zero_oil_drag.engine_omega = 20.0;
+        st_high_oil_drag.engine_temp_k = 540.0;
+        st_zero_oil_drag.engine_temp_k = 365.0;
+        let mut dmg_high_drag = VehicleDamageState {
+            oil_level: 0.15,
+            ..VehicleDamageState::default()
+        };
+        let mut dmg_zero_drag = VehicleDamageState {
+            oil_level: 1.0,
+            ..VehicleDamageState::default()
+        };
+        let crank_in = PowertrainStepInput {
+            clutch: 1.0,
+            ignition_starter: true,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        };
+        let _ = step_powertrain(&cfg, &mut st_high_oil_drag, &mut dmg_high_drag, crank_in);
+        let _ = step_powertrain(&cfg, &mut st_zero_oil_drag, &mut dmg_zero_drag, crank_in);
+        assert!(
+            dmg_high_drag.engine_alive && dmg_zero_drag.engine_alive,
+            "both stalled engines must remain alive for A2-O1-3 test"
+        );
+        assert!(
+            (st_high_oil_drag.engine_omega - st_zero_oil_drag.engine_omega).abs() < 1e-4,
+            "stalled cranking must ignore oil_friction_drag_nm (high_drag={} vs zero_drag={})",
+            st_high_oil_drag.engine_omega,
+            st_zero_oil_drag.engine_omega
+        );
+
+        // A2-O1-4: Retail auto-clutch (`RBR!0x005375b0` + `NGP!0x1004ae12`) uses `[0.85, 0.95] * idle_omega`
+        // only (NGP) / `[200, 275]` rad/s (vanilla) — no non-retail launch-slip ramp and no coast/brake depression.
+        cfg.engine.is_ngp_engine = true;
+        let mut st_ac = PowertrainState::new(&cfg);
+        st_ac.current_gear = 2;
+        st_ac.target_gear = 2;
+        st_ac.gear_engaged = true;
+        st_ac.auto_clutch_pedal = 0.0;
+        st_ac.engine_omega = 2000.0 * RAD_PER_SEC_PER_RPM;
+        let mut dmg_ac = VehicleDamageState::default();
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_ac,
+            &mut dmg_ac,
+            PowertrainStepInput {
+                throttle: 0.8,
+                brake: 0.0,
+                auto_clutch: true,
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            st_ac.auto_clutch_pedal, 0.0,
+            "auto-clutch must stay fully engaged (0.0) above 0.95 * idle_omega even under throttle at 0 m/s"
+        );
+        st_ac.engine_omega = 2000.0 * RAD_PER_SEC_PER_RPM;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_ac,
+            &mut dmg_ac,
+            PowertrainStepInput {
+                throttle: 0.0,
+                brake: 0.8,
+                auto_clutch: true,
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            st_ac.auto_clutch_pedal, 0.0,
+            "auto-clutch must NOT force clutch depression during coast/braking above 0.95 * idle_omega"
+        );
+        let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
+        st_ac.engine_omega = 0.90 * idle_omega;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_ac,
+            &mut dmg_ac,
+            PowertrainStepInput {
+                throttle: 0.0,
+                brake: 0.0,
+                auto_clutch: true,
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_ac.auto_clutch_pedal > 0.35 && st_ac.auto_clutch_pedal < 0.70,
+            "auto-clutch at 0.90 * idle_omega must linearly interpolate near 0.5, got {}",
+            st_ac.auto_clutch_pedal
+        );
+
+        // A2-O1-5: Stall threshold scales with `dt` to match NGP's `107 / 720 = 0.148611 s`
+        // (`45` steps at `1/300 s`), NOT `107` raw steps (`0.3567 s`).
+        let mut st_stall = PowertrainState::new(&cfg);
+        st_stall.current_gear = 1;
+        st_stall.target_gear = 1;
+        st_stall.gear_engaged = false;
+        let mut dmg_stall = VehicleDamageState::default();
+        for _ in 0..44 {
+            st_stall.engine_omega = 10.0; // well below stall_rpm_threshold
+            let _ = step_powertrain(
+                &cfg,
+                &mut st_stall,
+                &mut dmg_stall,
+                PowertrainStepInput {
+                    clutch: 1.0,
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+        }
+        assert!(
+            !st_stall.stalled,
+            "44 ticks at 1/300 s (~105.6/720 s) must not stall before 107/720 s"
+        );
+        st_stall.engine_omega = 10.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_stall,
+            &mut dmg_stall,
+            PowertrainStepInput {
+                clutch: 1.0,
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_stall.stalled,
+            "45 ticks at 1/300 s (108/720 s >= 107/720 s) must trigger stall"
+        );
     }
 }

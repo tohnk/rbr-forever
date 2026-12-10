@@ -601,12 +601,39 @@ impl Drop for ConstantForceController {
     }
 }
 
+/// Ranks an FFB hardware device name against an optional preferred steering device name
+/// (`sim_rig.steer.device`, `A6-O1-1`): `3` = exact case-insensitive match, `2` = substring
+/// match, `1` = fallback / no preference, `0` = empty.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn rank_ffb_device_match(device_name: &str, preferred_name: Option<&str>) -> u8 {
+    let dev = device_name.trim().to_ascii_lowercase();
+    if dev.is_empty() {
+        return 0;
+    }
+    let Some(pref_raw) = preferred_name else {
+        return 1;
+    };
+    let pref = pref_raw.trim().to_ascii_lowercase();
+    if pref.is_empty() {
+        return 1;
+    }
+    if dev == pref {
+        3
+    } else if dev.contains(&pref) || pref.contains(&dev) {
+        2
+    } else {
+        1
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn probe_os_backend(
     _hwnd: Option<isize>,
-    _preferred_name: Option<&str>,
+    preferred_name: Option<&str>,
 ) -> Option<Box<dyn ConstantForceBackend>> {
-    macos::MacOsForceFeedbackBackend::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
+    macos::MacOsForceFeedbackBackend::probe(preferred_name)
+        .map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
 #[cfg(target_os = "linux")]
@@ -621,10 +648,10 @@ fn probe_os_backend(
 #[cfg(target_os = "windows")]
 fn probe_os_backend(
     hwnd: Option<isize>,
-    _preferred_name: Option<&str>,
+    preferred_name: Option<&str>,
 ) -> Option<Box<dyn ConstantForceBackend>> {
     let hwnd = hwnd.filter(|&h| h != 0)?;
-    windows::WindowsDirectInputBackend::probe(hwnd)
+    windows::WindowsDirectInputBackend::probe(hwnd, preferred_name)
         .map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
@@ -870,9 +897,7 @@ mod windows {
     }
 
     struct EnumDevCtx {
-        found: bool,
-        guid: DiGuid,
-        name: String,
+        candidates: Vec<(DiGuid, String)>,
     }
 
     unsafe extern "system" fn enum_ff_devices_cb(
@@ -884,15 +909,14 @@ mod windows {
         }
         let d = unsafe { &*inst };
         let c = unsafe { &mut *(ctx as *mut EnumDevCtx) };
-        c.found = true;
-        c.guid = d.guid_instance;
         let end = d
             .tsz_product_name
             .iter()
             .position(|&u| u == 0)
             .unwrap_or(d.tsz_product_name.len());
-        c.name = String::from_utf16_lossy(&d.tsz_product_name[..end]);
-        0 // DIENUM_STOP
+        let name = String::from_utf16_lossy(&d.tsz_product_name[..end]);
+        c.candidates.push((d.guid_instance, name));
+        1 // DIENUM_CONTINUE — collect all FFB devices to rank against preferred_name (`A6-O1-1`)
     }
 
     struct EnumObjCtx {
@@ -929,7 +953,7 @@ mod windows {
     unsafe impl Send for WindowsDirectInputBackend {}
 
     impl WindowsDirectInputBackend {
-        pub(super) fn probe(hwnd_raw: isize) -> Option<Self> {
+        pub(super) fn probe(hwnd_raw: isize, preferred_name: Option<&str>) -> Option<Self> {
             if hwnd_raw == 0 {
                 return None;
             }
@@ -964,9 +988,7 @@ mod windows {
             }
 
             let mut dev_ctx = EnumDevCtx {
-                found: false,
-                guid: GUID_CONSTANT_FORCE,
-                name: String::new(),
+                candidates: Vec::new(),
             };
             let enum_devs: FnDiEnumDevices = unsafe { vtable_fn(di8, 4) };
             let _ = unsafe {
@@ -978,19 +1000,30 @@ mod windows {
                     DIEDFL_ATTACHEDONLY_FF,
                 )
             };
-            if !dev_ctx.found {
+            let best = dev_ctx
+                .candidates
+                .into_iter()
+                .enumerate()
+                .max_by_key(|(idx, (_, name))| {
+                    (
+                        super::rank_ffb_device_match(name, preferred_name),
+                        usize::MAX - *idx,
+                    )
+                })
+                .map(|(_, pair)| pair);
+            let Some((best_guid, best_name)) = best else {
                 let rel: FnComRelease = unsafe { vtable_fn(di8, 2) };
                 unsafe {
                     rel(di8);
                     FreeLibrary(dll);
                 }
                 return None;
-            }
+            };
 
             let create_dev: FnDiCreateDevice = unsafe { vtable_fn(di8, 3) };
             let mut device: *mut c_void = ptr::null_mut();
             let hr_dev =
-                unsafe { create_dev(di8, &dev_ctx.guid, &mut device, ptr::null_mut()) };
+                unsafe { create_dev(di8, &best_guid, &mut device, ptr::null_mut()) };
             if hr_dev < 0 || device.is_null() {
                 let rel: FnComRelease = unsafe { vtable_fn(di8, 2) };
                 unsafe {
@@ -999,6 +1032,7 @@ mod windows {
                 }
                 return None;
             }
+            let dev_ctx_name = best_name;
 
             let obj_fmt = DiObjectDataFormat {
                 pguid: &GUID_XAXIS,
@@ -1101,10 +1135,10 @@ mod windows {
                 return None;
             }
 
-            let name = if dev_ctx.name.trim().is_empty() {
+            let name = if dev_ctx_name.trim().is_empty() {
                 "DirectInput8 FFB Wheel".to_string()
             } else {
-                format!("DirectInput8: {}", dev_ctx.name.trim())
+                format!("DirectInput8: {}", dev_ctx_name.trim())
             };
             Some(Self {
                 name,
@@ -1284,6 +1318,16 @@ mod macos {
         unsafe extern "C" fn(u32, *mut c_void, *mut u32) -> c_int;
     type FnIoIteratorNext = unsafe extern "C" fn(u32) -> u32;
     type FnIoObjectRelease = unsafe extern "C" fn(u32) -> c_int;
+    type FnIoRegistryEntryCreateCfProperty =
+        unsafe extern "C" fn(u32, *const c_void, *const c_void, u32) -> *const c_void;
+    type FnCfStringCreateWithCString =
+        unsafe extern "C" fn(*const c_void, *const c_char, u32) -> *const c_void;
+    type FnCfStringGetCString =
+        unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> u8;
+    type FnCfGetTypeId = unsafe extern "C" fn(*const c_void) -> usize;
+    type FnCfStringGetTypeId = unsafe extern "C" fn() -> usize;
+    type FnCfRelease = unsafe extern "C" fn(*const c_void);
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     type FnCfUuidGetConstant = unsafe extern "C" fn(
         *const c_void,
         u8,
@@ -1352,7 +1396,7 @@ mod macos {
     unsafe impl Send for MacOsForceFeedbackBackend {}
 
     impl MacOsForceFeedbackBackend {
-        pub(super) fn probe() -> Option<Self> {
+        pub(super) fn probe(preferred_name: Option<&str>) -> Option<Self> {
             // SAFETY: Dynamically loads standard macOS system frameworks (`IOKit`,
             // `CoreFoundation`, `ForceFeedback`), checks every symbol & status code for null/error,
             // and releases every transient handle before returning.
@@ -1428,15 +1472,87 @@ mod macos {
                 };
                 let fn_set_prop =
                     load_sym::<FnFfSetProperty>(ff, c"FFDeviceSetForceFeedbackProperty");
+                let io_create_prop = load_sym::<FnIoRegistryEntryCreateCfProperty>(
+                    iokit,
+                    c"IORegistryEntryCreateCFProperty",
+                );
+                let cf_str_create = load_sym::<FnCfStringCreateWithCString>(
+                    cf,
+                    c"CFStringCreateWithCString",
+                );
+                let cf_str_get =
+                    load_sym::<FnCfStringGetCString>(cf, c"CFStringGetCString");
+                let cf_get_type_id = load_sym::<FnCfGetTypeId>(cf, c"CFGetTypeID");
+                let cf_str_type_id = load_sym::<FnCfStringGetTypeId>(cf, c"CFStringGetTypeID");
+                let cf_release = load_sym::<FnCfRelease>(cf, c"CFRelease");
+
+                let product_key = match (cf_str_create, cf_release) {
+                    (Some(create), Some(_)) => {
+                        let k = create(ptr::null(), c"Product".as_ptr(), CF_STRING_ENCODING_UTF8);
+                        if k.is_null() { None } else { Some(k) }
+                    }
+                    _ => None,
+                };
+                let read_product_name = |svc: u32| -> String {
+                    if let (
+                        Some(key),
+                        Some(create_prop),
+                        Some(get_cstr),
+                        Some(get_tid),
+                        Some(str_tid),
+                        Some(release),
+                    ) = (
+                        product_key,
+                        io_create_prop,
+                        cf_str_get,
+                        cf_get_type_id,
+                        cf_str_type_id,
+                        cf_release,
+                    ) {
+                        let val = create_prop(svc, key, ptr::null(), 0);
+                        if !val.is_null() {
+                            let mut out = None;
+                            if get_tid(val) == str_tid() {
+                                let mut buf = [0i8; 256];
+                                if get_cstr(
+                                    val,
+                                    buf.as_mut_ptr(),
+                                    buf.len() as isize,
+                                    CF_STRING_ENCODING_UTF8,
+                                ) != 0
+                                {
+                                    let s = CStr::from_ptr(buf.as_ptr())
+                                        .to_string_lossy()
+                                        .trim()
+                                        .to_string();
+                                    if !s.is_empty() {
+                                        out = Some(s);
+                                    }
+                                }
+                            }
+                            release(val);
+                            if let Some(name) = out {
+                                return name;
+                            }
+                        }
+                    }
+                    "macOS ForceFeedback Wheel".to_string()
+                };
 
                 let matching = io_matching(c"IOHIDDevice".as_ptr());
                 if matching.is_null() {
+                    if let (Some(k), Some(rel)) = (product_key, cf_release) {
+                        rel(k);
+                    }
                     cleanup_libs();
                     return None;
                 }
                 let mut iter: u32 = 0;
                 // `kIOMainPortDefault` == 0; `IOServiceGetMatchingServices` consumes `matching`.
                 if io_get_services(0, matching, &mut iter) != KERN_SUCCESS || iter == 0 {
+                    if let (Some(k), Some(rel)) = (product_key, cf_release) {
+                        rel(k);
+                    }
                     cleanup_libs();
                     return None;
                 }
@@ -1447,14 +1563,30 @@ mod macos {
                     0xE5, 0x59, 0xC4, 0x60, 0xC5, 0xCD, 0x11, 0xD6,
                     0x8A, 0x1C, 0x00, 0x03, 0x93, 0x53, 0xBD, 0x00,
                 );
-                let mut found: Option<Self> = None;
-
+                // Collect all FF-capable IOHIDDevices and rank by `preferred_name` (`A6-O1-1`).
+                let mut candidates: Vec<(u32, String, u8)> = Vec::new();
                 loop {
                     let svc = io_iter_next(iter);
                     if svc == 0 {
                         break;
                     }
                     if ff_is_ff(svc) == FF_OK {
+                        let name = read_product_name(svc);
+                        let rank = super::rank_ffb_device_match(&name, preferred_name);
+                        candidates.push((svc, name, rank));
+                    } else {
+                        io_release(svc);
+                    }
+                }
+                io_release(iter);
+                if let (Some(k), Some(rel)) = (product_key, cf_release) {
+                    rel(k);
+                }
+                candidates.sort_by_key(|a| std::cmp::Reverse(a.2));
+
+                let mut found: Option<Self> = None;
+                for (svc, name, _) in candidates {
+                    if found.is_none() {
                         let mut dev: *mut c_void = ptr::null_mut();
                         if ff_create_dev(svc, &mut dev) == FF_OK && !dev.is_null() {
                             let _ = fn_send_cmd(dev, FFSFFC_RESET);
@@ -1486,7 +1618,7 @@ mod macos {
                                 && !eff.is_null()
                             {
                                 found = Some(Self {
-                                    name: "macOS ForceFeedback Wheel".to_string(),
+                                    name,
                                     ff_lib: ff,
                                     device: dev,
                                     effect: eff,
@@ -1499,15 +1631,13 @@ mod macos {
                                     fn_release_effect,
                                     fn_release_device,
                                 });
-                                io_release(svc);
-                                break;
+                            } else {
+                                let _ = fn_release_device(dev);
                             }
-                            let _ = fn_release_device(dev);
                         }
                     }
                     io_release(svc);
                 }
-                io_release(iter);
                 dlclose(iokit);
                 dlclose(cf);
                 if found.is_none() {
@@ -2431,5 +2561,24 @@ mod tests {
         let rumb_u = unsafe { rumb.u.rumble };
         assert_eq!(rumb_u.strong_magnitude, 0x8000);
         assert_eq!(rumb_u.weak_magnitude, 0x4000);
+    }
+
+    #[test]
+    fn outer_r1_a6_rank_ffb_device_match_prefers_exact_then_substring() {
+        // A6-O1-1: shared ranking logic used by Windows DI8 & macOS ForceFeedback probes.
+        assert_eq!(
+            super::rank_ffb_device_match("Moza R9 Base", Some("moza r9 base")),
+            3
+        );
+        assert_eq!(
+            super::rank_ffb_device_match("MOZA R9 Wheel Base", Some("Moza R9")),
+            2
+        );
+        assert_eq!(
+            super::rank_ffb_device_match("Logitech G29 Driving Force", Some("Moza R9")),
+            1
+        );
+        assert_eq!(super::rank_ffb_device_match("Logitech G29", None), 1);
+        assert_eq!(super::rank_ffb_device_match("   ", Some("Moza R9")), 0);
     }
 }

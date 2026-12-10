@@ -198,6 +198,7 @@ fn stage_collision_and_vehicle_drive_on_loch_ard_and_kaihuavaara() {
     // Phase A: 1.5s static settling with foot brake held.
     let brake_hold = CarInputs {
         brake: 0.8,
+        clutch: 1.0,
         auto_shift: true,
         ..CarInputs::default()
     };
@@ -220,6 +221,14 @@ fn stage_collision_and_vehicle_drive_on_loch_ard_and_kaihuavaara() {
 
     // Phase B: 3.5s full-throttle acceleration launch on Loch Ard gravel (RWD traction-limited,
     // staying squarely on the gravel straight before the first embankment bend).
+    // On NGP 7.5 1000-RPM-idle cars (`RBR!0x005375b0` + `NGP!0x1004bd83`), a realistic standstill
+    // launch revs briefly with clutch depressed (`0.20 s`) before releasing clutch into 1st gear.
+    let launch_rev = CarInputs {
+        throttle: 1.0,
+        clutch: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
     let accel = CarInputs {
         throttle: 1.0,
         auto_shift: true,
@@ -227,8 +236,9 @@ fn stage_collision_and_vehicle_drive_on_loch_ard_and_kaihuavaara() {
     };
     let mut peak_speed_kmh = 0.0f32;
     let mut max_gear = 0usize;
-    for _ in 0..1050 {
-        sim.step_fixed(&loch_col, accel, rbr_physics::vehicle::FIXED_DT);
+    for step in 0..1050 {
+        let inp = if step < 90 { launch_rev } else { accel };
+        sim.step_fixed(&loch_col, inp, rbr_physics::vehicle::FIXED_DT);
         peak_speed_kmh = peak_speed_kmh.max(sim.state.speed_kmh);
         max_gear = max_gear.max(sim.state.gear_idx);
     }
@@ -407,6 +417,7 @@ fn btb_stage_collision_and_drive_on_bareyo() {
             &col,
             CarInputs {
                 brake: 0.8,
+                clutch: 1.0,
                 auto_shift: true,
                 ..CarInputs::default()
             },
@@ -414,11 +425,12 @@ fn btb_stage_collision_and_drive_on_bareyo() {
         );
     }
     let settled = sim.state.cog_pos_phys;
-    for _ in 0..900 {
+    for step in 0..900 {
         sim.step_fixed(
             &col,
             CarInputs {
                 throttle: 0.85,
+                clutch: if step < 90 { 1.0 } else { 0.0 },
                 auto_shift: true,
                 ..CarInputs::default()
             },
@@ -1844,14 +1856,18 @@ fn bendable_foliage_breakable_fence_brake_wall_and_water_drag() {
         "mid-ribbon point should have ribbon_penetration ~0.5 and outer_penetration 0.0, got {inner_hit:?}"
     );
     let mut sim_bw = VehicleSim::new(cfg, tyre, &stage_bw, Vec3::new(0.0, 0.0, 0.1), Vec3::NEG_Y);
+    let coast_in = CarInputs {
+        clutch: 1.0,
+        ..CarInputs::default()
+    };
     for _ in 0..30 {
-        sim_bw.step_fixed(&stage_bw, CarInputs::default(), dt);
+        sim_bw.step_fixed(&stage_bw, coast_in, dt);
     }
     sim_bw.state.linear_vel_phys = Vec3::new(0.0, -12.0, 0.0);
     let mut bw_triggered = false;
     let mut min_y_bw = 0.0f32;
     for _ in 0..450 {
-        sim_bw.step_fixed(&stage_bw, CarInputs::default(), dt);
+        sim_bw.step_fixed(&stage_bw, coast_in, dt);
         bw_triggered |= sim_bw.state.brake_wall_active;
         min_y_bw = min_y_bw.min(sim_bw.state.cog_pos_phys.y);
     }
@@ -1980,6 +1996,12 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
     let c2_cfg = CarPhysicsConfig::load(&vfs, &c2_name, &c2_src, StageSurface::Gravel).unwrap();
     assert_eq!(c2_cfg.drive.drivetrain, DrivetrainType::Fwd);
 
+    let wot_rev = CarInputs {
+        throttle: 1.0,
+        clutch: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
     let wot = CarInputs {
         throttle: 1.0,
         auto_shift: true,
@@ -1996,7 +2018,8 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
     let mut max_gear = 0usize;
     let mut max_yaw_deg = 0.0f32;
     for step in 0..1500 {
-        sim_flat.step_fixed(&flat_col, wot, rbr_physics::vehicle::FIXED_DT);
+        let inp = if step < 60 { wot_rev } else { wot };
+        sim_flat.step_fixed(&flat_col, inp, rbr_physics::vehicle::FIXED_DT);
         max_gear = max_gear.max(sim_flat.state.gear_idx);
         let fwd_now = sim_flat.state.orientation_phys * Vec3::NEG_Y;
         max_yaw_deg = max_yaw_deg.max(fwd_now.x.atan2(-fwd_now.y).to_degrees().abs());
@@ -2043,9 +2066,17 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
         auto_shift: true,
         ..CarInputs::default()
     };
-    for _ in 0..900 {
-        sim_l.step_fixed(&flat_col, steer_l, rbr_physics::vehicle::FIXED_DT);
-        sim_r.step_fixed(&flat_col, steer_r, rbr_physics::vehicle::FIXED_DT);
+    for step in 0..900 {
+        let mut in_l = steer_l;
+        let mut in_r = steer_r;
+        if step < 90 {
+            in_l.throttle = 1.0;
+            in_r.throttle = 1.0;
+            in_l.clutch = 1.0;
+            in_r.clutch = 1.0;
+        }
+        sim_l.step_fixed(&flat_col, in_l, rbr_physics::vehicle::FIXED_DT);
+        sim_r.step_fixed(&flat_col, in_r, rbr_physics::vehicle::FIXED_DT);
     }
     assert!(
         sim_l.state.cog_pos_phys.x > 3.0 && sim_r.state.cog_pos_phys.x < -3.0,
@@ -2062,8 +2093,9 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
         .cross(Vec3::new(loch_fwd.x, loch_fwd.y, 0.0).normalize_or(Vec3::NEG_Y))
         .normalize();
     let mut sim_loch = VehicleSim::new(c2_cfg, tyre.clone(), &loch_col, loch_start, loch_fwd);
-    for _ in 0..1200 {
-        sim_loch.step_fixed(&loch_col, wot, rbr_physics::vehicle::FIXED_DT);
+    for step in 0..1200 {
+        let inp = if step < 60 { wot_rev } else { wot };
+        sim_loch.step_fixed(&loch_col, inp, rbr_physics::vehicle::FIXED_DT);
     }
     let loch_fwd_now = sim_loch.state.orientation_phys * Vec3::NEG_Y;
     let loch_yaw_err = loch_fwd_now.dot(init_left).clamp(-1.0, 1.0).asin().to_degrees().abs();
@@ -2112,9 +2144,23 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
         );
         let mut p_prev = 0.0f32;
         let mut p_yaw = 0.0f32;
+        let mut launched = false;
+        let mut launch_step = 0usize;
         for step in 0..900 {
-            sim.step_fixed(&flat_col, wot, rbr_physics::vehicle::FIXED_DT);
-            if step >= 150 && step % 30 == 0 {
+            let inp = if !launched
+                && sim.state.engine_rpm < sim.config.engine.rpm_limit * 0.65
+                && step < 240
+            {
+                wot_rev
+            } else {
+                if !launched {
+                    launched = true;
+                    launch_step = step;
+                }
+                wot
+            };
+            sim.step_fixed(&flat_col, inp, rbr_physics::vehicle::FIXED_DT);
+            if launched && step >= launch_step + 150 && step % 30 == 0 {
                 assert!(
                     sim.state.speed_kmh >= p_prev - 1.0,
                     "{}: clutch/drivetrain speed drop at step {step}: {p_prev:.1} -> {:.1} km/h",
@@ -2523,12 +2569,16 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
         w.bumpstop_stiffness = 600_000.0;
     }
     let mut sim_stiff = VehicleSim::new(c3_stiff, tyre, &stage, Vec3::ZERO, Vec3::NEG_Y);
+    let neutral_drop = CarInputs {
+        clutch: 1.0,
+        ..CarInputs::default()
+    };
     for _ in 0..60 {
-        sim_stiff.step_fixed(&stage, CarInputs::default(), dt);
+        sim_stiff.step_fixed(&stage, neutral_drop, dt);
     }
     sim_stiff.state.cog_pos_phys.z += 4.2;
     for _ in 0..540 {
-        sim_stiff.step_fixed(&stage, CarInputs::default(), dt);
+        sim_stiff.step_fixed(&stage, neutral_drop, dt);
     }
     let max_stiff_fade = sim_stiff
         .state

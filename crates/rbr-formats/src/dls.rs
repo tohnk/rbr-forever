@@ -530,8 +530,8 @@ pub struct DlsSchoolExercise {
 /// - `field0`: note / marker type ID (`21` = Start, `23` = Split, `22` = Finish, `24` = Stop Control,
 ///   `0..=11` / `25..=26` / `102` / `112` = corners, `13` = distance call, `14..=20` / `27..=32` = hazards/line)
 /// - `field1`: modifier bitflags (see [`crate::pacenote::flags`]: `0x0001` Narrows, `0x0002` Wide Out,
-///   `0x0004` Tightens, `0x0008` Don't Cut, `0x0010` Cut, `0x0020` Crest, `0x0040` Plus,
-///   `0x0080` Minus, `0x0100` Maybe, `0x0200` Long)
+///   `0x0004` Tightens, `0x0008` HasTake, `0x0020` Don't Cut, `0x0040` Cut, `0x0080` Tightens Bad,
+///   `0x0100` Sticky/NoLink, `0x0400` Long, `0x0800` Plus, `0x1000` Minus, `0x2000` Maybe)
 /// - `field2`: raw IEEE-754 `f32` bits of the driveline distance in meters (`distance_m()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DlsTriggerEntry {

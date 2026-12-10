@@ -132,6 +132,33 @@ pub use vr::{
 };
 pub use windscreen::{WindscreenOverlayInput, eval_camera_lens_dirt_rate};
 
+/// Decodes a loading splash image (`.dds`, `.jpg`, `.png`) to tightly packed RGBA8 pixels
+/// (`(width, height, rgba)`, bounded to `<= 8192×8192`, `A6-O1-5`).
+#[must_use]
+pub fn decode_splash_image_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() >= 4
+        && &bytes[..4] == b"DDS "
+        && let Ok(dds) = rbr_formats::dds::DdsImage::parse(bytes)
+        && dds.width > 0
+        && dds.height > 0
+        && dds.width <= 8192
+        && dds.height <= 8192
+        && let Ok(rgba) = dds.decode_rgba8(0)
+    {
+        return Some((dds.width, dds.height, rgba));
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    Some((w, h, rgba.into_raw()))
+}
+
 /// Unified error type for `rbr-render`.
 #[derive(Debug)]
 pub enum RenderError {

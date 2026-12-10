@@ -95,6 +95,12 @@ pub mod hud_sprites {
 
     /// Stage progress bar marker icon (`0x4df`, `rbr_sse_non4gb:0x00577590`).
     pub const STAGE_PROGRESS_MARKER: usize = 0x4df; // 1247
+    /// `CPC_MenuMap3D` split-point pin icon (`0x022`, `rbr_sse_non4gb:0x005834c0`).
+    pub const MENU_MAP_SPLIT: usize = 0x022; // 34
+    /// `CPC_MenuMap3D` stage start flag icon (`0x4e9`, `rbr_sse_non4gb:0x005834c0`).
+    pub const MENU_MAP_START: usize = 0x4e9; // 1257
+    /// `CPC_MenuMap3D` stage finish flag icon (`0x4eb`, `rbr_sse_non4gb:0x005834c0`).
+    pub const MENU_MAP_FINISH: usize = 0x4eb; // 1259
     /// Stage timer stopwatch icon (`0x4ec`, `rbr_sse_non4gb:0x00571ac0`).
     pub const TIMER_STOPWATCH: usize = 0x4ec; // 1260
 

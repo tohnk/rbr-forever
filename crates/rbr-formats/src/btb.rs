@@ -803,6 +803,28 @@ fn normalize_mat_key(key: &str) -> String {
 /// Loads BTB track info from `track.ini` (`rbr_rx_dll:0x10007920`).
 ///
 /// Provenance: rbr_rx_dll:0x10007920
+/// Resolves a BTB stage's authored `track.ini` `splashscreen` image path (`A6-O1-5`) inside
+/// `<game_root>/RX_CONTENT/Tracks/<stage>/`, rejecting empty values or path traversal.
+#[must_use]
+pub fn resolve_btb_splashscreen_path(game_root: &Path, stage_spec: &str) -> Option<PathBuf> {
+    let dir = resolve_btb_stage_dir(game_root, stage_spec)?;
+    let info = load_track_info(&dir);
+    let raw = info.splashscreen.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    let rel = Path::new(&norm);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    crate::vfs::resolve_path_ci(&dir, &norm)
+}
+
 fn load_track_info(dir: &Path) -> BtbTrackInfo {
     let fallback_name = dir
         .file_name()

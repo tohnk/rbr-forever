@@ -1885,7 +1885,13 @@ impl StageSession {
                             // retires ONLY when outside assistance is disallowed.
                             if self.mode_allows_outside_assistance {
                                 self.water_stuck_timer_s = 0.0;
-                                if let Some((_, _, ev)) = self.trigger_spectator_recovery_inner() {
+                                // Retail `RBR!0x004e9b6c..0x004e9b9d -> 0x005293e0` (`A4-O1-3`):
+                                // always clear `water_stuck_timer_s`, and only trigger recovery
+                                // when no outside-assistance recovery lock is already active.
+                                if self.control_lock_remaining_s <= 0.0
+                                    && let Some((_, _, ev)) =
+                                        self.trigger_spectator_recovery_inner()
+                                {
                                     events.push(ev);
                                 }
                             } else if let Some(ev) =
@@ -3468,6 +3474,76 @@ mod tests {
         assert!(
             matches!((split1_pos, split2_pos, finish_pos), (Some(a), Some(b), Some(c)) if a < b && b < c),
             "single-tick jump past split1/split2/finish must fire in strict ascending order: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn outer_r1_a4_water_stuck_respects_control_lock_while_clearing_timer() {
+        // A4-O1-3 (`RBR!0x004e9b6c..0x004e9b9d -> 0x005293e0`): when `water_stuck_timer_s >= 1.0`
+        // while an outside-assistance `control_lock_remaining_s > 0.0` is already active, retail
+        // clears `water_stuck_timer_s = 0.0` WITHOUT stacking a second recovery reset/penalty.
+        let samples: Vec<DrivelineSample> = (0..100)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 2.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 2.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 0.0,
+            split1_m: Some(60.0),
+            split2_m: Some(120.0),
+            finish_m: 180.0,
+            stop_control_m: Some(200.0),
+        };
+        let mut sess = StageSession::from_parts(
+            "WaterLockTest".into(),
+            10,
+            dl,
+            markers,
+            PaceNoteScheduler::new(
+                Vec::new(),
+                PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+            ),
+            Vec3::ZERO,
+            true,
+        );
+        sess.phase = StagePhase::Running;
+        sess.race_time_s = 10.0;
+        sess.stopped_ticks = 1;
+        sess.stopped_prev_dist_m = 10.0;
+        sess.stopped_sample_accum_s = 0.70;
+        sess.mode_allows_outside_assistance = true;
+        sess.water_stuck_timer_s = 1.25;
+        sess.control_lock_remaining_s = 2.0;
+
+        let submerged = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -10.0, 0.0),
+            linear_vel_phys: Vec3::ZERO,
+            is_mechanically_drivable: true,
+            water_depth_m: 0.8,
+            ..VehicleState::default()
+        };
+        let evs_locked = sess.update(&submerged, &CarInputs::default(), 0.05);
+        assert_eq!(
+            sess.water_stuck_timer_s, 0.0,
+            "A4-O1-3: water_stuck_timer_s must clear even when control_lock_remaining_s > 0"
+        );
+        assert_eq!(
+            sess.resets_count, 0,
+            "A4-O1-3: must NOT re-trigger spectator recovery while control_lock_remaining_s > 0 (evs={evs_locked:?})"
+        );
+
+        // Once control lock expires, reaching `water_stuck_timer_s >= 1.0` triggers recovery normally.
+        sess.control_lock_remaining_s = 0.0;
+        sess.water_stuck_timer_s = 1.25;
+        sess.stopped_ticks = 1;
+        sess.stopped_sample_accum_s = 0.70;
+        let _ = sess.update(&submerged, &CarInputs::default(), 0.05);
+        assert_eq!(
+            sess.resets_count, 1,
+            "A4-O1-3: water-stuck recovery must trigger once control_lock_remaining_s <= 0"
         );
     }
 }

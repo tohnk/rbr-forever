@@ -12061,6 +12061,38 @@ impl ViewerApp {
         }
     }
 
+    /// Resolves the stage loading splash image (`A6-O1-5`):
+    /// 1. BTB stage `track.ini` `splashscreen` (`.jpg`/`.png`/`.dds` inside `RX_CONTENT/Tracks/<stage>/`),
+    /// 2. Retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`) Rally Campaign country splash (`LOAD_03..=08.dds`),
+    /// 3. Retail `CQRTrackLoaderDecorator` (`RBR!0x0059acf0`) stage splash (`LOAD_10..=60.dds`).
+    fn load_stage_loading_splash(
+        game_root: &Path,
+        stage_spec: Option<&str>,
+        track_id: Option<u32>,
+        rally_country_idx: Option<usize>,
+    ) -> Option<rbr_formats::splash::DecodedSplashImage> {
+        if let Some(spec) = stage_spec
+            && let Some(btb_path) = rbr_formats::btb::resolve_btb_splashscreen_path(game_root, spec)
+            && let Ok(bytes) = std::fs::read(&btb_path)
+            && let Some((width, height, rgba)) = rbr_render::decode_splash_image_bytes(&bytes)
+        {
+            return Some(rbr_formats::splash::DecodedSplashImage {
+                width,
+                height,
+                rgba,
+                load_id: 0,
+            });
+        }
+        if let Some(cidx) = rally_country_idx {
+            return rbr_formats::splash::load_retail_loading_splash_rgba(
+                game_root,
+                None,
+                Some(cidx),
+            );
+        }
+        rbr_formats::splash::load_retail_loading_splash_rgba(game_root, track_id, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_async_load<F>(
         &mut self,
@@ -12069,6 +12101,8 @@ impl ViewerApp {
         car_name: String,
         condition_label: String,
         splash_track_id: Option<u32>,
+        splash_stage_spec: Option<&str>,
+        splash_rally_country_idx: Option<usize>,
         cancellable: bool,
         from_menu_launch: bool,
         is_drive_launch: bool,
@@ -12120,10 +12154,11 @@ impl ViewerApp {
             )));
         }
 
-        let splash_image = rbr_formats::splash::load_retail_loading_splash_rgba(
+        let splash_image = Self::load_stage_loading_splash(
             &self.cli.game_root,
+            splash_stage_spec,
             splash_track_id,
-            None,
+            splash_rally_country_idx,
         );
         let load = ActiveAsyncLoad {
             mode_label,
@@ -12173,12 +12208,15 @@ impl ViewerApp {
         let vfs_cache = self.vfs_cache.clone();
 
         let splash_tid = rbr_formats::splash::track_id_from_stage_spec(stage_spec);
+        let splash_spec = stage_spec.to_string();
         self.spawn_async_load(
             "LOADING STAGE".to_string(),
             stage_name,
             car_name,
             condition_label,
             splash_tid,
+            Some(splash_spec.as_str()),
+            None,
             true,
             false,
             true,
@@ -12243,6 +12281,8 @@ impl ViewerApp {
             stage_name,
             "REPLAY PLAYBACK".to_string(),
             cond,
+            None,
+            None,
             None,
             true,
             from_menu_launch,
@@ -12821,12 +12861,18 @@ impl ViewerApp {
                     let vfs_cache = self.vfs_cache.clone();
 
                     let splash_tid = rbr_formats::splash::track_id_from_stage_spec(&stage_spec);
+                    let splash_country =
+                        (self.menu.active_run_mode == ActiveRunMode::RallyCampaign)
+                            .then(|| self.menu.active_campaign.as_ref().map(|c| c.rally_index))
+                            .flatten();
                     self.spawn_async_load(
                         mode_label,
                         stage_name,
                         car_name,
                         condition_label,
                         splash_tid,
+                        Some(&stage_spec),
+                        splash_country,
                         true,
                         true,
                         true,
@@ -13105,12 +13151,15 @@ impl ViewerApp {
                     let vfs_cache = self.vfs_cache.clone();
                     let splash_tid =
                         rbr_formats::splash::track_id_from_stage_spec(&recording.header.stage_spec);
+                    let splash_spec = recording.header.stage_spec.clone();
                     self.spawn_async_load(
                         "REPLAY THEATER".to_string(),
                         stage_name,
                         car_name,
                         cond,
                         splash_tid,
+                        Some(splash_spec.as_str()),
+                        None,
                         true,
                         true,
                         false,
@@ -13250,6 +13299,8 @@ impl ViewerApp {
                             car_name,
                             condition_label,
                             splash_tid,
+                            Some(&stage_spec_hint),
+                            None,
                             true,
                             true,
                             true,
@@ -13388,6 +13439,8 @@ impl ViewerApp {
                             "RETAIL .RPL REPLAY".to_string(),
                             condition_label,
                             splash_tid,
+                            Some(&stage_spec_hint),
+                            None,
                             true,
                             true,
                             false,
@@ -14757,6 +14810,9 @@ impl ViewerApp {
                 .renderer
                 .as_ref()
                 .map_or(0.80, |r| r.driver_shift_total_duration_s());
+            // Preserve pre-step `prev_gear_idx` for `mr_replay_recorder` (`RBR!0x0061f4d0`,
+            // `A6-O1-4`) before updating `rig.prev_gear_idx` for HUD shift-timer decay.
+            let prev_gear_before_step = rig.prev_gear_idx;
             let mut events = if restarted_this_frame {
                 Vec::new()
             } else {
@@ -14826,13 +14882,13 @@ impl ViewerApp {
             }
             if !restarted_this_frame {
                 // Live `NMrReplay::CMrReplayManager` signal forwarders (`0x00615fb0`/`e1b0`/`f4d0`).
-                if rig.sim.state.gear_idx != rig.prev_gear_idx {
+                if !outside_assist_car_reset && rig.sim.state.gear_idx != prev_gear_before_step {
                     let _ = rig.mr_replay_recorder.on_gear_change_signal(
                         1,
                         rbr_formats::replay::MrGearChangeEvent {
                             tick: rig.sim.state.physics_steps,
                             gear_state0: u32::from(rig.sim.state.gear_engaged),
-                            prev_gear: rig.prev_gear_idx as i32,
+                            prev_gear: prev_gear_before_step as i32,
                             shift_time_s: 0.08,
                             next_gear: rig.sim.state.gear_idx as i32,
                         },
@@ -33797,5 +33853,39 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             assert!(btb.map_3d.is_none(), "BTB stage must use 2D .dls minimap fallback");
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r1_a6_load_stage_loading_splash_supports_rally_country_and_btb_jpg() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Textures/splash.dat").is_file() {
+            return;
+        }
+        // A6-O1-5 (1): RallyCampaign country index overrides stock Quick Rally track_id (`RBR!0x005b35c0`).
+        let rally_sp = crate::ViewerApp::load_stage_loading_splash(
+            &root,
+            Some("Maps/track-41_O"),
+            Some(41),
+            Some(2),
+        )
+        .expect("RallyCampaign country 2 splash");
+        assert_eq!(
+            rally_sp.load_id, 5,
+            "A6-O1-5: RallyCampaign country 2 must load LOAD_05.dds (not track-41 LOAD_23.dds)"
+        );
+        // SingleStage (rally_country_idx = None) loads stock track_id splash (`LOAD_23.dds`).
+        let stage_sp =
+            crate::ViewerApp::load_stage_loading_splash(&root, Some("Maps/track-41_O"), Some(41), None)
+                .expect("SingleStage track-41 splash");
+        assert_eq!(stage_sp.load_id, 23);
+
+        // A6-O1-5 (2): BTB stage loads authored `track.ini` `splashscreen` JPEG (`1032_Bareyo.jpg`).
+        if root.join("RX_CONTENT/Tracks/Bareyo/1032_Bareyo.jpg").is_file() {
+            let btb_sp = crate::ViewerApp::load_stage_loading_splash(&root, Some("Bareyo"), None, None)
+                .expect("Bareyo BTB JPEG splashscreen");
+            assert_eq!(btb_sp.load_id, 0);
+            assert!(btb_sp.width > 0 && btb_sp.height > 0);
+            assert_eq!(btb_sp.rgba.len(), (btb_sp.width * btb_sp.height * 4) as usize);
+        }
     }
 }

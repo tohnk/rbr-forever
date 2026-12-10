@@ -564,8 +564,13 @@ fn t1_spare_wheel_telemetry_sync_and_call_for_help_preserves_puncture() {
 
     let mut sim = VehicleSim::new(cfg, tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
     sim.inflict_puncture(WheelId::FrontLeft, true);
+    let parked = CarInputs {
+        brake: 1.0,
+        clutch: 1.0,
+        ..CarInputs::default()
+    };
     for _ in 0..90 {
-        sim.step_fixed_once(&stage, CarInputs::default());
+        sim.step_fixed_once(&stage, parked);
     }
     let cooled_skin = sim.state.wheels[0].tyre_surface_temp_k;
     assert!(cooled_skin < tyre.optimal_temp_k - 0.5, "tyre should cool while stationary");

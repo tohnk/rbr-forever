@@ -3984,7 +3984,39 @@ pub fn load_track_weather_preset(
         }
     }
 
-    let best = all_presets
+    // Restrict candidate pool strictly to this stage's sections whenever `track_id` matches at
+    // least one section (preventing shared `Maps/TrackSettings.ini` weather matches from another
+    // stage from outscoring this stage's own `SunDir` / lighting / ambient balance, `A1-O1-5`).
+    let matches_track_id = |section_name: &str| -> bool {
+        let Some(ref id) = track_id else {
+            return false;
+        };
+        let low = section_name.to_ascii_lowercase();
+        let matches_id_prefix = |prefix: &str| {
+            low.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        matches_id_prefix(id)
+            || track_id_padded
+                .as_deref()
+                .is_some_and(matches_id_prefix)
+    };
+    let stage_only: Vec<TrackWeatherPreset> = if track_id.is_some() {
+        all_presets
+            .iter()
+            .filter(|p| matches_track_id(&p.section_name))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let candidate_pool = if stage_only.is_empty() {
+        all_presets
+    } else {
+        stage_only
+    };
+
+    let best = candidate_pool
         .into_iter()
         .max_by_key(|p| {
             let low = p.section_name.to_ascii_lowercase();
@@ -4001,23 +4033,20 @@ pub fn load_track_weather_preset(
             {
                 score += 75;
             }
-            if let Some(ref id) = track_id {
-                let matches_id_prefix = |prefix: &str| {
-                    low.strip_prefix(prefix)
-                        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
-                };
-                if matches_id_prefix(id)
-                    || track_id_padded
-                        .as_deref()
-                        .is_some_and(matches_id_prefix)
-                {
-                    score += 30;
-                }
+            if matches_track_id(&p.section_name) {
+                score += 30;
             }
-            if let Some(ref tod) = tod_tag
-                && (low.contains(&format!("{tod}_")) || low.contains(&format!("_{tod}_")))
-            {
-                score += 15;
+            if let Some(ref tod) = tod_tag {
+                // Match `tod` at token boundaries (`<digits><tod>_` or `_<tod>_`, e.g. `72m_` / `04o_m_`)
+                // while rejecting false hits like `10o_n_*` matching `o_` or `m_`.
+                let after_digits = low.trim_start_matches(|c: char| c.is_ascii_digit());
+                let direct_tod = after_digits
+                    .strip_prefix(tod.as_str())
+                    .is_some_and(|r| r.starts_with('_'));
+                let sep_tod = low.contains(&format!("_{tod}_"));
+                if direct_tod || sep_tod {
+                    score += 15;
+                }
             }
             score
         });
@@ -4025,7 +4054,12 @@ pub fn load_track_weather_preset(
     let mut preset = match best {
         Some(p) if p.kind == desired_weather
             || (p.kind.is_rain() && desired_weather.is_rain())
-            || (p.kind.is_snow() && desired_weather.is_snow()) =>
+            || (p.kind.is_snow() && desired_weather.is_snow())
+            || (matches!(p.kind, WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog)
+                && matches!(
+                    desired_weather,
+                    WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog
+                )) =>
         {
             p
         }
@@ -4290,6 +4324,15 @@ pub struct NgpIniSettings {
     /// `[NGP] centerMenu` (`NGP.dll!0x10073190`, `0x1009c29f`, default `true` per `ReadMe.NGP.txt`):
     /// centers frontend menus in a 4:3 frame on widescreen displays.
     pub center_menu: bool,
+    /// `[NGP] telemetryRecording` (`ReadMe.NGP.txt:655-659`, default `false`).
+    pub telemetry_recording: bool,
+    /// `[NGP] telemetryTics` (`NGP.dll!0x1006e020`, `ReadMe.NGP.txt:661-665`, default `5` -> `300/5 = 60 Hz`).
+    pub telemetry_tics: u32,
+    /// `[NGP] udpTelemetry` (`NGP.dll!0x1007bc50`, `ReadMe.NGP.txt:667-671`, default `false`).
+    pub udp_telemetry: bool,
+    /// `[NGP] udpTelemetryEndpoints` (`NGP.dll!0x1007bfa0`, `ReadMe.NGP.txt:673-676`,
+    /// comma-separated `host:port` list; `None` when omitted -> default `127.0.0.1:6776`).
+    pub udp_telemetry_endpoints: Option<Vec<(String, u16)>>,
 }
 
 impl Default for NgpIniSettings {
@@ -4312,6 +4355,10 @@ impl Default for NgpIniSettings {
             vsync_active: true,
             ngp_disable_colx: false,
             center_menu: true,
+            telemetry_recording: false,
+            telemetry_tics: 5,
+            udp_telemetry: false,
+            udp_telemetry_endpoints: None,
         }
     }
 }
@@ -4337,7 +4384,22 @@ impl NgpIniSettings {
 #[must_use]
 pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
     let mut s = NgpIniSettings::default();
-    let parse_bool_def = |sec: &str, key: &str, def: bool| -> bool {
+    // `NGP.dll!0x1006dd10..0x1006df38` (`A1-O1-6`): case-insensitive `"true"`/`"false"`,
+    // otherwise `atoi(s) == 1` (`0x1006df30 cmp eax, 0x1; sete bl`).
+    let parse_ngp_bool_def = |sec: &str, key: &str, def: bool| -> bool {
+        let Some(raw) = doc.get_unquoted(sec, key) else {
+            return def;
+        };
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("true") {
+            true
+        } else if t.eq_ignore_ascii_case("false") {
+            false
+        } else {
+            parse_c_atoi(t) == 1
+        }
+    };
+    let parse_vanilla_bool_def = |sec: &str, key: &str, def: bool| -> bool {
         let Some(raw) = doc.get_unquoted(sec, key) else {
             return def;
         };
@@ -4393,20 +4455,50 @@ pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
         s.constant_force_invert = Some(v > 0.0);
     }
 
-    s.fix_aspect_ratio = parse_bool_def("NGP", "fixAspectRatio", true);
-    s.high_quality_cubic_env_maps = parse_bool_def("NGP", "highQualityCubicEnvironmentMaps", true);
-    s.fix_vsync = parse_bool_def("NGP", "fixVSync", true);
+    s.fix_aspect_ratio = parse_ngp_bool_def("NGP", "fixAspectRatio", true);
+    s.high_quality_cubic_env_maps =
+        parse_ngp_bool_def("NGP", "highQualityCubicEnvironmentMaps", true);
+    s.fix_vsync = parse_ngp_bool_def("NGP", "fixVSync", true);
     // Vanilla `RBR!0x0044cccc` defaults `[Settings] WaitRetrace` to `0` (`false`);
     // `NGP.dll!0x10082520..0x100825be` reads `[NGP] vSyncActive` with hardcoded default `1` (`true`)
     // and never falls back to `[Settings] WaitRetrace` when `fixVSync = 1`.
-    let wait_retrace = parse_bool_def("Settings", "WaitRetrace", false);
+    let wait_retrace = parse_vanilla_bool_def("Settings", "WaitRetrace", false);
     s.vsync_active = if s.fix_vsync {
-        parse_bool_def("NGP", "vSyncActive", true)
+        parse_ngp_bool_def("NGP", "vSyncActive", true)
     } else {
         wait_retrace
     };
-    s.ngp_disable_colx = parse_bool_def("NGP", "XXX", false);
-    s.center_menu = parse_bool_def("NGP", "centerMenu", true);
+    s.ngp_disable_colx = parse_ngp_bool_def("NGP", "XXX", false);
+    s.center_menu = parse_ngp_bool_def("NGP", "centerMenu", true);
+    s.telemetry_recording = parse_ngp_bool_def("NGP", "telemetryRecording", false);
+    if let Some(raw) = doc.get_unquoted("NGP", "telemetryTics") {
+        let tics = parse_c_atoi(raw);
+        if tics > 0 {
+            s.telemetry_tics = (tics as u32).clamp(1, 300);
+        }
+    }
+    s.udp_telemetry = parse_ngp_bool_def("NGP", "udpTelemetry", false);
+    if let Some(raw) = doc.get_unquoted("NGP", "udpTelemetryEndpoints") {
+        let mut endpoints = Vec::new();
+        for tok in raw.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some((host, port_str)) = t.rsplit_once(':') {
+                let host = host.trim().trim_matches(|c| c == '[' || c == ']');
+                if !host.is_empty()
+                    && let Ok(port) = port_str.trim().parse::<u16>()
+                    && port > 0
+                {
+                    endpoints.push((host.to_string(), port));
+                }
+            }
+        }
+        if !endpoints.is_empty() {
+            s.udp_telemetry_endpoints = Some(endpoints);
+        }
+    }
     s
 }
 
@@ -5328,22 +5420,28 @@ impl AudioIniConfig {
         const BAND_KEYS: [&str; 10] = [
             "31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1KHz", "2KHz", "4KHz", "8KHz", "16KHz",
         ];
-        let mut eq_noload = [[0.0f32; 10]; 8];
-        let mut eq_fullload = [[0.0f32; 10]; 8];
+        // Retail `RBR!0x004d4f30..0x004d5146` (`A1-O1-7`): missing `[EQ_*::CAR1..8]` keys default
+        // to `1.0f` (`0x3f800000`) and parsed floats are NOT clamped (`0x00495c10 -> atof`).
+        let mut eq_noload = [[1.0f32; 10]; 8];
+        let mut eq_fullload = [[1.0f32; 10]; 8];
         for car_idx in 0..8usize {
             let nl_sec = format!("EQ_NOLOAD::CAR{}", car_idx + 1);
             if let Some(sec) = doc.section(&nl_sec) {
                 for (bi, key) in BAND_KEYS.iter().enumerate() {
-                    if let Some(v) = sec.get_f32(key) {
-                        eq_noload[car_idx][bi] = v.clamp(-2.0, 12.0);
+                    if let Some(v) = sec.get_f32(key)
+                        && v.is_finite()
+                    {
+                        eq_noload[car_idx][bi] = v;
                     }
                 }
             }
             let fl_sec = format!("EQ_FULLLOAD::CAR{}", car_idx + 1);
             if let Some(sec) = doc.section(&fl_sec) {
                 for (bi, key) in BAND_KEYS.iter().enumerate() {
-                    if let Some(v) = sec.get_f32(key) {
-                        eq_fullload[car_idx][bi] = v.clamp(-2.0, 12.0);
+                    if let Some(v) = sec.get_f32(key)
+                        && v.is_finite()
+                    {
+                        eq_fullload[car_idx][bi] = v;
                     }
                 }
             }
@@ -7113,5 +7211,73 @@ AmbientRed = 0.6
         assert_eq!(snow_hi.len(), 3);
         assert_eq!(snow_hi[1].particle_class, "g_snow2_particleclass");
         assert_eq!(retail_precip_box_tiers(true, 50.0, true).len(), 2);
+    }
+
+    #[test]
+    fn outer_r1_a1_track_weather_preset_preserves_stage_on_shared_tracksettings() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a1_o1_5_weather_{}",
+            std::process::id()
+        ));
+        let maps = tmp.join("Maps");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&maps).unwrap();
+        std::fs::write(
+            maps.join("TrackSettings.ini"),
+            r#"
+[04O_M_heavyrain_heavycloud]
+SunDir = 0.1 0.2 0.3
+Ambient = 0.2 0.2 0.2
+
+[72M_crisp_clear]
+SunDir = 0.8 0.5 0.1
+Ambient = 0.7 0.7 0.7
+"#,
+        )
+        .unwrap();
+        let preset = load_track_weather_preset(&tmp, "track-72_M", WeatherPresetKind::HeavyRain, 1.0);
+        assert!(
+            preset.section_name.eq_ignore_ascii_case("72M_crisp_clear"),
+            "stage 72 must preserve its own SunDir/lighting section instead of stealing 04O_M_heavyrain_heavycloud, got {}",
+            preset.section_name
+        );
+        assert!((preset.sun_dir[0] - 0.8).abs() < 1e-4);
+        assert_eq!(preset.kind, WeatherPresetKind::HeavyRain);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r1_a1_ngp_bool_strict_one_telemetry_keys_and_audio_eq_defaults() {
+        // A1-O1-6: NGP.dll!0x1006df30 uses `atoi == 1` (so `2` and `-1` evaluate to `false`).
+        let ngp_doc = IniDoc::parse_str(
+            r#"
+[NGP]
+fixVSync = 2
+centerMenu = -1
+fixAspectRatio = 1
+telemetryRecording = 1
+telemetryTics = 6
+udpTelemetry = 1
+udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
+"#,
+        );
+        let ngp = parse_ngp_ini_settings(&ngp_doc);
+        assert!(!ngp.fix_vsync, "fixVSync=2 must be false per NGP!0x1006df30");
+        assert!(!ngp.center_menu, "centerMenu=-1 must be false per NGP!0x1006df30");
+        assert!(ngp.fix_aspect_ratio);
+        assert!(ngp.telemetry_recording);
+        assert_eq!(ngp.telemetry_tics, 6);
+        assert!(ngp.udp_telemetry);
+        assert_eq!(
+            ngp.udp_telemetry_endpoints.as_deref(),
+            Some(&[("192.168.1.50".to_string(), 7000), ("127.0.0.1".to_string(), 6777)][..])
+        );
+
+        // A1-O1-7: missing [EQ_*::CAR*] keys default to 1.0f (`0x3f800000`) and parsed floats are unclamped.
+        let eq_doc = IniDoc::parse_str("[EQ_NOLOAD::CAR1]\n31Hz=15.5\n");
+        let audio = AudioIniConfig::from_ini(&eq_doc);
+        assert!((audio.eq_noload[0][0] - 15.5).abs() < 1e-5, "unclamped EQ float");
+        assert!((audio.eq_noload[0][1] - 1.0).abs() < 1e-5, "missing EQ key defaults to 1.0f");
+        assert!((audio.eq_fullload[3][5] - 1.0).abs() < 1e-5, "missing EQ section defaults to 1.0f");
     }
 }

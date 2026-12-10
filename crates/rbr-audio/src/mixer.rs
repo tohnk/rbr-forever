@@ -79,6 +79,8 @@ struct DistanceEnvelope {
     min_distance: f32,
     max_distance: f32,
     outside_volume: f32,
+    /// Authored `Audio/Ingame.ini` `[SOUNDDEF::*].Volume` gain (`RBR!0x004b2d10`/`0x004b2df0`, `A3-O1-3`).
+    volume: f32,
 }
 
 impl DistanceEnvelope {
@@ -87,6 +89,7 @@ impl DistanceEnvelope {
             min_distance,
             max_distance,
             outside_volume,
+            volume: 1.0,
         }
     }
 
@@ -97,16 +100,20 @@ impl DistanceEnvelope {
             min_distance: min_d,
             max_distance: max_d,
             outside_volume: sanitize_f32(def.outside_volume, 0.0).clamp(0.0, 1.0),
+            volume: sanitize_f32(def.volume, 1.0).clamp(0.0, 2.0),
         }
     }
 
     #[inline]
     fn eval(self, dist_m: f32, interior_view: bool) -> f32 {
+        if self.volume <= 1e-6 {
+            return 0.0;
+        }
         if interior_view {
-            return 1.0;
+            return self.volume;
         }
         let d = sanitize_f32(dist_m, 0.0).max(0.0);
-        if d <= self.min_distance {
+        let atten = if d <= self.min_distance {
             1.0
         } else if d >= self.max_distance {
             self.outside_volume
@@ -116,7 +123,8 @@ impl DistanceEnvelope {
             let inv_max = self.min_distance / self.max_distance;
             let t = ((inv - inv_max) / (1.0 - inv_max).max(1e-6)).clamp(0.0, 1.0);
             self.outside_volume + (1.0 - self.outside_volume) * t
-        }
+        };
+        atten * self.volume
     }
 }
 
@@ -193,7 +201,12 @@ impl IngameDistanceEnvelopes {
         // Retail `CGravelSnd::Update` (`RBR!0x004d7330` @ `0x004d7529..0x004d753c`) hardcodes
         // `MinDistance = 1.0 m` & `MaxDistance = 10.0 m`, ignoring `SOUNDDEF::GRAVEL`'s `3.0 m`.
         if let Some(d) = defs.get("GRAVEL") {
-            out.gravel = DistanceEnvelope::new(1.0, 10.0, d.outside_volume);
+            out.gravel = DistanceEnvelope {
+                min_distance: 1.0,
+                max_distance: 10.0,
+                outside_volume: sanitize_f32(d.outside_volume, 0.0).clamp(0.0, 1.0),
+                volume: sanitize_f32(d.volume, 1.0).clamp(0.0, 2.0),
+            };
         }
         if let Some(d) = defs.get("RANGED") {
             out.impact_ranged = DistanceEnvelope::from_def(d);
@@ -1546,6 +1559,11 @@ impl MixerState {
     pub fn with_ingame_sound_defs(mut self, defs: &IngameSoundDefs) -> Self {
         self.distance_envelopes = IngameDistanceEnvelopes::from_ini(defs);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ingame_sound_defs(&mut self, defs: &IngameSoundDefs) {
+        self.distance_envelopes = IngameDistanceEnvelopes::from_ini(defs);
     }
 
     /// Compatibility builder retained for callers constructing `MixerState`; discrete FMOD events

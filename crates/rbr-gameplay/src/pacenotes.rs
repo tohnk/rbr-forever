@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use rbr_formats::dls::{DlsCalloutNote, DlsControlNote};
 use rbr_formats::pacenote::{
     NoteDirection, NoteSeverity, PaceNoteCatalog, PaceNoteLinkHint, flags as pacenote_flags,
-    snap_retail_distance,
 };
 
 /// `PaceNote.dll` dynamic callout control IDs (`PaceNote.dll!0x10036736..0x10036fe5`).
@@ -89,6 +88,7 @@ pub struct PaceNoteCursorSnapshot {
 }
 
 fn compute_next_link(
+    catalog: &PaceNoteCatalog,
     note_id: u32,
     flags: u32,
     raw_gap: Option<f32>,
@@ -99,7 +99,9 @@ fn compute_next_link(
     if (flags & pacenote_flags::STICKY) != 0 || next_link_hint == PaceNoteLinkHint::Suppress {
         return None;
     }
-    let snapped = snap_retail_distance(dist)?;
+    // `PaceNote.dll!0x10042070` (`A1-O1-8` / `A4-O1-5`): quantize via the catalog's range map
+    // (which applies `floor()` first and honors custom `< 30 m` `range_buckets`).
+    let snapped = catalog.quantize_distance_m(dist)?;
     if snapped <= 10 {
         if note_id == 22 || next_note_id.is_some_and(|nid| NO_INTO_NEXT_NOTE_IDS.contains(&nid)) {
             return None;
@@ -403,6 +405,7 @@ impl PaceNoteScheduler {
             .map(|(g, _)| g)
             .or_else(|| following.map(|(g, _)| g));
         let next_link = compute_next_link(
+            &self.catalog,
             note.note_id,
             note.flags,
             gap_for_link,
@@ -1077,34 +1080,46 @@ impl PaceNoteScheduler {
     }
 
     /// Retail `E12_SeekD` (`RBR!0x00476bf0`) + `E12_DistToNext` (`0x00476b10`, `RG2-1`) +
-    /// `PaceNote.dll!0x10033da0..0x10033fc1` (`D1-3`): when the key immediately following `idx`
-    /// is `DISTANCE_CALL (13)`, measures from that `DISTANCE_CALL (13)` marker's distance (corner
-    /// exit!) to the next non-skip, non-suppressed target note.
+    /// `PaceNote.dll!0x10033c49..0x10034210` (`D1-3`, `A4-O1-4`): skip intervening non-distance
+    /// stage markers (`21..=24`) and control notes (`0xfec`, `0xfee`, `0xfef`, `0xff5..=0xff7`,
+    /// `0xffe..=0xfff`) to check for `DISTANCE_CALL (13)`, then measure from that marker to the
+    /// next non-skip (`13`, `21..=24`), non-suppressed target note within `(0.0, 1000.0] m`.
     fn explicit_distance_call_after(&self, idx: usize) -> Option<(f32, u32)> {
-        let next = self.notes.get(idx + 1)?;
+        let mut scan = idx + 1;
+        while let Some(n) = self.notes.get(scan) {
+            if matches!(
+                n.note_id,
+                21..=24 | 0x0fea | 0x0fec | 0x0fee | 0x0fef | 0x0ff5..=0x0ff7 | 0x0ffe..=0x0fff
+            ) {
+                scan += 1;
+                continue;
+            }
+            break;
+        }
+        let next = self.notes.get(scan)?;
         if next.note_id != DISTANCE_CALL_NOTE_ID {
             return None;
         }
-        let spoken = self.notes.get(idx + 2..)?.iter().find(|n| {
-            !matches!(n.note_id, 13 | 15 | 21 | 22 | 23 | 24 | 29 | 30 | 31)
+        let spoken = self.notes.get(scan + 1..)?.iter().find(|n| {
+            !matches!(n.note_id, 13 | 21..=24)
                 && n.note_id != EMPTY_CALL_NOTE_ID
                 && !self.note_is_link_suppressed(n.note_id)
                 && self.catalog.format_callout(n.note_id, n.flags).is_some()
         })?;
         let gap = spoken.distance_m - next.distance_m;
-        (gap.is_finite() && gap > 0.0).then_some((gap, spoken.note_id))
+        (gap.is_finite() && gap > 0.0 && gap <= 1000.0).then_some((gap, spoken.note_id))
     }
 
     fn gap_to_following(&self, idx: usize) -> Option<(f32, u32)> {
         let cur = self.notes.get(idx)?;
         let next = self.notes.get(idx + 1..)?.iter().find(|n| {
-            n.note_id != DISTANCE_CALL_NOTE_ID
+            !matches!(n.note_id, 13 | 21..=24)
                 && n.note_id != EMPTY_CALL_NOTE_ID
                 && !self.note_is_link_suppressed(n.note_id)
                 && self.catalog.format_callout(n.note_id, n.flags).is_some()
         })?;
         let gap = next.distance_m - cur.distance_m;
-        (gap.is_finite() && (1.0..=1200.0).contains(&gap)).then_some((gap, next.note_id))
+        (gap.is_finite() && gap > 0.0 && gap <= 1000.0).then_some((gap, next.note_id))
     }
 }
 
@@ -1515,8 +1530,10 @@ mod tests {
 
         // D1-3: Link hint comes from NEXT note (`next_link_hint`): `Suppress` clears link,
         // `Default` on `next_note_id == 27` (`Bridge`) emits `Onto`, `Default` on `5` emits `Into`.
+        let default_cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent_rbr_root"));
         assert_eq!(
             super::compute_next_link(
+                &default_cat,
                 4,
                 0,
                 Some(5.0),
@@ -1527,6 +1544,7 @@ mod tests {
         );
         assert_eq!(
             super::compute_next_link(
+                &default_cat,
                 4,
                 0,
                 Some(5.0),
@@ -1537,6 +1555,7 @@ mod tests {
         );
         assert_eq!(
             super::compute_next_link(
+                &default_cat,
                 27,
                 0,
                 Some(5.0),
@@ -1627,6 +1646,79 @@ mod tests {
         assert_eq!(
             up.iter().map(|n| n.note_id).collect::<Vec<_>>(),
             vec![1, 10, 16, 18]
+        );
+    }
+
+    #[test]
+    fn outer_r1_a4_pacenote_distance_bounds_intervening_markers_and_floor_link() {
+        // A4-O1-5 (`PaceNote.dll!0x10042070`): `compute_next_link` routes through
+        // `catalog.quantize_distance_m(dist)` (applying `floor()` before midpoint snapping and
+        // honoring custom `< 30 m` `range_buckets`).
+        let mut cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        assert_eq!(
+            super::compute_next_link(
+                &cat,
+                4,
+                0,
+                Some(12.9),
+                Some(5),
+                rbr_formats::pacenote::PaceNoteLinkHint::Default
+            ),
+            Some(PaceNoteLink::Into),
+            "A4-O1-5: floor(12.9)=12 -> snaps to 10 (Into), NOT 15 (And)"
+        );
+        // Custom range_buckets `[10, 30]` removes the 15 m bucket so 14.0 m snaps to 10 (Into)
+        // and 25.0 m snaps to 30 (None, no `And`).
+        cat.range_buckets = vec![10, 30];
+        assert_eq!(
+            super::compute_next_link(
+                &cat,
+                4,
+                0,
+                Some(25.0),
+                Some(5),
+                rbr_formats::pacenote::PaceNoteLinkHint::Default
+            ),
+            None,
+            "A4-O1-5: custom < 30 m range_buckets must be honored in compute_next_link"
+        );
+
+        // A4-O1-4 (`PaceNote.dll!0x10033c49..0x10034210`, `0x10035184`):
+        // 1. Intervening stage marker `21` before `DISTANCE_CALL (13)` must NOT break detection.
+        // 2. Gaps > 1000.0 m must return None in both `explicit_distance_call_after` and
+        //    `gap_to_following`; gaps in `(0.0, 1.0)` must be accepted.
+        let cat_std = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        let sched = PaceNoteScheduler::new(
+            vec![
+                DlsCalloutNote { distance_m: 100.0, note_id: 4, flags: 0 },
+                DlsCalloutNote { distance_m: 105.0, note_id: 21, flags: 0 },
+                DlsCalloutNote { distance_m: 110.0, note_id: super::DISTANCE_CALL_NOTE_ID, flags: 0 },
+                DlsCalloutNote { distance_m: 210.0, note_id: 5, flags: 0 },
+                DlsCalloutNote { distance_m: 210.5, note_id: 6, flags: 0 },
+                DlsCalloutNote { distance_m: 215.0, note_id: super::DISTANCE_CALL_NOTE_ID, flags: 0 },
+                DlsCalloutNote { distance_m: 1300.0, note_id: 7, flags: 0 },
+            ],
+            cat_std,
+        );
+        assert_eq!(
+            sched.explicit_distance_call_after(0),
+            Some((100.0, 5)),
+            "A4-O1-4: explicit_distance_call_after must skip intervening marker 21 before DISTANCE_CALL"
+        );
+        assert_eq!(
+            sched.gap_to_following(3),
+            Some((0.5, 6)),
+            "A4-O1-4: gap_to_following must allow sub-1m positive gaps (0.0, 1000.0]"
+        );
+        assert_eq!(
+            sched.explicit_distance_call_after(4),
+            None,
+            "A4-O1-4: explicit_distance_call_after must reject gaps > 1000.0 m"
+        );
+        assert_eq!(
+            sched.gap_to_following(4),
+            None,
+            "A4-O1-4: gap_to_following must reject gaps > 1000.0 m"
         );
     }
 }

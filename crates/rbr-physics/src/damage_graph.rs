@@ -569,7 +569,6 @@ pub fn execute_damage_callback(
                 let next = (damage.turbo_hosing_damage + (imp - threshold) * slope).min(1.0);
                 if next > damage.turbo_hosing_damage {
                     damage.turbo_hosing_damage = next;
-                    damage.turbo_damage = damage.turbo_damage.max(next);
                     damage.push_damage_ring_event(0x03, part_idx);
                 }
             }

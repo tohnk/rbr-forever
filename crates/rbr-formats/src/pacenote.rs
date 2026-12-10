@@ -197,6 +197,10 @@ pub mod flags {
     /// Runtime-only visited bit set in memory by `PaceNote.dll!0x10033338`; always cleared on write.
     pub const RUNTIME_VISITED: u32 = 0x0200;
     pub const LONG: u32 = 0x0400;
+    /// Retail `RBR!0x004b55af` (`test ah, 0x8 -> 0x2e`, `plus.ogg`, `A1-O1-9`).
+    pub const PLUS: u32 = 0x0800;
+    /// Retail `RBR!0x004b55bc` (`test ah, 0x10 -> 0x2f`, `minus.ogg`, `A1-O1-9`).
+    pub const MINUS: u32 = 0x1000;
     pub const MAYBE: u32 = 0x2000;
     pub const EXTENDED_ID: u32 = 0x4000;
     pub const EXTENDED_ID_SHIFT: u32 = 19;
@@ -782,6 +786,15 @@ impl PaceNoteCatalog {
         {
             clips.push(p);
         }
+        if (note_flags & flags::PLUS) != 0
+            && let Some(p) = self.resolve_sound("plus.ogg")
+        {
+            clips.push(p);
+        } else if (note_flags & flags::MINUS) != 0
+            && let Some(p) = self.resolve_sound("minus.ogg")
+        {
+            clips.push(p);
+        }
         if (note_flags & flags::TIGHTENS_BAD) != 0
             && let Some(p) = self.resolve_sound("tightensbad.ogg")
         {
@@ -843,74 +856,68 @@ impl PaceNoteCatalog {
     }
 
     /// Snaps a positive straight distance in meters to the active catalog's range bucket table
-    /// (`D1-4`), honoring `config/ranges/Extended.ini` buckets (`40, 60, 80, 120, 140, 160, 180,
-    /// 250, 350, 450` m, etc.) filtered to clips shipped in `self.voice_dir`, and falling back to
-    /// retail's 16-bucket table (`RETAIL_DISTANCE_BUCKETS`).
+    /// (`PaceNote.dll!0x10042070` / `RBR!0x004b66d9`: `floor(meters)` before midpoint lookup,
+    /// `<= 10 -> 10`, honoring `config/ranges/*.ini` buckets including `< 30 m` overrides when
+    /// authored, `A1-O1-8`).
     #[must_use]
     pub fn quantize_distance_m(&self, meters: f32) -> Option<u32> {
         if !meters.is_finite() || meters <= 0.0 {
             return None;
         }
-        // Short link distances (`< 22.5 m`) retain exact retail `10 m` (`INTO`/`ONTO`) and `15 m` (`AND`) thresholds.
-        if meters < 22.5 {
-            return snap_retail_distance(meters);
+        let floored = meters.floor();
+        if floored <= 10.0 {
+            return Some(10);
         }
         let mut candidates: Vec<u32> = if !self.range_buckets.is_empty() {
-            let with_clips: Vec<u32> = self
+            let mut with_clips: Vec<u32> = self
                 .range_buckets
                 .iter()
                 .copied()
-                .filter(|&b| b >= 30 && self.resolve_sound(&format!("{b}.ogg")).is_some())
+                .filter(|&b| {
+                    b > 0
+                        && (b < 30
+                            || self.voice_dir.is_none()
+                            || self.resolve_sound(&format!("{b}.ogg")).is_some())
+                })
                 .collect();
-            if !with_clips.is_empty() {
+            if with_clips.iter().all(|&b| b >= 30) {
+                // Ensure retail link buckets `10` & `15` anchor the `< 30 m` boundary unless
+                // the range INI explicitly authored `< 30 m` buckets.
+                with_clips.push(10);
+                with_clips.push(15);
+            }
+            if with_clips.iter().any(|&b| b >= 30) {
                 with_clips
-            } else if self.voice_dir.is_none() {
-                self.range_buckets
-                    .iter()
-                    .copied()
-                    .filter(|&b| b >= 30)
-                    .collect()
             } else {
-                RETAIL_DISTANCE_BUCKETS
-                    .iter()
-                    .copied()
-                    .filter(|&b| b >= 30)
-                    .collect()
+                RETAIL_DISTANCE_BUCKETS.to_vec()
             }
         } else {
-            RETAIL_DISTANCE_BUCKETS
-                .iter()
-                .copied()
-                .filter(|&b| b >= 30)
-                .collect()
+            RETAIL_DISTANCE_BUCKETS.to_vec()
         };
         if candidates.is_empty() {
             return snap_retail_distance(meters);
         }
         candidates.sort_unstable();
         candidates.dedup();
-        if meters <= candidates[0] as f32 {
+        if floored <= candidates[0] as f32 {
             return Some(candidates[0]);
         }
         for w in candidates.windows(2) {
             let a = w[0] as f32;
             let b = w[1] as f32;
-            if meters <= b {
-                let t = (meters - a) / (b - a);
+            if floored <= b {
+                let t = (floored - a) / (b - a);
                 return Some(if t < 0.5 { w[0] } else { w[1] });
             }
         }
         candidates.last().copied()
     }
 
-    /// Resolves a straight distance in meters (`>= 30 m`) to the nearest numeric distance clip
-    /// actually shipped in the active voice pack, honoring `config/ranges/Extended.ini` buckets
-    /// (`30, 40, 50, 60, 70, 80, 100, 120, 140, 150, 160, 180, 200, 250, ... 1000` m) whenever
-    /// the active sound pack ships that bucket's `.ogg` file and falling back cleanly to retail's
-    /// 16-bucket table.
+    /// Resolves a straight distance in meters (`>= 30 m` after quantization) to the nearest
+    /// numeric distance clip actually shipped in the active voice pack.
     #[must_use]
     pub fn resolve_distance_clip(&self, meters: f32) -> Option<PathBuf> {
-        if !meters.is_finite() || meters < 22.5 {
+        if !meters.is_finite() || meters <= 0.0 {
             return None;
         }
         if let Some(bucket) = self.quantize_distance_m(meters).filter(|&b| b >= 30)
@@ -971,17 +978,22 @@ pub const RETAIL_DISTANCE_BUCKETS: [u32; 16] = [
     10, 15, 30, 50, 70, 100, 150, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
 ];
 
-/// Snaps any positive straight distance in meters to retail RBR's exact 16-bucket table
-/// (`RBR!0x00572e60`: `[10, 15, 30, 50, 70, 100, 150, 200, 300..1000]` using midpoint `0.5`).
+/// Snaps any positive straight distance in meters to retail RBR / `PaceNote.dll` exact 16-bucket
+/// table (`PaceNote.dll!0x10042070` `floor()` + `RBR!0x004b66d9` `cvttss2si` + `0x00572e60`:
+/// `<= 10 -> 10`, else midpoint `0.5` across `[10, 15, 30, 50, 70, 100, 150, 200, 300..1000]`).
 #[must_use]
 pub fn snap_retail_distance(meters: f32) -> Option<u32> {
     if !meters.is_finite() || meters <= 0.0 {
         return None;
     }
+    let floored = meters.floor();
+    if floored <= 10.0 {
+        return Some(10);
+    }
     for i in 0..RETAIL_DISTANCE_BUCKETS.len() - 1 {
         let lo = RETAIL_DISTANCE_BUCKETS[i] as f32;
         let hi = RETAIL_DISTANCE_BUCKETS[i + 1] as f32;
-        if meters < lo + (hi - lo) * 0.5 {
+        if floored < lo + (hi - lo) * 0.5 {
             return Some(RETAIL_DISTANCE_BUCKETS[i]);
         }
     }
@@ -989,8 +1001,8 @@ pub fn snap_retail_distance(meters: f32) -> Option<u32> {
 }
 
 /// Quantizes a straight distance in meters to the nearest standard retail voice clip
-/// (`30, 50, 70, 100, 150, 200, 300..=1000`, `RBR!0x00572e60`, `RF2-3`): `[22.5, 30.0) m` snaps
-/// to `30`, matching `snap_retail_distance`.
+/// (`30, 50, 70, 100, 150, 200, 300..=1000`, `PaceNote.dll!0x10042070` / `RBR!0x00572e60`):
+/// floors `meters` first so `[23.0, 30.0) m` snaps to `30` while `[22.0, 23.0) m` snaps to `15`.
 #[must_use]
 pub fn quantize_callout_distance(meters: f32) -> Option<u32> {
     snap_retail_distance(meters).filter(|&b| b >= 30)
@@ -2118,5 +2130,42 @@ mod tests {
         assert_eq!(ov.stage_spec, "Maps/Český_Stage");
         assert_eq!(ov.style.as_deref(), Some("Český"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r1_a1_pacenote_floor_quantization_custom_sub30_and_plus_minus_flags() {
+        // A1-O1-8: PaceNote.dll!0x10042070 floors before midpoint lookup:
+        // 12.7 -> floor=12 -> (12-10)/(15-10) = 0.4 < 0.5 -> 10 (not 15);
+        // 22.7 -> floor=22 -> (22-15)/(30-15) = 0.467 < 0.5 -> 15 (not 30);
+        // 23.0 -> floor=23 -> (23-15)/(30-15) = 0.533 >= 0.5 -> 30.
+        assert_eq!(snap_retail_distance(12.7), Some(10));
+        assert_eq!(snap_retail_distance(13.0), Some(15));
+        assert_eq!(snap_retail_distance(22.7), Some(15));
+        assert_eq!(snap_retail_distance(23.0), Some(30));
+        assert_eq!(quantize_callout_distance(22.7), None);
+        assert_eq!(quantize_callout_distance(23.0), Some(30));
+
+        // Custom < 30 m range bucket (e.g. 20 m) must NOT be bypassed by a `< 22.5` short-circuit.
+        let mut cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent_rbr_root_test"));
+        cat.range_buckets = vec![10, 20, 30, 50];
+        assert_eq!(cat.quantize_distance_m(18.0), Some(20));
+
+        // A1-O1-9: PLUS (0x0800) / MINUS (0x1000) resolve plus.ogg / minus.ogg.
+        assert_eq!(flags::PLUS, 0x0800);
+        assert_eq!(flags::MINUS, 0x1000);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("Audio/Speech/PaceNote/plus.ogg").exists() {
+            let real_cat = PaceNoteCatalog::load_from_game_root(&root);
+            let plus_clips = real_cat.sound_clips_for_retail(0, flags::PLUS, false, None, None);
+            assert!(
+                plus_clips.iter().any(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("plus.ogg"))),
+                "flags::PLUS must append plus.ogg"
+            );
+            let minus_clips = real_cat.sound_clips_for_retail(0, flags::MINUS, false, None, None);
+            assert!(
+                minus_clips.iter().any(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("minus.ogg"))),
+                "flags::MINUS must append minus.ogg"
+            );
+        }
     }
 }
