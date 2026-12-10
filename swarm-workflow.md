@@ -24,35 +24,33 @@ Use `/swarm` only for **parallelizable read-only discovery** (independent subsys
 
 All `/swarm` workers run read-only in `workspace: "inherit"` (zero git worktree overhead, zero duplicate Cargo builds, zero merge conflicts):
 
-1. **Start-of-Round High/Medium Handoffs (Main Session, before `/swarm`):**
-   - Clear any incoming High/Medium deferred handoffs for this crate from [deferred-to-audit.md](deferred-to-audit.md) and commit them before launching investigators so discovery runs against clean, current contracts.
+1. **Start-of-Round Incoming Handoffs (Main Session, before `/swarm`):**
+   - Clear any incoming deferred handoffs (High, Medium, or Low) for this crate from [deferred-to-audit.md](deferred-to-audit.md) and commit them before launching investigators so discovery runs against clean, current contracts.
 2. **Parallel Read-Only Discovery (`workspace: "inherit"`, 2–6 investigators):**
    - Partition investigators by subsystem/module with light overlap at cross-module seams (or deliberate overlap on tricky binary-RE questions).
    - **Mandatory binary-ground-truth & map-discrepancy check (every investigator brief):** Instruct investigators to use `analysis/recovery/index.sqlite` to get the lay of the land (target VAs, call graph, RTTI vtables, hooks, existing `symbols`/`claims`/`gaps`), **ground their implementation spec directly in the shipped binaries** (`objdump -d -M intel` / raw PE bytes / REA / Ghidra) and shipped `out/rbr_game/` assets, and include a dedicated **`Map & Claim Discrepancies`** section listing every mismatch between `index.sqlite` / `analysis/knowledge/*.jsonl` and the binary (wrong symbol names, wrong claim constants/polarities, misclassified `plumbing_irrelevant` functions, missing hooks/callers, or Ghidra-unindexed pointer-table entry VAs) settled from the binary.
    - Do not edit files in the working copy while `inherit` investigators are actively reading.
 3. **Synthesis, Binary Verification, Implementation & Map Reconciliation (Main Session):**
    - Reconcile investigator findings and seam contradictions (using `@mention` on the board if investigators need to re-check evidence), and independently verify every reported **`Map & Claim Discrepancies`** item (and any tricky equation/edge case) directly against the shipped binary before implementing.
-   - Fix High & Medium bugs ASAP (foundational/contract bugs first) and implement new features directly against binary ground truth with discriminating tests, keeping separate commits by type (`fix` vs. `feat`).
+   - Fix **all verified objective bugs (High, Medium, and Low) ASAP** (foundational/contract bugs first) and implement new features directly against binary ground truth with discriminating tests, keeping separate commits by type (`fix` vs. `feat`).
    - Reconcile all confirmed map corrections, promoted `L3`/`L4` symbols, updated/new `claims.jsonl` entries, pruned `triage_dispositions.jsonl` rules, closed `gaps.jsonl` items, and any discovered unindexed pointer-table VAs back into `analysis/knowledge/` and rebuild `index.sqlite` via `python3 -B analysis/tools/build_map.py`.
-4. **Verification & End-of-Round Low-Severity Sweep (Main Session):**
+4. **Verification & Merge Gate (Main Session):**
    - Optionally run a fresh-context read-only `inherit` verifier over the diff, invariants, and tests.
-   - Fix any verifier High/Medium findings immediately and batch all Low-severity findings into an end-of-round fix commit, update docs in a separate `docs` commit, run the merge gate (`cargo test --workspace --release`, `./scripts/clippy-all-os.sh`, `cargo build --release -p rbr-viewer`, plus `build_map.py` if `analysis/knowledge/` changed), and merge `--no-ff` into `main`.
+   - Fix **all** verified verifier objective findings (High, Medium, and Low) immediately in `fix` commit(s), update docs in a separate `docs` commit, run the merge gate (`cargo test --workspace --release`, `./scripts/clippy-all-os.sh`, `cargo build --release -p rbr-viewer`, plus `build_map.py` if `analysis/knowledge/` changed), and merge `--no-ff` into `main`.
    - For dedicated audits, repeat this single-tier round until investigators stop finding new issues (or pause for manual review if findings fail to converge naturally); only run two-level (outer/inner) convergence or cross-model review loops when explicitly authorized by the user (see [plan.md](plan.md)).
 
 ---
 
 ## Bug-Fix Ordering & Commit Grouping
 
-Every real in-scope bug (High, Medium, Low) is resolved by the main session before merging the branch to `main`:
+Every verified objective in-scope bug across all three severity tiers (**High, Medium, and Low**) is resolved ASAP by the main session before merging the branch to `main`:
 
-1. **High & Medium bugs → ASAP (main session):**
-   - Incoming cross-branch High/Medium handoffs are fixed at the start of the target branch before spawning `/swarm` investigators.
-   - High/Medium bugs surfaced by discovery, implementation, or verification are fixed as soon as active read-only investigators finish (foundational/shared-contract bugs before dependent work).
-2. **Low-severity findings → batched end-of-round sweep:**
-   - Group Low-severity polish/edge-case items (deferred, discovered, and verifier findings) into one clean end-of-round fix pass before the merge gate.
-3. **Group commits by type:**
-   - Keep `docs`, `feat` (new implementation), and `fix` (each bug-fix batch or standalone High/Medium fix) in separate commits so history stays bisectable and easy to review.
-4. **Out-of-scope items:** Log cross-branch handoffs or user-deferred items in [deferred-to-audit.md](deferred-to-audit.md), and retail quirks kept faithful in Stage A in [stage-b-backlog.md](stage-b-backlog.md).
+1. **All objective bugs (High, Medium, and Low) → ASAP (main session):**
+   - Incoming cross-branch handoffs for the active crate are fixed at the start of the target branch before spawning `/swarm` investigators.
+   - Every objective bug (High, Medium, or Low) surfaced by discovery, implementation, or verification is fixed as soon as active read-only investigators finish (foundational/shared-contract bugs before dependent work). Never defer verified objective Low bugs.
+2. **Group commits by type:**
+   - Keep `docs`, `feat` (new implementation), and `fix` (each bug-fix batch or standalone fix) in separate commits so history stays bisectable and easy to review.
+3. **Deferrals (non-objective / out-of-scope only):** Defer **only** ambiguous / non-objective items, cross-branch handoffs, or explicitly user-deferred items in [deferred-to-audit.md](deferred-to-audit.md), and retail quirks kept faithful in Stage A in [stage-b-backlog.md](stage-b-backlog.md).
 
 ---
 
