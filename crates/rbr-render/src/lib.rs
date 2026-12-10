@@ -272,8 +272,20 @@ mod splash_decode_tests {
         ihdr.extend_from_slice(&16384u32.to_be_bytes());
         ihdr.extend_from_slice(&16384u32.to_be_bytes());
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        // Compute genuine IEEE CRC32 so PNG header parsing succeeds and rejects strictly on `w > 8192`.
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in &ihdr {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
         big_png.extend_from_slice(&ihdr);
-        big_png.extend_from_slice(&0u32.to_be_bytes());
+        big_png.extend_from_slice(&(!crc).to_be_bytes());
         assert!(
             decode_splash_image_bytes(&big_png).is_none(),
             "A5-R1-5: >8192px PNG header must be rejected pre-allocation"

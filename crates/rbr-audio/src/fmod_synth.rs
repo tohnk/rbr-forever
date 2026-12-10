@@ -580,6 +580,9 @@ impl FmodVoiceLayer {
             self.mod_rand_vol_db = 0.0;
             self.mod_rand_pitch_st = 0.0;
             self.target_gain = 0.0;
+            // `A3-R2-3`: reset all AHDSRs on this layer (across all `sample_index` variants)
+            // immediately on gate close so zero-sample re-entry always restarts envelopes cleanly.
+            modulators.reset_layer_ahdsrs(self.instrument_index);
             if self.loop_count >= 0 {
                 // Re-arm finite instrument whenever gate closes so next open fires one fresh attack.
                 self.finite_state = FinitePlaybackState::Armed;
@@ -595,6 +598,7 @@ impl FmodVoiceLayer {
         let rising_edge = !self.prev_gate_open;
         if rising_edge {
             self.prev_gate_open = true;
+            modulators.reset_layer_ahdsrs(self.instrument_index);
             if self.loop_count >= 0 {
                 self.active_variant = self.pick_weighted_variant();
             }
@@ -1857,6 +1861,14 @@ impl EventModulatorRuntime {
         (gain, pitch)
     }
 
+    fn reset_layer_ahdsrs(&mut self, inst_idx: usize) {
+        for a in &mut self.ahdsrs {
+            if a.instrument_index == Some(inst_idx) {
+                a.elapsed_s = 0.0;
+            }
+        }
+    }
+
     fn sample_layer_trigger(
         &mut self,
         inst_idx: usize,
@@ -2917,6 +2929,9 @@ impl CompiledGainPath {
 
 #[derive(Debug, Clone)]
 struct DiscreteRuntimeInstrument {
+    /// Original index inside `FmodEventGraph::instruments` (`A3-R2-1`) so modulator/extra-curve
+    /// bindings remain aligned even if an earlier instrument had no decoded PCM in `pool`.
+    instrument_index: usize,
     variants: Vec<FmodPlaylistVariant>,
     range_gates: Vec<(String, f32, f32, bool)>,
     probability_pct: f32,
@@ -3844,7 +3859,7 @@ impl FmodDiscreteRuntime {
             .collect();
 
         let mut instruments = Vec::with_capacity(ev.instruments.len());
-        for inst in &ev.instruments {
+        for (orig_inst_idx, inst) in ev.instruments.iter().enumerate() {
             let mut variants = Vec::with_capacity(inst.samples.len());
             for (sample_idx, sref) in inst.samples.iter().enumerate() {
                 if let Some(pcm) = pool.get(&(sref.snd_index, sref.sample_index)) {
@@ -3911,6 +3926,7 @@ impl FmodDiscreteRuntime {
                 inst.has_authored_routing,
             );
             instruments.push(DiscreteRuntimeInstrument {
+                instrument_index: orig_inst_idx,
                 variants,
                 range_gates: gates,
                 probability_pct: sanitize_f32(inst.probability_pct, 100.0).clamp(0.0, 100.0),
@@ -4382,8 +4398,13 @@ impl FmodDiscreteRuntime {
             }
             let sample_idx = inst.variants[variant_idx].sample_idx;
             modulators.update_params(p);
-            let (eff_prob_pct, mod_vol_db, mod_pitch_st, start_offset_pct) =
-                modulators.sample_discrete_trigger(inst_idx, sample_idx, p, inst.probability_pct);
+            let (eff_prob_pct, mod_vol_db, mod_pitch_st, start_offset_pct) = modulators
+                .sample_discrete_trigger(
+                    inst.instrument_index,
+                    sample_idx,
+                    p,
+                    inst.probability_pct,
+                );
             if eff_prob_pct < 99.999 {
                 let prob_draw = xorshift32(prob_rng) * 100.0;
                 if prob_draw >= eff_prob_pct {
@@ -4522,9 +4543,10 @@ impl FmodDiscreteRuntime {
                 *slot = None;
                 continue;
             }
-            let chosen_sample_idx = self.instruments[v.inst_idx].variants[v.variant_idx].sample_idx;
+            let chosen_inst = &self.instruments[v.inst_idx];
+            let chosen_sample_idx = chosen_inst.variants[v.variant_idx].sample_idx;
             let env_gain = self.modulators.eval_discrete_ahdsr_gain(
-                v.inst_idx,
+                chosen_inst.instrument_index,
                 chosen_sample_idx,
                 v.elapsed_s,
             );
@@ -6864,6 +6886,206 @@ mod unsorted_lookup_tests {
         assert!(
             peak < 1e-3,
             "A3-R1-3: muting ch5 (-80 dB) in post-fader ChannelMix must silence ch5-only 8ch ConvolutionReverb IR (peak={peak})"
+        );
+
+        // A3-R2-1: `DiscreteRuntimeInstrument.instrument_index` stays aligned with `ev.instruments`
+        // even when an earlier instrument (`ev.instruments[0]`) is missing from `pool`.
+        let mut ev_missing_first = ev.clone();
+        let mut missing_inst = ev.instruments[0].clone();
+        missing_inst.samples[0].sample_index = 999; // absent from `pool`
+        ev_missing_first.instruments.insert(0, missing_inst);
+        let inst1_so_curve = FmodExtraPropCurve {
+            instrument_index: Some(1),
+            property_id: 11,
+            curve: FmodBoundCurve {
+                param_name: "rpms".to_string(),
+                curve: FmodCurve {
+                    points: vec![pt(0.0, 50.0), pt(8000.0, 50.0)],
+                },
+                map: None,
+            },
+        };
+        let mut disc_aligned = FmodDiscreteRuntime::from_graph_with_modulators(
+            &ev_missing_first,
+            &[],
+            &[inst1_so_curve],
+            &pool,
+            48_000.0,
+        )
+        .unwrap();
+        assert!(disc_aligned.trigger(&p, 0.0, 1.0));
+        let (aligned_l, _) = disc_aligned.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            aligned_l > 0.85,
+            "A3-R2-1: skipped ev.instruments[0] must not shift ev.instruments[1]'s pid=11 curve (got {aligned_l:.3})"
+        );
+
+        // A3-R2-2 & A3-R2-3: Discriminate `sample_index: Some(0)` vs `Some(1)` scoping across both
+        // `FmodDiscreteRuntime` and `FmodContinuousEvent`, plus finite `FmodVoiceLayer` `WAIT pid=11`
+        // + `Randomizer` + zero-sample gate close/re-entry resetting AHDSR `elapsed_s`.
+        let mut pool2 = pool.clone();
+        pool2.insert(
+            (0, 1),
+            Arc::new(FmodPcmLoop {
+                samples: vec![0.8f32; 400],
+                stereo: None,
+                sample_rate: 48_000.0,
+                loop_start: 0.0,
+                loop_end: 400.0,
+                has_explicit_loop_points: false,
+                fade_len: 0.0,
+            }),
+        );
+        let mut ev_muit = ev.clone();
+        ev_muit.instruments[0].is_playlist = true;
+        ev_muit.instruments[0].samples = vec![
+            rbr_formats::fmod_studio::FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "entry0".to_string(),
+                weight: 50.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            },
+            rbr_formats::fmod_studio::FmodSampleRef {
+                snd_index: 0,
+                sample_index: 1,
+                sample_name: "entry1".to_string(),
+                weight: 50.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            },
+        ];
+        // Attach a -80 dB AHDSR (initial=-80, attack=500ms) ONLY to `sample_index: Some(1)`.
+        let sample1_only_ahdsr = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: Some(1),
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([20; 16]),
+                owner_guid: FmodGuid([2; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Ahdsr {
+                    initial_value: -80.0,
+                    peak_value: 0.0,
+                    sustain_value: 0.0,
+                    final_value: -80.0,
+                    attack_time_ms: 500.0,
+                    hold_time_ms: 0.0,
+                    decay_time_ms: 0.0,
+                    release_time_ms: 0.0,
+                    attack_shape: 0.0,
+                    decay_shape: 0.0,
+                    release_shape: 0.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let mut disc_scoped = FmodDiscreteRuntime::from_graph_with_modulators(
+            &ev_muit,
+            std::slice::from_ref(&sample1_only_ahdsr),
+            &[],
+            &pool2,
+            48_000.0,
+        )
+        .unwrap();
+        // draw=0.1 picks sample_idx 0 (unaffected -> audible immediately); draw=0.9 picks sample_idx 1 (muted at t=0 by AHDSR).
+        assert!(disc_scoped.trigger(&p, 0.1, 1.0));
+        let (s0_l, _) = disc_scoped.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            s0_l > 0.05,
+            "A3-R2-2: sample_index=Some(1) AHDSR must NOT mute sample_idx 0 (got {s0_l:.5})"
+        );
+        disc_scoped.reset();
+        assert!(disc_scoped.trigger(&p, 0.9, 1.0));
+        let (s1_l, _) = disc_scoped.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            s1_l.abs() < 1e-4,
+            "A3-R2-2: sample_index=Some(1) AHDSR must mute sample_idx 1 at t=0 (got {s1_l:.5})"
+        );
+
+        // Finite `FmodVoiceLayer` (`loop_count: 0`) with `range_gates`, `Randomizer pid=0`,
+        // `WAIT pid=11`, and `AHDSR` (zero-sample gate close/re-entry must reset `elapsed_s`!).
+        let mut ev_finite = ev.clone();
+        ev_finite.instruments[0].loop_count = 0;
+        ev_finite.instruments[0].looping = false;
+        ev_finite.instruments[0].range_gates = vec![("rpms".to_string(), 1000.0, 7000.0)];
+        let rand_vol_mod = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: Some(0),
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([21; 16]),
+                owner_guid: FmodGuid([2; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Randomizer { amount: 18.0 },
+                param_curves: Vec::new(),
+            },
+        };
+        let finite_ahdsr = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: Some(0),
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([22; 16]),
+                owner_guid: FmodGuid([2; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Ahdsr {
+                    initial_value: -80.0,
+                    peak_value: 0.0,
+                    sustain_value: 0.0,
+                    final_value: -80.0,
+                    attack_time_ms: 50.0,
+                    hold_time_ms: 0.0,
+                    decay_time_ms: 0.0,
+                    release_time_ms: 0.0,
+                    attack_shape: 0.0,
+                    decay_shape: 0.0,
+                    release_shape: 0.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let mut cont_fin = FmodContinuousEvent::from_graph_with_modulators(
+            &ev_finite,
+            &[rand_vol_mod, finite_ahdsr],
+            &[FmodExtraPropCurve {
+                instrument_index: Some(0),
+                property_id: 11,
+                curve: FmodBoundCurve {
+                    param_name: "rpms".to_string(),
+                    curve: FmodCurve {
+                        points: vec![pt(0.0, 50.0), pt(8000.0, 50.0)],
+                    },
+                    map: None,
+                },
+            }],
+            &pool,
+            48_000.0,
+        )
+        .unwrap();
+        cont_fin.update_targets(p);
+        assert!(
+            cont_fin.layers[0].mod_rand_vol_db.abs() > 1e-4,
+            "A3-R2-2: FmodVoiceLayer must draw per-instrument/sample Randomizer pid=0 on rising edge"
+        );
+        assert!(
+            cont_fin.layers[0].phase >= 190.0,
+            "A3-R2-2: finite FmodVoiceLayer must apply WAIT pid=11 50% start offset on Armed->Playing (phase={})",
+            cont_fin.layers[0].phase
+        );
+        // Step past attack so AHDSR elapsed_s > 0.05 s, then close + re-open gate with ZERO samples in between!
+        for _ in 0..3000 {
+            let _ = cont_fin.next_stereo_sample(48_000.0, 1.0, 1.0);
+        }
+        assert!(cont_fin.modulators.ahdsrs[0].elapsed_s > 0.05);
+        let p_closed = FmodEvalParams { rpms: 0.0, ..p };
+        cont_fin.update_targets(p_closed);
+        cont_fin.update_targets(p);
+        assert!(
+            cont_fin.modulators.ahdsrs[0].elapsed_s == 0.0,
+            "A3-R2-3: zero-sample gate close/re-entry must reset layer AHDSR elapsed_s to 0.0 (got {})",
+            cont_fin.modulators.ahdsrs[0].elapsed_s
         );
     }
 }

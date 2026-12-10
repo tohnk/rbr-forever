@@ -4966,6 +4966,11 @@ fn draw_minidash_cluster(
             b,
             hud,
             layout,
+            digi_for_bounds,
+            res_scale_x,
+            res_scale_y,
+            digi_scale_x,
+            digi_scale_y,
             shift_delta_rpm,
             ox,
             oy,
@@ -5233,6 +5238,11 @@ fn draw_minidash_cluster_sprites(
     b: &mut HudBatch<'_>,
     hud: &HudState,
     layout: &MinidashLayout,
+    digi: &DigidashLayout,
+    res_scale_x: f32,
+    res_scale_y: f32,
+    digi_scale_x: f32,
+    digi_scale_y: f32,
     shift_delta_rpm: f32,
     ox: f32,
     oy: f32,
@@ -5246,27 +5256,6 @@ fn draw_minidash_cluster_sprites(
     let Some(generic) = b.generic else {
         return;
     };
-    let base_w = if (64..=420).contains(&layout.hud_size[0]) {
-        layout.hud_size[0] as f32
-    } else {
-        205.0
-    };
-    let base_h = if (48..=320).contains(&layout.hud_size[1]) {
-        layout.hud_size[1] as f32
-    } else {
-        147.0
-    };
-    let res_scale_x = (base_w / 205.0).clamp(0.45, 1.5);
-    let res_scale_y = (base_h / 147.0).clamp(0.45, 1.5);
-    let default_digi;
-    let (digi, digi_scale_x, digi_scale_y): (&DigidashLayout, f32, f32) =
-        match hud.digidash_layout.as_deref() {
-            Some(d) => (d, 1.0, 1.0),
-            None => {
-                default_digi = DigidashLayout::default_1280();
-                (&default_digi, res_scale_x, res_scale_y)
-            }
-        };
 
     let gear_bg_h = generic
         .sprite(hud_sprites::GEAR_BACKLIGHT)
@@ -13741,15 +13730,84 @@ mod tests {
             let gear_px = ndc_x_to_px(gear_q[0].pos[0]);
             let rpm7_left_px = ndc_x_to_px(rpm7_q[0].pos[0]);
             let rpm7_right_px = ndc_x_to_px(rpm7_q[1].pos[0]);
-            // Gear backlight left edge must sit past 35% of the right-aligned bezel width (not crushed left).
+            // Gear backlight left edge must sit past 35% of the right-aligned bezel width (not crushed left),
+            // and RPM '7' must sit cleanly inside the bezel UNCLAMPED (`< ox + 220.0`, discriminating
+            // `digi_scale_x` when `digidash_layout == None` on 640px, `A5-R2-1`).
             let ox = 1280.0 - 244.0 - 18.0;
             assert!(
                 gear_px > ox + 80.0,
                 "A5-R1-1 ({res_w}px, digi={pass_digi}): GEAR_BACKLIGHT x={gear_px:.1}px must not crush into left bezel (ox={ox})"
             );
             assert!(
-                rpm7_left_px >= ox && rpm7_right_px <= ox + 244.0 + 1.0,
-                "A5-R1-1 ({res_w}px, digi={pass_digi}): RPM '7' x=[{rpm7_left_px:.1}, {rpm7_right_px:.1}]px must fit inside bezel"
+                rpm7_left_px >= ox && rpm7_right_px <= ox + 220.0,
+                "A5-R1-1 / A5-R2-1 ({res_w}px, digi={pass_digi}): RPM '7' x=[{rpm7_left_px:.1}, {rpm7_right_px:.1}]px must sit unclamped inside bezel (< {:.1})",
+                ox + 220.0
+            );
+        }
+
+        // A5-R2-1: Custom `hud_size` outside `(64..=420, 48..=320)` (e.g. `[500, 400]` and `[40, 30]`)
+        // uses identical `res_scale`/`digi_scale` between `draw_minidash_cluster` and `draw_minidash_cluster_sprites`.
+        for custom_sz in [[500, 400], [40, 30]] {
+            let mut ml = mini_640.clone();
+            ml.hud_size = custom_sz;
+            let mut h_custom = hud.clone();
+            h_custom.minidash_layout = Some(std::sync::Arc::new(ml));
+            h_custom.digidash_layout = None;
+            let (mut cv, mut ci) = (Vec::new(), Vec::new());
+            {
+                let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut cv, &mut ci, Some(&atlas));
+                draw_minidash_cluster(&mut b, &h_custom, 200.0, 1280.0, 720.0, 1.0, 1.0);
+            }
+            let rpm7_q = find_sprite_quad(&cv, rbr_formats::generic_bnk::hud_sprites::RPM_NUMBERS[6])
+                .expect("custom hud_size RPM '7' quad");
+            let ndc_x_to_px = |nx: f32| (nx + 1.0) * 0.5 * 1280.0;
+            let rpm7_right_px = ndc_x_to_px(rpm7_q[1].pos[0]);
+            let ox = 1280.0 - 244.0 - 18.0;
+            assert!(
+                rpm7_right_px <= ox + 225.0,
+                "A5-R2-1 (hud_size={custom_sz:?}): RPM '7' right={rpm7_right_px:.1}px must stay unclamped (consistent scale)"
+            );
+        }
+
+        // A5-R2-2: Vector fallback (`generic: None`) on BOTH Digidash and Minidash must paint
+        // `HudLampState::Warn` pure red `srgb(255, 52, 44, 1.0)` (NOT amber `srgb(255, 180, 36, 1.0)`).
+        let expected_red = super::srgb(255, 52, 44, 1.0);
+        let old_amber = super::srgb(255, 180, 36, 1.0);
+        for dash_mode in [HudDashMode::Digidash, HudDashMode::Minidash] {
+            let mut h_vec = hud.clone();
+            h_vec.dash_mode = dash_mode;
+            h_vec.warnings = HudWarnings {
+                coolant: HudLampState::Warn,
+                ..HudWarnings::default()
+            };
+            let (mut vv, mut vi) = (Vec::new(), Vec::new());
+            {
+                let mut b = HudBatch::new_for_test(1280.0, 720.0, &mut vv, &mut vi);
+                match dash_mode {
+                    HudDashMode::Digidash => {
+                        super::draw_digidash_cluster(&mut b, &h_vec, 200.0, 1280.0, 720.0, 1.0, 1.0);
+                    }
+                    HudDashMode::Minidash => {
+                        draw_minidash_cluster(&mut b, &h_vec, 200.0, 1280.0, 720.0, 1.0, 1.0);
+                    }
+                    _ => {}
+                }
+            }
+            let has_red_warn = vv.iter().any(|v| {
+                v.params[0] == 0.0
+                    && (v.color[0] - expected_red[0]).abs() < 1e-3
+                    && (v.color[1] - expected_red[1]).abs() < 1e-3
+                    && (v.color[2] - expected_red[2]).abs() < 1e-3
+            });
+            let has_amber_warn = vv.iter().any(|v| {
+                v.params[0] == 0.0
+                    && (v.color[0] - old_amber[0]).abs() < 1e-3
+                    && (v.color[1] - old_amber[1]).abs() < 1e-3
+                    && (v.color[2] - old_amber[2]).abs() < 1e-3
+            });
+            assert!(
+                has_red_warn && !has_amber_warn,
+                "A5-R2-2 ({dash_mode:?} vector fallback): coolant Warn lamp must emit red (not amber)"
             );
         }
 

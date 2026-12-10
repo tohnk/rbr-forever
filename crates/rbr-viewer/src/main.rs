@@ -7235,7 +7235,6 @@ fn run_window_app(
         stage_results_dismissed: false,
         school_tracker: None,
         prev_cam_eye: None,
-        last_campaign_splash_track_id: None,
         asset_cache: Arc::new(AssetCache::new(DEFAULT_MAX_CACHE_BYTES)),
         vfs_cache: WarmVfsCache::default(),
         async_loading: true,
@@ -8536,7 +8535,6 @@ struct ViewerApp {
     stage_results_dismissed: bool,
     school_tracker: Option<SchoolTriggerSession>,
     prev_cam_eye: Option<Vec3>,
-    last_campaign_splash_track_id: Option<u32>,
     asset_cache: Arc<AssetCache>,
     vfs_cache: WarmVfsCache,
     async_loading: bool,
@@ -12452,14 +12450,9 @@ impl ViewerApp {
                     .map(|r| r.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate)));
                 if from_menu_launch {
                     let committed_token = self.menu.commit_launched_drive();
-                    self.last_campaign_splash_track_id =
-                        if self.menu.active_run_mode == ActiveRunMode::RallyCampaign {
-                            new_rig.as_ref().and_then(|r| {
-                                rbr_formats::splash::track_id_from_stage_spec(&r.stage_spec)
-                            })
-                        } else {
-                            None
-                        };
+                    self.menu.record_committed_launch_stage(
+                        new_rig.as_ref().map(|r| r.stage_spec.as_str()),
+                    );
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
                         r.launched_setup_name = self.menu.setup_slot_label();
@@ -12907,9 +12900,7 @@ impl ViewerApp {
                     let vfs_cache = self.vfs_cache.clone();
 
                     let splash_tid = rbr_formats::splash::track_id_from_stage_spec(&stage_spec);
-                    let splash_rally = self
-                        .menu
-                        .resolve_launch_rally_splash(splash_tid, self.last_campaign_splash_track_id);
+                    let splash_rally = self.menu.resolve_launch_rally_splash(splash_tid);
                     self.spawn_async_load(
                         mode_label,
                         stage_name,
@@ -13030,6 +13021,9 @@ impl ViewerApp {
                         build_res,
                     )
                 {
+                    self.menu.record_committed_launch_stage(
+                        new_rig.as_ref().map(|r| r.stage_spec.as_str()),
+                    );
                     if let Some(rig) = new_rig.as_mut() {
                         rig.launching_profile_name = self.menu.active_profile_name().to_string();
                         rig.launched_setup_name = self.menu.setup_slot_label();
@@ -22802,7 +22796,6 @@ mod tests {
             stage_results_dismissed: false,
             school_tracker: None,
             prev_cam_eye: None,
-            last_campaign_splash_track_id: None,
             asset_cache: std::sync::Arc::new(rbr_render::AssetCache::new(
                 rbr_render::DEFAULT_MAX_CACHE_BYTES,
             )),
@@ -30108,7 +30101,6 @@ mod tests {
             stage_results_dismissed: false,
             school_tracker: None,
             prev_cam_eye: None,
-            last_campaign_splash_track_id: None,
             asset_cache: std::sync::Arc::new(rbr_render::AssetCache::new(
                 rbr_render::DEFAULT_MAX_CACHE_BYTES,
             )),
@@ -33913,34 +33905,57 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         menu.active_run_mode = crate::menu::ActiveRunMode::SingleStage;
         menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
         assert_eq!(
-            menu.resolve_launch_rally_splash(Some(31), None),
+            menu.resolve_launch_rally_splash(Some(31)),
             Some((2, false)),
             "A6-R1-1: staged RallyCampaign must use pending_launch_mode and map Canberra track-31 -> country 2 (LOAD_05)"
         );
         assert_eq!(
-            menu.resolve_launch_rally_splash(Some(10), None),
+            menu.resolve_launch_rally_splash(Some(10)),
             Some((0, false)),
             "A6-R1-1: Finland track-10 -> country 0 (LOAD_03)"
         );
+        // Commit Canberra stage 31 -> stateful `last_campaign_splash_track_id = Some(31)`.
+        let _ = menu.commit_launched_drive();
+        menu.record_committed_launch_stage(Some("Maps/track-31_O"));
         // Same-country advance (31 -> 32) keeps country splash (`switched_country = false`).
+        menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
         assert_eq!(
-            menu.resolve_launch_rally_splash(Some(32), Some(31)),
+            menu.resolve_launch_rally_splash(Some(32)),
             Some((2, false)),
-            "A6-R1-1: same-country stage advance must keep country splash"
+            "A6-R1-1 / A6-R2-1: same-country stage advance must keep country splash"
         );
         // Cross-country transition (Canberra 31 -> France 41) switches to LOAD_02.dds (`switched_country = true`).
         assert_eq!(
-            menu.resolve_launch_rally_splash(Some(41), Some(31)),
+            menu.resolve_launch_rally_splash(Some(41)),
             Some((3, true)),
-            "A6-R1-1: cross-country advance must set switched_country=true (LOAD_02)"
+            "A6-R1-1 / A6-R2-1: cross-country advance must set switched_country=true (LOAD_02)"
         );
-        // Switching back to SingleStage clears RallyCampaign splash override BEFORE commit.
+        // Abandon / Replay commit (`clear_active_run_attempt`) clears `last_campaign_splash_track_id`,
+        // so starting a fresh campaign in Finland (track-10) does NOT spuriously show LOAD_02.dds!
+        menu.clear_active_run_attempt();
+        menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(10)),
+            Some((0, false)),
+            "A6-R2-1: abandon/replay reset must clear stale campaign country so fresh rally loads LOAD_03 (not LOAD_02)"
+        );
+        // Switching back to SingleStage clears RallyCampaign splash override BEFORE commit, and
+        // committing SingleStage clears `last_campaign_splash_track_id`.
         menu.active_run_mode = crate::menu::ActiveRunMode::RallyCampaign;
+        menu.record_committed_launch_stage(Some("Maps/track-31_O"));
         menu.prepare_launch_mode(crate::menu::ActiveRunMode::SingleStage);
         assert_eq!(
-            menu.resolve_launch_rally_splash(Some(41), Some(31)),
+            menu.resolve_launch_rally_splash(Some(41)),
             None,
             "A6-R1-1: staged SingleStage must use CQRTrackLoaderDecorator even while active_run_mode is still RallyCampaign"
+        );
+        let _ = menu.commit_launched_drive();
+        menu.record_committed_launch_stage(Some("Maps/track-41_O"));
+        menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(10)),
+            Some((0, false)),
+            "A6-R2-1: committing SingleStage must clear prior campaign track_id"
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
 

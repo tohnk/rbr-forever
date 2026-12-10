@@ -1098,6 +1098,13 @@ pub struct LauncherMenu {
     /// `build_scene_and_rig` succeeds, so a failed launch never overwrites `active_campaign` or
     /// pins a subsequent profile's retry to the previous profile's campaign.
     pending_launch_campaign: Option<(usize, RallyCampaign)>,
+    /// True when the staged `RallyCampaign` launch begins a brand-new season (profile switch,
+    /// tier change, or wrap to rally 0 without carried points), suppressing `LOAD_02` country-switch
+    /// splash on Stage 1 (`A6-R2-1`).
+    pending_launch_fresh_season: bool,
+    /// Track ID of the most recently committed `RallyCampaign` stage for retail `C3DTrackLoaderDecorator`
+    /// (`RBR!0x005b35c0`) country-switch `LOAD_02.dds` detection (`A6-R1-1`, `A6-R2-1`).
+    last_campaign_splash_track_id: Option<u32>,
     /// Monotonic counter issuing one-shot run attempt tokens for launched Campaign / Hotseat slots.
     next_run_attempt_token: u64,
     /// Unconsumed token for the currently loaded Campaign stage slot or Hotseat driver turn.
@@ -1482,6 +1489,8 @@ impl LauncherMenu {
             active_run_mode: ActiveRunMode::SingleStage,
             pending_launch_mode: None,
             pending_launch_campaign: None,
+            pending_launch_fresh_season: false,
+            last_campaign_splash_track_id: None,
             next_run_attempt_token: 1,
             active_run_attempt_token: None,
             last_finish_note: None,
@@ -1652,6 +1661,8 @@ impl LauncherMenu {
             active_run_mode: ActiveRunMode::SingleStage,
             pending_launch_mode: None,
             pending_launch_campaign: None,
+            pending_launch_fresh_season: false,
+            last_campaign_splash_track_id: None,
             next_run_attempt_token: 1,
             active_run_attempt_token: None,
             last_finish_note: None,
@@ -3206,6 +3217,7 @@ impl LauncherMenu {
     pub fn prepare_launch_mode(&mut self, mode: ActiveRunMode) {
         if mode != ActiveRunMode::RallyCampaign {
             self.pending_launch_campaign = None;
+            self.pending_launch_fresh_season = false;
         }
         self.pending_launch_mode = Some(mode);
     }
@@ -3220,6 +3232,7 @@ impl LauncherMenu {
             .take()
             .unwrap_or(ActiveRunMode::SingleStage);
         self.active_run_mode = mode;
+        self.pending_launch_fresh_season = false;
         if self.active_run_mode == ActiveRunMode::RallyCampaign {
             if let Some((rally_idx, camp)) = self.pending_launch_campaign.take() {
                 self.selected_rally_idx = rally_idx;
@@ -3227,6 +3240,7 @@ impl LauncherMenu {
             }
         } else {
             self.pending_launch_campaign = None;
+            self.last_campaign_splash_track_id = None;
         }
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => {
@@ -3237,6 +3251,17 @@ impl LauncherMenu {
                 None
             }
         }
+    }
+
+    /// Records the committed stage spec after a successful async or sync `LaunchDrive` so retail
+    /// `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`, `A6-R2-1`) tracks cross-country transitions.
+    pub fn record_committed_launch_stage(&mut self, stage_spec: Option<&str>) {
+        self.last_campaign_splash_track_id =
+            if self.active_run_mode == ActiveRunMode::RallyCampaign {
+                stage_spec.and_then(rbr_formats::splash::track_id_from_stage_spec)
+            } else {
+                None
+            };
     }
 
     /// Clears transient finish banners/outcomes recorded for the previous attempt.
@@ -3283,6 +3308,7 @@ impl LauncherMenu {
     pub fn cancel_pending_launch(&mut self) {
         self.pending_launch_mode = None;
         self.pending_launch_campaign = None;
+        self.pending_launch_fresh_season = false;
     }
 
     /// Returns the staged launch mode if a `LaunchDrive` is in flight, else the active run mode.
@@ -3293,21 +3319,21 @@ impl LauncherMenu {
             .unwrap_or(&self.active_run_mode)
     }
 
-    /// Resolves retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`, `A6-R1-1`) Rally Campaign
-    /// splash parameters `(country_idx, switched_country)` using the staged launch mode (NOT the
-    /// stale pre-commit `active_run_mode`) and `track_id / 10` (`10..=69` -> Finland..USA).
+    /// Resolves retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`, `A6-R1-1`, `A6-R2-1`) Rally
+    /// Campaign splash parameters `(country_idx, switched_country)` using the staged launch mode
+    /// (NOT the stale pre-commit `active_run_mode`), `self.last_campaign_splash_track_id`, and
+    /// `track_id / 10` (`10..=69` -> Finland..USA).
     #[must_use]
-    pub fn resolve_launch_rally_splash(
-        &self,
-        next_track_id: Option<u32>,
-        prev_campaign_track_id: Option<u32>,
-    ) -> Option<(usize, bool)> {
+    pub fn resolve_launch_rally_splash(&self, next_track_id: Option<u32>) -> Option<(usize, bool)> {
         if *self.effective_launch_mode() != ActiveRunMode::RallyCampaign {
             return None;
         }
         let cur_country =
             next_track_id.and_then(rbr_formats::splash::retail_rally_country_from_track_id)?;
-        let switched_country = prev_campaign_track_id
+        let prev_track_id = (!self.pending_launch_fresh_season)
+            .then_some(self.last_campaign_splash_track_id)
+            .flatten();
+        let switched_country = prev_track_id
             .and_then(rbr_formats::splash::retail_rally_country_from_track_id)
             .is_some_and(|prev_country| prev_country != cur_country);
         Some((cur_country, switched_country))
@@ -3335,6 +3361,7 @@ impl LauncherMenu {
     /// Invalidates any unconsumed Campaign / Hotseat run attempt token when exiting the mode.
     pub fn clear_active_run_attempt(&mut self) {
         self.active_run_attempt_token = None;
+        self.last_campaign_splash_track_id = None;
     }
 
     /// Returns whether a finish with `total_time_s`, `school_trigger_result`, and `attempt_token`
@@ -4618,6 +4645,7 @@ impl LauncherMenu {
                     return MenuCommand::None;
                 };
                 let mut staged: Option<(usize, RallyCampaign)> = None;
+                let mut fresh_season_launch = false;
                 let continue_existing = self
                     .active_campaign
                     .as_ref()
@@ -4642,6 +4670,7 @@ impl LauncherMenu {
                     } else {
                         (self.selected_rally_idx, None)
                     };
+                    fresh_season_launch = carried_points.is_none();
                     if let Some(camp) = RallyCampaign::from_season_index(
                         &self.season,
                         target_idx,
@@ -4696,6 +4725,7 @@ impl LauncherMenu {
                     );
                     self.prepare_launch_mode(ActiveRunMode::RallyCampaign);
                     self.pending_launch_campaign = staged;
+                    self.pending_launch_fresh_season = fresh_season_launch;
                     self.open = false;
                     return MenuCommand::LaunchDrive {
                         stage_spec: st.stage_spec,

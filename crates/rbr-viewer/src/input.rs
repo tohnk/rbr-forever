@@ -1104,6 +1104,76 @@ mod linux_evdev_map {
             _ => None,
         }
     }
+
+    pub(super) const EV_ABS_TYPE: u16 = 0x03;
+
+    #[inline]
+    #[must_use]
+    pub(super) fn encode_abs_raw_code(code: u16) -> u32 {
+        (u32::from(EV_ABS_TYPE) << 16) | u32::from(code)
+    }
+
+    /// Pure cross-platform state transition for a single Linux `EV_ABS` axis sample (`A6-R1-3`,
+    /// `A6-R2-2`). Updates `axes`/`buttons` and pushes any rising synthesized D-pad hat or analog
+    /// trigger edges into `pressed_out` so intra-frame taps latch identically to `gilrs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_evdev_abs_sample(
+        axes: &mut std::collections::HashMap<super::HidAxisId, f32>,
+        buttons: &mut std::collections::HashMap<super::HidButtonId, (bool, f32)>,
+        has_abs_z: bool,
+        has_abs_rz: bool,
+        has_gamepad_face: bool,
+        has_digital_l2: bool,
+        has_digital_r2: bool,
+        code: u16,
+        norm: f32,
+        pressed_out: &mut Vec<(Option<MappedButton>, u32)>,
+    ) -> bool {
+        let raw_code = encode_abs_raw_code(code);
+        let raw_key = super::HidAxisId::RawCode(raw_code);
+        let prev = axes.insert(raw_key, norm).unwrap_or(norm);
+        let mut activity = (norm - prev).abs() > 0.25 && norm.abs() > 0.45;
+        if let Some((mapped, negate_y)) = map_abs_code(code, has_abs_z, has_abs_rz) {
+            let val = if negate_y { -norm } else { norm };
+            axes.insert(super::HidAxisId::Mapped(mapped), val);
+            if let Some(hat_btns) = hat_axis_to_buttons(mapped, val) {
+                for (btn, pressed) in hat_btns {
+                    let prev_p = buttons
+                        .insert(
+                            super::HidButtonId::Mapped(btn),
+                            (pressed, if pressed { 1.0 } else { 0.0 }),
+                        )
+                        .is_some_and(|(p, _)| p);
+                    if !prev_p && pressed {
+                        activity = true;
+                        pressed_out.push((Some(btn), raw_code));
+                    }
+                }
+            }
+            if has_gamepad_face {
+                let trig_btn = match mapped {
+                    MappedAxis::LeftZ => Some((MappedButton::LeftTrigger2, has_digital_l2)),
+                    MappedAxis::RightZ => Some((MappedButton::RightTrigger2, has_digital_r2)),
+                    _ => None,
+                };
+                if let Some((mbtn, has_digital)) = trig_btn {
+                    let v01 = ((val + 1.0) * 0.5).clamp(0.0, 1.0);
+                    axes.insert(super::HidAxisId::Mapped(MappedAxis::ButtonAnalog(mbtn)), v01);
+                    if !has_digital {
+                        let pressed = v01 > 0.5;
+                        let prev_p = buttons
+                            .insert(super::HidButtonId::Mapped(mbtn), (pressed, v01))
+                            .is_some_and(|(p, _)| p);
+                        if !prev_p && pressed {
+                            activity = true;
+                            pressed_out.push((Some(mbtn), raw_code));
+                        }
+                    }
+                }
+            }
+        }
+        activity
+    }
 }
 
 /// Pure-Rust Linux `/dev/input/event*` `evdev` input backend (zero `gilrs` / `libudev-sys` /
@@ -1121,12 +1191,12 @@ mod linux_evdev {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use rbr_formats::sim_rig::{HidAxisId, HidButtonId, HidDeviceKey, MappedAxis, MappedButton};
+    use rbr_formats::sim_rig::{HidAxisId, HidButtonId, HidDeviceKey, MappedButton};
 
     use super::LiveHidDevice;
     use super::linux_evdev_map::{
         ABS_RZ, ABS_Z, BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_SOUTH, BTN_TL, BTN_TL2, BTN_TR, BTN_TR2,
-        hat_axis_to_buttons, map_abs_code, map_key_code, normalize_abs,
+        apply_evdev_abs_sample, map_key_code, normalize_abs,
     };
 
     const O_NONBLOCK: c_int = 0x800;
@@ -1420,52 +1490,18 @@ mod linux_evdev {
             norm: f32,
             pressed_out: &mut Vec<(Option<MappedButton>, u32)>,
         ) -> bool {
-            let raw_code = encode_ev_code(EV_ABS, code);
-            let raw_key = HidAxisId::RawCode(raw_code);
-            let prev = self.axes.insert(raw_key, norm).unwrap_or(norm);
-            let mut activity = (norm - prev).abs() > 0.25 && norm.abs() > 0.45;
-            if let Some((mapped, negate_y)) = map_abs_code(code, self.has_abs_z, self.has_abs_rz) {
-                let val = if negate_y { -norm } else { norm };
-                self.axes.insert(HidAxisId::Mapped(mapped), val);
-                if let Some(hat_btns) = hat_axis_to_buttons(mapped, val) {
-                    for (btn, pressed) in hat_btns {
-                        let prev_p = self
-                            .buttons
-                            .insert(HidButtonId::Mapped(btn), (pressed, if pressed { 1.0 } else { 0.0 }))
-                            .is_some_and(|(p, _)| p);
-                        if !prev_p && pressed {
-                            activity = true;
-                            // `A6-R1-3`: latch rising POV hat D-pad edges so intra-frame taps on
-                            // Linux `evdev` fire `JoyToKey` bindings identically to `gilrs`.
-                            pressed_out.push((Some(btn), raw_code));
-                        }
-                    }
-                }
-                if self.has_gamepad_face {
-                    let trig_btn = match mapped {
-                        MappedAxis::LeftZ => Some((MappedButton::LeftTrigger2, self.has_digital_l2)),
-                        MappedAxis::RightZ => Some((MappedButton::RightTrigger2, self.has_digital_r2)),
-                        _ => None,
-                    };
-                    if let Some((mbtn, has_digital)) = trig_btn {
-                        let v01 = ((val + 1.0) * 0.5).clamp(0.0, 1.0);
-                        self.axes
-                            .insert(HidAxisId::Mapped(MappedAxis::ButtonAnalog(mbtn)), v01);
-                        if !has_digital {
-                            let pressed = v01 > 0.5;
-                            let prev_p = self
-                                .buttons
-                                .insert(HidButtonId::Mapped(mbtn), (pressed, v01))
-                                .is_some_and(|(p, _)| p);
-                            if !prev_p && pressed {
-                                activity = true;
-                                pressed_out.push((Some(mbtn), raw_code));
-                            }
-                        }
-                    }
-                }
-            }
-            activity
+            apply_evdev_abs_sample(
+                &mut self.axes,
+                &mut self.buttons,
+                self.has_abs_z,
+                self.has_abs_rz,
+                self.has_gamepad_face,
+                self.has_digital_l2,
+                self.has_digital_r2,
+                code,
+                norm,
+                pressed_out,
+            )
         }
 
         fn apply_key_sample(&mut self, code: u16, pressed: bool) -> (bool, Option<MappedButton>, u32) {
@@ -5121,13 +5157,108 @@ mod tests {
         eval.update_with_latched_presses(&bindings, &released_devs, &[], false, 0.016, &mut acts_next);
         assert!(!acts_next.shift_up, "subsequent idle frame must not double-fire");
 
-        // A6-R1-3: Linux evdev POV hat (`ABS_HAT0X`/`ABS_HAT0Y`) rising edges push `(Some(DPad*), raw)`
-        // into `latched_presses` so intra-frame hat taps trigger MappedButton D-pad bindings too!
+        // A6-R1-3 / A6-R2-2: Exercise production `apply_evdev_abs_sample` directly on intra-frame
+        // POV hat (`ABS_HAT0Y`) press+release AND analog trigger (`ABS_Z` without digital L2)
+        // fallback, proving rising edges latch into `pressed_out` and drive `JoyToKeyEvaluator`.
+        let mut ev_axes = HashMap::new();
+        let mut ev_buttons = HashMap::new();
+        // Initial open seed (`init_presses` discarded, mirroring `EvdevDevice::try_open`).
+        let mut init_presses = Vec::new();
+        let _ = super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            0.0,
+            &mut init_presses,
+        );
+        assert!(init_presses.is_empty());
+
+        // Intra-frame hat tap: press `-1.0` (Y-negated -> `+1.0` = DPadUp) then release `0.0`!
+        let mut frame_presses = Vec::new();
+        assert!(super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            -1.0,
+            &mut frame_presses,
+        ));
+        // Held sample must NOT duplicate rising edge; release returns live button state to `false`.
+        let _ = super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            -1.0,
+            &mut frame_presses,
+        );
+        let _ = super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            0.0,
+            &mut frame_presses,
+        );
+        assert_eq!(
+            frame_presses,
+            vec![(
+                Some(MappedButton::DPadUp),
+                super::linux_evdev_map::encode_abs_raw_code(super::linux_evdev_map::ABS_HAT0Y)
+            )],
+            "A6-R2-2: production apply_evdev_abs_sample must emit exactly 1 latched DPadUp rising edge"
+        );
+        assert_eq!(
+            ev_buttons.get(&HidButtonId::Mapped(MappedButton::DPadUp)),
+            Some(&(false, 0.0)),
+            "live button state is false after intra-frame release"
+        );
+
+        // Also test analog trigger (`ABS_Z` -> `LeftTrigger2`) when `has_digital_l2 == false`.
+        let mut trig_presses = Vec::new();
+        assert!(super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_Z,
+            0.8,
+            &mut trig_presses,
+        ));
+        assert_eq!(
+            trig_presses,
+            vec![(
+                Some(MappedButton::LeftTrigger2),
+                super::linux_evdev_map::encode_abs_raw_code(super::linux_evdev_map::ABS_Z)
+            )],
+            "A6-R2-2: analog trigger fallback without digital L2 must latch rising LeftTrigger2 edge"
+        );
+
         let dpad_dev_key = HidDeviceKey::new("Linux Wheel Hat".to_string(), Some((0x046d, 0xc24f)), 0);
         let hat_released_devs = vec![LiveHidDevice {
             key: dpad_dev_key.clone(),
-            axes: HashMap::new(),
-            buttons: HashMap::from([(HidButtonId::Mapped(MappedButton::DPadUp), (false, 0.0))]),
+            axes: ev_axes,
+            buttons: ev_buttons,
             ff_supported: false,
         }];
         let hat_bindings = vec![JoyToKeyBinding {
@@ -5141,18 +5272,21 @@ mod tests {
         }];
         let mut hat_eval = JoyToKeyEvaluator::default();
         let mut hat_acts = PadActions::default();
-        let hat_raw = (0x03u32 << 16) | u32::from(super::linux_evdev_map::ABS_HAT0Y);
+        let latched: Vec<(usize, Option<MappedButton>, u32)> = frame_presses
+            .iter()
+            .map(|&(m, r)| (0, m, r))
+            .collect();
         let hat_fired = hat_eval.update_with_latched_presses(
             &hat_bindings,
             &hat_released_devs,
-            &[(0, Some(MappedButton::DPadUp), hat_raw)],
+            &latched,
             false,
             0.016,
             &mut hat_acts,
         );
         assert!(
             hat_fired && hat_acts.cycle_cam,
-            "A6-R1-3: latched POV hat DPadUp edge must trigger CycleCamera on intra-frame tap"
+            "A6-R1-3 / A6-R2-2: latched POV hat DPadUp edge from apply_evdev_abs_sample must trigger CycleCamera"
         );
     }
 }
