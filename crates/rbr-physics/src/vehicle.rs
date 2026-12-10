@@ -5678,12 +5678,106 @@ mod snapshot_tests {
             Vec3::ZERO,
             Vec3::NEG_Y,
         );
-        // Cross-axis (`834f2d2`): `VehicleState::has_turbo` and `intake_pressure_pa` are populated on init & step.
-        assert_eq!(sim_rod.state.has_turbo, sim_rod.config.engine.is_turbo);
-        assert!(
-            sim_rod.state.intake_pressure_pa > 50_000.0 && sim_rod.state.intake_pressure_pa.is_finite(),
-            "intake_pressure_pa must be initialized to finite atmospheric/manifold Pa"
+        // Cross-axis (`834f2d2`) & Batch (2, 2) A2 test strengthening:
+        // 1. Turbo `VehicleState::{has_turbo, intake_pressure_pa}` match live `is_turbo` &
+        //    `intake_chamber.pressure` on init, reset, and after `step_fixed` under WOT throttle.
+        let mut turbo_cfg = sim_rod.config.clone();
+        turbo_cfg.engine.is_turbo = true;
+        let mut sim_turbo = VehicleSim::new(
+            turbo_cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
         );
+        assert!(sim_turbo.state.has_turbo, "has_turbo must reflect engine.is_turbo=true on init");
+        assert!(
+            (sim_turbo.state.intake_pressure_pa - sim_turbo.powertrain.intake_chamber.pressure).abs() < 1e-3,
+            "init intake_pressure_pa must mirror powertrain.intake_chamber.pressure ({} vs {})",
+            sim_turbo.state.intake_pressure_pa,
+            sim_turbo.powertrain.intake_chamber.pressure
+        );
+        let init_p = sim_turbo.state.intake_pressure_pa;
+        for _ in 0..30 {
+            sim_turbo.step_fixed(
+                &stage,
+                CarInputs {
+                    throttle: 1.0,
+                    clutch: 1.0,
+                    manual_clutch: true,
+                    ..CarInputs::default()
+                },
+                FIXED_DT,
+            );
+        }
+        assert!(
+            sim_turbo.state.has_turbo
+                && (sim_turbo.state.intake_pressure_pa - sim_turbo.powertrain.intake_chamber.pressure).abs() < 1e-3
+                && (sim_turbo.state.intake_pressure_pa - init_p).abs() > 1.0,
+            "step_fixed must publish live dynamic intake_pressure_pa (init={init_p}, now={}, chamber={})",
+            sim_turbo.state.intake_pressure_pa,
+            sim_turbo.powertrain.intake_chamber.pressure
+        );
+
+        // 2. `A2-R2-2` (`VehicleSim`-level): stale `hydrolocked: true` is sanitized/ignored across
+        //    `set_damage`, `is_engine_alive`, `reset_to_pose`, and `step_fixed`.
+        sim_turbo.set_damage(VehicleDamageState {
+            hydrolocked: true,
+            ..VehicleDamageState::default()
+        });
+        assert!(
+            sim_turbo.is_engine_alive()
+                && !sim_turbo.state.hydrolocked
+                && !sim_turbo.state.damage.hydrolocked
+                && sim_turbo.state.water_intake_load == 0.0,
+            "A2-R2-2: set_damage must sanitize non-retail hydrolocked=true"
+        );
+        sim_turbo.set_stage_start_damage(VehicleDamageState {
+            hydrolocked: true,
+            ..VehicleDamageState::default()
+        });
+        sim_turbo.reset_to_pose(&stage, Vec3::ZERO, Vec3::NEG_Y, true);
+        assert!(
+            sim_turbo.is_engine_alive()
+                && !sim_turbo.state.hydrolocked
+                && !sim_turbo.state.damage.hydrolocked
+                && sim_turbo.state.water_intake_load == 0.0,
+            "A2-R2-2: reset_to_pose must sanitize non-retail hydrolocked=true"
+        );
+        sim_turbo.state.damage.hydrolocked = true;
+        assert!(sim_turbo.is_engine_alive(), "A2-R2-2: VehicleSim::is_engine_alive must ignore hydrolocked");
+        sim_turbo.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        assert!(
+            !sim_turbo.state.hydrolocked
+                && !sim_turbo.state.damage.hydrolocked
+                && sim_turbo.state.water_intake_load == 0.0,
+            "A2-R2-2: step_fixed must keep hydrolocked=false & water_intake_load=0.0"
+        );
+
+        // 3. `A2-R2-3` (`VehicleSim` airborne branch): restoring a snapshot with `SlowPuncture` +
+        //    `pressure_loss_pa > 0` while airborne clears back to `Intact` / `0.0` with no bleed.
+        let mut air_snap = sim_turbo.capture_snapshot();
+        air_snap.state.cog_pos_phys.z += 50.0;
+        air_snap.tyre_states[0].puncture_state = TyrePunctureState::SlowPuncture {
+            leak_rate_pa_s: 80_000.0,
+        };
+        air_snap.tyre_states[0].pressure_loss_pa = 30_000.0;
+        sim_turbo.restore_snapshot(&air_snap);
+        sim_turbo.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        assert!(
+            !sim_turbo.state.wheels[0].grounded
+                && sim_turbo.state.wheels[0].puncture_state == TyrePunctureState::Intact
+                && sim_turbo.tyre_states[0].pressure_loss_pa == 0.0
+                && sim_turbo.state.wheels[0].tyre_pressure_pa > 150_000.0,
+            "A2-R2-3: airborne step_fixed must clear SlowPuncture/pressure_loss_pa (grounded={}, state={:?}, loss={}, p={})",
+            sim_turbo.state.wheels[0].grounded,
+            sim_turbo.state.wheels[0].puncture_state,
+            sim_turbo.tyre_states[0].pressure_loss_pa,
+            sim_turbo.state.wheels[0].tyre_pressure_pa
+        );
+
+        // Also check NA `has_turbo == false` on `sim_rod`.
+        assert!(!sim_rod.state.has_turbo);
         sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
         let steer_before = sim_rod.state.wheels[0].steer_angle;
         sim_rod.state.damage.steering_rod_damage[0] = 1.0;

@@ -260,13 +260,18 @@ fn t1_near_zero_grounded_load_preserves_spin_bleed_and_cooling() {
         // A2-R2-3: even if a legacy snapshot directly sets `SlowPuncture` / `pressure_loss_pa`,
         // `live_pressure_pa` must ignore puncture deflation and `step_tyre_forces` at `fz <= 1.0`
         // must clear it back to `Intact` with zero air bleed.
-        st.puncture_state = TyrePunctureState::SlowPuncture {
-            leak_rate_pa_s: 50_000.0,
-        };
+        st.puncture_state = TyrePunctureState::Flat;
         st.pressure_loss_pa = 20_000.0;
         assert!(
             (st.live_pressure_pa(inp.pressure_pa) - inp.pressure_pa).abs() < 1.0,
-            "A2-R2-3: live_pressure_pa must ignore non-retail puncture pressure_loss_pa"
+            "A2-R2-3: live_pressure_pa must ignore non-retail Flat state & pressure_loss_pa"
+        );
+        st.puncture_state = TyrePunctureState::SlowPuncture {
+            leak_rate_pa_s: 50_000.0,
+        };
+        assert!(
+            (st.live_pressure_pa(inp.pressure_pa) - inp.pressure_pa).abs() < 1.0,
+            "A2-R2-3: live_pressure_pa must ignore non-retail SlowPuncture & pressure_loss_pa"
         );
         let temp_before = st.surface_temp_k;
         let out = step_tyre_forces(&TyreStepInput { normal_load_n: fz, ..inp }, &mut st);
