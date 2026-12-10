@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Native Linux PipeWire audio backend (`PipeWire -> PulseAudio -> ALSA`).
+# No-op on macOS and Windows. On minimal Linux systems without `pipewire-devel` / `clang-devel`,
+# build with `--no-default-features` to keep the pure-Rust `PulseAudio -> ALSA` backends.
+default = ["pipewire"]
+pipewire = ["cpal/pipewire"]
+
 [dependencies]
-cpal = "0.15"
+cpal = { version = "0.18", features = ["pulseaudio"] }
 lewton = "0.10"
 rbr-formats = { path = "../rbr-formats" }
 rbr-gameplay = { path = "../rbr-gameplay" }

@@ -4540,8 +4540,8 @@ pub(crate) fn choose_best_output_config(
             SampleFormat::U16 => 3u8,
             _ => continue,
         };
-        let min_sr = range.min_sample_rate().0;
-        let max_sr = range.max_sample_rate().0;
+        let min_sr = range.min_sample_rate();
+        let max_sr = range.max_sample_rate();
         if min_sr == 0 || max_sr < min_sr {
             continue;
         }
@@ -4566,7 +4566,7 @@ pub(crate) fn choose_best_output_config(
         let rate_dist = u64::from(chosen_sr.abs_diff(48_000));
         let key = (ch_rank, rate_rank, rate_dist, fmt_rank, channels);
         if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
-            best = Some((key, range.with_sample_rate(cpal::SampleRate(chosen_sr))));
+            best = Some((key, range.with_sample_rate(chosen_sr)));
         }
     }
     best.map(|(_, cfg)| cfg)
@@ -4674,7 +4674,7 @@ fn open_cpal_stream_on_device(
         Ok(cfg) => cfg,
         Err(e) => return Err((AudioError::Device(e), Box::new(mixer))),
     };
-    let sample_rate = supported.sample_rate().0;
+    let sample_rate = supported.sample_rate();
     let channels = usize::from(supported.channels());
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -4693,7 +4693,7 @@ fn open_cpal_stream_on_device(
             match sample_format {
                 SampleFormat::F32 => device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [f32], _| {
                             if let Ok(mut m) = cb_mixer.try_lock() {
                                 sync_mixer_inputs(&mut m, &shared_params, &mailbox);
@@ -4708,7 +4708,7 @@ fn open_cpal_stream_on_device(
                     .map_err(|e| e.to_string()),
                 SampleFormat::I16 => device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [i16], _| {
                             if let Ok(mut m) = cb_mixer.try_lock() {
                                 sync_mixer_inputs(&mut m, &shared_params, &mailbox);
@@ -4723,7 +4723,7 @@ fn open_cpal_stream_on_device(
                     .map_err(|e| e.to_string()),
                 SampleFormat::I32 => device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [i32], _| {
                             if let Ok(mut m) = cb_mixer.try_lock() {
                                 sync_mixer_inputs(&mut m, &shared_params, &mailbox);
@@ -4738,7 +4738,7 @@ fn open_cpal_stream_on_device(
                     .map_err(|e| e.to_string()),
                 SampleFormat::U16 => device
                     .build_output_stream(
-                        &config,
+                        config,
                         move |data: &mut [u16], _| {
                             if let Ok(mut m) = cb_mixer.try_lock() {
                                 sync_mixer_inputs(&mut m, &shared_params, &mailbox);
@@ -4758,12 +4758,36 @@ fn open_cpal_stream_on_device(
     )
 }
 
-fn open_cpal_stream(
+fn open_stream_across_hosts<H, S, F>(
+    hosts: impl IntoIterator<Item = H>,
+    mut mixer: MixerState,
+    mut try_host: F,
+) -> std::result::Result<(S, u32), (AudioError, Box<MixerState>)>
+where
+    F: FnMut(H, MixerState) -> std::result::Result<(S, u32), (AudioError, Box<MixerState>)>,
+{
+    let mut last_err: Option<AudioError> = None;
+    for host in hosts {
+        match try_host(host, mixer) {
+            Ok(opened) => return Ok(opened),
+            Err((err, recovered)) => {
+                last_err = Some(err);
+                mixer = *recovered;
+            }
+        }
+    }
+    Err((
+        last_err.unwrap_or_else(|| AudioError::Device("no available audio hosts".to_string())),
+        Box::new(mixer),
+    ))
+}
+
+fn open_cpal_stream_on_host(
+    host: &cpal::Host,
     mut mixer: MixerState,
     shared_params: Arc<AtomicVehicleParams>,
     mailbox: Arc<AudioMailbox>,
 ) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
-    let host = cpal::default_host();
     let mut default_name: Option<String> = None;
     let mut last_err: Option<AudioError> = None;
 
@@ -4772,7 +4796,7 @@ fn open_cpal_stream(
     // trying the default device first avoids self-inflicted `EBUSY` on exclusive DACs and
     // unnecessary ALSA hint probing on the PipeWire/PulseAudio happy path (`AX3-1`).
     if let Some(dev) = host.default_output_device() {
-        default_name = dev.name().ok();
+        default_name = dev.description().ok().map(|d| d.name().to_string());
         match open_cpal_stream_on_device(
             &dev,
             mixer,
@@ -4791,7 +4815,11 @@ fn open_cpal_stream(
     let mut extras: Vec<(u8, String, cpal::Device)> = Vec::new();
     if let Ok(devs) = host.output_devices() {
         for dev in devs {
-            let name = dev.name().unwrap_or_default();
+            let name = dev
+                .description()
+                .ok()
+                .map(|d| d.name().to_string())
+                .unwrap_or_default();
             if default_name.as_deref().is_some_and(|dn| dn == name) {
                 continue;
             }
@@ -4825,6 +4853,26 @@ fn open_cpal_stream(
         last_err.unwrap_or_else(|| AudioError::Device("no usable output audio device".to_string())),
         Box::new(mixer),
     ))
+}
+
+fn open_cpal_stream(
+    mixer: MixerState,
+    shared_params: Arc<AtomicVehicleParams>,
+    mailbox: Arc<AudioMailbox>,
+) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
+    // Try every available host in `cpal`'s native priority order (`PipeWire > PulseAudio > ALSA`
+    // on Linux; `CoreAudio` on macOS; `WASAPI` on Windows), losslessly carrying `MixerState` to
+    // the next backend if a higher-priority sound server fails to open a stream.
+    let mut hosts: Vec<cpal::Host> = cpal::available_hosts()
+        .into_iter()
+        .filter_map(|id| cpal::host_from_id(id).ok())
+        .collect();
+    if hosts.is_empty() {
+        hosts.push(cpal::default_host());
+    }
+    open_stream_across_hosts(hosts, mixer, |host, m| {
+        open_cpal_stream_on_host(&host, m, Arc::clone(&shared_params), Arc::clone(&mailbox))
+    })
 }
 
 #[cfg(test)]
@@ -6067,29 +6115,29 @@ mod tests {
         let ranges = vec![
             cpal::SupportedStreamConfigRange::new(
                 1,
-                cpal::SampleRate(44_100),
-                cpal::SampleRate(44_100),
+                44_100,
+                44_100,
                 cpal::SupportedBufferSize::Unknown,
                 SampleFormat::F32,
             ),
             cpal::SupportedStreamConfigRange::new(
                 2,
-                cpal::SampleRate(48_000),
-                cpal::SampleRate(192_000),
+                48_000,
+                192_000,
                 cpal::SupportedBufferSize::Unknown,
                 SampleFormat::I32,
             ),
             cpal::SupportedStreamConfigRange::new(
                 8,
-                cpal::SampleRate(48_000),
-                cpal::SampleRate(192_000),
+                48_000,
+                192_000,
                 cpal::SupportedBufferSize::Unknown,
                 SampleFormat::F32,
             ),
         ];
         let picked = choose_best_output_config(ranges).expect("supported stereo I32 config");
         assert_eq!(picked.channels(), 2);
-        assert_eq!(picked.sample_rate().0, 48_000);
+        assert_eq!(picked.sample_rate(), 48_000);
         assert_eq!(picked.sample_format(), SampleFormat::I32);
 
         // Zero-alloc I32 conversion clamps finite/non-finite samples cleanly.
@@ -6139,5 +6187,34 @@ mod tests {
         let found = resolve_existing_ci(&tmp.join("audio/cars/effects/bang/01.WAV"));
         assert!(found.is_file(), "CI path resolution must locate {found:?}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_fallback_tries_pipewire_then_pulseaudio_then_alsa_without_losing_mixer() {
+        let engine = EngineSynth::from_eng(
+            "host_fallback_test".to_string(),
+            &rbr_formats::eng::EngSound {
+                version: 0x100,
+                parts: Vec::new(),
+                trailing_curve_a: Vec::new(),
+                trailing_curve_b: Vec::new(),
+            },
+            None,
+        );
+        let mixer = MixerState::new(48_000.0, engine, [None, None, None], [None, None, None]);
+        let mut attempted: Vec<&'static str> = Vec::new();
+        let (chosen_host, sr) =
+            open_stream_across_hosts(["pipewire", "pulseaudio", "alsa"], mixer, |host, m| {
+                attempted.push(host);
+                if host == "alsa" {
+                    Ok((host, 48_000))
+                } else {
+                    Err((AudioError::Device(format!("{host} unavailable")), Box::new(m)))
+                }
+            })
+            .unwrap_or_else(|(e, _)| panic!("fallback host must succeed after primary hosts fail: {e}"));
+        assert_eq!(attempted, vec!["pipewire", "pulseaudio", "alsa"]);
+        assert_eq!(chosen_host, "alsa");
+        assert_eq!(sr, 48_000);
     }
 }

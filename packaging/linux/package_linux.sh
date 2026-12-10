@@ -121,7 +121,8 @@ Quick Start:
 
 Runtime Prerequisites:
   - Vulkan driver (Fedora: `vulkan-loader` + Mesa/NVIDIA ICD; Debian/Ubuntu: `libvulkan1`)
-  - ALSA & udev (Fedora: `alsa-lib`, `systemd-libs`; Debian/Ubuntu: `libasound2`, `libudev1`)
+  - Audio & udev (default build uses PipeWire -> PulseAudio -> ALSA: Fedora `pipewire-libs`,
+    `alsa-lib`, `systemd-libs`; Debian/Ubuntu `libpipewire-0.3-0`, `libasound2`, `libudev1`)
   - Optional: `zenity` or `kdialog` for native Browse dialog, and `wl-clipboard` (Wayland) or
     `xclip` (X11) for Ctrl+V path paste (drag-and-drop and manual typing always work)
 
