@@ -1501,12 +1501,17 @@ pub struct GearTorqueSummary {
 #[must_use]
 pub fn list_physics_packs(game_root: &Path) -> Vec<PhysicsPackSummary> {
     let mut out = Vec::new();
-    let phys_dir = game_root.join("Physics");
+    let phys_dir = rbr_formats::vfs::resolve_path_ci(game_root, "Physics")
+        .unwrap_or_else(|| game_root.join("Physics"));
     if let Ok(entries) = fs::read_dir(&phys_dir) {
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join("common.lsp").is_file())
+            .filter(|p| {
+                p.is_dir()
+                    && rbr_formats::vfs::resolve_path_ci(p, "common.lsp")
+                        .is_some_and(|f| f.is_file())
+            })
             .collect();
         dirs.sort();
         for dir in dirs {
@@ -1556,15 +1561,22 @@ pub fn resolve_physics_for_car(
 ) -> Result<(String, CarPhysicsSource)> {
     if let Some(ov) = physics_override {
         let direct = PathBuf::from(ov);
-        if direct.is_dir() && direct.join("common.lsp").is_file() {
+        if direct.is_dir()
+            && rbr_formats::vfs::resolve_path_ci(&direct, "common.lsp")
+                .is_some_and(|f| f.is_file())
+        {
             let name = direct
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| ov.to_string());
             return Ok((name, CarPhysicsSource::Directory(direct)));
         }
-        let under_phys = game_root.join("Physics").join(ov);
-        if under_phys.is_dir() && under_phys.join("common.lsp").is_file() {
+        let under_phys = rbr_formats::vfs::resolve_path_ci(game_root, &format!("Physics/{ov}"))
+            .unwrap_or_else(|| game_root.join("Physics").join(ov));
+        if under_phys.is_dir()
+            && rbr_formats::vfs::resolve_path_ci(&under_phys, "common.lsp")
+                .is_some_and(|f| f.is_file())
+        {
             return Ok((ov.to_string(), CarPhysicsSource::Directory(under_phys)));
         }
         // Match against known packs (case-insensitive exact or substring) or stock VFS folders.
@@ -3405,7 +3417,8 @@ impl CarPhysicsConfig {
         vfs: &RbrVfs,
         car_sgc: &str,
     ) -> bool {
-        let disk_path = game_root.join(car_sgc);
+        let disk_path = rbr_formats::vfs::resolve_path_ci(game_root, car_sgc)
+            .unwrap_or_else(|| game_root.join(car_sgc));
         if let Ok(bytes) = fs::read(&disk_path) {
             return self.attach_sgc_collision_hull_bytes(&bytes);
         }

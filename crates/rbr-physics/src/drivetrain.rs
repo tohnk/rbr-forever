@@ -3101,18 +3101,23 @@ impl PowertrainState {
         if target_gear != 0 {
             self.pending_reverse_wear_charged = false;
         }
-        if target_gear == self.target_gear {
+        if target_gear == self.target_gear && !self.gear_popped_out {
             return;
         }
         if target_gear == self.current_gear {
             self.target_gear = self.current_gear;
             self.shift_crunch_charged = false;
-            if self.gear_engaged {
+            if self.gear_popped_out {
+                self.gear_popped_out = false;
+                self.shift_timer_s = 0.0;
+                self.torque_cut_timer_s = 0.05;
+            } else if self.gear_engaged {
                 self.shift_timer_s = 0.0;
                 self.torque_cut_timer_s = 0.0;
             }
             return;
         }
+        self.gear_popped_out = false;
         self.target_gear = target_gear;
         self.shift_timer_s = 0.0;
         self.shift_crunch_charged = false;
@@ -3238,7 +3243,9 @@ impl PowertrainState {
         // briefly dips `<= 3.0 m/s` keeps the latch armed AND tags the pending Reverse shift with
         // `pending_reverse_wear_charged` so releasing the gate at `<= 3.0` and passively crossing
         // `> 3.0` later does not double-charge wear, while a fresh post-release request still pays.
-        if req_gear != self.target_gear {
+        if req_gear != self.target_gear
+            || (self.gear_popped_out && (!held_gate || prev_held != Some(req_gear)))
+        {
             let mut crunched = false;
             if held_gate && !auto_clutch && req_gear >= 2 && clutch < 0.45 {
                 let target_shaft = omega_driven * cfg.drive.total_ratio(req_gear);
@@ -3274,7 +3281,7 @@ impl PowertrainState {
 
     #[must_use]
     pub const fn shift_in_progress(&self) -> bool {
-        self.current_gear != self.target_gear || !self.gear_engaged
+        self.current_gear != self.target_gear || (!self.gear_engaged && !self.gear_popped_out)
     }
 }
 
