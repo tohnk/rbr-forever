@@ -26610,6 +26610,7 @@ mod tests {
         let empty_cat = GameCatalog {
             stages: Vec::new(),
             cars: Vec::new(),
+            tracks_ini_overrides: std::collections::HashMap::new(),
         };
         assert_eq!(
             super::resolve_car_sgc_for_slot(&tmp_root, &empty_cat, 5),
@@ -26636,6 +26637,7 @@ mod tests {
                 make_car("XSARA", "Cars/XSARA/XSARA.sgc"),
                 make_car("ZR", "Cars/ZR/ZR.sgc"),
             ],
+            tracks_ini_overrides: std::collections::HashMap::new(),
         };
         assert_eq!(super::resolve_car_sgc_for_slot(&tmp_root, &tricky_cat, 0), "Cars/XSARA/XSARA.sgc");
         assert_eq!(super::resolve_car_sgc_for_slot(&tmp_root, &tricky_cat, 2), "Cars/ZR/ZR.sgc");

@@ -1714,7 +1714,7 @@ pub fn resolve_fmod_bank_for_car_slot(
     car_name: &str,
     car_folder: Option<&str>,
 ) -> Option<ResolvedFmodBank> {
-    let fmod_dir = game_root.join("AudioFMOD");
+    let fmod_dir = crate::vfs::resolve_path_ci(game_root, "AudioFMOD")?;
     if !fmod_dir.is_dir() {
         return None;
     }
@@ -1728,8 +1728,8 @@ pub fn resolve_fmod_bank_for_car_slot(
     // strips matching enclosing quotes). Absent `AudioFMOD.ini` stays enabled for offline usability.
     let mut override_bank_name: Option<String> = None;
     let mut master_volume = 1.0f32;
-    let ini_path = fmod_dir.join("AudioFMOD.ini");
-    if ini_path.is_file()
+    if let Some(ini_path) = crate::vfs::resolve_path_ci(&fmod_dir, "AudioFMOD.ini")
+        && ini_path.is_file()
         && let Ok(bytes) = fs::read(&ini_path)
     {
         let doc = IniDoc::parse_bytes(&bytes);
@@ -1781,8 +1781,9 @@ pub fn resolve_fmod_bank_for_car_slot(
             .find(|(stem, _)| stem.eq_ignore_ascii_case(stripped))
         {
             let bank_name = format!("{stem}.bank");
-            let strings_candidate = fmod_dir.join(format!("{stem}.strings.bank"));
-            let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+            let strings_path =
+                crate::vfs::resolve_path_ci(&fmod_dir, &format!("{stem}.strings.bank"))
+                    .filter(|p| p.is_file());
             return Some(ResolvedFmodBank {
                 bank_name,
                 bank_path: bank_path.clone(),
@@ -1791,12 +1792,14 @@ pub fn resolve_fmod_bank_for_car_slot(
             });
         }
         // Also support direct relative path under `AudioFMOD/`.
-        let direct_path = fmod_dir.join(if raw_override.to_ascii_lowercase().ends_with(".bank") {
+        let rel_override = if raw_override.to_ascii_lowercase().ends_with(".bank") {
             raw_override.clone()
         } else {
             format!("{raw_override}.bank")
-        });
-        if direct_path.is_file() {
+        };
+        if let Some(direct_path) =
+            crate::vfs::resolve_path_ci(&fmod_dir, &rel_override).filter(|p| p.is_file())
+        {
             let bank_name = direct_path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -1805,8 +1808,13 @@ pub fn resolve_fmod_bank_for_car_slot(
                 .strip_suffix(".bank")
                 .or_else(|| bank_name.strip_suffix(".BANK"))
                 .unwrap_or(stripped);
-            let strings_candidate = fmod_dir.join(format!("{stem}.strings.bank"));
-            let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+            let strings_parent = direct_path.parent().unwrap_or(&fmod_dir);
+            let strings_path =
+                crate::vfs::resolve_path_ci(strings_parent, &format!("{stem}.strings.bank"))
+                    .or_else(|| {
+                        crate::vfs::resolve_path_ci(&fmod_dir, &format!("{stem}.strings.bank"))
+                    })
+                    .filter(|p| p.is_file());
             return Some(ResolvedFmodBank {
                 bank_name,
                 bank_path: direct_path,
@@ -1936,11 +1944,11 @@ pub fn resolve_fmod_bank_for_car_slot(
     }
 
     let (_, _, bank_path, bank_name) = best?;
-    let strings_candidate = fmod_dir.join(format!(
-        "{}.strings.bank",
-        &bank_name[..bank_name.len() - 5]
-    ));
-    let strings_path = strings_candidate.is_file().then_some(strings_candidate);
+    let strings_path = crate::vfs::resolve_path_ci(
+        &fmod_dir,
+        &format!("{}.strings.bank", &bank_name[..bank_name.len() - 5]),
+    )
+    .filter(|p| p.is_file());
 
     Some(ResolvedFmodBank {
         bank_name,

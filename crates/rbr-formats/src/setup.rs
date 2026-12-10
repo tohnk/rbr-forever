@@ -1901,12 +1901,7 @@ impl CarSetupDoc {
 
     /// Saves this setup as a canonical RBR `.lsp` file on disk.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.to_lsp_string())?;
+        crate::ini::write_atomic_bytes(path, self.to_lsp_string().as_bytes())?;
         Ok(())
     }
 }

@@ -1552,10 +1552,13 @@ impl RbrControlsCarInfo {
     /// Loads `Plugins/RBRControls/CarInfo.ini` if present, falling back to `CarInfo.ini.sample`.
     #[must_use]
     pub fn load_from_game_root(game_root: &Path) -> Self {
-        let dir = game_root.join("Plugins/RBRControls");
-        for file in ["CarInfo.ini", "CarInfo.ini.sample"] {
-            let p = dir.join(file);
-            if let Ok(bytes) = fs::read(&p) {
+        for rel in [
+            "Plugins/RBRControls/CarInfo.ini",
+            "Plugins/RBRControls/CarInfo.ini.sample",
+        ] {
+            if let Some(p) = crate::vfs::resolve_path_ci(game_root, rel)
+                && let Ok(bytes) = fs::read(&p)
+            {
                 return Self::from_ini(&IniDoc::parse_utf8_or_latin1(&bytes));
             }
         }

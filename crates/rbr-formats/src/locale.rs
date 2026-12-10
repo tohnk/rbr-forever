@@ -276,15 +276,15 @@ impl LocaleStringTable {
     /// Loads `Strings/bstrings.<lang>` (e.g. `"eng"`) from `<game_root>/strings.rbz` (or loose
     /// `<game_root>/Strings/bstrings.<lang>` if overridden).
     pub fn load_from_game_root(game_root: &Path, lang: &str) -> Result<Self> {
-        let loose = game_root
-            .join("Strings")
-            .join(format!("bstrings.{lang}"));
-        if loose.is_file() {
+        let entry = format!("Strings/bstrings.{lang}");
+        if let Some(loose) = crate::vfs::resolve_path_ci(game_root, &entry)
+            && loose.is_file()
+        {
             let bytes = std::fs::read(&loose)?;
             return Self::parse(&bytes);
         }
-        let rbz = game_root.join("strings.rbz");
-        let entry = format!("Strings/bstrings.{lang}");
+        let rbz = crate::vfs::resolve_path_ci(game_root, "strings.rbz")
+            .unwrap_or_else(|| game_root.join("strings.rbz"));
         let bytes = read_rbz_entry(&rbz, &entry)?;
         Self::parse(&bytes)
     }

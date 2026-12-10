@@ -2851,22 +2851,15 @@ impl CarCameraOverrides {
         for &(name, def) in &BUILTIN_PACENOTE_CAMERAS {
             custom_presets.insert(name.to_string(), def);
         }
-        if let Some(root) = game_root {
-            for rel in [
-                "Plugins/Pacenote/cameras.ini",
-                "Plugins/PaceNote/cameras.ini",
-                "Plugins/Pacenote/Cameras.ini",
-            ] {
-                let p = root.join(rel);
-                if let Some(doc) = CamerasIniDoc::load(&p) {
-                    for (k, v) in doc.entries {
-                        // Ignore standard car-slot sections here (per `PaceNote.dll!0x100159fd`,
-                        // `<car>.ini` wins on car load; custom sections overlay presets).
-                        if !is_standard_car_camera_section(&k) {
-                            custom_presets.insert(k, v);
-                        }
-                    }
-                    break;
+        if let Some(root) = game_root
+            && let Some(p) = crate::vfs::resolve_path_ci(root, "Plugins/Pacenote/cameras.ini")
+            && let Some(doc) = CamerasIniDoc::load(&p)
+        {
+            for (k, v) in doc.entries {
+                // Ignore standard car-slot sections here (per `PaceNote.dll!0x100159fd`,
+                // `<car>.ini` wins on car load; custom sections overlay presets).
+                if !is_standard_car_camera_section(&k) {
+                    custom_presets.insert(k, v);
                 }
             }
         }
@@ -3952,27 +3945,42 @@ pub fn load_track_weather_preset(
         .as_deref()
         .and_then(|s| s.parse::<u32>().ok())
         .map(|n| format!("{n:02}"));
-    let stage_path = game_root.join(&norm);
+    let stage_path = crate::vfs::resolve_path_ci(game_root, &norm)
+        .unwrap_or_else(|| game_root.join(&norm));
     if let Some(parent) = stage_path.parent() {
         if let Some(ref id) = track_id {
-            candidate_files.push(parent.join(format!("TrackSettings{id}.ini")));
+            if let Some(p) = crate::vfs::resolve_path_ci(parent, &format!("TrackSettings{id}.ini")) {
+                candidate_files.push(p);
+            }
             if let Some(ref pad) = track_id_padded
                 && pad != id
+                && let Some(p) =
+                    crate::vfs::resolve_path_ci(parent, &format!("TrackSettings{pad}.ini"))
             {
-                candidate_files.push(parent.join(format!("TrackSettings{pad}.ini")));
+                candidate_files.push(p);
             }
         }
-        candidate_files.push(parent.join("TrackSettings.ini"));
-    }
-    if let Some(ref id) = track_id {
-        candidate_files.push(game_root.join("Maps").join(format!("TrackSettings{id}.ini")));
-        if let Some(ref pad) = track_id_padded
-            && pad != id
-        {
-            candidate_files.push(game_root.join("Maps").join(format!("TrackSettings{pad}.ini")));
+        if let Some(p) = crate::vfs::resolve_path_ci(parent, "TrackSettings.ini") {
+            candidate_files.push(p);
         }
     }
-    candidate_files.push(game_root.join("Maps").join("TrackSettings.ini"));
+    if let Some(ref id) = track_id {
+        if let Some(p) =
+            crate::vfs::resolve_path_ci(game_root, &format!("Maps/TrackSettings{id}.ini"))
+        {
+            candidate_files.push(p);
+        }
+        if let Some(ref pad) = track_id_padded
+            && pad != id
+            && let Some(p) =
+                crate::vfs::resolve_path_ci(game_root, &format!("Maps/TrackSettings{pad}.ini"))
+        {
+            candidate_files.push(p);
+        }
+    }
+    if let Some(p) = crate::vfs::resolve_path_ci(game_root, "Maps/TrackSettings.ini") {
+        candidate_files.push(p);
+    }
 
     let mut all_presets = Vec::new();
     for path in candidate_files {
@@ -4147,7 +4155,9 @@ pub fn parse_ngp_shift_delta_rpm(doc: &IniDoc) -> f32 {
 /// (`NGP.dll!0x100f1682..0x100f169a`), otherwise returns [`DEFAULT_NGP_SHIFT_DELTA_RPM`] (`200.0`).
 #[must_use]
 pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
-    let path = game_root.join("RichardBurnsRally.ini");
+    let Some(path) = crate::vfs::resolve_path_ci(game_root, "RichardBurnsRally.ini") else {
+        return DEFAULT_NGP_SHIFT_DELTA_RPM;
+    };
     let Ok(bytes) = fs::read(&path) else {
         return DEFAULT_NGP_SHIFT_DELTA_RPM;
     };
@@ -4236,7 +4246,12 @@ pub fn parse_ngp_skid_sound_thresholds(doc: &IniDoc) -> (f32, f32) {
 /// (`NGP.dll!0x100f1510..0x100f15ee`), defaulting to `(1.0, 1.0)` when absent.
 #[must_use]
 pub fn load_ngp_skid_sound_thresholds(game_root: &Path) -> (f32, f32) {
-    let path = game_root.join("RichardBurnsRally.ini");
+    let Some(path) = crate::vfs::resolve_path_ci(game_root, "RichardBurnsRally.ini") else {
+        return (
+            DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+            DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+        );
+    };
     let Ok(bytes) = fs::read(&path) else {
         return (
             DEFAULT_NGP_SKID_SOUND_THRESHOLD,
@@ -4406,7 +4421,9 @@ pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
 /// when the file is absent.
 #[must_use]
 pub fn load_ngp_ini_settings(game_root: &Path) -> NgpIniSettings {
-    let path = game_root.join("RichardBurnsRally.ini");
+    let Some(path) = crate::vfs::resolve_path_ci(game_root, "RichardBurnsRally.ini") else {
+        return NgpIniSettings::default();
+    };
     let Ok(bytes) = fs::read(&path) else {
         return NgpIniSettings::default();
     };
@@ -4417,7 +4434,9 @@ pub fn load_ngp_ini_settings(game_root: &Path) -> NgpIniSettings {
 /// Loads `[NGP] headGasketDurability` from `<game_root>/RichardBurnsRally.ini` (`>= 1.0`).
 #[must_use]
 pub fn load_ngp_head_gasket_durability(game_root: &Path) -> f32 {
-    let path = game_root.join("RichardBurnsRally.ini");
+    let Some(path) = crate::vfs::resolve_path_ci(game_root, "RichardBurnsRally.ini") else {
+        return 1.0;
+    };
     let Ok(bytes) = fs::read(&path) else {
         return 1.0;
     };
@@ -4827,7 +4846,9 @@ pub fn parse_rbr_ini_settings(doc: &IniDoc) -> RbrIniSettings {
 /// when the file is absent.
 #[must_use]
 pub fn load_rbr_ini_settings(game_root: &Path) -> RbrIniSettings {
-    let path = game_root.join("RichardBurnsRally.ini");
+    let Some(path) = crate::vfs::resolve_path_ci(game_root, "RichardBurnsRally.ini") else {
+        return RbrIniSettings::default();
+    };
     let Ok(bytes) = fs::read(&path) else {
         return RbrIniSettings::default();
     };
@@ -5108,8 +5129,8 @@ impl SoundMusicConfig {
     /// Loads `Audio/Sound.ini` from `game_root`, falling back cleanly to retail defaults.
     #[must_use]
     pub fn load_from_game_root(game_root: &std::path::Path) -> Self {
-        std::fs::read(game_root.join("Audio/Sound.ini"))
-            .ok()
+        crate::vfs::resolve_path_ci(game_root, "Audio/Sound.ini")
+            .and_then(|p| std::fs::read(p).ok())
             .map(|b| Self::from_ini(&IniDoc::parse_bytes(&b)))
             .unwrap_or_default()
     }
@@ -5348,11 +5369,10 @@ impl AudioIniConfig {
     /// when absent.
     #[must_use]
     pub fn load_from_game_root(game_root: &std::path::Path) -> Option<Self> {
-        for name in ["audio.ini", "Audio.ini"] {
-            let path = game_root.join(name);
-            if let Ok(bytes) = std::fs::read(&path) {
-                return Some(Self::from_ini(&IniDoc::parse_bytes(&bytes)));
-            }
+        if let Some(path) = crate::vfs::resolve_path_ci(game_root, "audio.ini")
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            return Some(Self::from_ini(&IniDoc::parse_bytes(&bytes)));
         }
         None
     }
@@ -5870,13 +5890,14 @@ impl PcFlaresConfig {
     /// retail defaults when absent.
     #[must_use]
     pub fn load_from_game_root(game_root: &Path) -> Self {
-        for rel in ["Misc/PCFlares.ini", "misc/pcflares.ini"] {
-            if let Ok(bytes) = fs::read(game_root.join(rel)) {
-                return Self::from_ini(&IniDoc::parse_bytes(&bytes));
-            }
+        if let Some(p) = crate::vfs::resolve_path_ci(game_root, "Misc/PCFlares.ini")
+            && let Ok(bytes) = fs::read(p)
+        {
+            return Self::from_ini(&IniDoc::parse_bytes(&bytes));
         }
-        let rbz = game_root.join("misc.rbz");
-        if let Ok(bytes) = crate::vfs::read_rbz_entry(&rbz, "Misc/PCFlares.ini") {
+        if let Some(rbz) = crate::vfs::resolve_path_ci(game_root, "misc.rbz")
+            && let Ok(bytes) = crate::vfs::read_rbz_entry(&rbz, "Misc/PCFlares.ini")
+        {
             return Self::from_ini(&IniDoc::parse_bytes(&bytes));
         }
         Self::default()

@@ -1538,6 +1538,7 @@ impl LauncherMenu {
             catalog: GameCatalog {
                 stages: Vec::new(),
                 cars: Vec::new(),
+                tracks_ini_overrides: std::collections::HashMap::new(),
             },
             records,
             race_history,

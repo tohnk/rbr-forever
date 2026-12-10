@@ -66,55 +66,18 @@ pub fn parse_ordered_sections(text: &str) -> OrderedIniSections {
 /// Normalizes a relative asset path (`\` → `/`) and trims leading `./` or `/`.
 #[must_use]
 pub fn normalize_rel_path(rel: &str) -> String {
-    let s = rel.trim().replace('\\', "/");
-    s.trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
+    crate::vfs::normalize_rel_path_preserve_case(rel)
 }
 
-/// Resolves a relative path beneath `base` case-insensitively segment-by-segment.
-#[must_use]
-pub fn resolve_path_ci(base: &Path, rel: &str) -> Option<PathBuf> {
-    let norm = normalize_rel_path(rel);
-    if norm.is_empty() {
-        return None;
+pub use crate::vfs::resolve_path_ci;
+
+fn read_text_utf8_or_latin1(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match std::str::from_utf8(trimmed) {
+        Ok(s) => Some(s.to_string()),
+        Err(_) => Some(crate::reader::decode_latin1(trimmed)),
     }
-    let direct = base.join(&norm);
-    if direct.exists() {
-        return Some(direct);
-    }
-    let mut cur = base.to_path_buf();
-    for seg in norm.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            cur = cur.parent()?.to_path_buf();
-            continue;
-        }
-        let exact = cur.join(seg);
-        if exact.exists() {
-            cur = exact;
-            continue;
-        }
-        let target_lower = seg.to_ascii_lowercase();
-        let mut found = None;
-        if let Ok(rd) = fs::read_dir(&cur) {
-            for ent in rd.flatten() {
-                if ent
-                    .file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    == target_lower
-                {
-                    found = Some(ent.path());
-                    break;
-                }
-            }
-        }
-        cur = found?;
-    }
-    Some(cur)
 }
 
 /// Returns the `Plugins/RBRHUD` root directory beneath `game_root` if present.
@@ -264,7 +227,7 @@ impl RbrHudConfig {
         let Some(path) = resolve_path_ci(&root, "rbrhud.ini") else {
             return Self::default();
         };
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Some(text) = read_text_utf8_or_latin1(&path) else {
             return Self::default();
         };
         Self::parse(&text)
@@ -413,13 +376,33 @@ fn collect_car_fix_files(
     ini_files: &mut BTreeMap<String, PathBuf>,
     dds_files: &mut BTreeMap<String, PathBuf>,
 ) {
+    collect_car_fix_files_depth(root, dir, 0, ini_files, dds_files);
+}
+
+fn collect_car_fix_files_depth(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    ini_files: &mut BTreeMap<String, PathBuf>,
+    dds_files: &mut BTreeMap<String, PathBuf>,
+) {
+    const MAX_DEPTH: usize = 16;
+    if depth > MAX_DEPTH {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
         let path = ent.path();
-        if path.is_dir() {
-            collect_car_fix_files(root, &path, ini_files, dds_files);
+        if ft.is_dir() {
+            collect_car_fix_files_depth(root, &path, depth + 1, ini_files, dds_files);
+            continue;
+        }
+        if !ft.is_file() {
             continue;
         }
         let ext = path
@@ -495,7 +478,7 @@ impl MudTextureTable {
         let root = rbrhud_root(game_root)?;
         let ini_path = resolve_path_ci(&root, "mud_textures.ini")?;
         let mud_dir = resolve_path_ci(&root, "MudTextures")?;
-        let text = fs::read_to_string(&ini_path).ok()?;
+        let text = read_text_utf8_or_latin1(&ini_path)?;
         Some(Self::parse(&text, mud_dir))
     }
 
@@ -613,7 +596,7 @@ impl TextureMigrationTable {
     pub fn load(game_root: &Path) -> Option<Self> {
         let root = rbrhud_root(game_root)?;
         let path = resolve_path_ci(&root, "texture_migrations.ini")?;
-        let text = fs::read_to_string(&path).ok()?;
+        let text = read_text_utf8_or_latin1(&path)?;
         Some(Self::parse(&text))
     }
 
@@ -1898,7 +1881,7 @@ impl RbrHudCarGauges {
 
 fn load_gauge_selection(rbrhud_root: &Path, car_folder: &str) -> Option<String> {
     let path = resolve_path_ci(rbrhud_root, "gauge_selections.ini")?;
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_text_utf8_or_latin1(&path)?;
     for (_sec, kvs) in parse_ordered_sections(&text) {
         if let Some(v) = kv_get(&kvs, car_folder)
             && !v.trim().is_empty()

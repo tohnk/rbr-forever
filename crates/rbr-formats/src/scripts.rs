@@ -58,8 +58,8 @@ impl ScriptsIndex {
         const MAX_SCRIPTS_TOTAL_BYTES: usize = 32 * 1024 * 1024;
         let mut entries = HashMap::new();
         let mut total_bytes = 0usize;
-        let rbz = game_root.join("Scripts.rbz");
-        if let Ok(file) = fs::File::open(rbz)
+        if let Some(rbz) = crate::vfs::resolve_path_ci(game_root, "Scripts.rbz")
+            && let Ok(file) = fs::File::open(rbz)
             && let Ok(mut zip) = zip::ZipArchive::new(file)
         {
             for i in 0..zip.len() {
@@ -85,10 +85,13 @@ impl ScriptsIndex {
         }
         // Loose `game_root/Scripts/` overrides take precedence over `Scripts.rbz`, matching
         // `RBR!0x0043cdd0` file search order while respecting the same byte budget.
-        let loose_root = game_root.join("Scripts");
-        if loose_root.is_dir() && total_bytes < MAX_SCRIPTS_TOTAL_BYTES {
-            let mut dirs = vec![loose_root.clone()];
-            while let Some(dir) = dirs.pop() {
+        if let Some(loose_root) =
+            crate::vfs::resolve_path_ci(game_root, "Scripts").filter(|p| p.is_dir())
+            && total_bytes < MAX_SCRIPTS_TOTAL_BYTES
+        {
+            const MAX_DEPTH: usize = 32;
+            let mut dirs = vec![(loose_root, 0usize)];
+            while let Some((dir, depth)) = dirs.pop() {
                 if total_bytes >= MAX_SCRIPTS_TOTAL_BYTES {
                     break;
                 }
@@ -96,9 +99,17 @@ impl ScriptsIndex {
                     continue;
                 };
                 for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
                     let path = entry.path();
-                    if path.is_dir() {
-                        dirs.push(path);
+                    if ft.is_dir() {
+                        if depth < MAX_DEPTH {
+                            dirs.push((path, depth + 1));
+                        }
+                        continue;
+                    }
+                    if !ft.is_file() {
                         continue;
                     }
                     let Ok(rel) = path.strip_prefix(game_root) else {
