@@ -946,7 +946,14 @@ pub enum FmodDspEffectKind {
         linked: bool,
         wet_db_curves: Vec<FmodBoundCurve>,
     },
-    /// Spatial panner (`27`), channel mix (`33`), send (`30`), or other DSP type.
+    /// `FMOD_DSP_TYPE_CHANNELMIX` (33): channel gain trims (`param[1..=8]`, dB) and output
+    /// grouping / L-R channel routing (`param[0]`, `param[33..=34]`; `84` instances across RSF banks).
+    ChannelMix {
+        output_grouping: i32,
+        gain_db: [f32; 8],
+        output_ch: [i32; 2],
+    },
+    /// Spatial panner (`27`), send (`30`), or other unhandled routing DSP type.
     Other { dsp_type: u32 },
 }
 
@@ -2932,6 +2939,11 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
                 wet_db_curves,
             }
         }
+        33 => FmodDspEffectKind::ChannelMix {
+            output_grouping: i(0, 0).clamp(0, 6),
+            gain_db: std::array::from_fn(|ch| f(1 + ch, 0.0).clamp(-80.0, 10.0)),
+            output_ch: [i(33, 0).clamp(0, 31), i(34, 1).clamp(0, 31)],
+        },
         _ => FmodDspEffectKind::Other { dsp_type },
     };
 

@@ -25,10 +25,11 @@ struct FrameUniform {
     headlight_dir_r: vec4<f32>,
     // rgb: warm rally headlamp beam color, w: cos(outer_cone_angle)
     headlight_color: vec4<f32>,
-    // x: cos(inner_cone_angle), y: night_dusk_factor (0..1), z: wet_flare_strength, w: reserved
+    // x: cos(inner_cone_angle), y: night_dusk_factor (0..1), z: wet_flare_strength,
+    // w: quantized tire dirt amount (`HedgeHog3D.dll!0x10046820`, 0.015 rebake step, 0.0..=0.9).
     headlight_params: vec4<f32>,
-    // Progressive car mud tint & amount (`HedgeHog3D.dll!0x10001230`, `0x1007d3de`):
-    // rgb: linear mud albedo tint, w: mud_amount (0.0..=0.9).
+    // Progressive car mud tint & amount (`HedgeHog3D.dll!0x10001230`, `0x10043a70`, `0x1007d3de`):
+    // rgb: linear mud albedo tint, w: quantized body mud_amount (0.01 rebake step, 0.0..=0.9).
     car_wear_mud: vec4<f32>,
     // 3D window crack intensities (`HedgeHog3D.dll!0x10017f50`): x=front, y=rear, z=left, w=right (0..1).
     car_window_cracks: vec4<f32>,
@@ -772,9 +773,11 @@ fn shade_surface(
         // authoritative `FaceBlock*_Shader` class routing (bits 8..=10) + bit 11 hemisphere ambient flag.
         let shader_class = (wear_flags >> 8u) & 7u;
         let use_hemi_flag = (wear_flags & 2048u) != 0u;
+        let is_tire_dirt = (wear_flags & 16384u) != 0u;
+        let mud_amt = select(frame.car_wear_mud.w, frame.headlight_params.w, is_tire_dirt);
         let mud_w = select(
             0.0,
-            clamp(wear_mud_a * frame.car_wear_mud.w, 0.0, 1.0),
+            clamp(wear_mud_a * mud_amt, 0.0, 1.0),
             (wear_flags & 1u) != 0u,
         );
         let lit_surface = mix(surface * in.color.rgb, frame.car_wear_mud.rgb, mud_w);

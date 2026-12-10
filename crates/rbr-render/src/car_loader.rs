@@ -33,6 +33,7 @@ use crate::scene::{
     CAR_SHADER_CLASS_SHIFT, CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_EMISSIVE_MASK,
     CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_GLOSS, CAR_WEAR_FLAG_HEMI_AMBIENT,
     CAR_WEAR_FLAG_INTERIOR_NO_FOG, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
+    CAR_WEAR_FLAG_TIRE_DIRT,
     CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope, CrewRole,
     DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GRUNK_SLOT_BASE, GpuVertex,
     INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass,
@@ -3124,7 +3125,7 @@ fn classify_car_wear_binding(
         || (is_wheel && !mat_name_low.contains("rim") && !mat_name_low.contains("brake"))
     {
         return match wear.tire_dirt.or(wear.dirt) {
-            Some(t) => (Some(t), None, CAR_WEAR_FLAG_MUD),
+            Some(t) => (Some(t), None, CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_TIRE_DIRT),
             None => (None, None, 0),
         };
     }

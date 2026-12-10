@@ -327,6 +327,76 @@ pub fn compute_gauger_layout(
     })
 }
 
+/// Resolved `GaugerPlugin` font rendering style from `Gauger.cfg` `FontName` (`D3DXCreateFont`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GaugerFontStyle {
+    monospace: bool,
+    bold: bool,
+}
+
+impl GaugerFontStyle {
+    fn from_font_name(name: &str) -> Self {
+        let low = name.trim().to_ascii_lowercase();
+        let monospace = low.contains("courier")
+            || low.contains("consolas")
+            || low.contains("lucida console")
+            || low.contains("ms gothic")
+            || low.contains("ms mincho")
+            || low.contains("mono")
+            || low.contains("fixed")
+            || low.contains("terminal");
+        let bold = low.contains("bold")
+            || low.contains("black")
+            || low.contains("heavy")
+            || low.contains("impact");
+        Self { monospace, bold }
+    }
+
+    fn measure(&self, b: &crate::hud::HudBatch<'_>, text: &str, scale: f32) -> f32 {
+        if self.monospace {
+            b.text_mono_width(text, scale)
+        } else {
+            b.text_width(text, scale)
+        }
+    }
+
+    fn draw_shadow(
+        &self,
+        b: &mut crate::hud::HudBatch<'_>,
+        x: f32,
+        y: f32,
+        text: &str,
+        scale: f32,
+        color: [f32; 4],
+    ) {
+        if self.monospace {
+            b.text_mono_shadow(x, y, text, scale, color, self.bold);
+        } else if self.bold {
+            b.text_shadow_bold(x, y, text, scale, color);
+        } else {
+            b.text_shadow(x, y, text, scale, color);
+        }
+    }
+
+    fn draw_centered(
+        &self,
+        b: &mut crate::hud::HudBatch<'_>,
+        cx: f32,
+        y: f32,
+        text: &str,
+        scale: f32,
+        color: [f32; 4],
+    ) {
+        if self.monospace {
+            b.text_mono_centered(cx, y, text, scale, color, self.bold);
+        } else if self.bold {
+            b.text_centered_bold(cx, y, text, scale, color);
+        } else {
+            b.text_centered(cx, y, text, scale, color);
+        }
+    }
+}
+
 /// Emits the complete `GaugerPlugin` 2-column bar-graph HUD into `HudBatch`.
 pub(crate) fn emit_gauger_hud(
     b: &mut crate::hud::HudBatch<'_>,
@@ -351,6 +421,7 @@ pub(crate) fn emit_gauger_hud(
     }
 
     let font_col = gauger_argb_to_linear(cfg.font_color);
+    let font_style = GaugerFontStyle::from_font_name(&cfg.font_name);
     let gauge_bg_col = gauger_argb_to_linear(cfg.gauge_background_color);
     let gl = cfg.gauge_length * s;
     let nw = cfg.digit_width * s;
@@ -406,8 +477,9 @@ pub(crate) fn emit_gauger_hud(
                 }
                 if draw_digits {
                     let txt = format!("{:>4} rpm", round_half_up_i32(input.rpm.max(0.0)));
-                    let tw = b.text_width(&txt, text_scale);
-                    b.text_shadow(
+                    let tw = font_style.measure(b, &txt, text_scale);
+                    font_style.draw_shadow(
+                        b,
                         num_x + (nw - tw).max(0.0),
                         y0 + text_y_off,
                         &txt,
@@ -426,7 +498,8 @@ pub(crate) fn emit_gauger_hud(
                     let secs = (total_ms / 1_000) % 60;
                     let ms = total_ms % 1_000;
                     let txt = format!("Time  {mins:02}:{secs:02}.{ms:03}");
-                    b.text_centered(
+                    font_style.draw_centered(
+                        b,
                         x0 + (gl + nw) * 0.5,
                         y0 + text_y_off,
                         &txt,
@@ -451,7 +524,8 @@ pub(crate) fn emit_gauger_hud(
                     b.rect(fx, y0, fill_w, gw, bar_col);
                 }
                 if draw_text {
-                    b.text_centered(
+                    font_style.draw_centered(
+                        b,
                         x0 + gl * 0.5,
                         y0 + text_y_off,
                         ch.display_label(),
@@ -469,13 +543,14 @@ pub(crate) fn emit_gauger_hud(
                     // with NO lower clamp to `num_x`, allowing presets like `Minimal.cfg` and
                     // `Controls II - 1 row.cfg` to place `L/C/R` inside the right end of the bar.
                     let ind_x = (num_x + nw - cfg.indicator_offset * s).round();
-                    b.text_shadow(ind_x, y0 + text_y_off, ind, text_scale, font_col);
+                    font_style.draw_shadow(b, ind_x, y0 + text_y_off, ind, text_scale, font_col);
                 }
                 if draw_digits {
                     let pct = round_half_up_i32(steer.abs() * 100.0).clamp(0, 100);
                     let txt = format!("{pct:>3} %");
-                    let tw = b.text_width(&txt, text_scale);
-                    b.text_shadow(
+                    let tw = font_style.measure(b, &txt, text_scale);
+                    font_style.draw_shadow(
+                        b,
                         num_x + (nw - tw).max(0.0),
                         y0 + text_y_off,
                         &txt,
@@ -489,7 +564,8 @@ pub(crate) fn emit_gauger_hud(
                     b.rect(x0, y0, gl, gw, bar_col);
                 }
                 if draw_text {
-                    b.text_centered(
+                    font_style.draw_centered(
+                        b,
                         x0 + gl * 0.5,
                         y0 + text_y_off,
                         ch.display_label(),
@@ -504,8 +580,9 @@ pub(crate) fn emit_gauger_hud(
                         _ => input.to_finish_m.max(0.0),
                     };
                     let txt = format!("{dist_m:.1} m");
-                    let tw = b.text_width(&txt, text_scale);
-                    b.text_shadow(
+                    let tw = font_style.measure(b, &txt, text_scale);
+                    font_style.draw_shadow(
+                        b,
                         num_x + (nw - tw).max(0.0),
                         y0 + text_y_off,
                         &txt,
@@ -582,7 +659,8 @@ pub(crate) fn emit_gauger_hud(
                     b.rect(x0, y0, gl * frac, gw, bar_col);
                 }
                 if draw_text {
-                    b.text_centered(
+                    font_style.draw_centered(
+                        b,
                         x0 + gl * 0.5,
                         y0 + text_y_off,
                         ch.display_label(),
@@ -592,7 +670,8 @@ pub(crate) fn emit_gauger_hud(
                 }
                 if draw_digits {
                     if ch == GaugerChannel::Gear {
-                        b.text_centered(
+                        font_style.draw_centered(
+                            b,
                             num_x + nw * 0.5,
                             y0 + text_y_off,
                             &num_str,
@@ -600,8 +679,9 @@ pub(crate) fn emit_gauger_hud(
                             font_col,
                         );
                     } else {
-                        let tw = b.text_width(&num_str, text_scale);
-                        b.text_shadow(
+                        let tw = font_style.measure(b, &num_str, text_scale);
+                        font_style.draw_shadow(
+                            b,
                             num_x + (nw - tw).max(0.0),
                             y0 + text_y_off,
                             &num_str,
@@ -781,6 +861,64 @@ mod tests {
         assert!(
             max_glyph_x <= bar_right_ndc + 0.005,
             "Minimal.cfg (DigitWidth=0, IndicatorOffset=16) must keep L/C/R inside bar: max_x={max_glyph_x} > bar_right={bar_right_ndc}"
+        );
+    }
+
+    #[test]
+    fn tier3_gauger_font_name_selects_monospace_vs_proportional_and_bold() {
+        assert!(!GaugerFontStyle::from_font_name("Arial").monospace);
+        assert!(GaugerFontStyle::from_font_name("Courier New").monospace);
+        assert!(GaugerFontStyle::from_font_name("Consolas").monospace);
+        assert!(GaugerFontStyle::from_font_name("MS Gothic").monospace);
+        assert!(GaugerFontStyle::from_font_name("Arial Bold").bold);
+
+        let mut verts_prop = Vec::new();
+        let mut inds_prop = Vec::new();
+        let mut verts_mono = Vec::new();
+        let mut inds_mono = Vec::new();
+        let input = GaugerTelemetryInput {
+            in_race: true,
+            throttle: 0.75,
+            rpm: 6200.0,
+            speed_kmh: 120.0,
+            ..Default::default()
+        };
+        let mut cfg_prop = GaugerConfig::default_for_yres(768);
+        cfg_prop.font_name = "Arial".to_string();
+        let mut cfg_mono = cfg_prop.clone();
+        cfg_mono.font_name = "Courier New".to_string();
+        let st_prop = GaugerOverlayState {
+            enabled: true,
+            test_mode: false,
+            preset_name: "Arial".to_string(),
+            config: cfg_prop,
+        };
+        let st_mono = GaugerOverlayState {
+            enabled: true,
+            test_mode: false,
+            preset_name: "Courier".to_string(),
+            config: cfg_mono,
+        };
+        {
+            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut verts_prop, &mut inds_prop);
+            let w_i = b.text_mono_width("iiii", 1.2);
+            let w_w = b.text_mono_width("WWWW", 1.2);
+            assert!(
+                (w_i - w_w).abs() < 1e-4,
+                "monospace text_mono_width must assign identical cell width to 'i' and 'W': {w_i} vs {w_w}"
+            );
+            emit_gauger_hud(&mut b, &st_prop, &input, 1280.0, 720.0);
+        }
+        {
+            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut verts_mono, &mut inds_mono);
+            emit_gauger_hud(&mut b, &st_mono, &input, 1280.0, 720.0);
+        }
+        let prop_xs: Vec<f32> = verts_prop.iter().filter(|v| v.params[0] == 1.0).map(|v| v.pos[0]).collect();
+        let mono_xs: Vec<f32> = verts_mono.iter().filter(|v| v.params[0] == 1.0).map(|v| v.pos[0]).collect();
+        assert_eq!(prop_xs.len(), mono_xs.len());
+        assert_ne!(
+            prop_xs, mono_xs,
+            "Courier New monospace Gauger font must place glyphs at distinct fixed-pitch coordinates vs Arial"
         );
     }
 }

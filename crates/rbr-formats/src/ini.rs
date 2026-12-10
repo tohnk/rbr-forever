@@ -4287,6 +4287,9 @@ pub struct NgpIniSettings {
     /// `[NGP] XXX` (`NGP.dll!0x1009a0f0`, default `false`): when non-zero, disables automatic
     /// `<stage.col>x` override loading before `RBR!0x004ffc60`.
     pub ngp_disable_colx: bool,
+    /// `[NGP] centerMenu` (`NGP.dll!0x10073190`, `0x1009c29f`, default `true` per `ReadMe.NGP.txt`):
+    /// centers frontend menus in a 4:3 frame on widescreen displays.
+    pub center_menu: bool,
 }
 
 impl Default for NgpIniSettings {
@@ -4308,6 +4311,7 @@ impl Default for NgpIniSettings {
             fix_vsync: true,
             vsync_active: true,
             ngp_disable_colx: false,
+            center_menu: true,
         }
     }
 }
@@ -4402,6 +4406,7 @@ pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
         wait_retrace
     };
     s.ngp_disable_colx = parse_bool_def("NGP", "XXX", false);
+    s.center_menu = parse_bool_def("NGP", "centerMenu", true);
     s
 }
 

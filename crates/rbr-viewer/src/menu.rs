@@ -1123,6 +1123,9 @@ pub struct LauncherMenu {
     stage_preview_cache: RefCell<StagePreviewCache>,
     /// True when a live 3D retail `.arp` backdrop (`frontend`, `service`, `prize`) is loaded.
     pub backdrop_active: bool,
+    /// `[NGP] centerMenu` (`NGP.dll!0x10073190`, `ReadMe.NGP.txt` default `1`): centers menus
+    /// inside an authentic 4:3 viewport box on widescreen displays.
+    pub center_menu_4_3: bool,
 }
 
 impl LauncherMenu {
@@ -1490,6 +1493,7 @@ impl LauncherMenu {
             pending_stop_school_vo: false,
             stage_preview_cache: RefCell::new(StagePreviewCache::default()),
             backdrop_active: false,
+            center_menu_4_3: load_ngp_ini_settings(game_root).center_menu,
         };
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
@@ -1659,6 +1663,7 @@ impl LauncherMenu {
             pending_stop_school_vo: false,
             stage_preview_cache: RefCell::new(StagePreviewCache::default()),
             backdrop_active: false,
+            center_menu_4_3: false,
         }
     }
 
@@ -7430,6 +7435,7 @@ impl LauncherMenu {
             panel,
             stage_minimap,
             has_3d_backdrop: self.backdrop_active,
+            center_menu_4_3: self.center_menu_4_3,
         }
     }
 
