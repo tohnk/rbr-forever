@@ -2,6 +2,7 @@
 
 Updated: 2026-12-10  
 Base methodology: `/Volumes/Extreme/antigravity/audit-methodology.md`  
+Outer-gated autonomous-inner-loop variant: [medium-parity-audit.md](medium-parity-audit.md)  
 Project rules: [GEMINI.md](GEMINI.md) · [plan.md](plan.md) · [workflow.md](workflow.md) · [swarm-workflow.md](swarm-workflow.md) · [stage-b-backlog.md](stage-b-backlog.md) · [deferred-to-audit.md](deferred-to-audit.md)
 
 ---
@@ -13,7 +14,9 @@ This document defines a **quota-friendly, manually gated adaptation** of the nes
 Two deliberate adaptations distinguish this workflow from the full sub-tiered audit:
 
 1. **Broad 6-Axis Sharding (No Sub-Splitting) on Hydrogen Investigators:**
-   - Each discovery/regression wave spawns **at most 6 read-only `inherit` investigators** (`1` per workspace axis, no further sub-slice splitting), pinned to a **Hydrogen** model (default: `gemini-4-hydrogen-high`; adjustable to `gemini-4-hydrogen-medium` or `gemini-4-hydrogen-xhigh` per batch).
+   - **Outer Discovery (`DISCOVERY`):** Always spawns **all 6 read-only investigators** (`A1..A6`, `1` per workspace axis, no further sub-slice splitting) on **every** outer round — even for axes that came back clean in an earlier outer round — so the outer-loop passing condition is that **all 6 axes report `0` verified Blocking findings together** in the same fresh round.
+   - **Inner Regression (`REGRESSION_REVIEW`):** Shrinks strictly to axes with changes (plus any cross-crate consumer axis impacted by an interface or shared-state edit). For example, if 6 regression reviewers run and 1 comes back `CLEAN` while 5 have verified blocking findings, the next inner batch sends only **5** reviewers (covering only the 5 modified axes); if only 2 of those 5 then have findings, the following batch sends only **2** reviewers, and so on until all active axes return `REGRESSION_REVIEW: CLEAN`.
+   - Investigators are pinned to a **Hydrogen** model (default: `gemini-4-hydrogen-xhigh` / max reasoning effort; adjustable to `gemini-4-hydrogen-high` or `gemini-4-hydrogen-medium` per batch).
    - **Independent Main-Session Verification Gate:** Because lighter investigator models can hallucinate offsets or misread x86-32 / Rust semantics, **zero investigator claims are trusted on faith**. Before editing any file or dismissing a finding, the main session (`gemini-4-neon-xhigh`) independently verifies every candidate claim directly against the source code, `analysis/recovery/index.sqlite`, `out/ghidra_exports/`, `objdump`, and shipped `out/rbr_game/` assets per the Evidence Standard.
 2. **Manual Go-Ahead Gate Before Every Subagent Batch:**
    - Parallel subagent batches are the largest single quota spend. Therefore, **the coordinator NEVER spawns two subagent batches back-to-back autonomously**.
@@ -53,8 +56,9 @@ Branch: `audit/ghidra-broad-axis-parity` off `main`
 On-disk ledger: `out/tmp/cheap-parity-audit-ledger.md` (git-ignored)
 
 OUTER LOOP (Fresh Ghidra-First Parity Discovery — Round O = 1, 2, ...):
-  [MANUAL GATE 1] User approves launching Outer Discovery Batch O (6 Hydrogen workers)
-    ├─ Spawn 6 read-only Hydrogen investigators (A1..A6, fresh context, `DISCOVERY` charter)
+  [MANUAL GATE 1] User approves launching Outer Discovery Batch O (ALL 6 Hydrogen workers)
+    ├─ Spawn ALL 6 read-only Hydrogen investigators (A1..A6, fresh context, `DISCOVERY` charter)
+    │    • Always dispatch all 6 axes on every Outer Round, even axes that were clean last round
     │    • Round O >= 2 receives compact `Previously Disproven` + `DEF-*` exclusions
     │      and shifts focus lens (e.g. state resets, boundary conditions, cross-crate seams)
     ├─ Collect structured Ticket Packets + Boundary Notes → kill Outer Batch O workers
@@ -63,7 +67,7 @@ OUTER LOOP (Fresh Ghidra-First Parity Discovery — Round O = 1, 2, ...):
     │    • Round 1 admits: Blocking + bundled Low-Objective
     │    • Round 2+ admits: Blocking only (new minor Lows logged to `Deferred`)
     │
-    ├─ IF `T_O` is EMPTY (0 verified Blocking findings across all 6 axes):
+    ├─ IF `T_O` is EMPTY (all 6 axes reported 0 verified Blocking findings together):
     │    └─ EXIT OUTER LOOP → Run Full Merge Gate → Archive → Merge `--no-ff` to `main`!
     │
     └─ IF `T_O` is NON-EMPTY:
@@ -73,33 +77,54 @@ OUTER LOOP (Fresh Ghidra-First Parity Discovery — Round O = 1, 2, ...):
          │
          └─ INNER LOOP (Scoped Regression Verification — Round I = 1, 2, ...):
               [MANUAL GATE 2] User approves launching Inner Regression Batch (O, I)
-                ├─ Coordinator reports which axes were modified/impacted so user can approve
-                │    either all 6 Hydrogen workers or impacted axes only (quota-saver)
+                ├─ Coordinator selects ONLY axes modified in the immediately preceding fix
+                │    pass (plus any cross-crate consumer axis impacted by an interface or
+                │    shared-state change); previously `CLEAN` untouched axes are skipped
+                │    (e.g. 6 → 5 → 2 → 0)
                 ├─ Spawn read-only Hydrogen investigators (`REGRESSION_REVIEW` charter)
-                │    scoped strictly to `git diff`, frozen tickets + dispositions, caller
-                │    blast radius, discriminating tests, and `Disproven` checks
+                │    for those active axes only, scoped strictly to `git diff`, frozen
+                │    tickets + dispositions, caller blast radius, discriminating tests,
+                │    and `Disproven` checks
                 ├─ Collect results → kill Inner Batch (O, I) workers
                 ├─ Main session independently verifies any reported regressions (`c_I`)
                 │    (Hard Scope Fence: unrelated spots go to `Next Outer Round`, never `c_I`)
                 │
                 ├─ IF `c_I > 0`:
-                │    ├─ Check 3-round stall gate (`I >= 3 && c_I >= c_{I-2}`) &
-                │    │    5-round backstop (`I >= 5 && c_I >= c_{I-4}`) → escalate if stalled
+                │    ├─ Evaluate Inner-Loop Convergence Gate (Section 4.1):
+                │    │    • Yellow (`I >= 3 && c_I >= c_{I-2}`): qualitative check of 4
+                │    │      non-convergence signatures; escalate only if structural
+                │    │    • Red (`I >= 5 && c_I >= c_{I-4}`): automatic escalation
                 │    ├─ Main session fixes verified blocking regressions + discriminating tests
-                │    └─ STOP at [MANUAL GATE 2] for Inner Round `I + 1`
+                │    └─ STOP at [MANUAL GATE 2] for Inner Round `I + 1` (modified axes only)
                 │
-                └─ IF `c_I == 0` (`REGRESSION_REVIEW: CLEAN`):
+                └─ IF `c_I == 0` (`REGRESSION_REVIEW: CLEAN` on all active axes):
                      └─ Pop UP to Outer Loop Round `O + 1` → STOP at [MANUAL GATE 1]
                         for fresh 6-axis Outer Discovery!
 ```
+
+### 4.1 Inner-Loop Convergence Gate & Stall Escalation
+
+Track aggregated verified Blocking counts across inner rounds as `blocking_history = [c_1, c_2, ...]` (per Outer Round `O`):
+
+- **Green (`I < 3` or `c_I < c_{I-2}`):** Net downward progress. Fix verified blocking regressions and continue to Inner Round `I + 1` covering only newly modified/impacted axes.
+- **Yellow — 3-Round Stall Gate (`I >= 3` and `c_I >= c_{I-2}`):** Quantitative trigger gating a **qualitative investigation** of the findings for four piecemeal-vs-structural non-convergence signatures:
+  1. *Patch-spawned regressions:* new blocking bugs inside defensive code added in the prior round.
+  2. *Repeated mechanism hits:* the same function, cache, solver, or helper fails in 2+ consecutive rounds.
+  3. *Complexity escalation:* consecutive rounds require heavier machinery than the target domain warrants.
+  4. *Domain-escape drift:* findings drift from real reachable inputs into synthetic extremes.
+  - **If none apply** (distinct ordinary unmasked bugs, good reason to expect convergence): **continue** the inner loop.
+  - **If any structural pattern matches** (good reason to think piecemeal patching won't converge): **pause and trigger `NON_CONVERGENCE_ESCALATION`**.
+- **Red — 5-Round Backstop (`I >= 5` and `c_I >= c_{I-4}`):** Automatic **`NON_CONVERGENCE_ESCALATION`** pause to prevent indefinite oscillation.
+- **Three Architectural Exits (on `NON_CONVERGENCE_ESCALATION`):** Stop patching and recommend one concrete exit to the user: (1) **Fail closed at the boundary**, (2) **Simplify to a conservative bound**, or (3) **Lock to the target domain** (park synthetic extremes in `DEF-*`).
+- **Outer-Loop Stall Valve:** If the *same axis* keeps generating new Blocking tickets in **Outer Round 3+**, flag it at `[MANUAL GATE 1]` and consider redesigning the invariant boundary or building a deterministic oracle rather than looping LLM reads.
 
 ### Turn Rhythm (One Expensive Step per User Go-Ahead)
 
 | Turn Type | What Runs | Ends By |
 | --- | --- | --- |
-| **Discovery + Fix Turn** *(after user approves Outer Batch `O`)* | Launch 6 Hydrogen `DISCOVERY` investigators → wait for all 6 → kill workers → main session independently verifies all claims against Ghidra/code → if `T_O` non-empty, implements fixes + discriminating tests + targeted tests + `fix:` commit(s) → updates ledger. | **Stops** with concise verified triage/fix summary and asks user go-ahead for Inner Regression Batch `(O, 1)` (or runs final Merge Gate if `T_O` was empty!). |
-| **Regression (+ Fix) Turn** *(after user approves Inner Batch `(O, I)`)* | Launch Hydrogen `REGRESSION_REVIEW` investigators (6 axes, or impacted axes only if user chooses) → wait → kill workers → main session verifies any blocking regressions → if `c_I > 0`, fixes + discriminating tests + `fix:` commit(s) → updates ledger. | **Stops** and asks user go-ahead for either Inner Regression Batch `(O, I + 1)` (if `c_I > 0`) or fresh Outer Discovery Batch `O + 1` (if `c_I == 0`). |
-| **Close & Merge Turn** *(once fresh Outer Batch returns 0 verified findings across all 6 axes)* | Runs full `GEMINI.md` Merge Gate (`cargo test --workspace --release`, `./scripts/clippy-all-os.sh`, `cargo build --release -p rbr-viewer`, `build_map.py` + `rust_inventory.py`), updates `audit-archive.md` + `plan.md`, commits `docs:`, merges `--no-ff` to `main`, deletes audit branch. | Done! |
+| **Discovery + Fix Turn** *(after user approves Outer Batch `O`)* | Launch all 6 Hydrogen `DISCOVERY` investigators (`A1..A6`) → wait for all 6 → kill workers → main session independently verifies all claims against Ghidra/code → if `T_O` non-empty, implements fixes + discriminating tests + targeted tests + `fix:` commit(s) → updates ledger. | **Stops** with concise verified triage/fix summary and asks user go-ahead for Inner Regression Batch `(O, 1)` (or runs final Merge Gate if `T_O` was empty across all 6 axes!). |
+| **Regression (+ Fix) Turn** *(after user approves Inner Batch `(O, I)`)* | Launch Hydrogen `REGRESSION_REVIEW` investigators strictly for axes modified in the preceding fix pass (+ impacted cross-crate consumers; skipping previously `CLEAN` untouched axes) → wait → kill workers → main session verifies any blocking regressions → if `c_I > 0`, fixes + discriminating tests + `fix:` commit(s) → updates ledger. | **Stops** and asks user go-ahead for either Inner Regression Batch `(O, I + 1)` covering only newly modified/impacted axes (if `c_I > 0`) or fresh 6-axis Outer Discovery Batch `O + 1` (if `c_I == 0`). |
+| **Close & Merge Turn** *(once fresh 6-axis Outer Batch returns 0 verified Blocking findings across all 6 axes together)* | Runs full `GEMINI.md` Merge Gate (`cargo test --workspace --release`, `./scripts/clippy-all-os.sh`, `cargo build --release -p rbr-viewer`, `build_map.py` + `rust_inventory.py`), updates `audit-archive.md` + `plan.md`, commits `docs:`, merges `--no-ff` to `main`, deletes audit branch. | Done! |
 
 ---
 
@@ -139,8 +164,8 @@ Every Hydrogen investigator receives:
 
 The audit branch `audit/ghidra-broad-axis-parity` merges `--no-ff` into `main` **only when ALL of the following hold**:
 
-1. Every verified Blocking defect from every Outer Round has been fixed in the main session with a discriminating regression test and cleared by an Inner `REGRESSION_REVIEW: CLEAN` (`blocking_count == 0`).
-2. A **subsequent fresh 6-axis Outer Discovery batch** returns **`0` verified new Blocking findings across all 6 axes**.
+1. Every verified Blocking defect from every Outer Round has been fixed in the main session with a discriminating regression test and cleared by an Inner `REGRESSION_REVIEW: CLEAN` (`blocking_count == 0` across all active axes).
+2. A **subsequent fresh 6-axis Outer Discovery batch (all `A1..A6` run together)** returns **`0` verified new Blocking findings across all 6 axes**.
 3. The full `GEMINI.md` **Merge Gate** passes cleanly:
    - `cargo test --workspace --release` (`0` failures)
    - `./scripts/clippy-all-os.sh` (`0` warnings across macOS, Linux, Windows)
