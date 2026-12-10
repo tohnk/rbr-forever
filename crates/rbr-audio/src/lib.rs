@@ -4528,7 +4528,8 @@ pub fn mix_into_i32_zero_alloc(mixer: &mut MixerState, data: &mut [i32], channel
 pub(crate) fn choose_best_output_config(
     ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
 ) -> Option<cpal::SupportedStreamConfig> {
-    let mut best: Option<((u8, u8, u64, u8, u16), cpal::SupportedStreamConfig)> = None;
+    type CandidateKey = (u8, u8, u64, u8, u16);
+    let mut best: Option<(CandidateKey, cpal::SupportedStreamConfig)> = None;
     for range in ranges {
         let fmt_rank = match range.sample_format() {
             SampleFormat::F32 => 0u8,

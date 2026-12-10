@@ -307,24 +307,41 @@ impl PaceNoteCatalog {
             return Vec::new();
         };
         let mut packs = Vec::new();
-        fn walk(root: &Path, cur: &Path, depth: usize, out: &mut Vec<VoicePackInfo>) {
+        fn walk(
+            root: &Path,
+            cur: &Path,
+            depth: usize,
+            ancestors: &mut Vec<PathBuf>,
+            dirs_visited: &mut usize,
+            out: &mut Vec<VoicePackInfo>,
+        ) {
             const MAX_DEPTH: usize = 16;
-            if depth > MAX_DEPTH {
+            const MAX_DIRS: usize = 4_096;
+            if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
                 return;
             }
+            let Ok(canon) = fs::canonicalize(cur) else {
+                return;
+            };
+            if ancestors.contains(&canon) {
+                return;
+            }
+            *dirs_visited += 1;
+            ancestors.push(canon);
             let Ok(entries) = fs::read_dir(cur) else {
+                ancestors.pop();
                 return;
             };
             let mut ogg_count = 0usize;
             let mut subdirs = Vec::new();
             for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
+                let p = entry.path();
+                let Ok(meta) = fs::metadata(&p) else {
                     continue;
                 };
-                let p = entry.path();
-                if ft.is_dir() {
+                if meta.is_dir() {
                     subdirs.push(p);
-                } else if ft.is_file()
+                } else if meta.is_file()
                     && p.extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("ogg"))
@@ -354,10 +371,20 @@ impl PaceNoteCatalog {
             }
             subdirs.sort();
             for sd in subdirs {
-                walk(root, &sd, depth + 1, out);
+                walk(root, &sd, depth + 1, ancestors, dirs_visited, out);
             }
+            ancestors.pop();
         }
-        walk(&sounds_root, &sounds_root, 0, &mut packs);
+        let mut ancestors = Vec::new();
+        let mut dirs_visited = 0usize;
+        walk(
+            &sounds_root,
+            &sounds_root,
+            0,
+            &mut ancestors,
+            &mut dirs_visited,
+            &mut packs,
+        );
         packs.sort_by(|a, b| b.clip_count.cmp(&a.clip_count).then_with(|| a.id.cmp(&b.id)));
         packs
     }

@@ -627,29 +627,58 @@ fn inspect_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> 
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    collect_files_recursive_depth(dir, 0, out);
+    let mut ancestors = Vec::new();
+    let mut dirs_visited = 0usize;
+    collect_files_recursive_depth(dir, 0, &mut ancestors, &mut dirs_visited, out);
 }
 
-fn collect_files_recursive_depth(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_files_recursive_depth(
+    dir: &Path,
+    depth: usize,
+    ancestors: &mut Vec<PathBuf>,
+    dirs_visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
     const MAX_DEPTH: usize = 32;
-    if depth > MAX_DEPTH {
+    const MAX_DIRS: usize = 16_384;
+    if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(canon) = fs::canonicalize(dir) else {
         return;
     };
-    let mut items: Vec<(PathBuf, fs::FileType)> = entries
+    if ancestors.contains(&canon) {
+        return;
+    }
+    *dirs_visited += 1;
+    ancestors.push(canon);
+    let Ok(entries) = fs::read_dir(dir) else {
+        ancestors.pop();
+        return;
+    };
+    let mut items: Vec<(PathBuf, bool)> = entries
         .flatten()
-        .filter_map(|e| e.file_type().ok().map(|ft| (e.path(), ft)))
+        .filter_map(|e| {
+            let p = e.path();
+            let meta = fs::metadata(&p).ok()?;
+            if meta.is_dir() {
+                Some((p, true))
+            } else if meta.is_file() {
+                Some((p, false))
+            } else {
+                None
+            }
+        })
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    for (p, ft) in items {
-        if ft.is_dir() {
-            collect_files_recursive_depth(&p, depth + 1, out);
-        } else if ft.is_file() {
+    for (p, is_dir) in items {
+        if is_dir {
+            collect_files_recursive_depth(&p, depth + 1, ancestors, dirs_visited, out);
+        } else {
             out.push(p);
         }
     }
+    ancestors.pop();
 }
 
 fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {

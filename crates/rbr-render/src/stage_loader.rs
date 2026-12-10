@@ -1844,8 +1844,11 @@ fn is_texture_transparent(tex: &LbsTextureRef, opacity_map: &BTreeMap<String, bo
 }
 
 fn strip_lbs_suffix_ci(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".lbs") {
-        &s[..s.len() - 4]
+    if let Some(prefix) = s.len().checked_sub(4)
+        && s.is_char_boundary(prefix)
+        && s[prefix..].eq_ignore_ascii_case(".lbs")
+    {
+        &s[..prefix]
     } else {
         s
     }
@@ -2849,6 +2852,9 @@ mod tests {
         let resolved_lbs = rbr_formats::vfs::resolve_with_ext_ci(&resolved, "lbs")
             .expect("resolve .LBS sibling without clobbering dot in stem");
         assert!(resolved_lbs.is_file());
+        // UTF-8 multi-byte boundary safety when suffix probe lands mid-codepoint (e.g. Turkish 'ı').
+        assert_eq!(strip_lbs_suffix_ci("Maps/Kızıl_Stage"), "Maps/Kızıl_Stage");
+        assert_eq!(strip_lbs_suffix_ci("Maps/Kızıl.LBS"), "Maps/Kızıl");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

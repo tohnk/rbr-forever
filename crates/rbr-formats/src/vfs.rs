@@ -77,30 +77,67 @@ impl RbrVfs {
     }
 
     /// Recursively indexes loose files under `dir` relative to `self.root`.
-    /// Skips directory symlinks and enforces a bounded depth cap (`32`) so cyclic Linux/Wine
-    /// symlink trees can never cause unbounded memory growth or hangs.
+    /// Follows legitimate acyclic symlinks (e.g. Linux mod packs or shared car packs) while
+    /// guarding against cyclic symlink trees via canonical ancestor tracking, a depth cap (`32`),
+    /// and a directory visit budget (`16_384`).
     pub fn index_loose_tree(&mut self, dir: &Path) -> Result<()> {
+        let mut ancestors = Vec::new();
+        let mut dirs_visited = 0usize;
+        self.index_loose_tree_rec(dir, 0, &mut ancestors, &mut dirs_visited, true)
+    }
+
+    fn index_loose_tree_rec(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        ancestors: &mut Vec<PathBuf>,
+        dirs_visited: &mut usize,
+        propagate_root_err: bool,
+    ) -> Result<()> {
         const MAX_DEPTH: usize = 32;
-        let mut stack = vec![(dir.to_path_buf(), 0usize)];
-        while let Some((cur, depth)) = stack.pop() {
-            for entry in fs::read_dir(&cur)? {
-                let entry = entry?;
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                let path = entry.path();
-                if ft.is_dir() {
-                    if depth < MAX_DEPTH {
-                        stack.push((path, depth + 1));
-                    }
-                } else if ft.is_file()
-                    && let Ok(rel) = path.strip_prefix(&self.root)
-                {
-                    let key = normalize_rel_path(&rel.to_string_lossy());
-                    self.loose_index.insert(key, path);
-                }
+        const MAX_DIRS: usize = 16_384;
+        if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
+            return Ok(());
+        }
+        let canon = match fs::canonicalize(dir) {
+            Ok(c) => c,
+            Err(e) if propagate_root_err => return Err(e.into()),
+            Err(_) => return Ok(()),
+        };
+        if ancestors.contains(&canon) {
+            return Ok(());
+        }
+        *dirs_visited += 1;
+        ancestors.push(canon);
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if propagate_root_err => {
+                ancestors.pop();
+                return Err(e.into());
+            }
+            Err(_) => {
+                ancestors.pop();
+                return Ok(());
+            }
+        };
+        for entry in rd {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                let _ = self.index_loose_tree_rec(&path, depth + 1, ancestors, dirs_visited, false);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(&self.root)
+            {
+                let key = normalize_rel_path(&rel.to_string_lossy());
+                self.loose_index.insert(key, path);
             }
         }
+        ancestors.pop();
         Ok(())
     }
 
@@ -849,6 +886,32 @@ mod tests {
             replay_path: None,
         }));
         assert!(book.get("Maps/track-41_O").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vfs_index_follows_acyclic_dir_symlinks_and_stops_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("rbr_vfs_symlink_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("game");
+        let external_pack = tmp.join("external_pack");
+        fs::create_dir_all(root.join("Physics")).unwrap();
+        fs::create_dir_all(&external_pack).unwrap();
+        fs::write(external_pack.join("common.lsp"), b"(\"Car\")").unwrap();
+
+        // Legitimate acyclic directory symlink (e.g. shared car physics pack).
+        symlink(&external_pack, root.join("Physics/c_xsara")).unwrap();
+        // Adversarial cycle back to root.
+        symlink(&root, root.join("Physics/loop_back")).unwrap();
+
+        let vfs = RbrVfs::open_game_root(&root).expect("open_game_root must terminate on cycle");
+        assert!(
+            vfs.exists("Physics/c_xsara/common.lsp"),
+            "acyclic directory symlink must be indexed"
+        );
+        assert_eq!(vfs.read("Physics/c_xsara/common.lsp").unwrap(), b"(\"Car\")");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

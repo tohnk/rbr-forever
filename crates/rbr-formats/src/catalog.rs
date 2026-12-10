@@ -186,18 +186,16 @@ fn load_tracks_ini_surface_overrides(game_root: &Path) -> HashMap<u32, u32> {
     };
     let mut ini_files: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
         let p = entry.path();
-        if ft.is_file() && is_tracks_ini(&p) {
+        if p.is_file() && is_tracks_ini(&p) {
             ini_files.push(p);
-        } else if ft.is_dir()
+        } else if p.is_dir()
             && let Ok(sub_rd) = fs::read_dir(&p)
         {
             for sub in sub_rd.flatten() {
-                if sub.file_type().is_ok_and(|sft| sft.is_file()) && is_tracks_ini(&sub.path()) {
-                    ini_files.push(sub.path());
+                let sp = sub.path();
+                if sp.is_file() && is_tracks_ini(&sp) {
+                    ini_files.push(sp);
                 }
             }
         }
@@ -260,7 +258,7 @@ fn scan_classic_stages(
                     let surface_hint = resolve_classic_surface_hint(
                         &folder_name,
                         &stem,
-                        &surface_overrides,
+                        surface_overrides,
                     );
                     out.push(CatalogStage {
                         display_name: display,
@@ -290,7 +288,7 @@ fn scan_classic_stages(
                 let length_km = stage_length_from_dls(&stem);
                 let display = vanilla_track_display_name(&fname);
                 let surface_hint =
-                    resolve_classic_surface_hint(&fname, &stem, &surface_overrides);
+                    resolve_classic_surface_hint(&fname, &stem, surface_overrides);
                 out.push(CatalogStage {
                     display_name: display,
                     spec: rel,

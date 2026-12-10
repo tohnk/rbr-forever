@@ -376,56 +376,85 @@ fn collect_car_fix_files(
     ini_files: &mut BTreeMap<String, PathBuf>,
     dds_files: &mut BTreeMap<String, PathBuf>,
 ) {
-    collect_car_fix_files_depth(root, dir, 0, ini_files, dds_files);
+    let mut ancestors = Vec::new();
+    let mut dirs_visited = 0usize;
+    collect_car_fix_files_depth(
+        root,
+        dir,
+        0,
+        &mut ancestors,
+        &mut dirs_visited,
+        ini_files,
+        dds_files,
+    );
 }
 
 fn collect_car_fix_files_depth(
     root: &Path,
     dir: &Path,
     depth: usize,
+    ancestors: &mut Vec<PathBuf>,
+    dirs_visited: &mut usize,
     ini_files: &mut BTreeMap<String, PathBuf>,
     dds_files: &mut BTreeMap<String, PathBuf>,
 ) {
     const MAX_DEPTH: usize = 16;
-    if depth > MAX_DEPTH {
+    const MAX_DIRS: usize = 4_096;
+    if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
         return;
     }
-    let Ok(rd) = fs::read_dir(dir) else {
+    let Ok(canon) = fs::canonicalize(dir) else {
         return;
     };
-    for ent in rd.flatten() {
-        let Ok(ft) = ent.file_type() else {
-            continue;
-        };
-        let path = ent.path();
-        if ft.is_dir() {
-            collect_car_fix_files_depth(root, &path, depth + 1, ini_files, dds_files);
-            continue;
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase);
-        let fname = ent.file_name().to_string_lossy().to_ascii_lowercase();
-        match ext.as_deref() {
-            Some("ini") => {
-                // Retail `0x102cae1b`: exact `.ini` extension only (ignores extensionless
-                // `Opel_Ascona_400/Opel_Ascona_400` and `.txt` markers).
-                ini_files.insert(fname, path);
+    if ancestors.contains(&canon) {
+        return;
+    }
+    *dirs_visited += 1;
+    ancestors.push(canon);
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                collect_car_fix_files_depth(
+                    root,
+                    &path,
+                    depth + 1,
+                    ancestors,
+                    dirs_visited,
+                    ini_files,
+                    dds_files,
+                );
+                continue;
             }
-            Some("dds") => {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    let rel_key = normalize_rel_path(&rel.to_string_lossy()).to_ascii_lowercase();
-                    dds_files.insert(rel_key, path.clone());
+            if !meta.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase);
+            let fname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            match ext.as_deref() {
+                Some("ini") => {
+                    // Retail `0x102cae1b`: exact `.ini` extension only (ignores extensionless
+                    // `Opel_Ascona_400/Opel_Ascona_400` and `.txt` markers).
+                    ini_files.insert(fname, path);
                 }
-                dds_files.entry(fname).or_insert(path);
+                Some("dds") => {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        let rel_key = normalize_rel_path(&rel.to_string_lossy()).to_ascii_lowercase();
+                        dds_files.insert(rel_key, path.clone());
+                    }
+                    dds_files.entry(fname).or_insert(path);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
+    ancestors.pop();
 }
 
 // ---------------------------------------------------------------------------
