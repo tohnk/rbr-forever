@@ -181,6 +181,7 @@ impl FfbTestSequence {
         let di_mag = compute_constant_force_magnitude(norm);
         if self.elapsed_s >= Self::TOTAL_DURATION_S {
             self.stop();
+            return None;
         }
         Some((norm, di_mag))
     }
@@ -386,15 +387,21 @@ impl ConstantForceController {
     /// `rate_hz` (`0` = synchronous / no thread, `1..=1000 Hz` = async worker) if one is present.
     #[must_use]
     pub fn probe_native(rate_hz: u32) -> Self {
-        Self::probe_native_with_hwnd(rate_hz, None)
+        Self::probe_native_with_hwnd_and_name(rate_hz, None, None)
     }
 
     /// Probes the host OS using an explicit native window handle (`HWND` on Windows) so
     /// DirectInput8 `DISCL_EXCLUSIVE` attaches to the viewer's own window instead of
-    /// `GetDesktopWindow()` (`RBR!0x004ccadb..0x004ccaec`).
+    /// `GetDesktopWindow()` (`RBR!0x004ccadb..0x004ccaec`), preferring a constant-force device
+    /// matching `preferred_name` when multiple FF-capable devices are present (e.g. Linux evdev
+    /// wheel + controller).
     #[must_use]
-    pub fn probe_native_with_hwnd(rate_hz: u32, hwnd: Option<isize>) -> Self {
-        match probe_os_backend(hwnd) {
+    pub fn probe_native_with_hwnd_and_name(
+        rate_hz: u32,
+        hwnd: Option<isize>,
+        preferred_name: Option<&str>,
+    ) -> Self {
+        match probe_os_backend(hwnd, preferred_name) {
             Some(backend) => Self::with_backend(backend, rate_hz),
             None => Self::disconnected(),
         }
@@ -537,6 +544,9 @@ impl ConstantForceController {
     pub fn stop(&self) {
         self.shared.target_mag.store(0, Ordering::Relaxed);
         self.shared.active.store(false, Ordering::Release);
+        // Wake async worker immediately so low-Hz `[NGP] ffbRate` stops torque without waiting
+        // out the full sleep period (`AX5-4`).
+        self.shared.wake_cv.notify_all();
         if self.is_synchronous_delivery()
             && let Some(backend) = &self.backend
             && let Ok(mut drv) = backend.lock()
@@ -591,24 +601,37 @@ impl Drop for ConstantForceController {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_os_backend(_hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
+fn probe_os_backend(
+    _hwnd: Option<isize>,
+    _preferred_name: Option<&str>,
+) -> Option<Box<dyn ConstantForceBackend>> {
     macos::MacOsForceFeedbackBackend::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
 #[cfg(target_os = "linux")]
-fn probe_os_backend(_hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
-    linux::LinuxEvdevConstantForce::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
+fn probe_os_backend(
+    _hwnd: Option<isize>,
+    preferred_name: Option<&str>,
+) -> Option<Box<dyn ConstantForceBackend>> {
+    linux::LinuxEvdevConstantForce::probe(preferred_name)
+        .map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
 #[cfg(target_os = "windows")]
-fn probe_os_backend(hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
+fn probe_os_backend(
+    hwnd: Option<isize>,
+    _preferred_name: Option<&str>,
+) -> Option<Box<dyn ConstantForceBackend>> {
     let hwnd = hwnd.filter(|&h| h != 0)?;
     windows::WindowsDirectInputBackend::probe(hwnd)
         .map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn probe_os_backend(_hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
+fn probe_os_backend(
+    _hwnd: Option<isize>,
+    _preferred_name: Option<&str>,
+) -> Option<Box<dyn ConstantForceBackend>> {
     None
 }
 
@@ -1726,7 +1749,12 @@ mod linux {
     const EVIOCSFF: c_ulong =
         0x4000_4580 | ((std::mem::size_of::<FfEffectConstant>() as c_ulong) << 16);
     const EVIOCRMFF: c_ulong = 0x4004_4581; // _IOW('E', 0x81, int)
+    const EVIOCGNAME_256: c_ulong = 0x8100_4506; // _IOC(_IOC_READ, 'E', 0x06, 256)
     const EVIOCGBIT_FF_16: c_ulong = 0x8010_4535; // _IOC(_IOC_READ, 'E', 0x20 + EV_FF, 16)
+    const FF_GAIN: u16 = 0x60;
+    const EINTR_ERRNO: i32 = 4;
+    const EAGAIN_ERRNO: i32 = 11;
+    const EBUSY_ERRNO: i32 = 16;
 
     #[repr(C)]
     struct InputEvent {
@@ -1741,6 +1769,38 @@ mod linux {
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     }
 
+    fn read_evdev_name(fd: c_int, fallback: &str) -> String {
+        let mut buf = [0u8; 256];
+        // SAFETY: `EVIOCGNAME_256` writes at most 256 bytes into `buf`.
+        let rc = unsafe { ioctl(fd, EVIOCGNAME_256, buf.as_mut_ptr().cast::<c_void>()) };
+        if rc > 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        format!("Linux evdev {fallback}")
+    }
+
+    fn write_ff_event(file: &mut File, code: u16, value: i32) -> bool {
+        let ev = InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            kind: EV_FF,
+            code,
+            value,
+        };
+        // SAFETY: `InputEvent` is a POD C struct matching `struct input_event`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&ev as *const InputEvent).cast::<u8>(),
+                std::mem::size_of::<InputEvent>(),
+            )
+        };
+        file.write_all(bytes).is_ok()
+    }
+
     pub(super) struct LinuxEvdevConstantForce {
         name: String,
         file: File,
@@ -1749,17 +1809,33 @@ mod linux {
     }
 
     impl LinuxEvdevConstantForce {
-        pub(super) fn probe() -> Option<Self> {
+        pub(super) fn probe(preferred_name: Option<&str>) -> Option<Self> {
             let entries = std::fs::read_dir("/dev/input").ok()?;
+            let mut paths: Vec<(u32, String, std::path::PathBuf)> = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if !fname.starts_with("event") {
+                let Some(num_str) = fname.strip_prefix("event") else {
                     continue;
+                };
+                if let Ok(num) = num_str.parse::<u32>() {
+                    paths.push((num, fname.to_string(), path));
                 }
-                let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            }
+            paths.sort_by_key(|(num, _, _)| *num);
+
+            let pref_low = preferred_name
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            // Collect all `FF_CONSTANT`-capable candidates (`O_WRONLY` so we never allocate an
+            // unread kernel input event ring buffer, `AX5-4`), prioritizing any device matching
+            // `preferred_name`.
+            let mut candidates: Vec<(u8, String, File, bool)> = Vec::new();
+            for (_, fname, path) in paths {
+                let Ok(file) = OpenOptions::new().write(true).open(&path) else {
                     continue;
                 };
                 let mut ff_bits = [0u8; 16];
@@ -1778,13 +1854,39 @@ mod linux {
                 if (ff_bits[bit / 8] & (1u8 << (bit % 8))) == 0 {
                     continue;
                 }
+                let gain_bit = usize::from(FF_GAIN);
+                let supports_gain =
+                    gain_bit / 8 < ff_bits.len() && (ff_bits[gain_bit / 8] & (1u8 << (gain_bit % 8))) != 0;
+                let dev_name = read_evdev_name(file.as_raw_fd(), &fname);
+                let name_low = dev_name.to_ascii_lowercase();
+                let rank = if pref_low
+                    .as_deref()
+                    .is_some_and(|p| name_low == p || name_low.contains(p) || p.contains(&name_low))
+                {
+                    0u8
+                } else {
+                    1u8
+                };
+                candidates.push((rank, dev_name, file, supports_gain));
+            }
+            candidates.sort_by_key(|(rank, _, _, _)| *rank);
+
+            for (_, dev_name, mut file, supports_gain) in candidates {
                 let mut eff = make_constant_effect(-1, 0);
                 // SAFETY: `EVIOCSFF` reads and updates `eff.id` in place (`sizeof == 48`).
-                if unsafe { ioctl(file.as_raw_fd(), EVIOCSFF, (&mut eff as *mut FfEffectConstant).cast::<c_void>()) }
-                    >= 0
+                if unsafe {
+                    ioctl(
+                        file.as_raw_fd(),
+                        EVIOCSFF,
+                        (&mut eff as *mut FfEffectConstant).cast::<c_void>(),
+                    )
+                } >= 0
                 {
+                    if supports_gain {
+                        let _ = write_ff_event(&mut file, FF_GAIN, 0xffff);
+                    }
                     return Some(Self {
-                        name: format!("Linux evdev {fname}"),
+                        name: dev_name,
                         file,
                         effect_id: eff.id,
                         playing: false,
@@ -1795,20 +1897,7 @@ mod linux {
         }
 
         fn send_play(&mut self, value: i32) -> bool {
-            let ev = InputEvent {
-                tv_sec: 0,
-                tv_usec: 0,
-                kind: EV_FF,
-                code: self.effect_id as u16,
-                value,
-            };
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&ev as *const InputEvent).cast::<u8>(),
-                    std::mem::size_of::<InputEvent>(),
-                )
-            };
-            self.file.write_all(bytes).is_ok()
+            write_ff_event(&mut self.file, self.effect_id as u16, value)
         }
     }
 
@@ -1819,20 +1908,36 @@ mod linux {
 
         fn set_constant_force(&mut self, di_magnitude: i32) -> bool {
             let mut eff = make_constant_effect(self.effect_id, compute_linux_ff_level(di_magnitude));
-            // SAFETY: Valid open evdev fd and 48-byte `ff_effect` struct.
-            if unsafe {
-                ioctl(
-                    self.file.as_raw_fd(),
-                    EVIOCSFF,
-                    (&mut eff as *mut FfEffectConstant).cast::<c_void>(),
-                )
-            } < 0
-            {
+            // Retry transient `EINTR`/`EAGAIN`/`EBUSY` instead of permanently killing the wheel
+            // FFB worker thread (`AX5-4`).
+            let mut uploaded = false;
+            for _ in 0..3 {
+                // SAFETY: Valid open evdev fd and 48-byte `ff_effect` struct.
+                let rc = unsafe {
+                    ioctl(
+                        self.file.as_raw_fd(),
+                        EVIOCSFF,
+                        (&mut eff as *mut FfEffectConstant).cast::<c_void>(),
+                    )
+                };
+                if rc >= 0 {
+                    uploaded = true;
+                    break;
+                }
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if matches!(errno, Some(EINTR_ERRNO | EAGAIN_ERRNO | EBUSY_ERRNO)) {
+                    continue;
+                }
                 return false;
+            }
+            if !uploaded {
+                // Transient busy across retries: keep worker alive and try again next tick.
+                return true;
             }
             if !self.playing {
                 if !self.send_play(1) {
-                    return false;
+                    let errno = std::io::Error::last_os_error().raw_os_error();
+                    return matches!(errno, Some(EINTR_ERRNO | EAGAIN_ERRNO | EBUSY_ERRNO));
                 }
                 self.playing = true;
             }
@@ -1847,29 +1952,25 @@ mod linux {
         }
 
         fn set_autocenter(&mut self, enabled: bool) {
-            let ev = InputEvent {
-                tv_sec: 0,
-                tv_usec: 0,
-                kind: EV_FF,
-                code: FF_AUTOCENTER,
-                value: if enabled { 0xffff } else { 0 },
-            };
-            // SAFETY: `InputEvent` is a POD C struct matching `struct input_event`.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&ev as *const InputEvent).cast::<u8>(),
-                    std::mem::size_of::<InputEvent>(),
-                )
-            };
-            let _ = self.file.write_all(bytes);
+            let _ = write_ff_event(
+                &mut self.file,
+                FF_AUTOCENTER,
+                if enabled { 0xffff } else { 0 },
+            );
         }
     }
 
     impl Drop for LinuxEvdevConstantForce {
         fn drop(&mut self) {
             self.stop();
-            // SAFETY: Removes uploaded effect ID on drop.
-            let _ = unsafe { ioctl(self.file.as_raw_fd(), EVIOCRMFF, c_int::from(self.effect_id)) };
+            // SAFETY: Removes uploaded effect ID on drop (`c_ulong` matches variadic ioctl ABI).
+            let _ = unsafe {
+                ioctl(
+                    self.file.as_raw_fd(),
+                    EVIOCRMFF,
+                    c_int::from(self.effect_id) as isize as c_ulong,
+                )
+            };
         }
     }
 }

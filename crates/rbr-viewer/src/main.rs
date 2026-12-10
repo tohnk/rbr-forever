@@ -1487,8 +1487,8 @@ fn load_stage_dls_audio_and_tv(
     DlsAcousticReflections,
     Vec<DlsSphere>,
 ) {
-    let dls = fs::read(stage_base.with_extension("dls"))
-        .ok()
+    let dls = rbr_formats::vfs::resolve_with_ext_ci(stage_base, "dls")
+        .and_then(|p| fs::read(p).ok())
         .and_then(|b| DlsFile::parse(&b).ok());
     let tv_cam = TracksideTvCameraController::from_dls_or_driveline(dls.as_ref(), driveline);
     let (reflections, siren_spheres) = match dls {
@@ -1500,26 +1500,13 @@ fn load_stage_dls_audio_and_tv(
 
 /// Reads a game asset file either loosely on disk or inside an `.rbz` archive (case-insensitive).
 fn read_game_asset_or_rbz(game_root: &Path, rel_path: &str, rbz_name: &str) -> Option<Vec<u8>> {
-    let direct = game_root.join(rel_path);
-    if let Ok(bytes) = fs::read(&direct) {
+    if let Some(found) = rbr_formats::vfs::resolve_path_ci(game_root, rel_path)
+        && let Ok(bytes) = fs::read(&found)
+    {
         return Some(bytes);
     }
-    // Case-insensitive loose lookup in the parent directory for macOS/Linux.
-    if let (Some(parent), Some(fname)) = (direct.parent(), direct.file_name().and_then(|s| s.to_str()))
-        && let Ok(entries) = fs::read_dir(parent)
-    {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(fname))
-                && let Ok(bytes) = fs::read(entry.path())
-            {
-                return Some(bytes);
-            }
-        }
-    }
-    let rbz_path = game_root.join(rbz_name);
+    let rbz_path = rbr_formats::vfs::resolve_path_ci(game_root, rbz_name)
+        .unwrap_or_else(|| game_root.join(rbz_name));
     if rbz_path.is_file()
         && let Ok(bytes) = read_rbz_entry(&rbz_path, rel_path)
     {
@@ -1602,8 +1589,8 @@ fn load_stage_bundle4_resources(
         SkidmarkTable::from_particle_system_ini(ini, &meta)
     });
 
-    let dls = fs::read(stage_base.with_extension("dls"))
-        .ok()
+    let dls = rbr_formats::vfs::resolve_with_ext_ci(stage_base, "dls")
+        .and_then(|p| fs::read(p).ok())
         .and_then(|b| DlsFile::parse(&b).ok());
     let mut dls_start_anim_node_ids = Vec::new();
     let mut dls_end_anim_node_ids = Vec::new();
@@ -2273,6 +2260,12 @@ fn normalize_car_spec(game_root: &Path, raw_car: &str) -> String {
         return trimmed;
     }
     if trimmed.to_ascii_lowercase().ends_with(".sgc") {
+        if let Some(found) = rbr_formats::vfs::resolve_path_ci(game_root, &trimmed)
+            && found.is_file()
+            && let Ok(rel) = found.strip_prefix(game_root)
+        {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
         return trimmed;
     }
     let cat = GameCatalog::scan(game_root);
@@ -2354,7 +2347,8 @@ fn parse_slot_index(label: &str) -> Option<usize> {
 }
 
 fn resolve_car_slot_from_cars_ini(game_root: &Path, car_sgc: &str) -> Option<usize> {
-    let raw = fs::read(game_root.join("Cars/Cars.ini")).ok()?;
+    let cars_ini = rbr_formats::vfs::resolve_path_ci(game_root, "Cars/Cars.ini")?;
+    let raw = fs::read(cars_ini).ok()?;
     let slots = parse_cars_ini(&IniDoc::parse_bytes(&raw));
     let needle = car_sgc.replace('\\', "/").to_ascii_lowercase();
     for s in slots {
@@ -2857,7 +2851,8 @@ fn resolve_rpl_stage_start_pose(stage_base: &Path) -> (Vec3, Vec3) {
         return (render_to_phys(pos_render), render_to_phys(fwd_render));
     }
 
-    if let Ok(lbs_bytes) = fs::read(stage_base.with_extension("lbs"))
+    if let Some(lbs_path) = rbr_formats::vfs::resolve_with_ext_ci(stage_base, "lbs")
+        && let Ok(lbs_bytes) = fs::read(lbs_path)
         && let Ok(lbs) = LbsFile::parse(&lbs_bytes)
         && let Some(sl) = lbs.start_location
     {
@@ -2874,8 +2869,8 @@ fn resolve_rpl_stage_start_pose(stage_base: &Path) -> (Vec3, Vec3) {
     let dl = DrivelineTrack::load_for_stage(stage_base);
     let samples = dl.samples();
     if !samples.is_empty() {
-        let target_dist = fs::read(stage_base.with_extension("dls"))
-            .ok()
+        let target_dist = rbr_formats::vfs::resolve_with_ext_ci(stage_base, "dls")
+            .and_then(|p| fs::read(p).ok())
             .and_then(|b| DlsFile::parse(&b).ok())
             .and_then(|dls| dls.stage_markers().map(|m| m.start_m));
         let chosen = if let Some(d) = target_dist {
@@ -2903,7 +2898,9 @@ fn resolve_rpl_stage_start_pose(stage_base: &Path) -> (Vec3, Vec3) {
 fn resolve_car_sgc_for_slot(game_root: &Path, cat: &GameCatalog, car_slot: u32) -> String {
     // 1. Consult authoritative `Cars/Cars.ini` (`[Car00]..[Car07]`) first, preserving on-disk
     //    casing from `cat.cars` when present.
-    if let Ok(raw) = fs::read(game_root.join("Cars/Cars.ini")) {
+    if let Some(cars_ini) = rbr_formats::vfs::resolve_path_ci(game_root, "Cars/Cars.ini")
+        && let Ok(raw) = fs::read(cars_ini)
+    {
         let slots = parse_cars_ini(&IniDoc::parse_bytes(&raw));
         if let Some(entry) = slots.into_iter().find(|s| s.slot == car_slot) {
             let normalized = entry.model_file.replace('\\', "/");
@@ -2964,7 +2961,8 @@ fn load_rpl_file_or_rbz(
         let bytes = fs::read(replay_path)?;
         return Ok(RplReplayFile::parse(&bytes)?);
     }
-    let ghosts_rbz = game_root.join("ghosts.rbz");
+    let ghosts_rbz = rbr_formats::vfs::resolve_path_ci(game_root, "ghosts.rbz")
+        .unwrap_or_else(|| game_root.join("ghosts.rbz"));
     if ghosts_rbz.is_file() {
         let entry = replay_path.to_string_lossy().replace('\\', "/");
         if let Ok(bytes) = read_rbz_entry(&ghosts_rbz, &entry) {
@@ -3406,20 +3404,27 @@ fn resolve_replay_audio_identity(
     let car_path = if !header_car_path.to_ascii_lowercase().ends_with(".sgc") {
         let cat = GameCatalog::scan(game_root);
         let slot_sgc = replay_car_slot.and_then(|slot_idx| {
-            let raw = fs::read(game_root.join("Cars/Cars.ini")).ok()?;
+            let cars_ini = rbr_formats::vfs::resolve_path_ci(game_root, "Cars/Cars.ini")?;
+            let raw = fs::read(cars_ini).ok()?;
             let slots = parse_cars_ini(&IniDoc::parse_bytes(&raw));
             slots
                 .into_iter()
                 .find(|s| s.slot as usize == slot_idx)
-                .map(|s| s.model_file.replace('\\', "/"))
+                .map(|s| {
+                    let norm = s.model_file.replace('\\', "/");
+                    cat.cars
+                        .iter()
+                        .find(|c| c.sgc_rel_path.eq_ignore_ascii_case(&norm))
+                        .map_or_else(|| normalize_car_spec(game_root, &norm), |c| c.sgc_rel_path.clone())
+                })
         });
         slot_sgc.unwrap_or_else(|| {
             cat.cars
                 .first()
-                .map_or_else(|| "Cars/XSARA/XSARA.sgc".to_string(), |c| c.sgc_rel_path.clone())
+                .map_or_else(|| "Cars/XSARA/xsara.sgc".to_string(), |c| c.sgc_rel_path.clone())
         })
     } else {
-        header_car_path.to_string()
+        normalize_car_spec(game_root, header_car_path)
     };
     if replay_car_slot.is_none() {
         replay_car_slot = resolve_car_slot_from_cars_ini(game_root, &car_path);
@@ -8087,7 +8092,10 @@ fn desired_backdrop_for_menu(
         let is_snow = stage_surf.eq_ignore_ascii_case("snow")
             || camp.title.to_ascii_lowercase().contains("arctic")
             || camp.title.to_ascii_lowercase().contains("snow");
-        let stage_stem = if is_snow && game_root.join("Maps/track-69_S.lbs").is_file() {
+        let stage_stem = if is_snow
+            && rbr_formats::vfs::resolve_path_ci(game_root, "Maps/track-69_S.lbs")
+                .is_some_and(|p| p.is_file())
+        {
             "Maps/track-69_S"
         } else {
             "Maps/track-69_M"
@@ -8123,9 +8131,13 @@ fn desired_backdrop_for_menu(
         // Retail Trophy Room 3D showcase (`RBR!0x005b4e60`, `0x005b4260`): use `Maps/track-5`
         // when present on disk, otherwise reuse retail Podium `Maps/track-68_M` + `prize.arp`
         // switching camera showcase angle per selected trophy wall (`0..8`).
-        let stage_stem = if game_root.join("Maps/track-5_M.lbs").is_file() {
+        let stage_stem = if rbr_formats::vfs::resolve_path_ci(game_root, "Maps/track-5_M.lbs")
+            .is_some_and(|p| p.is_file())
+        {
             "Maps/track-5_M"
-        } else if game_root.join("Maps/track-5.lbs").is_file() {
+        } else if rbr_formats::vfs::resolve_path_ci(game_root, "Maps/track-5.lbs")
+            .is_some_and(|p| p.is_file())
+        {
             "Maps/track-5"
         } else {
             "Maps/track-68_M"
@@ -8178,7 +8190,9 @@ fn desired_backdrop_for_menu(
         menu.setup_surface.as_str()
     } else {
         menu.current_stage()
-            .map_or(menu.setup_surface.as_str(), |s| s.surface_hint.as_str())
+            .map_or(menu.setup_surface.as_str(), |s| {
+                menu.catalog.stage_surface_hint(s, menu.fidelity_mode)
+            })
     };
     let frontend_event = match menu.active_tab {
         MenuTab::SingleStage => "main_menu",
@@ -8210,7 +8224,8 @@ fn load_backdrop_scene_sync(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(RenderError::Cancelled);
     }
-    let lbs_path = game_root.join(format!("{}.lbs", key.stage_stem));
+    let lbs_path = rbr_formats::vfs::resolve_path_ci(game_root, &format!("{}.lbs", key.stage_stem))
+        .unwrap_or_else(|| game_root.join(format!("{}.lbs", key.stage_stem)));
     if !lbs_path.is_file() {
         return Err(RenderError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -8224,7 +8239,7 @@ fn load_backdrop_scene_sync(
         return Err(RenderError::Cancelled);
     }
     if let Some(car_sgc) = key.car_sgc.as_deref()
-        && game_root.join(car_sgc).is_file()
+        && rbr_formats::vfs::resolve_path_ci(game_root, car_sgc).is_some_and(|p| p.is_file())
     {
         let mut copts = CarLoadOptions::new(car_sgc);
         copts.dynamic_car = true;
@@ -8243,11 +8258,11 @@ fn load_backdrop_scene_sync(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(RenderError::Cancelled);
     }
-    let arp = fs::read(game_root.join(&key.arp_rel_path))
-        .ok()
+    let arp = rbr_formats::vfs::resolve_path_ci(game_root, &key.arp_rel_path)
+        .and_then(|p| fs::read(p).ok())
         .and_then(|b| ArpFile::parse(&b).ok());
-    let dls = fs::read(game_root.join(format!("{}.dls", key.stage_stem)))
-        .ok()
+    let dls = rbr_formats::vfs::resolve_path_ci(game_root, &format!("{}.dls", key.stage_stem))
+        .and_then(|p| fs::read(p).ok())
         .and_then(|b| DlsFile::parse(&b).ok());
     let col_floor_z = arp
         .as_ref()
@@ -9146,11 +9161,11 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         2 => rbr_physics::DamageDifficulty::Reduced,
         _ => rbr_physics::DamageDifficulty::Realistic,
     };
-    rig.sim.state.damage.damage_difficulty = rbr_gameplay::stage_damage_difficulty_for_mode(
+    rig.sim.set_damage_difficulty(rbr_gameplay::stage_damage_difficulty_for_mode(
         retail_mode,
         rbr_physics::DamageDifficulty::Realistic,
         season_diff,
-    ) as u8;
+    ));
     // Forward generated Season weather row, temperature & precipitation ramp (`RBR!0x005cea80`, `STAGE-B-S4-7`).
     rig.weather_daemon.set_fidelity_mode(menu.fidelity_mode);
     if menu.active_run_mode == ActiveRunMode::RallyCampaign
@@ -9885,6 +9900,10 @@ impl ViewerApp {
             self.reset_turntable_drag();
             self.reset_replay_scrub_drag();
             self.menu.cancel_active_capture();
+            if self.ffb_test.is_active() {
+                self.ffb_test.stop();
+            }
+            self.menu.ffb_test_stage_label = None;
             if let Some(ed) = self.pacenote_editor.as_mut() {
                 ed.hovered = None;
                 ed.wheel_accum = 0.0;
@@ -11216,8 +11235,8 @@ impl ViewerApp {
     fn reset_school_tracker_if_active(&mut self) {
         let dls_opt = self.rig.as_ref().and_then(|rig| {
             let stage_base = resolve_stage_base(&self.cli.game_root, &rig.stage_spec);
-            fs::read(stage_base.with_extension("dls"))
-                .ok()
+            rbr_formats::vfs::resolve_with_ext_ci(&stage_base, "dls")
+                .and_then(|p| fs::read(p).ok())
                 .and_then(|b| DlsFile::parse(&b).ok())
         });
         self.school_tracker = match self.menu.active_run_mode {
@@ -12702,15 +12721,15 @@ impl ViewerApp {
             .iter()
             .find(|s| s.spec.eq_ignore_ascii_case(stage_spec))
         {
+            let surf_up = self
+                .menu
+                .catalog
+                .stage_surface_hint(st, self.menu.fidelity_mode)
+                .to_ascii_uppercase();
             let cond = if st.length_km > 0.05 {
-                format!(
-                    "{}  |  {}  |  {:.1} KM",
-                    st.surface_hint.to_ascii_uppercase(),
-                    cond_up,
-                    st.length_km
-                )
+                format!("{}  |  {}  |  {:.1} KM", surf_up, cond_up, st.length_km)
             } else {
-                format!("{}  |  {}", st.surface_hint.to_ascii_uppercase(), cond_up)
+                format!("{}  |  {}", surf_up, cond_up)
             };
             (st.display_name.to_ascii_uppercase(), cond)
         } else {
@@ -12998,8 +13017,16 @@ impl ViewerApp {
     }
 
     fn commit_loaded_payload(&mut self, payload: AsyncLoadPayload) {
-        // Release frontend audio stream before opening the stage/replay AudioEngine stream.
+        // Release ALL previous audio streams (frontend, live drive, replay) BEFORE opening the
+        // new stage/replay `AudioEngine` stream so exclusive / single-stream ALSA devices never
+        // fail with "device busy" (`AX6-4`).
         self.menu_audio = None;
+        if let Some(prev) = self.rig.as_mut() {
+            prev.audio = None;
+        }
+        if let Some(prev) = self.replay_rig.as_mut() {
+            prev.audio = None;
+        }
         self.pause_menu_open = false;
         self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
@@ -13020,6 +13047,7 @@ impl ViewerApp {
                     if let Some(r) = new_rig.as_mut() {
                         r.launched_setup_name = self.menu.setup_slot_label();
                         r.run_attempt_token = committed_token;
+                        apply_gear_settings_to_rig(r, self.menu.gear_settings);
                         configure_rig_rules_for_menu(r, &self.menu);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
                         r.session
@@ -13035,6 +13063,7 @@ impl ViewerApp {
                 } else {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
+                        apply_gear_settings_to_rig(r, self.menu.gear_settings);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
                         r.session
                             .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
@@ -13621,7 +13650,6 @@ impl ViewerApp {
                         rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
                         apply_gear_settings_to_rig(rig, self.menu.gear_settings);
-                        configure_rig_rules_for_menu(rig, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.session
                             .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
@@ -13662,6 +13690,10 @@ impl ViewerApp {
                         if let Some(wear) = initial_wear {
                             rig.sim.set_stage_start_wear(wear);
                         }
+                        // Stamp mode damage_difficulty & Season weather AFTER `set_stage_start_damage`
+                        // so Campaign damage carry-over does not overwrite `Safe`/`Reduced` back to
+                        // `Realistic` (`BN-1`).
+                        configure_rig_rules_for_menu(rig, &self.menu);
                         if let Some(grec) = ghost_recording {
                             let (gcar, gtyre) = resolve_ghost_car_and_tyre(
                                 &self.cli.game_root,
@@ -13731,10 +13763,16 @@ impl ViewerApp {
                     Some(&self.vfs_cache),
                     &mut |_, _| {},
                     None,
-                )
-                .map(|(s, p)| (s, p.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate))))
-                {
-                    Ok((new_scene, mut new_rrig)) => {
+                ) {
+                    Ok((new_scene, prepared_rrig)) => {
+                        if let Some(prev) = self.rig.as_mut() {
+                            prev.audio = None;
+                        }
+                        if let Some(prev) = self.replay_rig.as_mut() {
+                            prev.audio = None;
+                        }
+                        let mut new_rrig = prepared_rrig
+                            .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
                         new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
                             &new_rrig,
@@ -13843,10 +13881,16 @@ impl ViewerApp {
                     Some(&self.vfs_cache),
                     &mut |_, _| {},
                     None,
-                )
-                .map(|(s, p)| (s, p.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate))))
-                {
-                    Ok((new_scene, mut new_rrig)) => {
+                ) {
+                    Ok((new_scene, prepared_rrig)) => {
+                        if let Some(prev) = self.rig.as_mut() {
+                            prev.audio = None;
+                        }
+                        if let Some(prev) = self.replay_rig.as_mut() {
+                            prev.audio = None;
+                        }
+                        let mut new_rrig = prepared_rrig
+                            .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
                         if force_bonnet_demo {
                             new_rrig.cam_mode = DriveCameraMode::Bonnet;
                         }
@@ -14145,16 +14189,17 @@ impl ViewerApp {
                                 Some(&self.vfs_cache),
                                 &mut |_, _| {},
                                 None,
-                            )
-                            .map(|(s, p)| {
-                                (
-                                    s,
-                                    p.map_audio(|spec| {
+                            ) {
+                                Ok((new_scene, prepared_rrig)) => {
+                                    if let Some(prev) = self.rig.as_mut() {
+                                        prev.audio = None;
+                                    }
+                                    if let Some(prev) = self.replay_rig.as_mut() {
+                                        prev.audio = None;
+                                    }
+                                    let mut new_rrig = prepared_rrig.map_audio(|spec| {
                                         spec.map(DeferredStageAudioSpec::instantiate)
-                                    }),
-                                )
-                            }) {
-                                Ok((new_scene, mut new_rrig)) => {
+                                    });
                                     new_rrig.virtual_mirror_enabled =
                                         self.menu.hud_config.show_virtual_mirror;
                                     let initial_title = format_replay_window_title(
@@ -14680,14 +14725,17 @@ impl ViewerApp {
                         self.ffb_test.step(dt, steer_norm, &self.menu.ffb_settings)
                     {
                         self.input_mgr.update_ffb(norm, di_mag, 0.0);
-                        self.menu.ffb_test_stage_label =
-                            Some(self.ffb_test.stage().label().to_string());
+                        self.menu.ffb_test_stage_label = self
+                            .ffb_test
+                            .is_active()
+                            .then(|| self.ffb_test.stage().label().to_string());
                     } else {
                         self.input_mgr.stop_ffb();
                         self.menu.ffb_test_stage_label = None;
                     }
                 } else {
                     self.input_mgr.stop_ffb();
+                    self.menu.ffb_test_stage_label = None;
                 }
                 let cmd = self.menu.update_sim_rig_monitor(snap);
                 if !matches!(cmd, MenuCommand::None) {
@@ -14749,6 +14797,7 @@ impl ViewerApp {
                 renderer.set_hud(None);
                 renderer.set_menu(Some(self.menu.to_overlay_state()));
             }
+            self.sync_display_plugins_to_renderer(0.0);
             return;
         }
         self.clear_turntable_preview();
@@ -14830,6 +14879,7 @@ impl ViewerApp {
                 }
             }
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_display_plugins_to_renderer(0.0);
             return;
         }
 
@@ -14913,6 +14963,7 @@ impl ViewerApp {
                 self.camera_editor = None;
             }
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_display_plugins_to_renderer(0.0);
             return;
         }
 
@@ -14986,6 +15037,7 @@ impl ViewerApp {
             // Enforce canonical `showExterior` & active custom recce camera (`CamBird`/`CamHeli`)
             // in `[O]` Pacenote Editor modal too (`D1-6`).
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_display_plugins_to_renderer(0.0);
             return;
         }
 
@@ -15566,6 +15618,7 @@ impl ViewerApp {
                 }
             }
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_display_plugins_to_renderer(dt);
             return;
         }
 
@@ -17208,19 +17261,17 @@ impl ViewerApp {
     }
 
     fn load_triples_car_cam_horizon(&self, car_folder: &str, cam_id: u32) -> Option<f32> {
-        let candidates = [
-            self.triples_personal_ini_path(car_folder),
-            self.cli
-                .game_root
-                .join("Cars")
-                .join(car_folder)
-                .join(format!("{car_folder}_personal.ini")),
-            self.cli
-                .game_root
-                .join("Cars")
-                .join(car_folder)
-                .join(format!("{car_folder}.ini")),
-        ];
+        let mut candidates = vec![self.triples_personal_ini_path(car_folder)];
+        for rel in [
+            format!("Cars/{car_folder}/{car_folder}_personal.ini"),
+            format!("Cars/{car_folder}/{car_folder}.ini"),
+        ] {
+            if let Some(found) = rbr_formats::vfs::resolve_path_ci(&self.cli.game_root, &rel) {
+                candidates.push(found);
+            } else {
+                candidates.push(self.cli.game_root.join(&rel));
+            }
+        }
         for path in candidates {
             if let Ok(bytes) = std::fs::read(&path) {
                 let text = String::from_utf8_lossy(&bytes);
@@ -17434,9 +17485,12 @@ impl ViewerApp {
             || self.pause_menu_open
             || stage_results_open
             || self.pacenote_editor.is_some();
+        let clean_video_replay = self.replay_rig.as_ref().is_some_and(|r| r.clean_video);
         let in_race = self.rig.is_some() && !modal_blocks_gauger;
-        let gauger_is_replay =
-            self.replay_rig.is_some() && self.rig.is_none() && !modal_blocks_gauger;
+        let gauger_is_replay = self.replay_rig.is_some()
+            && self.rig.is_none()
+            && !modal_blocks_gauger
+            && !clean_video_replay;
         // VR `alwaysRenderParticlesInReplay` follows replay session state independently of
         // pause/launcher modal visibility (`VR-R2-L1`).
         let vr_is_replay = self.replay_rig.is_some() && self.rig.is_none();
@@ -18627,9 +18681,17 @@ impl ApplicationHandler for ViewerApp {
         }
         let title =
             "RBR Native Rally Simulator (Tab: Stage/Car Launcher, WASD/Pad drive, F recover, R restart, C cam)";
-        let attrs = Window::default_attributes()
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
             .with_title(title)
             .with_inner_size(PhysicalSize::new(self.width, self.height));
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "rsf-rbr", "rsf-rbr");
+            attrs = WindowAttributesExtX11::with_name(attrs, "rsf-rbr", "rsf-rbr");
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -18689,13 +18751,19 @@ impl ApplicationHandler for ViewerApp {
         } else {
             wgpu::PresentMode::AutoNoVsync
         };
+        let alpha_mode = caps
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|&m| m == wgpu::CompositeAlphaMode::Opaque)
+            .unwrap_or(caps.alpha_modes[0]);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: cfg_w,
             height: cfg_h,
             present_mode,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -18708,7 +18776,9 @@ impl ApplicationHandler for ViewerApp {
             adapter.get_info().name,
             adapter.get_info().backend
         );
-        let msaa_samples = if self.cli.msaa_samples >= 4 && adapter_supports_msaa_4x(&adapter, format)
+        let msaa_samples = if self.cli.msaa_samples >= 4
+            && adapter_supports_msaa_4x(&adapter, format)
+            && adapter_supports_msaa_4x(&adapter, wgpu::TextureFormat::Rgba8UnormSrgb)
         {
             4
         } else {
@@ -18768,6 +18838,7 @@ impl ApplicationHandler for ViewerApp {
         self.surface = Some(surface);
         self.surface_config = Some(surface_config);
         self.renderer = Some(renderer);
+        self.sync_display_plugins_to_renderer(0.0);
         self.scene.release_uploaded_buffers();
         self.last_frame = Instant::now();
     }
@@ -23965,6 +24036,25 @@ mod tests {
             "A5 valid yard stop (< 2.0 m L-inf) must immediately finish in ViewerApp::update_frame"
         );
         assert_eq!(app_a5.menu.school.lessons[a5_idx].medal, rbr_gameplay::SchoolMedal::Gold);
+        // AX3-4: Completing A5 (`idx 10`) retroactively backfills earlier lessons (`B1..B6, A1..A4`)
+        // with medal-only Gold entries (`best_time_s: None`) and persists them across reload.
+        {
+            let reloaded_after_a5 =
+                super::LauncherMenu::new(&root, tmp_saves.clone(), None, None, "dry", false, true);
+            let b3_idx_check = reloaded_after_a5
+                .school
+                .lessons
+                .iter()
+                .position(|l| l.code == "B3")
+                .unwrap();
+            assert_eq!(
+                reloaded_after_a5.school.lessons[b3_idx_check].medal,
+                rbr_gameplay::SchoolMedal::Gold,
+                "AX3-4: A5 completion must persist backfilled Gold medal for B3 across reload"
+            );
+        }
+        // Reset `school.ini` before Step 3 so B3 is tested from a fresh uncompleted profile.
+        let _ = std::fs::remove_file(tmp_saves.join("school.ini"));
 
         // 3. Production `ViewerApp::update_frame` on B3 (`track-83_M`):
         //    drive through speed window `[113.31..115.91]` and stop at `162.0 m` (`9.5 s`):
@@ -35855,5 +35945,91 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         }
         assert!(app.vr_auto_recenter.tick());
         let _ = std::fs::remove_dir_all(&f8_saves);
+    }
+
+    #[test]
+    fn pre_playtest_ax5_3_ax5_8_ax6_1_ax6_2_viewer_regressions() {
+        // AX5-3: FfbTestSequence completion tick returns None so ffb_test_stage_label never sticks
+        // on "IDLE" and locks out Esc on Controls Page 5 (step <= 0.25 s per dt clamp).
+        let mut seq = crate::ffb::FfbTestSequence::default();
+        let ffb = rbr_physics::FfbSettings::default();
+        seq.start();
+        for _ in 0..29 {
+            assert!(seq.step(0.2, 0.0, &ffb).is_some());
+        }
+        assert!(seq.step(0.15, 0.0, &ffb).is_some());
+        assert_eq!(
+            seq.step(0.1, 0.0, &ffb),
+            None,
+            "AX5-3: completion tick >= 6.0s must return None"
+        );
+        assert!(!seq.is_active());
+
+        // AX6-1: Unfocused InputManager::update_ffb_with_impact_state stops FFB instead of re-engaging.
+        let mut im = crate::input::InputManager::new(false);
+        im.set_window_focused(false);
+        im.reset_stop_ffb_call_count();
+        im.update_ffb_with_impact_state(0.9, 9_000, 10_000.0, 1230.0, [0.5, 0.5], 1.0 / 60.0);
+        assert_eq!(
+            im.stop_ffb_call_count(),
+            1,
+            "AX6-1: unfocused update_ffb_with_impact_state must immediately call stop_ffb()"
+        );
+        assert_eq!(im.constant_force_magnitude(), 0);
+
+        // AX5-8: Page 0 rows 0..=9 (e.g. Row 5 FFB TARMAC SENS, Row 9 INVERT FFB) persist controls.ini.
+        let tmp = std::env::temp_dir().join(format!("rbr_ax5_8_ax6_2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let saves = tmp.join("saves");
+        let game = tmp.join("game");
+        std::fs::create_dir_all(game.join("Cars/IMPREZA03")).unwrap();
+        std::fs::write(game.join("Cars/IMPREZA03/impreza03.sgc"), b"SGC").unwrap();
+        std::fs::write(
+            game.join("Cars/Cars.ini"),
+            "[Car05]\nFileName = \"Cars\\impreza03\\impreza03.sgc\"\n",
+        )
+        .unwrap();
+        let mut menu = crate::menu::LauncherMenu::new(
+            &game,
+            saves.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        menu.active_tab = rbr_render::MenuTab::Controls;
+        menu.controls_sub_page = crate::menu::ControlsSubPage::default();
+        menu.selected_control_row = 5;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert!(
+            saves.join("controls.ini").is_file(),
+            "AX5-8: editing Page 0 Row 5 FFB sensitivity must persist controls.ini"
+        );
+        let reloaded = crate::menu::LauncherMenu::new(
+            &game,
+            saves.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        assert!(
+            (reloaded.ffb_settings.sensitivity_tarmac_pct - menu.ffb_settings.sensitivity_tarmac_pct)
+                .abs()
+                < 1e-3,
+            "AX5-8: persisted FFB tarmac sensitivity must reload cleanly"
+        );
+
+        // AX6-2: resolve_replay_audio_identity matches Cars.ini slot path against on-disk casing.
+        let (car_sgc, slot, _) =
+            super::resolve_replay_audio_identity(&game, None, "car-slot-5", "");
+        assert_eq!(slot, Some(5));
+        assert_eq!(
+            car_sgc, "Cars/IMPREZA03/impreza03.sgc",
+            "AX6-2: slot 5 replay car must resolve to exact on-disk folder casing"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

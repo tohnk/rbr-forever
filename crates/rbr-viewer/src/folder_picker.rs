@@ -253,7 +253,7 @@ pub fn read_clipboard_text() -> Option<String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         for (bin, args) in [
-            ("wl-paste", &["--no-newline"][..]),
+            ("wl-paste", &["--no-newline", "--type", "text/plain"][..]),
             ("xclip", &["-o", "-selection", "clipboard"][..]),
             ("xsel", &["--clipboard", "--output"][..]),
         ] {
@@ -268,6 +268,28 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn clean_clipboard_line(raw: &str) -> Option<String> {
     let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
     let stripped = if line.len() >= 2
@@ -278,10 +300,23 @@ fn clean_clipboard_line(raw: &str) -> Option<String> {
     } else {
         line
     };
-    if stripped.is_empty() {
+    let decoded = if let Some(rest) = stripped
+        .strip_prefix("file://localhost")
+        .or_else(|| stripped.strip_prefix("file://"))
+    {
+        percent_decode_uri_path(rest)
+    } else {
+        stripped.to_string()
+    };
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c == '\u{FFFD}')
+    {
         None
     } else {
-        Some(stripped.to_string())
+        Some(trimmed.to_string())
     }
 }
 
@@ -301,5 +336,19 @@ mod tests {
             Some(PathBuf::from("C:\\Games\\RBR"))
         );
         assert_eq!(normalize_picked_path("   \n\t  "), None);
+    }
+
+    #[test]
+    fn pre_playtest_ax6_8_clean_clipboard_decodes_file_uri_and_rejects_binary_garbage() {
+        assert_eq!(
+            clean_clipboard_line("file:///home/user/My%20Games/RallySimFans%20RBR\n"),
+            Some("/home/user/My Games/RallySimFans RBR".to_string())
+        );
+        assert_eq!(
+            clean_clipboard_line("file://localhost/mnt/nvme/RBR%201.02"),
+            Some("/mnt/nvme/RBR 1.02".to_string())
+        );
+        assert_eq!(clean_clipboard_line("\u{FFFD}PNG\x00\x01"), None);
+        assert_eq!(clean_clipboard_line("/home/user/\x07bad"), None);
     }
 }
