@@ -2936,6 +2936,11 @@ pub struct PowertrainState {
     /// Retail `SGearSettings::neutral_lock` (`CS_NEUTRALLOCK`, `+0x10`): prevents sequential
     /// shift-down from 1st into Neutral/Reverse while moving.
     pub neutral_lock: bool,
+    /// Opt-in experimental `STAGE-B-S2-3` toggle (default `false`): injects late-combusted ALS
+    /// exhaust enthalpy into the pre-turbine `exhaust_chamber` on lifted-throttle high-RPM
+    /// overrun (`als_fac >= 2.0`, turbo + ALS-equipped cars only). Independent of `FidelityMode`
+    /// because NGP 7.5 cars were balanced around retail acoustic-only ALS pops.
+    pub experimental_als_enthalpy: bool,
     /// Retail `SGearSettings::gear_protection` (`GEAR_PROT`, `+0x18`): rejects sequential
     /// downshifts that would over-rev the engine above `1.05 * rpm_limit`.
     pub gear_protection: bool,
@@ -3035,6 +3040,7 @@ impl PowertrainState {
             backfire_cyl_cursor: 0,
             neutral_lock: false,
             gear_protection: false,
+            experimental_als_enthalpy: false,
         }
     }
 
@@ -4354,12 +4360,14 @@ fn step_engine_intake_thermo(
                 && state.omega_smooth > firing_min_omega
                 && state.cyl_firing[c]
                 && cyl_ignited;
+            let mut als_extra_fuel = 0.0f32;
             if firing {
                 state.combustion_heat_accum_j += m_fuel * q_lhv;
                 if cfg.engine.als_enabled && als_fac > 1.0 {
                     let m_unburned =
                         m_fuel * als_fac + if als_fac >= 2.0 { 0.0005 } else { 0.0 };
                     let extra = (m_unburned - m_fuel).max(0.0);
+                    als_extra_fuel = extra;
                     state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel + extra).min(2.0);
                     state.als_exhaust_energy_j =
                         (state.als_exhaust_energy_j + extra * q_lhv).min(60_000.0);
@@ -4385,6 +4393,9 @@ fn step_engine_intake_thermo(
                     } else {
                         0.0
                     };
+                if cfg.engine.als_enabled && als_fac >= 2.0 {
+                    als_extra_fuel = m_unburned;
+                }
                 state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel + m_unburned).min(2.0);
                 let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
                 if t_block_k > 400.0 && cyl_p_in > 0.0 {
@@ -4396,6 +4407,42 @@ fn step_engine_intake_thermo(
                         &mut state.lcg_seed,
                         dur,
                     );
+                }
+            }
+
+            // Opt-in experimental `STAGE-B-S2-3`: inject post-combusted ALS exhaust enthalpy
+            // (bypass air + late exhaust-manifold combustion) into the pre-turbine `exhaust_chamber`
+            // on lifted-throttle high-RPM overrun (`als_fac >= 2.0`, turbo + ALS-equipped cars only,
+            // excluding rev-limiter cut cylinders via `state.cyl_firing[c]`), naturally regulated by
+            // the existing NGP wastegate (`0x00517ec6`).
+            if state.experimental_als_enthalpy
+                && cfg.engine.is_turbo
+                && cfg.engine.als_enabled
+                && engine_running
+                && state.omega_smooth > firing_min_omega
+                && state.cyl_firing[c]
+                && als_fac >= 2.0
+                && als_extra_fuel > 0.0
+            {
+                let als_strength = ((als_fac - 1.0) / 10.0).clamp(0.0, 1.0);
+                let fuel_scale = (als_extra_fuel / 0.0005).clamp(0.25, 1.5);
+                let m_als = (0.55 * als_strength * v_cyl * rho_amb).max(1.0e-6);
+                let p_als = (3.8 * p_amb * als_strength * fuel_scale).min(4.75 * p_amb);
+                let mut als_parcel = GasChamber {
+                    mass: m_als,
+                    temp: 0.0,
+                    pressure: p_als,
+                    volume: v_cyl,
+                };
+                als_parcel.compute_temp(GAS_R_AIR);
+                if als_parcel.temp.is_finite() && als_parcel.temp > 0.0 {
+                    als_parcel.temp = als_parcel.temp.clamp(900.0, 2_600.0);
+                    als_parcel.compute_pressure(GAS_R_AIR);
+                    state.exhaust_chamber.add_adiabatic(als_parcel, GAS_R_AIR);
+                    if state.exhaust_chamber.temp > 3_200.0 {
+                        state.exhaust_chamber.temp = 3_200.0;
+                        state.exhaust_chamber.compute_pressure(GAS_R_AIR);
+                    }
                 }
             }
         }
@@ -7081,6 +7128,113 @@ mod rpl_damage_snapshot_tests {
             "expected BOV to rapidly vent boost on throttle lift (before={boost_before_lift:.3}, after={:.3})",
             st.boost_bar
         );
+    }
+
+    #[test]
+    fn stage_b_s2_3_experimental_als_enthalpy_retains_off_throttle_spool_and_keeps_wot_invariant() {
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let c3_dir = game_root.join("Physics/Citroen C3 WRC 2017");
+        if !c3_dir.is_dir() {
+            return;
+        }
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).unwrap();
+        let cfg = CarPhysicsConfig::load(
+            &vfs,
+            "Citroen C3 WRC 2017",
+            &rbr_formats::vfs::CarPhysicsSource::Directory(c3_dir),
+            crate::surface::StageSurface::Gravel,
+        )
+        .unwrap();
+        assert!(cfg.engine.is_turbo && cfg.engine.als_enabled);
+
+        let dt = 1.0 / 300.0;
+        let omega_hi = 6_000.0 * RAD_PER_SEC_PER_RPM;
+        let w_om = omega_hi / cfg.drive.total_ratio(4).max(1.0);
+        let mut inp = PowertrainStepInput {
+            wheel_omega: [w_om; 4],
+            car_speed_mps: 35.0,
+            throttle: 1.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+            ..PowertrainStepInput::default()
+        };
+
+        // 1. WOT spool for 1.5 s must be bit-for-bit invariant (ALS only activates on lifted throttle `als_fac >= 2.0`).
+        let mut st_off = PowertrainState::new(&cfg);
+        let mut st_exp = PowertrainState::new(&cfg);
+        st_exp.experimental_als_enthalpy = true;
+        let mut dmg_off = VehicleDamageState::default();
+        let mut dmg_exp = VehicleDamageState::default();
+        for _ in 0..450 {
+            st_off.engine_omega = omega_hi;
+            st_exp.engine_omega = omega_hi;
+            let _ = step_powertrain(&cfg, &mut st_off, &mut dmg_off, inp);
+            let _ = step_powertrain(&cfg, &mut st_exp, &mut dmg_exp, inp);
+        }
+        assert_eq!(
+            st_off.turbo_omega.to_bits(),
+            st_exp.turbo_omega.to_bits(),
+            "WOT spool must be 0-ULP identical when experimental ALS enthalpy is enabled"
+        );
+        assert_eq!(st_off.boost_bar.to_bits(), st_exp.boost_bar.to_bits());
+
+        // 2. Lift throttle 1.0 -> 0.0 for 0.8 s at 6,000 RPM (`als_fac >= 2.0`):
+        //    Experimental ALS must retain measurably higher turbine speed & exhaust pressure
+        //    while staying strictly finite and below max turbo speed.
+        inp.throttle = 0.0;
+        for _ in 0..240 {
+            st_off.engine_omega = omega_hi;
+            st_exp.engine_omega = omega_hi;
+            let _ = step_powertrain(&cfg, &mut st_off, &mut dmg_off, inp);
+            let _ = step_powertrain(&cfg, &mut st_exp, &mut dmg_exp, inp);
+            assert!(st_exp.exhaust_chamber.temp.is_finite() && st_exp.exhaust_chamber.temp > 0.0);
+            assert!(st_exp.turbo_omega.is_finite() && st_exp.turbo_omega <= TURBO_OMEGA_MAX_RAD_S);
+        }
+        assert!(
+            st_exp.turbo_rpm > st_off.turbo_rpm + 5_000.0,
+            "experimental ALS must retain substantially higher off-throttle turbo RPM: off={:.0}, exp={:.0}",
+            st_off.turbo_rpm,
+            st_exp.turbo_rpm
+        );
+        assert!(
+            st_exp.exhaust_chamber.pressure > st_off.exhaust_chamber.pressure + 10_000.0,
+            "experimental ALS must elevate pre-turbine exhaust pressure off-throttle: off={:.0} Pa, exp={:.0} Pa",
+            st_off.exhaust_chamber.pressure,
+            st_exp.exhaust_chamber.pressure
+        );
+
+        // 3. Re-apply WOT for 0.25 s: experimental ALS must recover boost faster than retail.
+        inp.throttle = 1.0;
+        for _ in 0..75 {
+            st_off.engine_omega = omega_hi;
+            st_exp.engine_omega = omega_hi;
+            let _ = step_powertrain(&cfg, &mut st_off, &mut dmg_off, inp);
+            let _ = step_powertrain(&cfg, &mut st_exp, &mut dmg_exp, inp);
+        }
+        assert!(
+            st_exp.boost_bar > st_off.boost_bar + 0.05,
+            "experimental ALS must recover boost faster on throttle re-application: off={:.3} bar, exp={:.3} bar",
+            st_off.boost_bar,
+            st_exp.boost_bar
+        );
+
+        // 4. Non-ALS turbo car (`als_enabled = false`) must be 0-ULP invariant even with toggle ON.
+        let mut cfg_no_als = cfg.clone();
+        cfg_no_als.engine.als_enabled = false;
+        let mut na_off = PowertrainState::new(&cfg_no_als);
+        let mut na_exp = PowertrainState::new(&cfg_no_als);
+        na_exp.experimental_als_enthalpy = true;
+        let mut d1 = VehicleDamageState::default();
+        let mut d2 = VehicleDamageState::default();
+        inp.throttle = 0.0;
+        for _ in 0..120 {
+            na_off.engine_omega = omega_hi;
+            na_exp.engine_omega = omega_hi;
+            let _ = step_powertrain(&cfg_no_als, &mut na_off, &mut d1, inp);
+            let _ = step_powertrain(&cfg_no_als, &mut na_exp, &mut d2, inp);
+        }
+        assert_eq!(na_off.turbo_omega.to_bits(), na_exp.turbo_omega.to_bits());
     }
 
     #[test]

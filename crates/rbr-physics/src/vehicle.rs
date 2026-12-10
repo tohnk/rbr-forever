@@ -888,6 +888,8 @@ pub struct VehicleSim {
     pub ffb_settings: FfbSettings,
     /// Stage A/B fidelity mode (`AuthenticNgp75` default; `StageBEnhanced` fixes `STAGE-B-S2-1`).
     fidelity_mode: rbr_formats::FidelityMode,
+    /// Opt-in experimental `STAGE-B-S2-3` toggle (`false` default): off-throttle ALS exhaust enthalpy.
+    experimental_als_enthalpy: bool,
     ffb_torque_filtered: f32,
     gravity_z: f32,
     smoothed_steer: f32,
@@ -958,6 +960,7 @@ impl VehicleSim {
             state: VehicleState::default(),
             ffb_settings: FfbSettings::default(),
             fidelity_mode: rbr_formats::FidelityMode::default(),
+            experimental_als_enthalpy: false,
             ffb_torque_filtered: 0.0,
             gravity_z,
             smoothed_steer: 0.0,
@@ -1528,6 +1531,7 @@ impl VehicleSim {
         self.passenger_gforce = snap.passenger_gforce;
         self.state.damage.stage_b_deform_propagate_all =
             self.fidelity_mode.fixes_deform_neighbor_propagation();
+        self.powertrain.experimental_als_enthalpy = self.experimental_als_enthalpy;
     }
 
     /// Updates the Stage A/B simulation fidelity mode (default `AuthenticNgp75`, preserved across
@@ -1543,6 +1547,19 @@ impl VehicleSim {
     #[must_use]
     pub const fn fidelity_mode(&self) -> rbr_formats::FidelityMode {
         self.fidelity_mode
+    }
+
+    /// Updates the opt-in experimental `STAGE-B-S2-3` ALS exhaust-chamber enthalpy toggle
+    /// (default `false`, independent of [`FidelityMode`], preserved across reset/restore).
+    pub fn set_experimental_als_enthalpy(&mut self, enabled: bool) {
+        self.experimental_als_enthalpy = enabled;
+        self.powertrain.experimental_als_enthalpy = enabled;
+    }
+
+    /// Returns whether experimental ALS exhaust-chamber enthalpy injection is active.
+    #[must_use]
+    pub const fn experimental_als_enthalpy(&self) -> bool {
+        self.experimental_als_enthalpy
     }
 
     /// Resets the car to the stage start line, snapped flush onto the `.col` terrain surface
@@ -1670,6 +1687,7 @@ impl VehicleSim {
             }
             self.powertrain.clutch_bite_mode = preserved_bite_mode;
             self.powertrain.clutch_bite_threshold = preserved_bite_thresh;
+            self.powertrain.experimental_als_enthalpy = self.experimental_als_enthalpy;
             if target_damage.hydrolocked {
                 self.powertrain.water_intake_load = 1.0;
             }
@@ -5374,16 +5392,29 @@ mod snapshot_tests {
         sim_b.set_fidelity_mode(rbr_formats::FidelityMode::StageBEnhanced);
         assert!(!sim_a.state.damage.stage_b_deform_propagate_all);
         assert!(sim_b.state.damage.stage_b_deform_propagate_all);
+        // `STAGE-B-S2-3` experimental ALS toggle stays OFF under StageBEnhanced by default and
+        // survives reset / snapshot restore independently when enabled.
+        assert!(!sim_b.experimental_als_enthalpy());
+        assert!(!sim_b.powertrain.experimental_als_enthalpy);
+        sim_b.set_experimental_als_enthalpy(true);
+        assert!(sim_b.experimental_als_enthalpy());
+        assert!(sim_b.powertrain.experimental_als_enthalpy);
         sim_b.set_damage(VehicleDamageState::default());
         assert!(sim_b.state.damage.stage_b_deform_propagate_all);
         sim_b.reset(&open_stage);
         assert!(sim_b.state.damage.stage_b_deform_propagate_all);
+        assert!(sim_b.powertrain.experimental_als_enthalpy);
         let snap_a = sim_a.capture_snapshot();
         sim_b.restore_snapshot(&snap_a);
         assert!(
             sim_b.state.damage.stage_b_deform_propagate_all,
             "restore_snapshot must keep StageBEnhanced deform propagation enabled"
         );
+        assert!(
+            sim_b.powertrain.experimental_als_enthalpy,
+            "restore_snapshot must keep experimental_als_enthalpy enabled"
+        );
+        sim_b.set_experimental_als_enthalpy(false);
         for _ in 0..300 {
             sim_a.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);
             sim_b.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);

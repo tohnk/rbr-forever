@@ -1628,6 +1628,8 @@ pub struct HudState {
     pub pacenote_editor: Option<PaceNoteEditorOverlay>,
     /// Active/latched Stage A/B fidelity mode (`AuthenticNgp75` renders 0 extra quads).
     pub fidelity_mode: rbr_formats::fidelity::FidelityMode,
+    /// Opt-in experimental `STAGE-B-S2-3` ALS exhaust-chamber enthalpy provenance (`false` = 0 extra quads).
+    pub experimental_als_enthalpy: bool,
     /// Practice / Quick Rewind / Custom Checkpoint status badge (`Default` renders 0 extra quads).
     pub practice_badge: HudPracticeBadge,
     /// Per-widget HUD visibility flags and uniform HUD scale (`Default` = Stage A exact).
@@ -2456,7 +2458,9 @@ impl HudRenderer {
                     draw_pacenote_card(&mut b, pn, sw, top_s, pn_y);
                 }
                 if hud.stage_results.is_none()
-                    && (hud.practice_badge.any() || hud.fidelity_mode.hud_badge().is_some())
+                    && (hud.practice_badge.any()
+                        || hud.fidelity_mode.hud_badge().is_some()
+                        || hud.experimental_als_enthalpy)
                 {
                     draw_top_right_mode_badges(&mut b, hud, sw, base_s, top_s);
                 }
@@ -5098,6 +5102,14 @@ fn draw_top_right_mode_badges(
             bg: srgb(14, 30, 48, 0.90),
             border: srgb(96, 192, 255, 0.95),
             fg: srgb(176, 228, 255, 1.0),
+        });
+    }
+    if hud.experimental_als_enthalpy {
+        pills.push(ModeBadgePill {
+            label: "EXP ALS".to_string(),
+            bg: srgb(46, 20, 10, 0.92),
+            border: srgb(255, 132, 42, 0.98),
+            fg: srgb(255, 206, 148, 1.0),
         });
     }
     if pills.is_empty() {
@@ -9951,6 +9963,7 @@ mod tests {
             replay_theater: None,
             pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -10064,6 +10077,7 @@ mod tests {
                 replay_theater: None,
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -10231,6 +10245,7 @@ mod tests {
                     replay_theater: None,
                     pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -10453,6 +10468,7 @@ mod tests {
                 replay_theater: None,
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -10600,6 +10616,7 @@ mod tests {
                 replay_theater: None,
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -10698,6 +10715,7 @@ mod tests {
                 replay_theater: None,
                 pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -11963,6 +11981,7 @@ mod tests {
             replay_theater: None,
             pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -11981,7 +12000,25 @@ mod tests {
         }
         assert!(verts.is_empty(), "clean Authentic HUD must emit 0 mode-badge quads");
 
-        // All 3 pills active simultaneously across 360p..4K must stay strictly right of Pacenote Card
+        // Standalone EXP ALS pill in Authentic mode renders cleanly with non-zero quads.
+        hud.experimental_als_enthalpy = true;
+        {
+            let mut v_exp = Vec::new();
+            let mut i_exp = Vec::new();
+            let mut batch = HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut v_exp,
+                inds: &mut i_exp,
+            };
+            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0);
+            assert!(
+                !v_exp.is_empty(),
+                "experimental_als_enthalpy=true must emit EXP ALS badge even in AuthenticNgp75"
+            );
+        }
+
+        // All 4 pills active simultaneously across 360p..4K must stay strictly right of Pacenote Card
         // (`(sw + 408*s) * 0.5`) and inside viewport bounds.
         hud.fidelity_mode = rbr_formats::fidelity::FidelityMode::StageBEnhanced;
         hud.practice_badge = HudPracticeBadge {
@@ -12164,6 +12201,7 @@ mod tests {
             replay_theater: None,
             pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::StageBEnhanced,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge {
                 practice_tainted: true,
                 has_checkpoint: true,
@@ -12675,6 +12713,7 @@ mod tests {
             replay_theater: None,
             pacenote_editor: None,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
@@ -12754,6 +12793,7 @@ mod tests {
                 replay_theater: None,
                 pacenote_editor: None,
                 fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
                 practice_badge: HudPracticeBadge::default(),
                 hud_config: HudCustomization::default(),
                 telemetry_graph: None,
@@ -12825,6 +12865,7 @@ mod tests {
                 replay_theater: None,
                 pacenote_editor: None,
                 fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
                 practice_badge: HudPracticeBadge::default(),
                 hud_config: HudCustomization::default(),
                 telemetry_graph: None,

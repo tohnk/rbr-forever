@@ -226,6 +226,10 @@ pub struct StageResult {
     pub max_speed_kmh: f32,
     /// Active/latched rules fidelity mode (`StageBEnhanced` if any running tick used Stage B).
     pub fidelity_mode: FidelityMode,
+    /// True if opt-in experimental ALS exhaust-chamber enthalpy (`STAGE-B-S2-3`) was active
+    /// during any running tick of this run (latched monotonically so mid-stage toggle-off
+    /// cannot launder provenance).
+    pub experimental_als_enthalpy: bool,
     /// True whenever Quick Rewind, Checkpoint Recall, or Instant Sector Jump was used during this
     /// run (strictly blocks PB, ghost, Campaign, Hotseat, and Rally School record submission).
     pub practice_tainted: bool,
@@ -440,6 +444,12 @@ pub struct StageSession {
     /// Monotonically latched once any `Running` tick executes in `FidelityMode::StageBEnhanced`
     /// so toggling back mid-stage cannot launder provenance.
     pub stage_b_active_during_run: bool,
+    /// Opt-in experimental `STAGE-B-S2-3` ALS exhaust-chamber enthalpy toggle (`false` default;
+    /// independent of `fidelity_mode`; preserved across `reset()`).
+    pub experimental_als_enthalpy: bool,
+    /// Monotonically latched once any `Running` tick executes with `experimental_als_enthalpy == true`
+    /// so toggling OFF mid-stage cannot launder provenance.
+    pub experimental_als_active_during_run: bool,
     /// Monotonically latched when Quick Rewind, Checkpoint Recall, or Instant Sector Jump is used;
     /// cleared ONLY by a full `[R]` `reset()`.
     pub practice_tainted: bool,
@@ -727,6 +737,8 @@ impl StageSession {
             assistance_rule: OutsideAssistanceRule::default(),
             fidelity_mode: FidelityMode::default(),
             stage_b_active_during_run: false,
+            experimental_als_enthalpy: false,
+            experimental_als_active_during_run: false,
             practice_tainted: false,
             practice_rewinds_used: 0,
             practice_sector: PracticeSector::Start,
@@ -874,6 +886,7 @@ impl StageSession {
         self.wrong_way_active = false;
         self.clear_outside_assistance_and_cinematics();
         self.stage_b_active_during_run = matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
+        self.experimental_als_active_during_run = self.experimental_als_enthalpy;
         self.practice_tainted = false;
         self.practice_rewinds_used = 0;
         self.practice_sector = PracticeSector::Start;
@@ -1047,6 +1060,20 @@ impl StageSession {
         }
     }
 
+    /// Updates the live opt-in experimental ALS exhaust-chamber enthalpy toggle (`STAGE-B-S2-3`)
+    /// without eagerly tainting provenance while paused or mutating an already-finished
+    /// `StagePhase::Finished(StageResult)`. Preserved across [`Self::reset`].
+    pub fn set_experimental_als_enthalpy(&mut self, enabled: bool) {
+        self.experimental_als_enthalpy = enabled;
+    }
+
+    /// Effective experimental ALS enthalpy provenance for this run (`true` if currently enabled
+    /// or latched during any previous running tick of the current run).
+    #[must_use]
+    pub const fn effective_experimental_als_enthalpy(&self) -> bool {
+        self.experimental_als_active_during_run || self.experimental_als_enthalpy
+    }
+
     /// Captures all mutable stage-session timing, projection, cooldown, and pacenote cursor state
     /// for Quick Rewind or Practice Checkpoints.
     #[must_use]
@@ -1104,6 +1131,7 @@ impl StageSession {
             rescue_heli_elapsed_s: self.rescue_heli_elapsed_s,
             rescue_heli_fade_alpha: self.rescue_heli_fade_alpha,
             stage_b_active_during_run: self.stage_b_active_during_run,
+            experimental_als_active_during_run: self.experimental_als_active_during_run,
             pacenote_cursor: self.pacenotes.capture_cursor(),
         }
     }
@@ -1169,6 +1197,8 @@ impl StageSession {
         self.practice_rewinds_used = self.practice_rewinds_used.saturating_add(1);
         self.stage_b_active_during_run |=
             snap.stage_b_active_during_run || matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
+        self.experimental_als_active_during_run |=
+            snap.experimental_als_active_during_run || self.experimental_als_enthalpy;
         self.pacenotes
             .restore_cursor(&snap.pacenote_cursor, self.projection.distance_m, speed_mps);
         self.banner = Some(StageBanner {
@@ -1272,6 +1302,7 @@ impl StageSession {
         self.practice_tainted = true;
         self.practice_sector = sector;
         self.stage_b_active_during_run |= matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
+        self.experimental_als_active_during_run |= self.experimental_als_enthalpy;
         self.pacenotes
             .resync_for_practice(self.projection.distance_m, 0.0);
 
@@ -1872,6 +1903,9 @@ impl StageSession {
             if matches!(self.fidelity_mode, FidelityMode::StageBEnhanced) {
                 self.stage_b_active_during_run = true;
             }
+            if self.experimental_als_enthalpy {
+                self.experimental_als_active_during_run = true;
+            }
             // Track retail rollover timer (`car+0x9e8`, `RBR!0x004e5cb9`: accumulates while
             // `< 3` wheels grounded, resets otherwise) and car right axis for `flip_mode 2/3`.
             let grounded_count = vehicle.wheels.iter().filter(|w| w.grounded).count();
@@ -2352,6 +2386,7 @@ impl StageSession {
             tyres_changed: self.tyres_changed,
             max_speed_kmh: self.max_speed_kmh,
             fidelity_mode: self.effective_fidelity_mode(),
+            experimental_als_enthalpy: self.effective_experimental_als_enthalpy(),
             practice_tainted: self.practice_tainted,
             retired_reason: None,
         };
@@ -2389,6 +2424,7 @@ impl StageSession {
             tyres_changed: self.tyres_changed,
             max_speed_kmh: self.max_speed_kmh,
             fidelity_mode: self.effective_fidelity_mode(),
+            experimental_als_enthalpy: self.effective_experimental_als_enthalpy(),
             practice_tainted: self.practice_tainted,
             retired_reason: Some(reason),
         };
@@ -2428,6 +2464,7 @@ impl StageSession {
             tyres_changed: self.tyres_changed,
             max_speed_kmh: self.max_speed_kmh,
             fidelity_mode: self.effective_fidelity_mode(),
+            experimental_als_enthalpy: self.effective_experimental_als_enthalpy(),
             practice_tainted: self.practice_tainted,
             retired_reason: None,
         };
@@ -2787,8 +2824,10 @@ mod tests {
             "Split 2 jump must suppress both Split 1 and Split 2 chimes"
         );
 
-        // Recalling the earlier clean snapshot keeps `practice_tainted == true` AND Stage B provenance.
+        // Recalling the earlier clean snapshot keeps `practice_tainted == true`, Stage B,
+        // and experimental ALS provenance.
         sess.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        sess.set_experimental_als_enthalpy(true);
         sess.update(
             &VehicleState {
                 cog_pos_phys: pos2,
@@ -2798,19 +2837,27 @@ mod tests {
             0.05,
         );
         assert!(sess.stage_b_active_during_run);
+        assert!(sess.experimental_als_active_during_run);
         sess.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        sess.set_experimental_als_enthalpy(false);
         sess.restore_snapshot(&clean_snap, 0.0, "CHECKPOINT", "RECALLED");
         assert!(sess.practice_tainted);
         assert!(
             sess.stage_b_active_during_run,
             "restoring clean Authentic snapshot must never launder Stage B provenance"
         );
+        assert!(
+            sess.experimental_als_active_during_run,
+            "restoring clean snapshot must never launder experimental ALS provenance"
+        );
 
-        // Full reset clears practice_tainted and re-evaluates stage_b_active_during_run cleanly.
+        // Full reset clears practice_tainted and re-evaluates latches cleanly.
         sess.reset();
         assert!(!sess.practice_tainted);
         assert!(!sess.stage_b_active_during_run);
+        assert!(!sess.experimental_als_active_during_run);
         assert_eq!(sess.fidelity_mode, FidelityMode::AuthenticNgp75);
+        assert!(!sess.experimental_als_enthalpy);
     }
 
     #[test]

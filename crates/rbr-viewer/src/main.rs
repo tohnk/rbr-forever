@@ -4096,6 +4096,12 @@ fn build_hud_state_localized(
             }
             _ => sess.effective_fidelity_mode(),
         },
+        experimental_als_enthalpy: match &sess.phase {
+            StagePhase::Finished(res) | StagePhase::StopControl { result: res, .. } => {
+                res.experimental_als_enthalpy
+            }
+            _ => sess.effective_experimental_als_enthalpy(),
+        },
         practice_badge: HudPracticeBadge {
             practice_tainted: sess.practice_tainted,
             has_checkpoint: rig.practice_checkpoint.is_some(),
@@ -4361,6 +4367,7 @@ fn build_replay_hud_state_localized(
         replay_theater: Some(build_replay_theater_overlay_localized(rig, menu)),
         pacenote_editor: None,
         fidelity_mode: FidelityMode::AuthenticNgp75,
+        experimental_als_enthalpy: false,
         practice_badge: HudPracticeBadge::default(),
         hud_config,
         telemetry_graph: None,
@@ -4438,6 +4445,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         replay_theater: None,
         pacenote_editor: None,
         fidelity_mode: FidelityMode::AuthenticNgp75,
+        experimental_als_enthalpy: false,
         practice_badge: HudPracticeBadge::default(),
         hud_config: HudCustomization::default(),
         telemetry_graph: None,
@@ -7297,7 +7305,11 @@ fn run_window_app(
         r.launching_profile_name = menu.active_profile_name().to_string();
         r.launched_setup_name = menu.setup_slot_label();
         r.session.set_fidelity_mode(menu.fidelity_mode);
+        r.session
+            .set_experimental_als_enthalpy(menu.experimental_als_enthalpy);
         r.sim.set_fidelity_mode(menu.fidelity_mode);
+        r.sim
+            .set_experimental_als_enthalpy(menu.experimental_als_enthalpy);
         r.weather_daemon.set_fidelity_mode(menu.fidelity_mode);
         r.initial_weather_daemon.set_fidelity_mode(menu.fidelity_mode);
         r.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
@@ -13010,7 +13022,11 @@ impl ViewerApp {
                         r.run_attempt_token = committed_token;
                         configure_rig_rules_for_menu(r, &self.menu);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.session
+                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
                         r.sim.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.sim
+                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
                         r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
                         r.initial_weather_daemon
                             .set_fidelity_mode(self.menu.fidelity_mode);
@@ -13020,7 +13036,11 @@ impl ViewerApp {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.session
+                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
                         r.sim.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.sim
+                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
                         r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
                         r.initial_weather_daemon
                             .set_fidelity_mode(self.menu.fidelity_mode);
@@ -13292,6 +13312,7 @@ impl ViewerApp {
                 pacenote_style,
                 pacenote_lead_s,
                 fidelity_mode,
+                experimental_als_enthalpy,
                 hud_config,
                 sim_rig,
                 telemetry,
@@ -13333,7 +13354,11 @@ impl ViewerApp {
                         resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc),
                     );
                     rig.session.set_fidelity_mode(fidelity_mode);
+                    rig.session
+                        .set_experimental_als_enthalpy(experimental_als_enthalpy);
                     rig.sim.set_fidelity_mode(fidelity_mode);
+                    rig.sim
+                        .set_experimental_als_enthalpy(experimental_als_enthalpy);
                     rig.weather_daemon.set_fidelity_mode(fidelity_mode);
                     rig.initial_weather_daemon.set_fidelity_mode(fidelity_mode);
                     rig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
@@ -13598,7 +13623,11 @@ impl ViewerApp {
                         apply_gear_settings_to_rig(rig, self.menu.gear_settings);
                         configure_rig_rules_for_menu(rig, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        rig.session
+                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
                         rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
+                        rig.sim
+                            .set_experimental_als_enthalpy(self.menu.experimental_als_enthalpy);
                         rig.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.initial_weather_daemon
                             .set_fidelity_mode(self.menu.fidelity_mode);
@@ -26211,6 +26240,7 @@ mod tests {
             impact_count: 0,
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };
@@ -26860,6 +26890,7 @@ mod tests {
             impact_count: 0,
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };
@@ -27026,6 +27057,7 @@ mod tests {
             impact_count: 0,
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };
@@ -27937,6 +27969,7 @@ mod tests {
                 pacenote_style: "Numeric".to_string(),
                 pacenote_lead_s: 3.0,
                 fidelity_mode: super::FidelityMode::AuthenticNgp75,
+                experimental_als_enthalpy: false,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(app.menu.sim_rig_config.clone()),
                 telemetry: app.menu.telemetry_config.clone(),
@@ -27957,6 +27990,7 @@ mod tests {
                 pacenote_style: "Descriptive".to_string(),
                 pacenote_lead_s: 3.0,
                 fidelity_mode: super::FidelityMode::AuthenticNgp75,
+                experimental_als_enthalpy: false,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(app.menu.sim_rig_config.clone()),
                 telemetry: app.menu.telemetry_config.clone(),
@@ -29415,6 +29449,7 @@ mod tests {
             pacenote_style: "Descriptive".to_string(),
             pacenote_lead_s: 4.5,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             hud_config: app.menu.hud_config,
             sim_rig: Box::new(app.menu.sim_rig_config.clone()),
             telemetry: app.menu.telemetry_config.clone(),
@@ -29445,6 +29480,7 @@ mod tests {
             impact_count: 0,
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };
@@ -30614,6 +30650,7 @@ mod tests {
             max_speed_kmh: 162.0,
             impact_count: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };
@@ -31141,6 +31178,183 @@ mod tests {
             "StageBEnhanced results must show STAGE B badge: {:?}",
             overlay.mode_badges
         );
+        assert!(
+            !overlay.mode_badges.iter().any(|(b, _)| b == "EXP ALS"),
+            "StageBEnhanced alone must NOT activate EXP ALS badge: {:?}",
+            overlay.mode_badges
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn stage_b_s2_3_experimental_als_toggle_persistence_live_propagation_and_provenance() {
+        use super::FidelityMode;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file() || !root.join("Cars/XSARA/XSARA.sgc").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_exp_als_toggle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        // 1. Corrupt experimental_als_enthalpy value falls back safely to false, and
+        //    StageBEnhanced alone keeps experimental_als_enthalpy == false.
+        std::fs::write(
+            tmp_saves.join("controls.ini"),
+            "[FIDELITY]\nmode = stage_b_enhanced\nexperimental_als_enthalpy = definitely_corrupt\n",
+        )
+        .unwrap();
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        assert_eq!(menu.fidelity_mode, FidelityMode::StageBEnhanced);
+        assert!(!menu.experimental_als_enthalpy);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 40);
+
+        // 2. Toggle row CAM_FFB_ROW_EXPERIMENTAL_ALS (22) on Controls Page 5 -> persists to
+        //    controls.ini and survives reload independently of FidelityMode.
+        menu.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        menu.active_tab = super::MenuTab::Controls;
+        menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
+        menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS;
+        let cmd_on = menu.handle_key(KeyCode::Enter, true);
+        assert!(menu.open);
+        assert!(menu.experimental_als_enthalpy);
+        assert_eq!(menu.fidelity_mode, FidelityMode::AuthenticNgp75);
+        assert!(matches!(
+            cmd_on,
+            super::MenuCommand::ApplyLiveControls {
+                fidelity_mode: FidelityMode::AuthenticNgp75,
+                experimental_als_enthalpy: true,
+                ..
+            }
+        ));
+        let ov_p5 = menu.to_overlay_state();
+        let panel_p5 = ov_p5.panel.expect("controls page 5 panel");
+        assert_eq!(panel_p5.left_rows.len(), crate::menu::CAMERA_FFB_ROW_COUNT);
+        assert_eq!(
+            panel_p5.left_rows[crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS].label,
+            "ALS EXHAUST ENTHALPY [EXPERIMENTAL]"
+        );
+        assert_eq!(
+            panel_p5.left_rows[crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS].badge.as_deref(),
+            Some("EXP")
+        );
+        let reloaded = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        assert!(reloaded.experimental_als_enthalpy);
+        assert_eq!(reloaded.fidelity_mode, FidelityMode::AuthenticNgp75);
+
+        // 3. [R] Reset on Page 5 restores experimental_als_enthalpy = false.
+        let _ = menu.handle_key(KeyCode::KeyR, true);
+        assert!(!menu.experimental_als_enthalpy);
+
+        // 4. Live propagation through ViewerApp while staying in AuthenticNgp75:
+        //    running 1 frame with EXP ALS ON then toggling OFF mid-stage still latches
+        //    HUD + StageResult provenance and emits "EXP ALS" (without "STAGE B").
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        cli.stage = Some("Maps/track-41_O".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = true;
+        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
+        let rig = rig.expect("rig present");
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, Some(rig), None);
+        assert!(!app.rig.as_ref().unwrap().sim.experimental_als_enthalpy());
+        assert!(!app.rig.as_ref().unwrap().session.experimental_als_enthalpy);
+
+        app.menu.open = true;
+        app.menu.active_tab = super::MenuTab::Controls;
+        app.menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
+        app.menu.selected_camera_ffb_row = crate::menu::CAM_FFB_ROW_EXPERIMENTAL_ALS;
+        let cmd = app.menu.handle_key(KeyCode::ArrowRight, true);
+        app.execute_menu_command_headless(cmd);
+        {
+            let r = app.rig.as_ref().unwrap();
+            assert_eq!(r.session.fidelity_mode, FidelityMode::AuthenticNgp75);
+            assert!(r.session.experimental_als_enthalpy);
+            assert!(r.sim.experimental_als_enthalpy());
+            assert!(r.sim.powertrain.experimental_als_enthalpy);
+        }
+        app.menu.open = false;
+        app.update_frame(0.016);
+        assert!(
+            app.rig
+                .as_ref()
+                .unwrap()
+                .session
+                .experimental_als_active_during_run
+        );
+
+        // Toggle OFF mid-stage: provenance must stay latched on HUD and final StageResult!
+        app.menu.open = true;
+        let cmd_off = app.menu.handle_key(KeyCode::ArrowLeft, true);
+        app.execute_menu_command_headless(cmd_off);
+        assert!(!app.rig.as_ref().unwrap().sim.experimental_als_enthalpy());
+        assert!(
+            app.rig
+                .as_ref()
+                .unwrap()
+                .session
+                .experimental_als_active_during_run
+        );
+        app.menu.open = false;
+        let hud = super::build_hud_state_localized(
+            app.rig.as_ref().unwrap(),
+            None,
+            None,
+            None,
+            &app.menu.bindings,
+            Some(&app.menu),
+        );
+        assert_eq!(hud.fidelity_mode, FidelityMode::AuthenticNgp75);
+        assert!(hud.experimental_als_enthalpy);
+
+        {
+            let r = app.rig.as_mut().unwrap();
+            r.session.race_time_s = 131.2;
+            assert!(r.session.finish_now().is_some());
+        }
+        app.update_frame(0.016);
+        let res = match &app.rig.as_ref().unwrap().session.phase {
+            super::StagePhase::Finished(r) => r.clone(),
+            _ => panic!("expected Finished"),
+        };
+        assert_eq!(res.fidelity_mode, FidelityMode::AuthenticNgp75);
+        assert!(res.experimental_als_enthalpy);
+        let overlay = app
+            .menu
+            .build_post_stage_results(&res, "Maps/track-41_O", "HARWOOD", None);
+        assert!(
+            overlay.mode_badges.iter().any(|(b, _)| b == "EXP ALS"),
+            "experimental ALS run must show EXP ALS badge: {:?}",
+            overlay.mode_badges
+        );
+        assert!(
+            !overlay.mode_badges.iter().any(|(b, _)| b == "STAGE B"),
+            "AuthenticNgp75 + EXP ALS run must NOT show STAGE B badge: {:?}",
+            overlay.mode_badges
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
@@ -31567,6 +31781,7 @@ mod tests {
             pacenote_style: app.menu.active_pacenote_style(),
             pacenote_lead_s: app.menu.pacenote_lead_s,
             fidelity_mode: app.menu.fidelity_mode,
+            experimental_als_enthalpy: app.menu.experimental_als_enthalpy,
             hud_config: live_cfg,
             sim_rig: Box::new(app.menu.sim_rig_config.clone()),
             telemetry: app.menu.telemetry_config.clone(),
@@ -32014,6 +32229,7 @@ mod tests {
             tyres_changed: 0,
             max_speed_kmh: 140.0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: Some(rbr_gameplay::StageRetireReason::TerminalDamage),
         };
@@ -32415,6 +32631,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 pacenote_style: app.menu.active_pacenote_style(),
                 pacenote_lead_s: app.menu.pacenote_lead_s,
                 fidelity_mode: app.menu.fidelity_mode,
+                experimental_als_enthalpy: app.menu.experimental_als_enthalpy,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(sim_rig.clone()),
                 telemetry: telem_cfg.clone(),
@@ -32460,6 +32677,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 pacenote_style: app.menu.active_pacenote_style(),
                 pacenote_lead_s: app.menu.pacenote_lead_s,
                 fidelity_mode: app.menu.fidelity_mode,
+                experimental_als_enthalpy: app.menu.experimental_als_enthalpy,
                 hud_config: app.menu.hud_config,
                 sim_rig: Box::new(sim_rig),
                 telemetry: off_cfg,
@@ -32771,6 +32989,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 tyres_changed: 0,
                 max_speed_kmh: 50.0,
                 fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+                experimental_als_enthalpy: false,
                 practice_tainted: true,
                 retired_reason: None,
             });
@@ -33225,6 +33444,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             tyres_changed: 0,
             max_speed_kmh: 126.0,
             fidelity_mode: rbr_gameplay::FidelityMode::default(),
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };

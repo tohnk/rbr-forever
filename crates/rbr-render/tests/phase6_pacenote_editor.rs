@@ -211,6 +211,7 @@ fn make_editor_hud() -> HudState {
         replay_theater: None,
         pacenote_editor: Some(editor),
         fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
