@@ -22,7 +22,7 @@ A native, cross-platform Rust + `wgpu` reimplementation of offline **RallySimFan
 
 - **Rust toolchain** (Edition 2024; verified with `rustc 1.99.1`) and Cargo.
 - **macOS:** Metal is built in (Apple Silicon / arm64 supported natively).
-- **Linux:** Vulkan driver (`libvulkan1`), ALSA (`libasound2`), udev (`libudev1`), and optionally `zenity` or `kdialog` for the native folder browser (drag-and-drop and path paste always work).
+- **Linux:** Vulkan driver (`vulkan-loader` / `libvulkan1`), udev (`systemd-devel` / `libudev-dev`), ALSA (`alsa-lib-devel` / `libasound2-dev`), and PipeWire (`pipewire-devel` + `clang-devel` on Fedora; `libpipewire-0.3-dev` + `libclang-dev` on Debian/Ubuntu) for the default **`PipeWire → PulseAudio → ALSA`** audio stack. *(To build without native `libpipewire` C headers, pass `--no-default-features` to keep the pure-Rust `PulseAudio → ALSA` stack.)* Optional: `zenity` or `kdialog` for the native folder browser and `wl-clipboard`/`xclip` for `Ctrl+V` path paste.
 - **Windows:** DirectX 12 or Vulkan GPU driver (DirectInput8 FFB and TrackIR `NPClient64.dll` are loaded natively on Windows).
 
 ### Build
