@@ -16,13 +16,13 @@ gui-subsystem = []
 [dependencies]
 gilrs = "0.11"
 glam = "0.29"
-pollster = "0.4"
+pollster = "1"
 rbr-audio = { path = "../rbr-audio", default-features = false }
 rbr-formats = { path = "../rbr-formats" }
 rbr-gameplay = { path = "../rbr-gameplay" }
 rbr-physics = { path = "../rbr-physics" }
 rbr-render = { path = "../rbr-render" }
-wgpu = "24"
+wgpu = "31"
 winit = "0.30"
 
 [lints]

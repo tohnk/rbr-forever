@@ -243,7 +243,7 @@ impl WindscreenRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let ws_encode_srgb = [if color_format.is_srgb() { 0.0f32 } else { 1.0 }, 0.0, 0.0, 0.0];
+        let ws_encode_srgb = [if color_format.has_srgb_suffix() { 0.0f32 } else { 1.0 }, 0.0, 0.0, 0.0];
         queue.write_buffer(&ws_uniform_buf, 0, bytemuck::cast_slice(&ws_encode_srgb));
         let tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("windscreen_tex_bg"),
@@ -270,8 +270,8 @@ impl WindscreenRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("windscreen_pipeline_layout"),
-            bind_group_layouts: &[&tex_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&tex_bgl)],
+            immediate_size: 0,
         });
 
         let make_ws_pipeline = |label: &str, blend: wgpu::BlendState| {
@@ -282,7 +282,7 @@ impl WindscreenRenderer {
                     module: &shader,
                     entry_point: Some("vs_windscreen"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<WsVertex>() as wgpu::BufferAddress,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &[
@@ -307,7 +307,7 @@ impl WindscreenRenderer {
                                 format: wgpu::VertexFormat::Float32x2,
                             },
                         ],
-                    }],
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -326,7 +326,7 @@ impl WindscreenRenderer {
                 },
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -384,6 +384,7 @@ impl WindscreenRenderer {
         });
         ib.slice(..)
             .get_mapped_range_mut()
+            .expect("mapped windscreen IB")
             .copy_from_slice(bytemuck::cast_slice(&idx_data));
         ib.unmap();
 
@@ -1179,6 +1180,7 @@ impl WindscreenRenderer {
             label: Some("rbr_windscreen_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -1188,6 +1190,7 @@ impl WindscreenRenderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_bind_group(0, &self.tex_bg, &[]);
         pass.set_vertex_buffer(0, self.vb.slice(..));
@@ -1392,6 +1395,7 @@ mod tests {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1401,6 +1405,7 @@ mod tests {
                 label: Some("ws_clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1415,6 +1420,7 @@ mod tests {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
         }
         ws.render(queue, &mut enc, &view, w, h, None);
@@ -1449,8 +1455,8 @@ mod tests {
         queue.submit(std::iter::once(enc.finish()));
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
-        let mapped = slice.get_mapped_range();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().expect("mapped windscreen readback");
         let mut out = vec![0u8; (w * h * 4) as usize];
         for row in 0..h as usize {
             let src = &mapped[row * bytes_per_row as usize..row * bytes_per_row as usize + (w * 4) as usize];

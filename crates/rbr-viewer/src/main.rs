@@ -7453,16 +7453,26 @@ enum SurfaceLifecycleAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceAcquireStatus {
+    Success,
+    Suboptimal,
+    Timeout,
+    Occluded,
+    Outdated,
+    Lost,
+    Validation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SurfaceAcquireOutcome {
     Render { reconfigure_after_present: bool },
     Reconfigure { width: u32, height: u32 },
     Suspend,
     SkipFrame,
-    ExitApp,
 }
 
 /// Pure swapchain lifecycle state machine handling minimized `0x0` suspension, `max_texture_dimension_2d`
-/// clamping, `OutOfMemory` clean exit, `Lost`/`Outdated`/suboptimal refresh, and `Timeout`/`Other` skips.
+/// clamping, `Lost`/`Outdated`/suboptimal refresh, and `Timeout`/`Occluded`/`Validation` skips.
 #[derive(Debug, Clone, Copy)]
 struct SurfaceLifecycle {
     width: u32,
@@ -7505,20 +7515,19 @@ impl SurfaceLifecycle {
 
     fn on_surface_result(
         &mut self,
-        result: Result<bool, &wgpu::SurfaceError>,
+        status: SurfaceAcquireStatus,
         inner_width: u32,
         inner_height: u32,
         max_texture_dim: u32,
     ) -> SurfaceAcquireOutcome {
-        match result {
-            Ok(suboptimal) => SurfaceAcquireOutcome::Render {
-                reconfigure_after_present: suboptimal,
+        match status {
+            SurfaceAcquireStatus::Success => SurfaceAcquireOutcome::Render {
+                reconfigure_after_present: false,
             },
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                self.configured = false;
-                SurfaceAcquireOutcome::ExitApp
-            }
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            SurfaceAcquireStatus::Suboptimal => SurfaceAcquireOutcome::Render {
+                reconfigure_after_present: true,
+            },
+            SurfaceAcquireStatus::Lost | SurfaceAcquireStatus::Outdated => {
                 match self.on_resize(inner_width, inner_height, max_texture_dim) {
                     SurfaceLifecycleAction::Configure { width, height } => {
                         SurfaceAcquireOutcome::Reconfigure { width, height }
@@ -7526,9 +7535,9 @@ impl SurfaceLifecycle {
                     SurfaceLifecycleAction::Suspend => SurfaceAcquireOutcome::Suspend,
                 }
             }
-            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {
-                SurfaceAcquireOutcome::SkipFrame
-            }
+            SurfaceAcquireStatus::Timeout
+            | SurfaceAcquireStatus::Occluded
+            | SurfaceAcquireStatus::Validation => SurfaceAcquireOutcome::SkipFrame,
         }
     }
 }
@@ -18712,7 +18721,11 @@ impl ApplicationHandler for ViewerApp {
             }
         }
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+                event_loop.owned_display_handle(),
+            )),
+        );
         let surface = instance
             .create_surface(Arc::clone(&window))
             .expect("create wgpu surface");
@@ -18720,6 +18733,7 @@ impl ApplicationHandler for ViewerApp {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .expect("request GPU adapter");
 
@@ -18729,7 +18743,7 @@ impl ApplicationHandler for ViewerApp {
             .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(wgpu::TextureFormat::has_srgb_suffix)
             .unwrap_or(caps.formats[0]);
 
         let max_dim = device.limits().max_texture_dimension_2d;
@@ -18760,6 +18774,7 @@ impl ApplicationHandler for ViewerApp {
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: cfg_w,
             height: cfg_h,
             present_mode,
@@ -19136,54 +19151,72 @@ impl ApplicationHandler for ViewerApp {
                     self.renderer.as_mut(),
                 ) {
                     let max_dim = renderer.device().limits().max_texture_dimension_2d;
-                    match surface.get_current_texture() {
-                        Ok(frame) => {
-                            let suboptimal = frame.suboptimal;
-                            let view = frame
-                                .texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            renderer.render_to_view(&view, cfg.width, cfg.height, &self.camera);
-                            frame.present();
-                            if suboptimal
-                                && let SurfaceLifecycleAction::Configure { width, height } = self
-                                    .surface_lifecycle
-                                    .on_resize(inner_size.width, inner_size.height, max_dim)
-                            {
-                                self.width = width;
-                                self.height = height;
-                                cfg.width = width;
-                                cfg.height = height;
-                                surface.configure(renderer.device(), cfg);
-                            }
+                    let (frame_opt, status) = match surface.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(frame) => {
+                            (Some(frame), SurfaceAcquireStatus::Success)
                         }
-                        Err(err) => {
-                            match self.surface_lifecycle.on_surface_result(
-                                Err(&err),
-                                inner_size.width,
-                                inner_size.height,
-                                max_dim,
-                            ) {
-                                SurfaceAcquireOutcome::ExitApp => {
-                                    eprintln!("Fatal wgpu surface OutOfMemory; exiting cleanly.");
-                                    self.input_mgr.stop_ffb();
-                                    event_loop.exit();
-                                    return;
-                                }
-                                SurfaceAcquireOutcome::Reconfigure { width, height } => {
+                        wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                            (Some(frame), SurfaceAcquireStatus::Suboptimal)
+                        }
+                        wgpu::CurrentSurfaceTexture::Timeout => {
+                            (None, SurfaceAcquireStatus::Timeout)
+                        }
+                        wgpu::CurrentSurfaceTexture::Occluded => {
+                            (None, SurfaceAcquireStatus::Occluded)
+                        }
+                        wgpu::CurrentSurfaceTexture::Outdated => {
+                            (None, SurfaceAcquireStatus::Outdated)
+                        }
+                        wgpu::CurrentSurfaceTexture::Lost => (None, SurfaceAcquireStatus::Lost),
+                        wgpu::CurrentSurfaceTexture::Validation => {
+                            (None, SurfaceAcquireStatus::Validation)
+                        }
+                    };
+                    match self.surface_lifecycle.on_surface_result(
+                        status,
+                        inner_size.width,
+                        inner_size.height,
+                        max_dim,
+                    ) {
+                        SurfaceAcquireOutcome::Render {
+                            reconfigure_after_present,
+                        } => {
+                            if let Some(frame) = frame_opt {
+                                let view = frame
+                                    .texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default());
+                                renderer.render_to_view(&view, cfg.width, cfg.height, &self.camera);
+                                renderer.queue().present(frame);
+                                if reconfigure_after_present
+                                    && let SurfaceLifecycleAction::Configure { width, height } =
+                                        self.surface_lifecycle.on_resize(
+                                            inner_size.width,
+                                            inner_size.height,
+                                            max_dim,
+                                        )
+                                {
                                     self.width = width;
                                     self.height = height;
                                     cfg.width = width;
                                     cfg.height = height;
                                     surface.configure(renderer.device(), cfg);
                                 }
-                                SurfaceAcquireOutcome::Suspend => {
-                                    self.input_mgr.stop_ffb();
-                                    return;
-                                }
-                                SurfaceAcquireOutcome::SkipFrame => {
-                                    eprintln!("Warning: wgpu surface acquire skipped ({err:?})");
-                                }
-                                SurfaceAcquireOutcome::Render { .. } => {}
+                            }
+                        }
+                        SurfaceAcquireOutcome::Reconfigure { width, height } => {
+                            self.width = width;
+                            self.height = height;
+                            cfg.width = width;
+                            cfg.height = height;
+                            surface.configure(renderer.device(), cfg);
+                        }
+                        SurfaceAcquireOutcome::Suspend => {
+                            self.input_mgr.stop_ffb();
+                            return;
+                        }
+                        SurfaceAcquireOutcome::SkipFrame => {
+                            if status != SurfaceAcquireStatus::Occluded {
+                                eprintln!("Warning: wgpu surface acquire skipped ({status:?})");
                             }
                         }
                     }
@@ -26557,9 +26590,15 @@ mod tests {
         );
         assert!(lc.should_render());
 
-        // Suboptimal frame renders and requests post-present reconfigure.
+        // Normal and suboptimal frames render, with suboptimal requesting post-present reconfigure.
         assert_eq!(
-            lc.on_surface_result(Ok(true), 1920, 1080, 8192),
+            lc.on_surface_result(super::SurfaceAcquireStatus::Success, 1920, 1080, 8192),
+            super::SurfaceAcquireOutcome::Render {
+                reconfigure_after_present: false
+            }
+        );
+        assert_eq!(
+            lc.on_surface_result(super::SurfaceAcquireStatus::Suboptimal, 1920, 1080, 8192),
             super::SurfaceAcquireOutcome::Render {
                 reconfigure_after_present: true
             }
@@ -26567,32 +26606,33 @@ mod tests {
 
         // Lost / Outdated refresh dimensions from window.inner_size().
         assert_eq!(
-            lc.on_surface_result(Err(&wgpu::SurfaceError::Lost), 1600, 900, 8192),
+            lc.on_surface_result(super::SurfaceAcquireStatus::Lost, 1600, 900, 8192),
             super::SurfaceAcquireOutcome::Reconfigure {
                 width: 1600,
                 height: 900
             }
         );
         assert_eq!(
-            lc.on_surface_result(Err(&wgpu::SurfaceError::Outdated), 0, 0, 8192),
+            lc.on_surface_result(super::SurfaceAcquireStatus::Outdated, 0, 0, 8192),
             super::SurfaceAcquireOutcome::Suspend
         );
         assert!(!lc.should_render());
 
-        // Timeout / Other skip without exiting.
+        // Timeout / Occluded / Validation skip without suspending.
         let _ = lc.on_resize(1280, 720, 8192);
         assert_eq!(
-            lc.on_surface_result(Err(&wgpu::SurfaceError::Timeout), 1280, 720, 8192),
+            lc.on_surface_result(super::SurfaceAcquireStatus::Timeout, 1280, 720, 8192),
+            super::SurfaceAcquireOutcome::SkipFrame
+        );
+        assert_eq!(
+            lc.on_surface_result(super::SurfaceAcquireStatus::Occluded, 1280, 720, 8192),
+            super::SurfaceAcquireOutcome::SkipFrame
+        );
+        assert_eq!(
+            lc.on_surface_result(super::SurfaceAcquireStatus::Validation, 1280, 720, 8192),
             super::SurfaceAcquireOutcome::SkipFrame
         );
         assert!(lc.should_render());
-
-        // OutOfMemory transitions cleanly to ExitApp.
-        assert_eq!(
-            lc.on_surface_result(Err(&wgpu::SurfaceError::OutOfMemory), 1280, 720, 8192),
-            super::SurfaceAcquireOutcome::ExitApp
-        );
-        assert!(!lc.should_render());
     }
 
     #[test]

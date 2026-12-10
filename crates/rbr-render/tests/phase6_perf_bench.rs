@@ -1081,6 +1081,7 @@ fn measure_gpu_ms(
         dimension: wgpu::TextureDimension::D2,
         format: renderer.config().color_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1088,7 +1089,7 @@ fn measure_gpu_ms(
     // Warmup 2 frames.
     for _ in 0..2 {
         renderer.render_to_view(&view, width, height, cam);
-        renderer.device().poll(wgpu::Maintain::Wait);
+        let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
     }
 
     let mut samples = Vec::with_capacity(frames);
@@ -1096,7 +1097,7 @@ fn measure_gpu_ms(
     for _ in 0..frames {
         let t0 = Instant::now();
         renderer.render_to_view(&view, width, height, cam);
-        renderer.device().poll(wgpu::Maintain::Wait);
+        let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     let avg_ms = (t_batch.elapsed().as_secs_f64() * 1000.0) / frames.max(1) as f64;

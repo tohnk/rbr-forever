@@ -9,9 +9,9 @@ ab_glyph = "0.2"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-pollster = "0.4"
+pollster = "1"
 rbr-formats = { path = "../rbr-formats" }
-wgpu = "24"
+wgpu = "31"
 
 [lints]
 workspace = true

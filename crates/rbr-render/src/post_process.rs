@@ -189,7 +189,7 @@ impl PostProcessRenderer {
     pub(crate) const PIPELINE_COUNT: usize = 5;
 
     pub(crate) fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
-        let srgb_target = color_format.is_srgb();
+        let srgb_target = color_format.has_srgb_suffix();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("pp_linear_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -197,7 +197,7 @@ impl PostProcessRenderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -243,8 +243,8 @@ impl PostProcessRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pp_pipeline_layout"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rbr_post_process_shader"),
@@ -277,7 +277,7 @@ impl PostProcessRenderer {
                 },
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -427,6 +427,7 @@ impl PostProcessRenderer {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -542,6 +543,7 @@ impl PostProcessRenderer {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: dst,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: if clear {
@@ -555,6 +557,7 @@ impl PostProcessRenderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if let Some([sx, sy, sw, sh]) = scissor {
             if sw == 0 || sh == 0 {

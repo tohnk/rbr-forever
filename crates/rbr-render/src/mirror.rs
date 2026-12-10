@@ -163,6 +163,7 @@ impl RearviewMirrorRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -179,6 +180,7 @@ impl RearviewMirrorRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -307,8 +309,8 @@ impl RearviewMirrorRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rearview_mirror_overlay_layout"),
-            bind_group_layouts: &[&overlay_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&overlay_bgl)],
+            immediate_size: 0,
         });
         let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rearview_mirror_overlay_pipeline"),
@@ -335,7 +337,7 @@ impl RearviewMirrorRenderer {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -349,7 +351,7 @@ impl RearviewMirrorRenderer {
             overlay_bind_group,
             overlay_rect_buf,
             last_overlay_uniform: None,
-            encode_srgb: !color_format.is_srgb(),
+            encode_srgb: !color_format.has_srgb_suffix(),
         }
     }
 }
@@ -411,6 +413,7 @@ impl RearviewMirrorRenderer {
             label: Some("rbr_virtual_mirror_overlay_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -420,6 +423,7 @@ impl RearviewMirrorRenderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.overlay_pipeline);
         if let Some([vx, vy, vw, vh]) = viewport_rect

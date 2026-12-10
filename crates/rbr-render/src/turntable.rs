@@ -268,7 +268,7 @@ impl CarTurntableRenderer {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp: 8,
             ..Default::default()
         });
@@ -294,6 +294,7 @@ impl CarTurntableRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -460,6 +461,7 @@ impl CarTurntableRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         queue.write_texture(
@@ -539,23 +541,23 @@ impl CarTurntableRenderer {
 
         let shadow_mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("turntable_shadow_mesh_pl"),
-            bind_group_layouts: &[&shadow_frame_bgl, &draw_bgl, &tex_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&shadow_frame_bgl), Some(&draw_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
         });
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("turntable_mesh_pl"),
-            bind_group_layouts: &[&frame_bgl, &draw_bgl, &tex_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&frame_bgl), Some(&draw_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
         });
         let backdrop_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("turntable_backdrop_pl"),
             bind_group_layouts: &[],
-            push_constant_ranges: &[],
+            immediate_size: 0,
         });
         let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("turntable_overlay_pl"),
-            bind_group_layouts: &[&overlay_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&overlay_bgl)],
+            immediate_size: 0,
         });
 
         let rtt_format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -567,7 +569,7 @@ impl CarTurntableRenderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_shadow"),
-                    buffers: &[GpuVertex::LAYOUT],
+                    buffers: &[Some(GpuVertex::LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: None,
@@ -579,8 +581,8 @@ impl CarTurntableRenderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState {
                         constant: 2,
@@ -589,7 +591,7 @@ impl CarTurntableRenderer {
                     },
                 }),
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             });
 
@@ -600,7 +602,7 @@ impl CarTurntableRenderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_shadow"),
-                    buffers: &[GpuVertex::LAYOUT],
+                    buffers: &[Some(GpuVertex::LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -617,8 +619,8 @@ impl CarTurntableRenderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState {
                         constant: 2,
@@ -627,7 +629,7 @@ impl CarTurntableRenderer {
                     },
                 }),
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             });
 
@@ -653,8 +655,8 @@ impl CarTurntableRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Always,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -663,7 +665,7 @@ impl CarTurntableRenderer {
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -679,7 +681,7 @@ impl CarTurntableRenderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_mesh"),
-                    buffers: &[GpuVertex::LAYOUT],
+                    buffers: &[Some(GpuVertex::LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -700,8 +702,8 @@ impl CarTurntableRenderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: depth_write,
-                    depth_compare,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(depth_compare),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -710,7 +712,7 @@ impl CarTurntableRenderer {
                     mask: !0,
                     alpha_to_coverage_enabled: false,
                 },
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -788,7 +790,7 @@ impl CarTurntableRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -826,7 +828,7 @@ impl CarTurntableRenderer {
             plinth_index_count: plinth_inds.len() as u32,
             plinth_draw_bg,
             overlay_uniform_buf,
-            encode_srgb: !color_format.is_srgb(),
+            encode_srgb: !color_format.has_srgb_suffix(),
             msaa_samples,
             rtt: None,
             car: None,
@@ -1071,6 +1073,7 @@ impl CarTurntableRenderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: rtt_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             let msaa_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1085,6 +1088,7 @@ impl CarTurntableRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: rtt_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let resolved_view = resolved_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1097,6 +1101,7 @@ impl CarTurntableRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1371,6 +1376,7 @@ impl CarTurntableRenderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             spass.set_bind_group(0, &self.shadow_frame_bind_group, &[]);
             spass.set_vertex_buffer(0, car.vertex_buffer.slice(..));
@@ -1436,6 +1442,7 @@ impl CarTurntableRenderer {
                 label: Some("turntable_studio_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: color_view,
+                    depth_slice: None,
                     resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1457,6 +1464,7 @@ impl CarTurntableRenderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
 
             // 2a. Fullscreen studio cyclorama gradient
@@ -1612,6 +1620,7 @@ impl CarTurntableRenderer {
             label: Some("turntable_overlay_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -1621,6 +1630,7 @@ impl CarTurntableRenderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.overlay_pipeline);
         pass.set_bind_group(0, &rtt.overlay_bind_group, &[]);
