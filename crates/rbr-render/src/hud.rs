@@ -13565,6 +13565,91 @@ mod tests {
             HudBatch, HudCustomization, HudDashMode, HudLampState, HudState, HudVertex,
             HudWarnings, draw_minidash_cluster, draw_stage_timer_panel,
         };
+        // A5-R2-2: Vector fallback (`generic: None`) on BOTH Digidash and Minidash must paint
+        // `HudLampState::Warn` pure red `srgb(255, 52, 44, 1.0)` (NOT amber `srgb(255, 180, 36, 1.0)`).
+        // Run BEFORE `if !atlas.available { return; }` so this asset-free regression guard runs in CI too!
+        let vec_hud = HudState {
+            stage_name: "HARWOOD FOREST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:45.12".to_string(),
+            penalty_text: None,
+            progress_01: 0.45,
+            distance_remaining_m: 2000.0,
+            distance_driven_m: 1600.0,
+            speed_kmh: 95.0,
+            engine_rpm: 4500.0,
+            redline_rpm: 8000.0,
+            shift_upshift_rpm: Some(7500.0),
+            is_top_gear: false,
+            turbo_boost_01: 0.4,
+            turbo_pressure_pa: Some(120_000.0),
+            engine_temp_c: 90.0,
+            gear_label: "3".to_string(),
+            auto_shift: false,
+            throttle: 0.5,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.0,
+            ffb_output: 0.0,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "COCKPIT".to_string(),
+            input_label: "WHEEL".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: HudDashMode::Minidash,
+            warnings: HudWarnings {
+                coolant: HudLampState::Warn,
+                ..HudWarnings::default()
+            },
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            hud_config: HudCustomization::default(),
+            countdown_overlay: None,
+        };
+        let expected_red = super::srgb(255, 52, 44, 1.0);
+        let old_amber = super::srgb(255, 180, 36, 1.0);
+        for dash_mode in [HudDashMode::Digidash, HudDashMode::Minidash] {
+            let mut h_vec = vec_hud.clone();
+            h_vec.dash_mode = dash_mode;
+            let (mut vv, mut vi) = (Vec::new(), Vec::new());
+            {
+                let mut b = HudBatch::new_for_test(1280.0, 720.0, &mut vv, &mut vi);
+                match dash_mode {
+                    HudDashMode::Digidash => {
+                        super::draw_digidash_cluster(&mut b, &h_vec, 200.0, 1280.0, 720.0, 1.0, 1.0);
+                    }
+                    HudDashMode::Minidash => {
+                        draw_minidash_cluster(&mut b, &h_vec, 200.0, 1280.0, 720.0, 1.0, 1.0);
+                    }
+                    _ => {}
+                }
+            }
+            let has_red_warn = vv.iter().any(|v| {
+                v.params[0] == 0.0
+                    && (v.color[0] - expected_red[0]).abs() < 1e-3
+                    && (v.color[1] - expected_red[1]).abs() < 1e-3
+                    && (v.color[2] - expected_red[2]).abs() < 1e-3
+            });
+            let has_amber_warn = vv.iter().any(|v| {
+                v.params[0] == 0.0
+                    && (v.color[0] - old_amber[0]).abs() < 1e-3
+                    && (v.color[1] - old_amber[1]).abs() < 1e-3
+                    && (v.color[2] - old_amber[2]).abs() < 1e-3
+            });
+            assert!(
+                has_red_warn && !has_amber_warn,
+                "A5-R2-2 ({dash_mode:?} vector fallback): coolant Warn lamp must emit red (not amber)"
+            );
+        }
+
         let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
         let atlas = crate::hud_generic::GenericHudAtlas::load(Some(&game_root));
         if !atlas.available {
@@ -13745,69 +13830,56 @@ mod tests {
             );
         }
 
-        // A5-R2-1: Custom `hud_size` outside `(64..=420, 48..=320)` (e.g. `[500, 400]` and `[40, 30]`)
-        // uses identical `res_scale`/`digi_scale` between `draw_minidash_cluster` and `draw_minidash_cluster_sprites`.
-        for custom_sz in [[500, 400], [40, 30]] {
+        // A5-R2-1: Custom `hud_size` outside `(64..=420, 48..=320)` (`[500, 400]` and `[40, 30]`)
+        // uses identical `res_scale`/`digi_scale` between `draw_minidash_cluster` and
+        // `draw_minidash_cluster_sprites`: tight bounds discriminate reverting to `(64..=420, 48..=320)`
+        // (where `[500, 400]` drops `rpm7_right` to `ox+84.1` and `[40, 30]` crushes `gear` to `ox+57.4`
+        // & pushes `rpm7_right` to `ox+183.1`).
+        let ox = 1280.0 - 244.0 - 18.0;
+        let ndc_x_to_px = |nx: f32| (nx + 1.0) * 0.5 * 1280.0;
+        {
             let mut ml = mini_640.clone();
-            ml.hud_size = custom_sz;
-            let mut h_custom = hud.clone();
-            h_custom.minidash_layout = Some(std::sync::Arc::new(ml));
-            h_custom.digidash_layout = None;
+            ml.hud_size = [500, 400];
+            let mut h_big = hud.clone();
+            h_big.minidash_layout = Some(std::sync::Arc::new(ml));
+            h_big.digidash_layout = None;
             let (mut cv, mut ci) = (Vec::new(), Vec::new());
             {
                 let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut cv, &mut ci, Some(&atlas));
-                draw_minidash_cluster(&mut b, &h_custom, 200.0, 1280.0, 720.0, 1.0, 1.0);
+                draw_minidash_cluster(&mut b, &h_big, 200.0, 1280.0, 720.0, 1.0, 1.0);
             }
             let rpm7_q = find_sprite_quad(&cv, rbr_formats::generic_bnk::hud_sprites::RPM_NUMBERS[6])
-                .expect("custom hud_size RPM '7' quad");
-            let ndc_x_to_px = |nx: f32| (nx + 1.0) * 0.5 * 1280.0;
+                .expect("custom [500, 400] RPM '7' quad");
             let rpm7_right_px = ndc_x_to_px(rpm7_q[1].pos[0]);
-            let ox = 1280.0 - 244.0 - 18.0;
             assert!(
-                rpm7_right_px <= ox + 225.0,
-                "A5-R2-1 (hud_size={custom_sz:?}): RPM '7' right={rpm7_right_px:.1}px must stay unclamped (consistent scale)"
+                rpm7_right_px >= ox + 105.0 && rpm7_right_px <= ox + 135.0,
+                "A5-R2-1 ([500, 400]): RPM '7' right={rpm7_right_px:.1}px must sit in [{:.1}, {:.1}] (rejecting mismatched digi_scale 1.0 -> ox+84.1)",
+                ox + 105.0,
+                ox + 135.0
             );
         }
-
-        // A5-R2-2: Vector fallback (`generic: None`) on BOTH Digidash and Minidash must paint
-        // `HudLampState::Warn` pure red `srgb(255, 52, 44, 1.0)` (NOT amber `srgb(255, 180, 36, 1.0)`).
-        let expected_red = super::srgb(255, 52, 44, 1.0);
-        let old_amber = super::srgb(255, 180, 36, 1.0);
-        for dash_mode in [HudDashMode::Digidash, HudDashMode::Minidash] {
-            let mut h_vec = hud.clone();
-            h_vec.dash_mode = dash_mode;
-            h_vec.warnings = HudWarnings {
-                coolant: HudLampState::Warn,
-                ..HudWarnings::default()
-            };
-            let (mut vv, mut vi) = (Vec::new(), Vec::new());
+        {
+            let mut ml = mini_640.clone();
+            ml.hud_size = [40, 30];
+            let mut h_small = hud.clone();
+            h_small.minidash_layout = Some(std::sync::Arc::new(ml));
+            h_small.digidash_layout = None;
+            let (mut cv, mut ci) = (Vec::new(), Vec::new());
             {
-                let mut b = HudBatch::new_for_test(1280.0, 720.0, &mut vv, &mut vi);
-                match dash_mode {
-                    HudDashMode::Digidash => {
-                        super::draw_digidash_cluster(&mut b, &h_vec, 200.0, 1280.0, 720.0, 1.0, 1.0);
-                    }
-                    HudDashMode::Minidash => {
-                        draw_minidash_cluster(&mut b, &h_vec, 200.0, 1280.0, 720.0, 1.0, 1.0);
-                    }
-                    _ => {}
-                }
+                let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut cv, &mut ci, Some(&atlas));
+                draw_minidash_cluster(&mut b, &h_small, 200.0, 1280.0, 720.0, 1.0, 1.0);
             }
-            let has_red_warn = vv.iter().any(|v| {
-                v.params[0] == 0.0
-                    && (v.color[0] - expected_red[0]).abs() < 1e-3
-                    && (v.color[1] - expected_red[1]).abs() < 1e-3
-                    && (v.color[2] - expected_red[2]).abs() < 1e-3
-            });
-            let has_amber_warn = vv.iter().any(|v| {
-                v.params[0] == 0.0
-                    && (v.color[0] - old_amber[0]).abs() < 1e-3
-                    && (v.color[1] - old_amber[1]).abs() < 1e-3
-                    && (v.color[2] - old_amber[2]).abs() < 1e-3
-            });
+            let gear_q = find_sprite_quad(&cv, rbr_formats::generic_bnk::hud_sprites::GEAR_BACKLIGHT)
+                .expect("custom [40, 30] GEAR_BACKLIGHT quad");
+            let rpm7_q = find_sprite_quad(&cv, rbr_formats::generic_bnk::hud_sprites::RPM_NUMBERS[6])
+                .expect("custom [40, 30] RPM '7' quad");
+            let gear_px = ndc_x_to_px(gear_q[0].pos[0]);
+            let rpm7_right_px = ndc_x_to_px(rpm7_q[1].pos[0]);
             assert!(
-                has_red_warn && !has_amber_warn,
-                "A5-R2-2 ({dash_mode:?} vector fallback): coolant Warn lamp must emit red (not amber)"
+                gear_px > ox + 80.0 && rpm7_right_px <= ox + 170.0,
+                "A5-R2-1 ([40, 30]): gear_px={gear_px:.1} (> {:.1}) & rpm7_right={rpm7_right_px:.1} (<= {:.1}) must not mismatch res_scale",
+                ox + 80.0,
+                ox + 170.0
             );
         }
 

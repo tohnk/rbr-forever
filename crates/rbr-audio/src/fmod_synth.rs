@@ -6889,7 +6889,8 @@ mod unsorted_lookup_tests {
         );
 
         // A3-R2-1: `DiscreteRuntimeInstrument.instrument_index` stays aligned with `ev.instruments`
-        // even when an earlier instrument (`ev.instruments[0]`) is missing from `pool`.
+        // across BOTH `trigger` (`4403`) AND `next_stereo_sample` AHDSR (`4549`) even when
+        // `ev.instruments[0]` is missing from `pool`.
         let mut ev_missing_first = ev.clone();
         let mut missing_inst = ev.instruments[0].clone();
         missing_inst.samples[0].sample_index = 999; // absent from `pool`
@@ -6908,7 +6909,7 @@ mod unsorted_lookup_tests {
         let mut disc_aligned = FmodDiscreteRuntime::from_graph_with_modulators(
             &ev_missing_first,
             &[],
-            &[inst1_so_curve],
+            std::slice::from_ref(&inst1_so_curve),
             &pool,
             48_000.0,
         )
@@ -6918,6 +6919,62 @@ mod unsorted_lookup_tests {
         assert!(
             aligned_l > 0.85,
             "A3-R2-1: skipped ev.instruments[0] must not shift ev.instruments[1]'s pid=11 curve (got {aligned_l:.3})"
+        );
+        // Also discriminate `next_stereo_sample` (`4549`): an AHDSR on skipped `instrument_index: Some(0)`
+        // must NOT mute `ev.instruments[1]`, whereas an AHDSR on `instrument_index: Some(1)` MUST mute it at t=0!
+        let make_mute_ahdsr = |inst_idx: Option<usize>, smp_idx: Option<usize>, gid: u8| {
+            FmodEventModulatorBinding {
+                instrument_index: inst_idx,
+                sample_index: smp_idx,
+                property_id: 0,
+                modulator: FmodModulator {
+                    guid: FmodGuid([gid; 16]),
+                    owner_guid: FmodGuid([2; 16]),
+                    property_id: 0,
+                    kind: FmodModulatorKind::Ahdsr {
+                        initial_value: -80.0,
+                        peak_value: 0.0,
+                        sustain_value: 0.0,
+                        final_value: -80.0,
+                        attack_time_ms: 500.0,
+                        hold_time_ms: 0.0,
+                        decay_time_ms: 0.0,
+                        release_time_ms: 0.0,
+                        attack_shape: 0.0,
+                        decay_shape: 0.0,
+                        release_shape: 0.0,
+                    },
+                    param_curves: Vec::new(),
+                },
+            }
+        };
+        let mut disc_skip_ahdsr0 = FmodDiscreteRuntime::from_graph_with_modulators(
+            &ev_missing_first,
+            &[make_mute_ahdsr(Some(0), None, 30)],
+            std::slice::from_ref(&inst1_so_curve),
+            &pool,
+            48_000.0,
+        )
+        .unwrap();
+        assert!(disc_skip_ahdsr0.trigger(&p, 0.0, 1.0));
+        let (ah0_l, _) = disc_skip_ahdsr0.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            ah0_l > 0.85,
+            "A3-R2-1: AHDSR on skipped ev.instruments[0] must NOT mute ev.instruments[1] in next_stereo_sample (got {ah0_l:.4})"
+        );
+        let mut disc_skip_ahdsr1 = FmodDiscreteRuntime::from_graph_with_modulators(
+            &ev_missing_first,
+            &[make_mute_ahdsr(Some(1), None, 31)],
+            &[inst1_so_curve],
+            &pool,
+            48_000.0,
+        )
+        .unwrap();
+        assert!(disc_skip_ahdsr1.trigger(&p, 0.0, 1.0));
+        let (ah1_l, _) = disc_skip_ahdsr1.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            ah1_l.abs() < 1e-4,
+            "A3-R2-1: AHDSR on ev.instruments[1] must mute it at t=0 in next_stereo_sample (got {ah1_l:.5})"
         );
 
         // A3-R2-2 & A3-R2-3: Discriminate `sample_index: Some(0)` vs `Some(1)` scoping across both
@@ -7002,6 +7059,131 @@ mod unsorted_lookup_tests {
         assert!(
             s1_l.abs() < 1e-4,
             "A3-R2-2: sample_index=Some(1) AHDSR must mute sample_idx 1 at t=0 (got {s1_l:.5})"
+        );
+
+        // Discriminate `sample_discrete_trigger` Randomizer `sample_index` guard (`1937`):
+        // Randomizer `pid=11` (start offset 90%) scoped strictly to `sample_index: Some(1)` must
+        // NOT alter `sample_idx 0`'s start phase (`0.2` segment), while a `Some(0)` randomizer MUST!
+        let sample1_rand_so = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: Some(1),
+            property_id: 11,
+            modulator: FmodModulator {
+                guid: FmodGuid([32; 16]),
+                owner_guid: FmodGuid([2; 16]),
+                property_id: 11,
+                kind: FmodModulatorKind::Randomizer { amount: 90.0 },
+                param_curves: Vec::new(),
+            },
+        };
+        let mut disc_rand_scoped = FmodDiscreteRuntime::from_graph_with_modulators(
+            &ev_muit,
+            std::slice::from_ref(&sample1_rand_so),
+            &[],
+            &pool2,
+            48_000.0,
+        )
+        .unwrap();
+        assert!(disc_rand_scoped.trigger(&p, 0.1, 1.0));
+        assert!(
+            disc_rand_scoped.active_voices[0].unwrap().phase == 0.0,
+            "A3-R2-2: sample_index=Some(1) Randomizer pid=11 must NOT offset discrete sample_idx 0"
+        );
+        let mut disc_rand_hit = FmodDiscreteRuntime::from_graph_with_modulators(
+            &ev_muit,
+            &[FmodEventModulatorBinding {
+                sample_index: Some(0),
+                ..sample1_rand_so.clone()
+            }],
+            &[],
+            &pool2,
+            48_000.0,
+        )
+        .unwrap();
+        assert!(disc_rand_hit.trigger(&p, 0.1, 1.0));
+        assert!(
+            disc_rand_hit.active_voices[0].unwrap().phase > 0.0,
+            "A3-R2-2: sample_index=Some(0) Randomizer pid=11 must offset discrete sample_idx 0"
+        );
+
+        // Discriminate `FmodContinuousEvent` `sample_index` scoping across ALL 3 continuous guards:
+        // `sample_layer_trigger` Randomizer (`1895`), `step_layer_mod` AHDSR (`1973`), and `step_layer_mod` LFO (`1988`)!
+        // Make sample 0 highest weight (`90.0`) so `initial_variant == 0` (`sample_idx == 0`), and attach
+        // `sample_index: Some(1)` AHDSR (-80 dB), Randomizer (vol 24 dB), and LFO (-24 dB at phase=-90° dir=-100).
+        let mut ev_muit_cont = ev_muit.clone();
+        ev_muit_cont.instruments[0].samples[0].weight = 90.0;
+        ev_muit_cont.instruments[0].samples[1].weight = 10.0;
+        let sample1_rand_vol = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: Some(1),
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([33; 16]),
+                owner_guid: FmodGuid([2; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Randomizer { amount: 24.0 },
+                param_curves: Vec::new(),
+            },
+        };
+        let sample1_lfo_att = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: Some(1),
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([34; 16]),
+                owner_guid: FmodGuid([2; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Lfo {
+                    shape: 0,
+                    rate_hz: 0.0,
+                    depth: 24.0,
+                    phase_deg: -90.0,
+                    direction: -100.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        // With `sample_index: Some(1)` on AHDSR, Randomizer, and LFO while active `sample_idx == 0`:
+        // `mod_rand_vol_db` must stay 0.0 AND `step_layer_mod` must return `(1.0, 1.0)` (no mute/attenuation)!
+        let mut cont_muit_miss = FmodContinuousEvent::from_graph_with_modulators(
+            &ev_muit_cont,
+            &[
+                sample1_only_ahdsr.clone(),
+                sample1_rand_vol.clone(),
+                sample1_lfo_att.clone(),
+            ],
+            &[],
+            &pool2,
+            48_000.0,
+        )
+        .unwrap();
+        cont_muit_miss.update_targets(p);
+        assert!(
+            cont_muit_miss.layers[0].mod_rand_vol_db == 0.0,
+            "A3-R2-2: sample_index=Some(1) Randomizer must NOT apply to continuous sample_idx 0"
+        );
+        let (miss_g, _) = cont_muit_miss
+            .modulators
+            .step_layer_mod(0, 0, true, 48_000.0);
+        assert!(
+            (miss_g - 1.0).abs() < 1e-5,
+            "A3-R2-2: sample_index=Some(1) AHDSR & LFO must NOT attenuate continuous sample_idx 0 (got {miss_g})"
+        );
+        // Conversely, switching active `sample_idx == 1` applies BOTH the AHDSR & LFO (`gain == 0.0`)!
+        let (hit_ahdsr_g, _) = cont_muit_miss
+            .modulators
+            .step_layer_mod(0, 1, true, 48_000.0);
+        assert!(
+            hit_ahdsr_g < 1e-4,
+            "A3-R2-2: sample_index=Some(1) AHDSR+LFO must attenuate continuous sample_idx 1 (got {hit_ahdsr_g})"
+        );
+        // Isolate LFO-only (`sample_index: Some(1)` vs `Some(0)`) so `1988` is independently discriminated from `1973`!
+        let mut lfo_only_rt = EventModulatorRuntime::from_bindings(&[sample1_lfo_att], &[]);
+        let (lfo_miss_g, _) = lfo_only_rt.step_layer_mod(0, 0, true, 48_000.0);
+        let (lfo_hit_g, _) = lfo_only_rt.step_layer_mod(0, 1, true, 48_000.0);
+        assert!(
+            (lfo_miss_g - 1.0).abs() < 1e-5 && lfo_hit_g < 0.1,
+            "A3-R2-2: sample_index=Some(1) LFO must leave sample_idx 0 at 1.0 ({lfo_miss_g}) and attenuate sample_idx 1 ({lfo_hit_g})"
         );
 
         // Finite `FmodVoiceLayer` (`loop_count: 0`) with `range_gates`, `Randomizer pid=0`,

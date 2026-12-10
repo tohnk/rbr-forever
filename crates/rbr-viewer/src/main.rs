@@ -33957,6 +33957,103 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             Some((0, false)),
             "A6-R2-1: committing SingleStage must clear prior campaign track_id"
         );
+
+        // A6-R2-1 (real `handle_key` lifecycle):
+        // 1. Season wrap (`next_idx == 0` on finished final rally) sets `pending_launch_fresh_season`
+        //    so `resolve_launch_rally_splash` suppresses `LOAD_02` on Stage 1 of the new season.
+        // 2. `cancel_pending_launch()` resets `pending_launch_fresh_season` while preserving
+        //    `last_campaign_splash_track_id`.
+        // 3. `[N]` abandon (`KeyCode::KeyN`) clears `last_campaign_splash_track_id`.
+        menu.active_tab = super::MenuTab::Rally;
+        menu.selected_rally_idx = 0;
+        let start_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(start_cmd, super::MenuCommand::LaunchDrive { .. }));
+        let _ = menu.commit_launched_drive();
+        menu.record_committed_launch_stage(Some("Maps/track-31_O"));
+        let last_rally_idx = menu.season.rallies.len().saturating_sub(1);
+        menu.selected_rally_idx = last_rally_idx;
+        if let Some(camp) = menu.active_campaign.as_mut() {
+            camp.rally_index = last_rally_idx;
+            camp.rally_finished = true;
+        }
+        let wrap_cmd = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(wrap_cmd, super::MenuCommand::LaunchDrive { .. }));
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(10)),
+            Some((0, false)),
+            "A6-R2-1: season wrap (next_idx == 0) must set pending_launch_fresh_season and suppress LOAD_02"
+        );
+        menu.cancel_pending_launch();
+        menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(10)),
+            Some((0, true)),
+            "A6-R2-1: cancel_pending_launch must reset pending_launch_fresh_season while preserving last_campaign_splash_track_id"
+        );
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyN, false);
+        menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            menu.resolve_launch_rally_splash(Some(10)),
+            Some((0, false)),
+            "A6-R2-1: [N] abandon via handle_key must clear last_campaign_splash_track_id"
+        );
+
+        // A6-R2-1 (real headless `ViewerApp` wiring across sync LaunchDrive, async commit_loaded_payload,
+        // and commit_game_root_hot_swap):
+        let mut cli = test_cli_args(root.to_path_buf());
+        cli.no_countdown = true;
+        cli.no_audio = true;
+        cli.no_hud = true;
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+        app.menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        let _ = app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-31_E".to_string(),
+            car_sgc: "Cars/XSARA/XSARA.sgc".to_string(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+            initial_wear: None,
+        });
+        assert!(app.rig.is_some(), "sync LaunchDrive must load headless rig");
+        app.menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            app.menu.resolve_launch_rally_splash(Some(41)),
+            Some((3, true)),
+            "A6-R2-1: ViewerApp sync LaunchDrive must record committed track-31 so track-41 triggers LOAD_02"
+        );
+        // Async commit path (`commit_loaded_payload`) records committed track-41 (`country 3`),
+        // so same-country track-42 yields `(3, false)` and cross-country track-10 yields `(0, true)`.
+        let mut loaded_rig = app.rig.take().unwrap().map_audio(|_| None);
+        loaded_rig.stage_spec = "Maps/track-41_O".to_string();
+        app.menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        app.commit_loaded_payload(super::AsyncLoadPayload::Drive {
+            scene: Box::new(super::empty_scene_for_root(&root)),
+            rig: Some(Box::new(loaded_rig)),
+            from_menu_launch: true,
+        });
+        app.menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            app.menu.resolve_launch_rally_splash(Some(42)),
+            Some((3, false)),
+            "A6-R2-1: commit_loaded_payload(Drive) must update last_campaign_splash_track_id to 41"
+        );
+        assert_eq!(
+            app.menu.resolve_launch_rally_splash(Some(10)),
+            Some((0, true)),
+            "A6-R2-1: commit_loaded_payload(Drive) track-41 -> track-10 must trigger LOAD_02"
+        );
+        // `commit_game_root_hot_swap` replaces `self.menu` and clears campaign track history.
+        assert!(app.commit_game_root_hot_swap(root.to_path_buf()));
+        app.menu.prepare_launch_mode(crate::menu::ActiveRunMode::RallyCampaign);
+        assert_eq!(
+            app.menu.resolve_launch_rally_splash(Some(10)),
+            Some((0, false)),
+            "A6-R2-1: commit_game_root_hot_swap must reset last_campaign_splash_track_id"
+        );
         let _ = std::fs::remove_dir_all(&tmp_saves);
 
         let rally_sp = crate::ViewerApp::load_stage_loading_splash(

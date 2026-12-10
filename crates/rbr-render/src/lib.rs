@@ -261,9 +261,22 @@ mod splash_decode_tests {
         assert_eq!((jw, jh), (2, 2));
         assert_eq!(jrgba.len(), 16);
 
-        // 4. Oversized PNG IHDR (`16384 x 16384`) is rejected BEFORE pixel buffer allocation!
-        //    (Contains only a 33-byte PNG signature + IHDR chunk — no IDAT needed to trigger OOM
-        //    if `into_dimensions()` were not checked before `decode()`.)
+        // 4. Oversized PNG header (`16384 x 16384` IHDR + empty IDAT with genuine IEEE CRC32s)
+        //    succeeds in `ImageReader::into_dimensions()` and is rejected pre-allocation on `w > 8192`.
+        let ieee_crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        };
         let mut big_png = Vec::new();
         big_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         big_png.extend_from_slice(&13u32.to_be_bytes());
@@ -272,20 +285,21 @@ mod splash_decode_tests {
         ihdr.extend_from_slice(&16384u32.to_be_bytes());
         ihdr.extend_from_slice(&16384u32.to_be_bytes());
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-        // Compute genuine IEEE CRC32 so PNG header parsing succeeds and rejects strictly on `w > 8192`.
-        let mut crc = 0xFFFF_FFFFu32;
-        for &byte in &ihdr {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if (crc & 1) != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
         big_png.extend_from_slice(&ihdr);
-        big_png.extend_from_slice(&(!crc).to_be_bytes());
+        big_png.extend_from_slice(&ieee_crc32(&ihdr).to_be_bytes());
+        // Empty IDAT chunk so `png::Decoder::read_info()` reaches `IDAT` and returns `Ok((16384, 16384))`.
+        big_png.extend_from_slice(&0u32.to_be_bytes());
+        big_png.extend_from_slice(b"IDAT");
+        big_png.extend_from_slice(&ieee_crc32(b"IDAT").to_be_bytes());
+        assert_eq!(
+            image::ImageReader::new(std::io::Cursor::new(&big_png))
+                .with_guessed_format()
+                .unwrap()
+                .into_dimensions()
+                .unwrap(),
+            (16384, 16384),
+            "big_png header must parse cleanly via into_dimensions() so decode_splash_image_bytes rejects on w > 8192"
+        );
         assert!(
             decode_splash_image_bytes(&big_png).is_none(),
             "A5-R1-5: >8192px PNG header must be rejected pre-allocation"
