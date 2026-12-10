@@ -699,3 +699,121 @@ fn p6_hud_sdf_typography_and_pacenote_icons_gpu() {
         &img_menu,
     );
 }
+
+#[test]
+fn tier2b_pc_generic_digidash_minidash_timer_and_reload_scene_render_cleanly() {
+    let root = game_root_dir();
+    if !root.join("Generic/PC_Generic_1280.bnk").is_file() {
+        return;
+    }
+
+    let cam = Camera::look_at(
+        glam::Vec3::new(0.0, 2.0, 5.0),
+        glam::Vec3::new(0.0, 1.5, 0.0),
+        75.0,
+    );
+
+    // 1. Start without `game_root` -> vector/SDF fallback (`has_generic_hud_atlas() == false`).
+    let scene_no_root = SceneData::new();
+    let mut renderer = Renderer::new_headless_with_config(
+        &scene_no_root,
+        RendererConfig {
+            msaa_samples: 1,
+            ..RendererConfig::default()
+        },
+    )
+    .expect("create headless renderer without game_root");
+    assert!(
+        !renderer.has_generic_hud_atlas(),
+        "renderer without game_root must use vector/SDF HUD fallback"
+    );
+
+    let mut hud_hi = base_hud(None);
+    hud_hi.shift_upshift_rpm = Some(7000.0);
+    hud_hi.engine_rpm = 6850.0; // triggers Red+Yellow NGP shift LEDs!
+    hud_hi.turbo_pressure_pa = Some(195_000.0);
+    renderer.set_hud(Some(hud_hi.clone()));
+    let img_fallback = renderer
+        .render_to_rgba8(1280, 720, &cam)
+        .expect("render fallback digidash");
+
+    // 2. Hot-reload with `out/rbr_game` -> loads shipped `PC_Generic_1280.bnk` atlas live.
+    let mut scene_with_root = SceneData::new();
+    scene_with_root.game_root = Some(root);
+    renderer.reload_scene(&scene_with_root);
+    assert!(
+        renderer.has_generic_hud_atlas(),
+        "reload_scene with shipped game_root must populate GenericHudAtlas"
+    );
+
+    renderer.set_hud(Some(hud_hi.clone()));
+    let img_digi_hi = renderer
+        .render_to_rgba8(1280, 720, &cam)
+        .expect("render shipped PC_Generic digidash high RPM");
+    let _ = save_png(
+        renders_dir().join("p6_tier2b_digidash_1280.png"),
+        1280,
+        720,
+        &img_digi_hi,
+    );
+
+    // Low RPM / Gear 1 Digidash must differ visibly inside the Digidash crop (`920..1262, 448..702`).
+    let mut hud_lo = hud_hi.clone();
+    hud_lo.engine_rpm = 2400.0;
+    hud_lo.speed_kmh = 34.0;
+    hud_lo.gear_label = "1".to_string();
+    hud_lo.turbo_pressure_pa = Some(102_000.0);
+    renderer.set_hud(Some(hud_lo));
+    let img_digi_lo = renderer
+        .render_to_rgba8(1280, 720, &cam)
+        .expect("render shipped PC_Generic digidash low RPM");
+
+    // Shipped Minidash (`Gear 5`, high RPM with both shift LEDs red).
+    let mut hud_mini = hud_hi;
+    hud_mini.dash_mode = HudDashMode::Minidash;
+    hud_mini.gear_label = "5".to_string();
+    hud_mini.engine_rpm = 7020.0;
+    hud_mini.speed_kmh = 164.0;
+    renderer.set_hud(Some(hud_mini));
+    let img_mini = renderer
+        .render_to_rgba8(1280, 720, &cam)
+        .expect("render shipped PC_Generic minidash");
+    let _ = save_png(
+        renders_dir().join("p6_tier2b_minidash_1280.png"),
+        1280,
+        720,
+        &img_mini,
+    );
+
+    // Discriminating visual assertions across crops:
+    let diff_fallback_vs_shipped_dash =
+        crop_abs_diff(&img_fallback, &img_digi_hi, 1280, 920, 448, 1262, 702);
+    assert!(
+        diff_fallback_vs_shipped_dash > 10.0,
+        "shipped PC_Generic Digidash must differ clearly from vector fallback (diff={diff_fallback_vs_shipped_dash:.2})"
+    );
+    let diff_fallback_vs_shipped_timer =
+        crop_abs_diff(&img_fallback, &img_digi_hi, 1280, 18, 16, 304, 108);
+    assert!(
+        diff_fallback_vs_shipped_timer > 3.0,
+        "shipped PC_Generic Stage Timer (stopwatch + Font 3) must differ from SDF fallback (diff={diff_fallback_vs_shipped_timer:.2})"
+    );
+    let diff_hi_vs_lo = crop_abs_diff(&img_digi_hi, &img_digi_lo, 1280, 920, 448, 1262, 702);
+    assert!(
+        diff_hi_vs_lo > 5.0,
+        "high-RPM Gear 4 vs low-RPM Gear 1 Digidash must differ clearly (diff={diff_hi_vs_lo:.2})"
+    );
+    let diff_digi_vs_mini = crop_abs_diff(&img_digi_hi, &img_mini, 1280, 920, 448, 1262, 702);
+    assert!(
+        diff_digi_vs_mini > 10.0,
+        "Digidash vs Minidash must render clearly distinct layouts (diff={diff_digi_vs_mini:.2})"
+    );
+
+    // 3. Reloading back to an empty menu scene (`game_root: None`) intentionally preserves the
+    //    warm cached `GenericHudAtlas` (matching `renderer.rs` game-root atlas retention).
+    renderer.reload_scene(&scene_no_root);
+    assert!(
+        renderer.has_generic_hud_atlas(),
+        "reload_scene with game_root=None must preserve warm cached GenericHudAtlas"
+    );
+}

@@ -21,6 +21,7 @@ pub mod fmod_studio;
 pub use replay::StageWear;
 pub mod fnc;
 pub mod gauger;
+pub mod generic_bnk;
 pub mod ini;
 pub mod lbs;
 pub mod locale;
