@@ -17,6 +17,7 @@ pub mod decoder;
 pub mod dsp;
 pub mod engine_synth;
 pub mod fmod_synth;
+pub(crate) mod linux_audio;
 pub mod mixer;
 
 use std::collections::{HashMap, VecDeque};
@@ -25,8 +26,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(target_os = "linux"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream};
+#[cfg(not(target_os = "linux"))]
+use cpal::{SampleFormat, Stream as AudioOutputStream};
+#[cfg(target_os = "linux")]
+use linux_audio::LinuxAudioStream as AudioOutputStream;
+pub use linux_audio::mix_into_f32_le_bytes_zero_alloc;
 use rbr_formats::dat::DatArchive;
 use rbr_formats::ini::{
     AmbientFxIni, AudioIniConfig, CarEffectsIni, CarsAudioIni, ImpactSoundIni, IngameSoundDefs,
@@ -1008,7 +1014,7 @@ impl AudioMailbox {
 
 /// RT-safe synchronization step called inside the audio callback (zero allocations/frees,
 /// generation-ordered reset carrying destination gear, and guaranteed retirement headroom).
-fn sync_mixer_inputs(
+pub(crate) fn sync_mixer_inputs(
     mixer: &mut MixerState,
     shared_params: &AtomicVehicleParams,
     mailbox: &AudioMailbox,
@@ -1314,7 +1320,7 @@ pub struct AudioEngine {
     pub fmod_bank: Option<FmodBankSummary>,
     pub output_active: bool,
     pub replay_music_track: Option<String>,
-    _stream: Option<Stream>,
+    _stream: Option<AudioOutputStream>,
     headless_mixer: Option<Arc<Mutex<MixerState>>>,
     shared_params: Arc<AtomicVehicleParams>,
     mailbox: Arc<AudioMailbox>,
@@ -1479,7 +1485,7 @@ impl AudioEngine {
             drop(m.lock());
             (None, Some(m), 48_000u32, false)
         } else {
-            match open_cpal_stream(mixer, Arc::clone(&shared_params), Arc::clone(&mailbox)) {
+            match open_output_stream(mixer, Arc::clone(&shared_params), Arc::clone(&mailbox)) {
                 Ok((s, sr)) => (Some(s), None, sr, true),
                 Err((err, fallback_mixer)) => {
                     eprintln!("rbr-audio: audio device unavailable ({err}), running silent/offline");
@@ -4534,9 +4540,7 @@ pub fn mix_into_i32_zero_alloc(mixer: &mut MixerState, data: &mut [i32], channel
 
 /// Selects the optimal output stream config from supported ranges, preferring stereo `48_000` Hz
 /// (then `44_100` Hz, then closest rate to `48_000` Hz) and `F32 > I16 > I32 > U16`.
-///
-/// Prevents `cpal` ALSA `default_output_config()` from selecting `192_000`/`384_000` Hz when
-/// `44_100` Hz is absent on HDMI/DP/USB DACs (`AX3-1`).
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn choose_best_output_config(
     ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
 ) -> Option<cpal::SupportedStreamConfig> {
@@ -4582,6 +4586,7 @@ pub(crate) fn choose_best_output_config(
     best.map(|(_, cfg)| cfg)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn select_preferred_output_config(
     device: &cpal::Device,
 ) -> std::result::Result<cpal::SupportedStreamConfig, String> {
@@ -4593,6 +4598,7 @@ fn select_preferred_output_config(
     device.default_output_config().map_err(|e| e.to_string())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn output_device_priority(name: &str) -> u8 {
     let low = name.to_ascii_lowercase();
     if low == "pipewire" || low.contains("pipewire") {
@@ -4674,12 +4680,13 @@ where
     Ok((stream, sample_rate))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn open_cpal_stream_on_device(
     device: &cpal::Device,
     mixer: MixerState,
     shared_params: Arc<AtomicVehicleParams>,
     mailbox: Arc<AudioMailbox>,
-) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
+) -> std::result::Result<(AudioOutputStream, u32), (AudioError, Box<MixerState>)> {
     let supported = match select_preferred_output_config(device) {
         Ok(cfg) => cfg,
         Err(e) => return Err((AudioError::Device(e), Box::new(mixer))),
@@ -4768,7 +4775,7 @@ fn open_cpal_stream_on_device(
     )
 }
 
-fn open_stream_across_hosts<H, S, F>(
+pub(crate) fn open_stream_across_hosts<H, S, F>(
     hosts: impl IntoIterator<Item = H>,
     mut mixer: MixerState,
     mut try_host: F,
@@ -4792,12 +4799,13 @@ where
     ))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn open_cpal_stream_on_host(
     host: &cpal::Host,
     mut mixer: MixerState,
     shared_params: Arc<AtomicVehicleParams>,
     mailbox: Arc<AudioMailbox>,
-) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
+) -> std::result::Result<(AudioOutputStream, u32), (AudioError, Box<MixerState>)> {
     let mut default_name: Option<String> = None;
     let mut last_err: Option<AudioError> = None;
 
@@ -4865,14 +4873,14 @@ fn open_cpal_stream_on_host(
     ))
 }
 
-fn open_cpal_stream(
+#[cfg(not(target_os = "linux"))]
+fn open_output_stream(
     mixer: MixerState,
     shared_params: Arc<AtomicVehicleParams>,
     mailbox: Arc<AudioMailbox>,
-) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
-    // Try every available host in `cpal`'s native priority order (`PipeWire > PulseAudio > ALSA`
-    // on Linux; `CoreAudio` on macOS; `WASAPI` on Windows), losslessly carrying `MixerState` to
-    // the next backend if a higher-priority sound server fails to open a stream.
+) -> std::result::Result<(AudioOutputStream, u32), (AudioError, Box<MixerState>)> {
+    // Try every available host in `cpal`'s native priority order (`CoreAudio` on macOS;
+    // `WASAPI` on Windows), losslessly carrying `MixerState` to the next backend if needed.
     let mut hosts: Vec<cpal::Host> = cpal::available_hosts()
         .into_iter()
         .filter_map(|id| cpal::host_from_id(id).ok())
@@ -4883,6 +4891,15 @@ fn open_cpal_stream(
     open_stream_across_hosts(hosts, mixer, |host, m| {
         open_cpal_stream_on_host(&host, m, Arc::clone(&shared_params), Arc::clone(&mailbox))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn open_output_stream(
+    mixer: MixerState,
+    shared_params: Arc<AtomicVehicleParams>,
+    mailbox: Arc<AudioMailbox>,
+) -> std::result::Result<(AudioOutputStream, u32), (AudioError, Box<MixerState>)> {
+    linux_audio::open_linux_output_stream(mixer, shared_params, mailbox)
 }
 
 #[cfg(test)]
@@ -6131,35 +6148,48 @@ mod tests {
 
     #[test]
     fn pre_playtest_ax3_1_and_ax3_6_config_negotiation_i32_and_ci_paths() {
-        // AX3-1: HDMI/DP/USB DAC offering [48k..192k] S32_LE + mono 44.1k must select stereo 48k I32
-        // instead of cpal ALSA default_output_config()'s 192k max_sample_rate().
-        let ranges = vec![
-            cpal::SupportedStreamConfigRange::new(
-                1,
-                44_100,
-                44_100,
-                cpal::SupportedBufferSize::Unknown,
-                SampleFormat::F32,
-            ),
-            cpal::SupportedStreamConfigRange::new(
-                2,
-                48_000,
-                192_000,
-                cpal::SupportedBufferSize::Unknown,
-                SampleFormat::I32,
-            ),
-            cpal::SupportedStreamConfigRange::new(
-                8,
-                48_000,
-                192_000,
-                cpal::SupportedBufferSize::Unknown,
-                SampleFormat::F32,
-            ),
-        ];
-        let picked = choose_best_output_config(ranges).expect("supported stereo I32 config");
-        assert_eq!(picked.channels(), 2);
-        assert_eq!(picked.sample_rate(), 48_000);
-        assert_eq!(picked.sample_format(), SampleFormat::I32);
+        #[cfg(not(target_os = "linux"))]
+        {
+            // AX3-1: HDMI/DP/USB DAC offering [48k..192k] S32_LE + mono 44.1k must select stereo 48k I32
+            // instead of cpal default_output_config()'s 192k max_sample_rate().
+            let ranges = vec![
+                cpal::SupportedStreamConfigRange::new(
+                    1,
+                    44_100,
+                    44_100,
+                    cpal::SupportedBufferSize::Unknown,
+                    SampleFormat::F32,
+                ),
+                cpal::SupportedStreamConfigRange::new(
+                    2,
+                    48_000,
+                    192_000,
+                    cpal::SupportedBufferSize::Unknown,
+                    SampleFormat::I32,
+                ),
+                cpal::SupportedStreamConfigRange::new(
+                    8,
+                    48_000,
+                    192_000,
+                    cpal::SupportedBufferSize::Unknown,
+                    SampleFormat::F32,
+                ),
+            ];
+            let picked = choose_best_output_config(ranges).expect("supported stereo I32 config");
+            assert_eq!(picked.channels(), 2);
+            assert_eq!(picked.sample_rate(), 48_000);
+            assert_eq!(picked.sample_format(), SampleFormat::I32);
+        }
+
+        // Pure-Rust Linux audio config & zero-alloc Float32Le byte mixer invariants.
+        assert_eq!(linux_audio::choose_linux_sample_rate(Some(48_000)), 48_000);
+        assert_eq!(linux_audio::choose_linux_sample_rate(Some(44_100)), 44_100);
+        assert_eq!(linux_audio::choose_linux_sample_rate(Some(384_000)), 48_000);
+        assert_eq!(linux_audio::choose_linux_sample_rate(None), 48_000);
+        let (tlen, minreq) = linux_audio::pulse_buffer_bytes(48_000, 2, 4);
+        assert_eq!(tlen % 8, 0);
+        assert_eq!(minreq % 8, 0);
+        assert!(minreq > 0 && minreq < tlen);
 
         // Zero-alloc I32 conversion clamps finite/non-finite samples cleanly.
         assert_eq!(f32_to_i32(0.0), 0);
@@ -6198,6 +6228,14 @@ mod tests {
         for (i, (&f, &q)) in f32_buf.iter().zip(i32_buf.iter()).enumerate() {
             assert_eq!(q, f32_to_i32(f), "I32 sample mismatch at index {i}");
         }
+        let mut mixer_bytes = make_mixer();
+        let mut le_bytes = [0xAAu8; 64 * 4 + 3];
+        mix_into_f32_le_bytes_zero_alloc(&mut mixer_bytes, &mut le_bytes, 2);
+        for (i, &f) in f32_buf.iter().enumerate() {
+            let decoded = f32::from_le_bytes(le_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!(decoded.to_bits(), f.to_bits(), "Float32Le byte mismatch at {i}");
+        }
+        assert_eq!(&le_bytes[64 * 4..], &[0, 0, 0]);
 
         // AX3-6: resolve_existing_ci handles mixed-case relative subpaths cleanly.
         let tmp = std::env::temp_dir().join(format!("rbr_audio_ci_test_{}", std::process::id()));

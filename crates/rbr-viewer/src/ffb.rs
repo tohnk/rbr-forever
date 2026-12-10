@@ -1617,6 +1617,7 @@ mod macos {
 // =================================================================================================
 #[cfg(any(target_os = "linux", test))]
 mod linux_abi {
+    pub(super) const FF_RUMBLE: u16 = 0x50;
     pub(super) const FF_CONSTANT: u16 = 0x52;
 
     #[repr(C)]
@@ -1649,6 +1650,13 @@ mod linux_abi {
         pub(super) envelope: FfEnvelope,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfRumbleEffect {
+        pub(super) strong_magnitude: u16,
+        pub(super) weak_magnitude: u16,
+    }
+
     /// Matches `<linux/input.h>` `struct ff_periodic_effect` strictly to give `FfEffectUnion`
     /// exact kernel alignment (`align_of::<*const i16>()`) and size (`32 B` on 64-bit, `28 B` on 32-bit).
     #[repr(C)]
@@ -1670,6 +1678,7 @@ mod linux_abi {
     #[allow(dead_code)]
     pub(super) union FfEffectUnion {
         pub(super) constant: FfConstantEffect,
+        pub(super) rumble: FfRumbleEffect,
         _periodic_layout: FfPeriodicEffectLayout,
         _raw: [u8; std::mem::size_of::<FfPeriodicEffectLayout>()],
     }
@@ -1729,6 +1738,31 @@ mod linux_abi {
         };
         eff
     }
+
+    pub(super) fn make_rumble_effect(id: i16, strong: u16, weak: u16) -> FfEffectConstant {
+        let mut eff = FfEffectConstant {
+            kind: FF_RUMBLE,
+            id,
+            direction: 0,
+            trigger: FfTrigger {
+                button: 0,
+                interval: 0,
+            },
+            replay: FfReplay {
+                length: 1_000,
+                delay: 0,
+            },
+            _pad: 0,
+            u: FfEffectUnion {
+                _raw: [0u8; std::mem::size_of::<FfPeriodicEffectLayout>()],
+            },
+        };
+        eff.u.rumble = FfRumbleEffect {
+            strong_magnitude: strong,
+            weak_magnitude: weak,
+        };
+        eff
+    }
 }
 
 // =================================================================================================
@@ -1741,7 +1775,9 @@ mod linux {
     use std::io::Write;
     use std::os::fd::AsRawFd;
 
-    use super::linux_abi::{FF_CONSTANT, FfEffectConstant, make_constant_effect};
+    use super::linux_abi::{
+        FF_CONSTANT, FF_RUMBLE, FfEffectConstant, make_constant_effect, make_rumble_effect,
+    };
     use super::{ConstantForceBackend, compute_linux_ff_level};
 
     const EV_FF: u16 = 0x15;
@@ -1974,7 +2010,124 @@ mod linux {
             };
         }
     }
+
+    /// Zero-dependency Linux `evdev` `FF_RUMBLE` fallback for gamepads when no signed
+    /// `FF_CONSTANT` steering wheel is connected (replaces `gilrs::ff` on Linux).
+    pub(crate) struct LinuxEvdevRumble {
+        devpath: std::path::PathBuf,
+        file: File,
+        effect_id: i16,
+        playing: bool,
+    }
+
+    impl LinuxEvdevRumble {
+        pub(crate) fn probe_path(path: &std::path::Path) -> Option<Self> {
+            let mut file = OpenOptions::new().write(true).open(path).ok()?;
+            let mut ff_bits = [0u8; 16];
+            // SAFETY: `EVIOCGBIT_FF_16` writes at most 16 bytes into `ff_bits`.
+            let rc = unsafe {
+                ioctl(
+                    file.as_raw_fd(),
+                    EVIOCGBIT_FF_16,
+                    ff_bits.as_mut_ptr().cast::<c_void>(),
+                )
+            };
+            if rc < 0 {
+                return None;
+            }
+            let rumble_bit = usize::from(FF_RUMBLE);
+            let supports_rumble = (ff_bits[rumble_bit / 8] & (1u8 << (rumble_bit % 8))) != 0;
+            if !supports_rumble {
+                return None;
+            }
+            let gain_bit = usize::from(FF_GAIN);
+            let supports_gain = (ff_bits[gain_bit / 8] & (1u8 << (gain_bit % 8))) != 0;
+            let mut eff = make_rumble_effect(-1, 0, 0);
+            // SAFETY: Valid `O_WRONLY` evdev fd and 48-byte `ff_effect` struct.
+            let up_rc = unsafe {
+                ioctl(
+                    file.as_raw_fd(),
+                    EVIOCSFF,
+                    (&mut eff as *mut FfEffectConstant).cast::<c_void>(),
+                )
+            };
+            if up_rc < 0 || eff.id < 0 {
+                return None;
+            }
+            if supports_gain {
+                let _ = write_ff_event(&mut file, FF_GAIN, 0xffff);
+            }
+            Some(Self {
+                devpath: path.to_path_buf(),
+                file,
+                effect_id: eff.id,
+                playing: false,
+            })
+        }
+
+        pub(crate) fn device_path(&self) -> &std::path::Path {
+            &self.devpath
+        }
+
+        pub(crate) fn set_rumble(&mut self, strong_gain: f32, weak_gain: f32) -> bool {
+            let strong = if strong_gain.is_finite() {
+                (strong_gain.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
+            } else {
+                0
+            };
+            let weak = if weak_gain.is_finite() {
+                (weak_gain.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
+            } else {
+                0
+            };
+            let mut eff = make_rumble_effect(self.effect_id, strong, weak);
+            // SAFETY: Valid open evdev fd and 48-byte `ff_effect` struct.
+            let rc = unsafe {
+                ioctl(
+                    self.file.as_raw_fd(),
+                    EVIOCSFF,
+                    (&mut eff as *mut FfEffectConstant).cast::<c_void>(),
+                )
+            };
+            if rc < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                return matches!(errno, Some(EINTR_ERRNO | EAGAIN_ERRNO | EBUSY_ERRNO));
+            }
+            if !self.playing {
+                if !write_ff_event(&mut self.file, self.effect_id as u16, 1) {
+                    let errno = std::io::Error::last_os_error().raw_os_error();
+                    return matches!(errno, Some(EINTR_ERRNO | EAGAIN_ERRNO | EBUSY_ERRNO));
+                }
+                self.playing = true;
+            }
+            true
+        }
+
+        pub(crate) fn stop(&mut self) {
+            if self.playing {
+                let _ = write_ff_event(&mut self.file, self.effect_id as u16, 0);
+                self.playing = false;
+            }
+        }
+    }
+
+    impl Drop for LinuxEvdevRumble {
+        fn drop(&mut self) {
+            self.stop();
+            // SAFETY: Removes uploaded effect ID on drop.
+            let _ = unsafe {
+                ioctl(
+                    self.file.as_raw_fd(),
+                    EVIOCRMFF,
+                    c_int::from(self.effect_id) as isize as c_ulong,
+                )
+            };
+        }
+    }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::LinuxEvdevRumble;
 
 #[cfg(test)]
 mod tests {
@@ -2268,5 +2421,15 @@ mod tests {
         // On 64-bit targets `DIEFFECT` is 80 B (56 B on 32-bit); never hardcode 56!
         let expected_eff_sz = if std::mem::size_of::<usize>() == 8 { 80 } else { 56 };
         assert_eq!(std::mem::size_of::<DiEffect>(), expected_eff_sz);
+
+        // Verify Linux `FF_RUMBLE` (`0x50`) effect struct ABI matches `struct ff_effect` cleanly.
+        let rumb = linux_abi::make_rumble_effect(-1, 0x8000, 0x4000);
+        assert_eq!(rumb.kind, linux_abi::FF_RUMBLE);
+        assert_eq!(rumb.id, -1);
+        assert_eq!(rumb.replay.length, 1_000);
+        // SAFETY: `make_rumble_effect` initializes the `rumble` union variant.
+        let rumb_u = unsafe { rumb.u.rumble };
+        assert_eq!(rumb_u.strong_magnitude, 0x8000);
+        assert_eq!(rumb_u.weak_magnitude, 0x4000);
     }
 }

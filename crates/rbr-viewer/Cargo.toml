@@ -5,25 +5,23 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Enable native Linux PipeWire audio (`PipeWire -> PulseAudio -> ALSA`) by default; no-op on
-# macOS and Windows. Pass `--no-default-features` on minimal Linux hosts without `pipewire-devel`.
-default = ["pipewire"]
-pipewire = ["rbr-audio/pipewire"]
 # Opt-in Windows GUI subsystem (suppresses console window on Explorer double-click; used by
 # `packaging/windows/package_windows.ps1` without breaking default CLI/test builds or adding unsafe).
 gui-subsystem = []
 
 [dependencies]
-gilrs = "0.11"
 glam = "0.29"
 pollster = "1"
-rbr-audio = { path = "../rbr-audio", default-features = false }
+rbr-audio = { path = "../rbr-audio" }
 rbr-formats = { path = "../rbr-formats" }
 rbr-gameplay = { path = "../rbr-gameplay" }
 rbr-physics = { path = "../rbr-physics" }
 rbr-render = { path = "../rbr-render" }
 wgpu = "31"
 winit = "0.30"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gilrs = "0.11"
 
 [lints]
 workspace = true
