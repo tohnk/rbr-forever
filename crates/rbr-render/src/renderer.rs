@@ -723,6 +723,8 @@ pub struct Renderer {
     /// (`>= 573.15 K` / 300 °C illuminates `e_brakedisc_*_lit` rotor overlays).
     brake_disc_temps_k: [f32; 4],
     car_wear_mud: [f32; 4],
+    /// Quantized tire dirt amount (`HedgeHog3D.dll!0x10046820`, `0.015` rebake threshold, `0..=0.9`).
+    car_tire_dirt_baked: f32,
     car_window_cracks: [f32; 4],
     deformable_car_meshes: Vec<DeformableCarMesh>,
     applied_deform_revision: Option<u32>,
@@ -1925,6 +1927,7 @@ impl Renderer {
             headlight_damage: [0.0; 2],
             brake_disc_temps_k: [293.15; 4],
             car_wear_mud: [0.056, 0.037, 0.013, 0.0],
+            car_tire_dirt_baked: 0.0,
             car_window_cracks: [0.0; 4],
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
             applied_deform_revision: Some(0),
@@ -2132,6 +2135,7 @@ impl Renderer {
         self.headlight_damage = [0.0; 2];
         self.brake_disc_temps_k = [293.15; 4];
         self.car_wear_mud = [0.056, 0.037, 0.013, 0.0];
+        self.car_tire_dirt_baked = 0.0;
         self.car_window_cracks = [0.0; 4];
         self.deformable_car_meshes = scene.deformable_car_meshes.clone();
         self.applied_deform_revision = Some(0);
@@ -3754,15 +3758,58 @@ impl Renderer {
         self.applied_deform_revision = None;
     }
 
-    /// Sets live progressive car mud accumulation (`0.0..=0.9`, `HedgeHog3D.dll!0x10001420`),
-    /// sRGB mud color tint (`HedgeHog3D.dll!0x10001230`), and 3D window crack intensities
-    /// `[front, rear, left, right]` (`0.0..=1.0`, `HedgeHog3D.dll!0x10017f50`).
+    /// Returns the currently baked quantized `(body_mud, tire_mud)` levels (`HedgeHog3D.dll`
+    /// `0x10043a70` `0.01` body step / `0x10046820` `0.015` tire step, capped at `0.9`).
+    #[must_use]
+    pub const fn baked_car_dirt_levels(&self) -> (f32, f32) {
+        (self.car_wear_mud[3], self.car_tire_dirt_baked)
+    }
+
+    /// Quantizes continuous mud accumulation using `HedgeHog3D.dll`'s exact dirty-RT rebake
+    /// hysteresis (`0x10043a70` `0.01` body / `0x10046820` `0.015` tire, cap `0x101b42d4 = 0.9`).
+    #[must_use]
+    pub fn quantize_hh3d_dirt_rebake(current_baked: f32, target_mud: f32, threshold: f32) -> f32 {
+        const HH3D_DIRT_CAP: f32 = 0.9;
+        let t = if target_mud.is_finite() {
+            target_mud.clamp(0.0, HH3D_DIRT_CAP)
+        } else {
+            0.0
+        };
+        if t <= 1e-6 {
+            return 0.0;
+        }
+        let step = threshold.max(1e-4);
+        let cur = if current_baked.is_finite() {
+            current_baked.clamp(0.0, HH3D_DIRT_CAP)
+        } else {
+            0.0
+        };
+        if t < cur - 1e-6 {
+            // Backward replay scrub or car wash snaps cleanly to the nearest lower step.
+            return ((t / step).floor() * step).clamp(0.0, HH3D_DIRT_CAP);
+        }
+        if t >= HH3D_DIRT_CAP - 1e-5 {
+            return HH3D_DIRT_CAP;
+        }
+        if t - cur >= step - 1e-6 {
+            ((t / step).floor() * step).clamp(0.0, HH3D_DIRT_CAP)
+        } else {
+            cur
+        }
+    }
+
+    /// Sets live progressive car mud accumulation (`0.0..=0.9`, `HedgeHog3D.dll!0x10001420`,
+    /// quantized via `CHH_TextureEffectDirt` `0x10043a70` `0.01` & `CHH_TextureEffectTireDirt`
+    /// `0x10046820` `0.015` rebake thresholds), sRGB mud color tint (`HedgeHog3D.dll!0x10001230`),
+    /// and 3D window crack intensities `[front, rear, left, right]` (`0.0..=1.0`, `0x10017f50`).
     pub fn set_car_wear(
         &mut self,
         mud_amount: f32,
         mud_rgb_srgb: [f32; 3],
         window_cracks: [f32; 4],
     ) {
+        const HH3D_BODY_DIRT_STEP: f32 = 0.01;
+        const HH3D_TIRE_DIRT_STEP: f32 = 0.015;
         let lin = |c: f32| {
             if c.is_finite() {
                 c.clamp(0.0, 1.0).powf(2.2)
@@ -3770,16 +3817,18 @@ impl Renderer {
                 0.0
             }
         };
-        let mud = if mud_amount.is_finite() {
-            mud_amount.clamp(0.0, 0.9)
-        } else {
-            0.0
-        };
+        let body_baked =
+            Self::quantize_hh3d_dirt_rebake(self.car_wear_mud[3], mud_amount, HH3D_BODY_DIRT_STEP);
+        self.car_tire_dirt_baked = Self::quantize_hh3d_dirt_rebake(
+            self.car_tire_dirt_baked,
+            mud_amount,
+            HH3D_TIRE_DIRT_STEP,
+        );
         self.car_wear_mud = [
             lin(mud_rgb_srgb[0]),
             lin(mud_rgb_srgb[1]),
             lin(mud_rgb_srgb[2]),
-            mud,
+            body_baked,
         ];
         self.car_window_cracks = window_cracks.map(|c| {
             if c.is_finite() {
@@ -4965,7 +5014,7 @@ impl Renderer {
                 hl.params[0],
                 hl.params[1],
                 hl.params[2],
-                0.0,
+                self.car_tire_dirt_baked,
             ],
             car_wear_mud: self.car_wear_mud,
             car_window_cracks: self.car_window_cracks,

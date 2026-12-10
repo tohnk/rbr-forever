@@ -809,6 +809,9 @@ pub const CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA: u32 = 1 << 12;
 /// Retail `CShaderCarRim` (`HedgeHog3D.dll!0x1007df85`, `CarRim.pso`): `tex1` holds the optional
 /// `<car>_shaders.ini` `FriendlyName = Gloss` texture whose alpha (`t2.w`) masks rim specular.
 pub const CAR_WEAR_FLAG_GLOSS: u32 = 1 << 13;
+/// Car wear flag bit 14: `CHH_TextureEffectTireDirt` (`HedgeHog3D.dll!0x10046820`) 0.015-step
+/// quantized tire dirt channel (stored in `FrameUniform.headlight_params.w`).
+pub const CAR_WEAR_FLAG_TIRE_DIRT: u32 = 1 << 14;
 
 /// Cockpit sub-part classification supporting `NGPCarMenu` per-part cockpit visibility overrides
 /// (`CockpitSteeringWheel`, `CockpitWipers`, `CockpitWindscreen`).

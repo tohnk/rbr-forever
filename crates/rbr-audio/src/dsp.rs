@@ -592,12 +592,15 @@ impl ThreeEqCrossover {
     }
 }
 
-/// Compact 4-comb + pre-delay/early-late algorithmic reverb with rate-independent comb spacing
-/// and authored `early_delay_ms`, `late_delay_ms`, `decay_ms`, `hf_decay_pct`, `early_late_mix_pct`,
-/// `high_cut_hz`, `wet_db`, and `dry_db` controls.
+/// 8-comb + 4-allpass Schroeder/Freeverb algorithmic reverb (`FMOD_DSP_TYPE_SFXREVERB`) with
+/// rate-independent comb/allpass spacing, optional stereo decorrelation offset (`channel_spread`),
+/// and full authored `decay_ms`, `early_delay_ms`, `late_delay_ms`, `hf_ref_hz`, `hf_decay_pct`,
+/// `diffusion_pct`, `density_pct`, `low_shelf_freq_hz`, `low_shelf_gain_db`, `high_cut_hz`,
+/// `early_late_mix_pct`, `wet_db`, and `dry_db` controls (zero RT heap allocations).
 #[derive(Debug, Clone)]
 struct SimpleReverb {
     sr: f32,
+    hf_ref_hz: f32,
     hf_decay_pct: f32,
     low_shelf_freq_hz: f32,
     low_shelf_active: bool,
@@ -606,11 +609,16 @@ struct SimpleReverb {
     pre_delay_pos: usize,
     early_tap_offset: usize,
     late_tap_offset: usize,
-    combs: [Vec<f32>; 4],
-    pos: [usize; 4],
-    fb: [f32; 4],
-    lp: [f32; 4],
+    combs: [Vec<f32>; 8],
+    comb_pos: [usize; 8],
+    fb: [f32; 8],
+    lp: [f32; 8],
+    allpasses: [Vec<f32>; 4],
+    ap_pos: [usize; 4],
+    ap_gain: f32,
     damp: f32,
+    high_cut_alpha: f32,
+    high_cut_state: f32,
     early_gain: f32,
     late_gain: f32,
     wet: f32,
@@ -624,23 +632,26 @@ impl SimpleReverb {
         decay_ms: f32,
         early_delay_ms: f32,
         late_delay_ms: f32,
+        hf_ref_hz: f32,
         hf_decay_pct: f32,
+        diffusion_pct: f32,
+        density_pct: f32,
         low_shelf_freq_hz: f32,
         low_shelf_gain_db: f32,
         high_cut_hz: f32,
         early_late_mix_pct: f32,
         wet_db: f32,
         dry_db: f32,
+        stereo_spread_44k: usize,
     ) -> Self {
         let sr = normalize_sample_rate(sample_rate);
-        // Base Schroeder comb periods in seconds (mutually prime at 44.1 kHz: 25.3..35.3 ms)
-        // scaled proportionally to `sr` without colliding at 96/192 kHz.
-        const BASE_COMB_S: [f64; 4] = [
-            1116.0 / 44_100.0,
-            1277.0 / 44_100.0,
-            1422.0 / 44_100.0,
-            1557.0 / 44_100.0,
+        // Classic Jezar Freeverb 8 parallel damped combs (25.3..36.7 ms at 44.1 kHz) and
+        // 4 series Schroeder allpass diffusers (5.1..12.6 ms at 44.1 kHz), scaled cleanly to `sr`.
+        const BASE_COMB_44K: [f64; 8] = [
+            1116.0, 1188.0, 1277.0, 1356.0, 1422.0, 1491.0, 1557.0, 1617.0,
         ];
+        const BASE_AP_44K: [f64; 4] = [556.0, 441.0, 341.0, 225.0];
+
         let decay_s = f64::from(sanitize_f32(decay_ms, 1000.0).clamp(80.0, 20_000.0)) * 0.001;
         let early_s = f64::from(sanitize_f32(early_delay_ms, 15.0).clamp(0.0, 300.0)) * 0.001;
         let late_s = f64::from(sanitize_f32(late_delay_ms, 25.0).clamp(0.0, 100.0)) * 0.001;
@@ -649,23 +660,46 @@ impl SimpleReverb {
             (((early_s + late_s) * f64::from(sr)).round() as usize).clamp(early_tap_offset, 160_000);
         let pre_len = (late_tap_offset + 1).max(1);
 
-        let mut combs: [Vec<f32>; 4] = std::array::from_fn(|i| {
-            let n = ((BASE_COMB_S[i] * f64::from(sr)).round() as usize).clamp(16, 32_768);
+        let density_scale =
+            0.75 + 0.25 * f64::from(sanitize_f32(density_pct, 100.0).clamp(0.0, 100.0) * 0.01);
+        let spread_44k = stereo_spread_44k as f64;
+        let sr_ratio = f64::from(sr) / 44_100.0;
+
+        let mut combs: [Vec<f32>; 8] = std::array::from_fn(|i| {
+            let n = (((BASE_COMB_44K[i] * density_scale + spread_44k) * sr_ratio).round() as usize)
+                .clamp(16, 32_768);
             vec![0.0f32; n]
         });
-        // Guarantee strictly distinct comb lengths even at extreme rates.
-        for i in 1..4 {
+        // Guarantee strictly distinct comb lengths even at extreme rates/density.
+        for i in 1..8 {
             if combs[i].len() <= combs[i - 1].len() {
                 combs[i].resize(combs[i - 1].len() + 7, 0.0);
             }
         }
-        let fb: [f32; 4] = std::array::from_fn(|i| {
+        let fb: [f32; 8] = std::array::from_fn(|i| {
             // Exact RT60 comb feedback: g = 10^(-3 * T_comb / T_60).
             let t_comb = combs[i].len() as f64 / f64::from(sr);
             (10.0f64.powf(-3.0 * t_comb / decay_s) as f32).clamp(0.05, 0.985)
         });
+
+        let mut allpasses: [Vec<f32>; 4] = std::array::from_fn(|i| {
+            let n = (((BASE_AP_44K[i] + spread_44k) * sr_ratio).round() as usize).clamp(8, 16_384);
+            vec![0.0f32; n]
+        });
+        for i in 1..4 {
+            if allpasses[i].len() == allpasses[i - 1].len() {
+                allpasses[i].resize(allpasses[i].len() + 5, 0.0);
+            }
+        }
+        // `diffusion_pct` (0..100%) controls Schroeder allpass feedback (`0.0` = bypass, `100%` = 0.5).
+        let diff_01 = sanitize_f32(diffusion_pct, 100.0).clamp(0.0, 100.0) * 0.01;
+        let ap_gain = (diff_01 * 0.5).clamp(0.0, 0.55);
+
+        let hf_ref_hz = sanitize_f32(hf_ref_hz, 5000.0).clamp(20.0, 20_000.0);
         let hf_decay_pct = sanitize_f32(hf_decay_pct, 50.0).clamp(10.0, 100.0);
-        let damp = Self::compute_damp(sr, high_cut_hz, hf_decay_pct);
+        let damp = Self::compute_damp(sr, high_cut_hz, hf_ref_hz, hf_decay_pct);
+        let high_cut_alpha = Self::compute_high_cut_alpha(sr, high_cut_hz);
+
         let ls_freq = sanitize_f32(low_shelf_freq_hz, 250.0).clamp(20.0, 1000.0);
         let ls_gain = sanitize_f32(low_shelf_gain_db, 0.0).clamp(-36.0, 12.0);
         let low_shelf_active = ls_gain.abs() >= 0.05;
@@ -684,6 +718,7 @@ impl SimpleReverb {
 
         Self {
             sr,
+            hf_ref_hz,
             hf_decay_pct,
             low_shelf_freq_hz: ls_freq,
             low_shelf_active,
@@ -693,10 +728,15 @@ impl SimpleReverb {
             early_tap_offset,
             late_tap_offset,
             combs,
-            pos: [0; 4],
+            comb_pos: [0; 8],
             fb,
-            lp: [0.0; 4],
+            lp: [0.0; 8],
+            allpasses,
+            ap_pos: [0; 4],
+            ap_gain,
             damp,
+            high_cut_alpha,
+            high_cut_state: 0.0,
             early_gain,
             late_gain,
             wet,
@@ -704,12 +744,24 @@ impl SimpleReverb {
         }
     }
 
-    fn compute_damp(sr: f32, high_cut_hz: f32, hf_decay_pct: f32) -> f32 {
+    fn compute_damp(sr: f32, high_cut_hz: f32, hf_ref_hz: f32, hf_decay_pct: f32) -> f32 {
         let hf_ratio = hf_decay_pct.clamp(10.0, 100.0) * 0.01;
         let cut_hz = sanitize_f32(high_cut_hz, 8000.0).clamp(200.0, sr * 0.45);
-        let eff_cut = (cut_hz * (0.25 + 0.75 * hf_ratio)).clamp(200.0, sr * 0.45);
+        let ref_hz = sanitize_f32(hf_ref_hz, 5000.0).clamp(200.0, sr * 0.45);
+        // Combine authored `hf_ref_hz` + `hf_decay_pct` with `high_cut_hz` ceiling.
+        let eff_cut = (cut_hz.min(ref_hz * (0.4 + 1.6 * hf_ratio)) * (0.25 + 0.75 * hf_ratio))
+            .clamp(200.0, sr * 0.45);
         let lp_alpha = (1.0 - (-TAU * f64::from(eff_cut) / f64::from(sr)).exp()) as f32;
         (1.0 - lp_alpha).clamp(0.02, 0.96)
+    }
+
+    fn compute_high_cut_alpha(sr: f32, high_cut_hz: f32) -> f32 {
+        let cut_hz = sanitize_f32(high_cut_hz, 20_000.0);
+        if cut_hz >= sr * 0.44 || cut_hz >= 19_500.0 {
+            return 1.0;
+        }
+        let c = f64::from(cut_hz.clamp(200.0, sr * 0.45));
+        (1.0 - (-TAU * c / f64::from(sr)).exp()) as f32
     }
 
     fn set_low_shelf_gain_db(&mut self, gain_db: f32) {
@@ -719,7 +771,8 @@ impl SimpleReverb {
     }
 
     fn set_high_cut_hz(&mut self, high_cut_hz: f32) {
-        self.damp = Self::compute_damp(self.sr, high_cut_hz, self.hf_decay_pct);
+        self.damp = Self::compute_damp(self.sr, high_cut_hz, self.hf_ref_hz, self.hf_decay_pct);
+        self.high_cut_alpha = Self::compute_high_cut_alpha(self.sr, high_cut_hz);
     }
 
     fn set_wet_db(&mut self, wet_db: f32) {
@@ -728,7 +781,11 @@ impl SimpleReverb {
 
     fn max_tail_window_samples(&self) -> usize {
         let max_comb = self.combs.iter().map(Vec::len).max().unwrap_or(0);
-        self.pre_delay_buf.len().saturating_add(max_comb)
+        let ap_sum: usize = self.allpasses.iter().map(Vec::len).sum();
+        self.pre_delay_buf
+            .len()
+            .saturating_add(max_comb)
+            .saturating_add(ap_sum)
     }
 
     fn ringout_samples(&self, sr: f32) -> usize {
@@ -745,7 +802,15 @@ impl SimpleReverb {
         let late_w = w * f64::from(self.late_gain.max(0.0));
         if late_w > 1e-6 {
             let ratio = 1e-6 / late_w;
-            for i in 0..4 {
+            let ap_tail: usize = if self.ap_gain > 1e-4 {
+                self.allpasses
+                    .iter()
+                    .map(|a| a.len().saturating_mul(4))
+                    .sum()
+            } else {
+                0
+            };
+            for i in 0..8 {
                 let fb = f64::from(self.fb[i].clamp(0.0, 0.985));
                 let cycles = if fb <= 1e-6 || ratio >= 1.0 {
                     1usize
@@ -756,7 +821,8 @@ impl SimpleReverb {
                 };
                 let comb_span = self
                     .late_tap_offset
-                    .saturating_add(self.combs[i].len().saturating_mul(cycles));
+                    .saturating_add(self.combs[i].len().saturating_mul(cycles))
+                    .saturating_add(ap_tail);
                 span = span.max(comb_span);
             }
         }
@@ -769,8 +835,13 @@ impl SimpleReverb {
         for c in &mut self.combs {
             c.fill(0.0);
         }
-        self.pos = [0; 4];
-        self.lp = [0.0; 4];
+        self.comb_pos = [0; 8];
+        self.lp = [0.0; 8];
+        for a in &mut self.allpasses {
+            a.fill(0.0);
+        }
+        self.ap_pos = [0; 4];
+        self.high_cut_state = 0.0;
         self.low_shelf.reset();
     }
 
@@ -786,9 +857,10 @@ impl SimpleReverb {
         let late_in = self.pre_delay_buf[late_idx];
         self.pre_delay_pos = if w + 1 >= plen { 0 } else { w + 1 };
 
+        // 8 parallel damped Schroeder combs.
         let mut comb_sum = 0.0f32;
-        for i in 0..4 {
-            let p = self.pos[i];
+        for i in 0..8 {
+            let p = self.comb_pos[i];
             let raw = self.combs[i][p];
             let y = if raw.is_finite() { raw } else { 0.0 };
             let lp_next = y * (1.0 - self.damp) + self.lp[i] * self.damp;
@@ -799,10 +871,49 @@ impl SimpleReverb {
             };
             let next_buf = late_in + self.lp[i] * self.fb[i];
             self.combs[i][p] = if next_buf.is_finite() { next_buf } else { 0.0 };
-            self.pos[i] = if p + 1 >= self.combs[i].len() { 0 } else { p + 1 };
+            self.comb_pos[i] = if p + 1 >= self.combs[i].len() {
+                0
+            } else {
+                p + 1
+            };
             comb_sum += y;
         }
-        let mut wet_sig = early_sig * self.early_gain + comb_sum * 0.25 * self.late_gain;
+
+        // 4 series unitary Schroeder allpass diffusers (energy-preserving: `|H(w)| == 1.0`).
+        // RMS-normalized 8-comb sum (`0.22` matches 4-comb `0.25` energy while keeping taps clear).
+        let mut late_sig = comb_sum * 0.22;
+        if self.ap_gain > 1e-4 {
+            let g = self.ap_gain;
+            for i in 0..4 {
+                let p = self.ap_pos[i];
+                let raw = self.allpasses[i][p];
+                let delayed = if raw.is_finite() { raw } else { 0.0 };
+                let out = delayed - g * late_sig;
+                let next_buf = late_sig + g * delayed;
+                self.allpasses[i][p] = if next_buf.is_finite() && next_buf.abs() >= 1e-25 {
+                    next_buf
+                } else {
+                    0.0
+                };
+                self.ap_pos[i] = if p + 1 >= self.allpasses[i].len() {
+                    0
+                } else {
+                    p + 1
+                };
+                late_sig = out;
+            }
+        }
+
+        let mut wet_sig = early_sig * self.early_gain + late_sig * self.late_gain;
+        if self.high_cut_alpha < 0.999 {
+            let next = self.high_cut_state + (wet_sig - self.high_cut_state) * self.high_cut_alpha;
+            self.high_cut_state = if next.is_finite() && next.abs() >= 1e-25 {
+                next
+            } else {
+                0.0
+            };
+            wet_sig = self.high_cut_state;
+        }
         if self.low_shelf_active {
             wet_sig = self.low_shelf.process(wet_sig);
         }
@@ -1108,6 +1219,7 @@ struct CompiledStageAutomation {
 pub struct BusDspChain {
     defs: Vec<FmodBusEffect>,
     built_sr: f32,
+    reverb_stereo_spread_44k: usize,
     stages: Vec<DspStage>,
     automations: Vec<CompiledStageAutomation>,
 }
@@ -1120,9 +1232,18 @@ impl BusDspChain {
 
     #[must_use]
     pub fn from_effects_for_sr(effects: &[FmodBusEffect], sample_rate: f32) -> Self {
+        Self::from_effects_for_sr_with_spread(effects, sample_rate, 0)
+    }
+
+    fn from_effects_for_sr_with_spread(
+        effects: &[FmodBusEffect],
+        sample_rate: f32,
+        reverb_stereo_spread_44k: usize,
+    ) -> Self {
         let mut chain = Self {
             defs: effects.to_vec(),
             built_sr: 0.0,
+            reverb_stereo_spread_44k,
             stages: Vec::new(),
             automations: Vec::new(),
         };
@@ -1707,14 +1828,16 @@ impl BusDspChain {
                     decay_ms,
                     early_delay_ms,
                     late_delay_ms,
+                    hf_ref_hz,
                     hf_decay_pct,
+                    diffusion_pct,
+                    density_pct,
                     low_shelf_freq_hz,
                     low_shelf_gain_db,
                     high_cut_hz,
                     early_late_mix_pct,
                     wet_db,
                     dry_db,
-                    ..
                 } => {
                     let wet_clamped = sanitize_f32(wet_db, -6.0).clamp(-80.0, 20.0);
                     let dry_clamped = sanitize_f32(dry_db, 0.0).clamp(-80.0, 20.0);
@@ -1727,13 +1850,17 @@ impl BusDspChain {
                             decay_ms,
                             early_delay_ms,
                             late_delay_ms,
+                            hf_ref_hz,
                             hf_decay_pct,
+                            diffusion_pct,
+                            density_pct,
                             low_shelf_freq_hz,
                             ls_db,
                             hc_hz,
                             early_late_mix_pct,
                             wet_clamped,
                             dry_clamped,
+                            self.reverb_stereo_spread_44k,
                         ))));
                         if has_autom {
                             self.automations.push(CompiledStageAutomation {
@@ -1782,6 +1909,18 @@ impl BusDspChain {
                     } else if dry_clamped.abs() > 0.05 {
                         // Empty DATA IR or dry-only convolution still honors authored dry gain.
                         self.stages.push(DspStage::Gain(db_to_lin(dry_clamped)));
+                    }
+                }
+                FmodDspEffectKind::ChannelMix {
+                    gain_db,
+                    ..
+                } => {
+                    // Mono bus fallback: average authored L/R linear gain trims.
+                    let gl = db_to_lin(sanitize_f32(gain_db[0], 0.0).clamp(-80.0, 10.0));
+                    let gr = db_to_lin(sanitize_f32(gain_db[1], 0.0).clamp(-80.0, 10.0));
+                    let g = 0.5 * (gl + gr);
+                    if (g - 1.0).abs() > 1e-4 {
+                        self.stages.push(DspStage::Gain(g));
                     }
                 }
                 FmodDspEffectKind::Other { .. } => {}
@@ -1970,6 +2109,42 @@ impl BusDspChain {
     }
 }
 
+/// Computes the stereo 2×2 downmix/trim matrix `[[m_ll, m_lr], [m_rl, m_rr]]` for an FMOD
+/// `FMOD_DSP_TYPE_CHANNELMIX` (`33`) stage (`output_grouping`, `gain_db[0..8]`, `output_ch[0..2]`).
+fn build_channel_mix_stereo_matrix(
+    output_grouping: i32,
+    gain_db: &[f32; 8],
+    output_ch: [i32; 2],
+) -> [[f32; 2]; 2] {
+    let g0 = db_to_lin(sanitize_f32(gain_db[0], 0.0).clamp(-80.0, 10.0));
+    let g1 = db_to_lin(sanitize_f32(gain_db[1], 0.0).clamp(-80.0, 10.0));
+    if output_grouping == 1 {
+        // `FMOD_DSP_CHANNELMIX_OUTPUT_ALLMONO`: equal-power/average fold into both stereo channels.
+        return [[0.5 * g0, 0.5 * g1], [0.5 * g0, 0.5 * g1]];
+    }
+    let mut m = [[0.0f32; 2]; 2];
+    for (in_ch, (&g, &dst)) in [g0, g1].iter().zip(&output_ch).enumerate() {
+        let (wl, wr) = match (output_grouping, dst) {
+            // 5.1 / 7.1 center (`2`) or LFE (`3`) folds symmetrically at -3 dB (`0.7071`).
+            (4 | 5, 2 | 3) => (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2),
+            // Surround/Quad odd channels route right; even channels route left.
+            (_, d) if d >= 0 && (d & 1) == 1 => (0.0, 1.0),
+            (_, d) if d >= 0 => (1.0, 0.0),
+            _ => (if in_ch == 0 { 1.0 } else { 0.0 }, if in_ch == 1 { 1.0 } else { 0.0 }),
+        };
+        m[0][in_ch] += g * wl;
+        m[1][in_ch] += g * wr;
+    }
+    m
+}
+
+fn is_identity_2x2(m: &[[f32; 2]; 2]) -> bool {
+    (m[0][0] - 1.0).abs() < 1e-4
+        && (m[1][1] - 1.0).abs() < 1e-4
+        && m[0][1].abs() < 1e-4
+        && m[1][0].abs() < 1e-4
+}
+
 #[derive(Debug, Clone)]
 enum StereoDspSegment {
     DualMono {
@@ -1977,10 +2152,14 @@ enum StereoDspSegment {
         right: BusDspChain,
     },
     Convolution(Box<StereoPartitionedConvolver>),
+    ChannelMix {
+        matrix: [[f32; 2]; 2],
+    },
 }
 
-/// Stereo bus DSP chain combining dual-mono effect segments with native stereo UPOLS convolution
-/// reverb stages (preserving 2ch & FMOD 7.1->Stereo IR width and sharing a single FDL when linked).
+/// Stereo bus DSP chain combining dual-mono effect segments (with 23-sample Freeverb stereo spread
+/// on `SfxReverb`), native stereo UPOLS convolution reverb stages, and stereo `ChannelMix` (`33`)
+/// gain/routing matrices (`0` RT heap allocations).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StereoBusDspChain {
     defs: Vec<FmodBusEffect>,
@@ -2010,58 +2189,76 @@ impl StereoBusDspChain {
         }
     }
 
+    fn flush_pending_dual_mono(&mut self, pending: &mut Vec<FmodBusEffect>, sr: f32) {
+        if pending.is_empty() {
+            return;
+        }
+        let left = BusDspChain::from_effects_for_sr_with_spread(pending, sr, 0);
+        // Classic Freeverb 23-sample right-channel spread for decorrelated stereo `SfxReverb`.
+        let right = BusDspChain::from_effects_for_sr_with_spread(pending, sr, 23);
+        if !left.stages.is_empty() {
+            self.segments.push(StereoDspSegment::DualMono { left, right });
+        }
+        pending.clear();
+    }
+
     fn rebuild_for_sr(&mut self, sr: f32) {
         self.built_sr = sr;
         self.segments.clear();
         let mut pending: Vec<FmodBusEffect> = Vec::new();
-        for eff in &self.defs {
+        for eff in self.defs.clone() {
             if eff.bypassed {
                 continue;
             }
-            if let FmodDspEffectKind::ConvolutionReverb {
-                ir: Some(ir_data),
-                wet_db,
-                dry_db,
-                linked,
-                wet_db_curves,
-                ..
-            } = &eff.kind
-            {
-                let wet_clamped = sanitize_f32(*wet_db, 0.0).clamp(-80.0, 10.0);
-                let dry_clamped = sanitize_f32(*dry_db, -80.0).clamp(-80.0, 10.0);
-                let wet_possible = wet_clamped > -79.5 || !wet_db_curves.is_empty();
-                if wet_possible
-                    && let Some(conv) = StereoPartitionedConvolver::new(
-                        ir_data,
-                        sr,
-                        wet_clamped,
-                        dry_clamped,
-                        *linked,
-                        wet_db_curves,
-                    )
-                {
-                    if !pending.is_empty() {
-                        let left = BusDspChain::from_effects_for_sr(&pending, sr);
-                        let right = BusDspChain::from_effects_for_sr(&pending, sr);
-                        if !left.stages.is_empty() {
-                            self.segments.push(StereoDspSegment::DualMono { left, right });
-                        }
-                        pending.clear();
+            match &eff.kind {
+                FmodDspEffectKind::ConvolutionReverb {
+                    ir: Some(ir_data),
+                    wet_db,
+                    dry_db,
+                    linked,
+                    wet_db_curves,
+                    ..
+                } => {
+                    let wet_clamped = sanitize_f32(*wet_db, 0.0).clamp(-80.0, 10.0);
+                    let dry_clamped = sanitize_f32(*dry_db, -80.0).clamp(-80.0, 10.0);
+                    let wet_possible = wet_clamped > -79.5 || !wet_db_curves.is_empty();
+                    if wet_possible
+                        && let Some(conv) = StereoPartitionedConvolver::new(
+                            ir_data,
+                            sr,
+                            wet_clamped,
+                            dry_clamped,
+                            *linked,
+                            wet_db_curves,
+                        )
+                    {
+                        self.flush_pending_dual_mono(&mut pending, sr);
+                        self.segments
+                            .push(StereoDspSegment::Convolution(Box::new(conv)));
+                        continue;
                     }
-                    self.segments
-                        .push(StereoDspSegment::Convolution(Box::new(conv)));
+                }
+                FmodDspEffectKind::ChannelMix {
+                    output_grouping,
+                    gain_db,
+                    output_ch,
+                } => {
+                    let matrix = build_channel_mix_stereo_matrix(
+                        *output_grouping,
+                        gain_db,
+                        *output_ch,
+                    );
+                    if !is_identity_2x2(&matrix) {
+                        self.flush_pending_dual_mono(&mut pending, sr);
+                        self.segments.push(StereoDspSegment::ChannelMix { matrix });
+                    }
                     continue;
                 }
+                _ => {}
             }
-            pending.push(eff.clone());
+            pending.push(eff);
         }
-        if !pending.is_empty() {
-            let left = BusDspChain::from_effects_for_sr(&pending, sr);
-            let right = BusDspChain::from_effects_for_sr(&pending, sr);
-            if !left.stages.is_empty() {
-                self.segments.push(StereoDspSegment::DualMono { left, right });
-            }
-        }
+        self.flush_pending_dual_mono(&mut pending, sr);
     }
 
     pub fn reset(&mut self) {
@@ -2072,6 +2269,7 @@ impl StereoBusDspChain {
                     right.reset();
                 }
                 StereoDspSegment::Convolution(conv) => conv.reset(),
+                StereoDspSegment::ChannelMix { .. } => {}
             }
         }
     }
@@ -2084,6 +2282,7 @@ impl StereoBusDspChain {
                     right.update_params(&eval_param);
                 }
                 StereoDspSegment::Convolution(conv) => conv.update_params(&eval_param),
+                StereoDspSegment::ChannelMix { .. } => {}
             }
         }
     }
@@ -2093,7 +2292,7 @@ impl StereoBusDspChain {
             .iter()
             .map(|seg| match seg {
                 StereoDspSegment::DualMono { left, .. } => left.stage_count(),
-                StereoDspSegment::Convolution(_) => 1,
+                StereoDspSegment::Convolution(_) | StereoDspSegment::ChannelMix { .. } => 1,
             })
             .sum()
     }
@@ -2102,6 +2301,7 @@ impl StereoBusDspChain {
         self.segments.iter().any(|seg| match seg {
             StereoDspSegment::DualMono { left, .. } => left.has_stateful_stages(),
             StereoDspSegment::Convolution(_) => true,
+            StereoDspSegment::ChannelMix { .. } => false,
         })
     }
 
@@ -2117,6 +2317,7 @@ impl StereoBusDspChain {
                 let s = match seg {
                     StereoDspSegment::DualMono { left, .. } => left.ringout_samples(),
                     StereoDspSegment::Convolution(conv) => conv.ringout_samples(),
+                    StereoDspSegment::ChannelMix { .. } => 0,
                 };
                 acc.saturating_add(s)
             })
@@ -2129,6 +2330,7 @@ impl StereoBusDspChain {
             .map(|seg| match seg {
                 StereoDspSegment::DualMono { left, .. } => left.max_delay_samples(),
                 StereoDspSegment::Convolution(conv) => conv.block_size(),
+                StereoDspSegment::ChannelMix { .. } => 0,
             })
             .sum()
     }
@@ -2171,6 +2373,12 @@ impl StereoBusDspChain {
                     xl = ol;
                     xr = or;
                     peak = peak.max(wet_act).max(ol.abs()).max(or.abs());
+                }
+                StereoDspSegment::ChannelMix { matrix } => {
+                    let nl = matrix[0][0] * xl + matrix[0][1] * xr;
+                    let nr = matrix[1][0] * xl + matrix[1][1] * xr;
+                    xl = if nl.is_finite() { nl } else { 0.0 };
+                    xr = if nr.is_finite() { nr } else { 0.0 };
                 }
             }
         }
@@ -2787,5 +2995,120 @@ mod tests {
             ext_rms > int_rms * 1.5 && int_rms > 0.003,
             "L1: exterior rain gain (2.0) must remain ~2x louder than interior (1.0): ext={ext_rms:.5} int={int_rms:.5}"
         );
+    }
+
+    #[test]
+    fn tier3_freeverb_stereo_sfxreverb_and_channelmix_corpus_parity() {
+        use rbr_formats::fmod_studio::{FmodBusEffect, FmodDspEffectKind, FmodGuid, FmodStudioProject};
+        use std::path::PathBuf;
+
+        let mk_rev = |diffusion_pct: f32, density_pct: f32| {
+            FmodBusEffect {
+                guid: FmodGuid([7; 16]),
+                dsp_type: 19,
+                bypassed: false,
+                kind: FmodDspEffectKind::SfxReverb {
+                    decay_ms: 1500.0,
+                    early_delay_ms: 10.0,
+                    late_delay_ms: 20.0,
+                    hf_ref_hz: 5000.0,
+                    hf_decay_pct: 60.0,
+                    diffusion_pct,
+                    density_pct,
+                    low_shelf_freq_hz: 250.0,
+                    low_shelf_gain_db: 0.0,
+                    high_cut_hz: 12_000.0,
+                    early_late_mix_pct: 80.0,
+                    wet_db: 0.0,
+                    dry_db: -80.0,
+                },
+                param_curves: Vec::new(),
+            }
+        };
+
+        // 1. Stereo Freeverb produces genuinely decorrelated L/R tails on identical mono impulse.
+        let mut st = StereoBusDspChain::from_effects_for_sr(&[mk_rev(100.0, 100.0)], 48_000.0);
+        let mut lr_diff_sq = 0.0f64;
+        let mut l_energy = 0.0f64;
+        for i in 0..8192 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let (l, r) = st.process_stereo(x, x, 48_000.0);
+            assert!(l.is_finite() && r.is_finite());
+            l_energy += f64::from(l * l);
+            lr_diff_sq += f64::from((l - r) * (l - r));
+        }
+        assert!(l_energy > 0.01, "Freeverb must produce non-trivial wet energy ({l_energy})");
+        assert!(
+            lr_diff_sq > 0.005,
+            "Stereo Freeverb L/R must be decorrelated via 23-sample spread (diff_sq={lr_diff_sq})"
+        );
+
+        // 2. `diffusion_pct` and `density_pct` measurably shape the late impulse response.
+        let mut dry_diff = BusDspChain::from_effects_for_sr(&[mk_rev(0.0, 100.0)], 48_000.0);
+        let mut full_diff = BusDspChain::from_effects_for_sr(&[mk_rev(100.0, 100.0)], 48_000.0);
+        let mut low_dens = BusDspChain::from_effects_for_sr(&[mk_rev(100.0, 20.0)], 48_000.0);
+        let mut diff_ap = 0.0f64;
+        let mut diff_dn = 0.0f64;
+        for i in 0..4800 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let a = dry_diff.process(x, 48_000.0);
+            let b = full_diff.process(x, 48_000.0);
+            let c = low_dens.process(x, 48_000.0);
+            diff_ap += f64::from((a - b).abs());
+            diff_dn += f64::from((b - c).abs());
+        }
+        assert!(diff_ap > 1.0, "diffusion_pct 0% vs 100% must alter allpass response ({diff_ap})");
+        assert!(diff_dn > 1.0, "density_pct 20% vs 100% must alter comb spacing ({diff_dn})");
+
+        // 3. `ChannelMix` (33) applies exact L/R dB asymmetry and `ALLMONO` fold-down.
+        let cm_asym = FmodBusEffect {
+            guid: FmodGuid([8; 16]),
+            dsp_type: 33,
+            bypassed: false,
+            kind: FmodDspEffectKind::ChannelMix {
+                output_grouping: 0,
+                gain_db: [1.5, -2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                output_ch: [0, 1],
+            },
+            param_curves: Vec::new(),
+        };
+        let mut cm_chain = StereoBusDspChain::from_effects_for_sr(&[cm_asym], 48_000.0);
+        let (ol, or) = cm_chain.process_stereo(1.0, 1.0, 48_000.0);
+        assert!((ol - db_to_lin(1.5)).abs() < 1e-4, "left +1.5 dB mismatch: {ol}");
+        assert!((or - db_to_lin(-2.5)).abs() < 1e-4, "right -2.5 dB mismatch: {or}");
+
+        let cm_mono = FmodBusEffect {
+            guid: FmodGuid([9; 16]),
+            dsp_type: 33,
+            bypassed: false,
+            kind: FmodDspEffectKind::ChannelMix {
+                output_grouping: 1, // ALLMONO
+                gain_db: [0.0; 8],
+                output_ch: [0, 1],
+            },
+            param_curves: Vec::new(),
+        };
+        let mut mono_chain = StereoBusDspChain::from_effects_for_sr(&[cm_mono], 48_000.0);
+        let (ml, mr) = mono_chain.process_stereo(1.0, 0.0, 48_000.0);
+        assert!((ml - 0.5).abs() < 1e-4 && (mr - 0.5).abs() < 1e-4, "ALLMONO fold: ({ml}, {mr})");
+
+        // 4. Shipped RSF bank `Aston_Vantage_RGT.bank` decodes ChannelMix (33) with 0 remaining `Other { dsp_type: 33 }`.
+        let bank_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/AudioFMOD/Aston_Vantage_RGT.bank");
+        if bank_path.is_file() {
+            let bytes = std::fs::read(&bank_path).expect("read bank");
+            let proj = FmodStudioProject::parse(&bytes, None).expect("parse Aston_Vantage_RGT.bank");
+            let mut cm_count = 0usize;
+            let mut other_33 = 0usize;
+            for eff in proj.bus_effects.values() {
+                match eff.kind {
+                    FmodDspEffectKind::ChannelMix { .. } => cm_count += 1,
+                    FmodDspEffectKind::Other { dsp_type: 33 } => other_33 += 1,
+                    _ => {}
+                }
+            }
+            assert!(cm_count > 0, "Aston_Vantage_RGT.bank must decode ChannelMix (33) effects");
+            assert_eq!(other_33, 0, "no dsp_type 33 may remain in FmodDspEffectKind::Other");
+        }
     }
 }

@@ -1652,6 +1652,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         panel: None,
         stage_minimap: None,
         has_3d_backdrop: false,
+        center_menu_4_3: false,
     };
     // Tab 5 (`Controls`, index 4 of 6) sits around x = 860, y = 85 in 1280x720.
     assert_eq!(menu_hit_test((w, h), (860.0, 85.0), &menu_state), MenuHit::Tab(MenuTab::Controls));
@@ -1834,6 +1835,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         }),
         stage_minimap: None,
         has_3d_backdrop: false,
+        center_menu_4_3: false,
     };
 
     let heavy_results_hud = HudState {
@@ -2190,6 +2192,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         panel: None,
         stage_minimap: None,
         has_3d_backdrop: false,
+        center_menu_4_3: false,
     };
 
     renderer.set_hud(None);
@@ -2260,6 +2263,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         }),
         stage_minimap: None,
         has_3d_backdrop: false,
+        center_menu_4_3: false,
     };
 
     renderer.set_hud(None);
@@ -2318,6 +2322,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         panel: None,
         stage_minimap: None,
         has_3d_backdrop: false,
+        center_menu_4_3: false,
     };
     renderer.set_hud(None);
     renderer.set_menu(Some(clean_menu.clone()));
@@ -5998,6 +6003,7 @@ fn sescenes_3d_backdrop_spawns_actors_and_renders_all_three_scenes() {
                 panel: None,
                 stage_minimap: None,
                 has_3d_backdrop: false,
+                center_menu_4_3: false,
             };
             renderer.set_menu(Some(menu.clone()));
             let opaque_scrim = renderer.render_to_rgba8(w, h, &cam).expect("opaque scrim");

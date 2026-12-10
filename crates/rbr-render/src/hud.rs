@@ -431,6 +431,10 @@ pub struct MenuOverlayState {
     /// behind the Launcher overlay, lowering scrim opacity (`0.38` outer / `0.86` panel) so the
     /// 3D scene shines through cleanly while keeping menu typography crisp.
     pub has_3d_backdrop: bool,
+    /// `[NGP] centerMenu` (`NGP.dll!0x10073190`): when `true` on widescreen viewports (`w/h > 4/3`),
+    /// frames the frontend menu inside an authentic centered 4:3 viewport box (shared with
+    /// [`menu_hit_test`] and [`stage_minimap_rect`]).
+    pub center_menu_4_3: bool,
 }
 
 /// Interactive in-stage Pause Menu modal overlay (`Esc` while driving).
@@ -559,12 +563,23 @@ struct LauncherLayout {
 }
 
 impl LauncherLayout {
+    #[cfg(test)]
     fn compute(sw: f32, sh: f32) -> Self {
+        Self::compute_for_mode(sw, sh, false)
+    }
+
+    fn compute_for_mode(sw: f32, sh: f32, center_menu_4_3: bool) -> Self {
         let s = hud_ui_scale(sw, sh);
         let pad = 26.0 * s;
-        let pw = (sw - pad * 2.0).max(400.0 * s);
+        let (canvas_x, canvas_w) = if center_menu_4_3 && sw > sh * (4.0 / 3.0) + 1.0 {
+            let cw = (sh * (4.0 / 3.0)).max(440.0 * s).min(sw);
+            ((sw - cw) * 0.5, cw)
+        } else {
+            (0.0, sw)
+        };
+        let pw = (canvas_w - pad * 2.0).max(400.0 * s);
         let ph = (sh - pad * 2.0).max(320.0 * s);
-        let px = pad;
+        let px = canvas_x + pad;
         let py = pad;
 
         let tab_y = py + 46.0 * s;
@@ -656,7 +671,7 @@ fn stage_minimap_rect_for_layout(lay: &LauncherLayout, menu: &MenuOverlayState) 
 pub fn stage_minimap_rect(viewport: (u32, u32), menu: &MenuOverlayState) -> Option<[f32; 4]> {
     let sw = viewport.0.max(1) as f32;
     let sh = viewport.1.max(1) as f32;
-    let lay = LauncherLayout::compute(sw, sh);
+    let lay = LauncherLayout::compute_for_mode(sw, sh, menu.center_menu_4_3);
     stage_minimap_rect_for_layout(&lay, menu)
 }
 
@@ -689,7 +704,7 @@ pub fn menu_hit_test(
 ) -> MenuHit {
     let sw = viewport.0.max(1) as f32;
     let sh = viewport.1.max(1) as f32;
-    let lay = LauncherLayout::compute(sw, sh);
+    let lay = LauncherLayout::compute_for_mode(sw, sh, menu.center_menu_4_3);
     let s = lay.s;
     let (mx, my) = mouse_xy;
 
@@ -3394,6 +3409,94 @@ impl<'a> HudBatch<'a> {
         let w = self.text_width(text, px_scale);
         self.text_shadow(cx - w * 0.5, y, text, px_scale, color);
     }
+
+    pub(crate) fn text_centered_bold(
+        &mut self,
+        cx: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+    ) {
+        let w = self.text_width(text, px_scale);
+        self.text_shadow_bold(cx - w * 0.5, y, text, px_scale, color);
+    }
+
+    /// Fixed-pitch monospace cell width matching `D3DXCreateFont` Courier/Consolas/MS Gothic metrics.
+    pub(crate) fn text_mono_width(&self, text: &str, px_scale: f32) -> f32 {
+        let atlas = hud_font_atlas();
+        let sc = Self::effective_text_scale(px_scale);
+        let cell_w = atlas.resolve('0').advance_em * HUD_FONT_EM_UNIT * sc;
+        text.chars().count() as f32 * cell_w
+    }
+
+    fn text_mono_styled(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+        edge_bias: f32,
+    ) {
+        let atlas = hud_font_atlas();
+        let sc = Self::effective_text_scale(px_scale);
+        let em = HUD_FONT_EM_UNIT * sc;
+        let baseline_y = y + HUD_FONT_CAP_UNIT * sc;
+        let cell_w = atlas.resolve('0').advance_em * em;
+        let mut cx = x;
+        for ch in text.chars() {
+            let g = atlas.resolve(ch);
+            if g.has_quad {
+                let adv = g.advance_em * em;
+                let center_pad = (cell_w - adv) * 0.5;
+                let qx = cx + center_pad + g.offset_em[0] * em;
+                let qy = baseline_y + g.offset_em[1] * em;
+                let qw = g.size_em[0] * em;
+                let qh = g.size_em[1] * em;
+                self.push_quad([qx, qy, qw, qh], g.uv0, g.uv1, color, [1.0, edge_bias]);
+            }
+            cx += cell_w;
+        }
+    }
+
+    pub(crate) fn text_mono_shadow(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+        bold: bool,
+    ) {
+        if color[3] <= 0.002 {
+            return;
+        }
+        let bias = if bold { SDF_BIAS_BOLD } else { SDF_BIAS_REGULAR };
+        let off = (px_scale * 0.65).max(0.75);
+        self.text_mono_styled(
+            x + off,
+            y + off,
+            text,
+            px_scale,
+            srgb(0, 0, 0, 0.72 * color[3].clamp(0.0, 1.0)),
+            bias,
+        );
+        self.text_mono_styled(x, y, text, px_scale, color, bias);
+    }
+
+    pub(crate) fn text_mono_centered(
+        &mut self,
+        cx: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+        bold: bool,
+    ) {
+        let w = self.text_mono_width(text, px_scale);
+        self.text_mono_shadow(cx - w * 0.5, y, text, px_scale, color, bold);
+    }
 }
 
 fn draw_camera_editor_overlay(
@@ -5705,12 +5808,37 @@ fn draw_pause_menu_overlay_localized(
     let max_text_w = (mw - 24.0 * s).max(40.0 * s);
     let max_item_w = (mw - 52.0 * s).max(40.0 * s);
 
-    b.rect(bx, by, mw, mh, srgb(12, 17, 27, 0.97));
-    b.rect(bx, by, mw, 42.0 * s, srgb(208, 42, 32, 0.96));
-    b.rect_outline(bx, by, mw, mh, 1.5 * s, srgb(255, 255, 255, 0.20));
-
-    let hdr = truncate_hud_text_to_width(&locale.pause_header, 2.1 * s, max_text_w);
-    b.text_centered(sw * 0.5, by + 11.0 * s, &hdr, 2.1 * s, srgb(255, 255, 255, 1.0));
+    let retail_skin = b.has_generic_dash();
+    b.rect(
+        bx,
+        by,
+        mw,
+        mh,
+        if retail_skin {
+            srgb(15, 17, 21, 0.97)
+        } else {
+            srgb(12, 17, 27, 0.97)
+        },
+    );
+    if retail_skin {
+        b.rect(bx, by, mw, 42.0 * s, srgb(30, 34, 40, 0.98));
+        b.rect(bx, by + 39.0 * s, mw, 3.0 * s, srgb(236, 152, 32, 0.98));
+        b.rect_outline(bx, by, mw, mh, 1.5 * s, srgb(236, 152, 32, 0.48));
+        let hdr = b.truncate_bitmap_text(RetailBitmapFont::LargeFont1, &locale.pause_header, 2.1 * s, max_text_w);
+        b.bitmap_text_centered(
+            RetailBitmapFont::LargeFont1,
+            sw * 0.5,
+            by + 11.0 * s,
+            &hdr,
+            2.1 * s,
+            srgb(255, 224, 108, 1.0),
+        );
+    } else {
+        b.rect(bx, by, mw, 42.0 * s, srgb(208, 42, 32, 0.96));
+        b.rect_outline(bx, by, mw, mh, 1.5 * s, srgb(255, 255, 255, 0.20));
+        let hdr = truncate_hud_text_to_width(&locale.pause_header, 2.1 * s, max_text_w);
+        b.text_centered(sw * 0.5, by + 11.0 * s, &hdr, 2.1 * s, srgb(255, 255, 255, 1.0));
+    }
     let sub_raw = format!("{}  |  {}", pause.stage_name, pause.subtitle);
     let sub = truncate_hud_text_to_width(&sub_raw, 1.25 * s, max_text_w);
     b.text_centered(sw * 0.5, by + 52.0 * s, &sub, 1.25 * s, srgb(255, 224, 128, 0.96));
@@ -5939,17 +6067,37 @@ fn draw_launcher_menu_localized(
     };
     b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, scrim_a));
 
-    let lay = LauncherLayout::compute(sw, sh);
+    let lay = LauncherLayout::compute_for_mode(sw, sh, menu.center_menu_4_3);
     let s = lay.s;
     let px = lay.px;
     let py = lay.py;
     let pw = lay.pw;
     let ph = lay.ph;
+    let retail_skin = b.has_generic_dash();
 
-    // Outer frame + rally red header strip
-    b.rect(px, py, pw, ph, srgb(12, 17, 27, panel_a));
-    b.rect(px, py, pw, 42.0 * s, srgb(208, 42, 32, 0.96));
-    b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.16));
+    // Outer frame + header strip (Warthog charcoal & rally-amber skin + `PC_Generic_*.bnk`
+    // bitmap font headers when shipped `Generic/` assets are loaded).
+    if retail_skin {
+        b.rect(px, py, pw, ph, srgb(14, 16, 20, panel_a));
+        b.rect(px, py, pw, 42.0 * s, srgb(28, 32, 38, 0.98));
+        b.rect(px, py + 39.0 * s, pw, 3.0 * s, srgb(236, 152, 32, 0.98));
+        // Subtle Warthog `0xd9` corner accents inside the header corners.
+        let acc = (14.0 * s).round();
+        let acc_col = srgb(236, 152, 32, 0.24);
+        b.generic_sprite(hud_sprites::CORNER_SMALL_D9, [px, py, acc, acc], false, true, acc_col);
+        b.generic_sprite(
+            hud_sprites::CORNER_SMALL_D9,
+            [px + pw - acc, py, acc, acc],
+            true,
+            true,
+            acc_col,
+        );
+        b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(236, 152, 32, 0.42));
+    } else {
+        b.rect(px, py, pw, ph, srgb(12, 17, 27, panel_a));
+        b.rect(px, py, pw, 42.0 * s, srgb(208, 42, 32, 0.96));
+        b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.16));
+    }
 
     let right_hdr = menu.panel.as_ref().map(|p| p.header_right.clone()).unwrap_or_else(|| {
         format!(
@@ -5960,24 +6108,57 @@ fn draw_launcher_menu_localized(
             locale.cars_suffix
         )
     });
-    let right_hdr_trunc = truncate_hud_text_to_width(&right_hdr, 1.45 * s, (pw * 0.44).max(80.0 * s));
-    let cw = b.text_width(&right_hdr_trunc, 1.45 * s);
-    let left_hdr_max = (pw - cw - 48.0 * s).max(80.0 * s);
-    let left_hdr = truncate_hud_text_to_width(&locale.header_title, 2.15 * s, left_hdr_max);
-    b.text_shadow(
-        px + 18.0 * s,
-        py + 12.0 * s,
-        &left_hdr,
-        2.15 * s,
-        srgb(255, 255, 255, 1.0),
-    );
-    b.text_shadow(
-        px + pw - cw - 18.0 * s,
-        py + 14.0 * s,
-        &right_hdr_trunc,
-        1.45 * s,
-        srgb(255, 232, 180, 1.0),
-    );
+    if retail_skin {
+        let right_hdr_trunc = b.truncate_bitmap_text(
+            RetailBitmapFont::SmallFont0,
+            &right_hdr,
+            1.45 * s,
+            (pw * 0.44).max(80.0 * s),
+        );
+        let cw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &right_hdr_trunc, 1.45 * s);
+        let left_hdr_max = (pw - cw - 48.0 * s).max(80.0 * s);
+        let left_hdr = b.truncate_bitmap_text(
+            RetailBitmapFont::LargeFont1,
+            &locale.header_title,
+            2.15 * s,
+            left_hdr_max,
+        );
+        b.bitmap_text_shadow(
+            RetailBitmapFont::LargeFont1,
+            px + 18.0 * s,
+            py + 12.0 * s,
+            &left_hdr,
+            2.15 * s,
+            srgb(255, 224, 108, 1.0),
+        );
+        b.bitmap_text_shadow(
+            RetailBitmapFont::SmallFont0,
+            px + pw - cw - 18.0 * s,
+            py + 14.0 * s,
+            &right_hdr_trunc,
+            1.45 * s,
+            srgb(238, 222, 184, 0.96),
+        );
+    } else {
+        let right_hdr_trunc = truncate_hud_text_to_width(&right_hdr, 1.45 * s, (pw * 0.44).max(80.0 * s));
+        let cw = b.text_width(&right_hdr_trunc, 1.45 * s);
+        let left_hdr_max = (pw - cw - 48.0 * s).max(80.0 * s);
+        let left_hdr = truncate_hud_text_to_width(&locale.header_title, 2.15 * s, left_hdr_max);
+        b.text_shadow(
+            px + 18.0 * s,
+            py + 12.0 * s,
+            &left_hdr,
+            2.15 * s,
+            srgb(255, 255, 255, 1.0),
+        );
+        b.text_shadow(
+            px + pw - cw - 18.0 * s,
+            py + 14.0 * s,
+            &right_hdr_trunc,
+            1.45 * s,
+            srgb(255, 232, 180, 1.0),
+        );
+    }
 
     // Horizontal 6-tab navigation bar (pixel-width truncated for long localized tab names)
     let tab_text_max_w = (lay.tab_w - 10.0 * s).max(16.0 * s);
@@ -5988,12 +6169,20 @@ fn draw_launcher_menu_localized(
         let bg = if active {
             srgb(236, 152, 32, 0.96)
         } else if hovered {
-            srgb(44, 62, 92, 0.96)
+            if retail_skin {
+                srgb(52, 56, 66, 0.96)
+            } else {
+                srgb(44, 62, 92, 0.96)
+            }
+        } else if retail_skin {
+            srgb(24, 27, 33, 0.95)
         } else {
             srgb(22, 31, 46, 0.95)
         };
         let fg = if active {
             srgb(12, 16, 22, 1.0)
+        } else if retail_skin {
+            srgb(218, 214, 202, 0.95)
         } else {
             srgb(188, 202, 222, 0.95)
         };
@@ -6006,18 +6195,37 @@ fn draw_launcher_menu_localized(
             1.0 * s,
             if active {
                 srgb(255, 238, 172, 1.0)
+            } else if retail_skin {
+                srgb(236, 152, 32, 0.24)
             } else {
                 srgb(255, 255, 255, 0.10)
             },
         );
-        let tab_label = truncate_hud_text_to_width(&locale.tabs[ti], 1.35 * s, tab_text_max_w);
-        b.text_centered(
-            tx + lay.tab_w * 0.5,
-            lay.tab_y + 8.0 * s,
-            &tab_label,
-            1.35 * s,
-            fg,
-        );
+        if retail_skin {
+            let tab_label = b.truncate_bitmap_text(
+                RetailBitmapFont::SmallFont0,
+                &locale.tabs[ti],
+                1.35 * s,
+                tab_text_max_w,
+            );
+            b.bitmap_text_centered(
+                RetailBitmapFont::SmallFont0,
+                tx + lay.tab_w * 0.5,
+                lay.tab_y + 8.0 * s,
+                &tab_label,
+                1.35 * s,
+                fg,
+            );
+        } else {
+            let tab_label = truncate_hud_text_to_width(&locale.tabs[ti], 1.35 * s, tab_text_max_w);
+            b.text_centered(
+                tx + lay.tab_w * 0.5,
+                lay.tab_y + 8.0 * s,
+                &tab_label,
+                1.35 * s,
+                fg,
+            );
+        }
     }
 
     if menu.active_tab != MenuTab::SingleStage
@@ -6711,26 +6919,61 @@ fn draw_menu_column_box(
     s: f32,
 ) {
     let [x, y, w, h] = bounds;
+    let retail_skin = b.has_generic_dash();
     let border = if focused {
         srgb(245, 166, 35, 0.96)
+    } else if retail_skin {
+        srgb(236, 152, 32, 0.22)
     } else {
         srgb(255, 255, 255, 0.14)
     };
-    b.rect(x, y, w, h, srgb(16, 22, 34, 0.94));
-    b.rect(x, y, w, 28.0 * s, srgb(24, 34, 52, 0.98));
-    b.rect_outline(x, y, w, h, if focused { 2.0 * s } else { 1.0 * s }, border);
-    let title_trunc = truncate_hud_text_to_width(title, 1.55 * s, (w - 24.0 * s).max(24.0 * s));
-    b.text_shadow(
-        x + 12.0 * s,
-        y + 8.0 * s,
-        &title_trunc,
-        1.55 * s,
-        if focused {
-            srgb(255, 224, 96, 1.0)
+    b.rect(
+        x,
+        y,
+        w,
+        h,
+        if retail_skin {
+            srgb(18, 20, 25, 0.94)
         } else {
-            srgb(190, 202, 218, 0.92)
+            srgb(16, 22, 34, 0.94)
         },
     );
+    b.rect(
+        x,
+        y,
+        w,
+        28.0 * s,
+        if retail_skin {
+            srgb(30, 34, 42, 0.98)
+        } else {
+            srgb(24, 34, 52, 0.98)
+        },
+    );
+    b.rect_outline(x, y, w, h, if focused { 2.0 * s } else { 1.0 * s }, border);
+    let col = if focused {
+        srgb(255, 224, 96, 1.0)
+    } else {
+        srgb(190, 202, 218, 0.92)
+    };
+    if retail_skin {
+        let title_trunc = b.truncate_bitmap_text(
+            RetailBitmapFont::LargeFont1,
+            title,
+            1.55 * s,
+            (w - 24.0 * s).max(24.0 * s),
+        );
+        b.bitmap_text_shadow(
+            RetailBitmapFont::LargeFont1,
+            x + 12.0 * s,
+            y + 8.0 * s,
+            &title_trunc,
+            1.55 * s,
+            col,
+        );
+    } else {
+        let title_trunc = truncate_hud_text_to_width(title, 1.55 * s, (w - 24.0 * s).max(24.0 * s));
+        b.text_shadow(x + 12.0 * s, y + 8.0 * s, &title_trunc, 1.55 * s, col);
+    }
 }
 
 /// Projects and renders the retail rotating 3D `CPC_MenuMap3D` (`Misc/maps.rmb` `MMAP` v2)
@@ -10950,6 +11193,7 @@ mod tests {
                     map_3d: None,
                 })),
                 has_3d_backdrop: false,
+                center_menu_4_3: false,
             };
             draw_launcher_menu(&mut batch, &menu, 1280.0, 720.0, 1.0);
 
@@ -11574,6 +11818,7 @@ mod tests {
                 panel: None,
                 stage_minimap: None,
                 has_3d_backdrop: false,
+                center_menu_4_3: false,
             };
 
             // Footer click always yields FooterLaunch (even on ultra-short 640x180).
@@ -11910,6 +12155,7 @@ mod tests {
                 panel: None,
                 stage_minimap: Some(Arc::clone(&dense_preview)),
                 has_3d_backdrop: false,
+                center_menu_4_3: false,
             };
 
             let rect_opt = stage_minimap_rect((vw, vh), &ss_menu);

@@ -690,6 +690,7 @@ fn p6_hud_sdf_typography_and_pacenote_icons_gpu() {
         panel: None,
         stage_minimap: None,
         has_3d_backdrop: false,
+        center_menu_4_3: false,
     }));
     let img_menu = renderer.render_to_rgba8(1280, 720, &cam).expect("render menu");
     let _ = save_png(
@@ -815,5 +816,120 @@ fn tier2b_pc_generic_digidash_minidash_timer_and_reload_scene_render_cleanly() {
     assert!(
         renderer.has_generic_hud_atlas(),
         "reload_scene with game_root=None must preserve warm cached GenericHudAtlas"
+    );
+}
+
+#[test]
+fn tier3_hh3d_quantized_dirt_stepping_and_ngp_center_menu_4_3_retail_skin_gpu() {
+    let root = game_root_dir();
+    let mut scene = SceneData::new();
+    if root.join("Generic").is_dir() {
+        scene.game_root = Some(root.clone());
+    }
+    let mut renderer = Renderer::new_headless_with_config(
+        &scene,
+        RendererConfig {
+            msaa_samples: 1,
+            ..RendererConfig::default()
+        },
+    )
+    .expect("create headless renderer");
+
+    // 1. Verify exact `HedgeHog3D.dll` quantized dirt rebake stepping (`0x10043a70` 0.01 body vs
+    //    `0x10046820` 0.015 tire, cap `0.9`, clean wash reset to `0.0`).
+    renderer.set_car_wear(0.0, [0.5, 0.4, 0.3], [0.0; 4]);
+    assert_eq!(renderer.baked_car_dirt_levels(), (0.0, 0.0));
+    renderer.set_car_wear(0.008, [0.5, 0.4, 0.3], [0.0; 4]);
+    assert_eq!(
+        renderer.baked_car_dirt_levels(),
+        (0.0, 0.0),
+        "sub-threshold mud (0.008 < 0.01 / 0.015) must hold baked dirt at 0.0"
+    );
+    renderer.set_car_wear(0.012, [0.5, 0.4, 0.3], [0.0; 4]);
+    let (b1, t1) = renderer.baked_car_dirt_levels();
+    assert!((b1 - 0.01).abs() < 1e-5, "body mud must rebake at 0.01: {b1}");
+    assert_eq!(t1, 0.0, "tire mud (0.012 < 0.015) must still hold 0.0");
+    renderer.set_car_wear(0.016, [0.5, 0.4, 0.3], [0.0; 4]);
+    let (b2, t2) = renderer.baked_car_dirt_levels();
+    assert!((b2 - 0.01).abs() < 1e-5, "body mud holds 0.01 until 0.02: {b2}");
+    assert!((t2 - 0.015).abs() < 1e-5, "tire mud must rebake at 0.015: {t2}");
+    renderer.set_car_wear(0.95, [0.5, 0.4, 0.3], [0.0; 4]);
+    assert_eq!(renderer.baked_car_dirt_levels(), (0.9, 0.9));
+    renderer.set_car_wear(0.0, [0.5, 0.4, 0.3], [0.0; 4]);
+    assert_eq!(renderer.baked_car_dirt_levels(), (0.0, 0.0));
+
+    // 2. Render full-width vs `[NGP] centerMenu = 1` centered 4:3 retail-skinned menu at 1280×720
+    //    and confirm both distinct 4:3 framing AND exact mouse hit-testing parity!
+    let make_menu = |center_menu_4_3: bool| MenuOverlayState {
+        active_tab: MenuTab::SingleStage,
+        stages: vec![MenuStageItem {
+            name: "HARWOOD FOREST".to_string(),
+            surface: "GRAVEL".to_string(),
+            length_text: "6.0 KM".to_string(),
+            is_btb: false,
+            pb_text: Some("03:45.12".to_string()),
+        }],
+        cars: vec![MenuCarItem {
+            name: "SUBARU IMPREZA WRC 2003".to_string(),
+            tag: "WRC".to_string(),
+        }],
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: false,
+        has_pb_replay: false,
+        status_message: None,
+        hovered_tab: None,
+        hovered_row: None,
+        panel: None,
+        stage_minimap: None,
+        has_3d_backdrop: true,
+        center_menu_4_3,
+    };
+
+    let wide_menu = make_menu(false);
+    let centered_menu = make_menu(true);
+    // At 1280×720, centered 4:3 frame occupies `x = 160..1120` (panel `x = 186..1094`);
+    // clicking `x = 80` hits the left margin in centered mode (`MenuHit::None`) vs inside left pane in wide mode!
+    assert_eq!(
+        rbr_render::menu_hit_test((1280, 720), (80.0, 165.0), &wide_menu),
+        rbr_render::MenuHit::StageRow(0),
+        "widescreen menu must hit stage row 0 at x=80"
+    );
+    assert_eq!(
+        rbr_render::menu_hit_test((1280, 720), (80.0, 165.0), &centered_menu),
+        rbr_render::MenuHit::None,
+        "centered 4:3 menu must leave left 160 px wing open for 3D backdrop"
+    );
+    assert_eq!(
+        rbr_render::menu_hit_test((1280, 720), (240.0, 165.0), &centered_menu),
+        rbr_render::MenuHit::StageRow(0),
+        "centered 4:3 menu must hit stage row 0 cleanly at x=240"
+    );
+
+    let cam = Camera::look_at(
+        glam::Vec3::new(0.0, 2.0, 5.0),
+        glam::Vec3::new(0.0, 1.5, 0.0),
+        75.0,
+    );
+    renderer.set_hud(None);
+    renderer.set_menu(Some(wide_menu));
+    let img_wide = renderer.render_to_rgba8(1280, 720, &cam).expect("render wide menu");
+    renderer.set_menu(Some(centered_menu));
+    let img_centered = renderer
+        .render_to_rgba8(1280, 720, &cam)
+        .expect("render centered 4:3 menu");
+    let _ = save_png(
+        renders_dir().join("p6_tier3_menu_centered_4_3_1280.png"),
+        1280,
+        720,
+        &img_centered,
+    );
+    let wing_diff = crop_abs_diff(&img_wide, &img_centered, 1280, 40, 80, 140, 620);
+    assert!(
+        wing_diff > 5.0,
+        "centered 4:3 menu must visibly expose the left wing vs full-width menu (diff={wing_diff:.2})"
     );
 }
