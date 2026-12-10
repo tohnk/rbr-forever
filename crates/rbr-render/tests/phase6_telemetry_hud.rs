@@ -159,6 +159,7 @@ fn make_base_driving_hud(telem: Option<Arc<TelemetryGraphOverlay>>, cfg: HudCust
         replay_theater: None,
         pacenote_editor: None,
         fidelity_mode: FidelityMode::StageBEnhanced,
+        experimental_als_enthalpy: false,
         practice_badge: HudPracticeBadge {
             practice_tainted: true,
             has_checkpoint: true,

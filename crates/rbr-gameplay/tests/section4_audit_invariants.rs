@@ -867,6 +867,7 @@ fn g1_3_jump_start_immediate_running_slow_backward_roll_reset_steps_and_cfh_guar
         tyres_changed: 0,
         max_speed_kmh: 100.0,
         fidelity_mode: rbr_gameplay::FidelityMode::AuthenticNgp75,
+        experimental_als_enthalpy: false,
         practice_tainted: false,
         retired_reason: None,
     });
@@ -3264,6 +3265,41 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
         s.reset();
         assert!(!s.stage_b_active_during_run);
         assert_eq!(s.fidelity_mode, FidelityMode::AuthenticNgp75);
+    }
+    // (d) Experimental ALS (`STAGE-B-S2-3`) provenance latches independently of `FidelityMode`:
+    //     toggling ON->OFF paused doesn't taint; running 1 tick in AuthenticNgp75 with EXP ALS
+    //     latches `StageResult::experimental_als_enthalpy = true` while keeping AuthenticNgp75!
+    {
+        let mut s = make_sess();
+        s.set_experimental_als_enthalpy(true);
+        s.set_experimental_als_enthalpy(false);
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.016);
+        assert!(!s.experimental_als_active_during_run);
+        assert!(s.finish_now().is_some());
+        match &s.phase {
+            StagePhase::Finished(res) => {
+                assert_eq!(res.fidelity_mode, FidelityMode::AuthenticNgp75);
+                assert!(!res.experimental_als_enthalpy);
+            }
+            _ => panic!("expected Finished"),
+        }
+
+        s.reset();
+        s.set_experimental_als_enthalpy(true);
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.016);
+        s.set_experimental_als_enthalpy(false);
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.016);
+        assert!(s.finish_now().is_some());
+        match &s.phase {
+            StagePhase::Finished(res) => {
+                assert_eq!(res.fidelity_mode, FidelityMode::AuthenticNgp75);
+                assert!(res.experimental_als_enthalpy);
+            }
+            _ => panic!("expected Finished"),
+        }
+        s.reset();
+        assert!(!s.experimental_als_active_during_run);
+        assert!(!s.experimental_als_enthalpy);
     }
 }
 

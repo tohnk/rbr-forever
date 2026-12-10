@@ -211,7 +211,8 @@ pub const CAM_FFB_ROW_NEUTRAL_LOCK: usize = 18;
 pub const CAM_FFB_ROW_CLUTCH_HELP: usize = 19;
 pub const CAM_FFB_ROW_GEAR_PROT: usize = 20;
 pub const CAM_FFB_ROW_ENABLE_FILTERS: usize = 21;
-pub const CAMERA_FFB_ROW_COUNT: usize = 22;
+pub const CAM_FFB_ROW_EXPERIMENTAL_ALS: usize = 22;
+pub const CAMERA_FFB_ROW_COUNT: usize = 23;
 
 /// Snapshot of actual driven stage conditions passed from `DrivingRig` into `race_history.tsv`
 /// recording so history entries reflect the completed run rather than mutable menu cursors (`D1-13`).
@@ -861,6 +862,7 @@ pub enum MenuCommand {
         pacenote_style: String,
         pacenote_lead_s: f32,
         fidelity_mode: FidelityMode,
+        experimental_als_enthalpy: bool,
         hud_config: HudCustomization,
         sim_rig: Box<SimRigConfig>,
         telemetry: TelemetryConfig,
@@ -1028,6 +1030,8 @@ pub struct LauncherMenu {
     pub input_filter: InputFilterConfig,
     pub ffb_settings: FfbSettings,
     pub fidelity_mode: FidelityMode,
+    /// Opt-in experimental `STAGE-B-S2-3` toggle (`false` default, independent of `fidelity_mode`).
+    pub experimental_als_enthalpy: bool,
     pub hud_config: HudCustomization,
     pub sim_rig_config: SimRigConfig,
     pub telemetry_config: TelemetryConfig,
@@ -1406,6 +1410,7 @@ impl LauncherMenu {
             input_filter,
             ffb_settings,
             fidelity_mode,
+            experimental_als_enthalpy: saved_extras.experimental_als_enthalpy,
             hud_config,
             sim_rig_config,
             telemetry_config,
@@ -1599,6 +1604,7 @@ impl LauncherMenu {
             input_filter,
             ffb_settings,
             fidelity_mode,
+            experimental_als_enthalpy: saved_extras.experimental_als_enthalpy,
             hud_config,
             sim_rig_config,
             telemetry_config,
@@ -1877,6 +1883,7 @@ impl LauncherMenu {
             &self.ffb_settings,
             self.locale_code,
             self.fidelity_mode,
+            self.experimental_als_enthalpy,
             &self.hud_config,
             &self.sim_rig_config,
             &self.telemetry_config,
@@ -3181,6 +3188,7 @@ impl LauncherMenu {
             pacenote_style: self.active_pacenote_style(),
             pacenote_lead_s: self.pacenote_lead_s,
             fidelity_mode: self.fidelity_mode,
+            experimental_als_enthalpy: self.experimental_als_enthalpy,
             hud_config: self.hud_config,
             sim_rig: Box::new(self.sim_rig_config.clone()),
             telemetry: self.telemetry_config.sanitized(),
@@ -6252,6 +6260,7 @@ impl LauncherMenu {
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
                 self.fidelity_mode = FidelityMode::AuthenticNgp75;
+                self.experimental_als_enthalpy = false;
                 if let Some(camp) = self.active_campaign.as_mut() {
                     camp.set_fidelity_mode(FidelityMode::AuthenticNgp75);
                 }
@@ -6865,9 +6874,10 @@ impl LauncherMenu {
                 self.gear_settings = RbrGearSettings::default();
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
+                self.experimental_als_enthalpy = false;
                 let _ = self.persist_controls_ini();
                 self.status_message =
-                    Some("RESET CHASE CAMERA, FFB, INPUT FILTERS & GEARS TO DEFAULTS".to_string());
+                    Some("RESET CHASE CAMERA, FFB, INPUT FILTERS, GEARS & EXPERIMENTAL ALS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
             KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space => {
@@ -6999,6 +7009,16 @@ impl LauncherMenu {
                     }
                     CAM_FFB_ROW_ENABLE_FILTERS => {
                         self.rbr_ini_settings.enable_filters = !self.rbr_ini_settings.enable_filters;
+                    }
+                    CAM_FFB_ROW_EXPERIMENTAL_ALS => {
+                        self.experimental_als_enthalpy = !self.experimental_als_enthalpy;
+                        self.status_message = Some(if self.experimental_als_enthalpy {
+                            "EXPERIMENTAL ALS EXHAUST ENTHALPY: ON (ALTERS TURBO CAR BALANCE)"
+                                .to_string()
+                        } else {
+                            "EXPERIMENTAL ALS EXHAUST ENTHALPY: OFF (RETAIL ACOUSTIC ALS)"
+                                .to_string()
+                        });
                     }
                     _ => return MenuCommand::None,
                 }
@@ -8054,6 +8074,7 @@ impl LauncherMenu {
                                         | CAM_FFB_ROW_CLUTCH_HELP
                                         | CAM_FFB_ROW_GEAR_PROT
                                         | CAM_FFB_ROW_ENABLE_FILTERS
+                                        | CAM_FFB_ROW_EXPERIMENTAL_ALS
                                 )
                             {
                                 self.handle_controls_camera_ffb_key(KeyCode::ArrowRight, can_resume)
@@ -8527,6 +8548,9 @@ impl LauncherMenu {
         }
         if let Some(badge) = res.fidelity_mode.hud_badge() {
             mode_badges.push((badge.to_string(), MenuTone::Accent));
+        }
+        if res.experimental_als_enthalpy {
+            mode_badges.push(("EXP ALS".to_string(), MenuTone::Warning));
         }
 
         PostStageResultsOverlay {
@@ -11258,19 +11282,28 @@ impl LauncherMenu {
             },
             MenuDetailLine {
                 left: format!(
-                    "HUD: {} ({:.0}%)  |  FIDELITY: {}",
+                    "HUD: {} ({:.0}%)  |  FIDELITY: {}{}",
                     self.hud_config.preset().label(),
                     self.hud_config.sanitized_scale() * 100.0,
-                    self.fidelity_mode.menu_badge()
+                    self.fidelity_mode.menu_badge(),
+                    if self.experimental_als_enthalpy {
+                        " + EXP ALS"
+                    } else {
+                        ""
+                    }
                 ),
                 right: if self.hud_config.show_telemetry_graph {
                     "TELEM ON".to_string()
                 } else {
                     "TELEM OFF".to_string()
                 },
-                tone: match self.fidelity_mode {
-                    FidelityMode::AuthenticNgp75 => MenuTone::Good,
-                    FidelityMode::StageBEnhanced => MenuTone::Warning,
+                tone: if self.experimental_als_enthalpy {
+                    MenuTone::Warning
+                } else {
+                    match self.fidelity_mode {
+                        FidelityMode::AuthenticNgp75 => MenuTone::Good,
+                        FidelityMode::StageBEnhanced => MenuTone::Warning,
+                    }
                 },
             },
             MenuDetailLine {
@@ -12167,6 +12200,21 @@ impl LauncherMenu {
                 Some("POST"),
                 if self.rbr_ini_settings.enable_filters { MenuTone::Good } else { MenuTone::Muted },
             ),
+            row(
+                "ALS EXHAUST ENTHALPY [EXPERIMENTAL]",
+                if self.experimental_als_enthalpy {
+                    "ON (EXPERIMENTAL)"
+                } else {
+                    "OFF (RETAIL)"
+                }
+                .to_string(),
+                Some("EXP"),
+                if self.experimental_als_enthalpy {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Muted
+                },
+            ),
         ];
 
         let right_lines = vec![
@@ -12200,6 +12248,19 @@ impl LauncherMenu {
                     "DISABLED (ZERO OVERHEAD)".to_string()
                 },
                 tone: if self.rbr_ini_settings.enable_filters { MenuTone::Good } else { MenuTone::Muted },
+            },
+            MenuDetailLine {
+                left: "EXPERIMENTAL ALS ENTHALPY (STAGE-B-S2-3):".to_string(),
+                right: if self.experimental_als_enthalpy {
+                    "ON — OFF-THROTTLE SPOOL (ALTERS CAR BALANCE)".to_string()
+                } else {
+                    "OFF — RETAIL ACOUSTIC ALS POPS ONLY".to_string()
+                },
+                tone: if self.experimental_als_enthalpy {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Good
+                },
             },
         ];
 
@@ -12707,6 +12768,7 @@ struct SavedControlsExtras {
     has_options_section: bool,
     has_hud_section: bool,
     has_gauger_scale: bool,
+    experimental_als_enthalpy: bool,
     display_plugins: DisplayPluginsConfig,
 }
 
@@ -12726,6 +12788,7 @@ impl Default for SavedControlsExtras {
             has_options_section: false,
             has_hud_section: false,
             has_gauger_scale: false,
+            experimental_als_enthalpy: false,
             display_plugins: DisplayPluginsConfig::default(),
         }
     }
@@ -12793,11 +12856,15 @@ fn load_saved_controls(
             ai_diff = raw_diff.clamp(0, 33) as u8;
         }
     }
-    if let Some(sec) = doc.section("FIDELITY")
-        && let Some(raw_mode) = sec.get_unquoted("mode")
-        && let Some(parsed) = FidelityMode::from_ini_value(raw_mode)
-    {
-        fidelity = parsed;
+    if let Some(sec) = doc.section("FIDELITY") {
+        if let Some(raw_mode) = sec.get_unquoted("mode")
+            && let Some(parsed) = FidelityMode::from_ini_value(raw_mode)
+        {
+            fidelity = parsed;
+        }
+        if let Some(exp_als) = sec.get_bool("experimental_als_enthalpy") {
+            extras.experimental_als_enthalpy = exp_als;
+        }
     }
     if let Some(sec) = doc.section("HUD") {
         hud = HudCustomization::from_ini_section(sec);
@@ -12998,6 +13065,7 @@ fn save_controls(
     ffb: &FfbSettings,
     locale: LocaleCode,
     fidelity: FidelityMode,
+    experimental_als_enthalpy: bool,
     hud: &HudCustomization,
     sim_rig: &SimRigConfig,
     telemetry: &TelemetryConfig,
@@ -13021,11 +13089,12 @@ fn save_controls(
         ai_theme_id.trim()
     };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\nexperimental_als_enthalpy = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
         locale.ext(),
         safe_theme,
         ai_difficulty_level.min(33),
         fidelity.ini_value(),
+        experimental_als_enthalpy,
         hud.format_ini_section(),
         f.steer_digital.rise_rate,
         f.steer_digital.fall_rate,
@@ -14936,6 +15005,7 @@ mod stage_minimap_tests {
             retired_reason: None,
             practice_tainted: false,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             max_speed_kmh: 145.0,
             impact_count: 0,
         };
@@ -15846,6 +15916,7 @@ mod stage_minimap_tests {
             impact_count: 1,
             tyres_changed: 0,
             fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };
@@ -15908,6 +15979,7 @@ mod stage_minimap_tests {
             impact_count: 0,
             tyres_changed: 0,
             fidelity_mode: rbr_gameplay::FidelityMode::AuthenticNgp75,
+            experimental_als_enthalpy: false,
             practice_tainted: false,
             retired_reason: None,
         };

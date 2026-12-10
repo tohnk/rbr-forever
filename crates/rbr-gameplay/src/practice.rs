@@ -94,6 +94,7 @@ pub struct StageSessionSnapshot {
     pub rescue_heli_elapsed_s: f32,
     pub rescue_heli_fade_alpha: f32,
     pub stage_b_active_during_run: bool,
+    pub experimental_als_active_during_run: bool,
     pub pacenote_cursor: PaceNoteCursorSnapshot,
 }
 
@@ -316,6 +317,7 @@ mod tests {
                 rescue_heli_elapsed_s: 0.0,
                 rescue_heli_fade_alpha: 0.0,
                 stage_b_active_during_run: false,
+                experimental_als_active_during_run: false,
                 pacenote_cursor: PaceNoteCursorSnapshot::default(),
             },
             school: None,
