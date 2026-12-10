@@ -188,6 +188,7 @@ impl EnvCubemapRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let env_cube_view = env_cube_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -226,6 +227,7 @@ impl EnvCubemapRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -237,7 +239,7 @@ impl EnvCubemapRenderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
@@ -255,6 +257,7 @@ impl EnvCubemapRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: color_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let zeros = [0u8; 4 * 6];
@@ -351,8 +354,8 @@ impl EnvCubemapRenderer {
         });
         let mip_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("car_env_mipgen_layout"),
-            bind_group_layouts: &[&mip_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&mip_bgl)],
+            immediate_size: 0,
         });
         let mipgen_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("car_env_mipgen_pipeline"),
@@ -380,7 +383,7 @@ impl EnvCubemapRenderer {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let mip_src_bgs: [[wgpu::BindGroup; (ENV_CUBE_MIP_COUNT - 1) as usize]; 6] =
@@ -472,6 +475,7 @@ impl EnvCubemapRenderer {
                 label: Some("car_env_cubemap_mipgen_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.face_mip_views[face][src_mip + 1],
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -481,6 +485,7 @@ impl EnvCubemapRenderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.mipgen_pipeline);
             pass.set_bind_group(0, &self.mip_src_bgs[face][src_mip], &[]);

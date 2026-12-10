@@ -815,13 +815,15 @@ impl Renderer {
         scene: &SceneData,
         mut config: RendererConfig,
     ) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
-        .ok_or_else(|| RenderError::Gpu("no compatible GPU adapter found".to_string()))?;
+        .map_err(|e| RenderError::Gpu(format!("no compatible GPU adapter found: {e}")))?;
 
         let (device, queue, supports_bc) = request_device(&adapter)?;
         let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
@@ -1013,24 +1015,24 @@ impl Renderer {
 
         let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky_layout"),
-            bind_group_layouts: &[&frame_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&frame_bgl)],
+            immediate_size: 0,
         });
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow_layout"),
-            bind_group_layouts: &[&shadow_pass_bgl, &tex_bgl, &draw_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&shadow_pass_bgl), Some(&tex_bgl), Some(&draw_bgl)],
+            immediate_size: 0,
         });
         let geom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("geom_layout"),
-            bind_group_layouts: &[&frame_bgl, &tex_bgl, &draw_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&frame_bgl), Some(&tex_bgl), Some(&draw_bgl)],
+            immediate_size: 0,
         });
 
         let shadow_depth_state = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::LessEqual,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
                 constant: 2,
@@ -1045,7 +1047,7 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_shadow"),
-                    buffers: &[GpuVertex::LAYOUT, GpuInstance::LAYOUT],
+                    buffers: &[Some(GpuVertex::LAYOUT), Some(GpuInstance::LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: None,
@@ -1057,7 +1059,7 @@ impl Renderer {
                 },
                 depth_stencil: shadow_depth_state.clone(),
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             });
         let shadow_cutout_pipeline =
@@ -1067,7 +1069,7 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_shadow_cutout"),
-                    buffers: &[GpuVertex::LAYOUT, GpuInstance::LAYOUT],
+                    buffers: &[Some(GpuVertex::LAYOUT), Some(GpuInstance::LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -1084,7 +1086,7 @@ impl Renderer {
                 },
                 depth_stencil: shadow_depth_state,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             });
 
@@ -1117,8 +1119,8 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::Always,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1126,7 +1128,7 @@ impl Renderer {
                     count: sample_count,
                     ..Default::default()
                 },
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -1145,7 +1147,7 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[GpuVertex::LAYOUT, GpuInstance::LAYOUT],
+                    buffers: &[Some(GpuVertex::LAYOUT), Some(GpuInstance::LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -1166,8 +1168,8 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: depth_write,
-                    depth_compare,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(depth_compare),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1175,7 +1177,7 @@ impl Renderer {
                     count: sample_count,
                     ..Default::default()
                 },
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -1409,6 +1411,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let shadow_array_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some("shadow_csm_array_view"),
@@ -1434,7 +1437,7 @@ impl Renderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
@@ -1575,7 +1578,7 @@ impl Renderer {
                 address_mode_w: wgpu::AddressMode::ClampToEdge,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 anisotropy_clamp: 8,
                 ..Default::default()
             })
@@ -1713,6 +1716,7 @@ impl Renderer {
         pacenote_3d_ib
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped 3d pacenote IB")
             .copy_from_slice(bytemuck::cast_slice(&pn_idx));
         pacenote_3d_ib.unmap();
         let pacenote_3d_draw_uniform = DrawUniform {
@@ -1756,6 +1760,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1794,6 +1799,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -2062,7 +2068,7 @@ impl Renderer {
         // 1. Release old stage/car GPU buffers & textures BEFORE allocating the new scene so
         //    switching between heavy BTB stages never doubles peak VRAM.
         self.scene_gpu = None;
-        self.device.poll(wgpu::Maintain::Poll);
+        let _ = self.device.poll(wgpu::PollType::Poll);
 
         // 2. Lazily upgrade/refresh the 4 game-root-backed atlases if `scene.game_root` transitioned
         //    (e.g. interactive startup `SceneData::new()` (`None`) -> first loaded stage (`Some`)).
@@ -2337,6 +2343,7 @@ impl Renderer {
                 format: self.color_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
         } else {
@@ -2355,6 +2362,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.sun_flare_renderer
@@ -4707,7 +4715,7 @@ impl Renderer {
             {
                 let clear_rgb = if suppress_vr_loading {
                     (0.0, 0.0, 0.0)
-                } else if self.color_format.is_srgb() {
+                } else if self.color_format.has_srgb_suffix() {
                     (0.006, 0.010, 0.018)
                 } else {
                     let enc = |c: f64| -> f64 {
@@ -4724,6 +4732,7 @@ impl Renderer {
                     label: Some("rbr_fullscreen_overlay_clear"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target_view,
+                        depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -4738,6 +4747,7 @@ impl Renderer {
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
             }
             if !suppress_vr_loading {
@@ -4753,6 +4763,7 @@ impl Renderer {
                             label: Some("rbr_vr_loading_overlay_clear"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: ov_view,
+                                depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -4762,6 +4773,7 @@ impl Renderer {
                             depth_stencil_attachment: None,
                             timestamp_writes: None,
                             occlusion_query_set: None,
+                            multiview_mask: None,
                         });
                     }
                     self.hud_renderer.render(
@@ -5046,7 +5058,11 @@ impl Renderer {
             eye_pos: v0_cam.eye.extend(1.0).to_array(),
             // `sun_dir.w = 1.0` enables software sRGB encoding on non-sRGB targets (`Audit C M9b`).
             sun_dir: sun_dir
-                .extend(if self.color_format.is_srgb() { 0.0 } else { 1.0 })
+                .extend(if self.color_format.has_srgb_suffix() {
+                    0.0
+                } else {
+                    1.0
+                })
                 .to_array(),
             ambient_color: [
                 atmo.ambient_color[0],
@@ -5799,6 +5815,7 @@ impl Renderer {
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 spass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
                 spass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
@@ -6102,6 +6119,7 @@ impl Renderer {
                 label: Some("rbr_rearview_mirror_rtt_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.mirror_renderer.color_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -6118,6 +6136,7 @@ impl Renderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             mpass.set_pipeline(m_sky_pipe);
             stats.pipeline_switches += 1;
@@ -6305,6 +6324,7 @@ impl Renderer {
                         label: Some("rbr_car_env_cubemap_face_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &self.env_cubemap.face_mip_views[face][0],
+                            depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -6321,6 +6341,7 @@ impl Renderer {
                         }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
+                        multiview_mask: None,
                     });
                     epass.set_pipeline(e_sky_pipe);
                     epass.set_bind_group(0, &self.env_cubemap.face_frame_bind_groups[face], &[]);
@@ -6584,6 +6605,7 @@ impl Renderer {
                         label: Some("rbr_main_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: color_view,
+                            depth_slice: None,
                             resolve_target,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -6600,6 +6622,7 @@ impl Renderer {
                         }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
+                        multiview_mask: None,
                     });
 
                     let multi_view = active_views.len() > 1;
@@ -7951,6 +7974,7 @@ impl Renderer {
                         label: Some("rbr_vr_overlay_clear"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: ov_view,
+                            depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -7960,6 +7984,7 @@ impl Renderer {
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
                         occlusion_query_set: None,
+                        multiview_mask: None,
                     });
                 }
                 if vr_mirror_overlay {
@@ -8176,6 +8201,7 @@ impl Renderer {
             format: self.color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_to_view(&color_view, width, height, camera);
@@ -8220,12 +8246,14 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv()
             .map_err(|e| RenderError::Gpu(format!("readback channel error: {e}")))?
             .map_err(|e| RenderError::Gpu(format!("buffer map failed: {e}")))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| RenderError::Gpu(format!("buffer map range failed: {e}")))?;
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         let is_bgra = matches!(
             self.color_format,
@@ -9111,15 +9139,15 @@ pub fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Qu
         wgpu::Features::empty()
     };
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("rbr_device"),
-            required_features,
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("rbr_device"),
+        required_features,
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        default_queue: wgpu::QueueDescriptor::default(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .map_err(|e| RenderError::Gpu(format!("request_device failed: {e}")))?;
     Ok((device, queue, supports_bc))
 }
@@ -9275,6 +9303,7 @@ fn upload_rgba8_mips_with_space(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     for (level, mip) in valid_mips.iter().enumerate() {
         queue.write_texture(
@@ -9370,6 +9399,7 @@ fn upload_dds_with_space(
             format: wgpu_fmt,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         for (level, mip) in valid_mips.iter().enumerate() {
@@ -9471,6 +9501,7 @@ fn upload_rgba8_with_space(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let mut cur_w = w;

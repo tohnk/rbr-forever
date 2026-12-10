@@ -1667,6 +1667,7 @@ impl LiveWorldRenderer {
         prop_ib
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped prop IB")
             .copy_from_slice(bytemuck::cast_slice(&static_prop_idx));
         prop_ib.unmap();
 
@@ -1678,8 +1679,8 @@ impl LiveWorldRenderer {
                 mapped_at_creation: true,
             });
             {
-                let mut view = buf.slice(..).get_mapped_range_mut();
-                view[..bytes.len()].copy_from_slice(bytes);
+                let mut view = buf.slice(..).get_mapped_range_mut().expect("mapped draw UBO");
+                view.slice(..bytes.len()).copy_from_slice(bytes);
             }
             buf.unmap();
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1716,6 +1717,7 @@ impl LiveWorldRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         queue.write_texture(
@@ -1785,6 +1787,7 @@ impl LiveWorldRenderer {
         clock_ib
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped clock IB")
             .copy_from_slice(bytemuck::cast_slice(&clock_idx));
         clock_ib.unmap();
 
@@ -1837,8 +1840,8 @@ impl LiveWorldRenderer {
         });
         let flare_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("car_light_flare_layout"),
-            bind_group_layouts: &[shadow_frame_bgl, &flare_tex_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(shadow_frame_bgl), Some(&flare_tex_bgl)],
+            immediate_size: 0,
         });
         let flare_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("car_light_flare_pipeline"),
@@ -1846,7 +1849,7 @@ impl LiveWorldRenderer {
             vertex: wgpu::VertexState {
                 module: &flare_shader,
                 entry_point: Some("vs_flare"),
-                buffers: &[FlareVertex::LAYOUT],
+                buffers: &[Some(FlareVertex::LAYOUT)],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1873,8 +1876,8 @@ impl LiveWorldRenderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::Greater,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -1882,7 +1885,7 @@ impl LiveWorldRenderer {
                 count: sample_count,
                 ..Default::default()
             },
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -1906,6 +1909,7 @@ impl LiveWorldRenderer {
         flare_ib
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped flare IB")
             .copy_from_slice(bytemuck::cast_slice(&flare_idx));
         flare_ib.unmap();
 
@@ -1944,8 +1948,8 @@ impl LiveWorldRenderer {
         });
         let drop_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("car_drop_shadow_layout"),
-            bind_group_layouts: &[shadow_frame_bgl, &drop_shadow_tex_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(shadow_frame_bgl), Some(&drop_shadow_tex_bgl)],
+            immediate_size: 0,
         });
         let drop_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("car_drop_shadow_pipeline"),
@@ -1953,7 +1957,7 @@ impl LiveWorldRenderer {
             vertex: wgpu::VertexState {
                 module: &drop_shadow_shader,
                 entry_point: Some("vs_drop_shadow"),
-                buffers: &[DropShadowVertex::LAYOUT],
+                buffers: &[Some(DropShadowVertex::LAYOUT)],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1974,8 +1978,8 @@ impl LiveWorldRenderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState {
                     // Reversed-Z (`GreaterEqual`): positive bias pulls the decal toward camera (`Audit C M2`).
@@ -1988,7 +1992,7 @@ impl LiveWorldRenderer {
                 count: sample_count,
                 ..Default::default()
             },
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let drop_shadow_vb = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2016,6 +2020,7 @@ impl LiveWorldRenderer {
         drop_shadow_ib
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped drop shadow IB")
             .copy_from_slice(bytemuck::cast_slice(&ds_idx));
         drop_shadow_ib.unmap();
 
@@ -2149,6 +2154,7 @@ impl LiveWorldRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         queue.write_texture(
@@ -2808,6 +2814,7 @@ fn upload_live_rgba8(
             wgpu::TextureFormat::Rgba8Unorm
         },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     queue.write_texture(

@@ -344,6 +344,7 @@ impl SunFlareRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         upload_flare_layers(queue, &flare_tex, &layers);
@@ -413,8 +414,8 @@ impl SunFlareRenderer {
         });
         let occ_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sun_occ_compute_layout"),
-            bind_group_layouts: &[&occ_params_bgl, &occ_depth_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&occ_params_bgl), Some(&occ_depth_bgl)],
+            immediate_size: 0,
         });
         let occ_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("sun_occ_compute_pipeline"),
@@ -525,8 +526,8 @@ impl SunFlareRenderer {
         });
         let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sun_flare_render_layout"),
-            bind_group_layouts: &[&render_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&render_bgl)],
+            immediate_size: 0,
         });
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sun_flare_render_pipeline"),
@@ -534,7 +535,7 @@ impl SunFlareRenderer {
             vertex: wgpu::VertexState {
                 module: &render_shader,
                 entry_point: Some("vs_sun_flare"),
-                buffers: &[SunFlareVertex::LAYOUT],
+                buffers: &[Some(SunFlareVertex::LAYOUT)],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -561,7 +562,7 @@ impl SunFlareRenderer {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -578,6 +579,7 @@ impl SunFlareRenderer {
         });
         ib.slice(..)
             .get_mapped_range_mut()
+            .expect("mapped sun flare IB")
             .copy_from_slice(bytemuck::cast_slice(&inds));
         ib.unmap();
 
@@ -592,7 +594,7 @@ impl SunFlareRenderer {
             ib,
             verts_cpu: Vec::with_capacity(MAX_SUN_QUADS * 4),
             shipped_dds_loaded,
-            encode_srgb: !color_format.is_srgb(),
+            encode_srgb: !color_format.has_srgb_suffix(),
         }
     }
 
@@ -790,6 +792,7 @@ impl SunFlareRenderer {
             label: Some("rbr_sun_flare_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -799,6 +802,7 @@ impl SunFlareRenderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         rpass.set_viewport(vx as f32, vy as f32, w, h, 0.0, 1.0);
         rpass.set_scissor_rect(vx, vy, vw, vh);
@@ -959,6 +963,7 @@ mod tests {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -972,6 +977,7 @@ mod tests {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -982,6 +988,7 @@ mod tests {
                 label: Some("sf_test_clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &color_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.25, g: 0.25, b: 0.25, a: 1.0 }),
@@ -998,6 +1005,7 @@ mod tests {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
         }
         let cam = crate::Camera::look_at(Vec3::ZERO, Vec3::Z * 10.0, 60.0);
@@ -1038,8 +1046,8 @@ mod tests {
         queue.submit(Some(enc.finish()));
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
-        let data = slice.get_mapped_range();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let data = slice.get_mapped_range().expect("mapped sun flare readback");
         let o = 16 * bytes_per_row as usize + 16 * 4;
         let (r, g, b) = (data[o], data[o + 1], data[o + 2]);
         drop(data);

@@ -563,8 +563,8 @@ impl TriplesHalfHzCache {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("triples_half_hz_blit_pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("triples_half_hz_blit_pipeline"),
@@ -592,7 +592,7 @@ impl TriplesHalfHzCache {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -665,6 +665,7 @@ impl TriplesHalfHzCache {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -723,6 +724,7 @@ impl TriplesHalfHzCache {
                 label: Some("triples_half_hz_retain_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &t.retained_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -732,6 +734,7 @@ impl TriplesHalfHzCache {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             rpass.set_pipeline(&self.pipeline);
             rpass.set_bind_group(0, &t.live_bg, &[]);
@@ -754,6 +757,7 @@ impl TriplesHalfHzCache {
             label: Some("triples_half_hz_composite_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: dst_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -763,6 +767,7 @@ impl TriplesHalfHzCache {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         cpass.set_pipeline(&self.pipeline);
         for &(vp, _, skipped) in views {

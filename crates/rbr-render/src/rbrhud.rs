@@ -1841,8 +1841,8 @@ fn create_rbrhud_pipeline(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -1850,7 +1850,7 @@ fn create_rbrhud_pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_rbrhud"),
-            buffers: &[RbrHudVertex::layout()],
+            buffers: &[Some(RbrHudVertex::layout())],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -1885,7 +1885,7 @@ fn create_rbrhud_pipeline(
         },
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }
@@ -1970,6 +1970,7 @@ fn upload_srgb_rgba8_texture(
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     queue.write_texture(
@@ -2044,7 +2045,7 @@ impl RbrHudGaugeRenderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let uniform_raw = RbrHudUniformRaw {
@@ -2059,6 +2060,7 @@ impl RbrHudGaugeRenderer {
         uniform_buf
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped rbrhud gauge uniform")
             .copy_from_slice(bytemuck::bytes_of(&uniform_raw));
         uniform_buf.unmap();
 
@@ -2312,6 +2314,7 @@ impl RbrHudGaugeRenderer {
                 label: Some("rbrhud_gauge_rt_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &tgt.live_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -2321,6 +2324,7 @@ impl RbrHudGaugeRenderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             rpass.set_pipeline(&self.pipeline);
             rpass.set_bind_group(0, &tgt.atlas_bg, &[]);
@@ -2379,9 +2383,9 @@ impl RbrHudGaugeRenderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().ok()?.ok()?;
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().ok()?;
         let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
         for row in 0..h as usize {
             let src_off = row * padded_bpr as usize;
@@ -2467,10 +2471,10 @@ impl RbrHudOverlayRenderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let encode_srgb = if color_format.is_srgb() { 0.0 } else { 1.0 };
+        let encode_srgb = if color_format.has_srgb_suffix() { 0.0 } else { 1.0 };
         let uniform_raw = RbrHudUniformRaw {
             params: [encode_srgb, 0.0, 0.0, 0.0],
         };
@@ -2483,6 +2487,7 @@ impl RbrHudOverlayRenderer {
         uniform_buf
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped rbrhud overlay uniform")
             .copy_from_slice(bytemuck::bytes_of(&uniform_raw));
         uniform_buf.unmap();
 
@@ -2928,6 +2933,7 @@ impl RbrHudOverlayRenderer {
             label: Some("rbrhud_overlay_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -2937,6 +2943,7 @@ impl RbrHudOverlayRenderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         rpass.set_pipeline(&self.pipeline);
         if let Some([vx, vy, vw, vh]) = viewport_rect

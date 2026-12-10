@@ -729,8 +729,8 @@ impl EffectsRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("effects_layout"),
-            bind_group_layouts: &[frame_bgl, &atlas_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(frame_bgl), Some(&atlas_bgl)],
+            immediate_size: 0,
         });
 
         let make_pipe = |label: &str, bias: wgpu::DepthBiasState, blend: wgpu::BlendState| {
@@ -740,7 +740,7 @@ impl EffectsRenderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_effect"),
-                    buffers: &[EffectVertex::LAYOUT],
+                    buffers: &[Some(EffectVertex::LAYOUT)],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -761,8 +761,8 @@ impl EffectsRenderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: wgpu::StencilState::default(),
                     bias,
                 }),
@@ -770,7 +770,7 @@ impl EffectsRenderer {
                     count: sample_count,
                     ..Default::default()
                 },
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -855,6 +855,7 @@ impl EffectsRenderer {
         quad_ib
             .slice(..)
             .get_mapped_range_mut()
+            .expect("mapped effects quad IB")
             .copy_from_slice(bytemuck::cast_slice(&quad_indices));
         quad_ib.unmap();
 
