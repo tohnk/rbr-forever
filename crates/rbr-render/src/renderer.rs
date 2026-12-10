@@ -2023,6 +2023,8 @@ impl Renderer {
             self.sun_flare_renderer.reload_assets(&self.queue, root);
             self.hud_renderer.reload_icon_atlas(&self.queue, root);
             self.hud_renderer.reload_countdown_atlas(&self.queue, root);
+            self.hud_renderer
+                .reload_generic_atlas(&self.device, &self.queue, root);
             let pn_icon_atlas = HudIconAtlas::load(root);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -3926,6 +3928,13 @@ impl Renderer {
     #[must_use]
     pub const fn has_rbr_countdown_atlas(&self) -> bool {
         self.hud_renderer.countdown_available()
+    }
+
+    /// Returns whether shipped retail `Generic/PC_Generic_*.bnk` Digidash/Minidash sprites and
+    /// bitmap HUD fonts were loaded into the HUD atlas.
+    #[must_use]
+    pub const fn has_generic_hud_atlas(&self) -> bool {
+        self.hud_renderer.generic_hud_available()
     }
 
     /// Returns the active NGP `[NGP] gearChangeIndicatorDeltaRPM` loaded from `RichardBurnsRally.ini`.

@@ -13,6 +13,7 @@ pub mod gauger_hud;
 pub mod hud;
 pub mod hud_countdown;
 pub mod hud_font;
+pub mod hud_generic;
 pub mod hud_icons;
 pub mod live_world;
 pub mod particle_atlas;
@@ -82,6 +83,7 @@ pub use rbrhud::{
     RbrHudGaugeSceneTarget, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot,
 };
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
+pub use hud_generic::{GenericHudAtlas, GenericPackedSprite, RetailBitmapFontMetrics};
 pub use hud_icons::{
     HudIconAtlas, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, ICON_ATLAS_SIZE,
 };

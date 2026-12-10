@@ -14,12 +14,14 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use rbr_formats::digidash::{DigidashLayout, MinidashLayout};
+use rbr_formats::generic_bnk::{RetailBitmapFont, hud_sprites};
 
 use crate::hud_countdown::{
     HudCountdownAtlas, RbrCountdownConfig, compute_countdown_layout, countdown_digit_uv,
     countdown_dot_uv,
 };
 use crate::hud_font::{HUD_FONT_CAP_UNIT, HUD_FONT_EM_UNIT, effective_text_scale, hud_font_atlas};
+use crate::hud_generic::GenericHudAtlas;
 use crate::hud_icons::{HudIconAtlas, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers};
 
 const INITIAL_HUD_QUAD_CAPACITY: usize = 4096;
@@ -1708,8 +1710,12 @@ pub(crate) struct HudRenderer {
     sampler: wgpu::Sampler,
     hud_uniform_buf: wgpu::Buffer,
     splash_tex: wgpu::Texture,
+    splash_view: wgpu::TextureView,
     splash_dims: (u32, u32),
     splash_active: bool,
+    generic_atlas: GenericHudAtlas,
+    generic_tex: wgpu::Texture,
+    generic_view: wgpu::TextureView,
     menu_map3d_yaw_rad: f32,
     countdown_available: bool,
     countdown_config: RbrCountdownConfig,
@@ -1915,8 +1921,55 @@ impl HudRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
+
+        let generic_atlas = GenericHudAtlas::load(game_root);
+        let generic_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud_generic_bnk_atlas"),
+            size: wgpu::Extent3d {
+                width: generic_atlas.width,
+                height: generic_atlas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &generic_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &generic_atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(generic_atlas.width * 4),
+                rows_per_image: Some(generic_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: generic_atlas.width,
+                height: generic_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let generic_view = generic_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let splash_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hud_loading_splash_tex"),
@@ -1990,6 +2043,10 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&splash_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&generic_view),
                 },
             ],
         });
@@ -2078,8 +2135,12 @@ impl HudRenderer {
             sampler,
             hud_uniform_buf,
             splash_tex,
+            splash_view,
             splash_dims: (1, 1),
             splash_active: false,
+            generic_atlas,
+            generic_tex,
+            generic_view,
             menu_map3d_yaw_rad: 0.45,
             countdown_available: countdown_atlas.available,
             countdown_config: countdown_atlas.config,
@@ -2095,6 +2156,43 @@ impl HudRenderer {
             attract_overlay: None,
             screenshot_toast: None,
         }
+    }
+
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hud_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.font_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.icon_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.hud_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.countdown_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.splash_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&self.generic_view),
+                },
+            ],
+        });
     }
 
     pub(crate) fn set_loading_splash(
@@ -2128,39 +2226,10 @@ impl HudRenderer {
                 texture_binding_view_dimension: None,
                 view_formats: &[],
             });
-            let splash_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hud_bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.font_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.icon_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.hud_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.countdown_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&splash_view),
-                    },
-                ],
-            });
+            self.splash_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.splash_tex = tex;
             self.splash_dims = (w, h);
+            self.rebuild_bind_group(device);
         }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -2287,6 +2356,63 @@ impl HudRenderer {
         self.countdown_available
     }
 
+    pub(crate) const fn generic_hud_available(&self) -> bool {
+        self.generic_atlas.available
+    }
+
+    /// Refreshes the packed `Generic/PC_Generic_*.bnk` driving HUD & bitmap font atlas when
+    /// `game_root` transitions (`0` render pipeline rebuilds).
+    pub(crate) fn reload_generic_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        game_root: Option<&Path>,
+    ) {
+        let atlas = GenericHudAtlas::load(game_root);
+        let dims_changed =
+            atlas.width != self.generic_atlas.width || atlas.height != self.generic_atlas.height;
+        if dims_changed {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hud_generic_bnk_atlas"),
+                size: wgpu::Extent3d {
+                    width: atlas.width,
+                    height: atlas.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            self.generic_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.generic_tex = tex;
+            self.rebuild_bind_group(device);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.generic_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas.width * 4),
+                rows_per_image: Some(atlas.height),
+            },
+            wgpu::Extent3d {
+                width: atlas.width,
+                height: atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.generic_atlas = atlas;
+    }
+
     pub(crate) const fn ngp_shift_delta_rpm(&self) -> f32 {
         self.ngp_shift_delta_rpm
     }
@@ -2342,11 +2468,13 @@ impl HudRenderer {
         let s = hud_ui_scale(sw, sh);
 
         let ui_locale = &self.ui_locale;
+        let generic_ref = self.generic_atlas.available.then_some(&self.generic_atlas);
         let mut b = HudBatch {
             sw,
             sh,
             verts: &mut self.vertices,
             inds: &mut self.indices,
+            generic: generic_ref,
         };
 
         // Retail full-screen black fade overlay (`CHUD::UpdateOutsideAssistance` `0x00576710` &
@@ -2727,6 +2855,7 @@ pub(crate) struct HudBatch<'a> {
     sh: f32,
     verts: &'a mut Vec<HudVertex>,
     inds: &'a mut Vec<u32>,
+    generic: Option<&'a GenericHudAtlas>,
 }
 
 impl<'a> HudBatch<'a> {
@@ -2737,7 +2866,312 @@ impl<'a> HudBatch<'a> {
         verts: &'a mut Vec<HudVertex>,
         inds: &'a mut Vec<u32>,
     ) -> Self {
-        Self { sw, sh, verts, inds }
+        Self {
+            sw,
+            sh,
+            verts,
+            inds,
+            generic: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_generic(
+        sw: f32,
+        sh: f32,
+        verts: &'a mut Vec<HudVertex>,
+        inds: &'a mut Vec<u32>,
+        generic: Option<&'a GenericHudAtlas>,
+    ) -> Self {
+        Self {
+            sw,
+            sh,
+            verts,
+            inds,
+            generic,
+        }
+    }
+
+    #[inline]
+    fn has_generic_dash(&self) -> bool {
+        self.generic.is_some_and(|g| g.available)
+    }
+
+    fn generic_sprite(
+        &mut self,
+        sprite_id: usize,
+        rect: [f32; 4],
+        flip_h: bool,
+        flip_v: bool,
+        color: [f32; 4],
+    ) -> bool {
+        let Some(spr) = self.generic.and_then(|g| g.sprite(sprite_id)) else {
+            return false;
+        };
+        let (u0, u1) = if flip_h {
+            (spr.uv1[0], spr.uv0[0])
+        } else {
+            (spr.uv0[0], spr.uv1[0])
+        };
+        let (v0, v1) = if flip_v {
+            (spr.uv1[1], spr.uv0[1])
+        } else {
+            (spr.uv0[1], spr.uv1[1])
+        };
+        self.push_quad(rect, [u0, v0], [u1, v1], color, [6.0, 0.0]);
+        true
+    }
+
+    fn digidash_digits_width(&self, text: &str, digit_h: f32, gap_px: f32) -> f32 {
+        let Some(generic) = self.generic else {
+            return 0.0;
+        };
+        let mut total = 0.0f32;
+        let mut first = true;
+        for ch in text.chars() {
+            if !first {
+                total += gap_px;
+            }
+            first = false;
+            if ch == ' ' {
+                let ref_w = generic
+                    .sprite(hud_sprites::DIGIT_0)
+                    .map_or(digit_h * 0.6, |s| digit_h * (s.size_px[0] / s.size_px[1].max(1.0)));
+                total += ref_w;
+            } else if let Some(sid) = hud_sprites::digidash_digit_sprite(ch)
+                && let Some(spr) = generic.sprite(sid)
+            {
+                total += digit_h * (spr.size_px[0] / spr.size_px[1].max(1.0));
+            }
+        }
+        total
+    }
+
+    fn digidash_digits(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        digit_h: f32,
+        gap_px: f32,
+        color: [f32; 4],
+    ) -> bool {
+        let Some(generic) = self.generic else {
+            return false;
+        };
+        let mut cx = x;
+        let mut drew_any = false;
+        for ch in text.chars() {
+            if ch == ' ' {
+                let ref_w = generic
+                    .sprite(hud_sprites::DIGIT_0)
+                    .map_or(digit_h * 0.6, |s| digit_h * (s.size_px[0] / s.size_px[1].max(1.0)));
+                cx += ref_w + gap_px;
+                continue;
+            }
+            if let Some(sid) = hud_sprites::digidash_digit_sprite(ch)
+                && let Some(spr) = generic.sprite(sid)
+            {
+                let dw = digit_h * (spr.size_px[0] / spr.size_px[1].max(1.0));
+                self.push_quad([cx, y, dw, digit_h], spr.uv0, spr.uv1, color, [6.0, 0.0]);
+                cx += dw + gap_px;
+                drew_any = true;
+            }
+        }
+        drew_any
+    }
+
+    fn bitmap_text_width(&self, font: RetailBitmapFont, text: &str, px_scale: f32) -> f32 {
+        if let Some(generic) = self.generic
+            && generic.font_metrics(font).available
+        {
+            return generic.measure_bitmap_text(font, text, px_scale);
+        }
+        self.text_width(text, px_scale)
+    }
+
+    fn truncate_bitmap_text(
+        &self,
+        font: RetailBitmapFont,
+        text: &str,
+        px_scale: f32,
+        max_w: f32,
+    ) -> String {
+        if max_w <= 0.0 || !max_w.is_finite() {
+            return String::new();
+        }
+        if self.bitmap_text_width(font, text, px_scale) <= max_w + 1e-4 {
+            return text.to_string();
+        }
+        let ell = "...";
+        let ell_w = self.bitmap_text_width(font, ell, px_scale);
+        let budget = if ell_w <= max_w { max_w - ell_w } else { max_w };
+        let mut out = String::new();
+        for ch in text.chars() {
+            out.push(ch);
+            if self.bitmap_text_width(font, &out, px_scale) > budget + 1e-4 {
+                out.pop();
+                break;
+            }
+        }
+        if ell_w <= max_w && !out.is_empty() {
+            out.push_str(ell);
+        }
+        out
+    }
+
+    /// Renders text using Warthog's retail `PC_Generic_*.bnk` bitmap font (`mode == 6.0`,
+    /// cap-top aligned to `HUD_FONT_CAP_UNIT`) with automatic per-glyph SDF fallback for any
+    /// unmapped Unicode character or when shipped `Generic/` assets are absent.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004bed90, rbr_sse_non4gb:0x004bedb0, rbr_sse_non4gb:0x004728f0
+    fn bitmap_text(
+        &mut self,
+        font: RetailBitmapFont,
+        x: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+    ) {
+        let Some(generic) = self.generic else {
+            self.text(x, y, text, px_scale, color);
+            return;
+        };
+        let m = generic.font_metrics(font);
+        if !m.available {
+            self.text(x, y, text, px_scale, color);
+            return;
+        }
+        let ratio = generic.bitmap_font_px_ratio(font, px_scale);
+        let sdf = hud_font_atlas();
+        let sdf_sc = Self::effective_text_scale(px_scale);
+        let sdf_em = HUD_FONT_EM_UNIT * sdf_sc;
+        let baseline_y = y + HUD_FONT_CAP_UNIT * sdf_sc;
+        let glyph_y = y - m.cap_top_px * ratio;
+        let spacing = m.letter_spacing_px * ratio;
+
+        let mut cx = x;
+        let mut first = true;
+        for ch in text.chars() {
+            if !first {
+                cx += spacing;
+            }
+            first = false;
+            if ch == ' ' {
+                cx += m.space_width_px * ratio;
+                continue;
+            }
+            if ch == '\t' {
+                cx += m.space_width_px * ratio * 4.0;
+                continue;
+            }
+            if let Some(spr) = generic.glyph(font, ch) {
+                let qw = spr.size_px[0] * ratio;
+                let qh = spr.size_px[1] * ratio;
+                self.push_quad([cx, glyph_y, qw, qh], spr.uv0, spr.uv1, color, [6.0, 0.0]);
+                cx += qw;
+            } else {
+                // Seamless per-glyph SDF fallback for Unicode glyphs absent from the retail bank.
+                let g = sdf.resolve(ch);
+                if g.has_quad {
+                    let qx = cx + g.offset_em[0] * sdf_em;
+                    let qy = baseline_y + g.offset_em[1] * sdf_em;
+                    let qw = g.size_em[0] * sdf_em;
+                    let qh = g.size_em[1] * sdf_em;
+                    self.push_quad([qx, qy, qw, qh], g.uv0, g.uv1, color, [1.0, SDF_BIAS_REGULAR]);
+                }
+                cx += g.advance_em * sdf_em;
+            }
+        }
+    }
+
+    fn bitmap_text_shadow(
+        &mut self,
+        font: RetailBitmapFont,
+        x: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+    ) {
+        if color[3] <= 0.002 {
+            return;
+        }
+        let off = (px_scale * 0.65).max(0.75);
+        self.bitmap_text(
+            font,
+            x + off,
+            y + off,
+            text,
+            px_scale,
+            srgb(0, 0, 0, 0.72 * color[3].clamp(0.0, 1.0)),
+        );
+        self.bitmap_text(font, x, y, text, px_scale, color);
+    }
+
+    fn bitmap_text_centered(
+        &mut self,
+        font: RetailBitmapFont,
+        cx: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+    ) {
+        let w = self.bitmap_text_width(font, text, px_scale);
+        self.bitmap_text_shadow(font, cx - w * 0.5, y, text, px_scale, color);
+    }
+
+    /// Renders the stage clock (`"00:00.00"`) using retail `Font 3` (`TimerDisplayFont3`,
+    /// `rbr_sse_non4gb:0x00571c48`) with fixed-width tabular digit slots matching `CHUD_timer`'s
+    /// `'44'` slot alignment so digits never jitter horizontally while ticking.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00571ac0
+    fn bitmap_timer_clock(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        let Some(generic) = self.generic else {
+            self.text_shadow(x, y, text, px_scale, color);
+            return;
+        };
+        let font = RetailBitmapFont::TimerDisplayFont3;
+        let m = generic.font_metrics(font);
+        if !m.available {
+            self.text_shadow(x, y, text, px_scale, color);
+            return;
+        }
+        let ratio = generic.bitmap_font_px_ratio(font, px_scale);
+        let slot_w = m.digit_slot_px * ratio;
+        let spacing = (m.letter_spacing_px * 0.65) * ratio;
+        let glyph_y = y - m.cap_top_px * ratio;
+        let off = (px_scale * 0.60).max(0.75);
+        let shadow_col = srgb(0, 0, 0, 0.72 * color[3].clamp(0.0, 1.0));
+
+        let mut cx = x;
+        for ch in text.chars() {
+            if let Some(spr) = generic.glyph(font, ch) {
+                let qw = spr.size_px[0] * ratio;
+                let qh = spr.size_px[1] * ratio;
+                let (adv, gx) = if ch.is_ascii_digit() {
+                    (slot_w, cx + (slot_w - qw) * 0.5)
+                } else {
+                    (qw, cx)
+                };
+                self.push_quad(
+                    [gx + off, glyph_y + off, qw, qh],
+                    spr.uv0,
+                    spr.uv1,
+                    shadow_col,
+                    [6.0, 0.0],
+                );
+                self.push_quad([gx, glyph_y, qw, qh], spr.uv0, spr.uv1, color, [6.0, 0.0]);
+                cx += adv + spacing;
+            } else {
+                let mut buf = [0u8; 4];
+                let s_ch = ch.encode_utf8(&mut buf);
+                self.text_shadow(cx, y, s_ch, px_scale, color);
+                cx += self.text_width(s_ch, px_scale);
+            }
+        }
     }
 
     fn to_ndc(&self, x: f32, y: f32) -> [f32; 2] {
@@ -3072,20 +3506,68 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, base_s: f32, s: 
     b.rect(x, y, 4.0 * s, h, accent);
     b.rect_outline(x, y, w, h, 1.0 * s, srgb(255, 255, 255, 0.12));
 
-    // Stage name + surface pill (proportional pixel-width truncation for all 8 locales)
-    let surf_txt = truncate_hud_text_to_width(&hud.surface_name, 1.2 * s, 96.0 * s);
-    let surf_w = b.text_width(&surf_txt, 1.2 * s) + 10.0 * s;
+    // Stage name + surface pill (proportional pixel-width truncation for all 8 locales,
+    // using retail `PC_Generic_*.bnk` bitmap fonts when shipped assets are loaded).
+    let surf_txt = b.truncate_bitmap_text(
+        RetailBitmapFont::SmallFont0,
+        &hud.surface_name,
+        1.2 * s,
+        96.0 * s,
+    );
+    let surf_w = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &surf_txt, 1.2 * s) + 10.0 * s;
     let surf_x = x + w - surf_w - 8.0 * s;
     let max_stage_w = (surf_x - (x + 12.0 * s) - 6.0 * s).max(12.0);
-    let short_stage = truncate_hud_text_to_width(&hud.stage_name, 1.45 * s, max_stage_w);
-    b.text_shadow(x + 12.0 * s, y + 9.0 * s, &short_stage, 1.45 * s, text_dim);
+    let short_stage = b.truncate_bitmap_text(
+        RetailBitmapFont::LargeFont1,
+        &hud.stage_name,
+        1.45 * s,
+        max_stage_w,
+    );
+    b.bitmap_text_shadow(
+        RetailBitmapFont::LargeFont1,
+        x + 12.0 * s,
+        y + 9.0 * s,
+        &short_stage,
+        1.45 * s,
+        text_dim,
+    );
     b.rect(surf_x, y + 7.0 * s, surf_w, 16.0 * s, srgb(34, 48, 68, 0.90));
-    b.text(surf_x + 5.0 * s, y + 10.0 * s, &surf_txt, 1.2 * s, srgb(130, 210, 255, 0.98));
+    b.bitmap_text(
+        RetailBitmapFont::SmallFont0,
+        surf_x + 5.0 * s,
+        y + 10.0 * s,
+        &surf_txt,
+        1.2 * s,
+        srgb(130, 210, 255, 0.98),
+    );
 
-    // Main digital rally clock
-    b.text_shadow(x + 12.0 * s, y + 29.0 * s, &hud.race_time_text, 3.1 * s, text_hi);
+    // Main digital rally clock: shipped `TIMER_STOPWATCH` (`spr[1260]`) + retail `Font 3`
+    // (`CHUD_timer`, `rbr_sse_non4gb:0x00571ac0`) when loaded, cleanly falling back to SDF.
+    let drew_watch = b.generic_sprite(
+        hud_sprites::TIMER_STOPWATCH,
+        [x + 10.0 * s, y + 29.0 * s, 26.0 * s, 23.0 * s],
+        false,
+        false,
+        [1.0, 1.0, 1.0, 0.96],
+    );
+    let clock_x = if drew_watch {
+        x + 40.0 * s
+    } else {
+        x + 12.0 * s
+    };
+    let clock_scale = if drew_watch { 2.85 * s } else { 3.1 * s };
+    b.bitmap_timer_clock(clock_x, y + 30.0 * s, &hud.race_time_text, clock_scale, text_hi);
     if let Some(pen) = &hud.penalty_text {
-        b.text_shadow(x + 178.0 * s, y + 36.0 * s, pen, 1.6 * s, srgb(255, 90, 70, 1.0));
+        let pen_w = b.bitmap_text_width(RetailBitmapFont::LargeFont1, pen, 1.5 * s);
+        let pen_x = (x + w - pen_w - 10.0 * s).max(clock_x + 120.0 * s);
+        b.bitmap_text_shadow(
+            RetailBitmapFont::LargeFont1,
+            pen_x,
+            y + 36.0 * s,
+            pen,
+            1.5 * s,
+            srgb(255, 90, 70, 1.0),
+        );
     }
 
     // Stage progress track + distance remaining
@@ -3105,9 +3587,23 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, base_s: f32, s: 
         hud.hud_config.metric_units,
     );
     let pct_txt = format!("{:3.0}%", fill * 100.0);
-    b.text(bar_x, y + 75.0 * s, &rem_txt, 1.3 * s, text_dim);
-    let pw = b.text_width(&pct_txt, 1.3 * s);
-    b.text(x + w - 12.0 * s - pw, y + 75.0 * s, &pct_txt, 1.3 * s, text_hi);
+    b.bitmap_text(
+        RetailBitmapFont::SmallFont0,
+        bar_x,
+        y + 75.0 * s,
+        &rem_txt,
+        1.3 * s,
+        text_dim,
+    );
+    let pw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &pct_txt, 1.3 * s);
+    b.bitmap_text(
+        RetailBitmapFont::SmallFont0,
+        x + w - 12.0 * s - pw,
+        y + 75.0 * s,
+        &pct_txt,
+        1.3 * s,
+        text_hi,
+    );
 }
 
 /// Strips trailing modifier words appended by `PaceNoteCatalog::format_callout` so the card
@@ -3220,17 +3716,22 @@ fn draw_pacenote_card(
     // Compact short-code micro-pill tucked into the bottom-right corner of the icon well.
     if !pn.short_code.is_empty() {
         let sc_scale = 0.92 * s;
-        let sc_txt =
-            truncate_hud_text_to_width(&pn.short_code, sc_scale, (bw - 12.0 * s).max(12.0 * s));
+        let sc_txt = b.truncate_bitmap_text(
+            RetailBitmapFont::SmallFont0,
+            &pn.short_code,
+            sc_scale,
+            (bw - 12.0 * s).max(12.0 * s),
+        );
         if !sc_txt.is_empty() {
-            let tw = b.text_width(&sc_txt, sc_scale);
+            let tw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &sc_txt, sc_scale);
             let pw = (tw + 7.0 * s).min(bw - 6.0 * s);
             let ph = 13.0 * s;
             let px = bx + bw - pw - 3.0 * s;
             let py = by + bh - ph - 3.0 * s;
             b.rect(px, py, pw, ph, srgb(8, 12, 18, 0.90));
             b.rect_outline(px, py, pw, ph, 1.0 * s, severity_col);
-            b.text_bold(
+            b.bitmap_text(
+                RetailBitmapFont::SmallFont0,
                 px + (pw - tw) * 0.5,
                 py + (ph - HUD_FONT_CAP_UNIT * sc_scale) * 0.5,
                 &sc_txt,
@@ -3252,8 +3753,20 @@ fn draw_pacenote_card(
     let (dist_y, dist_scale) = if has_mods {
         let base_label = strip_pacenote_modifier_suffixes(&pn.label, pn.modifiers);
         let title_scale = 1.85 * s;
-        let title = truncate_hud_text_to_width(base_label, title_scale, max_label_w);
-        b.text_shadow_bold(tx, y + 7.0 * s, &title, title_scale, srgb(250, 252, 255, 1.0));
+        let title = b.truncate_bitmap_text(
+            RetailBitmapFont::LargeFont1,
+            base_label,
+            title_scale,
+            max_label_w,
+        );
+        b.bitmap_text_shadow(
+            RetailBitmapFont::LargeFont1,
+            tx,
+            y + 7.0 * s,
+            &title,
+            title_scale,
+            srgb(250, 252, 255, 1.0),
+        );
 
         // Row 2: Color-coded modifier pill strip.
         type ModifierPill = (&'static str, [f32; 4], [f32; 4]);
@@ -3292,13 +3805,14 @@ fn draw_pacenote_card(
         let pill_scale = 1.05 * s;
         let mut px = tx;
         for (txt, bg, fg) in pills.into_iter().flatten() {
-            let tw = b.text_width(txt, pill_scale);
+            let tw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, txt, pill_scale);
             let pw = tw + 10.0 * s;
             if px + pw > max_right {
                 break;
             }
             b.rect(px, pill_y, pw, pill_h, bg);
-            b.text_bold(
+            b.bitmap_text(
+                RetailBitmapFont::SmallFont0,
                 px + 5.0 * s,
                 pill_y + (pill_h - HUD_FONT_CAP_UNIT * pill_scale) * 0.5,
                 txt,
@@ -3311,24 +3825,45 @@ fn draw_pacenote_card(
         (y + 52.0 * s, 1.45 * s)
     } else {
         let title_scale = 2.05 * s;
-        let title = truncate_hud_text_to_width(&pn.label, title_scale, max_label_w);
-        b.text_shadow_bold(tx, y + 13.0 * s, &title, title_scale, srgb(250, 252, 255, 1.0));
+        let title = b.truncate_bitmap_text(
+            RetailBitmapFont::LargeFont1,
+            &pn.label,
+            title_scale,
+            max_label_w,
+        );
+        b.bitmap_text_shadow(
+            RetailBitmapFont::LargeFont1,
+            tx,
+            y + 13.0 * s,
+            &title,
+            title_scale,
+            srgb(250, 252, 255, 1.0),
+        );
         (y + 45.0 * s, 1.55 * s)
     };
 
     // Distance & connector link (`INTO` / `ONTO` / `AND` or `NEXT <gap>M`).
-    b.text_bold(tx, dist_y, &dist_prefix, dist_scale, srgb(255, 212, 96, 0.98));
-    let after_dist_x = tx + b.text_width(&dist_prefix, dist_scale) + 12.0 * s;
+    b.bitmap_text_shadow(
+        RetailBitmapFont::LargeFont1,
+        tx,
+        dist_y,
+        &dist_prefix,
+        dist_scale,
+        srgb(255, 212, 96, 0.98),
+    );
+    let after_dist_x =
+        tx + b.bitmap_text_width(RetailBitmapFont::LargeFont1, &dist_prefix, dist_scale) + 12.0 * s;
     if let Some(link) = pn.next_link {
         let link_txt = link.label();
         let link_scale = (dist_scale * 0.85).max(1.0 * s);
-        let tw = b.text_width(link_txt, link_scale);
+        let tw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, link_txt, link_scale);
         let lw = tw + 12.0 * s;
         let lh = 16.0 * s;
         if after_dist_x + lw <= max_right {
             let ly = dist_y + (HUD_FONT_CAP_UNIT * dist_scale - lh) * 0.5;
             b.rect(after_dist_x, ly, lw, lh, srgb(62, 186, 248, 0.95));
-            b.text_bold(
+            b.bitmap_text(
+                RetailBitmapFont::SmallFont0,
                 after_dist_x + 6.0 * s,
                 ly + (lh - HUD_FONT_CAP_UNIT * link_scale) * 0.5,
                 link_txt,
@@ -3339,9 +3874,17 @@ fn draw_pacenote_card(
     } else if let Some(gap) = pn.next_gap_m {
         let next_txt = format!("NEXT {gap}M");
         let avail = (max_right - after_dist_x).max(0.0);
-        let next_trunc = truncate_hud_text_to_width(&next_txt, dist_scale, avail);
+        let next_trunc =
+            b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &next_txt, dist_scale, avail);
         if !next_trunc.is_empty() {
-            b.text(after_dist_x, dist_y, &next_trunc, dist_scale, srgb(214, 226, 242, 0.94));
+            b.bitmap_text(
+                RetailBitmapFont::SmallFont0,
+                after_dist_x,
+                dist_y,
+                &next_trunc,
+                dist_scale,
+                srgb(214, 226, 242, 0.94),
+            );
         }
     }
 }
@@ -3432,6 +3975,26 @@ fn draw_digidash_cluster(
     let total_h = dash_h + foot_h;
     let ox = sw - panel_w - 18.0 * base_s;
     let oy = sh - total_h - 18.0 * base_s;
+
+    if b.has_generic_dash() {
+        draw_digidash_cluster_sprites(
+            b,
+            hud,
+            layout,
+            &vis_turbo,
+            shift_delta_rpm,
+            ox,
+            oy,
+            panel_w,
+            dash_h,
+            foot_h,
+            ref_max_x,
+            ref_max_y,
+            s,
+        );
+        return;
+    }
+
     let sx_scale = (panel_w - 12.0 * s) / ref_max_x;
     let sy_scale = (dash_h - 8.0 * s) / ref_max_y;
     let map_x = |vx: i32| ox + 6.0 * s + vx as f32 * sx_scale;
@@ -3773,6 +4336,384 @@ fn draw_digidash_cluster(
     draw_pedal_and_steer_footer(b, hud, ox + 10.0 * s, oy + dash_h + 2.0 * s, panel_w - 20.0 * s, s);
 }
 
+/// Renders the authentic retail `PC_Generic_*.bnk` Digidash using shipped DDS sprites
+/// (`PC_1280_04.dds` `spr[216..=280]`, `RBR!0x0055acb0..0x0055c2d0` & `0x005768d0`).
+///
+/// Provenance: rbr_sse_non4gb:0x0055acb0, rbr_sse_non4gb:0x0055adc0, rbr_sse_non4gb:0x0055af30, rbr_sse_non4gb:0x0055b300, rbr_sse_non4gb:0x0055b410, rbr_sse_non4gb:0x0055baf0
+#[allow(clippy::too_many_arguments)]
+fn draw_digidash_cluster_sprites(
+    b: &mut HudBatch<'_>,
+    hud: &HudState,
+    layout: &DigidashLayout,
+    vis_turbo: &[[i32; 2]],
+    shift_delta_rpm: f32,
+    ox: f32,
+    oy: f32,
+    panel_w: f32,
+    dash_h: f32,
+    foot_h: f32,
+    ref_max_x: f32,
+    ref_max_y: f32,
+    s: f32,
+) {
+    let Some(generic) = b.generic else {
+        return;
+    };
+    let gear_bg_h = generic
+        .sprite(hud_sprites::GEAR_BACKLIGHT)
+        .map_or(110.0, |sp| sp.size_px[1].max(1.0));
+    let spr_norm = 110.0 / gear_bg_h;
+    let unit_x = (panel_w - 8.0 * s) / 382.0;
+    let unit_y = (dash_h - 6.0 * s) / 286.0;
+    let sx_scale = (panel_w - 8.0 * s) / ref_max_x.max(368.0);
+    let sy_scale = (dash_h - 6.0 * s) / ref_max_y.max(276.0);
+    let map_x = |vx: i32| ox + 4.0 * s + vx as f32 * sx_scale;
+    let map_y = |vy: i32| oy + 3.0 * s + vy as f32 * sy_scale;
+    let spr_sz = |sid: usize| -> Option<[f32; 2]> {
+        generic
+            .sprite(sid)
+            .map(|sp| [sp.size_px[0] * spr_norm * unit_x, sp.size_px[1] * spr_norm * unit_y])
+    };
+    let clamp_rect = |rx: f32, ry: f32, rw: f32, rh: f32| -> [f32; 4] {
+        let min_x = ox + 3.0 * s;
+        let max_x = (ox + panel_w - rw - 3.0 * s).max(min_x);
+        let min_y = oy + 3.0 * s;
+        let max_y = (oy + dash_h - rh - 3.0 * s).max(min_y);
+        [rx.clamp(min_x, max_x), ry.clamp(min_y, max_y), rw, rh]
+    };
+
+    // 0. Authentic Warthog rounded translucent bezel (`0xd8` arch top corners + `0xd9` bottom corners).
+    let bg_alpha = if layout.alpha_bg.is_finite() {
+        (layout.alpha_bg * 2.5).clamp(0.42, 0.84)
+    } else {
+        0.55
+    };
+    let unlit_alpha = if layout.alpha_unlit.is_finite() {
+        layout.alpha_unlit.clamp(0.18, 0.45)
+    } else {
+        0.25
+    };
+    let label_alpha = if layout.alpha_lit.is_finite() {
+        (layout.alpha_lit * 1.9).clamp(0.62, 0.96)
+    } else {
+        0.85
+    };
+    let bg_col = [0.0, 0.0, 0.0, bg_alpha];
+    let ox_r = ox.round();
+    let oy_r = oy.round();
+    let pw_r = panel_w.round();
+    let dh_r = dash_h.round();
+    let c_top_w = spr_sz(hud_sprites::CORNER_ARCH_D8)
+        .map_or(72.0 * s, |z| z[0].min(pw_r * 0.42))
+        .round();
+    let c_top_h = spr_sz(hud_sprites::CORNER_ARCH_D8)
+        .map_or(72.0 * s, |z| z[1].min(dh_r * 0.48))
+        .round();
+    let c_bot_w = spr_sz(hud_sprites::CORNER_SMALL_D9)
+        .map_or(20.0 * s, |z| z[0].min(pw_r * 0.25))
+        .round();
+    let c_bot_h = spr_sz(hud_sprites::CORNER_SMALL_D9)
+        .map_or(20.0 * s, |z| z[1].min(dh_r * 0.25))
+        .round();
+
+    // Top row: `0xd8` top-left, center fill, H-flipped `0xd8` top-right (pixel-snapped for zero seams).
+    b.generic_sprite(hud_sprites::CORNER_ARCH_D8, [ox_r, oy_r, c_top_w, c_top_h], false, false, bg_col);
+    b.rect(ox_r + c_top_w, oy_r, (pw_r - 2.0 * c_top_w).max(0.0), c_top_h, bg_col);
+    b.generic_sprite(
+        hud_sprites::CORNER_ARCH_D8,
+        [ox_r + pw_r - c_top_w, oy_r, c_top_w, c_top_h],
+        true,
+        false,
+        bg_col,
+    );
+    // Middle body strip
+    b.rect(
+        ox_r,
+        oy_r + c_top_h,
+        pw_r,
+        (dh_r - c_top_h - c_bot_h).max(0.0),
+        bg_col,
+    );
+    // Bottom row: `0xd9` bottom-left, center fill, H-flipped `0xd9` bottom-right
+    let bot_y = oy_r + dh_r - c_bot_h;
+    b.generic_sprite(
+        hud_sprites::CORNER_SMALL_D9,
+        [ox_r, bot_y, c_bot_w, c_bot_h],
+        false,
+        false,
+        bg_col,
+    );
+    b.rect(ox_r + c_bot_w, bot_y, (pw_r - 2.0 * c_bot_w).max(0.0), c_bot_h, bg_col);
+    b.generic_sprite(
+        hud_sprites::CORNER_SMALL_D9,
+        [ox_r + pw_r - c_bot_w, bot_y, c_bot_w, c_bot_h],
+        true,
+        false,
+        bg_col,
+    );
+    // Compact smoked footer well for pedal/steer/FFB bars
+    b.rect(ox_r + 2.0 * s, oy_r + dh_r, pw_r - 4.0 * s, foot_h, srgb(8, 12, 18, 0.78));
+
+    let label_col = [1.0, 1.0, 1.0, label_alpha];
+    let dim_white = [1.0, 1.0, 1.0, unlit_alpha];
+    let lit_white = [1.0, 1.0, 1.0, 0.98];
+
+    // 1. Static retail unit labels (`KM/H`|`MPH`, `TURBO`, `TEMP`, `RPM`, `X1000`, `DIST`, `KM`|`MI`, `1..8`).
+    let speed_lbl_sid = if hud.hud_config.metric_units {
+        hud_sprites::LABEL_KMH
+    } else {
+        hud_sprites::LABEL_MPH
+    };
+    let dist_unit_sid = if hud.hud_config.metric_units {
+        hud_sprites::LABEL_KM
+    } else {
+        hud_sprites::LABEL_MI
+    };
+    let static_labels = [
+        (speed_lbl_sid, layout.speed_label_pos),
+        (hud_sprites::LABEL_TURBO, layout.turbo_label_pos),
+        (hud_sprites::LABEL_TEMP, layout.temp_label_pos),
+        (hud_sprites::LABEL_RPM, layout.rpm_label_pos),
+        (hud_sprites::LABEL_X1000, layout.x1000_label_pos),
+        (hud_sprites::LABEL_DIST, layout.dist_label_pos[0]),
+        (dist_unit_sid, layout.dist_label_pos[1]),
+        (dist_unit_sid, layout.dist_label_pos[2]),
+    ];
+    for (sid, [lx, ly]) in static_labels {
+        if (0..450).contains(&lx)
+            && (0..450).contains(&ly)
+            && let Some([rw, rh]) = spr_sz(sid)
+        {
+            b.generic_sprite(sid, clamp_rect(map_x(lx), map_y(ly), rw, rh), false, false, label_col);
+        }
+    }
+    // Retail `0x0055c05b` (`cmp ebx, 7; jb 0x55c020`) draws ONLY `'1'..='7'` (`0x106..=0x10c`) —
+    // skipping `'8'` (`0x10d`) because `digidash_1280.ini` places slot 7 atop `X1000`.
+    for (i, &[nx, ny]) in layout.rpm_number_pos.iter().take(7).enumerate() {
+        let sid = hud_sprites::RPM_NUMBERS[i];
+        if (0..450).contains(&nx)
+            && (0..450).contains(&ny)
+            && let Some([rw, rh]) = spr_sz(sid)
+        {
+            b.generic_sprite(sid, clamp_rect(map_x(nx), map_y(ny), rw, rh), false, false, label_col);
+        }
+    }
+
+    // 2. Two top shift-change LEDs (`SHIFT_LED = 0x117`, NGP 7.5 7-stage colors).
+    let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
+    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit);
+    let (led_l, led_r) = ngp_shift_indicator_colors(
+        hud.engine_rpm,
+        upshift_rpm,
+        shift_delta_rpm,
+        hud.is_top_gear,
+        rpm_limit,
+    );
+    let led_colors = [led_l, led_r];
+    if let Some([lw, lh]) = spr_sz(hud_sprites::SHIFT_LED) {
+        for (idx, &[lx, ly]) in layout.shift_led_pos.iter().enumerate() {
+            if !(0..450).contains(&lx) || !(0..450).contains(&ly) {
+                continue;
+            }
+            let st = led_colors[idx.min(1)];
+            let col = if st.is_lit() {
+                st.rgba()
+            } else {
+                [0.0, 0.0, 0.0, 0.42]
+            };
+            b.generic_sprite(
+                hud_sprites::SHIFT_LED,
+                clamp_rect(map_x(lx), map_y(ly), lw, lh),
+                false,
+                false,
+                col,
+            );
+        }
+    }
+
+    // 3. Authentic 27 curved RPM bar sprites (`RBR!0x0055af30` — native DDS green->yellow->red art).
+    const RETAIL_DIGIDASH_RPM_THRESHOLDS: [f32; 27] = [
+        2000.0, 2333.0, 2666.0, 3000.0, 3250.0, 3500.0, 3750.0, 4000.0, 4250.0, 4500.0, 4750.0,
+        5000.0, 5250.0, 5500.0, 5750.0, 6000.0, 6250.0, 6500.0, 6750.0, 7000.0, 7250.0, 7500.0,
+        7750.0, 8000.0, 8250.0, 8500.0, 8750.0,
+    ];
+    let engine_rpm = if hud.engine_rpm.is_finite() {
+        hud.engine_rpm.max(0.0)
+    } else {
+        0.0
+    };
+    for (bar_idx, &[lx, ly]) in layout.rev_led_pos.iter().take(27).enumerate() {
+        if !(0..450).contains(&lx) || !(0..450).contains(&ly) {
+            continue;
+        }
+        let sid = hud_sprites::RPM_SEGMENTS[bar_idx];
+        let Some([bw, bh]) = spr_sz(sid) else {
+            continue;
+        };
+        let lit = engine_rpm >= RETAIL_DIGIDASH_RPM_THRESHOLDS[bar_idx];
+        let col = if lit { lit_white } else { dim_white };
+        b.generic_sprite(sid, clamp_rect(map_x(lx), map_y(ly), bw, bh), false, false, col);
+    }
+
+    // 4. Turbo boost bar sprites (`TURBO_BAR = 0x110`, native DDS blue blocks, `RBR!0x0055b300`).
+    const RETAIL_TURBO_THRESHOLDS_PA: [f32; 9] = [
+        75_000.0, 100_000.0, 125_000.0, 150_000.0, 175_000.0, 200_000.0, 225_000.0, 250_000.0,
+        275_000.0,
+    ];
+    let boost = finite_clamp(hud.turbo_boost_01, 0.0, 1.0, 0.0);
+    let turbo_pa = hud.turbo_pressure_pa.filter(|v| v.is_finite());
+    let t_cnt = vis_turbo.len().max(1);
+    if let Some([tw, th]) = spr_sz(hud_sprites::TURBO_BAR) {
+        for (ti, &[tx, ty]) in vis_turbo.iter().enumerate() {
+            let frac = (ti as f32 + 0.5) / t_cnt as f32;
+            let lit = if let Some(pa) = turbo_pa {
+                pa >= RETAIL_TURBO_THRESHOLDS_PA[ti.min(RETAIL_TURBO_THRESHOLDS_PA.len() - 1)]
+            } else {
+                boost >= frac
+            };
+            let col = if lit { lit_white } else { dim_white };
+            b.generic_sprite(
+                hud_sprites::TURBO_BAR,
+                clamp_rect(map_x(tx), map_y(ty), tw, th),
+                false,
+                false,
+                col,
+            );
+        }
+    }
+
+    // 5. Gear 7-segment backlight (`0xe1`) + bright red active gear (`R/N/1..6`, `RBR!0x0055adc0`).
+    if (0..450).contains(&layout.gear_x[8])
+        && (0..450).contains(&layout.gear_y[8])
+        && let Some([bw, bh]) = spr_sz(hud_sprites::GEAR_BACKLIGHT)
+    {
+        b.generic_sprite(
+            hud_sprites::GEAR_BACKLIGHT,
+            clamp_rect(map_x(layout.gear_x[8]), map_y(layout.gear_y[8]), bw, bh),
+            false,
+            false,
+            dim_white,
+        );
+    }
+    if let Some((gear_sid, slot)) = hud_sprites::gear_sprite_and_slot(&hud.gear_label)
+        && (0..450).contains(&layout.gear_x[slot])
+        && (0..450).contains(&layout.gear_y[slot])
+        && let Some([gw, gh]) = spr_sz(gear_sid)
+    {
+        b.generic_sprite(
+            gear_sid,
+            clamp_rect(map_x(layout.gear_x[slot]), map_y(layout.gear_y[slot]), gw, gh),
+            false,
+            false,
+            srgb(255, 36, 26, 1.0),
+        );
+    }
+
+    // 6. Amber LCD numeric readouts (`RBR!0x0055acb0`, `spr[249..=261]`): Speed, Temp, Dist 1 & 2.
+    let digit_h = spr_sz(hud_sprites::DIGIT_0).map_or(24.0 * s, |z| z[1]);
+    let digit_gap = (1.0 * unit_x).max(0.5);
+
+    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
+    let spd_val = if hud.hud_config.metric_units {
+        spd_kmh
+    } else {
+        spd_kmh * 0.621_371_2
+    };
+    let spd_txt = format!("{:03.0}", spd_val.min(999.0));
+    if (0..450).contains(&layout.speed_pos[0]) && (0..450).contains(&layout.speed_pos[1]) {
+        let sw_d = b.digidash_digits_width(&spd_txt, digit_h, digit_gap);
+        let [dx, dy, _, _] = clamp_rect(
+            map_x(layout.speed_pos[0]),
+            map_y(layout.speed_pos[1]),
+            sw_d,
+            digit_h,
+        );
+        b.digidash_digits(dx, dy, &spd_txt, digit_h, digit_gap, lit_white);
+    }
+
+    let eng_temp = finite_clamp(hud.engine_temp_c, 0.0, 999.0, 90.0);
+    let tmp_txt = format!("{:03.0}", eng_temp);
+    if (0..450).contains(&layout.engine_temp_pos[0]) && (0..450).contains(&layout.engine_temp_pos[1])
+    {
+        let tw_d = b.digidash_digits_width(&tmp_txt, digit_h, digit_gap);
+        let [dx, dy, _, _] = clamp_rect(
+            map_x(layout.engine_temp_pos[0]),
+            map_y(layout.engine_temp_pos[1]),
+            tw_d,
+            digit_h,
+        );
+        let tmp_col = if eng_temp > 130.0 {
+            srgb(255, 68, 48, 1.0)
+        } else {
+            lit_white
+        };
+        b.digidash_digits(dx, dy, &tmp_txt, digit_h, digit_gap, tmp_col);
+    }
+
+    // Retail trip distances formatted as `XX.X` (`0x0055b750`):
+    // `0x0055c0f4` always scales driven distance by `0.001` (`[0x795e94]`), while `0x0055c170`
+    // scales remaining distance by `0.001` (metric) or `0.000623714` (`[0x7456ac]`, imperial).
+    let d1_val = (finite_clamp(hud.distance_driven_m, 0.0, 999_999.0, 0.0) * 0.001).min(99.9);
+    let d2_scale = if hud.hud_config.metric_units {
+        0.001
+    } else {
+        0.000_623_714
+    };
+    let d2_val =
+        (finite_clamp(hud.distance_remaining_m, 0.0, 999_999.0, 0.0) * d2_scale).min(99.9);
+    let d1_txt = format!("{d1_val:04.1}");
+    let d2_txt = format!("{d2_val:04.1}");
+    for (pos, txt) in [(layout.dist1_pos, &d1_txt), (layout.dist2_pos, &d2_txt)] {
+        if (0..450).contains(&pos[0]) && (0..450).contains(&pos[1]) {
+            let dw = b.digidash_digits_width(txt, digit_h, digit_gap);
+            let [dx, dy, _, _] = clamp_rect(map_x(pos[0]), map_y(pos[1]), dw, digit_h);
+            b.digidash_digits(dx, dy, txt, digit_h, digit_gap, lit_white);
+        }
+    }
+
+    // 7. Six authentic retail warning lamp icon sprites (`0x111..=0x116`, `RBR!0x0055b410`).
+    let blink_on = !hud.warnings.critical_blink_off;
+    let warn_states = [
+        hud.warnings.coolant,
+        hud.warnings.alternator,
+        hud.warnings.oil_pressure,
+        hud.warnings.battery,
+        if hud.warnings.engine_stalled {
+            HudLampState::Warn
+        } else {
+            HudLampState::Off
+        },
+        HudLampState::Off,
+    ];
+    for (wi, &[wx, wy]) in layout.warning_pos.iter().enumerate() {
+        if !(0..450).contains(&wx) || !(0..450).contains(&wy) {
+            continue;
+        }
+        let sid = hud_sprites::WARNING_LAMPS[wi];
+        let Some([ww, wh]) = spr_sz(sid) else {
+            continue;
+        };
+        let col = match (wi, warn_states[wi]) {
+            (4, HudLampState::Warn) => srgb(255, 42, 34, 1.0),
+            (_, HudLampState::Critical) => {
+                if blink_on {
+                    srgb(255, 42, 34, 1.0)
+                } else {
+                    [1.0, 1.0, 1.0, unlit_alpha]
+                }
+            }
+            (_, HudLampState::Warn) => srgb(255, 180, 36, 1.0),
+            (_, HudLampState::Off) => [1.0, 1.0, 1.0, (unlit_alpha * 1.15).clamp(0.22, 0.48)],
+        };
+        // Retail `0x0055b41e` sets alignment flag `0x3` (center X & Y) on warning lamp icons.
+        let rect = clamp_rect(map_x(wx) - ww * 0.5, map_y(wy) - wh * 0.5, ww, wh);
+        b.generic_sprite(sid, rect, false, false, col);
+    }
+
+    // 8. Compact pedal bars + steering/NGP FFB strip along footer.
+    draw_pedal_and_steer_footer(b, hud, ox + 10.0 * s, oy + dash_h + 2.0 * s, panel_w - 20.0 * s, s);
+}
+
 /// Renders RBR's compact Minidash driven directly by `Misc/minidash_*.ini` (`RBR!0x00575ea0`).
 ///
 /// Provenance: rbr_sse_non4gb:0x00575ea0, rbr_sse_non4gb:0x00577840
@@ -3869,6 +4810,25 @@ fn draw_minidash_cluster(
     let total_h = dash_h + foot_h;
     let ox = sw - panel_w - 18.0 * base_s;
     let oy = sh - total_h - 18.0 * base_s;
+
+    if b.has_generic_dash() {
+        draw_minidash_cluster_sprites(
+            b,
+            hud,
+            layout,
+            shift_delta_rpm,
+            ox,
+            oy,
+            panel_w,
+            dash_h,
+            foot_h,
+            ref_max_x,
+            ref_max_y,
+            s,
+        );
+        return;
+    }
+
     let sx_scale = (panel_w - 12.0 * s) / ref_max_x;
     let sy_scale = (dash_h - 8.0 * s) / ref_max_y;
     let map_x = |vx: i32| ox + 6.0 * s + vx as f32 * sx_scale;
@@ -4112,6 +5072,321 @@ fn draw_minidash_cluster(
     draw_pedal_and_steer_footer(b, hud, ox + 10.0 * s, oy + dash_h + 2.0 * s, panel_w - 20.0 * s, s);
 }
 
+/// Renders the authentic retail `PC_Generic_*.bnk` Minidash using shipped DDS sprites
+/// (`PC_1280_04.dds`, `RBR!0x0055c2d0` & `0x00576ea0`), including the 23-bar middle slice
+/// `RPM_SEGMENTS[2..25]` (`RBR!0x0055b295..0x0055b2a6`).
+///
+/// Provenance: rbr_sse_non4gb:0x0055c2d0, rbr_sse_non4gb:0x00576ea0, rbr_sse_non4gb:0x0055b295
+#[allow(clippy::too_many_arguments)]
+fn draw_minidash_cluster_sprites(
+    b: &mut HudBatch<'_>,
+    hud: &HudState,
+    layout: &MinidashLayout,
+    shift_delta_rpm: f32,
+    ox: f32,
+    oy: f32,
+    panel_w: f32,
+    dash_h: f32,
+    foot_h: f32,
+    ref_max_x: f32,
+    ref_max_y: f32,
+    s: f32,
+) {
+    let Some(generic) = b.generic else {
+        return;
+    };
+    let default_digi;
+    let digi: &DigidashLayout = match hud.digidash_layout.as_deref() {
+        Some(d) => d,
+        None => {
+            default_digi = DigidashLayout::default_1280();
+            &default_digi
+        }
+    };
+
+    let gear_bg_h = generic
+        .sprite(hud_sprites::GEAR_BACKLIGHT)
+        .map_or(110.0, |sp| sp.size_px[1].max(1.0));
+    let spr_norm = 110.0 / gear_bg_h;
+    let unit_x = (panel_w - 8.0 * s) / 304.0;
+    let unit_y = (dash_h - 6.0 * s) / 240.0;
+    let sx_scale = (panel_w - 8.0 * s) / ref_max_x.max(296.0);
+    let sy_scale = (dash_h - 6.0 * s) / ref_max_y.max(232.0);
+    let map_x = |vx: i32| ox + 4.0 * s + vx as f32 * sx_scale;
+    let map_y = |vy: i32| oy + 3.0 * s + vy as f32 * sy_scale;
+    let spr_sz = |sid: usize| -> Option<[f32; 2]> {
+        generic
+            .sprite(sid)
+            .map(|sp| [sp.size_px[0] * spr_norm * unit_x, sp.size_px[1] * spr_norm * unit_y])
+    };
+    let clamp_rect = |rx: f32, ry: f32, rw: f32, rh: f32| -> [f32; 4] {
+        let min_x = ox + 3.0 * s;
+        let max_x = (ox + panel_w - rw - 3.0 * s).max(min_x);
+        let min_y = oy + 3.0 * s;
+        let max_y = (oy + dash_h - rh - 3.0 * s).max(min_y);
+        [rx.clamp(min_x, max_x), ry.clamp(min_y, max_y), rw, rh]
+    };
+
+    // 0. Retail Minidash rounded bezel: `0xd8` top-left + `0xd9` top-right (HV-flipped `0x30`),
+    //    bottom-left, and bottom-right (H-flipped `0x10`) (`RBR!0x0055c2d0`).
+    let bg_alpha = if digi.alpha_bg.is_finite() {
+        (digi.alpha_bg * 2.5).clamp(0.42, 0.84)
+    } else {
+        0.55
+    };
+    let unlit_alpha = if digi.alpha_unlit.is_finite() {
+        digi.alpha_unlit.clamp(0.18, 0.45)
+    } else {
+        0.25
+    };
+    let label_alpha = if digi.alpha_lit.is_finite() {
+        (digi.alpha_lit * 1.9).clamp(0.62, 0.96)
+    } else {
+        0.85
+    };
+    let bg_col = [0.0, 0.0, 0.0, bg_alpha];
+    let ox_r = ox.round();
+    let oy_r = oy.round();
+    let pw_r = panel_w.round();
+    let dh_r = dash_h.round();
+    let c_top_w = spr_sz(hud_sprites::CORNER_ARCH_D8)
+        .map_or(62.0 * s, |z| z[0].min(pw_r * 0.44))
+        .round();
+    let c_top_h = spr_sz(hud_sprites::CORNER_ARCH_D8)
+        .map_or(62.0 * s, |z| z[1].min(dh_r * 0.48))
+        .round();
+    let c_sm_w = spr_sz(hud_sprites::CORNER_SMALL_D9)
+        .map_or(18.0 * s, |z| z[0].min(pw_r * 0.25))
+        .round();
+    let c_sm_h = spr_sz(hud_sprites::CORNER_SMALL_D9)
+        .map_or(18.0 * s, |z| z[1].min(dh_r * 0.25))
+        .round();
+
+    // Top row: `0xd8` top-left, upper fill, `0xd9` top-right (flip H+V; pixel-snapped for zero seams).
+    b.generic_sprite(hud_sprites::CORNER_ARCH_D8, [ox_r, oy_r, c_top_w, c_top_h], false, false, bg_col);
+    b.rect(ox_r + c_top_w, oy_r, (pw_r - c_top_w - c_sm_w).max(0.0), c_sm_h, bg_col);
+    b.generic_sprite(
+        hud_sprites::CORNER_SMALL_D9,
+        [ox_r + pw_r - c_sm_w, oy_r, c_sm_w, c_sm_h],
+        true,
+        true,
+        bg_col,
+    );
+    b.rect(
+        ox_r + c_top_w,
+        oy_r + c_sm_h,
+        (pw_r - c_top_w).max(0.0),
+        (c_top_h - c_sm_h).max(0.0),
+        bg_col,
+    );
+    // Middle body strip
+    b.rect(
+        ox_r,
+        oy_r + c_top_h,
+        pw_r,
+        (dh_r - c_top_h - c_sm_h).max(0.0),
+        bg_col,
+    );
+    // Bottom row: `0xd9` bottom-left, center fill, H-flipped `0xd9` bottom-right
+    let bot_y = oy_r + dh_r - c_sm_h;
+    b.generic_sprite(hud_sprites::CORNER_SMALL_D9, [ox_r, bot_y, c_sm_w, c_sm_h], false, false, bg_col);
+    b.rect(ox_r + c_sm_w, bot_y, (pw_r - 2.0 * c_sm_w).max(0.0), c_sm_h, bg_col);
+    b.generic_sprite(
+        hud_sprites::CORNER_SMALL_D9,
+        [ox_r + pw_r - c_sm_w, bot_y, c_sm_w, c_sm_h],
+        true,
+        false,
+        bg_col,
+    );
+    b.rect(ox_r + 2.0 * s, oy_r + dh_r, pw_r - 4.0 * s, foot_h, srgb(8, 12, 18, 0.78));
+
+    let label_col = [1.0, 1.0, 1.0, label_alpha];
+    let dim_white = [1.0, 1.0, 1.0, unlit_alpha];
+    let lit_white = [1.0, 1.0, 1.0, 0.98];
+
+    // 1. Static Minidash labels (`KM/H`|`MPH`, `RPM`, `X1000`).
+    let speed_lbl_sid = if hud.hud_config.metric_units {
+        hud_sprites::LABEL_KMH
+    } else {
+        hud_sprites::LABEL_MPH
+    };
+    for (sid, [lx, ly]) in [
+        (speed_lbl_sid, layout.speed_label_pos),
+        (hud_sprites::LABEL_RPM, layout.rpm_label_pos),
+        (hud_sprites::LABEL_X1000, layout.x1000_label_pos),
+    ] {
+        if (0..600).contains(&lx)
+            && (0..600).contains(&ly)
+            && let Some([rw, rh]) = spr_sz(sid)
+        {
+            let draw_y = if sid == hud_sprites::LABEL_X1000 {
+                (oy + 24.0 * s).min(map_y(ly))
+            } else {
+                map_y(ly)
+            };
+            b.generic_sprite(sid, clamp_rect(map_x(lx), draw_y, rw, rh), false, false, label_col);
+        }
+    }
+
+    // 2. Dual shift-change LEDs (`SHIFT_LED = 0x117`, NGP 7.5 7-stage colors).
+    let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
+    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit);
+    let (led_l, led_r) = ngp_shift_indicator_colors(
+        hud.engine_rpm,
+        upshift_rpm,
+        shift_delta_rpm,
+        hud.is_top_gear,
+        rpm_limit,
+    );
+    let led_colors = [led_l, led_r];
+    if let Some([lw, lh]) = spr_sz(hud_sprites::SHIFT_LED) {
+        for (idx, &[lx, ly]) in layout.shift_led_pos.iter().enumerate() {
+            if !(0..600).contains(&lx) || !(0..600).contains(&ly) {
+                continue;
+            }
+            let st = led_colors[idx.min(1)];
+            let col = if st.is_lit() {
+                st.rgba()
+            } else {
+                [0.0, 0.0, 0.0, 0.42]
+            };
+            b.generic_sprite(
+                hud_sprites::SHIFT_LED,
+                clamp_rect(map_x(lx), map_y(ly), lw, lh),
+                false,
+                false,
+                col,
+            );
+        }
+    }
+
+    // 3. Authentic 23-bar Minidash curved RPM arc (`esi in 2..25`, `RBR!0x0055b295..0x0055b2a6`)
+    //    using `digi.rev_led_pos[2..25]` mapped cleanly into the Minidash arc envelope.
+    const RETAIL_MINIDASH_RPM_THRESHOLDS: [f32; 23] = [
+        2666.0, 3000.0, 3250.0, 3500.0, 3750.0, 4000.0, 4250.0, 4500.0, 4750.0, 5000.0, 5250.0,
+        5500.0, 5750.0, 6000.0, 6250.0, 6500.0, 6750.0, 7000.0, 7250.0, 7500.0, 7750.0, 8000.0,
+        8250.0,
+    ];
+    let engine_rpm = if hud.engine_rpm.is_finite() {
+        hud.engine_rpm.max(0.0)
+    } else {
+        0.0
+    };
+    let slice_pts = &digi.rev_led_pos[2..25];
+    let min_rx = slice_pts.iter().map(|p| p[0]).min().unwrap_or(36) as f32;
+    let max_rx = slice_pts.iter().map(|p| p[0]).max().unwrap_or(285) as f32;
+    let min_ry = slice_pts.iter().map(|p| p[1]).min().unwrap_or(54) as f32;
+    let max_ry = slice_pts.iter().map(|p| p[1]).max().unwrap_or(186) as f32;
+    let span_rx = (max_rx - min_rx).max(1.0);
+    let span_ry = (max_ry - min_ry).max(1.0);
+    let arc_x0 = ox + 12.0 * s;
+    let arc_y0 = oy + 40.0 * s;
+    let arc_w = (panel_w - 30.0 * s).max(80.0 * s);
+    let arc_h = (dash_h - 60.0 * s).max(52.0 * s);
+    for (i, &[rx, ry]) in slice_pts.iter().enumerate() {
+        let bar_idx = i + 2;
+        let sid = hud_sprites::RPM_SEGMENTS[bar_idx];
+        let Some([bw, bh]) = spr_sz(sid) else {
+            continue;
+        };
+        let nx = (rx as f32 - min_rx) / span_rx;
+        let ny = (ry as f32 - min_ry) / span_ry;
+        let px = arc_x0 + nx * (arc_w - bw).max(0.0);
+        let py = arc_y0 + ny * (arc_h - bh).max(0.0);
+        let lit = engine_rpm >= RETAIL_MINIDASH_RPM_THRESHOLDS[i];
+        let col = if lit { lit_white } else { dim_white };
+        b.generic_sprite(sid, clamp_rect(px, py, bw, bh), false, false, col);
+    }
+
+    // 4. Gear backlight (`0xe1`) + bright red active gear (`R/N/1..6`) at `layout.gear_x/gear_y`.
+    if (0..600).contains(&layout.gear_x[8])
+        && (0..600).contains(&layout.gear_y[8])
+        && let Some([bw, bh]) = spr_sz(hud_sprites::GEAR_BACKLIGHT)
+    {
+        b.generic_sprite(
+            hud_sprites::GEAR_BACKLIGHT,
+            clamp_rect(map_x(layout.gear_x[8]), map_y(layout.gear_y[8]), bw, bh),
+            false,
+            false,
+            dim_white,
+        );
+    }
+    if let Some((gear_sid, slot)) = hud_sprites::gear_sprite_and_slot(&hud.gear_label)
+        && (0..600).contains(&layout.gear_x[slot])
+        && (0..600).contains(&layout.gear_y[slot])
+        && let Some([gw, gh]) = spr_sz(gear_sid)
+    {
+        b.generic_sprite(
+            gear_sid,
+            clamp_rect(map_x(layout.gear_x[slot]), map_y(layout.gear_y[slot]), gw, gh),
+            false,
+            false,
+            srgb(255, 36, 26, 1.0),
+        );
+    }
+
+    // 5. Amber LCD Speedometer (`0x0055acb0`, `spr[249..=258]`) at `layout.speed_pos`.
+    let digit_h = spr_sz(hud_sprites::DIGIT_0).map_or(20.0 * s, |z| z[1]);
+    let digit_gap = (1.0 * unit_x).max(0.5);
+    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
+    let spd_val = if hud.hud_config.metric_units {
+        spd_kmh
+    } else {
+        spd_kmh * 0.621_371_2
+    };
+    let spd_txt = format!("{:03.0}", spd_val.min(999.0));
+    if (0..600).contains(&layout.speed_pos[0]) && (0..600).contains(&layout.speed_pos[1]) {
+        let sw_d = b.digidash_digits_width(&spd_txt, digit_h, digit_gap);
+        let [dx, dy, _, _] = clamp_rect(
+            map_x(layout.speed_pos[0]),
+            map_y(layout.speed_pos[1]) + 4.0 * s,
+            sw_d,
+            digit_h,
+        );
+        b.digidash_digits(dx, dy, &spd_txt, digit_h, digit_gap, lit_white);
+    }
+
+    // 6. Six retail warning lamp icon sprites (`0x111..=0x116`, `RBR!0x0055b410`).
+    let blink_on = !hud.warnings.critical_blink_off;
+    let warn_states = [
+        hud.warnings.coolant,
+        hud.warnings.alternator,
+        hud.warnings.oil_pressure,
+        hud.warnings.battery,
+        if hud.warnings.engine_stalled {
+            HudLampState::Warn
+        } else {
+            HudLampState::Off
+        },
+        HudLampState::Off,
+    ];
+    for (wi, &[wx, wy]) in layout.warning_pos.iter().enumerate() {
+        if !(0..600).contains(&wx) || !(0..600).contains(&wy) {
+            continue;
+        }
+        let sid = hud_sprites::WARNING_LAMPS[wi];
+        let Some([ww, wh]) = spr_sz(sid) else {
+            continue;
+        };
+        let col = match (wi, warn_states[wi]) {
+            (4, HudLampState::Warn) => srgb(255, 42, 34, 1.0),
+            (_, HudLampState::Critical) => {
+                if blink_on {
+                    srgb(255, 42, 34, 1.0)
+                } else {
+                    [1.0, 1.0, 1.0, unlit_alpha]
+                }
+            }
+            (_, HudLampState::Warn) => srgb(255, 180, 36, 1.0),
+            (_, HudLampState::Off) => [1.0, 1.0, 1.0, (unlit_alpha * 1.15).clamp(0.22, 0.48)],
+        };
+        let rect = clamp_rect(map_x(wx) - ww * 0.5, map_y(wy) - wh * 0.5, ww, wh);
+        b.generic_sprite(sid, rect, false, false, col);
+    }
+
+    draw_pedal_and_steer_footer(b, hud, ox + 10.0 * s, oy + dash_h + 2.0 * s, panel_w - 20.0 * s, s);
+}
+
 fn draw_pedal_and_steer_footer(
     b: &mut HudBatch<'_>,
     hud: &HudState,
@@ -4246,16 +5521,35 @@ fn draw_bottom_left_status_localized(
                 locale.off_track_prefix, locale.press_label, key, locale.cfh_label
             )
         };
-        let warn = truncate_hud_text_to_width(&warn_raw, 1.5 * s, (max_bar_w - 20.0 * s).max(40.0 * s));
-        let ww = (b.text_width(&warn, 1.5 * s) + 20.0 * s).min(max_bar_w);
+        let warn = b.truncate_bitmap_text(
+            RetailBitmapFont::LargeFont1,
+            &warn_raw,
+            1.5 * s,
+            (max_bar_w - 20.0 * s).max(40.0 * s),
+        );
+        let ww = (b.bitmap_text_width(RetailBitmapFont::LargeFont1, &warn, 1.5 * s) + 20.0 * s)
+            .min(max_bar_w);
         b.rect(x, alert_y, ww, 24.0 * s, srgb(210, 48, 32, 0.92));
-        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, &warn, 1.5 * s, srgb(255, 255, 255, 1.0));
+        b.bitmap_text_shadow(
+            RetailBitmapFont::LargeFont1,
+            x + 10.0 * s,
+            alert_y + 6.0 * s,
+            &warn,
+            1.5 * s,
+            srgb(255, 255, 255, 1.0),
+        );
         alert_y -= 28.0 * s;
     }
 
     if let Some(alert_raw) = &hud.mechanical_alert {
-        let alert = truncate_hud_text_to_width(alert_raw, 1.45 * s, (max_bar_w - 20.0 * s).max(40.0 * s));
-        let aw = (b.text_width(&alert, 1.45 * s) + 20.0 * s).min(max_bar_w);
+        let alert = b.truncate_bitmap_text(
+            RetailBitmapFont::LargeFont1,
+            alert_raw,
+            1.45 * s,
+            (max_bar_w - 20.0 * s).max(40.0 * s),
+        );
+        let aw = (b.bitmap_text_width(RetailBitmapFont::LargeFont1, &alert, 1.45 * s) + 20.0 * s)
+            .min(max_bar_w);
         let bg = if alert_raw.contains("HYDROLOCK")
             || alert_raw.contains("FLAT")
             || alert_raw.contains("PUNCTURE")
@@ -4265,7 +5559,14 @@ fn draw_bottom_left_status_localized(
             srgb(212, 132, 22, 0.92)
         };
         b.rect(x, alert_y, aw, 24.0 * s, bg);
-        b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, &alert, 1.45 * s, srgb(255, 255, 255, 1.0));
+        b.bitmap_text_shadow(
+            RetailBitmapFont::LargeFont1,
+            x + 10.0 * s,
+            alert_y + 6.0 * s,
+            &alert,
+            1.45 * s,
+            srgb(255, 255, 255, 1.0),
+        );
     }
 }
 
@@ -4337,10 +5638,20 @@ fn draw_center_banner(
     let sub_scale = 1.85 * s;
     let max_bw = (sw - 24.0 * s).max(160.0 * s);
     let max_txt_w = (max_bw - 40.0 * s).max(40.0 * s);
-    let title = truncate_hud_text_to_width(&banner.title, title_scale, max_txt_w);
-    let subtitle = truncate_hud_text_to_width(&banner.subtitle, sub_scale, max_txt_w);
-    let tw = b.text_width(&title, title_scale);
-    let subw = b.text_width(&subtitle, sub_scale);
+    let title = b.truncate_bitmap_text(
+        RetailBitmapFont::LargeFont1,
+        &banner.title,
+        title_scale,
+        max_txt_w,
+    );
+    let subtitle = b.truncate_bitmap_text(
+        RetailBitmapFont::SmallFont0,
+        &banner.subtitle,
+        sub_scale,
+        max_txt_w,
+    );
+    let tw = b.bitmap_text_width(RetailBitmapFont::LargeFont1, &title, title_scale);
+    let subw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &subtitle, sub_scale);
     let bw = (tw.max(subw).max(220.0 * s) + 56.0 * s).min(max_bw);
     let bh = (title_scale * 8.0 + 46.0 * s).max(88.0 * s);
     let bx = (sw - bw) * 0.5;
@@ -4352,9 +5663,17 @@ fn draw_center_banner(
     b.rect(bx, by, bw, 4.0 * s, accent);
     b.rect(bx, by + bh - 4.0 * s, bw, 4.0 * s, accent);
 
-    b.text_centered(sw * 0.5, by + 14.0 * s, &title, title_scale, accent);
+    b.bitmap_text_centered(
+        RetailBitmapFont::LargeFont1,
+        sw * 0.5,
+        by + 14.0 * s,
+        &title,
+        title_scale,
+        accent,
+    );
     if !subtitle.is_empty() {
-        b.text_centered(
+        b.bitmap_text_centered(
+            RetailBitmapFont::SmallFont0,
             sw * 0.5,
             by + bh - 24.0 * s,
             &subtitle,
@@ -9446,6 +10765,7 @@ mod tests {
                 sh: 720.0,
                 verts: &mut verts,
                 inds: &mut inds,
+                generic: None,
             };
             draw_minidash_cluster(
                 &mut batch,
@@ -9554,6 +10874,7 @@ mod tests {
                 sh: 720.0,
                 verts: &mut verts,
                 inds: &mut inds,
+                generic: None,
             };
             draw_stage_timer_panel(&mut batch, &hud, 1.0, 1.0);
             draw_pacenote_card(&mut batch, hud.pacenote.as_ref().unwrap(), 1280.0, 1.0, 16.0);
@@ -9716,6 +11037,7 @@ mod tests {
                     sh: 720.0,
                     verts: &mut verts,
                     inds: &mut inds,
+                    generic: None,
                 };
                 draw_digidash_cluster(
                     &mut batch,
@@ -9814,6 +11136,7 @@ mod tests {
                 sh: 720.0,
                 verts: &mut verts,
                 inds: &mut inds,
+                generic: None,
             };
             b.text(10.0, 10.0, sample, 1.5, [1.0; 4]);
             assert_eq!(
@@ -9838,7 +11161,7 @@ mod tests {
             let s = hud_ui_scale(sw, sh);
             let mut pn_v = Vec::new();
             let mut pn_i = Vec::new();
-            let mut b_pn = HudBatch { sw, sh, verts: &mut pn_v, inds: &mut pn_i };
+            let mut b_pn = HudBatch { sw, sh, verts: &mut pn_v, inds: &mut pn_i, generic: None };
             let pn = HudPacenoteDisplay {
                 short_code: "3L".to_string(),
                 label: "THREE LEFT".to_string(),
@@ -9856,7 +11179,7 @@ mod tests {
 
             let mut bn_v = Vec::new();
             let mut bn_i = Vec::new();
-            let mut b_bn = HudBatch { sw, sh, verts: &mut bn_v, inds: &mut bn_i };
+            let mut b_bn = HudBatch { sw, sh, verts: &mut bn_v, inds: &mut bn_i, generic: None };
             let banner = HudBannerDisplay {
                 title: "5".to_string(),
                 subtitle: "GET READY".to_string(),
@@ -9929,7 +11252,7 @@ mod tests {
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
-            let mut bt = HudBatch { sw, sh, verts: &mut tv, inds: &mut ti };
+            let mut bt = HudBatch { sw, sh, verts: &mut tv, inds: &mut ti, generic: None };
             draw_stage_timer_panel(&mut bt, &hud, s, s);
             let timer_right = tv
                 .iter()
@@ -9938,7 +11261,7 @@ mod tests {
 
             let mut pv = Vec::new();
             let mut pi = Vec::new();
-            let mut bp = HudBatch { sw, sh, verts: &mut pv, inds: &mut pi };
+            let mut bp = HudBatch { sw, sh, verts: &mut pv, inds: &mut pi, generic: None };
             draw_pacenote_card(&mut bp, hud.pacenote.as_ref().unwrap(), sw, s, 16.0 * s);
             let pn_left = pv
                 .iter()
@@ -9951,7 +11274,7 @@ mod tests {
 
             let mut sv = Vec::new();
             let mut si = Vec::new();
-            let mut bs = HudBatch { sw, sh, verts: &mut sv, inds: &mut si };
+            let mut bs = HudBatch { sw, sh, verts: &mut sv, inds: &mut si, generic: None };
             draw_bottom_left_status(&mut bs, &hud, sw, sh, s);
             let status_right = sv
                 .iter()
@@ -9978,7 +11301,7 @@ mod tests {
             let bx = (sw - mw) * 0.5;
             let mut verts = Vec::new();
             let mut inds = Vec::new();
-            let mut b = HudBatch { sw, sh, verts: &mut verts, inds: &mut inds };
+            let mut b = HudBatch { sw, sh, verts: &mut verts, inds: &mut inds, generic: None };
             draw_pause_menu_overlay(&mut b, &pause, sw, sh, s);
             // Skip full-screen scrim quad (index 0).
             for q in verts.as_chunks::<4>().0.iter().skip(1) {
@@ -10072,7 +11395,7 @@ mod tests {
             };
             let mut verts = Vec::new();
             let mut inds = Vec::new();
-            let mut b = HudBatch { sw, sh, verts: &mut verts, inds: &mut inds };
+            let mut b = HudBatch { sw, sh, verts: &mut verts, inds: &mut inds, generic: None };
             draw_minidash_cluster(
                 &mut b,
                 &hud,
@@ -10166,7 +11489,7 @@ mod tests {
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
-            let mut bt = HudBatch { sw, sh, verts: &mut tv, inds: &mut ti };
+            let mut bt = HudBatch { sw, sh, verts: &mut tv, inds: &mut ti, generic: None };
             draw_stage_timer_panel(&mut bt, &hud, s, s);
             let timer_right = tv
                 .iter()
@@ -10175,7 +11498,7 @@ mod tests {
 
             let mut pv = Vec::new();
             let mut pi = Vec::new();
-            let mut bp = HudBatch { sw, sh, verts: &mut pv, inds: &mut pi };
+            let mut bp = HudBatch { sw, sh, verts: &mut pv, inds: &mut pi, generic: None };
             draw_pacenote_card(&mut bp, hud.pacenote.as_ref().unwrap(), sw, s, 16.0 * s);
             let pn_left = pv
                 .iter()
@@ -10193,7 +11516,7 @@ mod tests {
             // Badge glyph quads sit inside [badge_left, badge_right] (skip outer rect/outline/badge rect).
             let mut sv = Vec::new();
             let mut si = Vec::new();
-            let mut bs = HudBatch { sw, sh, verts: &mut sv, inds: &mut si };
+            let mut bs = HudBatch { sw, sh, verts: &mut sv, inds: &mut si, generic: None };
             draw_bottom_left_status(&mut bs, &hud, sw, sh, s);
             let status_right = sv
                 .iter()
@@ -10372,7 +11695,7 @@ mod tests {
         // 5. HudBatch saturates cleanly at MAX_HUD_QUAD_CAPACITY (65_536) without panic.
         let mut verts = Vec::new();
         let mut inds = Vec::new();
-        let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds };
+        let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds, generic: None };
         for _ in 0..(MAX_HUD_QUAD_CAPACITY + 64) {
             b.rect(10.0, 10.0, 4.0, 4.0, [1.0; 4]);
         }
@@ -10439,6 +11762,7 @@ mod tests {
                 sh,
                 verts: &mut verts,
                 inds: &mut inds,
+                generic: None,
             };
             draw_pacenote_card(&mut b, &pn, sw, s, 16.0 * s);
 
@@ -10629,6 +11953,7 @@ mod tests {
                     sh,
                     verts: &mut verts,
                     inds: &mut inds,
+                    generic: None,
                 };
                 draw_stage_minimap_card(&mut batch, preview_ref, rect, lay.s, 0.45);
                 assert!(!verts.is_empty(), "{label} card emitted zero verts at {vw}x{vh}");
@@ -10658,6 +11983,7 @@ mod tests {
                     sh,
                     verts: &mut verts,
                     inds: &mut inds,
+                    generic: None,
                 };
                 draw_launcher_menu(&mut batch, &ss_menu, sw, sh, lay.s);
                 let total_quads = verts.len() / 4;
@@ -10911,6 +12237,7 @@ mod tests {
                     sh,
                     verts: &mut verts,
                     inds: &mut inds,
+                    generic: None,
                 };
                 draw_replay_theater_bar(&mut batch, &clean_hidden, sw, sh, s);
                 assert_eq!(verts.len(), 0, "clean_video hidden must emit 0 vertices");
@@ -10934,6 +12261,7 @@ mod tests {
                     sh,
                     verts: &mut verts,
                     inds: &mut inds,
+                    generic: None,
                 };
                 draw_replay_theater_bar(&mut batch2, &clean_revealed, sw, sh, s);
                 assert!(!verts.is_empty());
@@ -10954,6 +12282,7 @@ mod tests {
                     sh,
                     verts: &mut verts,
                     inds: &mut inds,
+                    generic: None,
                 };
                 draw_replay_theater_bar(&mut batch3, &nan_ov, sw, sh, s);
                 assert!(!verts.is_empty());
@@ -11115,6 +12444,7 @@ mod tests {
                 sh,
                 verts: &mut verts,
                 inds: &mut inds,
+                generic: None,
             };
             draw_pacenote_editor_overlay(&mut batch, &overlay, sw, sh, s);
             assert!(!verts.is_empty());
@@ -11154,6 +12484,7 @@ mod tests {
             sh: 720.0,
             verts: &mut verts,
             inds: &mut inds,
+            generic: None,
         };
         draw_pacenote_editor_overlay(&mut batch, &uni, 1280.0, 720.0, 1.0);
         assert!(!verts.is_empty());
@@ -11336,6 +12667,7 @@ mod tests {
             sh: 720.0,
             verts: &mut verts,
             inds: &mut inds,
+            generic: None,
         };
         let long_path = "/Users/rally_driver/Documents/RSF_Richard_Burns_Rally/Installation/Root";
         let (vis_start, cx_start) = super::window_path_around_cursor(&batch, long_path, 0, 1.24, 180.0);
@@ -11452,7 +12784,7 @@ mod tests {
         let mut verts = Vec::new();
         let mut inds = Vec::new();
         {
-            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds };
+            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds, generic: None };
             assert!(draw_rbr_countdown_overlay(&mut b, 4.95, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
         }
         assert_eq!(verts.len() / 4, 18, "rem=4.95 must emit 1 digit + 17 dot quads");
@@ -11461,7 +12793,7 @@ mod tests {
         verts.clear();
         inds.clear();
         {
-            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds };
+            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds, generic: None };
             assert!(draw_rbr_countdown_overlay(&mut b, -0.25, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
         }
         assert_eq!(verts.len() / 4, 1, "rem=-0.25 ('GO') must emit 1 digit quad and 0 dot quads");
@@ -11469,7 +12801,7 @@ mod tests {
         verts.clear();
         inds.clear();
         {
-            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds };
+            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds, generic: None };
             assert!(!draw_rbr_countdown_overlay(&mut b, 5.05, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
             assert!(!draw_rbr_countdown_overlay(&mut b, -1.05, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
         }
@@ -11525,7 +12857,7 @@ mod tests {
             countdown_overlay: None,
         };
         {
-            let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds };
+            let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds, generic: None };
             draw_digidash_cluster(&mut b, &hud, 150.0, 1280.0, 720.0, 1.0, 1.0);
         }
         // Count lit revmeter LED quads (colored green/amber/red: alpha >= 0.97, non-white, excluding shift LEDs):
@@ -11600,7 +12932,7 @@ mod tests {
                 countdown_overlay: None,
             };
             {
-                let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds };
+                let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds, generic: None };
                 draw_digidash_cluster(&mut b, &hud, 150.0, 1280.0, 720.0, 1.0, 1.0);
             }
             verts.iter().flat_map(|v| [v.uv[0], v.uv[1]]).collect()
@@ -11667,7 +12999,7 @@ mod tests {
                 countdown_overlay: None,
             };
             {
-                let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds };
+                let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds, generic: None };
                 draw_digidash_cluster(&mut b, &hud, 150.0, 1280.0, 720.0, 1.0, 1.0);
             }
             // Lit turbo segments are solid-color quads (`params[0] < 0.5`, alpha >= 0.95) in cyan `(52,182,248)` or orange `(248,152,28)`.
@@ -11705,5 +13037,182 @@ mod tests {
         assert_eq!(d2_a, "-6.24"); // 10000 * 0.000623714 = 6.23714 -> 6.24
         assert_eq!(format_stage_remaining_label(10_000.0, false), "6.24 MI LEFT");
         assert_eq!(format_stage_remaining_label(100.0, false), "109 YD LEFT");
+    }
+
+    #[test]
+    fn tier2b_generic_bnk_digidash_minidash_and_bitmap_font_emit_mode6_with_sdf_fallback() {
+        use super::{
+            HudBatch, HudDashMode, HudState, HudWarnings, draw_digidash_cluster,
+            draw_minidash_cluster, draw_stage_timer_panel,
+        };
+        use crate::hud_generic::GenericHudAtlas;
+        use rbr_formats::generic_bnk::RetailBitmapFont;
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Generic/PC_Generic_1280.bnk").is_file() {
+            return;
+        }
+        let atlas = GenericHudAtlas::load(Some(&root));
+        assert!(atlas.available, "shipped PC_Generic_1280.bnk must load");
+
+        let hud = HudState {
+            stage_name: "BARUM RALLY ZLÍN".to_string(),
+            surface_name: "TARMAC".to_string(),
+            race_time_text: "01:42.87".to_string(),
+            penalty_text: None,
+            progress_01: 0.42,
+            distance_remaining_m: 3420.0,
+            distance_driven_m: 2480.0,
+            speed_kmh: 138.0,
+            engine_rpm: 6750.0,
+            redline_rpm: 7800.0,
+            shift_upshift_rpm: Some(7000.0),
+            is_top_gear: false,
+            turbo_boost_01: 0.78,
+            turbo_pressure_pa: Some(180_000.0),
+            engine_temp_c: 94.0,
+            gear_label: "4".to_string(),
+            auto_shift: false,
+            throttle: 0.85,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: -0.22,
+            ffb_output: 0.48,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "COCKPIT".to_string(),
+            input_label: "WHEEL".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: HudDashMode::Digidash,
+            warnings: HudWarnings {
+                coolant: crate::HudLampState::Warn,
+                ..HudWarnings::default()
+            },
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            hud_config: HudCustomization::default(),
+            countdown_overlay: None,
+        };
+
+        // 1. Digidash sprite path emits mode == 6.0 quads (corners, 7 RPM labels, 27 bars,
+        //    turbo, gear backlight + active gear, LCD digits, 6 warning lamps, 2 shift LEDs).
+        let (mut dv, mut di) = (Vec::new(), Vec::new());
+        {
+            let mut b = HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut dv,
+                &mut di,
+                Some(&atlas),
+            );
+            draw_digidash_cluster(&mut b, &hud, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        let digi_mode6 = dv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|q| (q[0].params[0] - 6.0).abs() < 1e-4)
+            .count();
+        assert!(
+            digi_mode6 >= 65,
+            "PC_Generic Digidash must emit >= 65 mode-6 sprite quads, got {digi_mode6}"
+        );
+        // Retail `0x0055c05b` skips `'8'` so there must be 0 quads with `RPM_NUMBERS[7]` UV.
+        let spr8_uv0 = atlas
+            .sprite(rbr_formats::generic_bnk::hud_sprites::RPM_NUMBERS[7])
+            .expect("spr 8")
+            .uv0;
+        assert!(
+            !dv.as_chunks::<4>().0.iter().any(|q| {
+                (q[0].params[0] - 6.0).abs() < 1e-4
+                    && (q[0].uv[0] - spr8_uv0[0]).abs() < 1e-5
+                    && (q[0].uv[1] - spr8_uv0[1]).abs() < 1e-5
+            }),
+            "Digidash must match retail 0x0055c05b (`cmp ebx, 7`) and not draw overlapping RPM '8'"
+        );
+
+        // 2. Minidash sprite path emits mode == 6.0 quads (corners, 23 RPM bars, gear, digits, lamps, LEDs).
+        let (mut mv, mut mi) = (Vec::new(), Vec::new());
+        {
+            let mut b = HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut mv,
+                &mut mi,
+                Some(&atlas),
+            );
+            draw_minidash_cluster(&mut b, &hud, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        let mini_mode6 = mv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|q| (q[0].params[0] - 6.0).abs() < 1e-4)
+            .count();
+        assert!(
+            mini_mode6 >= 38,
+            "PC_Generic Minidash must emit >= 38 mode-6 sprite quads, got {mini_mode6}"
+        );
+
+        // 3. Stage Timer uses stopwatch sprite `1260` + Font 3 tabular digits + Font 0/1 text.
+        let (mut tv, mut ti) = (Vec::new(), Vec::new());
+        {
+            let mut b = HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut tv,
+                &mut ti,
+                Some(&atlas),
+            );
+            draw_stage_timer_panel(&mut b, &hud, 1.0, 1.0);
+        }
+        let sw_uv0 = atlas
+            .sprite(rbr_formats::generic_bnk::hud_sprites::TIMER_STOPWATCH)
+            .expect("stopwatch")
+            .uv0;
+        let has_stopwatch = tv.as_chunks::<4>().0.iter().any(|q| {
+            (q[0].params[0] - 6.0).abs() < 1e-4
+                && (q[0].uv[0] - sw_uv0[0]).abs() < 1e-5
+                && (q[0].uv[1] - sw_uv0[1]).abs() < 1e-5
+        });
+        assert!(has_stopwatch, "Stage timer must emit retail stopwatch sprite 1260");
+
+        // 4. Mixed bitmap + unmapped Unicode characters fall back seamlessly per-glyph to SDF (mode 1.0).
+        let (mut fv, mut fi) = (Vec::new(), Vec::new());
+        {
+            let mut b = HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut fv,
+                &mut fi,
+                Some(&atlas),
+            );
+            // `'É'`, `'Á'`, `'Ö'`, `'N'` are mapped in retail SmallFont0 (mode 6.0);
+            // `'|'`, `'я'`, and `'Í'` (left unmapped by Warthog at 0x004bcbb0) fall back to SDF (mode 1.0).
+            b.bitmap_text(RetailBitmapFont::SmallFont0, 20.0, 20.0, "ÉÁÖN|яÍ", 1.5, [1.0; 4]);
+        }
+        let mode6_glyphs = fv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|q| (q[0].params[0] - 6.0).abs() < 1e-4)
+            .count();
+        let mode1_glyphs = fv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|q| (q[0].params[0] - 1.0).abs() < 1e-4)
+            .count();
+        assert_eq!(mode6_glyphs, 4, "ÉÁÖN must emit 4 mode-6 retail bitmap glyphs");
+        assert_eq!(mode1_glyphs, 3, "'|', 'я', and unmapped 'Í' must fall back per-glyph to 3 mode-1 SDF quads");
     }
 }
