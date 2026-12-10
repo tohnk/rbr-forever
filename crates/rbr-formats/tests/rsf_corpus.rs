@@ -1484,8 +1484,12 @@ fn heldout_rerbr_wave1_formats_parity() {
                 && dls
                     .camera_descriptors
                     .iter()
+                    .any(|d| d.tv_mode() == DlsTvCameraMode::CutToBackseatMode6)
+                && dls
+                    .camera_descriptors
+                    .iter()
                     .any(|d| d.tv_mode() == DlsTvCameraMode::CutToChaseMode1),
-            "RG-1: track-32_M.dls descriptors must decode CutToOnboardMode4 (-16/-15) and CutToChaseMode1 (-14)"
+            "RG-1/A6-O2-1/TOS-3: track-32_M.dls descriptors must decode CutToOnboardMode4 (-16), CutToBackseatMode6 (-15), and CutToChaseMode1 (-14)"
         );
         assert!(
             !dls.driveline_animation_triggers().is_empty(),

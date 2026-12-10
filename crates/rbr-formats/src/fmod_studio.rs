@@ -4256,12 +4256,15 @@ mod tests {
 
         let mut pan_count = 0usize;
         let mut other_27 = 0usize;
+        let mut found_aston_user_pan = false;
         for eff in proj.bus_effects.values() {
             match eff.kind {
                 FmodDspEffectKind::Pan {
                     rolloff,
                     min_distance,
                     max_distance,
+                    extent_mode,
+                    min_extent,
                     pan_blend,
                     ..
                 } => {
@@ -4269,6 +4272,13 @@ mod tests {
                     assert!((0..=4).contains(&rolloff), "invalid Pan rolloff {rolloff}");
                     assert!(min_distance >= 0.0 && max_distance >= min_distance);
                     assert!((0.0..=1.0).contains(&pan_blend));
+                    if rolloff == 2
+                        && extent_mode == 1
+                        && (min_extent - 120.0).abs() < 1e-3
+                        && (pan_blend - 0.675).abs() < 1e-3
+                    {
+                        found_aston_user_pan = true;
+                    }
                 }
                 FmodDspEffectKind::Other { dsp_type: 27 } => other_27 += 1,
                 _ => {}
@@ -4276,6 +4286,44 @@ mod tests {
         }
         assert!(pan_count > 0, "A3-O2-1: bank must decode BEFB 27 Pan effects");
         assert_eq!(other_27, 0, "A3-O2-1: no dsp_type 27 may remain in Other");
+        assert!(
+            found_aston_user_pan,
+            "TOS-4: Aston_Vantage_RGT.bank must decode BEFB 27 User-extent Pan (rolloff=2, extent_mode=1, min_extent=120, pan_blend=0.675)"
+        );
+        // TOS-4: `rpms` in `Aston_Vantage_RGT.bank` has `flags=0` (`flags & 4 == 0`) with stale
+        // nonzero bytes at `tail+20`; gating on `flags & 4` must decode `(0.0, 0.0)` so no `"rpms"`
+        // entry leaks into `ev.param_seek_speeds`.
+        assert!(
+            proj.events.values().any(|ev| {
+                ev.instruments
+                    .iter()
+                    .any(|i| i.range_gates.iter().any(|(n, _, _)| n.eq_ignore_ascii_case("rpms")))
+            }),
+            "Aston_Vantage_RGT.bank must contain rpms parameter sheets"
+        );
+        let rpms_seeks: Vec<(f32, f32)> = proj
+            .events
+            .values()
+            .flat_map(|ev| ev.param_seek_speeds.iter())
+            .filter(|(n, _, _)| n.eq_ignore_ascii_case("rpms"))
+            .map(|(_, up, dn)| (*up, *dn))
+            .collect();
+        assert!(
+            rpms_seeks.is_empty(),
+            "TOS-4: flags&4==0 rpms must decode (0.0, 0.0) without leaking stale tail+20 into param_seek_speeds, got {rpms_seeks:?}"
+        );
+        // TOS-4: `126p_Grp2.bank` `throttle` (`flags & 4 != 0`) must decode asymmetric `(3.6, 0.0)`.
+        let bank_126p = fs::read(fmod_dir.join("126p_Grp2.bank")).unwrap();
+        let strings_126p = fs::read(fmod_dir.join("126p_Grp2.strings.bank")).unwrap();
+        let proj_126p = FmodStudioProject::parse(&bank_126p, Some(&strings_126p)).unwrap();
+        assert!(
+            proj_126p.events.values().any(|ev| {
+                ev.param_seek_speeds.iter().any(|(n, up, dn)| {
+                    n.eq_ignore_ascii_case("throttle") && (*up - 3.6).abs() < 1e-3 && dn.abs() < 1e-6
+                })
+            }),
+            "TOS-4: 126p_Grp2.bank must decode asymmetric flags&4 throttle seek (3.6, 0.0)"
+        );
 
         // Verify PRMB flags/seekSpeed/seekSpeedDescending decoding across all shipped banks.
         let mut found_nonzero_seek = false;

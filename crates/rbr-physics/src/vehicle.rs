@@ -22,7 +22,7 @@ use crate::drivetrain::{
 };
 use crate::surface::{SurfaceDatabase, SurfaceType, TyreCompound};
 use crate::tyre::{
-    ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyrePunctureState, TyreStepInput,
+    TyreDynamicState, TyrePunctureState, TyreStepInput,
     step_static_scrub_aligning_torque, step_tyre_forces, step_tyre_thermal,
 };
 use crate::{body_to_render_mat4, orientation_from_forward_phys, phys_to_render};
@@ -1161,6 +1161,8 @@ impl VehicleSim {
             };
             damage.set_panel_state(panel, st);
         }
+        // Retail RBR 1.02 + NGP 7.5 (`A2-O2-6`, `A2-R2-2`): no engine hydrolock mechanic.
+        damage.hydrolocked = false;
         self.state.damage = damage;
         self.state.panel_loose_angle_rad = [0.0; 7];
         self.state.panel_loose_vel_rads = [0.0; 7];
@@ -1172,12 +1174,8 @@ impl VehicleSim {
         }
         self.state.oil_level = damage.oil_level;
         self.state.gearbox_health = damage.gearbox_health;
-        self.state.hydrolocked = damage.hydrolocked;
-        if damage.hydrolocked {
-            self.powertrain.water_intake_load = self.powertrain.water_intake_load.max(1.0);
-        } else {
-            self.powertrain.water_intake_load = 0.0;
-        }
+        self.state.hydrolocked = false;
+        self.powertrain.water_intake_load = 0.0;
         if !damage.is_engine_alive() {
             self.powertrain.engine_omega = 0.0;
             self.powertrain.stalled = true;
@@ -1218,13 +1216,13 @@ impl VehicleSim {
     /// Exact retail `CEngine::IsAlive` (`rbr_sse_non4gb:0x0050ecf0` + NGP `data_patch` at
     /// `0x0050ecfe -> 0.375 * idle_omega`):
     /// `engine_omega > thresh || (oil_pump_health >= 0.10 && oil_level >= 0.10 && blown_cyls < 3)`
-    /// (gated on `engine_alive && !hydrolocked`).
+    /// (gated on `engine_alive`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0050ecf0, ngp_dll:0x1004b9d0
     #[must_use]
     pub fn is_engine_alive(&self) -> bool {
         let dmg = &self.state.damage;
-        if dmg.hydrolocked || !dmg.engine_alive {
+        if !dmg.engine_alive {
             return false;
         }
         let idle_omega = self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
@@ -1646,11 +1644,12 @@ impl VehicleSim {
         } else {
             std::array::from_fn(|i| self.state.wheels[i].unwrapped_spin_angle)
         };
-        let target_damage = if reset_sim_time {
+        let mut target_damage = if reset_sim_time {
             self.stage_start_damage
         } else {
             self.state.damage
         };
+        target_damage.hydrolocked = false;
         let engine_alive = target_damage.is_engine_alive();
 
         if reset_sim_time {
@@ -1674,9 +1673,7 @@ impl VehicleSim {
             self.powertrain.clutch_bite_threshold = preserved_bite_thresh;
             self.powertrain.neutral_lock = preserved_neutral_lock;
             self.powertrain.gear_protection = preserved_gear_protection;
-            if target_damage.hydrolocked {
-                self.powertrain.water_intake_load = 1.0;
-            }
+            self.powertrain.water_intake_load = 0.0;
             if !engine_alive {
                 self.powertrain.engine_omega = 0.0;
                 self.powertrain.stalled = true;
@@ -1792,8 +1789,8 @@ impl VehicleSim {
             clutch_temp_k: self.powertrain.clutch_temp_k,
             clutch_thermal_fade: self.powertrain.clutch_thermal_fade,
             gearbox_health: target_damage.gearbox_health,
-            water_intake_load: self.powertrain.water_intake_load,
-            hydrolocked: target_damage.hydrolocked,
+            water_intake_load: 0.0,
+            hydrolocked: false,
             starter_active: self.powertrain.starter_active,
             last_shift_crunched: false,
             last_crunch_amplitude: 0.0,
@@ -2909,18 +2906,11 @@ impl VehicleSim {
                 }
             } else {
                 // Airborne wheel: reset contact carcass deflection (`0x005360c0` line 393), spin freely,
-                // continue slow puncture air leak, and keep convective cooling running across all 8 tyre sectors.
+                // and keep convective cooling running across all 8 tyre sectors (`A2-O2-8`, `A2-R2-3`:
+                // retail RBR 1.02 + NGP 7.5 has no puncture air-leak deflation).
                 self.tyre_states[i].reset_contact();
-                if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } =
-                    self.tyre_states[i].puncture_state
-                {
-                    self.tyre_states[i].pressure_loss_pa += leak_rate_pa_s * dt;
-                    if self.tyre_states[i].live_pressure_pa(wcfg.tyre_pressure_pa)
-                        <= ATMOSPHERIC_PRESSURE_PA + 1_500.0
-                    {
-                        self.tyre_states[i].puncture_state = TyrePunctureState::Flat;
-                    }
-                }
+                self.tyre_states[i].puncture_state = TyrePunctureState::Intact;
+                self.tyre_states[i].pressure_loss_pa = 0.0;
                 wstate.angular_velocity = next_omega_step;
                 let i_w = i_w_step;
                 let alpha_w = alpha_w_step;
@@ -3323,8 +3313,8 @@ impl VehicleSim {
         self.state.clutch_temp_k = self.powertrain.clutch_temp_k;
         self.state.clutch_thermal_fade = self.powertrain.clutch_thermal_fade;
         self.state.gearbox_health = self.state.damage.gearbox_health;
-        self.state.water_intake_load = self.powertrain.water_intake_load;
-        self.state.hydrolocked = self.state.damage.hydrolocked;
+        self.state.water_intake_load = 0.0;
+        self.state.hydrolocked = false;
         self.state.starter_active = self.powertrain.starter_active;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
         self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
@@ -5662,6 +5652,7 @@ mod snapshot_tests {
         let p0 = s_ok.solve_with_hub_wobble(0.05, 0.0, 0.5, 0.0);
         let p90 = s_ok.solve_with_hub_wobble(0.05, 0.0, 0.5, std::f32::consts::FRAC_PI_2);
         let p180 = s_ok.solve_with_hub_wobble(0.05, 0.0, 0.5, std::f32::consts::PI);
+        let p270 = s_ok.solve_with_hub_wobble(0.05, 0.0, 0.5, 3.0 * std::f32::consts::FRAC_PI_2);
         assert!(
             (p0.spin_axis_vf - p180.spin_axis_vf).length() > 0.05
                 && (p0.spin_axis_vf - p90.spin_axis_vf).length() > 0.05
@@ -5669,6 +5660,15 @@ mod snapshot_tests {
             "A2-O2-5: hub_damage=0.5 must wobble spin_axis_vf & hub_vf cyclically with spin_angle (d_axis={:.4}, d_hub={:.5})",
             (p0.spin_axis_vf - p180.spin_axis_vf).length(),
             (p0.hub_vf - p180.hub_vf).length()
+        );
+        // Verify exact `RBR!0x0053aa70` `fchs` sign (`-amp * sin(spin)`): on LF (`sf_y = +Y`),
+        // `spin = pi/2` pushes `spin_axis_vf.y` strictly more negative than `spin = 3*pi/2`.
+        assert!(
+            p90.spin_axis_vf.y < p0.spin_axis_vf.y - 0.04 && p270.spin_axis_vf.y > p0.spin_axis_vf.y + 0.04,
+            "A2-O2-5: fchs (-amp*sin(spin)) sign must hold at pi/2 vs 3*pi/2 ({:.4} vs {:.4} vs {:.4})",
+            p90.spin_axis_vf.y,
+            p0.spin_axis_vf.y,
+            p270.spin_axis_vf.y
         );
         strut_cfg.wheels[0].strut = s_ok;
         let mut sim_rod = VehicleSim::new(
@@ -5678,6 +5678,12 @@ mod snapshot_tests {
             Vec3::ZERO,
             Vec3::NEG_Y,
         );
+        // Cross-axis (`834f2d2`): `VehicleState::has_turbo` and `intake_pressure_pa` are populated on init & step.
+        assert_eq!(sim_rod.state.has_turbo, sim_rod.config.engine.is_turbo);
+        assert!(
+            sim_rod.state.intake_pressure_pa > 50_000.0 && sim_rod.state.intake_pressure_pa.is_finite(),
+            "intake_pressure_pa must be initialized to finite atmospheric/manifold Pa"
+        );
         sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
         let steer_before = sim_rod.state.wheels[0].steer_angle;
         sim_rod.state.damage.steering_rod_damage[0] = 1.0;
@@ -5686,6 +5692,29 @@ mod snapshot_tests {
         assert!(
             (steer_after - steer_before).abs() > 0.02,
             "A2-O2-2: steering_rod_damage=1.0 must shorten steer_rod_len and shift steer_angle ({steer_before:.4} -> {steer_after:.4})"
+        );
+        // Verify `VehicleSim::step_fixed` actually invokes `solve_with_hub_wobble` when `hub_damage != 0.0`.
+        sim_rod.state.damage.steering_rod_damage[0] = 0.0;
+        sim_rod.state.damage.hub_damage[0] = 0.5;
+        sim_rod.state.wheels[0].spin_angle = 0.0;
+        sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        let steer_w0 = sim_rod.state.wheels[0].steer_angle;
+        let camber_w0 = sim_rod.state.wheels[0].camber_angle;
+        sim_rod.state.wheels[0].spin_angle = std::f32::consts::FRAC_PI_2;
+        sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        let steer_w90 = sim_rod.state.wheels[0].steer_angle;
+        sim_rod.state.wheels[0].spin_angle = std::f32::consts::PI;
+        sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        let camber_w180 = sim_rod.state.wheels[0].camber_angle;
+        sim_rod.state.wheels[0].spin_angle = 3.0 * std::f32::consts::FRAC_PI_2;
+        sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        let steer_w270 = sim_rod.state.wheels[0].steer_angle;
+        assert!(
+            (steer_w90 - steer_w270).abs() > 0.06 && (camber_w180 - camber_w0).abs() > 0.05,
+            "A2-O2-5: VehicleSim::step_fixed must oscillate steer/camber with spin_angle under hub_damage (w0={steer_w0:.4}, w90={steer_w90:.4}, w270={steer_w270:.4}, c0={camber_w0:.4}, c180={camber_w180:.4}, p0={:.4}, p90={:.4}, travel={:.4})",
+            p0.steer_angle_rad,
+            p90.steer_angle_rad,
+            sim_rod.strut_travel[0]
         );
 
         // 3. Top-mount vertical overload (`RBR!0x0053e958 -> 0x0053ab90`):

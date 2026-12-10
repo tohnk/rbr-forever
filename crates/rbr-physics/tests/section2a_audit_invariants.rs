@@ -257,7 +257,17 @@ fn t1_near_zero_grounded_load_preserves_spin_bleed_and_cooling() {
         st.carcass_deflect_tors = -0.10;
         st.static_sliding = true;
         st.inflict_puncture(false, inp.pressure_pa);
-        let bleed_before = st.pressure_loss_pa;
+        // A2-R2-3: even if a legacy snapshot directly sets `SlowPuncture` / `pressure_loss_pa`,
+        // `live_pressure_pa` must ignore puncture deflation and `step_tyre_forces` at `fz <= 1.0`
+        // must clear it back to `Intact` with zero air bleed.
+        st.puncture_state = TyrePunctureState::SlowPuncture {
+            leak_rate_pa_s: 50_000.0,
+        };
+        st.pressure_loss_pa = 20_000.0;
+        assert!(
+            (st.live_pressure_pa(inp.pressure_pa) - inp.pressure_pa).abs() < 1.0,
+            "A2-R2-3: live_pressure_pa must ignore non-retail puncture pressure_loss_pa"
+        );
         let temp_before = st.surface_temp_k;
         let out = step_tyre_forces(&TyreStepInput { normal_load_n: fz, ..inp }, &mut st);
         assert_eq!(out.force_long, 0.0);
@@ -270,8 +280,8 @@ fn t1_near_zero_grounded_load_preserves_spin_bleed_and_cooling() {
         assert_eq!(st.carcass_deflect_lat, 0.0);
         assert_eq!(st.carcass_deflect_tors, 0.0);
         assert!(!st.static_sliding);
-        assert_eq!(st.pressure_loss_pa, 0.0, "A2-O2-8: AuthenticNgp75 has no tyre puncture air leak");
-        let _ = bleed_before;
+        assert_eq!(st.puncture_state, TyrePunctureState::Intact, "A2-R2-3: fz<=1 must clear SlowPuncture");
+        assert_eq!(st.pressure_loss_pa, 0.0, "A2-O2-8/A2-R2-3: AuthenticNgp75 has no tyre puncture air leak");
         assert!(st.surface_temp_k < temp_before, "Fz={fz} must still run convective cooling");
     }
 }

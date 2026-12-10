@@ -1813,7 +1813,6 @@ fn vehicle_damage_severity_max(damage: &rbr_physics::VehicleDamageState) -> u8 {
         || damage.panel_state.iter().any(|&s| s >= 2)
         || damage.aero_front_damage >= 2
         || damage.aero_rear_damage >= 2
-        || damage.hydrolocked
         || !damage.is_engine_alive()
     {
         return 5;

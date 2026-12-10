@@ -2648,7 +2648,6 @@ impl AudioEngine {
                 replay_track_idx: self.active_replay_track_idx,
                 starter_active: vehicle.starter_active,
                 engine_running: !vehicle.stalled
-                    && !vehicle.hydrolocked
                     && sanitize_f32(vehicle.engine_rpm, 0.0) >= self.engine_min_rpm,
                 source_pan: sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0),
                 // Retail `RBR!0x004ac220` (`CSigHingedBody` open/flapping `state == 1`) +
@@ -6392,5 +6391,57 @@ OutsideVolume = 0.0
             ((peak_half / peak_full) - 0.5).abs() < 0.05,
             "RANGED impact at Volume=0.5 must scale amplitude by 0.5x (full={peak_full:.4}, half={peak_half:.4})"
         );
+    }
+
+    #[test]
+    fn outer_r2_a3_audio_engine_fmod_boost_live_and_replay() {
+        let mut eng = AudioEngine::new(Path::new("/nonexistent"), "test", true);
+        // 1. Live `update_vehicle_spatial`: turbo idle (101_300 Pa -> ~0.3333), turbo peak (303_900 Pa -> 1.0), NA -> 0.0.
+        let mut st = VehicleState {
+            has_turbo: true,
+            intake_pressure_pa: 101_300.0,
+            engine_rpm: 1500.0,
+            ..Default::default()
+        };
+        let inp = CarInputs::default();
+        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], true, 0.0, 0.0, 0.0, [0.0; 4]);
+        let p_idle = eng.shared_params.load_with_gen().0;
+        assert!(
+            p_idle.has_fmod_boost && (p_idle.fmod_boost_norm - (1.0 / 3.0)).abs() < 1e-4,
+            "A3-O2-2: turbo idle must publish fmod_boost_norm ≈ 0.3333, got {} (has={})",
+            p_idle.fmod_boost_norm,
+            p_idle.has_fmod_boost
+        );
+        st.intake_pressure_pa = 303_900.0;
+        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], true, 0.0, 0.0, 0.0, [0.0; 4]);
+        let p_full = eng.shared_params.load_with_gen().0;
+        assert!((p_full.fmod_boost_norm - 1.0).abs() < 1e-4);
+        st.has_turbo = false;
+        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], true, 0.0, 0.0, 0.0, [0.0; 4]);
+        let p_na = eng.shared_params.load_with_gen().0;
+        assert!(p_na.has_fmod_boost && p_na.fmod_boost_norm.abs() < 1e-6, "NA car must publish 0.0 fmod_boost_norm");
+
+        // 2. Replay `update_replay_frame`: turbo idle -> ~0.3333, NA -> 0.0.
+        let rf_turbo = ReplayAudioFrame {
+            engine_rpm: 1500.0,
+            has_turbo: true,
+            ..Default::default()
+        };
+        eng.update_replay_frame(&rf_turbo);
+        let rp_turbo = eng.shared_params.load_with_gen().0;
+        assert!(
+            rp_turbo.has_fmod_boost && (rp_turbo.fmod_boost_norm - (1.0 / 3.0)).abs() < 1e-4,
+            "A3-O2-2: replay turbo idle must publish ~0.3333, got {}",
+            rp_turbo.fmod_boost_norm
+        );
+        let rf_na = ReplayAudioFrame {
+            engine_rpm: 6500.0,
+            throttle: 1.0,
+            has_turbo: false,
+            ..Default::default()
+        };
+        eng.update_replay_frame(&rf_na);
+        let rp_na = eng.shared_params.load_with_gen().0;
+        assert!(rp_na.has_fmod_boost && rp_na.fmod_boost_norm.abs() < 1e-6);
     }
 }

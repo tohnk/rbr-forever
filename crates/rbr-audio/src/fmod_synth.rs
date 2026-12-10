@@ -2199,6 +2199,30 @@ impl EventParamSlewer {
         }
         p
     }
+
+    /// Applies already-initialized slewed values onto `p` (without advancing time), or
+    /// initializes cold slots from `p` so standalone triggers without prior ticks use `p`.
+    #[inline]
+    fn apply_current_or_init(&mut self, mut p: FmodEvalParams) -> FmodEvalParams {
+        for s in &mut self.slots {
+            if !s.initialized {
+                s.current = sanitize_f32(s.slot.get(&p), 0.0);
+                s.initialized = true;
+            }
+            s.slot.set(&mut p, s.current);
+        }
+        p
+    }
+
+    /// Writes currently tracked slewed slot values onto `p` (zero RT allocs).
+    #[inline]
+    fn apply_current_slots(&self, p: &mut FmodEvalParams) {
+        for s in &self.slots {
+            if s.initialized {
+                s.slot.set(p, s.current);
+            }
+        }
+    }
 }
 
 /// Evaluable continuous FMOD Studio event (e.g. `event:/engine_int`, `event:/wheel`, `event:/ignition`).
@@ -4379,7 +4403,8 @@ impl FmodDiscreteRuntime {
         self.master_pre_dsp.reset();
         self.master_post_dsp.reset();
         self.modulators.reset();
-        self.param_slewer.reset();
+        // `A3-R2-3`: do NOT reset `self.param_slewer` on tail drain; `NgpFmodDaemon.exe` keeps
+        // discrete event instances started across pops so parameter slew state persists.
         self.track_acc.fill([0.0; 2]);
         self.return_acc.fill([0.0; 2]);
     }
@@ -4428,10 +4453,13 @@ impl FmodDiscreteRuntime {
     }
 
     pub fn update_listener_bus_gains_with_dt(&mut self, live: &FmodEvalParams, dt: f32) {
+        // `A3-R2-3`: always advance `param_slewer` even while idle (matching `NgpFmodDaemon.exe`
+        // `0x14000b3d6`/`0x14000b143` keeping discrete event instances running and feeding
+        // `setParameterByName("throttle", ...)` continuously before, at, and after each pop).
+        let slewed_live = self.param_slewer.slew(*live, dt);
         if !self.is_active() {
             return;
         }
-        let slewed_live = self.param_slewer.slew(*live, dt);
         let live = &slewed_live;
         let mut newest_promoted: Option<(u64, FmodEvalParams)> = None;
         let mut newest_audible: Option<(u64, FmodEvalParams)> = None;
@@ -4443,6 +4471,7 @@ impl FmodDiscreteRuntime {
             vp.cone_angle_deg = live.cone_angle_deg;
             vp.car_speed_kmh = live.car_speed_kmh;
             vp.rpms = live.rpms;
+            self.param_slewer.apply_current_slots(&mut vp);
             v.gain = self.instruments[v.inst_idx].eval_gain(v.variant_idx, &vp, v.extra_gain);
             if v.gain > 1e-5 {
                 if v.trigger_gen == self.bus_owner_gen {
@@ -4493,6 +4522,7 @@ impl FmodDiscreteRuntime {
         p.cone_angle_deg = live.cone_angle_deg;
         p.car_speed_kmh = live.car_speed_kmh;
         p.rpms = live.rpms;
+        self.param_slewer.apply_current_slots(&mut p);
         for t in &mut self.tracks {
             t.update_gains(&p);
         }
@@ -4539,6 +4569,10 @@ impl FmodDiscreteRuntime {
         if eg <= 1e-6 {
             return false;
         }
+        // `A3-R2-3`: evaluate discrete trigger range gates, modulators, gains, and bus faders
+        // using current slewed parameters (initializing cold slots from `p` on first standalone use).
+        let p_eff = self.param_slewer.apply_current_or_init(*p);
+        let p = &p_eff;
         let draw = sanitize_f32(random_draw_01, 0.0).clamp(0.0, 0.999999);
         let had_audible_or_tail = self.any_tail_remaining > 0
             || self
@@ -6082,6 +6116,23 @@ impl FmodBankSynth {
             };
             self.last_eval = eval;
 
+            // `A3-R2-3`: advance discrete runtime slewers & listener/bus gains BEFORE
+            // `step_shift_recurrence` -> `trigger_gear_shift` so shift triggers see the
+            // current block's slewed continuous parameters (`throttle`, etc.).
+            for drt in [
+                self.gear_int_rt.as_mut(),
+                self.gear_ext_rt.as_mut(),
+                self.backfire_int_rt.as_mut(),
+                self.backfire_ext_rt.as_mut(),
+                self.blowoff_int_rt.as_mut(),
+                self.blowoff_ext_rt.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                drt.update_listener_bus_gains_with_dt(&eval, block_dt);
+            }
+
             if let Some((old_g, new_g)) = self.step_shift_recurrence(params.gear_idx, block_dt) {
                 self.pending_accepted_shift = Some((old_g, new_g));
                 eval.gear = (self.last_gear_idx - 1) as f32;
@@ -6119,19 +6170,6 @@ impl FmodBankSynth {
                     weval.wheel_speed_kmh = wheel_speeds[wi];
                     ev.update_targets_with_dt(weval, block_dt);
                 }
-            }
-            for drt in [
-                self.gear_int_rt.as_mut(),
-                self.gear_ext_rt.as_mut(),
-                self.backfire_int_rt.as_mut(),
-                self.backfire_ext_rt.as_mut(),
-                self.blowoff_int_rt.as_mut(),
-                self.blowoff_ext_rt.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                drt.update_listener_bus_gains_with_dt(&eval, block_dt);
             }
         }
         self.control_countdown -= 1;
@@ -7644,6 +7682,78 @@ mod unsorted_lookup_tests {
             (sym.param_slewer.slots[0].current - 0.9).abs() < 1e-4,
             "A3-O2-3: symmetric seek_down=2.0/s must slew to 0.9 after 0.05 s (got {})",
             sym.param_slewer.slots[0].current
+        );
+
+        // 4. `A3-R2-3`: `FmodDiscreteRuntime` continuously tracks slewed `"throttle"` while idle,
+        //    evaluates `trigger()` range_gates & GBUS curves with slewed throttle, updates active
+        //    GBUS gain as throttle slews mid-playback, and preserves slew state across `reset_dsp_only`.
+        let gbus_guid = FmodGuid([14; 16]);
+        let gbus_duck = FmodBoundCurve {
+            param_name: "throttle".into(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 0.75, y: -40.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: -40.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let mut disc_inst = mk_inst(Vec::new());
+        disc_inst.output_bus = gbus_guid;
+        disc_inst.range_gates = vec![("throttle".into(), 0.0, 0.86)];
+        let disc_graph = FmodEventGraph {
+            guid: FmodGuid([15; 16]),
+            path: "event:/backfire_ext".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![disc_inst],
+            bus_effects: Vec::new(),
+            track_buses: vec![rbr_formats::fmod_studio::FmodBusNode {
+                guid: gbus_guid,
+                pre_ops: Vec::new(),
+                pre_effects: Vec::new(),
+                pre_sends: Vec::new(),
+                volume_db: 0.0,
+                volume_db_curves: vec![gbus_duck],
+                post_ops: Vec::new(),
+                post_effects: Vec::new(),
+                post_sends: Vec::new(),
+            }],
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: vec![("throttle".into(), 2.5, 2.5)],
+        };
+        let mut drt = FmodDiscreteRuntime::from_graph(&disc_graph, &pool, 48_000.0).unwrap();
+        // Idle tracking at full throttle (`1.0`), then sudden lift-off (`0.0`) for `0.02 s` ->
+        // slewed throttle is `0.95` (> 0.86 gate), so `trigger()` must remain gated!
+        drt.update_listener_bus_gains_with_dt(&p1, 0.01);
+        drt.update_listener_bus_gains_with_dt(&p0, 0.02);
+        assert!(
+            !drt.trigger(&p0, 0.0, 1.0),
+            "A3-R2-3: idle slewer must hold throttle=0.95 > 0.86 and gate trigger on immediate lift-off"
+        );
+        // Slew another `0.06 s` (0.95 -> 0.80 <= 0.86, still > 0.75 where GBUS ducks by -40 dB = 0.01):
+        drt.update_listener_bus_gains_with_dt(&p0, 0.06);
+        assert!(
+            drt.trigger(&p0, 0.0, 1.0),
+            "A3-R2-3: once slewed throttle crosses 0.80 <= 0.86, trigger must fire"
+        );
+        let (l_ducked, _) = drt.next_stereo_sample(48_000.0, 1.0);
+        // Advance `0.40 s` at throttle=0.0 so slewed throttle reaches 0.0 -> GBUS opens to 0 dB!
+        drt.update_listener_bus_gains_with_dt(&p0, 0.40);
+        let (l_open, _) = drt.next_stereo_sample(48_000.0, 1.0);
+        assert!(
+            l_ducked.abs() < 0.02 && l_open.abs() > 0.25,
+            "A3-R2-3: active GBUS must start ducked at slewed throttle=0.80 ({l_ducked:.4}) and open as throttle slews to 0.0 ({l_open:.4})"
+        );
+        // Tail drain (`reset_dsp_only`) must preserve slewed throttle continuity (0.0 -> 0.25 after 0.1 s at throttle=1.0).
+        drt.reset_dsp_only();
+        drt.update_listener_bus_gains_with_dt(&p1, 0.10);
+        assert!(
+            (drt.param_slewer.slots[0].current - 0.25).abs() < 1e-4,
+            "A3-R2-3: reset_dsp_only must not wipe param_slewer continuity (got {})",
+            drt.param_slewer.slots[0].current
         );
     }
 }

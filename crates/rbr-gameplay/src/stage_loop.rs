@@ -1729,11 +1729,10 @@ impl StageSession {
                             .take(2)
                             .any(|w| w.brake_cof_live.is_finite() && w.brake_cof_live <= 0.12));
                 maybe_emit_damage(DamageSpeechKind::LostBrakes, brakes_lost);
-                // Severe engine failure / hydrolock (`problem_engine.ogg`).
+                // Severe engine failure (`problem_engine.ogg`).
                 let eng_problem = !vehicle.damage.is_engine_alive()
                     || (vehicle.damage.engine_health.is_finite()
-                        && vehicle.damage.engine_health <= 0.30)
-                    || vehicle.hydrolocked;
+                        && vehicle.damage.engine_health <= 0.30);
                 maybe_emit_damage(DamageSpeechKind::ProblemEngine, eng_problem);
                 // Front lateral steering/tie-rod top-mount damage (`steering_broke.ogg`).
                 let steer_broken = vehicle.damage.top_mount_damage_side[..2]
@@ -1869,7 +1868,6 @@ impl StageSession {
                         self.stopped_prev_dist_m = dist;
                     }
                     let drivable = vehicle.is_mechanically_drivable
-                        && !vehicle.hydrolocked
                         && vehicle.damage.is_engine_alive();
                     if sampled_this_tick
                         && self.stopped_ticks > 0
@@ -2445,8 +2443,11 @@ mod tests {
         //    when non-drivable, NOT 5.0 s while moving!) + deep-water stuck timer (`0x004e9b47`).
         let mut s_coast = make_sess();
         let mut dead_coasting = VehicleState {
-            hydrolocked: true,
             is_mechanically_drivable: false,
+            damage: rbr_physics::VehicleDamageState {
+                engine_alive: false,
+                ..rbr_physics::VehicleDamageState::default()
+            },
             ..VehicleState::default()
         };
         // Coast forward at 15 m/s for 10.0 s with dead engine -> MUST NOT auto-retire while moving!

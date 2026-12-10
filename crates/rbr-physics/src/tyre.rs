@@ -127,9 +127,6 @@ impl TyreDynamicState {
         } else {
             ATMOSPHERIC_PRESSURE_PA
         };
-        if self.puncture_state == TyrePunctureState::Flat {
-            return ATMOSPHERIC_PRESSURE_PA;
-        }
         let ref_t = if self.init_gas_temp_k.is_finite() {
             self.init_gas_temp_k.clamp(250.0, 420.0)
         } else {
@@ -140,13 +137,10 @@ impl TyreDynamicState {
         } else {
             ref_t
         };
-        let loss = if self.pressure_loss_pa.is_finite() {
-            self.pressure_loss_pa.max(0.0)
-        } else {
-            0.0
-        };
+        // Retail RBR 1.02 + NGP 7.5 (`A2-O2-8`, `A2-R2-3`): pure ideal-gas thermal pressure with
+        // no puncture air-leak deflation or blowout collapse to atmospheric pressure.
         let hot = nominal * (gas_t / ref_t).clamp(0.75, 1.45);
-        (hot - loss).max(ATMOSPHERIC_PRESSURE_PA)
+        hot.max(ATMOSPHERIC_PRESSURE_PA)
     }
 
     /// Normalized gauge inflation ratio in `[0.0, 1.0]` (`0.0` = completely flat on rim, `1.0` = full pressure).
@@ -396,17 +390,13 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     state.current_sector = active_sec as u32;
 
     // Near-zero grounded normal load (`<= 1.0 N`): clear contact forces & carcass deflections,
-    // while continuing free wheel-spin inertia, slow-puncture bleed, and convective cooling just
-    // like an airborne wheel (`vehicle.rs` airborne path).
+    // while continuing free wheel-spin inertia and convective cooling just like an airborne wheel.
     let fz_in = input.normal_load_n;
     if fz_in <= 1.0 {
         state.reset_contact();
-        if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } = state.puncture_state {
-            state.pressure_loss_pa += leak_rate_pa_s * dt;
-            if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 1_500.0 {
-                state.puncture_state = TyrePunctureState::Flat;
-            }
-        }
+        // Retail RBR 1.02 + NGP 7.5 (`A2-O2-8`, `A2-R2-3`): no tyre puncture / air-leak deflation.
+        state.puncture_state = TyrePunctureState::Intact;
+        state.pressure_loss_pa = 0.0;
         let i_w = input.spin_inertia.max(0.4);
         let w_unbraked = input.wheel_omega + (input.drive_torque_nm / i_w) * dt;
         let brake_delta = (input.brake_torque_max_nm.max(0.0) / i_w) * dt;

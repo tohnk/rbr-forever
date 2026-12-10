@@ -1954,19 +1954,102 @@ mod tests {
                 bareyo.notes.iter().any(|n| n.note_id == 0x0ff3),
                 "A1-O2-1: Bareyo pacenotes.ini spoken INTO (0x0ff3) triggers must be preserved"
             );
-            // A1-O2-1: all 10 spoken system IDs pass through catalog + INI round-trip, while metadata IDs are filtered.
-            let cat = PaceNoteCatalog::load_with_options(&root, None, Some("Extended"));
-            for id in [0x0fed, 0x0ff2, 0x0ff3, 0x0ff4, 0x0ff8, 0x0ff9, 0x0ffa, 0x0ffb, 0x0ffc, 0x0ffd] {
-                assert!(
-                    !is_non_callout_metadata_id(id) && cat.get(id).is_some(),
-                    "A1-O2-1: spoken system ID 0x{id:04x} must be registered in PaceNoteCatalog"
-                );
+            // A1-O2-1 / TOS-1: load a real shipped style (`"Numeric"`) so `parse_package_ini` +
+            // `legacy_standard_name_to_id` populate `link_hint` for all 10 spoken system IDs, and
+            // verify INI round-trip + `BtbStage::load_metadata` + `DlsFile` retention.
+            let cat = PaceNoteCatalog::load_with_options(&root, None, Some("Numeric"));
+            let spoken_ids = [
+                0x0fed, 0x0ff2, 0x0ff3, 0x0ff4, 0x0ff8, 0x0ff9, 0x0ffa, 0x0ffb, 0x0ffc, 0x0ffd,
+            ];
+            for id in spoken_ids {
+                let def = cat.get(id).unwrap_or_else(|| {
+                    panic!("A1-O2-1: spoken system ID 0x{id:04x} must be registered in PaceNoteCatalog")
+                });
+                assert!(!is_non_callout_metadata_id(id));
+                if id == 0x0fed {
+                    assert_eq!(
+                        def.link_hint,
+                        PaceNoteLinkHint::Into,
+                        "TOS-1: CAUTION_WATER (0x0fed) must inherit link=INTO from cautions/Extended.ini"
+                    );
+                } else {
+                    assert_eq!(
+                        def.link_hint,
+                        PaceNoteLinkHint::Suppress,
+                        "TOS-1: link/modifier system ID 0x{id:04x} must use Suppress link_hint"
+                    );
+                }
             }
             for meta_id in [0x0fea, 0x0feb, 0x0fec, 0x0fee, 0x0fef, 0x0ff0, 0x0ff1, 0x0ff5, 0x0ff6, 0x0ff7, 0x0ffe, 0x0fff] {
                 assert!(
                     is_non_callout_metadata_id(meta_id),
                     "A1-O2-1: metadata ID 0x{meta_id:04x} must remain excluded from callouts"
                 );
+            }
+            // Round-trip all 10 spoken IDs + a metadata ID through `to_btb_ini_string` & `parse_ini_str`.
+            let mut rt_notes: Vec<DlsCalloutNote> = spoken_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| DlsCalloutNote {
+                    note_id: id,
+                    flags: 0,
+                    distance_m: 100.0 + i as f32 * 10.0,
+                })
+                .collect();
+            rt_notes.push(DlsCalloutNote {
+                note_id: 0x0fec,
+                flags: 0,
+                distance_m: 250.0,
+            });
+            let rt_ov = StagePaceNoteOverrides {
+                stage_spec: "Maps/track-32_M".to_string(),
+                style: Some("Numeric".to_string()),
+                notes: rt_notes.clone(),
+                control_notes: Vec::new(),
+            };
+            let ov_rt = StagePaceNoteOverrides::parse_ini_str(
+                &rt_ov.to_btb_ini_string(&cat),
+                "Maps/track-32_M",
+            )
+            .expect("round-trip spoken system IDs");
+            assert_eq!(
+                ov_rt.notes.iter().map(|n| n.note_id).collect::<Vec<_>>(),
+                spoken_ids,
+                "TOS-1: INI round-trip must retain all 10 spoken system IDs and drop 0x0fec metadata"
+            );
+            // Verify `BtbStage::load_metadata` on shipped `Bareyo` retains `0x0ff3` (`INTO`).
+            let bareyo_dir = root.join("RX_CONTENT/Tracks/Bareyo");
+            if bareyo_dir.is_dir() {
+                let btb_meta = crate::btb::BtbStage::load_metadata(&bareyo_dir).expect("Bareyo meta");
+                assert!(
+                    btb_meta.callout_notes.iter().any(|n| n.note_id == 0x0ff3),
+                    "TOS-1: BtbStage::load_metadata must retain Bareyo 0x0ff3 INTO notes"
+                );
+            }
+            // Verify `DlsFile::patch_pacenote_triggers`, `callout_notes`, and `callout_notes_for_runtime`
+            // retain all 10 spoken IDs and exclude `0x0fec` metadata.
+            let t32_dls_path = root.join("Maps/track-32_M.dls");
+            if t32_dls_path.is_file() {
+                let orig_bytes = fs::read(&t32_dls_path).unwrap();
+                let patched_bytes = crate::dls::DlsFile::patch_pacenote_triggers(
+                    &orig_bytes,
+                    &rt_notes,
+                    |_| None,
+                )
+                .expect("patch spoken system IDs into DLS");
+                let patched = crate::dls::DlsFile::parse(&patched_bytes).unwrap();
+                let callout_ids: Vec<u32> = patched.callout_notes().iter().map(|n| n.note_id).collect();
+                let runtime_ids: Vec<u32> = patched
+                    .callout_notes_for_runtime()
+                    .iter()
+                    .filter(|n| n.note_id != 13)
+                    .map(|n| n.note_id)
+                    .collect();
+                for id in spoken_ids {
+                    assert!(callout_ids.contains(&id), "TOS-1: DLS callout_notes missing 0x{id:04x}");
+                    assert!(runtime_ids.contains(&id), "TOS-1: DLS callout_notes_for_runtime missing 0x{id:04x}");
+                }
+                assert!(!callout_ids.contains(&0x0fec), "TOS-1: DLS callout_notes must exclude 0x0fec");
             }
         }
 

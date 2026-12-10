@@ -2179,13 +2179,15 @@ fn is_identity_2x2(m: &[[f32; 2]; 2]) -> bool {
         && m[1][0].abs() < 1e-4
 }
 
-/// Exact `fmod.dll!0x1800f6300..0x1800f63c8` distance rolloff (`modes 0..=4`) and
-/// `fmod.dll!0x1800e89c0..0x1800e8a89` stereo extent spread (`0=Auto`, `1=User`, `2=Off`) +
-/// `3D Pan Blend` (`A3-O2-1`). Returns `(gain_atten, stereo_width)` in `[0.0, 1.0]`.
+/// Exact `fmod.dll!0x1800f6300..0x1800f63c8` distance rolloff (`modes 0..=4`),
+/// `fmod.dll!0x1800e8918..0x1800e8941` + `0x1800eb00d..0x1800eb37e` 2D/3D `pan_blend` mix, and
+/// `fmod.dll!0x1800e89c0..0x1800e8a89` / `0x1800e9210` stereo extent spread (`360 / (1 + 4 d^2/r^2)`
+/// for `d < 5r`; `A3-O2-1`, `A3-R2-1`, `A3-R2-2`).
+/// Returns `(gain_2d, gain_3d, width_3d)` in `[0.0, 1.0]`.
 #[inline]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fmod_pan_rolloff_and_width(
+pub(crate) fn fmod_pan_gains_and_width(
     rolloff: i32,
     min_distance: f32,
     max_distance: f32,
@@ -2194,16 +2196,13 @@ pub(crate) fn fmod_pan_rolloff_and_width(
     min_extent: f32,
     pan_blend: f32,
     distance_m: f32,
-) -> (f32, f32) {
+) -> (f32, f32, f32) {
     let blend = sanitize_f32(pan_blend, 1.0).clamp(0.0, 1.0);
-    if blend <= 1e-4 {
-        return (1.0, 1.0);
-    }
     let d = sanitize_f32(distance_m, 0.0).max(0.0);
     let max_d = sanitize_f32(max_distance, 20.0).max(0.0);
     let min_d = sanitize_f32(min_distance, 1.0).max(0.0).min(max_d);
 
-    let gain = if d <= min_d {
+    let rolloff_gain = if d <= min_d {
         1.0
     } else {
         match rolloff {
@@ -2240,12 +2239,14 @@ pub(crate) fn fmod_pan_rolloff_and_width(
         }
     };
 
+    // Exact `fmod.dll!0x1800e89c0..0x1800e8a89` & `0x1800e9210..0x1800e925b` constants:
+    // truncation radius `5.0 * r` (`0x180149758`) and falloff coefficient `4.0` (`0x18016add0`).
     let extent_deg = match extent_mode {
         // 0 = Auto (`r = 2 * min_dist`)
         0 => {
             let r = 2.0 * min_d;
-            if r > 0.0 && d < 2.0 * r {
-                360.0 / (1.0 + 3.0 * (d * d) / (r * r))
+            if r > 0.0 && d < 5.0 * r {
+                360.0 / (1.0 + 4.0 * (d * d) / (r * r))
             } else {
                 0.0
             }
@@ -2253,8 +2254,8 @@ pub(crate) fn fmod_pan_rolloff_and_width(
         // 1 = User (`sound_size`, clamped `>= min_extent`)
         1 => {
             let r = sanitize_f32(sound_size, 0.0).max(0.0);
-            let raw = if r > 0.0 && d < 2.0 * r {
-                360.0 / (1.0 + 3.0 * (d * d) / (r * r))
+            let raw = if r > 0.0 && d < 5.0 * r {
+                360.0 / (1.0 + 4.0 * (d * d) / (r * r))
             } else {
                 0.0
             };
@@ -2263,8 +2264,10 @@ pub(crate) fn fmod_pan_rolloff_and_width(
         // 2 = Off (point source)
         _ => 0.0,
     };
-    let width = 1.0 - blend * (1.0 - (extent_deg / 360.0).clamp(0.0, 1.0));
-    (gain, width.clamp(0.0, 1.0))
+    let gain_2d = 1.0 - blend;
+    let gain_3d = blend * rolloff_gain;
+    let width_3d = (extent_deg / 360.0).clamp(0.0, 1.0);
+    (gain_2d, gain_3d, width_3d)
 }
 
 #[derive(Debug, Clone)]
@@ -2285,8 +2288,9 @@ enum StereoDspSegment {
         sound_size: f32,
         min_extent: f32,
         pan_blend: f32,
-        gain: f32,
-        width: f32,
+        gain_2d: f32,
+        gain_3d: f32,
+        width_3d: f32,
     },
 }
 
@@ -2432,7 +2436,8 @@ impl StereoBusDspChain {
                     min_extent,
                     pan_blend,
                 } => {
-                    if *pan_blend > 1e-4 {
+                    let b = sanitize_f32(*pan_blend, 1.0).clamp(0.0, 1.0);
+                    if b > 0.0 {
                         self.flush_pending_dual_mono(&mut pending, sr);
                         self.segments.push(StereoDspSegment::Pan {
                             rolloff: *rolloff,
@@ -2441,9 +2446,10 @@ impl StereoBusDspChain {
                             extent_mode: *extent_mode,
                             sound_size: *sound_size,
                             min_extent: *min_extent,
-                            pan_blend: *pan_blend,
-                            gain: 1.0,
-                            width: 1.0,
+                            pan_blend: b,
+                            gain_2d: 1.0 - b,
+                            gain_3d: b,
+                            width_3d: 1.0,
                         });
                     }
                     idx += 1;
@@ -2466,9 +2472,17 @@ impl StereoBusDspChain {
                 }
                 StereoDspSegment::Convolution(conv) => conv.reset(),
                 StereoDspSegment::ChannelMix { .. } => {}
-                StereoDspSegment::Pan { gain, width, .. } => {
-                    *gain = 1.0;
-                    *width = 1.0;
+                StereoDspSegment::Pan {
+                    pan_blend,
+                    gain_2d,
+                    gain_3d,
+                    width_3d,
+                    ..
+                } => {
+                    let b = sanitize_f32(*pan_blend, 1.0).clamp(0.0, 1.0);
+                    *gain_2d = 1.0 - b;
+                    *gain_3d = b;
+                    *width_3d = 1.0;
                 }
             }
         }
@@ -2491,11 +2505,12 @@ impl StereoBusDspChain {
                     sound_size,
                     min_extent,
                     pan_blend,
-                    gain,
-                    width,
+                    gain_2d,
+                    gain_3d,
+                    width_3d,
                 } => {
                     let dist = eval_param("distance");
-                    let (g, w) = fmod_pan_rolloff_and_width(
+                    let (g2d, g3d, w3d) = fmod_pan_gains_and_width(
                         *rolloff,
                         *min_distance,
                         *max_distance,
@@ -2505,8 +2520,9 @@ impl StereoBusDspChain {
                         *pan_blend,
                         dist,
                     );
-                    *gain = g;
-                    *width = w;
+                    *gain_2d = g2d;
+                    *gain_3d = g3d;
+                    *width_3d = w3d;
                 }
             }
         }
@@ -2607,11 +2623,16 @@ impl StereoBusDspChain {
                     xl = if nl.is_finite() { nl } else { 0.0 };
                     xr = if nr.is_finite() { nr } else { 0.0 };
                 }
-                StereoDspSegment::Pan { gain, width, .. } => {
+                StereoDspSegment::Pan {
+                    gain_2d,
+                    gain_3d,
+                    width_3d,
+                    ..
+                } => {
                     let mid = 0.5 * (xl + xr);
-                    let side = 0.5 * (xl - xr) * *width;
-                    let nl = (mid + side) * *gain;
-                    let nr = (mid - side) * *gain;
+                    let side = 0.5 * (xl - xr) * *width_3d;
+                    let nl = xl * *gain_2d + (mid + side) * *gain_3d;
+                    let nr = xr * *gain_2d + (mid - side) * *gain_3d;
                     xl = if nl.is_finite() { nl } else { 0.0 };
                     xr = if nr.is_finite() { nr } else { 0.0 };
                 }
@@ -3457,7 +3478,9 @@ mod tests {
             param_curves: Vec::new(),
         };
 
-        // 1. Linear rolloff (`rolloff=1`) attenuates monotonically from min..max even at `pan_blend=0.7`.
+        // 1. `A3-R2-1`: Linear rolloff (`rolloff=1`) at `pan_blend=0.7` blends 3D rolloff with
+        //    additive 2D direct stereo pass-through (`(1 - blend) + blend * rolloff_gain`) per
+        //    `fmod.dll!0x1800e8918..0x1800e8941` & `0x1800eb00d..0x1800eb37e`.
         let mut chain = StereoBusDspChain::from_effects_for_sr(&[make_pan(1, 0, 0.7)], 48_000.0);
         chain.update_params(|n| if n == "distance" { 1.0 } else { 0.0 });
         let (l_near, r_near) = chain.process_stereo(1.0, 1.0, 48_000.0);
@@ -3467,30 +3490,63 @@ mod tests {
         let (sl_mid, sr_mid) = chain.process_stereo(1.0, -1.0, 48_000.0);
         chain.update_params(|n| if n == "distance" { 25.0 } else { 0.0 });
         let (l_far, r_far) = chain.process_stereo(1.0, 1.0, 48_000.0);
+        let (sl_far, sr_far) = chain.process_stereo(1.0, -1.0, 48_000.0);
         assert!((l_near - 1.0).abs() < 1e-4 && (r_near - 1.0).abs() < 1e-4, "near mono must stay unity");
+        // At d=11 m (`rolloff=0.5`), `0.30 + 0.70 * 0.50 = 0.65`.
         assert!(
-            (l_mid - 0.5).abs() < 1e-3 && (r_mid - 0.5).abs() < 1e-3,
-            "mid distance (11 m of 2..20 m) must linearly attenuate mono to 0.5 (got l={l_mid}, r={r_mid})"
+            (l_mid - 0.65).abs() < 1e-3 && (r_mid - 0.65).abs() < 1e-3,
+            "A3-R2-1: mid distance (11 m, blend=0.7) must blend to 0.65 (got l={l_mid}, r={r_mid})"
+        );
+        // At d=25 m > max_distance (`rolloff=0.0`), 2D bed `(1 - 0.7) = 0.30` survives on BOTH mono and stereo side!
+        assert!(
+            (l_far - 0.30).abs() < 1e-4 && (r_far - 0.30).abs() < 1e-4,
+            "A3-R2-1: beyond max_distance, blend=0.7 must retain 0.30 2D mono bed (got {l_far}, {r_far})"
         );
         assert!(
-            sl_near > 0.4 && (sl_near + sr_near).abs() < 1e-4 && sl_mid.abs() < sl_near * 0.5 && (sl_mid + sr_mid).abs() < 1e-4,
-            "Auto extent must narrow stereo side separation as distance grows (near={sl_near}, mid={sl_mid})"
+            (sl_far - 0.30).abs() < 1e-4 && (sr_far + 0.30).abs() < 1e-4,
+            "A3-R2-1: beyond max_distance, blend=0.7 must retain 0.30 2D stereo side bed (got {sl_far}, {sr_far})"
         );
-        assert!(l_far.abs() < 1e-4 && r_far.abs() < 1e-4, "beyond max_distance linear rolloff must mute");
+        assert!(
+            sl_near > sl_mid && sl_mid > sl_far && (sl_near + sr_near).abs() < 1e-4 && (sl_mid + sr_mid).abs() < 1e-4,
+            "Auto extent must narrow stereo side separation monotonically toward 2D bed ({sl_near} -> {sl_mid} -> {sl_far})"
+        );
+
+        // Full 3D (`pan_blend = 1.0`) mutes completely past `max_distance`.
+        let mut chain_3d = StereoBusDspChain::from_effects_for_sr(&[make_pan(1, 2, 1.0)], 48_000.0);
+        chain_3d.update_params(|n| if n == "distance" { 25.0 } else { 0.0 });
+        let (l_mute, r_mute) = chain_3d.process_stereo(1.0, 1.0, 48_000.0);
+        assert!(l_mute.abs() < 1e-5 && r_mute.abs() < 1e-5, "pan_blend=1.0 past max_distance must mute");
+
+        // Continuity across `blend = 0.0 -> 1e-4 -> 2e-4` at `d > max_distance` (no 1e-4 jump!).
+        let (g2_0, g3_0, _) = fmod_pan_gains_and_width(1, 2.0, 20.0, 2, 0.0, 0.0, 0.0, 50.0);
+        let (g2_1, g3_1, _) = fmod_pan_gains_and_width(1, 2.0, 20.0, 2, 0.0, 0.0, 1e-4, 50.0);
+        let (g2_2, g3_2, _) = fmod_pan_gains_and_width(1, 2.0, 20.0, 2, 0.0, 0.0, 2e-4, 50.0);
+        assert!(((g2_0 + g3_0) - 1.0).abs() < 1e-6);
+        assert!(((g2_1 + g3_1) - 0.9999).abs() < 1e-6);
+        assert!(((g2_2 + g3_2) - 0.9998).abs() < 1e-6);
 
         // 2. InverseTapered (`rolloff=3`) approaches 0 at max_distance, Custom (`rolloff=4`) stays unity.
-        let (g_taper_mid, _) = fmod_pan_rolloff_and_width(3, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 10.0);
-        let (g_taper_max, _) = fmod_pan_rolloff_and_width(3, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 20.0);
-        let (g_custom, _) = fmod_pan_rolloff_and_width(4, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 100.0);
-        assert!(g_taper_mid > 0.05 && g_taper_mid < 0.5);
-        assert!(g_taper_max <= 1e-4, "InverseTapered must reach 0 at max_distance (got {g_taper_max})");
-        assert!((g_custom - 1.0).abs() < 1e-5, "Custom rolloff must not double-attenuate");
+        let (g2_tm, g3_tm, _) = fmod_pan_gains_and_width(3, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 10.0);
+        let (g2_tmax, g3_tmax, _) = fmod_pan_gains_and_width(3, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 20.0);
+        let (g2_cust, g3_cust, _) = fmod_pan_gains_and_width(4, 2.0, 20.0, 2, 0.0, 0.0, 1.0, 100.0);
+        assert!(g2_tm + g3_tm > 0.05 && g2_tm + g3_tm < 0.5);
+        assert!(g2_tmax + g3_tmax <= 1e-4, "InverseTapered must reach 0 at max_distance");
+        assert!((g2_cust + g3_cust - 1.0).abs() < 1e-5, "Custom rolloff must not double-attenuate");
 
-        // 3. Auto extent collapses stereo width smoothly as distance exceeds sound_size, while pan_blend=0 bypasses.
-        let (_, w_close) = fmod_pan_rolloff_and_width(0, 2.0, 100.0, 0, 10.0, 0.0, 1.0, 1.0);
-        let (_, w_far) = fmod_pan_rolloff_and_width(0, 2.0, 100.0, 0, 10.0, 0.0, 1.0, 50.0);
-        let (g_2d, w_2d) = fmod_pan_rolloff_and_width(1, 2.0, 20.0, 0, 4.0, 0.0, 0.0, 500.0);
-        assert!(w_close > 0.5 && w_far < 0.25, "Auto extent must narrow with distance ({w_close} -> {w_far})");
-        assert!((g_2d - 1.0).abs() < 1e-5 && (w_2d - 1.0).abs() < 1e-5, "pan_blend=0 must stay 2D unity");
+        // 3. `A3-R2-2`: Exact `fmod.dll!0x1800e89c0` extent `360 / (1 + 4 * d^2 / r^2)` for `d < 5 * r`:
+        //    - Auto (`min_dist = 5.0 -> r = 10.0`) at `d = r = 10.0`: `360 / 5 = 72° -> 0.20` (NOT `90° = 0.25`).
+        //    - Auto at `d = 2*r = 20.0`: `360 / 17 = 21.176° -> 1/17` (NOT truncated to `0.0` at `2*r`).
+        //    - Auto at `d = 5*r = 50.0`: `0.0`.
+        //    - User (`sound_size = 20.0, min_extent = 120.0`) clamps floor to `120 / 360 = 1/3`.
+        let (_, _, w_auto_r) = fmod_pan_gains_and_width(4, 5.0, 100.0, 0, 0.0, 0.0, 1.0, 10.0);
+        let (_, _, w_auto_2r) = fmod_pan_gains_and_width(4, 5.0, 100.0, 0, 0.0, 0.0, 1.0, 20.0);
+        let (_, _, w_auto_5r) = fmod_pan_gains_and_width(4, 5.0, 100.0, 0, 0.0, 0.0, 1.0, 50.0);
+        let (_, _, w_user_r) = fmod_pan_gains_and_width(4, 1.0, 100.0, 1, 20.0, 0.0, 1.0, 20.0);
+        let (_, _, w_user_floor) = fmod_pan_gains_and_width(4, 1.0, 100.0, 1, 0.3, 120.0, 1.0, 50.0);
+        assert!((w_auto_r - 0.20).abs() < 1e-4, "A3-R2-2: Auto d=r must yield 72/360=0.20, got {w_auto_r}");
+        assert!((w_auto_2r - (1.0 / 17.0)).abs() < 1e-4, "A3-R2-2: Auto d=2r must stay nonzero (1/17), got {w_auto_2r}");
+        assert!(w_auto_5r.abs() < 1e-6, "A3-R2-2: Auto d=5r must truncate to 0.0, got {w_auto_5r}");
+        assert!((w_user_r - 0.20).abs() < 1e-4, "A3-R2-2: User d=sound_size must yield 72/360=0.20, got {w_user_r}");
+        assert!((w_user_floor - (120.0 / 360.0)).abs() < 1e-4, "User min_extent=120 must clamp floor to 1/3, got {w_user_floor}");
     }
 }

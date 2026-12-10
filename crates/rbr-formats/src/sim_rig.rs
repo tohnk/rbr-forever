@@ -1185,7 +1185,14 @@ impl JoyAction {
     #[must_use]
     pub const fn default_context(self) -> JoyContext {
         match self {
-            Self::Pause => JoyContext::All,
+            // `A6-R2-3`: Pause/Replay/Menu-active actions default to `All` so UI bindings fire in
+            // Pause (`RestartStage`, `Pause`) and Replay (`Pause`, `CycleCamera`, `RestartStage`,
+            // `PacenoteEarlier`, `PacenoteLater`) as well as Driving.
+            Self::Pause
+            | Self::CycleCamera
+            | Self::RestartStage
+            | Self::PacenoteEarlier
+            | Self::PacenoteLater => JoyContext::All,
             _ => JoyContext::Driving,
         }
     }
@@ -1902,6 +1909,25 @@ seq_debounce_ms = 99999
         assert!(c77.dogleg);
         let c78 = partial.lookup_by_slot(78).expect("[Car78] with h_pattern=-1 retained");
         assert_eq!(c78.h_pattern, None);
+
+        // TOS-2: `lookup_slot_or_name` prioritizes exact `car_slot` over name fallback and falls
+        // back to name when `car_slot` is `None` or unmatched.
+        assert_eq!(partial.lookup_slot_or_name(Some(77), "Ford Fiesta R5"), Some(c77));
+        assert_eq!(info.lookup_slot_or_name(Some(53), "Ford Fiesta R5"), Some(celica));
+        assert_eq!(info.lookup_slot_or_name(Some(9999), "Ford Fiesta R5"), Some(fiesta));
+        assert_eq!(info.lookup_slot_or_name(None, "Ford Fiesta R5"), Some(fiesta));
+
+        // A6-R2-3: UI-bound Pause/Replay actions default to `JoyContext::All`.
+        for act in [
+            JoyAction::Pause,
+            JoyAction::CycleCamera,
+            JoyAction::RestartStage,
+            JoyAction::PacenoteEarlier,
+            JoyAction::PacenoteLater,
+        ] {
+            assert_eq!(act.default_context(), JoyContext::All, "{act:?} default_context");
+        }
+        assert_eq!(JoyAction::Wipers.default_context(), JoyContext::Driving);
     }
 
     #[test]

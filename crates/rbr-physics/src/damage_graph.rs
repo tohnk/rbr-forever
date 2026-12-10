@@ -846,7 +846,6 @@ pub fn catastrophic_engine_kill(
     damage.engine_alive = false;
     damage.engine_health = 0.0;
     damage.starter_intact = false;
-    damage.starter_health = 0.0;
     damage.electrical_intact = false;
     let roll = damage_lcg_unit(&mut damage.damage_rng_seed);
     if roll < 0.05 {

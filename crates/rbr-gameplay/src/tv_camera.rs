@@ -606,5 +606,30 @@ mod tests {
         let ef = empty.evaluate(10.0, Vec3::ZERO, Vec3::ZERO, 0.016);
         assert_eq!(ef.mode, DlsTvCameraMode::CutToChaseMode1);
         assert!((ef.near_clip - 1.0).abs() < 1e-4);
+
+        // A6-O2-1 / A4 test strengthening: `CutToBackseatMode6` (`0xffff_fff1`) evaluates cleanly
+        // through `TracksideTvCameraController::evaluate` and reports `is_car_cut() == true`.
+        let mut backseat_tv = TracksideTvCameraController::from_zones(
+            vec![DlsTvCameraZone {
+                cam_id: 43_791,
+                enter_m: 0.0,
+                exit_m: 200.0,
+                pos_phys: [0.0; 3],
+                euler_rad: [0.0; 3],
+                fov_deg: 55.0,
+                zoom_or_lead: 0.0,
+                near_clip: 1.0,
+                mode: DlsTvCameraMode::CutToBackseatMode6,
+                track_player_car: false,
+                is_helicopter: false,
+                is_knockable: false,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            }],
+            true,
+        );
+        let bf = backseat_tv.evaluate(50.0, Vec3::new(0.0, -50.0, 0.0), Vec3::ZERO, 0.016);
+        assert_eq!(bf.mode, DlsTvCameraMode::CutToBackseatMode6);
+        assert!(bf.is_car_cut(), "CutToBackseatMode6 must report is_car_cut() == true");
     }
 }

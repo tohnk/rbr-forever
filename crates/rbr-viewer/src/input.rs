@@ -652,6 +652,46 @@ pub(crate) struct JoyToKeyEvaluator {
     slots: Vec<JoyHoldSlot>,
 }
 
+/// Active runtime UI/gameplay state passed into [`JoyToKeyEvaluator`] and
+/// [`InputManager::poll_joy_to_key`] (`RBRControls.dll!0x100169d2..0x10016b17`, `A6-O2-3`, `A6-R2-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoyPollMode {
+    Driving,
+    Menu,
+    Pause,
+    Replay,
+}
+
+impl JoyPollMode {
+    #[must_use]
+    pub const fn allows_binding(self, bind: &JoyToKeyBinding) -> bool {
+        match self {
+            Self::Driving => bind.context.allows(false),
+            Self::Menu => bind.context.allows(true),
+            // `RBRControls.dll!0x10016b0f..0x10016b17`: `JOYKEY_RESTART_STAGE` (`0x17`) stays
+            // active in Pause (`game_mode == 2`) even when saved with `_GAMEMODE == 1` (`Driving`).
+            Self::Pause => {
+                bind.context.allows(true)
+                    || (matches!(bind.context, rbr_formats::sim_rig::JoyContext::Driving)
+                        && matches!(bind.action, JoyAction::RestartStage))
+            }
+            // Replay playback honors `All`/`Menu` bindings plus legacy `Driving`-context bindings
+            // for Replay-wired camera/restart/pacenote-lead actions (`A6-R2-3`).
+            Self::Replay => {
+                bind.context.allows(true)
+                    || (matches!(bind.context, rbr_formats::sim_rig::JoyContext::Driving)
+                        && matches!(
+                            bind.action,
+                            JoyAction::CycleCamera
+                                | JoyAction::RestartStage
+                                | JoyAction::PacenoteEarlier
+                                | JoyAction::PacenoteLater
+                        ))
+            }
+        }
+    }
+}
+
 impl JoyToKeyEvaluator {
     pub fn reset(&mut self) {
         self.slots.clear();
@@ -678,6 +718,23 @@ impl JoyToKeyEvaluator {
         dt_s: f32,
         actions: &mut PadActions,
     ) -> bool {
+        let mode = if in_menu {
+            JoyPollMode::Menu
+        } else {
+            JoyPollMode::Driving
+        };
+        self.update_with_latched_presses_mode(bindings, devices, latched_presses, mode, dt_s, actions)
+    }
+
+    pub fn update_with_latched_presses_mode(
+        &mut self,
+        bindings: &[JoyToKeyBinding],
+        devices: &[LiveHidDevice],
+        latched_presses: &[(usize, Option<MappedButton>, u32)],
+        mode: JoyPollMode,
+        dt_s: f32,
+        actions: &mut PadActions,
+    ) -> bool {
         if self.slots.len() != bindings.len() {
             self.slots.resize(bindings.len(), JoyHoldSlot::default());
         }
@@ -690,7 +747,7 @@ impl JoyToKeyEvaluator {
 
         for (idx, bind) in bindings.iter().enumerate() {
             let slot = &mut self.slots[idx];
-            if !bind.context.allows(in_menu) {
+            if !mode.allows_binding(bind) {
                 *slot = JoyHoldSlot::default();
                 continue;
             }
@@ -711,7 +768,7 @@ impl JoyToKeyEvaluator {
                 && bindings.iter().enumerate().any(|(j, other)| {
                     j != idx
                         && other.trigger == JoyTriggerType::LongHold
-                        && other.context.allows(in_menu)
+                        && mode.allows_binding(other)
                         && other.button.same_target(&bind.button)
                 });
             let mut fire = false;
@@ -3074,11 +3131,10 @@ impl InputManager {
         pressed_ev
     }
 
-    /// Evaluates configured `JoyToKey` bindings (`RBRControls.dll!0x100169d2..0x10016a14`,
-    /// `A6-O2-3`) during non-driving states (`in_menu == true` enables `JoyContext::All` and
-    /// `JoyContext::Menu`, gating out `JoyContext::Driving`) without resetting `joy_eval`
-    /// edge/repeat timers across frames.
-    pub fn poll_joy_to_key(&mut self, in_menu: bool, dt: f32) -> PadActions {
+    /// Evaluates configured `JoyToKey` bindings (`RBRControls.dll!0x100169d2..0x10016b17`,
+    /// `A6-O2-3`, `A6-R2-3`) during non-driving states without resetting `joy_eval` edge/repeat
+    /// timers across frames.
+    pub fn poll_joy_to_key(&mut self, mode: JoyPollMode, dt: f32) -> PadActions {
         if !self.window_focused {
             self.drain_events();
             return PadActions::default();
@@ -3125,11 +3181,11 @@ impl InputManager {
         let joy_latched_presses = &joy_latched_presses_owned;
 
         let mut actions = PadActions::default();
-        let _ = self.joy_eval.update_with_latched_presses(
+        let _ = self.joy_eval.update_with_latched_presses_mode(
             &self.sim_rig.joy_to_key,
             &live_devices,
             joy_latched_presses,
-            in_menu,
+            mode,
             dt_clamped,
             &mut actions,
         );
@@ -5358,6 +5414,136 @@ mod tests {
         assert!(
             hat_fired && hat_acts.cycle_cam,
             "A6-R1-3 / A6-R2-2: latched POV hat DPadUp edge from apply_evdev_abs_sample must trigger CycleCamera"
+        );
+    }
+
+    #[test]
+    fn outer_r2_a6_r2_3_joy_poll_mode_and_a1_o2_2_hpattern_autodetect() {
+        use rbr_formats::sim_rig::{
+            HShifterMode, JoyContext, RbrControlsCarEntry, RbrControlsEngagement,
+        };
+
+        // 1. TOS-2 (`A1-O2-2`): `effective_hpattern_enabled` under `HShifterMode::AutoDetect`
+        //    maps `h_pattern: None` (`-1`/omitted) -> `true`, `Some(false)` -> `false`, `Some(true)` -> `true`.
+        let mut mgr = InputManager::new(false);
+        mgr.sim_rig.hshifter.enabled = true;
+        mgr.sim_rig.hshifter.mode = HShifterMode::AutoDetect;
+        let mk_car = |h_pattern: Option<bool>| RbrControlsCarEntry {
+            car_slot: Some(53),
+            car_name: Some("TestCar".into()),
+            h_pattern,
+            engagement: RbrControlsEngagement::Synchro,
+            dogleg: false,
+        };
+        mgr.set_active_car_gearbox(Some(mk_car(None)), 6);
+        assert!(
+            mgr.effective_hpattern_enabled(),
+            "TOS-2: AutoDetect with h_pattern=None (-1) must default to H-pattern enabled"
+        );
+        mgr.set_active_car_gearbox(Some(mk_car(Some(false))), 6);
+        assert!(
+            !mgr.effective_hpattern_enabled(),
+            "TOS-2: AutoDetect with h_pattern=Some(false) must disable H-pattern"
+        );
+        mgr.set_active_car_gearbox(Some(mk_car(Some(true))), 6);
+        assert!(
+            mgr.effective_hpattern_enabled(),
+            "TOS-2: AutoDetect with h_pattern=Some(true) must enable H-pattern"
+        );
+
+        // 2. A6-R2-3: `JoyPollMode` allows UI-bound (`default_context`) AND legacy `Driving`-context
+        //    `RestartStage` in `Pause` (`RBRControls.dll!0x10016b0f..0x10016b17`), allows
+        //    `CycleCamera`/`RestartStage`/`PacenoteEarlier`/`PacenoteLater` in `Replay`, preserves
+        //    edge-detection across `Driving -> Pause` hold (zero unpause bounce), and keeps
+        //    `Driving`-only bindings (`Wipers`) gated in `Menu`/`Pause`/`Replay`.
+        let dev_key = HidDeviceKey::new("SimButtonBox", None, 0);
+        let bindings = vec![
+            JoyToKeyBinding {
+                action: JoyAction::Pause,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(1),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyAction::Pause.default_context(),
+            },
+            JoyToKeyBinding {
+                action: JoyAction::RestartStage,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(2),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving, // legacy saved `sim_rig.ini` / `RBRControls.ini`
+            },
+            JoyToKeyBinding {
+                action: JoyAction::CycleCamera,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(3),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving, // legacy saved `sim_rig.ini`
+            },
+            JoyToKeyBinding {
+                action: JoyAction::Wipers,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(4),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving,
+            },
+        ];
+        let mk_dev = |pressed: &[u32]| {
+            let mut buttons = HashMap::new();
+            for &c in pressed {
+                buttons.insert(HidButtonId::RawCode(c), (true, 1.0));
+            }
+            vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: HashMap::new(),
+                buttons,
+                ff_supported: false,
+            }]
+        };
+        let mut eval = JoyToKeyEvaluator::default();
+        // Frame 1 (Driving): press Pause button -> fires `pause`.
+        let mut a1 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[1]), &[], JoyPollMode::Driving, 0.016, &mut a1);
+        assert!(a1.pause, "Pause must fire on rising edge in Driving");
+        // Frame 2 (Pause): STILL holding Pause button, while pressing Restart + Wipers ->
+        // Pause must NOT bounce-unpause, Restart MUST fire (even with Driving context!), Wipers stays gated!
+        let mut a2 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[1, 2, 4]), &[], JoyPollMode::Pause, 0.016, &mut a2);
+        assert!(!a2.pause, "A6-O2-3: holding Pause across Driving -> Pause must not bounce-unpause");
+        assert!(a2.restart, "A6-R2-3: RestartStage must fire in Pause even with Driving context");
+        assert!(!a2.wipers, "Driving-only Wipers must stay gated in Pause");
+        // Frame 3 (Menu): RestartStage with Driving context stays gated in main Menu.
+        let mut a3 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[2, 3, 4]), &[], JoyPollMode::Menu, 0.016, &mut a3);
+        assert!(!a3.restart && !a3.cycle_cam && !a3.wipers, "Driving context stays gated in Menu");
+        // Frame 4 (Replay): CycleCamera & RestartStage fire, while Wipers stays gated.
+        let mut a4 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[2, 3, 4]), &[], JoyPollMode::Replay, 0.016, &mut a4);
+        assert!(a4.cycle_cam && a4.restart && !a4.wipers, "A6-R2-3: Replay fires CycleCamera & RestartStage while gating Wipers");
+
+        // 3. `InputManager::poll_joy_to_key` resets `joy_eval` when unfocused and preserves slot
+        //    state when focused.
+        mgr.sim_rig.joy_to_key = bindings;
+        mgr.joy_eval = eval;
+        assert!(!mgr.joy_eval.slots.is_empty());
+        mgr.set_window_focused(true);
+        let _ = mgr.poll_joy_to_key(JoyPollMode::Pause, 0.016);
+        assert!(
+            !mgr.joy_eval.slots.is_empty(),
+            "focused poll_joy_to_key must preserve joy_eval slots across frames"
+        );
+        mgr.set_window_focused(false);
+        let _ = mgr.poll_joy_to_key(JoyPollMode::Pause, 0.016);
+        assert!(
+            mgr.joy_eval.slots.is_empty(),
+            "unfocused poll_joy_to_key must drain and reset joy_eval"
         );
     }
 }

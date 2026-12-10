@@ -2759,6 +2759,49 @@ fn effective_drive_camera_mode(
     }
 }
 
+/// Builds a replay/headless camera from an evaluated `.dls` Trackside TV frame (`A6-O2-1`, `A6-R2-1`):
+/// car-cut modes (`-16`/`-15`/`-14`, `RBR!0x00489fab..0x0048a064`) return early without applying
+/// `zone->param5` (`tv.near_clip = 1.0 m`), preserving `<car>.ini` `Near` so cabin/bonnet geometry
+/// is never clipped, whereas trackside non-cut cameras apply `tv.near_clip` verbatim (`0x0048a149`).
+#[allow(clippy::too_many_arguments)]
+fn build_dls_tv_camera_for_pose(
+    tv: TvCameraFrame,
+    body_render_mat: glam::Mat4,
+    render_cog_pos: Vec3,
+    render_forward: Vec3,
+    car_ini: Option<&rbr_formats::ini::CarIniData>,
+    car_ground_offset_y: f32,
+    aspect: f32,
+    smooth_cam_eye: &mut Vec3,
+    smooth_cam_target: &mut Vec3,
+    dt: f32,
+    use_up_vec: bool,
+) -> Camera {
+    if let Some(override_mode) = dls_tv_cut_override_mode(tv.mode) {
+        compute_chase_camera_from_pose(
+            body_render_mat,
+            render_cog_pos,
+            render_forward,
+            car_ini,
+            car_ground_offset_y,
+            aspect,
+            override_mode,
+            smooth_cam_eye,
+            smooth_cam_target,
+            dt,
+        )
+    } else {
+        *smooth_cam_eye = tv.eye_render;
+        *smooth_cam_target = tv.target_render;
+        let cam = if use_up_vec {
+            Camera::look_at_with_up(tv.eye_render, tv.target_render, tv.up_render, tv.fov_deg)
+        } else {
+            Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+        };
+        cam.with_near_plane(tv.near_clip)
+    }
+}
+
 fn apply_headless_render_quality(
     renderer: &mut Renderer,
     rbr_ini: &rbr_formats::ini::RbrIniSettings,
@@ -3893,11 +3936,7 @@ fn build_hud_state_localized(
     } else {
         HudLampState::Off
     };
-    let alt_health = if st.hydrolocked {
-        0.0
-    } else {
-        st.damage.engine_health.clamp(0.0, 1.0)
-    };
+    let alt_health = st.damage.engine_health.clamp(0.0, 1.0);
     let alternator = if alt_health < 0.5 {
         HudLampState::Critical
     } else if alt_health < 0.8 {
@@ -3932,7 +3971,7 @@ fn build_hud_state_localized(
     } else {
         40.0 * (60.0 / std::f32::consts::TAU)
     };
-    let engine_stalled = st.stalled || st.hydrolocked || st.engine_rpm <= alive_rpm_thresh;
+    let engine_stalled = st.stalled || st.engine_rpm <= alive_rpm_thresh;
     let warnings = HudWarnings {
         coolant,
         alternator,
@@ -3942,9 +3981,7 @@ fn build_hud_state_localized(
         slot5_unused: false,
         critical_blink_off: ((sess.race_time_s.max(0.0) * 2.0) as u32) % 2 == 1,
     };
-    let mechanical_alert = if st.hydrolocked {
-        Some("ENGINE HYDROLOCKED - DEEP WATER IMMERSION!".to_string())
-    } else if st.any_puncture {
+    let mechanical_alert = if st.any_puncture {
         const LABELS: [&str; 4] = ["LF", "RF", "LB", "RB"];
         let mut flat_tags = Vec::new();
         for (i, w) in st.wheels.iter().enumerate() {
@@ -3972,8 +4009,6 @@ fn build_hud_state_localized(
             "CLUTCH OVERHEATING ({:.0}C) - RELEASE CLUTCH!",
             st.clutch_temp_k - 273.15
         ))
-    } else if st.water_intake_load > 0.25 {
-        Some("DEEP WATER - ENGINE INTAKE FLOODING!".to_string())
     } else {
         school_prompt
     };
@@ -5069,7 +5104,7 @@ fn build_rbrhud_telemetry_live(
         (false, 0.0, 0.0)
     };
 
-    let engine_off = st.stalled || st.hydrolocked || !st.damage.is_engine_alive();
+    let engine_off = st.stalled || !st.damage.is_engine_alive();
     let snap = RbrHudTelemetrySnapshot {
         speed_kph: st.speed_kmh,
         ground_speed_kph,
@@ -5417,13 +5452,28 @@ fn sync_renderer_to_replay_pose_with_cam(
     });
     let replay_exterior = !cam_view.interior_shell;
     renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
+    // `A6-R2-2`: match live driving (`15890-15953`) so Bonnet (incl. DLS `-16` `CutToOnboardMode4`)
+    // and Bumper replay cameras activate camera-lens rain/dirt mode & windscreen visibility.
+    let lens_active = matches!(eff_cam_mode, DriveCameraMode::Bonnet | DriveCameraMode::Bumper);
+    let speed_mps = car_vel_render.length();
+    let wet_scale = rrig
+        .weather_preset
+        .wetness
+        .max(rrig.weather_preset.precipitation_intensity)
+        .clamp(0.0, 1.0);
+    let lens_dirt_rate = if lens_active && wet_scale > 0.01 && speed_mps > 1.0 {
+        (wet_scale * (speed_mps / 20.0).clamp(0.2, 2.5) * 2.0).clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    renderer.set_windscreen_camera_lens(lens_active, lens_dirt_rate);
     renderer.update_windscreen(
         dt_precip,
         WindscreenOverlayInput {
-            visible: cam_view.show_windscreen,
+            visible: cam_view.show_windscreen || lens_active,
             precip_intensity: rrig.weather_preset.precipitation_intensity,
             is_snow: rrig.weather_preset.kind.is_snow(),
-            speed_mps: car_vel_render.length(),
+            speed_mps,
             water_depth_m: 0.0,
             wiper_angle_rad,
             wipers_active,
@@ -6615,24 +6665,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tv.fov_deg,
                         tv.authored_dls
                     );
-                    if let Some(override_mode) = dls_tv_cut_override_mode(tv.mode) {
-                        compute_chase_camera_from_pose(
-                            pose.body_render_mat,
-                            pose.render_cog_pos,
-                            pose.render_forward,
-                            scene.car_ini.as_ref(),
-                            scene.car_ground_offset_y,
-                            aspect,
-                            override_mode,
-                            &mut eye,
-                            &mut target,
-                            10.0,
-                        )
-                        .with_near_plane(tv.near_clip)
-                    } else {
-                        Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
-                            .with_near_plane(tv.near_clip)
-                    }
+                    build_dls_tv_camera_for_pose(
+                        tv,
+                        pose.body_render_mat,
+                        pose.render_cog_pos,
+                        pose.render_forward,
+                        scene.car_ini.as_ref(),
+                        scene.car_ground_offset_y,
+                        aspect,
+                        &mut eye,
+                        &mut target,
+                        10.0,
+                        false,
+                    )
                 } else {
                     rrig.last_tv_frame = None;
                     compute_chase_camera_from_pose(
@@ -12129,31 +12174,20 @@ impl ViewerApp {
                         if rrig.cam_mode == DriveCameraMode::TracksideTv {
                             let tv = rrig.tv_cam.evaluate(proj.distance_m, car_pos_phys, Vec3::ZERO, 0.0);
                             rrig.last_tv_frame = Some(tv);
-                            if let Some(override_mode) = dls_tv_cut_override_mode(tv.mode) {
-                                let aspect = self.width as f32 / self.height.max(1) as f32;
-                                self.camera = compute_chase_camera_from_pose(
-                                    pose.body_render_mat,
-                                    pose.render_cog_pos,
-                                    pose.render_forward,
-                                    eff_car_ini,
-                                    self.scene.car_ground_offset_y,
-                                    aspect,
-                                    override_mode,
-                                    &mut rrig.smooth_cam_eye,
-                                    &mut rrig.smooth_cam_target,
-                                    0.0,
-                                )
-                                .with_near_plane(tv.near_clip);
-                            } else {
-                                rrig.smooth_cam_eye = tv.eye_render;
-                                rrig.smooth_cam_target = tv.target_render;
-                                self.camera = Camera::look_at(
-                                    tv.eye_render,
-                                    tv.target_render,
-                                    tv.fov_deg,
-                                )
-                                .with_near_plane(tv.near_clip);
-                            }
+                            let aspect = self.width as f32 / self.height.max(1) as f32;
+                            self.camera = build_dls_tv_camera_for_pose(
+                                tv,
+                                pose.body_render_mat,
+                                pose.render_cog_pos,
+                                pose.render_forward,
+                                eff_car_ini,
+                                self.scene.car_ground_offset_y,
+                                aspect,
+                                &mut rrig.smooth_cam_eye,
+                                &mut rrig.smooth_cam_target,
+                                0.0,
+                                false,
+                            );
                         } else if rrig.cam_mode != DriveCameraMode::FreeFly {
                             let aspect = self.width as f32 / self.height.max(1) as f32;
                             self.camera = compute_chase_camera_from_pose(
@@ -14056,7 +14090,7 @@ impl ViewerApp {
                 if self.menu.is_capturing_input() {
                     self.input_mgr.drain_events();
                 } else {
-                    let joy = self.input_mgr.poll_joy_to_key(true, dt);
+                    let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Menu, dt);
                     if joy.pause && (self.rig.is_some() || self.replay_rig.is_some()) {
                         self.menu.open = false;
                         self.menu_audio = None;
@@ -14128,7 +14162,7 @@ impl ViewerApp {
         if self.pause_menu_open {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
-            let joy = self.input_mgr.poll_joy_to_key(true, dt);
+            let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Pause, dt);
             self.input_mgr.stop_ffb();
             if joy.pause {
                 self.pause_menu_open = false;
@@ -14363,7 +14397,7 @@ impl ViewerApp {
 
         // Replay Playback mode (preserves full `dt <= 0.10` cadence for 10 Hz replay stepping).
         if self.replay_rig.is_some() {
-            let joy = self.input_mgr.poll_joy_to_key(true, dt);
+            let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Replay, dt);
             self.input_mgr.stop_ffb();
             if joy.pause {
                 if self.attract_daemon.active {
@@ -14372,6 +14406,9 @@ impl ViewerApp {
                 }
                 if let Some(rrig) = self.replay_rig.as_mut() {
                     rrig.player.paused = !rrig.player.paused;
+                    if !rrig.player.paused {
+                        rrig.director_pose_edited = false;
+                    }
                 }
             }
             if joy.cycle_cam {
@@ -14379,6 +14416,15 @@ impl ViewerApp {
             }
             if joy.restart {
                 self.seek_replay_to(0.0);
+            }
+            if joy.pacenote_earlier || joy.pacenote_later {
+                let delta = if joy.pacenote_earlier { 0.5 } else { -0.5 };
+                self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.5, 8.0);
+                if let Some(rrig) = self.replay_rig.as_mut()
+                    && let Some(pn) = rrig.pacenotes.as_mut()
+                {
+                    pn.set_callout_lead_s(self.menu.pacenote_lead_s);
+                }
             }
         }
         if self
@@ -14538,6 +14584,7 @@ impl ViewerApp {
                     let tv_cut_mode = dls_tv_cut_override_mode(tv.mode);
                     if let Some(override_mode) = tv_cut_mode {
                         let aspect = self.width as f32 / self.height.max(1) as f32;
+                        // `A6-R2-1`: preserve `<car>.ini` `Near` plane on DLS car cuts.
                         let mut cam = compute_chase_camera_from_pose(
                             pose.body_render_mat,
                             pose.render_cog_pos,
@@ -14549,8 +14596,7 @@ impl ViewerApp {
                             &mut rrig.smooth_cam_eye,
                             &mut rrig.smooth_cam_target,
                             dt,
-                        )
-                        .with_near_plane(tv.near_clip);
+                        );
                         if override_mode == DriveCameraMode::Bumper
                             && let Some(stage) = rrig.stage_collision.as_ref()
                         {
@@ -15814,7 +15860,7 @@ impl ViewerApp {
                     let cyl_sum: f32 = st.damage.cylinder_damage.iter().copied().sum();
                     let is_arctic = rig.sim.config.surface == StageSurface::Snow
                         || rig.weather_preset.kind.is_snow();
-                    if !st.stalled && !st.hydrolocked && st.damage.is_engine_alive() {
+                    if !st.stalled && st.damage.is_engine_alive() {
                         renderer.emit_car_exhaust(
                             &[exhaust_tip],
                             car_pos_r,
@@ -16095,6 +16141,7 @@ impl ViewerApp {
                 let tv_cut_mode = dls_tv_cut_override_mode(tv.mode);
                 if let Some(override_mode) = tv_cut_mode {
                     let aspect = self.width as f32 / self.height.max(1) as f32;
+                    // `A6-R2-1`: preserve `<car>.ini` `Near` plane on DLS car cuts.
                     self.camera = compute_chase_camera_with_stage(
                         &rig.sim,
                         &rig.stage_collision,
@@ -16107,8 +16154,7 @@ impl ViewerApp {
                         &mut rig.smooth_cam_eye,
                         &mut rig.smooth_cam_target,
                         drive_dt,
-                    )
-                    .with_near_plane(tv.near_clip);
+                    );
                 } else {
                     rig.smooth_cam_eye = tv.eye_render;
                     rig.smooth_cam_target = tv.target_render;
@@ -34659,5 +34705,148 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert_eq!(snap.car_name, "subaru03");
         assert_eq!(snap.driver_name, "Driver");
         assert!(snap.headlights_on, "A6-O2-6: replay headlights_on must mirror rrig.headlights_on");
+
+        // A6-O2-6 (with active menu profile): reads `menu.active_profile().name`, not `"Driver"`.
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_outer_r2_a6_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let mut app_opt = make_headless_viewer_app(
+            std::path::Path::new("/nonexistent"),
+            tmp_saves.clone(),
+            super::CliArgs::desktop_defaults(),
+            None,
+            None,
+        );
+        if let Some(p) = app_opt.menu.profiles.first_mut() {
+            p.name = "MULLIGATAWNY".into();
+        }
+        let (snap_prof, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, Some(&app_opt.menu));
+        assert_eq!(snap_prof.driver_name, "MULLIGATAWNY");
+
+        // A6-R2-1 & A6-R2-2: Headless replay with DLS `-16` (`CutToOnboardMode4` -> `Bonnet`,
+        // authored `near_clip = 1.0`) and heavy rain must:
+        // (1) preserve `<car>.ini` / default Bonnet near plane (`< 0.5 m`, NOT overwritten to `1.0 m`), and
+        // (2) activate camera-lens rain droplets (`windscreen_drop_count() > 0`) via
+        //     `sync_renderer_to_replay_pose_with_cam` (`set_windscreen_camera_lens` + `lens_active`).
+        let mut rrig_lens = rrig;
+        rrig_lens.cam_mode = crate::DriveCameraMode::TracksideTv;
+        rrig_lens.last_tv_frame = Some(TvCameraFrame {
+            near_clip: 1.0,
+            ..mk_tv(DlsTvCameraMode::CutToOnboardMode4)
+        });
+        rrig_lens.weather_preset = super::TrackWeatherPreset::default_for(
+            super::WeatherPresetKind::HeavyRain,
+            1.0,
+        );
+        let mut eye = glam::Vec3::ZERO;
+        let mut target = glam::Vec3::Z;
+        let tv_backseat_cut = TvCameraFrame {
+            near_clip: 1.0,
+            ..mk_tv(DlsTvCameraMode::CutToBackseatMode6)
+        };
+        let tv_trackside = TvCameraFrame {
+            near_clip: 1.0,
+            ..mk_tv(DlsTvCameraMode::TracksideFollowCar)
+        };
+        let cut_cam = super::build_dls_tv_camera_for_pose(
+            tv_backseat_cut,
+            pose.body_render_mat,
+            pose.render_cog_pos,
+            pose.render_forward,
+            None,
+            0.0,
+            16.0 / 9.0,
+            &mut eye,
+            &mut target,
+            10.0,
+            true,
+        );
+        let track_cam = super::build_dls_tv_camera_for_pose(
+            tv_trackside,
+            pose.body_render_mat,
+            pose.render_cog_pos,
+            pose.render_forward,
+            None,
+            0.0,
+            16.0 / 9.0,
+            &mut eye,
+            &mut target,
+            10.0,
+            true,
+        );
+        assert!(
+            cut_cam.near_plane < 0.5 && (track_cam.near_plane - 1.0).abs() < 1e-4,
+            "A6-R2-1: car cut must preserve <car>.ini near plane (<0.5 m) while trackside applies tv.near_clip=1.0 (got cut={}, track={})",
+            cut_cam.near_plane,
+            track_cam.near_plane
+        );
+        let empty_scene = rbr_render::SceneData::new();
+        if let Ok(mut headless_r) = rbr_render::Renderer::new_headless(&empty_scene) {
+            // A6-O2-2: `apply_headless_render_quality` & `sync_retail_options_to_runtime` resolve
+            // extended draw-distance map ID from `replay_rig.stage_name` (overriding stale `cli.stage`).
+            let ini_def = rbr_formats::ini::RbrIniSettings::default();
+            super::apply_headless_render_quality(&mut headless_r, &ini_def, "Maps/track-88_M");
+            assert!(
+                headless_r.render_quality_config().extended_draw_distance_map,
+                "A6-O2-2: apply_headless_render_quality must enable extended_draw_distance_map for map 88"
+            );
+            super::apply_headless_render_quality(&mut headless_r, &ini_def, "Maps/track-41_M");
+            assert!(
+                !headless_r.render_quality_config().extended_draw_distance_map,
+                "A6-O2-2: apply_headless_render_quality must disable extended_draw_distance_map for map 41"
+            );
+            for _ in 0..8 {
+                super::sync_renderer_to_replay_pose_localized(
+                    &mut headless_r,
+                    &rrig_lens,
+                    &pose,
+                    glam::Vec3::new(0.0, 0.0, 20.0),
+                    0.25,
+                    None,
+                );
+            }
+            assert!(
+                headless_r.windscreen_drop_count() > 0,
+                "A6-R2-2: replay DLS -16 Bonnet cut in rain must spawn camera-lens droplets (got 0)"
+            );
+            app_opt.renderer = Some(headless_r);
+            app_opt.cli.stage = Some("Maps/track-41_M".into());
+            rrig_lens.stage_name = "track-88_M".into();
+            rrig_lens.player.recording.header.stage_spec = "Maps/track-88_M".into();
+            app_opt.rig = None;
+            app_opt.replay_rig = Some(rrig_lens);
+            app_opt.sync_retail_options_to_runtime();
+            assert!(
+                app_opt
+                    .renderer
+                    .as_ref()
+                    .unwrap()
+                    .render_quality_config()
+                    .extended_draw_distance_map,
+                "A6-O2-2: sync_retail_options_to_runtime must prefer replay_rig stage_spec (Maps/track-88_M) over stale cli.stage (Maps/track-41_M)"
+            );
+        } else {
+            app_opt.replay_rig = Some(rrig_lens);
+        }
+
+        // A6-O2-5: `ApplyLiveControls` updates `self.replay_rig.pacenotes` even when `self.rig` is `None`.
+        let pn_cat = rbr_formats::pacenote::PaceNoteCatalog::load_from_game_root(
+            std::path::Path::new("/nonexistent"),
+        );
+        if let Some(rrig_pn) = app_opt.replay_rig.as_mut() {
+            rrig_pn.pacenotes = Some(rbr_gameplay::PaceNoteScheduler::new(Vec::new(), pn_cat));
+        }
+        app_opt.rig = None;
+        app_opt.menu.pacenote_lead_s = 5.5;
+        let cmd = app_opt.menu.apply_controls_cmd();
+        app_opt.execute_menu_command_headless(cmd);
+        let updated_rrig = app_opt.replay_rig.as_ref().unwrap();
+        assert!(
+            (updated_rrig.pacenotes.as_ref().unwrap().callout_lead_s() - 5.5).abs() < 1e-4,
+            "A6-O2-5: ApplyLiveControls must propagate pacenote_lead_s=5.5 to replay_rig when rig is None"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

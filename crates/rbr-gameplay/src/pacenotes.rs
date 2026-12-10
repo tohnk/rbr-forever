@@ -801,11 +801,15 @@ impl PaceNoteScheduler {
         self.pending_and = false;
 
         // Display the first imminent formattable note inside the lead window on the HUD without
-        // queuing a multi-note audio burst.
+        // queuing a multi-note audio burst (skipping audio-only spoken link/modifier system IDs
+        // `{0x0ff2..=0x0ff4, 0x0ff8..=0x0ffd}` per `A1-R2-1`, keeping `0x0fed` `CAUTION_WATER`).
         self.active = None;
         for idx in first_idx..after_lead {
             let note = self.notes[idx];
-            if note.note_id == DISTANCE_CALL_NOTE_ID || note.note_id == EMPTY_CALL_NOTE_ID {
+            if note.note_id == DISTANCE_CALL_NOTE_ID
+                || note.note_id == EMPTY_CALL_NOTE_ID
+                || is_audio_only_spoken_system_id(note.note_id)
+            {
                 continue;
             }
             if let Some((label, short_code, severity, direction)) =
@@ -858,6 +862,7 @@ impl PaceNoteScheduler {
         while let Some(&note) = self.notes.get(idx) {
             if note.note_id != DISTANCE_CALL_NOTE_ID
                 && note.note_id != EMPTY_CALL_NOTE_ID
+                && !is_audio_only_spoken_system_id(note.note_id)
                 && let Some((label, short_code, severity, direction)) =
                     self.catalog.format_callout(note.note_id, note.flags)
             {
@@ -1059,7 +1064,14 @@ impl PaceNoteScheduler {
                 next_link,
                 age_s: 0.0,
             };
-            self.active = Some(hud_note.clone());
+            // `A1-R2-1`: standalone spoken link/modifier system IDs (`0x0ff2..=0x0ff4`,
+            // `0x0ff8..=0x0ffd`, e.g. `Bareyo/pacenotes.ini` `[P86]`/`[P113]` `0x0ff3` placed
+            // `+0.10 m` after `LEFT 3` / `SIX RIGHT`) emit voice audio via `PaceNoteTrigger`
+            // without overwriting the active 2D HUD corner badge (`0x0fed` `CAUTION_WATER` stays
+            // visible as a hazard).
+            if !is_audio_only_spoken_system_id(note.note_id) {
+                self.active = Some(hud_note.clone());
+            }
             fired.push(PaceNoteTrigger {
                 hud_note,
                 voice_clips,
@@ -1121,6 +1133,14 @@ impl PaceNoteScheduler {
         let gap = next.distance_m - cur.distance_m;
         (gap.is_finite() && gap > 0.0 && gap <= 1000.0).then_some((gap, next.note_id))
     }
+}
+
+/// Retail `PaceNote.dll!0x10033703..0x10033875` (`A1-R2-1`): standalone spoken link/modifier
+/// system IDs (`ONTO`/`INTO`/`AND`, `TIGHTENS`/`TIGHTENSBAD`/`CUT`/`DONTCUT`/`LONG`/`MAYBE`)
+/// speak co-driver audio without occupying the 2D HUD corner badge (unlike `0x0fed` `CAUTION_WATER`).
+#[inline]
+const fn is_audio_only_spoken_system_id(note_id: u32) -> bool {
+    matches!(note_id, 0x0ff2..=0x0ff4 | 0x0ff8..=0x0ffd)
 }
 
 #[cfg(test)]
@@ -1732,6 +1752,49 @@ mod tests {
             sched.gap_to_following(4),
             None,
             "A4-O1-4: gap_to_following must reject gaps > 1000.0 m"
+        );
+
+        // A1-R2-1: standalone spoken link/modifier system IDs (`0x0ff2..=0x0ff4`,
+        // `0x0ff8..=0x0ffd`) emit audio triggers without clobbering the active 2D HUD corner
+        // card (e.g. `Bareyo/pacenotes.ini` `[P86]` `0x0ff3` `+0.10 m` after `LEFT 3`), while
+        // `0x0fed` (`CAUTION_WATER`) still updates the 2D HUD as a Hazard.
+        let cat_bareyo = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        let mut bareyo_sched = PaceNoteScheduler::new(
+            vec![
+                DlsCalloutNote { distance_m: 100.0, note_id: 0x0ff3, flags: 0 }, // INTO before corner
+                DlsCalloutNote { distance_m: 200.0, note_id: 9, flags: 0 },      // LEFT 3
+                DlsCalloutNote { distance_m: 200.1, note_id: 0x0ff3, flags: 0 }, // INTO (+0.1 m)
+                DlsCalloutNote { distance_m: 260.0, note_id: 0x0fed, flags: 0 }, // CAUTION_WATER
+            ],
+            cat_bareyo,
+        );
+        // `peek_next` must skip leading `0x0ff3` (`INTO`) and preview `LEFT 3` (`note_id == 9`).
+        assert_eq!(bareyo_sched.peek_next(0.0).map(|n| n.note_id), Some(9));
+        // Firing `[P85] LEFT 3` + `[P86] INTO` in the same tick emits BOTH voice triggers while
+        // keeping `LEFT 3` (`note_id == 9`) as `active()` on the 2D HUD!
+        let trig = bareyo_sched.update(170.0, 20.0, 0.05);
+        assert!(
+            trig.iter().any(|t| t.hud_note.note_id == 9)
+                && trig.iter().any(|t| t.hud_note.note_id == 0x0ff3),
+            "A1-R2-1: both LEFT 3 and spoken INTO must emit voice triggers"
+        );
+        assert_eq!(
+            bareyo_sched.active_note().map(|a| a.note_id),
+            Some(9),
+            "A1-R2-1: spoken INTO (+0.1 m) must NOT overwrite active HUD corner badge LEFT 3"
+        );
+        // `resync_for_practice` with window covering `[100.0 INTO, 200.0 LEFT 3, 200.1 INTO]`
+        // (speed 25 m/s -> lead ~75..100 m) must skip leading `0x0ff3` (`INTO`) and pick `LEFT 3` (`9`),
+        // leaving `260.0` (`0x0fed` `CAUTION_WATER`) unfired until we drive closer.
+        bareyo_sched.resync_for_practice(90.0, 40.0);
+        assert_eq!(bareyo_sched.active_note().map(|a| a.note_id), Some(9));
+        // `0x0fed` (`CAUTION_WATER`) remains a real HUD Hazard card.
+        let trig_water = bareyo_sched.update(240.0, 20.0, 0.05);
+        assert!(trig_water.iter().any(|t| t.hud_note.note_id == 0x0fed));
+        assert_eq!(
+            bareyo_sched.active_note().map(|a| a.note_id),
+            Some(0x0fed),
+            "A1-R2-1: 0x0fed CAUTION_WATER must still display on the 2D HUD"
         );
     }
 }

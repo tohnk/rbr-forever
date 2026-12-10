@@ -392,7 +392,7 @@ impl VehicleDamageState {
 
     /// Returns `true` if the engine is mechanically capable of running or cranking
     /// (`RBR!0x0050ecf0`, `NGP!0x1004b9d0`: `engine_alive`, `oil_pump_health >= 0.10`,
-    /// `oil_level >= 0.10`, not hydrolocked, and fewer than 3 dead cylinders `> 0.7`).
+    /// `oil_level >= 0.10`, and fewer than 3 dead cylinders `> 0.7`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0050ecf0, ngp_dll:0x1004b9d0
     #[must_use]
@@ -400,7 +400,6 @@ impl VehicleDamageState {
         self.engine_alive
             && self.oil_pump_health >= 0.10
             && self.oil_level >= 0.10
-            && !self.hydrolocked
             && self.cylinder_damage.iter().filter(|&&d| d > 0.7).count() < 3
     }
 
@@ -411,10 +410,7 @@ impl VehicleDamageState {
     #[must_use]
     pub fn is_car_drivable(&self) -> bool {
         let broken_shafts = self.driveshaft_intact.iter().filter(|&&ok| !ok).count();
-        self.engine_alive
-            && !self.hydrolocked
-            && self.gearbox_oil_health > 0.0
-            && broken_shafts <= 2
+        self.engine_alive && self.gearbox_oil_health > 0.0 && broken_shafts <= 2
     }
 
     /// Exact retail `CCarDamageHandler::IsElectricalIntact` (`rbr_sse_non4gb:0x004ec0a0`).
@@ -561,7 +557,7 @@ impl VehicleDamageState {
         snap.engine.turbo_boost_damage = td;
         snap.engine.turbo_oil_damage = unit(self.turbo_oil_damage, 0.0);
         snap.engine.turbo_hosing_damage = unit(self.turbo_hosing_damage, 0.0);
-        snap.engine.engine_alive = u32::from(self.engine_alive && !self.hydrolocked && self.is_engine_alive());
+        snap.engine.engine_alive = u32::from(self.engine_alive && self.is_engine_alive());
 
         for c in 0..4 {
             snap.wheels[c][0] = unit(self.top_mount_damage[c], 0.0);
@@ -723,11 +719,10 @@ impl VehicleDamageState {
         let turbo_hosing_damage = unit(snap.engine.turbo_hosing_damage, 0.0);
         let turbo_oil_damage = unit(snap.engine.turbo_oil_damage, 0.0);
         let turbo_damage = unit(snap.engine.turbo_boost_damage, 0.0);
-        let dead_by_other = oil_pump_health < 0.10
-            || oil_level < 0.10
-            || cylinder_damage.iter().filter(|&&d| d > 0.7).count() >= 3;
         let engine_alive = snap.engine.engine_alive != 0;
-        let hydrolocked = !engine_alive && !dead_by_other;
+        // Retail RBR 1.02 + NGP 7.5 (`A2-O2-6`, `A2-R2-2`): no engine hydrolock mechanic;
+        // `engine_alive == 0` with healthy oil/cylinders is a retail catastrophic engine kill.
+        let hydrolocked = false;
 
         let clutch_health = unit(snap.drivetrain.clutch_health, 1.0);
         let mut gear_health = [1.0f32; 10];
@@ -932,7 +927,15 @@ impl VehicleDamageState {
         let eng = 1.0 - clamp_health(self.engine_health);
         let cyl = self.cylinder_damage.iter().copied().map(clamp_dmg).sum::<f32>() * 0.25;
         let susp = (self.damper_fade.iter().copied().map(clamp_dmg).sum::<f32>()
-            + self.top_mount_damage.iter().copied().map(clamp_dmg).sum::<f32>()
+            + (0..4)
+                .map(|i| {
+                    clamp_dmg(
+                        self.top_mount_damage[i]
+                            .abs()
+                            .max(self.top_mount_damage_side[i].abs()),
+                    )
+                })
+                .sum::<f32>()
             + self
                 .steering_rod_damage
                 .iter()
@@ -1085,9 +1088,9 @@ impl VehicleDamageState {
                 eval_nrepair_threshold_table(1.0 - d, &[0.60, 0.90, 0.95, 0.99], &[4, 3, 2, 1], 0)
             }
             // `CHeadGasketDamage::vfn_00` (`0x00500950`): max tier over 4 cylinders (`[0.30,0.80,0.95,0.97]`)
-            // plus engine_health/hydrolock/engine_alive fallback so catastrophic engine failures surface.
+            // plus engine_health/engine_alive fallback so catastrophic engine failures surface.
             23 => {
-                let mut tier = if !self.engine_alive || self.hydrolocked {
+                let mut tier = if !self.engine_alive {
                     4
                 } else {
                     eval_nrepair_threshold_table(
@@ -1632,7 +1635,7 @@ impl VehicleDamageState {
     pub fn channel_damage_01(&self, channel: RepairChannel) -> f32 {
         match channel {
             RepairChannel::EngineBlock => {
-                if self.hydrolocked || !self.engine_alive {
+                if !self.engine_alive {
                     return 1.0;
                 }
                 let cyl_avg = self.cylinder_damage.iter().copied().sum::<f32>() * 0.25;
@@ -1662,10 +1665,10 @@ impl VehicleDamageState {
             RepairChannel::GearActuator => if self.gear_actuator_intact { 0.0 } else { 1.0 },
             RepairChannel::Clutch => (1.0 - self.clutch_health).clamp(0.0, 1.0),
             RepairChannel::Starter => {
-                if !self.starter_intact {
-                    1.0
+                if self.starter_intact {
+                    0.0
                 } else {
-                    (1.0 - self.starter_health).clamp(0.0, 1.0)
+                    1.0
                 }
             }
             RepairChannel::Battery => (1.0 - self.battery_health).clamp(0.0, 1.0),
@@ -4898,18 +4901,12 @@ pub fn step_powertrain(
         damage.engine_fire_triggered = true;
     }
     // Exact retail `CEngine::IsAlive` (`RBR!0x0050ecf0..0x0050ed5d` + NGP `0x0050ecfe`):
-    // spinning engines stay alive above `alive_omega_thresh` unless permanently killed (`!engine_alive`
-    // or `hydrolocked`); stalled engines require `oil_pump >= 0.10`, `oil_level >= 0.10`, `< 3` dead cyls.
+    // spinning engines stay alive above `alive_omega_thresh` unless permanently killed (`!engine_alive`);
+    // stalled engines require `oil_pump >= 0.10`, `oil_level >= 0.10`, `< 3` dead cyls.
     let blown_cyls = damage.cylinder_damage.iter().filter(|&&d| d > 0.70).count();
     let engine_alive = damage.engine_alive
-        && !damage.hydrolocked
         && (state.omega_smooth > alive_omega_thresh
             || (damage.oil_pump_health >= 0.10 && damage.oil_level >= 0.10 && blown_cyls < 3));
-    if damage.hydrolocked {
-        state.stalled = true;
-        state.low_rpm_steps = state.low_rpm_steps.max(107);
-        state.low_rpm_steps_f = state.low_rpm_steps_f.max(state.low_rpm_steps as f32);
-    }
 
     // 3. Stall ring & NGP starter motor (`NGP!0x1004b9d0`, `0x1000199b` 107-sample ring at
     //    `MaxTimeStep = 1/720 s` -> `0.148611 s`, `0x10045770`, `A2-O1-5`).
@@ -4950,19 +4947,24 @@ pub fn step_powertrain(
         state.starter_hold_s = 0.0;
     }
     let in_starter_window = state.starter_hold_s > 0.5 && state.starter_hold_s <= 2.5;
-    // Exact `RBR!0x00506cd8` + `0x00504912` + `NGP.dll!0x10045770..0x100458e4` (`A2-O2-9`):
-    // starter cranks only when `starter_intact` (`[CDrive::CDamage + 0x7c]`), `battery_health >= 0.5`
-    // (`[CDrive::CDamage + 0x8c]`), engine is alive, ignition is held in `0.5..=2.5 s`, and
-    // `engine_omega < idle_omega`. Drains `battery_health` by `0.02 * factor * damage_scale * dt`.
-    let battery_can_crank = damage.battery_health.is_finite() && damage.battery_health >= 0.5;
+    // Exact `RBR!0x00506c90..0x00506d75` + `NGP.dll!0x10045770..0x100458e4` (`A2-O2-9`, `A2-R2-1`):
+    // starter cranks whenever `starter_intact` (`[CDrive::CDamage + 0x7c]`) and `battery_health > 0.0`
+    // (`[CDrive::CDamage + 0x8c]`), linearly scaling torque (`factor * 80.0 N·m`) down to `0.0` with
+    // NO `>= 0.5` cutoff (the `0.5` threshold at `RBR!0x00504912` belongs solely to `CDrive::IsDrivable`).
+    // Drains `battery_health` by `0.02 * factor * damage_scale * dt`.
+    let battery_health = if damage.battery_health.is_finite() {
+        damage.battery_health.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let starter_torque = if engine_alive
         && damage.starter_intact
-        && battery_can_crank
+        && battery_health > 0.0
         && state.engine_omega < idle_omega
         && wants_crank
         && in_starter_window
     {
-        let health = damage.battery_health.clamp(0.0, 1.0);
+        let health = battery_health;
         let knee = idle_omega * 0.75;
         let factor = if state.engine_omega > knee {
             let denom = (idle_omega - knee).max(1.0);
@@ -5666,16 +5668,38 @@ mod rpl_damage_snapshot_tests {
         assert!((rt.windshield_damage - dmg.windshield_damage).abs() < 1e-5);
         assert_eq!(rt.headlight_damage, dmg.headlight_damage);
 
-        // Separate hydrolocked case (engine killed while oil/block/cylinders remain above kill thresholds).
-        let hydro = VehicleDamageState {
+        // A2-R2-2: Catastrophic engine kill (`engine_alive = false`, oil/cylinders intact) round-trips
+        // cleanly as `!engine_alive && !is_engine_alive()` without inventing non-retail `hydrolocked`.
+        let kill = VehicleDamageState {
+            engine_alive: false,
+            ..VehicleDamageState::default()
+        };
+        let kill_rt = VehicleDamageState::from_rpl_damage_snapshot(
+            &RplDamageSnapshot::parse(&kill.to_rpl_damage_snapshot().encode()).unwrap(),
+        );
+        assert!(!kill_rt.hydrolocked);
+        assert!(!kill_rt.engine_alive);
+        assert!(!kill_rt.is_engine_alive());
+        // Stale `hydrolocked: true` with `engine_alive: true` must not kill the engine.
+        let stale_hydro = VehicleDamageState {
             hydrolocked: true,
             ..VehicleDamageState::default()
         };
-        let hydro_rt = VehicleDamageState::from_rpl_damage_snapshot(
-            &RplDamageSnapshot::parse(&hydro.to_rpl_damage_snapshot().encode()).unwrap(),
+        assert!(stale_hydro.is_engine_alive());
+        assert!(stale_hydro.is_car_drivable());
+        assert_eq!(stale_hydro.part_severity_tier(23), 0);
+        assert_eq!(stale_hydro.channel_damage_01(RepairChannel::EngineBlock), 0.0);
+
+        // A2-R2-4: `overall_damage_01` includes `top_mount_damage_side` (`Case 10` `WheelTopMount`).
+        let side_tm = VehicleDamageState {
+            top_mount_damage_side: [1.0; 4],
+            ..VehicleDamageState::default()
+        };
+        assert!(
+            side_tm.overall_damage_01() > 0.02,
+            "A2-R2-4: top_mount_damage_side must contribute to overall_damage_01, got {}",
+            side_tm.overall_damage_01()
         );
-        assert!(hydro_rt.hydrolocked);
-        assert!(!hydro_rt.is_engine_alive());
 
         // Audit L1: `apply_to_rpl_damage_snapshot` must also overwrite `turbo_hosing_damage` so
         // applying a repaired `VehicleDamageState` clears stale hosing damage.
@@ -6151,16 +6175,21 @@ mod rpl_damage_snapshot_tests {
             "RP2-2/A2-O2-9: faded starter assist must drain battery_health (not starter_health)"
         );
 
-        // A2-O2-9: cranking refuses when battery_health < 0.50, and CStarterDamage checks only !starter_intact.
+        // A2-O2-9 / A2-R2-1: retail `NGP.dll!0x10045770` + `RBR!0x00506c90` cranks linearly down
+        // to `battery_health > 0.0` (NO `>= 0.50` cutoff — `0.50` belongs strictly to
+        // `CDrive::IsDrivable`), scales drain by `DamageDifficulty::drive_scale()`, and keeps
+        // `CStarterDamage` / `RepairChannel::Starter` gated solely on `!starter_intact`.
         let mut st_low_bat = st_with;
         st_low_bat.engine_omega = 0.0;
         st_low_bat.stalled = true;
         st_low_bat.starter_hold_s = 1.0;
         let mut dmg_low_bat = VehicleDamageState {
             battery_health: 0.45,
+            starter_health: 0.20, // dead legacy field must not affect RepairChannel::Starter
             ..VehicleDamageState::default()
         };
         assert_eq!(dmg_low_bat.part_severity_tier(33), 0, "CStarterDamage checks only !starter_intact");
+        assert_eq!(dmg_low_bat.channel_damage_01(RepairChannel::Starter), 0.0, "A2-R2-1: RepairChannel::Starter ignores dead starter_health");
         assert_eq!(dmg_low_bat.part_severity_tier(34), 4, "CBatteryDamage reports tier 4 for battery < 0.50");
         let _ = step_powertrain(
             &cfg,
@@ -6174,22 +6203,103 @@ mod rpl_damage_snapshot_tests {
                 ..PowertrainStepInput::default()
             },
         );
-        assert!(!st_low_bat.starter_active, "A2-O2-9: battery_health < 0.50 must block cranking");
+        assert!(
+            st_low_bat.starter_active && dmg_low_bat.battery_health < 0.45,
+            "A2-R2-1: battery_health=0.45 must still crank linearly and drain battery (active={}, bat={:.6})",
+            st_low_bat.starter_active,
+            dmg_low_bat.battery_health
+        );
+        // Verify `drive_scale()` scaling across Off (0.0), Safe (0.2), Reduced (0.6), Realistic (1.0).
+        let drain_for_diff = |diff_u8: u8| {
+            let mut st_d = st_with;
+            st_d.engine_omega = 0.0;
+            st_d.stalled = true;
+            st_d.starter_hold_s = 1.0;
+            let mut dmg_d = VehicleDamageState {
+                damage_difficulty: diff_u8,
+                battery_health: 0.80,
+                ..VehicleDamageState::default()
+            };
+            let _ = step_powertrain(
+                &cfg,
+                &mut st_d,
+                &mut dmg_d,
+                PowertrainStepInput {
+                    clutch: 1.0,
+                    auto_clutch: false,
+                    ignition_starter: true,
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            0.80 - dmg_d.battery_health
+        };
+        let d_off = drain_for_diff(0);
+        let d_safe = drain_for_diff(1);
+        let d_red = drain_for_diff(2);
+        let d_real = drain_for_diff(3);
+        assert!(d_off.abs() < 1e-7, "Off damage must not drain battery, got {d_off}");
+        assert!(
+            (d_safe - 0.2 * d_real).abs() < 1e-6 && (d_red - 0.6 * d_real).abs() < 1e-6 && d_real > 0.0,
+            "A2-O2-9: battery drain must scale linearly by drive_scale (safe={d_safe}, red={d_red}, real={d_real})"
+        );
 
-        // A2-O2-3: pre-split `gearbox_out_torque >= 0` selects `lock_accel` even when center-diff
-        // transfer flips an axle's post-split torque negative.
-        let diff = DiffConfig {
+        // A2-O2-3: full `step_powertrain` AWD test where positive `gearbox_out_torque >= 0` plus
+        // center-diff transfer drives `front_t < 0`, verifying front mechanical diff still selects
+        // `lock_accel` (not `lock_decel`).
+        let mut awd_cfg = cfg.clone();
+        awd_cfg.drive.drivetrain = DrivetrainType::Awd;
+        awd_cfg.drive.center_diff = DiffConfig {
             kind: DiffType::Mechanical,
-            lock_accel: 0.80,
-            lock_decel: 0.10,
+            lock_accel: 0.90,
+            lock_decel: 0.0,
+            preload_torque: 1200.0,
+            ..DiffConfig::default()
+        };
+        awd_cfg.drive.front_diff = DiffConfig {
+            kind: DiffType::Mechanical,
+            lock_accel: 0.85,
+            lock_decel: 0.05,
             preload_torque: 0.0,
             ..DiffConfig::default()
         };
-        let t_pre_accel = diff_lock_torque(diff, 0.0, -50.0, true, 40.0, 20.0, None, 400.0, 400.0, 2.0, dt);
-        let t_pre_decel = diff_lock_torque(diff, 0.0, -50.0, false, 40.0, 20.0, None, 400.0, 400.0, 2.0, dt);
+        awd_cfg.drive.rear_diff = DiffConfig {
+            kind: DiffType::Open,
+            ..DiffConfig::default()
+        };
+        let mut awd_cfg_low_accel = awd_cfg.clone();
+        awd_cfg_low_accel.drive.front_diff.lock_accel = 0.05;
+        let run_awd_front_split = |c: &CarPhysicsConfig| {
+            let mut st_a = PowertrainState::new(c);
+            st_a.current_gear = 3;
+            st_a.target_gear = 3;
+            st_a.engine_omega = 350.0;
+            // Front spins much faster than rear -> center diff transfers large negative torque to
+            // front axle (`front_t < 0`) while `gearbox_out_torque > 0`; LF != RF wheel speed
+            // exercises front diff locking magnitude.
+            let out = step_powertrain(
+                c,
+                &mut st_a,
+                &mut VehicleDamageState::default(),
+                PowertrainStepInput {
+                    wheel_omega: [55.0, 35.0, 5.0, 5.0],
+                    throttle: 0.50,
+                    clutch: 0.95,
+                    auto_clutch: false,
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            (
+                out.wheel_drive_torque[0] + out.wheel_drive_torque[1],
+                (out.wheel_drive_torque[1] - out.wheel_drive_torque[0]).abs(),
+            )
+        };
+        let (front_sum_hi, front_lock_hi) = run_awd_front_split(&awd_cfg);
+        let (_front_sum_lo, front_lock_lo) = run_awd_front_split(&awd_cfg_low_accel);
         assert!(
-            t_pre_accel > t_pre_decel * 4.0,
-            "A2-O2-3: pre-split lock_on_accel must govern lock_accel vs lock_decel ({t_pre_accel} vs {t_pre_decel})"
+            front_sum_hi < -50.0 && front_lock_hi > front_lock_lo * 4.0,
+            "A2-O2-3: negative post-split front_t ({front_sum_hi:.1}) under positive gearbox_out_torque must still use front lock_accel ({front_lock_hi:.1} vs {front_lock_lo:.1})"
         );
 
         // A2-O2-4: `DriveTrainLoss_NGP` (`NGP!0x10047350`) gates on `raw_out > 0.0` (gearbox_out_torque),

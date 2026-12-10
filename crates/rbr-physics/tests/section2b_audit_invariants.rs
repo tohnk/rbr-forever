@@ -633,13 +633,13 @@ fn service_park_damage_channels_are_isolated_and_zero_based_cylinders_map_biject
     assert!((dmg_cyl.cylinder_damage[0] - 0.11).abs() < 1e-6);
     assert_eq!(dmg_cyl.cylinder_damage[1], 0.0);
 
-    // Hydrolock surfaces as full engine damage in Service Park.
-    let dmg_hydro = VehicleDamageState {
-        hydrolocked: true,
+    // Catastrophic engine kill surfaces as full engine damage in Service Park (`A2-R2-2`).
+    let dmg_dead = VehicleDamageState {
+        engine_alive: false,
         engine_health: 0.55,
         ..VehicleDamageState::default()
     };
-    assert_eq!(dmg_hydro.part_damage_01("HeadGasket"), 1.0);
+    assert_eq!(dmg_dead.part_damage_01("HeadGasket"), 1.0);
 }
 
 #[test]
@@ -1254,9 +1254,9 @@ fn round2_campaign_launch_and_restart_agree_for_all_dead_engine_causes() {
     let stage = flat_test_stage(0);
     let cases = [
         (
-            "hydrolocked",
+            "catastrophic_kill",
             VehicleDamageState {
-                hydrolocked: true,
+                engine_alive: false,
                 ..VehicleDamageState::default()
             },
         ),
