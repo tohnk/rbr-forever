@@ -1065,7 +1065,7 @@ impl StagePaceNoteOverrides {
     pub fn to_btb_ini_string(&self, catalog: &PaceNoteCatalog) -> String {
         let mut trigs: Vec<DlsTriggerEntry> = Vec::with_capacity(self.notes.len() + self.control_notes.len());
         for &note in &self.notes {
-            if note.distance_m.is_finite() && !(0x0fea..=0x0fff).contains(&note.note_id) {
+            if note.distance_m.is_finite() && !is_non_callout_metadata_id(note.note_id) {
                 trigs.push(DlsTriggerEntry::from_callout_note(
                     note,
                     catalog.standard_fallback_id(note.note_id),
@@ -1165,7 +1165,7 @@ impl StagePaceNoteOverrides {
                 continue;
             }
             let id = trig.note_id();
-            if matches!(id, 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+            if matches!(id, 21 | 23 | 24) || is_non_callout_metadata_id(id) {
                 continue;
             }
             notes.push(DlsCalloutNote {
@@ -1280,6 +1280,20 @@ fn strip_ini_comment(raw: &str) -> &str {
     raw.split(';').next().unwrap_or(raw).trim()
 }
 
+/// Returns `true` for the 10 `PaceNote.dll` built-in system IDs in `0x0fea..=0x0fff` that
+/// dispatch spoken audio via `playIdSound` (`PaceNote.dll!0x100368e4..0x10036bc8`, `0x10033703..0x10033875`).
+#[must_use]
+pub const fn is_spoken_system_note_id(id: u32) -> bool {
+    matches!(id, 0x0fed | 0x0ff2..=0x0ff4 | 0x0ff8..=0x0ffd)
+}
+
+/// Returns `true` for non-callout `PaceNote.dll` metadata / dynamic-control IDs inside `0x0fea..=0x0fff`
+/// (excluding the 10 spoken system IDs `{0x0fed, 0x0ff2..=0x0ff4, 0x0ff8..=0x0ffd}`).
+#[must_use]
+pub const fn is_non_callout_metadata_id(id: u32) -> bool {
+    matches!(id, 0x0fea..=0x0fff) && !is_spoken_system_note_id(id)
+}
+
 fn legacy_standard_name_to_id(name: &str) -> Option<u32> {
     match name.trim().to_ascii_uppercase().as_str() {
         "HAIRPINLEFT" => Some(0),
@@ -1311,6 +1325,17 @@ fn legacy_standard_name_to_id(name: &str) -> Option<u32> {
         "KEEPLEFT" => Some(30),
         "KEEPMIDDLE" => Some(31),
         "CAUTION" => Some(32),
+        // `PaceNote.dll!0x100368e4..0x10036bc8` pre-registered spoken system IDs (`A1-O2-1`).
+        "CAUTION_WATER" => Some(0x0fed),
+        "ONTO" => Some(0x0ff2),
+        "INTO" => Some(0x0ff3),
+        "AND" => Some(0x0ff4),
+        "TIGHTENS" => Some(0x0ff8),
+        "TIGHTENSBAD" => Some(0x0ff9),
+        "CUT" => Some(0x0ffa),
+        "DONTCUT" => Some(0x0ffb),
+        "LONG" => Some(0x0ffc),
+        "MAYBE" => Some(0x0ffd),
         _ => None,
     }
 }
@@ -1485,7 +1510,7 @@ fn parse_package_ini(
         } else {
             continue;
         };
-        if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+        if matches!(id, 13 | 21 | 23 | 24) || is_non_callout_metadata_id(id) {
             continue;
         }
         if let Some(col_raw) = sec.get_unquoted("column")
@@ -1663,6 +1688,17 @@ fn default_rbr_note_defs() -> HashMap<u32, PaceNoteDef> {
         (112, "TWO_RIGHT", "RIGHT 2", "R2", Some("two_right.ogg"), HairpinOrTight, Right, Cat::Corners, Some(11)),
         (303, "DOUBLE_CAUTION", "DOUBLE CAUTION!", "!!", Some("double_caution.ogg"), Hazard, NoDir, Cat::Cautions, None),
         (304, "TRIPLE_CAUTION", "TRIPLE CAUTION!", "!!!", Some("triple_caution.ogg"), Hazard, NoDir, Cat::Cautions, None),
+        // `PaceNote.dll!0x100368e4..0x10036bc8` pre-registered spoken system IDs (`A1-O2-1`).
+        (0x0fed, "CAUTION_WATER", "CAUTION WATER", "WATR!", Some("caution_water.ogg"), Hazard, Straight, Cat::Cautions, Some(17)),
+        (0x0ff2, "ONTO", "ONTO", "ONTO", Some("onto.ogg"), Info, NoDir, Cat::Links, None),
+        (0x0ff3, "INTO", "INTO", "INTO", Some("into.ogg"), Info, NoDir, Cat::Links, None),
+        (0x0ff4, "AND", "AND", "AND", Some("and.ogg"), Info, NoDir, Cat::Links, None),
+        (0x0ff8, "TIGHTENS", "TIGHTENS", "TGHT", Some("tightens.ogg"), Hazard, NoDir, Cat::Additional, None),
+        (0x0ff9, "TIGHTENSBAD", "TIGHTENS BAD", "TBAD", Some("tightensbad.ogg"), Hazard, NoDir, Cat::Additional, None),
+        (0x0ffa, "CUT", "CUT", "CUT", Some("cut.ogg"), Info, NoDir, Cat::Additional, None),
+        (0x0ffb, "DONTCUT", "DON'T CUT", "DCUT", Some("dontcut.ogg"), Hazard, NoDir, Cat::Additional, None),
+        (0x0ffc, "LONG", "LONG", "LONG", Some("long.ogg"), Info, NoDir, Cat::Additional, None),
+        (0x0ffd, "MAYBE", "MAYBE", "MAYB", Some("maybe.ogg"), Info, NoDir, Cat::Additional, None),
     ];
 
     let mut map = HashMap::new();
@@ -1678,7 +1714,7 @@ fn default_rbr_note_defs() -> HashMap<u32, PaceNoteDef> {
                 sound_files: snd.into_iter().map(str::to_string).collect(),
                 link_hint: if id == 27 {
                     PaceNoteLinkHint::Onto
-                } else if matches!(id, 15 | 22 | 29 | 30 | 31) {
+                } else if matches!(id, 15 | 22 | 29 | 30 | 31 | 0x0ff2..=0x0ff4 | 0x0ff8..=0x0ffd) {
                     PaceNoteLinkHint::Suppress
                 } else {
                     PaceNoteLinkHint::Default
@@ -1911,9 +1947,27 @@ mod tests {
                 bareyo
                     .notes
                     .iter()
-                    .all(|n| !(0x0fea..=0x0fff).contains(&n.note_id)
+                    .all(|n| !is_non_callout_metadata_id(n.note_id)
                         && n.flags == flags::sanitize_callout_flags(n.flags))
             );
+            assert!(
+                bareyo.notes.iter().any(|n| n.note_id == 0x0ff3),
+                "A1-O2-1: Bareyo pacenotes.ini spoken INTO (0x0ff3) triggers must be preserved"
+            );
+            // A1-O2-1: all 10 spoken system IDs pass through catalog + INI round-trip, while metadata IDs are filtered.
+            let cat = PaceNoteCatalog::load_with_options(&root, None, Some("Extended"));
+            for id in [0x0fed, 0x0ff2, 0x0ff3, 0x0ff4, 0x0ff8, 0x0ff9, 0x0ffa, 0x0ffb, 0x0ffc, 0x0ffd] {
+                assert!(
+                    !is_non_callout_metadata_id(id) && cat.get(id).is_some(),
+                    "A1-O2-1: spoken system ID 0x{id:04x} must be registered in PaceNoteCatalog"
+                );
+            }
+            for meta_id in [0x0fea, 0x0feb, 0x0fec, 0x0fee, 0x0fef, 0x0ff0, 0x0ff1, 0x0ff5, 0x0ff6, 0x0ff7, 0x0ffe, 0x0fff] {
+                assert!(
+                    is_non_callout_metadata_id(meta_id),
+                    "A1-O2-1: metadata ID 0x{meta_id:04x} must remain excluded from callouts"
+                );
+            }
         }
 
         assert!(StagePaceNoteOverrides::delete_for_stage(&tmp, "Maps/track-10_O").unwrap());

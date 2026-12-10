@@ -2399,7 +2399,7 @@ impl DlsFile {
                 let id = t.note_id();
                 if !d.is_finite()
                     || matches!(id, 13 | 21 | 23 | 24)
-                    || (0x0fea..=0x0fff).contains(&id)
+                    || crate::pacenote::is_non_callout_metadata_id(id)
                 {
                     return None;
                 }
@@ -2454,7 +2454,7 @@ impl DlsFile {
                 let id = t.note_id();
                 if !d.is_finite()
                     || matches!(id, 21 | 23 | 24)
-                    || (0x0fea..=0x0fff).contains(&id)
+                    || crate::pacenote::is_non_callout_metadata_id(id)
                 {
                     return None;
                 }
@@ -2671,7 +2671,7 @@ impl DlsFile {
                 field2: u32::from_le_bytes(original_bytes[o + 8..o + 12].try_into().unwrap()),
             };
             let id = entry.note_id();
-            if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+            if matches!(id, 13 | 21 | 23 | 24) || crate::pacenote::is_non_callout_metadata_id(id) {
                 preserved.push(entry);
             }
         }
@@ -2681,7 +2681,7 @@ impl DlsFile {
         for &note in callout_notes {
             if !note.distance_m.is_finite()
                 || matches!(note.note_id, 13 | 21 | 23 | 24)
-                || (0x0fea..=0x0fff).contains(&note.note_id)
+                || crate::pacenote::is_non_callout_metadata_id(note.note_id)
             {
                 continue;
             }
@@ -2964,7 +2964,7 @@ mod tests {
             assert!(
                 orig_notes
                     .iter()
-                    .all(|n| !(0x0fea..=0x0fff).contains(&n.note_id)
+                    .all(|n| !crate::pacenote::is_non_callout_metadata_id(n.note_id)
                         && n.flags == flags::sanitize_callout_flags(n.flags)),
                 "callout_notes leaked metadata or unsanitized flags in {}",
                 p.display()

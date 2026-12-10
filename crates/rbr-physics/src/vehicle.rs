@@ -2250,6 +2250,12 @@ impl VehicleSim {
                         + wcfg.top_mount_deform_side_axis_vf
                             * (wcfg.top_mount_max_deform_side * top_dmg_side);
                 }
+                // Exact `RBR!0x0053b933..0x0053b96e` (`A2-O2-2`): shorten `steer_rod_len` by
+                // `0.015 * steering_rod_damage[i]` (`0x73569c`).
+                let steer_rod_dmg = self.state.damage.steering_rod_damage[i].clamp(0.0, 1.0);
+                if steer_rod_dmg > 0.0 {
+                    s.steer_rod_len = (s.steer_rod_len - 0.015 * steer_rod_dmg).max(0.05);
+                }
                 let hub_dmg = self.state.damage.hub_damage[i].clamp(-1.0, 1.0);
                 if hub_dmg.abs() > 0.0 {
                     s.wheel_axis_inclination += hub_dmg * wcfg.axis_inclination_dmg_angle_rad;
@@ -2310,7 +2316,12 @@ impl VehicleSim {
             // (`hub ± spin_axis * (tyre_width * 0.5)` and `hub`), apply `NGP!0x1005e920` soil/sine
             // offset + 4-quadrant rim-floor clamp (`DAT_10185444`/`DAT_10185448`), and blend hits.
             let (hub_vf, spin_axis_world) = if damaged_struts[i].valid {
-                let p = damaged_struts[i].solve(self.strut_travel[i], rack_pos);
+                let p = damaged_struts[i].solve_with_hub_wobble(
+                    self.strut_travel[i],
+                    rack_pos,
+                    self.state.damage.hub_damage[i],
+                    self.state.wheels[i].spin_angle,
+                );
                 (p.hub_vf, (rot * p.wheel_left_vf).normalize_or(body_left))
             } else {
                 let hub_z = damaged_struts[i].top_mount_vf.z
@@ -2458,7 +2469,12 @@ impl VehicleSim {
             self.strut_travel[i] = strut_travel_cur;
             let strut_vel_cur = self.strut_vel[i];
             let hub_dmg = self.state.damage.hub_damage[i].clamp(-1.0, 1.0);
-            let pose = damaged_struts[i].solve(strut_travel_cur, rack_pos);
+            let pose = damaged_struts[i].solve_with_hub_wobble(
+                strut_travel_cur,
+                rack_pos,
+                hub_dmg,
+                self.state.wheels[i].spin_angle,
+            );
 
             let (steer_angle, camber_angle, wheel_fwd_body, wheel_left_body) = if wcfg.strut.valid {
                 (
@@ -2737,14 +2753,6 @@ impl VehicleSim {
                     + ratio * ratio * rbr_step_scale)
                     .clamp(0.0, 1.0);
             }
-            let pinch_load = f_chassis_axial.max(f_top_mount_overload);
-            if wheel_scale > 0.0 {
-                if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.55 {
-                    self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
-                } else if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.15 {
-                    self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
-                }
-            }
 
             let wstate = &mut self.state.wheels[i];
             wstate.steer_angle = steer_angle;
@@ -2796,13 +2804,9 @@ impl VehicleSim {
                 };
                 let f_axial_in = -f_chassis_vec.dot(spin_axis_world);
                 if wheel_scale > 0.0 {
-                    if f_axial_in > 38_000.0 {
-                        self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
-                    } else if f_axial_in > 22_000.0 {
-                        self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
-                    }
-                    // Retail `RBR!0x0053ea11..0x0053ea54` (`A2-O1-2`): multiply `f_axial_in * wheel_scale`
-                    // BEFORE thresholding `[28k*ms, 60k*ms]` and allow saturation to `1.0`.
+                    // Exact `RBR!0x0053e9e3..0x0053ea54` (`A2-O1-2`, `A2-O2-2`): multiply
+                    // `f_axial_in * wheel_scale` BEFORE thresholding `[28k*ms, 60k*ms]` and
+                    // max-write `0x3c0c` (`steering_rod_damage[i]`) up to `1.0`.
                     let scaled_axial = f_axial_in * wheel_scale;
                     if scaled_axial > axle_dmg_low_n {
                         let axial_dmg = if scaled_axial <= axle_dmg_high_n {
@@ -2811,8 +2815,8 @@ impl VehicleSim {
                             1.0
                         }
                         .clamp(0.0, 1.0);
-                        if axial_dmg > self.state.damage.wheel_axial_damage[i] {
-                            self.state.damage.wheel_axial_damage[i] = axial_dmg;
+                        if axial_dmg > self.state.damage.steering_rod_damage[i] {
+                            self.state.damage.steering_rod_damage[i] = axial_dmg;
                         }
                     }
                     // Retail `RBR!0x0053e9cb..0x0053e9de -> 0x0053ac50..0x0053acb0` (`A2-O1-2`):
@@ -3099,36 +3103,6 @@ impl VehicleSim {
         self.state.car_origin_phys = self.state.cog_pos_phys - new_rot * self.config.cog_vf;
 
         // Heavy corner chassis/rock/kerb impacts can puncture the adjacent tyre
-        // (gated by `DamageDifficulty::wheel_scale() > 0.0` matching pinch/axial punctures).
-        if crate::damage_graph::DamageDifficulty::from_u8(self.state.damage.damage_difficulty)
-            .wheel_scale()
-            > 0.0
-        {
-            for i in 0..4 {
-                let corner_imp = col_report.wheel_corner_impulses_ns[i];
-                if corner_imp > 9_500.0 {
-                    let nom_p = self.config.wheels[i].tyre_pressure_pa;
-                    let nom_r = self.config.wheels[i].radius;
-                    self.tyre_states[i].inflict_puncture(true, nom_p);
-                    let ts = &self.tyre_states[i];
-                    let ws = &mut self.state.wheels[i];
-                    ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
-                    ws.puncture_state = ts.puncture_state;
-                    ws.inflation_ratio = ts.inflation_ratio(nom_p);
-                    ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
-                } else if corner_imp > 5_500.0 {
-                    let nom_p = self.config.wheels[i].tyre_pressure_pa;
-                    let nom_r = self.config.wheels[i].radius;
-                    self.tyre_states[i].inflict_puncture(false, nom_p);
-                    let ts = &self.tyre_states[i];
-                    let ws = &mut self.state.wheels[i];
-                    ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
-                    ws.puncture_state = ts.puncture_state;
-                    ws.inflation_ratio = ts.inflation_ratio(nom_p);
-                    ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
-                }
-            }
-        }
         step_dynamic_props(&mut self.dynamic_props, stage, dt);
         if !self.dynamic_props.is_empty() {
             let new_origin = self.state.cog_pos_phys - new_rot * self.config.cog_vf;
@@ -3305,13 +3279,6 @@ impl VehicleSim {
         self.state.soft_brake_wall_hit = col_report.soft_brake_wall_hit;
         self.state.brake_wall_respawn_hit = col_report.brake_wall_respawn_hit;
         self.state.spectator_zone_hit = col_report.spectator_zone_hit;
-
-        // Splashing through a water ford increases convective radiator cooling toward ambient.
-        if col_report.water_depth_m > 0.05 {
-            let splash_cool = (col_report.water_depth_m * 4.0).clamp(0.0, 1.0) * 18.0 * dt;
-            let excess = (self.powertrain.radiator_coolant_temp_k - ambient_temp_k).max(0.0);
-            self.powertrain.radiator_coolant_temp_k -= excess * splash_cool.min(0.25);
-        }
 
         // Update derived telemetry.
         let fwd_now = new_rot * Vec3::NEG_Y;
@@ -5626,28 +5593,90 @@ mod snapshot_tests {
             sim.state.damage
         };
 
-        // 1. Severe lateral load under Safe (`wheel_scale = 0.50`): `wheel_axial_damage` must
-        //    saturate past 0.5 up to 1.0 (pre-fix cap was `0.5`).
+        // 1. Severe lateral load under Safe (`wheel_scale = 0.50`, `A2-O1-2`, `A2-O2-2`):
+        //    `steering_rod_damage` (`0x3c0c`) must saturate past 0.5 up to 1.0 (pre-fix cap was `0.5`).
         let dmg_severe_safe = run_lateral_tick(crate::damage_graph::DamageDifficulty::Safe, 6.0, 0.14);
         let max_axial_safe = dmg_severe_safe
-            .wheel_axial_damage
+            .steering_rod_damage
             .iter()
             .copied()
             .fold(0.0_f32, f32::max);
         assert!(
             max_axial_safe > 0.70,
-            "A2-O1-2: wheel_axial_damage under Safe must exceed old 0.50 cap (got {max_axial_safe})"
+            "A2-O1-2/A2-O2-2: steering_rod_damage under Safe must exceed old 0.50 cap (got {max_axial_safe})"
         );
+        assert_eq!(dmg_severe_safe.wheel_axial_damage, [0.0; 4]);
 
         // 2. Moderate lateral load (`f_axial_in` between `28k * ms` and `56k * ms`): Realistic fires
-        //    `wheel_axial_damage` & `hub_damage`, while Safe (`wheel_scale = 0.5`) stays strictly 0.0.
+        //    `steering_rod_damage` & `hub_damage`, while Safe (`wheel_scale = 0.5`) stays strictly 0.0.
         let dmg_mod_real = run_lateral_tick(crate::damage_graph::DamageDifficulty::Realistic, 1.0, 0.105);
         let dmg_mod_safe = run_lateral_tick(crate::damage_graph::DamageDifficulty::Safe, 1.0, 0.105);
-        let real_ax = dmg_mod_real.wheel_axial_damage.iter().copied().fold(0.0_f32, f32::max);
-        let safe_ax = dmg_mod_safe.wheel_axial_damage.iter().copied().fold(0.0_f32, f32::max);
+        let real_ax = dmg_mod_real.steering_rod_damage.iter().copied().fold(0.0_f32, f32::max);
+        let safe_ax = dmg_mod_safe.steering_rod_damage.iter().copied().fold(0.0_f32, f32::max);
         assert!(
             real_ax > 0.01 && safe_ax == 0.0,
-            "A2-O1-2: Safe must scale before axial threshold (real={real_ax}, safe={safe_ax})"
+            "A2-O1-2/A2-O2-2: Safe must scale before axial threshold (real={real_ax}, safe={safe_ax})"
+        );
+
+        // 2b. A2-O2-2 & A2-O2-5: `steering_rod_damage` shortens `steer_rod_len` by `0.015 * dmg`
+        //     (`RBR!0x0053b933`), and `hub_damage != 0` wobbles `spin_axis_vf` cyclically with `spin_angle`
+        //     (`RBR!0x0053a9e0..0x0053aae5`).
+        let mut strut_cfg = CarPhysicsConfig::from_documents(
+            "outer_r2_a2_wobble".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        let s_ok = crate::car_config::StrutKinematicsConfig {
+            valid: true,
+            is_left: true,
+            is_steered: true,
+            top_mount_vf: Vec3::new(0.55, -1.20, 0.55),
+            joint_mount_vf: Vec3::new(0.35, -1.25, 0.05),
+            joint_axis_vf: Vec3::NEG_Y,
+            wishbone_len: 0.35,
+            wishbone_sign: 1.0,
+            steer_mount_vf: Vec3::new(0.30, -1.10, 0.12),
+            steer_axis_vf: Vec3::X,
+            steer_rod_len: 0.36,
+            steer_sign: 1.0,
+            rod_mount_sf: Vec3::new(-0.02, 0.14, 0.08),
+            hub_point_sf: Vec3::new(0.04, 0.0, 0.10),
+            strut_dim_x: 0.0,
+            strut_dim_z_eff: 0.45,
+            wheel_axis_inclination: 0.0,
+            hub_offset: 0.05,
+        };
+        let p0 = s_ok.solve_with_hub_wobble(0.05, 0.0, 0.5, 0.0);
+        let p90 = s_ok.solve_with_hub_wobble(0.05, 0.0, 0.5, std::f32::consts::FRAC_PI_2);
+        let p180 = s_ok.solve_with_hub_wobble(0.05, 0.0, 0.5, std::f32::consts::PI);
+        assert!(
+            (p0.spin_axis_vf - p180.spin_axis_vf).length() > 0.05
+                && (p0.spin_axis_vf - p90.spin_axis_vf).length() > 0.05
+                && (p0.hub_vf - p180.hub_vf).length() > 1e-3,
+            "A2-O2-5: hub_damage=0.5 must wobble spin_axis_vf & hub_vf cyclically with spin_angle (d_axis={:.4}, d_hub={:.5})",
+            (p0.spin_axis_vf - p180.spin_axis_vf).length(),
+            (p0.hub_vf - p180.hub_vf).length()
+        );
+        strut_cfg.wheels[0].strut = s_ok;
+        let mut sim_rod = VehicleSim::new(
+            strut_cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        let steer_before = sim_rod.state.wheels[0].steer_angle;
+        sim_rod.state.damage.steering_rod_damage[0] = 1.0;
+        sim_rod.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        let steer_after = sim_rod.state.wheels[0].steer_angle;
+        assert!(
+            (steer_after - steer_before).abs() > 0.02,
+            "A2-O2-2: steering_rod_damage=1.0 must shorten steer_rod_len and shift steer_angle ({steer_before:.4} -> {steer_after:.4})"
         );
 
         // 3. Top-mount vertical overload (`RBR!0x0053e958 -> 0x0053ab90`):

@@ -2514,7 +2514,8 @@ impl InputManager {
             HShifterMode::AutoDetect => self
                 .active_car_gearbox
                 .as_ref()
-                .is_none_or(|e| e.h_pattern),
+                .and_then(|e| e.h_pattern)
+                .unwrap_or(true),
         }
     }
 

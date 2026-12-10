@@ -4953,13 +4953,7 @@ fn build_rbrhud_telemetry_live(
             (1.0 - avg_wear).clamp(0.0, 1.0)
         }
     });
-    let damage_wheels = std::array::from_fn(|i| {
-        if st.wheels[i].puncture_state != TyrePunctureState::Intact {
-            5
-        } else {
-            dmg_lvl(st.damage.wheel_axial_damage[i].max(st.damage.hub_damage[i].abs()))
-        }
-    });
+    let damage_wheels = std::array::from_fn(|i| dmg_lvl(st.damage.hub_damage[i].abs()));
     let damage_susp = std::array::from_fn(|i| {
         let s = st.damage.damper_fade[i]
             .max(st.damage.top_mount_damage[i])
@@ -5000,11 +4994,7 @@ fn build_rbrhud_telemetry_live(
         oil_temp_c: (coolant_c + 6.0).clamp(45.0, 165.0),
         oil_pressure_bar: (0.4 + 4.2 * oil_health * (st.engine_rpm / 4000.0).clamp(0.25, 1.15))
             .clamp(0.0, 6.0),
-        battery_level_01: if st.hydrolocked {
-            0.0
-        } else {
-            st.damage.engine_health.min(st.damage.starter_health).clamp(0.0, 1.0)
-        },
+        battery_level_01: st.damage.battery_health.clamp(0.0, 1.0),
         // Retail `RBRHUD.dll!0x1039c5b0`: gauge boost pressure in bar (`0.0` at idle / NA / engine off, `Audit C M13`).
         turbo_pressure_bar: if engine_off {
             0.0
@@ -5067,16 +5057,20 @@ fn build_rbrhud_telemetry_live(
                 1.0 - st.damage.gearbox_health
             },
         ),
-        damage_battery: dmg_lvl(
-            (1.0 - st.damage.starter_health).max(1.0 - st.damage.battery_health),
-        ),
+        damage_battery: dmg_lvl(1.0 - st.damage.battery_health),
         damage_exhaust: dmg_lvl(
             [2usize, 12, 13, 14, 15]
                 .iter()
                 .map(|&z| st.damage.deform_zones[z])
                 .fold(0.0f32, f32::max),
         ),
-        damage_steering: dmg_lvl(st.damage.hub_damage[0].abs().max(st.damage.hub_damage[1].abs())),
+        damage_steering: dmg_lvl(
+            st.damage.steering_rod_damage[0]
+                .abs()
+                .max(st.damage.steering_rod_damage[1].abs())
+                .max(st.damage.hub_damage[0].abs())
+                .max(st.damage.hub_damage[1].abs()),
+        ),
         damage_body_front: dmg_lvl(
             [0usize, 1, 7, 8, 9, 10, 11]
                 .iter()
@@ -8637,8 +8631,9 @@ fn configure_session_rules_for_menu(session: &mut StageSession, menu: &LauncherM
     // Exact `RBR!0x00566640..0x00566688`: water-stuck outside-assistance CFH is allowed in ALL
     // modes except Rally Season (`mode == 3`) at Champion tier (0-based `>= 2`, 1-based `>= 3`).
     session.mode_allows_outside_assistance = !(is_champ && season_tier >= 3);
-    let stop_ctrl = !matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. });
-    session.set_stop_control_enabled(stop_ctrl);
+    let is_school = matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. });
+    session.is_rally_school = is_school;
+    session.set_stop_control_enabled(!is_school);
 }
 
 fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu) {
@@ -27903,8 +27898,7 @@ mod tests {
             rig.sim.set_wipers(true);
             rig.sim
                 .step_fixed(&rig.stage_collision, rbr_physics::CarInputs::default(), 0.25);
-            rig.sim.inflict_puncture(rbr_physics::WheelId::FrontLeft, false);
-            assert!(rig.sim.state.wheels[0].puncture_state != rbr_physics::TyrePunctureState::Intact);
+            assert_eq!(rig.sim.state.wheels[0].puncture_state, rbr_physics::TyrePunctureState::Intact);
             rig.recorder.record_step(
                 0.5,
                 &rig.sim.state,
@@ -27954,8 +27948,9 @@ mod tests {
             let rig = app.rig.as_ref().unwrap();
             assert_eq!(rig.sim.state.gear_idx, 2);
             assert!(
-                rig.sim.state.wheels[0].puncture_state != rbr_physics::TyrePunctureState::Intact,
-                "CFH must preserve puncture state"
+                rig.sim.state.damage.radiator_damage >= 0.44
+                    && rig.sim.state.damage.turbo_damage >= 0.29,
+                "CFH must preserve mechanical damage"
             );
         }
 

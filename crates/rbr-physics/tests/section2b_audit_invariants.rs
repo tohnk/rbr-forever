@@ -71,58 +71,46 @@ fn call_for_help_preserves_persistent_damage_wear_and_campaign_restart_restores_
     assert!((sim.state.gearbox_health - 0.82).abs() < 1e-6);
     assert!((sim.state.oil_level - 0.85).abs() < 1e-6);
 
-    // Accumulate mid-stage damage, hydrolock, brake wear, coolant heat, and puncture.
+    // Accumulate mid-stage retail damage, dead engine, brake wear, and coolant heat.
     let crashed = VehicleDamageState {
         engine_health: 0.42,
+        engine_alive: false,
         cylinder_damage: [0.35, 0.35, 0.35, 0.35],
         oil_level: 0.53,
         oil_sump_damage: 0.40,
         gearbox_health: 0.48,
         clutch_health: 0.55,
-        hydrolocked: true,
+        steering_rod_damage: [0.40, 0.0, 0.0, 0.0],
         ..incoming
     };
     sim.set_damage(crashed);
-    assert!(sim.state.hydrolocked, "set_damage must immediately publish hydrolocked");
-    assert!(sim.state.stalled, "hydrolocked damage must immediately latch stalled");
+    assert!(!sim.damage().is_engine_alive(), "set_damage must preserve dead engine");
     assert!((sim.state.gearbox_health - 0.48).abs() < 1e-6);
 
     sim.powertrain.brake_wear[1] = 42_000.0;
     sim.powertrain.engine_coolant_temp_k = 415.0;
-    sim.powertrain.water_intake_load = 0.85;
-    sim.inflict_puncture(WheelId::FrontLeft, true);
-    sim.change_punctured_wheels().expect("stopped spare swap succeeds");
-    sim.inflict_puncture(WheelId::FrontRight, true);
     sim.step_fixed_once(&stage, CarInputs::default());
     let time_before = sim.state.sim_time_s;
     let dmg_before_help = sim.damage();
     let coolant_before_help = sim.powertrain.engine_coolant_temp_k;
-    let water_before_help = sim.powertrain.water_intake_load;
     assert!(time_before > 0.0);
 
-    // Call-for-Help (`reset_sim_time = false`) must preserve damage, wear, temps, spares, punctures,
-    // and keep a hydrolocked engine dead/stalled.
+    // Call-for-Help (`reset_sim_time = false`) must preserve damage, wear, temps, and dead engine.
     sim.reset_to_pose(&stage, Vec3::new(1.0, -5.0, 0.0), Vec3::NEG_Y, false);
     assert_eq!(sim.state.sim_time_s, time_before);
-    assert_eq!(sim.state.spare_wheels_remaining, 1);
-    assert_eq!(sim.state.wheels[1].puncture_state, TyrePunctureState::Flat);
-    assert!(sim.damage().hydrolocked);
-    assert!(sim.state.hydrolocked);
+    assert!(!sim.damage().is_engine_alive());
     assert!(sim.powertrain.stalled);
     assert!(sim.state.stalled);
-    assert_eq!(sim.powertrain.engine_omega, 0.0);
     assert!((sim.damage().engine_health - dmg_before_help.engine_health).abs() < 1e-6);
     assert!((sim.damage().gearbox_health - dmg_before_help.gearbox_health).abs() < 1e-6);
+    assert!((sim.damage().steering_rod_damage[0] - 0.40).abs() < 1e-6);
     assert!((sim.powertrain.brake_wear[1] - 42_000.0).abs() < 1e-3);
     assert!((sim.powertrain.engine_coolant_temp_k - coolant_before_help).abs() < 1e-4);
-    assert!((sim.powertrain.water_intake_load - water_before_help).abs() < 1e-6);
 
     // Full stage restart (`reset`) must restore the INCOMING campaign baseline (neither pristine nor crashed).
     sim.reset(&stage);
     assert_eq!(sim.state.sim_time_s, 0.0);
-    assert_eq!(sim.state.spare_wheels_remaining, 2);
-    assert_eq!(sim.state.wheels[1].puncture_state, TyrePunctureState::Intact);
-    assert!(!sim.damage().hydrolocked);
+    assert!(sim.damage().is_engine_alive());
     assert!((sim.damage().engine_health - incoming.engine_health).abs() < 1e-6);
     assert!((sim.damage().radiator_damage - incoming.radiator_damage).abs() < 1e-6);
     assert!((sim.damage().oil_level - incoming.oil_level).abs() < 1e-6);
@@ -159,7 +147,7 @@ fn starter_active_snapshot_matches_solver_for_auto_and_oilless_cranking() {
     }
     assert!(sim.powertrain.starter_active, "must crank inside 0.5..=2.5 s window");
     assert_eq!(sim.state.starter_active, sim.powertrain.starter_active);
-    assert!(sim.damage().starter_health < 1.0, "cranking must wear starter_health");
+    assert!(sim.damage().battery_health < 1.0, "A2-O2-9: cranking must drain battery_health");
 
     // Pressing manual starter on an oilless (dead) engine: solver refuses crank, snapshot matches `false`.
     sim.set_damage(VehicleDamageState {
@@ -614,19 +602,23 @@ fn service_park_damage_channels_are_isolated_and_zero_based_cylinders_map_biject
     let mut dmg_corner = VehicleDamageState::default();
     dmg_corner.top_mount_damage[2] = 0.45;
     dmg_corner.damper_fade[2] = 0.65;
-    dmg_corner.wheel_axial_damage[2] = 0.35;
+    dmg_corner.hub_damage[2] = 0.35;
+    dmg_corner.steering_rod_damage[2] = 0.25;
     assert!((dmg_corner.part_damage_01("TopMount_LR") - 0.45).abs() < 1e-5);
     assert!((dmg_corner.part_damage_01("damper_LB") - 0.65).abs() < 1e-5);
     assert!((dmg_corner.part_damage_01("HubLB") - 0.35).abs() < 1e-5);
+    assert_eq!(dmg_corner.part_severity_tier(151), 3, "A2-O2-2: CSuspensionHubDamage reads hub_damage[2]");
+    assert_eq!(dmg_corner.part_severity_tier(144), 2, "A2-O2-2: CSuspensionSteeringRodDamage reads steering_rod_damage[2]");
     dmg_corner.repair_part("TopMount_LR");
     assert_eq!(dmg_corner.top_mount_damage[2], 0.0);
     assert!((dmg_corner.damper_fade[2] - 0.65).abs() < 1e-5, "TopMount_LR repair must not clear damper_LB");
-    assert!((dmg_corner.wheel_axial_damage[2] - 0.35).abs() < 1e-5, "TopMount_LR repair must not clear HubLB");
+    assert!((dmg_corner.hub_damage[2] - 0.35).abs() < 1e-5, "TopMount_LR repair must not clear HubLB");
     dmg_corner.repair_part("damper_LB");
     assert_eq!(dmg_corner.damper_fade[2], 0.0);
-    assert!((dmg_corner.wheel_axial_damage[2] - 0.35).abs() < 1e-5);
+    assert!((dmg_corner.hub_damage[2] - 0.35).abs() < 1e-5);
     dmg_corner.repair_part("HubLB");
-    assert_eq!(dmg_corner.wheel_axial_damage[2], 0.0);
+    assert_eq!(dmg_corner.hub_damage[2], 0.0);
+    assert!((dmg_corner.steering_rod_damage[2] - 0.25).abs() < 1e-5, "HubLB repair must not clear steering_rod_damage");
 
     // 0-based Cylinder00..03 map to indices 0..3.
     let mut dmg_cyl = VehicleDamageState {
@@ -859,12 +851,11 @@ fn auto_shift_reverse_braking_and_spare_speed_boundary() {
     );
     assert_ne!(sim.state.target_gear, 2, "braking at -20 m/s must not trigger stop-to-1st shortcut");
 
-    // Spare wheel swap enforces strict `< 4.0 km/h`.
+    // A2-O2-8: AuthenticNgp75 has no tyre puncture / spare-wheel swap mechanics (`inflict_puncture` is no-op).
     sim.inflict_puncture(WheelId::FrontLeft, true);
-    sim.state.speed_kmh = 4.0;
-    assert!(sim.change_punctured_wheels().is_err());
+    assert_eq!(sim.state.wheels[0].puncture_state, TyrePunctureState::Intact);
     sim.state.speed_kmh = 3.99;
-    assert_eq!(sim.change_punctured_wheels(), Ok(1));
+    assert!(sim.change_punctured_wheels().is_err());
 }
 
 proptest! {

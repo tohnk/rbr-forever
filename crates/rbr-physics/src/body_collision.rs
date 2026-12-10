@@ -2732,23 +2732,11 @@ fn step_chassis_collision_static_core(
         }
     }
 
-    // Pass 5: `.col` water volume hydrodynamic splash drag.
+    // Pass 5: `.col` water volume depth query for splash FX & deep-water stuck detection
+    // (`RBR!0x0053dad0..0x0053daf6`, `A2-O2-6`: retail RBR + NGP 7.5 applies no hydrodynamic
+    // hull drag or yaw damping forces; `water_depth` feeds splash particles & stuck timer only).
     let hull_bottom_z = cog_pos.z - (cog_vf.z - bounds.bottom_z).max(0.10);
-    let water_depth = stage.query_water_depth(Vec3::new(cog_pos.x, cog_pos.y, hull_bottom_z));
-    report.water_depth_m = water_depth;
-    if water_depth > 0.0 {
-        let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
-        let v_len = v_horiz.length();
-        if v_len > 0.001 {
-            let submerged_area = (bounds.half_width * 2.0) * water_depth.clamp(0.0, 0.55);
-            let rho_water = 1_000.0f32;
-            let cd_splash = 0.45f32;
-            let drag_mag = (0.5 * rho_water * cd_splash * submerged_area * v_len * v_len)
-                .min(2.5 * mass_kg * 9.81);
-            *total_force -= (v_horiz / v_len) * drag_mag;
-            total_torque.z += -angular_vel.z * submerged_area * 1_800.0;
-        }
-    }
+    report.water_depth_m = stage.query_water_depth(Vec3::new(cog_pos.x, cog_pos.y, hull_bottom_z));
 
     // Pass 6: High-spin quadratic angular velocity damping (`RichardBurnsRally_SSE.exe!0x004e7dc0`).
     let w_mag = angular_vel.length();

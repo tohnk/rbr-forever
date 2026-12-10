@@ -1067,7 +1067,7 @@ fn load_pacenotes(
             control_notes.push(cn);
             continue;
         }
-        if (0x0fea..=0x0fff).contains(&id) {
+        if crate::pacenote::is_non_callout_metadata_id(id) {
             continue;
         }
         match id {

@@ -698,9 +698,26 @@ impl StrutKinematicsConfig {
     /// - `strut_travel`: RBR spring/strut travel (`InnerBumpRubberPos` at full bump .. `OuterBumpRubberPos` at full droop).
     /// - `rack_pos`: linear steering rack displacement along `steer_axis_vf` (m; `0.0` at center).
     ///
+    /// Solves the 3D strut pose (without dynamic hub wobble).
+    ///
     /// Provenance: rbr_sse_non4gb:0x0053b900, rbr_sse_non4gb:0x0053cf30
     #[must_use]
     pub fn solve(&self, strut_travel: f32, rack_pos: f32) -> StrutPose {
+        self.solve_with_hub_wobble(strut_travel, rack_pos, 0.0, 0.0)
+    }
+
+    /// Exact retail `RBR!0x0053a9e0..0x0053aae5` & `0x0053b900..0x0053c800` strut pose solver
+    /// including per-tick damaged-hub spin wobble (`amp = 0.07 * clamp(2.0 * hub_damage, -1.0, 1.0)`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0053a9e0, rbr_sse_non4gb:0x0053b900, rbr_sse_non4gb:0x0053c784
+    #[must_use]
+    pub fn solve_with_hub_wobble(
+        &self,
+        strut_travel: f32,
+        rack_pos: f32,
+        hub_damage: f32,
+        spin_angle_rad: f32,
+    ) -> StrutPose {
         let sign_x = if self.is_left { 1.0f32 } else { -1.0f32 };
         let fallback = StrutPose {
             ball_joint_vf: self.joint_mount_vf,
@@ -795,11 +812,27 @@ impl StrutKinematicsConfig {
         let sf_y_vf = s_axis.cross(sf_x_vf).normalize_or(Vec3::Y);
         let sf_z_vf = sf_x_vf.cross(sf_y_vf).normalize_or(Vec3::Z);
 
-        // 4. Wheel spindle orientation (`0x0053cf30`: `ha_sf = (cos(incl), 0, sin(incl))`).
+        // 4. Wheel spindle orientation (`0x0053cf30` base `(cos(incl), 0, sin(incl))` +
+        //    per-tick damaged-hub wobble `RBR!0x0053a9e0..0x0053aae5`, `A2-O2-5`):
+        //    when `hub_damage != 0.0`, `amp = 0.07 * clamp(2 * hub_damage, -1, 1)`,
+        //    `ha_sf = normalize((cos(incl), 0, sin(incl)) + amp*cos(spin)*(-sin(incl), 0, cos(incl)) + (0, -amp*sin(spin), 0))`.
         let (sin_i, cos_i) = self.wheel_axis_inclination.sin_cos();
-        let spin_axis_vf = (sf_x_vf * cos_i + sf_z_vf * sin_i).normalize_or(Vec3::new(sign_x, 0.0, 0.0));
+        let ha_sf = if hub_damage.is_finite() && hub_damage != 0.0 && spin_angle_rad.is_finite() {
+            let amp = 0.07 * (2.0 * hub_damage).clamp(-1.0, 1.0);
+            let (sin_s, cos_s) = spin_angle_rad.sin_cos();
+            Vec3::new(
+                cos_i - amp * cos_s * sin_i,
+                -amp * sin_s,
+                sin_i + amp * cos_s * cos_i,
+            )
+            .normalize_or(Vec3::new(cos_i, 0.0, sin_i))
+        } else {
+            Vec3::new(cos_i, 0.0, sin_i)
+        };
+        let spin_axis_vf = (sf_x_vf * ha_sf.x + sf_y_vf * ha_sf.y + sf_z_vf * ha_sf.z)
+            .normalize_or(Vec3::new(sign_x, 0.0, 0.0));
 
-        // Wheel hub position (`local_2c0 + R_sf * hub_point_sf - spin * HubOffset`).
+        // Wheel hub position (`local_2c0 + R_sf * hub_point_sf - spin * HubOffset`, `0x0053c7cd..0x0053c7ff`).
         let hub_vf = ball_joint
             + sf_x_vf * self.hub_point_sf.x
             + sf_y_vf * self.hub_point_sf.y

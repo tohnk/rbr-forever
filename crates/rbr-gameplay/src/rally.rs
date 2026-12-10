@@ -4630,7 +4630,7 @@ mod tests {
         let tree = rbr_formats::season::RepairPartTree::parse_bytes(ini.as_bytes()).unwrap();
 
         let mut dmg = VehicleDamageState {
-            starter_health: 0.35,
+            battery_health: 0.35,
             ..VehicleDamageState::default()
         };
         // NGP `0x1005fc10` averages all 8 rim floats (4 radial + 4 axial); mean = 4*0.60/8 = 0.30 -> tier 1!
@@ -4678,7 +4678,7 @@ mod tests {
         let mut b_wear = wear.brake_wear;
         let _ = sp.apply_repairs_with_wear(&mut dmg, &mut t_wear, &mut b_wear);
 
-        assert_eq!(dmg.starter_health, 1.0, "starter must repair via battery/starter pid 34/33");
+        assert_eq!(dmg.battery_health, 1.0, "battery must repair via battery pid 34");
         assert_eq!(dmg.rim_quadrant_damage[1], [0.0; 4], "wheel_RF pid 125 must clear RF rim");
         assert_eq!(dmg.top_mount_damage[1], 0.0, "pid 130 must repair RF top-mount despite name typo");
         assert_eq!(t_wear[1], [0.0; 8], "selected tyre_RF (126) must clear RF tyre sectors");

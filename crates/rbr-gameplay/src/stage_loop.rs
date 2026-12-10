@@ -479,8 +479,11 @@ pub struct StageSession {
     pub wrong_way_active: bool,
     /// Active `MSG_RETIRE_OFFSTAGE` countdown remaining in seconds (`RBR!0x00579e7e`).
     offstage_retire_countdown_s: Option<f32>,
-    /// Active Champion-tier rescue helicopter retirement countdown (`24.0 s`, `RBR!0x0049c170`).
+    /// Active Champion-tier / fatal-damage rescue helicopter retirement countdown (`24.0 s`, `RBR!0x0049c170`).
     rescue_heli_retire_countdown_s: Option<f32>,
+    /// Pending [`StageRetireReason`] emitted when `rescue_heli_retire_countdown_s` expires
+    /// (`SpectatorIncident` for `case 3`, `TerminalDamage` for `case 1` `DangerousAcceleration`).
+    rescue_heli_retire_reason: StageRetireReason,
     /// Accumulated seconds spent with terminal engine/hydrolock failure (kept for snapshot compat).
     terminal_damage_timer_s: f32,
     /// Retail `car+0x9ec` deep-water immersion timer (`RBR!0x004ea3ba`: accumulates `dt` while
@@ -531,6 +534,9 @@ pub struct StageSession {
     /// True during Championship rally runs so progressive false-start penalties `[10, 15, 30, 600]`
     /// and 4th false-start exclusion apply (`RBR!0x005d0810`, `0x0057954b`).
     pub is_championship_rally: bool,
+    /// True during Rally School lessons (`[CGameflow] == 7`, `RBR!0x005662c0`): `OnRetireCar`
+    /// aborts immediately (`0x00566314`) instead of running Rescue Helicopter / `1.0 s` OffStage countdowns.
+    pub is_rally_school: bool,
     /// Prior jump-start count carried into this Championship stage (`0..=3`, `RBR!0x005d07a0`).
     pub rally_false_starts_prior: u32,
     /// Authored `.dls` Section-8 marshal StopControl sphere (`RBR!0x0047a419` / `0x00478b50`).
@@ -738,6 +744,7 @@ impl StageSession {
             wrong_way_active: false,
             offstage_retire_countdown_s: None,
             rescue_heli_retire_countdown_s: None,
+            rescue_heli_retire_reason: StageRetireReason::SpectatorIncident,
             terminal_damage_timer_s: 0.0,
             water_stuck_timer_s: 0.0,
             stopped_sample_accum_s: 0.0,
@@ -760,6 +767,7 @@ impl StageSession {
             outside_assistance_flip_started: false,
             last_car_forward_phys: Vec3::NEG_Y,
             is_championship_rally: false,
+            is_rally_school: false,
             rally_false_starts_prior: 0,
             stop_control_sphere: None,
             stop_control_enabled: false,
@@ -1732,12 +1740,10 @@ impl StageSession {
                     .iter()
                     .any(|&d| d.is_finite() && d >= 0.85);
                 maybe_emit_damage(DamageSpeechKind::SteeringBroke, steer_broken);
-                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[1]`): flat battery / exhausted starter
-                // (`batterys_flat.ogg`, `starter_health <= 0.05` or `!starter_intact` / `battery < 0.5`).
-                let battery_flat = !vehicle.damage.starter_intact
-                    || vehicle.damage.battery_health < 0.50
-                    || (vehicle.damage.starter_health.is_finite()
-                        && vehicle.damage.starter_health <= 0.05);
+                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[1]`): flat battery / broken starter
+                // (`batterys_flat.ogg`, `!starter_intact` or `battery_health < 0.50`, `RBR!0x00504912`).
+                let battery_flat =
+                    !vehicle.damage.starter_intact || vehicle.damage.battery_health < 0.50;
                 maybe_emit_damage(DamageSpeechKind::BatteryFlat, battery_flat);
                 // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[7]`): thermal engine seizure or
                 // `RBR!0x004ef680` 5% catastrophic fire (`weve_got_fire.ogg`).
@@ -1826,7 +1832,7 @@ impl StageSession {
                     self.rescue_heli_fade_alpha = compute_rescue_heli_fade_alpha(elapsed);
                     if *rem <= 0.0 {
                         self.rescue_heli_fade_alpha = 0.0;
-                        if let Some(ev) = self.retire_now(StageRetireReason::SpectatorIncident) {
+                        if let Some(ev) = self.retire_now(self.rescue_heli_retire_reason) {
                             events.push(ev);
                         }
                     }
@@ -1835,7 +1841,6 @@ impl StageSession {
                     if *rem <= 0.0
                         && let Some(ev) = self.retire_now(StageRetireReason::OffStage)
                     {
-                        events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli));
                         events.push(ev);
                     }
                 } else {
@@ -1871,18 +1876,26 @@ impl StageSession {
                         && self.race_time_s >= STOPPED_MIN_STAGE_TIME_S
                     {
                         if vehicle.fatal_acceleration_triggered {
-                            // Retail `RBR!0x004e9b33..0x004e9bc3`: `DangerousAcceleration` latch
-                            // `[car+0x1668]` immediately retires once stopped (`race_time >= 5 s`).
-                            if let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage) {
-                                events.push(StageEvent::IncidentSpeech(
-                                    IncidentSpeechKind::SendHeli,
-                                ));
-                                events.push(ev);
+                            // Retail `RBR!0x004e9b33..0x004e9bb9` -> `CGameflow::OnRetireCar` (`0x005662c0`):
+                            // `DangerousAcceleration` (`case 1`) aborts immediately only in Rally School
+                            // (`[CGameflow] == 7`); all other modes arm the `24.0 s` Rescue Helicopter
+                            // extraction (`0x005662e5 -> 0x0049bc90`) without emitting `SendHeli` (`A4-O2-2`).
+                            if self.is_rally_school {
+                                if let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage)
+                                {
+                                    events.push(ev);
+                                }
+                            } else {
+                                self.arm_rescue_helicopter_retire_with_reason(
+                                    StageRetireReason::TerminalDamage,
+                                    "TERMINAL DAMAGE — RETIRING...",
+                                );
                             }
                         } else if self.water_stuck_timer_s >= 1.0 {
-                            // Retail `RBR!0x004e9b5d..0x004e9b9d`: stuck in > 0.5 m water >= 1.0 s.
-                            // Triggers outside-assistance reset (`0x004e8df0`) when permitted by mode;
-                            // retires ONLY when outside assistance is disallowed.
+                            // Retail `RBR!0x004e9b5d..0x004e9bc3` -> `CGameflow::OnRetireCar` (`case 4`):
+                            // stuck in > 0.5 m water >= 1.0 s triggers outside-assistance reset when
+                            // permitted; otherwise aborts immediately in Rally School or arms `1.0 s`
+                            // `MSG_RETIRE_OFFSTAGE` (`0x00566306 -> 0x00573950`) without `SendHeli` (`A4-O2-3`).
                             if self.mode_allows_outside_assistance {
                                 self.water_stuck_timer_s = 0.0;
                                 // Retail `RBR!0x004e9b6c..0x004e9b9d -> 0x005293e0` (`A4-O1-3`):
@@ -1894,21 +1907,25 @@ impl StageSession {
                                 {
                                     events.push(ev);
                                 }
-                            } else if let Some(ev) =
-                                self.retire_now(StageRetireReason::TerminalDamage)
-                            {
-                                events.push(StageEvent::IncidentSpeech(
-                                    IncidentSpeechKind::SendHeli,
-                                ));
-                                events.push(ev);
+                            } else if self.is_rally_school {
+                                if let Some(ev) = self.retire_now(StageRetireReason::OffStage) {
+                                    events.push(ev);
+                                }
+                            } else {
+                                self.arm_offstage_retire();
                             }
                         } else if self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP && !drivable {
-                            if let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage) {
-                                events.push(StageEvent::IncidentSpeech(
-                                    IncidentSpeechKind::SendHeli,
-                                ));
-                                events.push(ev);
-                            }
+                            // Retail `RBR!0x004e9bc6..0x004e9c5b` + `CHUD::OnCarStandStill` (`0x005735b0`,
+                            // `NGP!0x100f9834..0x100f9897`, `A4-O2-1`): stopped non-drivable car emits
+                            // `CSigCarStandStill(1)` (`[CHUD+0x2d0] = 4.0 s`, `"MSG_DAMAGE_PC"`) and
+                            // suppresses CFH without retiring the stage or emitting `SendHeli`.
+                            self.cfh_prompt_active = false;
+                            self.banner = Some(StageBanner {
+                                title: "CAR DAMAGED".to_string(),
+                                subtitle: "CAR IS TOO DAMAGED TO CONTINUE".to_string(),
+                                kind: BannerKind::Warning,
+                                remaining_s: 4.0,
+                            });
                         } else if self.rollover_timer_s > FEW_WHEELS_CFH_PROMPT_S
                             || self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
                         {
@@ -1949,10 +1966,25 @@ impl StageSession {
     /// `RBR!0x00579e29` -> `0x0049c170`), locking controls for `30.0 s` (`0x004e8fe7`) and seeding
     /// deterministic chopper yaw + observer camera direction (`0x0049bc90`). Returns `true` on initial arm.
     pub fn arm_rescue_helicopter_retire(&mut self) -> bool {
+        self.arm_rescue_helicopter_retire_with_reason(
+            StageRetireReason::SpectatorIncident,
+            "SPECTATOR INCIDENT — RETIRING...",
+        )
+    }
+
+    /// Arms the retail `24.0 s` `CRescueHelicopter` countdown (`RBR!0x0049bc90` / `0x0049c170`)
+    /// with an explicit terminal [`StageRetireReason`] and banner subtitle (`case 1` fatal
+    /// acceleration -> `TerminalDamage`, `case 3` spectator incident -> `SpectatorIncident`).
+    pub fn arm_rescue_helicopter_retire_with_reason(
+        &mut self,
+        reason: StageRetireReason,
+        subtitle: &str,
+    ) -> bool {
         if matches!(self.phase, StagePhase::Running)
             && self.rescue_heli_retire_countdown_s.is_none()
         {
             self.rescue_heli_retire_countdown_s = Some(RESCUE_HELICOPTER_RETIRE_DELAY_S);
+            self.rescue_heli_retire_reason = reason;
             self.rescue_heli_elapsed_s = 0.0;
             self.rescue_heli_fade_alpha = 1.0;
             self.control_lock_remaining_s = 30.0;
@@ -1973,7 +2005,7 @@ impl StageSession {
             };
             self.banner = Some(StageBanner {
                 title: "RESCUE HELICOPTER".to_string(),
-                subtitle: "SPECTATOR INCIDENT — RETIRING...".to_string(),
+                subtitle: subtitle.to_string(),
                 kind: BannerKind::Warning,
                 remaining_s: RESCUE_HELICOPTER_RETIRE_DELAY_S,
             });
@@ -2427,28 +2459,37 @@ mod tests {
             "dead engine coasting downhill must NOT retire in 5 s"
         );
 
-        // Stopped car with dead engine: still running at 6.0 s, retires after > 25 stopped ticks (~18.1 s).
+        // Stopped car with dead engine (`A4-O2-1`, `RBR!0x004e9bc6 -> CHUD::OnCarStandStill 0x005735b0`):
+        // stays `StagePhase::Running` even past 25 stopped ticks (~18.1 s), suppressing CFH and
+        // showing the 4.0 s `MSG_DAMAGE_PC` banner without retiring or emitting `SendHeli`.
         let mut s_dmg = make_sess();
-        let dead = VehicleState {
-            hydrolocked: true,
+        let mut dead = VehicleState {
             is_mechanically_drivable: false,
             ..VehicleState::default()
         };
-        for _ in 0..60 {
-            s_dmg.update(&dead, &CarInputs::default(), 0.1);
+        dead.damage.engine_alive = false;
+        let mut dmg_sent_heli = false;
+        for _ in 0..200 {
+            let evs = s_dmg.update(&dead, &CarInputs::default(), 0.1);
+            if evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)))
+            {
+                dmg_sent_heli = true;
+            }
         }
         assert!(matches!(s_dmg.phase, StagePhase::Running));
-        for _ in 0..140 {
-            s_dmg.update(&dead, &CarInputs::default(), 0.1);
-        }
-        assert!(matches!(
-            s_dmg.phase,
-            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
-        ));
-        assert_eq!(s_dmg.stopped_ticks, 0);
-        // Deep-water > 0.5 m immersion timer (`RBR!0x004ea3ba` + `0x004e9b47`): retires in
-        // Champion Season (`mode_allows_outside_assistance == false`, `0x00566640`) once
-        // `race_time_s >= 5.0`, `stopped_ticks >= 1`, and `water_stuck_timer_s >= 1.0 s`.
+        assert!(!s_dmg.cfh_prompt_active);
+        assert!(!dmg_sent_heli, "A4-O2-1: standstill damage banner must NOT emit SendHeli");
+        assert!(
+            s_dmg.banner.as_ref().is_some_and(|b| b.title == "CAR DAMAGED"),
+            "A4-O2-1: expected 4.0 s MSG_DAMAGE_PC banner, got {:?}",
+            s_dmg.banner
+        );
+        // Deep-water > 0.5 m immersion timer (`RBR!0x004ea3ba` + `0x004e9b47 -> case 4`, `A4-O2-3`):
+        // in Champion Season (`mode_allows_outside_assistance == false`, `!is_rally_school`), once
+        // `race_time_s >= 5.0`, `stopped_ticks >= 1`, and `water_stuck_timer_s >= 1.0 s`, arms the
+        // `1.0 s` `MSG_RETIRE_OFFSTAGE` countdown and retires with `OffStage` (no `SendHeli`).
         let mut s_water = make_sess();
         s_water.mode_allows_outside_assistance = false;
         for _ in 0..50 {
@@ -2458,12 +2499,41 @@ mod tests {
             water_depth_m: 0.75,
             ..VehicleState::default()
         };
-        for _ in 0..20 {
-            s_water.update(&submerged, &CarInputs::default(), 0.1);
+        let mut water_sent_heli = false;
+        for _ in 0..14 {
+            let evs = s_water.update(&submerged, &CarInputs::default(), 0.1);
+            water_sent_heli |= evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)));
+        }
+        assert!(
+            matches!(s_water.phase, StagePhase::Running) && s_water.offstage_retire_countdown_s.is_some(),
+            "A4-O2-3: deep-water stuck must arm 1.0 s OffStage countdown before finishing"
+        );
+        for _ in 0..15 {
+            let evs = s_water.update(&submerged, &CarInputs::default(), 0.1);
+            water_sent_heli |= evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)));
         }
         assert!(matches!(
             s_water.phase,
-            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
+        ));
+        assert!(!water_sent_heli, "A4-O2-3: case 4 OffStage retirement must NOT emit SendHeli");
+        // Rally School (`is_rally_school == true`) aborts deep-water stuck immediately on trigger.
+        let mut s_water_school = make_sess();
+        s_water_school.mode_allows_outside_assistance = false;
+        s_water_school.is_rally_school = true;
+        for _ in 0..50 {
+            s_water_school.update(&ok_state, &CarInputs::default(), 0.1);
+        }
+        for _ in 0..15 {
+            s_water_school.update(&submerged, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(
+            s_water_school.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
         ));
         // `reset()` clears `total_steps`, `offstage_retire_countdown_s`, `terminal_damage_timer_s`,
         // and `water_stuck_timer_s`.
@@ -2576,26 +2646,19 @@ mod tests {
         }
         assert!(saw_wrong_way, "sustained opposite driving must emit WrongWay");
 
-        // SendHeli on TerminalDamage retirement (after > 25 stopped ticks = ~18.06 s).
-        let dead = VehicleState {
-            hydrolocked: true,
-            is_mechanically_drivable: false,
-            ..VehicleState::default()
-        };
-        let mut saw_send_heli = false;
-        for _ in 0..200 {
-            let evs = sess.update(&dead, &CarInputs::default(), 0.1);
-            if evs
-                .iter()
-                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)))
-            {
-                saw_send_heli = true;
-            }
-        }
-        assert!(saw_send_heli, "terminal damage retirement must emit SendHeli");
+        // SendHeli fires strictly on Champion-tier SpectatorIncident (`case 3`, `RBR!0x00577570`),
+        // NOT on stopped non-drivable standstill (`A4-O2-1`).
+        sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
+        let spec_out = sess.handle_spectator_incident();
+        assert!(matches!(
+            spec_out,
+            Some(SpectatorIncidentOutcome::RescueHelicopterArmed {
+                event: StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli),
+            })
+        ));
 
         // RA-10: Bump-stop `StageEvent::SuspensionHit` (`compression_ratio > 0.80`) +
-        // `DamageSpeechKind::BatteryFlat` (`starter_health <= 0.05`) +
+        // `DamageSpeechKind::BatteryFlat` (`battery_health < 0.50`, `A2-O2-9`) +
         // `DamageSpeechKind::EngineFire` (dead engine + overheat >= 393.15 K).
         sess.reset();
         let mut st_ra10 = VehicleState::default();
@@ -2604,7 +2667,7 @@ mod tests {
         }
         st_ra10.wheels[0].grounded = true;
         st_ra10.wheels[0].compression_ratio = 0.92;
-        st_ra10.damage.starter_health = 0.02;
+        st_ra10.damage.battery_health = 0.40;
         st_ra10.damage.oil_pump_health = 0.05;
         st_ra10.engine_temp_k = 415.0;
         let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
@@ -2614,7 +2677,7 @@ mod tests {
         );
         assert!(
             ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::BatteryFlat))),
-            "RA-10: starter_health <= 0.05 must emit BatteryFlat, got {ev_ra10:?}"
+            "RA-10: battery_health < 0.50 must emit BatteryFlat, got {ev_ra10:?}"
         );
         assert!(
             ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::EngineFire))),
@@ -3200,8 +3263,9 @@ mod tests {
         assert!(s_ok.cfh_prompt_active, "stopped drivable car must surface CFH prompt");
 
         // 2. Non-drivable car (`is_mechanically_drivable = false` with ALIVE engine, e.g. broken
-        //    gear actuator / 3 broken driveshafts) stays Running through 25 stopped ticks (~17.36 s),
-        //    then retires with `TerminalDamage` + `SendHeli` on the 26th stopped tick (~18.06 s)!
+        //    gear actuator / 3 broken driveshafts, `A4-O2-1` `RBR!0x004e9bc6 -> 0x005735b0`):
+        //    on the 26th stopped tick (~18.06 s) shows `MSG_DAMAGE_PC` (`4.0 s`) and suppresses
+        //    CFH while remaining `StagePhase::Running` (no auto-retire, no `SendHeli`).
         let mut s_dead = make_session();
         let v_dead = VehicleState {
             cog_pos_phys: Vec3::new(0.0, -20.0, 0.0),
@@ -3209,7 +3273,7 @@ mod tests {
             ..VehicleState::default()
         };
         let dt = 0.05;
-        let mut retired_at_s = None;
+        let mut banner_at_s = None;
         let mut sent_heli = false;
         for step in 1..=500 {
             let evs = s_dead.update(&v_dead, &CarInputs::default(), dt);
@@ -3219,20 +3283,20 @@ mod tests {
             {
                 sent_heli = true;
             }
-            if matches!(
-                s_dead.phase,
-                StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
-            ) {
-                retired_at_s = Some(step as f32 * dt);
-                break;
+            if banner_at_s.is_none()
+                && s_dead.banner.as_ref().is_some_and(|b| b.title == "CAR DAMAGED")
+            {
+                banner_at_s = Some(step as f32 * dt);
             }
         }
-        let t_ret = retired_at_s.expect("non-drivable car must retire after 26 NGP stopped ticks");
+        let t_ban = banner_at_s.expect("non-drivable car must show MSG_DAMAGE_PC after 26 NGP stopped ticks");
         assert!(
-            (17.9..=18.3).contains(&t_ret),
-            "NGP 26 * (500/720) = 18.056 s retirement expected, got {t_ret:.2} s"
+            (17.9..=18.3).contains(&t_ban),
+            "NGP 26 * (500/720) = 18.056 s MSG_DAMAGE_PC trigger expected, got {t_ban:.2} s"
         );
-        assert!(sent_heli, "mechanical drivability retirement must emit SendHeli");
+        assert!(matches!(s_dead.phase, StagePhase::Running), "A4-O2-1: standstill must not auto-retire");
+        assert!(!s_dead.cfh_prompt_active, "A4-O2-1: standstill damage must suppress CFH prompt");
+        assert!(!sent_heli, "A4-O2-1: standstill damage must NOT emit SendHeli");
 
         // 3. Exact `rbr_sse_non4gb:0x004e7730` CFH polarity & `.col` bit-15 ground raycast gates.
         //    (Use `s_ok`, which is Running at `race_time_s = 25.0 s >= 2.0 s`.)
@@ -3379,7 +3443,9 @@ mod tests {
         assert_eq!(s_rng.capture_or_restore_restart_rng_seed(true, 0x9999_9999), 0xABCD_1234);
         assert_eq!(s_rng.capture_or_restore_restart_rng_seed(false, 0x5555_6666), 0x5555_6666);
 
-        // 3. `DangerousAcceleration` fatal latch retires once stopped (`race_time >= 5.0 s`).
+        // 3. `DangerousAcceleration` (`A4-O2-2`, `RBR!0x004e9b33 -> CGameflow::OnRetireCar case 1`):
+        //    outside Rally School arms the `24.0 s` Rescue Helicopter countdown (no `SendHeli`) and
+        //    finishes with `TerminalDamage`; in Rally School aborts immediately.
         let mut s_fatal = make_sess();
         let ok = VehicleState {
             is_mechanically_drivable: true,
@@ -3393,11 +3459,40 @@ mod tests {
             is_mechanically_drivable: true,
             ..VehicleState::default()
         };
+        let mut fatal_heli_cue = false;
         for _ in 0..10 {
-            s_fatal.update(&fatal_state, &CarInputs::default(), 0.1);
+            let evs = s_fatal.update(&fatal_state, &CarInputs::default(), 0.1);
+            fatal_heli_cue |= evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)));
+        }
+        assert!(
+            matches!(s_fatal.phase, StagePhase::Running) && s_fatal.is_rescue_helicopter_active(),
+            "A4-O2-2: DangerousAcceleration outside Rally School must arm 24.0 s Rescue Helicopter"
+        );
+        assert!(!fatal_heli_cue, "A4-O2-2: case 1 Rescue Helicopter must NOT emit SendHeli");
+        for _ in 0..245 {
+            let evs = s_fatal.update(&fatal_state, &CarInputs::default(), 0.1);
+            fatal_heli_cue |= evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)));
         }
         assert!(matches!(
             s_fatal.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
+        ));
+        assert!(!fatal_heli_cue);
+
+        let mut s_fatal_school = make_sess();
+        s_fatal_school.is_rally_school = true;
+        for _ in 0..55 {
+            s_fatal_school.update(&ok, &CarInputs::default(), 0.1);
+        }
+        for _ in 0..10 {
+            s_fatal_school.update(&fatal_state, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(
+            s_fatal_school.phase,
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
         ));
 

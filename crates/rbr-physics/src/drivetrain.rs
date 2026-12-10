@@ -581,17 +581,8 @@ impl VehicleDamageState {
             } else {
                 0.0
             };
-            let any_radial_rim = self.rim_quadrant_damage[c]
-                .iter()
-                .any(|&v| v.is_finite() && v > 0.0);
-            if any_radial_rim {
-                for q in 0..4 {
-                    snap.wheels[c][5 + q] = unit(self.rim_quadrant_damage[c][q], 0.0);
-                }
-            } else {
-                snap.wheels[c][5] = unit(self.wheel_axial_damage[c], 0.0);
-            }
             for q in 0..4 {
+                snap.wheels[c][5 + q] = unit(self.rim_quadrant_damage[c][q], 0.0);
                 snap.wheels[c][9 + q] = unit(self.rim_axial_quadrant_damage[c][q], 0.0);
             }
             snap.shocks[c] = unit(self.damper_fade[c], 0.0);
@@ -766,7 +757,7 @@ impl VehicleDamageState {
         let mut top_mount_damage_side = [0.0f32; 4];
         let mut steering_rod_damage = [0.0f32; 4];
         let mut control_arm_damage = [0.0f32; 4];
-        let mut wheel_axial_damage = [0.0f32; 4];
+        let wheel_axial_damage = [0.0f32; 4];
         let mut hub_damage = [0.0f32; 4];
         let mut rim_quadrant_damage = [[0.0f32; 4]; 4];
         let mut rim_axial_quadrant_damage = [[0.0f32; 4]; 4];
@@ -789,7 +780,6 @@ impl VehicleDamageState {
             } else {
                 0.0
             };
-            wheel_axial_damage[c] = unit(snap.wheels[c][5], 0.0);
             for q in 0..4 {
                 rim_quadrant_damage[c][q] = unit(snap.wheels[c][5 + q], 0.0);
                 rim_axial_quadrant_damage[c][q] = unit(snap.wheels[c][9 + q], 0.0);
@@ -943,7 +933,11 @@ impl VehicleDamageState {
         let cyl = self.cylinder_damage.iter().copied().map(clamp_dmg).sum::<f32>() * 0.25;
         let susp = (self.damper_fade.iter().copied().map(clamp_dmg).sum::<f32>()
             + self.top_mount_damage.iter().copied().map(clamp_dmg).sum::<f32>()
-            + self.wheel_axial_damage.iter().copied().map(clamp_dmg).sum::<f32>()
+            + self
+                .steering_rod_damage
+                .iter()
+                .map(|v| clamp_dmg(v.abs()))
+                .sum::<f32>()
             + self
                 .hub_damage
                 .iter()
@@ -1170,16 +1164,8 @@ impl VehicleDamageState {
             31 => if !self.gear_actuator_intact { 4 } else { 0 },
             // `CClutchDamage::vfn_00` (`0x00500e90`).
             32 => self.clutch_damage_level(),
-            // `CStarterDamage::vfn_00` (`0x00501d20`).
-            33 => {
-                if !self.starter_intact
-                    || (self.starter_health.is_finite() && self.starter_health <= 0.5)
-                {
-                    4
-                } else {
-                    0
-                }
-            }
+            // `CStarterDamage::vfn_00` (`RBR!0x00501d20`, `A2-O2-9`): checks ONLY `0x3a94` (`starter_intact`).
+            33 => if !self.starter_intact { 4 } else { 0 },
             // `CBatteryDamage::vfn_00` (`0x005011e0`).
             34 => eval_nrepair_threshold_table(
                 self.battery_health,
@@ -1316,19 +1302,14 @@ impl VehicleDamageState {
                 let t1 = eval_nrepair_threshold_table(1.0 - d0, &[0.80, 0.95, 0.99], &[3, 2, 1], 0);
                 eval_nrepair_threshold_table(1.0 - d1, &[0.80, 0.95, 0.99], &[3, 2, 1], t1)
             }
-            // `CSuspensionHubDamage::vfn_00` (`0x00501aa0`).
+            // `CSuspensionHubDamage::vfn_00` (`RBR!0x00501aa0`, `A2-O2-2`): reads ONLY `0x3c14` (`hub_damage[c]`).
             111 | 131 | 151 | 171 => {
                 let c = ((norm_id - 111) / 20) as usize;
                 let d = if self.hub_damage[c].is_finite() {
                     self.hub_damage[c].abs().clamp(0.0, 1.0)
                 } else {
                     0.0
-                }
-                .max(if self.wheel_axial_damage[c].is_finite() {
-                    self.wheel_axial_damage[c].clamp(0.0, 1.0)
-                } else {
-                    0.0
-                });
+                };
                 eval_nrepair_threshold_table(1.0 - d, &[0.90, 0.95, 0.99], &[3, 2, 1], 0)
             }
             // `CBrakeDiscDamage` (`0x00501900`), `CBrakePadDamage` (`0x00501940`),
@@ -1707,9 +1688,7 @@ impl VehicleDamageState {
                 .clamp(0.0, 1.0),
             RepairChannel::ControlArm(wi) => self.control_arm_damage[wi].abs().clamp(0.0, 1.0),
             RepairChannel::SteeringRod(wi) => self.steering_rod_damage[wi].abs().clamp(0.0, 1.0),
-            RepairChannel::WheelHub(wi) => self.wheel_axial_damage[wi]
-                .max(self.hub_damage[wi].abs())
-                .clamp(0.0, 1.0),
+            RepairChannel::WheelHub(wi) => self.hub_damage[wi].abs().clamp(0.0, 1.0),
             RepairChannel::WheelRim(wi) => self.wheel_rim_mean_damage_01(wi),
             // Exact `RBR!0x00501360..0x005013a2` Service Park cost ratio: loose (`1`) = `2/5` (`0.4`),
             // detached (`2`) = `5/5` (`1.0`).
@@ -1884,7 +1863,6 @@ impl VehicleDamageState {
                 self.steering_rod_damage[wi] = 0.0;
             }
             RepairChannel::WheelHub(wi) => {
-                self.wheel_axial_damage[wi] = 0.0;
                 self.hub_damage[wi] = 0.0;
             }
             RepairChannel::WheelRim(wi) => {
@@ -3735,6 +3713,7 @@ fn diff_lock_torque(
     diff: DiffConfig,
     active_lock_nm: f32,
     input_torque: f32,
+    lock_on_accel: bool,
     omega_a: f32,
     omega_b: f32,
     reaction_torques: Option<(f32, f32)>,
@@ -3748,7 +3727,9 @@ fn diff_lock_torque(
         return 0.0;
     }
     let dir = dw.signum(); // positive -> subtract from A, add to B
-    let lock = if input_torque >= 0.0 {
+    // Exact `NGP.dll!0x100491d1..0x1004921e` (`A2-O2-3`): select `lock_accel`/`lock_decel` for all
+    // 3 diffs from the single pre-split `gearbox_out_torque >= 0.0` sign (`[ecx+0x37c]`).
+    let lock = if lock_on_accel {
         diff.lock_accel
     } else {
         diff.lock_decel
@@ -3811,6 +3792,7 @@ fn split_axle_torque(
     diff: DiffConfig,
     active_lock_nm: f32,
     axle_torque: f32,
+    lock_on_accel: bool,
     omega_l: f32,
     omega_r: f32,
     reaction_torques: Option<(f32, f32)>,
@@ -3823,6 +3805,7 @@ fn split_axle_torque(
         diff,
         active_lock_nm,
         axle_torque,
+        lock_on_accel,
         omega_l,
         omega_r,
         reaction_torques,
@@ -4903,40 +4886,11 @@ pub fn step_powertrain(
     } else {
         40.0
     };
-    const INTAKE_WATER_DEPTH_M: f32 = 0.48;
-    if water_depth_m > INTAKE_WATER_DEPTH_M {
-        let excess_depth = (water_depth_m - INTAKE_WATER_DEPTH_M).clamp(0.0, 1.2);
-        let running_factor = if state.engine_omega > alive_omega_thresh && !state.stalled {
-            0.35 + 1.45 * throttle
-        } else {
-            0.08
-        };
-        let speed_splash = 1.0 + car_speed_mps.abs() * 0.08;
-        state.water_intake_load =
-            (state.water_intake_load + excess_depth * running_factor * speed_splash * 1.65 * dt)
-                .clamp(0.0, 1.2);
-        if state.water_intake_load >= 1.0 && !damage.hydrolocked {
-            damage.hydrolocked = true;
-            state.stalled = true;
-            state.low_rpm_steps = 120;
-            state.low_rpm_steps_f = 120.0;
-            state.engine_omega *= 0.15;
-            damage.engine_health = (damage.engine_health - 0.45).clamp(0.0, 1.0);
-            for cyl in &mut damage.cylinder_damage {
-                *cyl = (*cyl + 0.35).clamp(0.0, 1.0);
-            }
-        }
-    } else if state.water_intake_load > 0.0 {
-        // Slowly drains/evaporates water mist from intake tract once clear of deep water.
-        state.water_intake_load = (state.water_intake_load - 0.22 * dt).max(0.0);
-    }
-    let water_sputter_mult = if state.water_intake_load >= 1.0 || damage.hydrolocked {
-        0.0
-    } else if state.water_intake_load > 0.45 {
-        (1.0 - (state.water_intake_load - 0.45) / 0.55).clamp(0.15, 1.0)
-    } else {
-        1.0
-    };
+    // Retail RBR 1.02 + NGP 7.5 (`A2-O2-6`): no water intake sputter or engine hydrolock.
+    let _ = water_depth_m;
+    state.water_intake_load = 0.0;
+    damage.hydrolocked = false;
+    let water_sputter_mult = 1.0f32;
 
     let oil_friction_drag_nm = step_engine_oil_network(cfg, state, damage, dt);
     if damage.oil_level < 0.101 && damage.engine_alive {
@@ -4996,19 +4950,19 @@ pub fn step_powertrain(
         state.starter_hold_s = 0.0;
     }
     let in_starter_window = state.starter_hold_s > 0.5 && state.starter_hold_s <= 2.5;
-    // Exact `RBR!0x00506cd8` + `0x0050a25c` -> `NGP.dll!0x10045770..0x100458e4`: starter cranks
-    // only when `starter_intact` (`[CDrive::CDamage + 0x7c] != 0`), engine is alive, ignition is
-    // held in `0.5..=2.5 s`, and `engine_omega < idle_omega`.
+    // Exact `RBR!0x00506cd8` + `0x00504912` + `NGP.dll!0x10045770..0x100458e4` (`A2-O2-9`):
+    // starter cranks only when `starter_intact` (`[CDrive::CDamage + 0x7c]`), `battery_health >= 0.5`
+    // (`[CDrive::CDamage + 0x8c]`), engine is alive, ignition is held in `0.5..=2.5 s`, and
+    // `engine_omega < idle_omega`. Drains `battery_health` by `0.02 * factor * damage_scale * dt`.
+    let battery_can_crank = damage.battery_health.is_finite() && damage.battery_health >= 0.5;
     let starter_torque = if engine_alive
         && damage.starter_intact
+        && battery_can_crank
         && state.engine_omega < idle_omega
         && wants_crank
         && in_starter_window
     {
-        // Exact `NGP.dll!0x100457ab..0x100458d8` (rev 779):
-        // cranks only within `0.5..=2.5 s` hold window, linearly fades from `0.75 * idle_omega`
-        // to `0.0` at `idle_omega`, drains `starter_health` at `0.02 * factor * dt`, and caps at `80 N·m`.
-        let health = damage.starter_health.clamp(0.0, 1.0);
+        let health = damage.battery_health.clamp(0.0, 1.0);
         let knee = idle_omega * 0.75;
         let factor = if state.engine_omega > knee {
             let denom = (idle_omega - knee).max(1.0);
@@ -5016,7 +4970,9 @@ pub fn step_powertrain(
         } else {
             health
         };
-        damage.starter_health = (health - 0.02 * factor * dt).clamp(0.0, 1.0);
+        let damage_scale =
+            crate::damage_graph::DamageDifficulty::from_u8(damage.damage_difficulty).drive_scale();
+        damage.battery_health = (health - 0.02 * factor * damage_scale * dt).clamp(0.0, 1.0);
         let torque = (factor * 80.0).clamp(0.0, 80.0);
         if torque > 0.0 && state.engine_omega.abs() < 0.001 {
             state.engine_omega = 0.001;
@@ -5167,14 +5123,9 @@ pub fn step_powertrain(
     let engaged = state.gear_engaged && ratio.abs() > 1e-4 && clutch_engage > 0.01;
 
     let mut clutch_slip_power_w = 0.0f32;
-    // Thermal clutch fade fraction above 200 °C (`473.15 K`): `0.0` cool -> up to `0.55` faded.
-    let fade_frac = if state.clutch_temp_k > 473.15 {
-        (0.55 * ((state.clutch_temp_k - 473.15) / 180.0).clamp(0.0, 1.0)).clamp(0.0, 0.55)
-    } else {
-        0.0
-    };
-    state.clutch_thermal_fade = fade_frac;
-    let thermal_cap_mult = 1.0 - fade_frac;
+    // Exact `NGP.dll!0x100473b0..0x100476fc` (`A2-O2-7`): clutch torque is capped strictly against
+    // static `MaxClutchTorque * clutch_health * clutch_engage` with no thermal fade or slip wear.
+    state.clutch_thermal_fade = 0.0;
 
     if engaged {
         // Exact `NGP.dll!0x1004ac30` (`0x1004ad66..0x1004ade7`, `0x1004b25b..0x1004b28a`) ->
@@ -5187,7 +5138,6 @@ pub fn step_powertrain(
         };
         let clutch_capacity = base_clutch_cap
             * damage.clutch_health.clamp(0.0, 1.0)
-            * thermal_cap_mult
             * clutch_engage;
         let omega_slip = state.engine_omega - shaft_omega;
 
@@ -5245,7 +5195,9 @@ pub fn step_powertrain(
         if popped_out {
             gearbox_out_torque = 0.0;
         } else {
-            gearbox_out_torque = if eff_clutch_torque > 0.0 {
+            // Exact `NGP.dll!0x10047350..0x100473a6` (`DriveTrainLoss_NGP`, `A2-O2-4`):
+            // multiplies by `(1 - loss / 100)` ONLY when `gearbox_out_torque > 0.0` (`raw_out > 0.0`).
+            gearbox_out_torque = if raw_out > 0.0 {
                 raw_out * eta
             } else {
                 raw_out
@@ -5264,21 +5216,10 @@ pub fn step_powertrain(
         );
     }
 
-    // 7b. Clutch disc thermal ODE & permanent slip wear (heuristic thermal fade model;
-    //     discrete `NRepair::CClutchDamage` thresholds live in `clutch_damage_level` `RBR!0x00500e90`).
-    let inertia_scale = ((cfg.drive.gearbox_inertia_in + cfg.drive.gearbox_inertia_out) / 0.2)
-        .clamp(0.4, 2.5);
-    let c_clutch = 3_800.0 * inertia_scale;
-    let h_cool_clutch = 42.0 + 1.8 * car_speed_mps.abs();
-    let q_cool_clutch = h_cool_clutch * (state.clutch_temp_k - ambient_temp_k);
-    state.clutch_temp_k =
-        (state.clutch_temp_k + ((clutch_slip_power_w - q_cool_clutch) / c_clutch) * dt)
-            .clamp(ambient_temp_k, 720.0);
-    if state.clutch_temp_k > 473.15 && clutch_slip_power_w > 1_500.0 {
-        let hot_factor = ((state.clutch_temp_k - 473.15) / 150.0).clamp(0.05, 2.0);
-        let wear = (clutch_slip_power_w * 2.4e-7 * hot_factor * dt) / inertia_scale;
-        damage.clutch_health = (damage.clutch_health - wear).clamp(0.0, 1.0);
-    }
+    // 7b. Retail `NGP.dll!0x100473b0..0x100476fc` (`A2-O2-7`): no clutch thermal fade or
+    //     slip-power clutch wear (`clutch_health` changes only via impact `RBR!0x004eceb0`).
+    let _ = clutch_slip_power_w;
+    state.clutch_temp_k = ambient_temp_k;
 
     // 8. VCU Active Differential lock map evaluation (`RBR!0x005376e0` + `NGP!0x10048e00`):
     //    - Left-foot braking switches to `LFCenterDiff*` only when `LeftFootBrakeThreshold > 0`
@@ -5432,10 +5373,12 @@ pub fn step_powertrain(
 
     let mut wheel_drive_torque = match cfg.drive.drivetrain {
         DrivetrainType::Fwd => {
+            let lock_on_accel = gearbox_out_torque >= 0.0;
             let (lf, rf) = split_axle_torque(
                 front_diff_eff,
                 front_active_lock_nm,
                 gearbox_out_torque,
+                lock_on_accel,
                 wheel_omega[0],
                 wheel_omega[1],
                 front_rx,
@@ -5447,10 +5390,12 @@ pub fn step_powertrain(
             [lf, rf, 0.0, 0.0]
         }
         DrivetrainType::Rwd => {
+            let lock_on_accel = gearbox_out_torque >= 0.0;
             let (lb, rb) = split_axle_torque(
                 rear_diff_eff,
                 rear_active_lock_nm,
                 gearbox_out_torque,
+                lock_on_accel,
                 wheel_omega[2],
                 wheel_omega[3],
                 rear_rx,
@@ -5470,12 +5415,14 @@ pub fn step_powertrain(
                 center.kind = DiffType::Open;
                 center.preload_torque = 0.0;
             }
+            let lock_on_accel = gearbox_out_torque >= 0.0;
             let rear_share = cfg.drive.center_torque_split_rear;
             let front_share = 1.0 - rear_share;
             let transfer = diff_lock_torque(
                 center,
                 state.center_diff_lock_nm,
                 gearbox_out_torque,
+                lock_on_accel,
                 omega_front,
                 omega_rear,
                 center_rx,
@@ -5492,6 +5439,7 @@ pub fn step_powertrain(
                 front_diff_eff,
                 front_active_lock_nm,
                 front_t,
+                lock_on_accel,
                 wheel_omega[0],
                 wheel_omega[1],
                 front_rx,
@@ -5504,6 +5452,7 @@ pub fn step_powertrain(
                 rear_diff_eff,
                 rear_active_lock_nm,
                 rear_t,
+                lock_on_accel,
                 wheel_omega[2],
                 wheel_omega[3],
                 rear_rx,
@@ -5707,7 +5656,9 @@ mod rpl_damage_snapshot_tests {
         assert_eq!(rt.damper_fade, dmg.damper_fade);
         assert_eq!(rt.top_mount_damage, dmg.top_mount_damage);
         assert_eq!(rt.top_mount_damage_side, dmg.top_mount_damage_side);
-        assert_eq!(rt.wheel_axial_damage, dmg.wheel_axial_damage);
+        assert_eq!(rt.steering_rod_damage, dmg.steering_rod_damage);
+        assert_eq!(rt.rim_quadrant_damage, dmg.rim_quadrant_damage);
+        assert_eq!(rt.wheel_axial_damage, [0.0; 4]);
         assert_eq!(rt.hub_damage, dmg.hub_damage);
         assert_eq!(rt.deform_zones, dmg.deform_zones);
         assert!(rt.deform_revision > 0);
@@ -6196,8 +6147,79 @@ mod rpl_damage_snapshot_tests {
             st_without.engine_omega
         );
         assert!(
-            dmg_with.starter_health < 1.0,
-            "RP2-2: faded starter assist must drain starter_health"
+            dmg_with.battery_health < 1.0 && dmg_with.starter_health == 1.0,
+            "RP2-2/A2-O2-9: faded starter assist must drain battery_health (not starter_health)"
+        );
+
+        // A2-O2-9: cranking refuses when battery_health < 0.50, and CStarterDamage checks only !starter_intact.
+        let mut st_low_bat = st_with;
+        st_low_bat.engine_omega = 0.0;
+        st_low_bat.stalled = true;
+        st_low_bat.starter_hold_s = 1.0;
+        let mut dmg_low_bat = VehicleDamageState {
+            battery_health: 0.45,
+            ..VehicleDamageState::default()
+        };
+        assert_eq!(dmg_low_bat.part_severity_tier(33), 0, "CStarterDamage checks only !starter_intact");
+        assert_eq!(dmg_low_bat.part_severity_tier(34), 4, "CBatteryDamage reports tier 4 for battery < 0.50");
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_low_bat,
+            &mut dmg_low_bat,
+            PowertrainStepInput {
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(!st_low_bat.starter_active, "A2-O2-9: battery_health < 0.50 must block cranking");
+
+        // A2-O2-3: pre-split `gearbox_out_torque >= 0` selects `lock_accel` even when center-diff
+        // transfer flips an axle's post-split torque negative.
+        let diff = DiffConfig {
+            kind: DiffType::Mechanical,
+            lock_accel: 0.80,
+            lock_decel: 0.10,
+            preload_torque: 0.0,
+            ..DiffConfig::default()
+        };
+        let t_pre_accel = diff_lock_torque(diff, 0.0, -50.0, true, 40.0, 20.0, None, 400.0, 400.0, 2.0, dt);
+        let t_pre_decel = diff_lock_torque(diff, 0.0, -50.0, false, 40.0, 20.0, None, 400.0, 400.0, 2.0, dt);
+        assert!(
+            t_pre_accel > t_pre_decel * 4.0,
+            "A2-O2-3: pre-split lock_on_accel must govern lock_accel vs lock_decel ({t_pre_accel} vs {t_pre_decel})"
+        );
+
+        // A2-O2-4: `DriveTrainLoss_NGP` (`NGP!0x10047350`) gates on `raw_out > 0.0` (gearbox_out_torque),
+        // NOT `eff_clutch_torque > 0.0`: Reverse drive (`ratio < 0`, `raw_out < 0`) skips `eta`.
+        let mut rev_cfg = cfg.clone();
+        rev_cfg.engine.drivetrain_loss = 0.20;
+        rev_cfg.drive.drivetrain = DrivetrainType::Rwd;
+        let mut rev_zero_loss_cfg = rev_cfg.clone();
+        rev_zero_loss_cfg.engine.drivetrain_loss = 0.0;
+        let mut st_rev_l = PowertrainState::new(&rev_cfg);
+        st_rev_l.current_gear = 0; // Reverse (negative ratio)
+        st_rev_l.target_gear = 0;
+        st_rev_l.engine_omega = 350.0;
+        let mut st_rev_0 = st_rev_l;
+        let rev_in = PowertrainStepInput {
+            wheel_omega: [-10.0; 4],
+            throttle: 1.0,
+            clutch: 0.0,
+            auto_clutch: false,
+            dt,
+            ..PowertrainStepInput::default()
+        };
+        let out_rev_l = step_powertrain(&rev_cfg, &mut st_rev_l, &mut VehicleDamageState::default(), rev_in);
+        let out_rev_0 = step_powertrain(&rev_zero_loss_cfg, &mut st_rev_0, &mut VehicleDamageState::default(), rev_in);
+        assert!(
+            out_rev_l.wheel_drive_torque[2] < -50.0
+                && (out_rev_l.wheel_drive_torque[2] - out_rev_0.wheel_drive_torque[2]).abs() < 1e-3,
+            "A2-O2-4: Reverse drive (raw_out < 0) must not apply DriveTrainLoss_NGP ({} vs {})",
+            out_rev_l.wheel_drive_torque[2],
+            out_rev_0.wheel_drive_torque[2]
         );
 
         // 2. Above `idle_omega`, starter torque must drop to 0 (`starter_active == false`).

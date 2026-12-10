@@ -162,53 +162,22 @@ impl TyreDynamicState {
         (live_gauge / nominal_gauge).clamp(0.0, 1.0)
     }
 
-    /// Effective rolling radius (m): collapses smoothly from `nominal_radius` (`~0.315 m`) down
-    /// to `rim_radius_m` (`~0.240 m`) as gauge inflation drops below `55%`.
+    /// Effective rolling radius (`A2-O2-8`: retail RBR 1.02 + NGP 7.5 has no tyre puncture or
+    /// air-leak blowout radius collapse; always uses nominal wheel radius).
     #[must_use]
-    pub fn effective_radius(&self, nominal_radius: f32, setup_pressure_pa: f32) -> f32 {
-        let nom = if nominal_radius.is_finite() && nominal_radius > 0.05 {
+    pub fn effective_radius(&self, nominal_radius: f32, _setup_pressure_pa: f32) -> f32 {
+        if nominal_radius.is_finite() && nominal_radius > 0.05 {
             nominal_radius
         } else {
             0.315
-        };
-        let hi = (nom - 0.02).max(0.05);
-        let lo = 0.18f32.min(hi);
-        let rim_raw = if self.rim_radius_m.is_finite() {
-            self.rim_radius_m
-        } else {
-            lo
-        };
-        let rim = rim_raw.clamp(lo, hi);
-        let infl = self.inflation_ratio(setup_pressure_pa);
-        if infl >= 0.55 {
-            nom
-        } else {
-            let t = (infl / 0.55).clamp(0.0, 1.0);
-            rim + (nom - rim) * t.sqrt()
         }
     }
 
-    /// Inflicts either a slow puncture (`~20-28 s` bleed to rim) or an instant blowout (`Flat`).
-    pub fn inflict_puncture(&mut self, rapid_blowout: bool, setup_pressure_pa: f32) {
-        if rapid_blowout {
-            self.puncture_state = TyrePunctureState::Flat;
-            self.pressure_loss_pa = (setup_pressure_pa * 1.4 - ATMOSPHERIC_PRESSURE_PA).max(150_000.0);
-        } else {
-            match self.puncture_state {
-                TyrePunctureState::Intact => {
-                    self.puncture_state = TyrePunctureState::SlowPuncture {
-                        leak_rate_pa_s: 5_200.0,
-                    };
-                    self.pressure_loss_pa = self.pressure_loss_pa.max(12_000.0);
-                }
-                TyrePunctureState::SlowPuncture { leak_rate_pa_s } => {
-                    self.puncture_state = TyrePunctureState::SlowPuncture {
-                        leak_rate_pa_s: (leak_rate_pa_s * 1.8).min(28_000.0),
-                    };
-                }
-                TyrePunctureState::Flat => {}
-            }
-        }
+    /// No-op in `AuthenticNgp75` (`A2-O2-8`): retail RBR 1.02 + NGP 7.5 has no tyre puncture /
+    /// air-leak deflation mechanics (tread wear `0x3ce8` and suspension/rim damage only).
+    pub fn inflict_puncture(&mut self, _rapid_blowout: bool, _setup_pressure_pa: f32) {
+        self.puncture_state = TyrePunctureState::Intact;
+        self.pressure_loss_pa = 0.0;
     }
 
     /// Replaces a punctured/worn tyre with a fresh spare wheel (`+90 s` mid-stage tyre change).
@@ -469,37 +438,17 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         };
     }
 
-    // 0. Step slow-puncture air leak & catastrophic wear/overheat puncture checks.
-    if let TyrePunctureState::SlowPuncture { leak_rate_pa_s } = state.puncture_state {
-        let flex_mult = 1.0 + 0.06 * v_total;
-        state.pressure_loss_pa += leak_rate_pa_s * flex_mult * dt;
-        if state.live_pressure_pa(input.pressure_pa) <= ATMOSPHERIC_PRESSURE_PA + 1_500.0 {
-            state.puncture_state = TyrePunctureState::Flat;
-        }
-    }
-    let avg_wear: f32 = state.sector_wear.iter().copied().sum::<f32>() * 0.125;
-    if state.puncture_state == TyrePunctureState::Intact
-        && (avg_wear >= 0.94 || state.carcass_temp_k >= 445.0)
-    {
-        state.inflict_puncture(false, input.pressure_pa);
-    }
+    // Retail RBR 1.02 + NGP 7.5 (`A2-O2-8`): no tyre puncture / air-leak deflation / blowout collapse.
+    state.puncture_state = TyrePunctureState::Intact;
+    state.pressure_loss_pa = 0.0;
 
-    let inflation = state.inflation_ratio(input.pressure_pa);
     let radius = state.effective_radius(r_nom, input.pressure_pa).max(0.08);
 
     // 1. Pressure-adjusted carcass stiffnesses (`0x005360c0` lines 263-272) using ideal-gas live pressure.
-    //    When flat on the rim (`inflation -> 0`), lateral sidewall stiffness softens sharply while
-    //    vertical rim contact becomes harsh.
     let live_pressure = state.live_pressure_pa(input.pressure_pa);
     let press_stiff = tyre.sample_pressure_stiffness(live_pressure);
-    let flat_lat_scale = 0.28 + 0.72 * inflation;
-    let flat_vert_scale = if inflation < 0.20 {
-        1.0 + (0.20 - inflation) * 4.0
-    } else {
-        1.0
-    };
-    let k_lat = (tyre.carcass_stiffness_lateral * press_stiff * flat_lat_scale).max(12_000.0);
-    let k_vert = (tyre.carcass_stiffness_vertical * press_stiff * flat_vert_scale).max(40_000.0);
+    let k_lat = (tyre.carcass_stiffness_lateral * press_stiff).max(12_000.0);
+    let k_vert = (tyre.carcass_stiffness_vertical * press_stiff).max(40_000.0);
 
     // Torsional carcass stiffness attenuation below 10 m/s (`0x005360c0` lines 280-289).
     let tors_vel_scale = ((v_total - 10.0) * 0.1).clamp(0.0, 1.0) * 0.9 + 0.1;
@@ -596,9 +545,7 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let temp_mult = (0.6 * tyre.sample_temp_grip(state.sector_temps_k[active_sec])
         + 0.4 * tyre.sample_temp_grip(state.tread_temp_k))
         * wet_wear_mult;
-    // Deflated / flat tyre grip collapse (alloy rim + folded sidewall retains ~32% peak grip).
-    let flat_grip_scale = 0.32 + 0.68 * inflation.sqrt();
-    let base_scale = surf_mult * temp_mult * wear_mult * tyre.performance_scale * flat_grip_scale;
+    let base_scale = surf_mult * temp_mult * wear_mult * tyre.performance_scale;
 
     let inclination_deg = input.inclination_sin_outward.clamp(-1.0, 1.0).asin().to_degrees();
     let (camber_grip_k, camber_scales_stiff) = ngp_inclination_grip_scale(inclination_deg);
@@ -653,10 +600,9 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     // `T_rr = -0.5 * contact_len * mat.rolling_resistance * Fz * w_dyn * sign(spin)`.
     // Enters the wheel-spin torque balance ONCE (`0x005366d4–0x005366fb`); callers must NOT add
     // `rolling_resistance` a second time on top of `force_long`.
-    let flat_rr_mult = 1.0 + 4.8 * (1.0 - inflation) * (1.0 - inflation);
     let wet_rr_mult = 1.0 + 0.25 * eff_wetness;
     let rr_torque_mag =
-        0.5 * contact_len * surface.rolling_resistance * flat_rr_mult * wet_rr_mult * fz * w_dyn;
+        0.5 * contact_len * surface.rolling_resistance * wet_rr_mult * fz * w_dyn;
     let roll_sign = if input.wheel_omega > 1e-4 {
         1.0
     } else if input.wheel_omega < -1e-4 {

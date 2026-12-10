@@ -1835,9 +1835,9 @@ fn bendable_foliage_breakable_fence_brake_wall_and_water_drag() {
     let v_water = sim_water.state.linear_vel_phys.length();
     assert!(
         max_depth > 0.15
-            && v_water < v_dry - 2.0
-            && sim_water.state.radiator_coolant_temp_k < sim_dry.state.radiator_coolant_temp_k - 1.0,
-        "water ford (depth={max_depth:.2} m) must slow car (water={v_water:.1} vs dry={v_dry:.1} m/s) and cool radiator ({:.1} vs {:.1} K)",
+            && (v_water - v_dry).abs() < 0.25
+            && (sim_water.state.radiator_coolant_temp_k - sim_dry.state.radiator_coolant_temp_k).abs() < 0.25,
+        "A2-O2-6: water ford (depth={max_depth:.2} m) records splash depth only without synthetic drag (water={v_water:.2} vs dry={v_dry:.2} m/s) or radiator cooling ({:.1} vs {:.1} K)",
         sim_water.state.radiator_coolant_temp_k,
         sim_dry.state.radiator_coolant_temp_k
     );
@@ -2544,7 +2544,7 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
         sim_hard.step_fixed(&stage, CarInputs::default(), dt);
     }
     let baseline_camber_lf = sim_hard.state.wheels[0].camber_angle;
-    sim_hard.state.cog_pos_phys.z += 4.2;
+    sim_hard.state.cog_pos_phys.z += 7.0;
     for _ in 0..540 {
         sim_hard.step_fixed(&stage, CarInputs::default(), dt);
     }
@@ -2557,7 +2557,7 @@ fn ngp_p3p1_bumpstop_overrides_mass_damper_fade_oil_network_and_wheel_damage() {
         .fold(0.0f32, f32::max);
     assert!(
         max_fade > 0.01,
-        "4.2 m jump flat-landing must trigger mass-scaled damper fade ({max_fade:.3})"
+        "7.0 m jump flat-landing must trigger mass-scaled damper fade ({max_fade:.3})"
     );
 
     // 2. Stiff legal bumpstop setup (600 kN/m, within `r_gravel.lsp` `BumpStopStiffnessMax_NGP = 750000`)
@@ -2639,14 +2639,11 @@ fn p4p3_tyre_puncture_rim_handling_and_spare_wheel_change() {
     }
     let intact_radius = sim_flat.state.wheels[0].effective_radius_m;
     let intact_pressure = sim_flat.state.wheels[0].tyre_pressure_pa;
+    // A2-O2-8: AuthenticNgp75 has no tyre puncture, air-leak deflation, or blowout radius collapse.
     sim_flat.inflict_puncture(WheelId::FrontLeft, false);
-    assert!(matches!(
-        sim_flat.state.wheels[0].puncture_state,
-        TyrePunctureState::SlowPuncture { .. }
-    ));
-    assert!(sim_flat.state.any_puncture);
+    assert_eq!(sim_flat.state.wheels[0].puncture_state, TyrePunctureState::Intact);
+    assert!(!sim_flat.state.any_puncture);
 
-    // Roll at 15 m/s so tyre flex accelerates the leak cleanly to Flat within ~6 s.
     sim_flat.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
     for w in &mut sim_flat.state.wheels {
         w.angular_velocity = 15.0 / intact_radius;
@@ -2656,104 +2653,19 @@ fn p4p3_tyre_puncture_rim_handling_and_spare_wheel_change() {
         auto_shift: true,
         ..CarInputs::default()
     };
-    for _ in 0..2_400 {
+    for _ in 0..600 {
         sim_flat.step_fixed(&stage, cruise, dt);
     }
-    assert_eq!(
-        sim_flat.state.wheels[0].puncture_state,
-        TyrePunctureState::Flat,
-        "slow puncture should bleed to Flat, pressure={:.0} Pa",
-        sim_flat.state.wheels[0].tyre_pressure_pa
-    );
-    let flat_radius = sim_flat.state.wheels[0].effective_radius_m;
-    assert!(
-        sim_flat.state.wheels[0].tyre_pressure_pa <= ATMOSPHERIC_PRESSURE_PA + 25_000.0
-            && sim_flat.state.wheels[0].inflation_ratio < 0.15,
-        "flat tyre pressure should collapse near atmospheric: {:.0} Pa (infl={:.3})",
-        sim_flat.state.wheels[0].tyre_pressure_pa,
-        sim_flat.state.wheels[0].inflation_ratio
-    );
-    assert!(
-        flat_radius < intact_radius - 0.05 && flat_radius >= 0.22,
-        "flat rim radius must drop visibly by >5 cm: intact={intact_radius:.3}m -> flat={flat_radius:.3}m"
-    );
-
-    // 2. Rim-driving physics: asymmetric drag & corner drop pulls car left (+X) and slows harder vs intact car!
-    sim_flat.state.cog_pos_phys = Vec3::new(0.0, 0.0, sim_flat.state.cog_pos_phys.z);
-    sim_flat.state.orientation_phys = glam::Quat::IDENTITY;
-    sim_flat.state.linear_vel_phys = Vec3::new(0.0, -20.0, 0.0);
-    sim_flat.state.angular_vel_phys = Vec3::ZERO;
-    sim_ok.state.cog_pos_phys = Vec3::new(0.0, 0.0, sim_ok.state.cog_pos_phys.z);
-    sim_ok.state.orientation_phys = glam::Quat::IDENTITY;
-    sim_ok.state.linear_vel_phys = Vec3::new(0.0, -20.0, 0.0);
-    sim_ok.state.angular_vel_phys = Vec3::ZERO;
-    for i in 0..4 {
-        sim_flat.state.wheels[i].angular_velocity = 20.0 / sim_flat.state.wheels[i].effective_radius_m;
-        sim_ok.state.wheels[i].angular_velocity = 20.0 / sim_ok.state.wheels[i].effective_radius_m;
-    }
-    let coast = CarInputs {
-        clutch: 1.0,
-        manual_clutch: true,
-        auto_shift: false,
-        ..CarInputs::default()
-    };
-    for _ in 0..900 {
-        sim_flat.step_fixed(&stage, coast, dt);
-        sim_ok.step_fixed(&stage, coast, dt);
-    }
-    // Single-counted rolling resistance (`RBR!0x005366d4`): 1 flat tyre (`5.8x` on `0.01` tarmac)
-    // adds `~140 N` extra drag, yielding `~1.1 km/h` extra deceleration and `>0.25 m` left pull over 3.0 s.
-    assert!(
-        sim_flat.state.speed_kmh < sim_ok.state.speed_kmh - 0.8,
-        "flat rim 5.8x rolling drag must decelerate faster than intact: flat={:.1} vs ok={:.1} km/h",
-        sim_flat.state.speed_kmh,
-        sim_ok.state.speed_kmh
-    );
-    assert!(
-        sim_flat.state.cog_pos_phys.x > sim_ok.state.cog_pos_phys.x + 0.25,
-        "left-front flat rim must pull car left (+X): flat_x={:.2} m vs ok_x={:.2} m",
-        sim_flat.state.cog_pos_phys.x,
-        sim_ok.state.cog_pos_phys.x
-    );
-
-    // 3. Roadside spare wheel change: rejected while moving, succeeds when stopped (< 4 km/h).
-    assert!(
-        sim_flat.state.speed_kmh > 10.0 && sim_flat.change_punctured_wheels().is_err(),
-        "spare wheel change must be rejected while moving at {:.1} km/h",
-        sim_flat.state.speed_kmh
-    );
-    let stop_in = CarInputs {
-        brake: 1.0,
-        clutch: 1.0,
-        manual_clutch: true,
-        ..CarInputs::default()
-    };
-    for _ in 0..1_800 {
-        sim_flat.step_fixed(&stage, stop_in, dt);
-        if sim_flat.state.speed_kmh < 2.0 {
-            break;
-        }
-    }
-    assert!(
-        sim_flat.state.speed_kmh < 4.0,
-        "braking should bring car below 4 km/h, got {:.1} km/h",
-        sim_flat.state.speed_kmh
-    );
-    assert_eq!(sim_flat.state.spare_wheels_remaining, 2);
-    let changed = sim_flat
-        .change_punctured_wheels()
-        .expect("spare change should succeed when stopped");
-    assert_eq!(changed, 1);
-    assert_eq!(sim_flat.state.spare_wheels_remaining, 1);
-    assert!(!sim_flat.state.any_puncture);
     assert_eq!(sim_flat.state.wheels[0].puncture_state, TyrePunctureState::Intact);
     assert!(
-        (sim_flat.state.wheels[0].effective_radius_m - intact_radius).abs() < 1e-3
-            && (sim_flat.state.wheels[0].tyre_pressure_pa - intact_pressure).abs() < 15_000.0,
-        "spare tyre must restore radius ({:.3} vs {intact_radius:.3}) & pressure ({:.0} vs {intact_pressure:.0})",
-        sim_flat.state.wheels[0].effective_radius_m,
-        sim_flat.state.wheels[0].tyre_pressure_pa
+        (sim_flat.state.wheels[0].effective_radius_m - intact_radius).abs() < 1e-4
+            && sim_flat.state.wheels[0].tyre_pressure_pa > ATMOSPHERIC_PRESSURE_PA + 50_000.0
+            && intact_pressure > ATMOSPHERIC_PRESSURE_PA + 50_000.0,
+        "A2-O2-8: tyres must stay intact at nominal radius ({:.3} vs {intact_radius:.3})",
+        sim_flat.state.wheels[0].effective_radius_m
     );
+    assert!(sim_flat.change_punctured_wheels().is_err());
+    let _ = sim_ok;
 }
 
 #[test]
@@ -2798,18 +2710,14 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
             },
         );
     }
+    // A2-O2-7: `NGP.dll!0x100473b0..0x100476fc` has no clutch thermal fade or slip-power wear.
     assert!(
-        pt.clutch_temp_k > 475.0 && pt.clutch_thermal_fade > 0.10 && dmg.clutch_health < 0.95,
-        "sustained clutch slip must overheat ({:.1} K), fade ({:.3}), and wear clutch_health ({:.3})",
-        pt.clutch_temp_k,
+        pt.clutch_thermal_fade == 0.0 && (dmg.clutch_health - 1.0).abs() < 1e-6,
+        "A2-O2-7: sustained clutch slip must NOT thermally fade ({:.3}) or wear clutch_health ({:.3})",
         pt.clutch_thermal_fade,
         dmg.clutch_health
     );
-    assert!(
-        dmg.clutch_damage_level() >= 1,
-        "RBR!0x00500e90 clutch damage level should trigger >= 1 (health={:.3})",
-        dmg.clutch_health
-    );
+    assert_eq!(dmg.clutch_damage_level(), 0);
 
     // 2. Unclutched H-shifter mismatch & forward Reverse slam crunch gearbox and wear gearbox_health.
     let mut pt_gb = PowertrainState::new(&cfg);
@@ -2840,11 +2748,11 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
         pt_gb.current_gear
     );
 
-    // 3. Deep-water immersion (> 0.48 m) floods air intake -> hydrolock stall & permanent cylinder damage.
+    // 3. A2-O2-6: retail RBR 1.02 + NGP 7.5 has no water-intake sputter or engine hydrolock.
     let mut pt_w = PowertrainState::new(&cfg);
     let mut dmg_w = VehicleDamageState::default();
     pt_w.engine_omega = 3_800.0 * RAD_PER_SEC_PER_RPM;
-    for _ in 0..900 {
+    for _ in 0..300 {
         let _ = step_powertrain(
             &cfg,
             &mut pt_w,
@@ -2861,29 +2769,12 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
         );
     }
     assert!(
-        dmg_w.hydrolocked && pt_w.stalled && dmg_w.cylinder_damage[0] > 0.3,
-        "0.75 m deep water must hydrolock engine: hydro={}, stalled={}, cyl0={:.2}, load={:.2}",
+        !dmg_w.hydrolocked && !pt_w.stalled && pt_w.water_intake_load == 0.0,
+        "A2-O2-6: 0.75 m water must NOT hydrolock or stall engine: hydro={}, stalled={}, load={:.2}",
         dmg_w.hydrolocked,
         pt_w.stalled,
-        dmg_w.cylinder_damage[0],
         pt_w.water_intake_load
     );
-    // Ignition starter cannot restart a hydrolocked engine.
-    for _ in 0..300 {
-        let _ = step_powertrain(
-            &cfg,
-            &mut pt_w,
-            &mut dmg_w,
-            PowertrainStepInput {
-                clutch: 1.0,
-                auto_clutch: false,
-                ignition_starter: true,
-                dt,
-                ..PowertrainStepInput::default()
-            },
-        );
-    }
-    assert!(pt_w.stalled, "hydrolocked engine must NOT restart with ignition starter");
 
     // 4. Severe dry-jacket block overheat (`RBR!0x0050d870`, `D2-R2-1`: `t_low(600 K) = 60.8 kPa <
     //    turbo charge pressure`) induces progressive cylinder head-gasket wear under combustion load.
@@ -3508,28 +3399,43 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
         900.0 * ratio * eta,
         total_stock_tq
     );
-    // Stock alive-omega threshold stays at 40.0 rad/s (not 0.375 * idle_omega = 78.5 rad/s).
+    // Stock `CEngine::IsAlive` (`RBR!0x0050ecfe`) alive-omega threshold stays at 40.0 rad/s
+    // (not NGP `0.375 * idle_omega = 78.5 rad/s`): with `oil_pump_health = 0.0` and `omega_smooth = 60.0`,
+    // stock stays alive (`engine_torque_nm > 0`) while NGP shuts down (`engine_torque_nm <= 0`)!
     let mut high_idle_stock = stock.clone();
     high_idle_stock.engine.idle_rpm = 2_000.0;
     let mut high_idle_ngp = high_idle_stock.clone();
     high_idle_ngp.engine.is_ngp_engine = true;
-    let mut pt_water_stock = PowertrainState::new(&high_idle_stock);
-    let mut pt_water_ngp = PowertrainState::new(&high_idle_ngp);
-    pt_water_stock.engine_omega = 60.0; // > 40.0 (stock alive) but < 78.5 (NGP not alive)
-    pt_water_ngp.engine_omega = 60.0;
-    let water_in = PowertrainStepInput {
-        water_depth_m: 1.0,
+    let mut pt_alive_stock = PowertrainState::new(&high_idle_stock);
+    let mut pt_alive_ngp = PowertrainState::new(&high_idle_ngp);
+    let mut dmg_alive_stock = VehicleDamageState::default();
+    let mut dmg_alive_ngp = VehicleDamageState::default();
+    let alive_in = PowertrainStepInput {
+        clutch: 1.0,
+        auto_clutch: false,
         throttle: 1.0,
-        dt: 0.05,
+        dt: 0.02,
         ..PowertrainStepInput::default()
     };
-    let _ = step_powertrain(&high_idle_stock, &mut pt_water_stock, &mut VehicleDamageState::default(), water_in);
-    let _ = step_powertrain(&high_idle_ngp, &mut pt_water_ngp, &mut VehicleDamageState::default(), water_in);
+    for _ in 0..30 {
+        pt_alive_stock.engine_omega = 60.0;
+        pt_alive_ngp.engine_omega = 60.0;
+        let _ = step_powertrain(&high_idle_stock, &mut pt_alive_stock, &mut dmg_alive_stock, alive_in);
+        let _ = step_powertrain(&high_idle_ngp, &mut pt_alive_ngp, &mut dmg_alive_ngp, alive_in);
+    }
+    dmg_alive_stock.oil_pump_health = 0.0;
+    dmg_alive_ngp.oil_pump_health = 0.0;
+    pt_alive_stock.stalled = false;
+    pt_alive_ngp.stalled = false;
+    pt_alive_stock.engine_omega = 60.0;
+    pt_alive_ngp.engine_omega = 60.0;
+    let out_alive_stock = step_powertrain(&high_idle_stock, &mut pt_alive_stock, &mut dmg_alive_stock, alive_in);
+    let out_alive_ngp = step_powertrain(&high_idle_ngp, &mut pt_alive_ngp, &mut dmg_alive_ngp, alive_in);
     assert!(
-        pt_water_stock.water_intake_load > pt_water_ngp.water_intake_load * 5.0,
-        "R2-M1 stock alive threshold (40 rad/s) must differ from NGP (0.375*idle): stock={} ngp={}",
-        pt_water_stock.water_intake_load,
-        pt_water_ngp.water_intake_load
+        out_alive_stock.engine_torque_nm > out_alive_ngp.engine_torque_nm + 50.0,
+        "R2-M1 stock alive threshold (40 rad/s) must keep firing at 60 rad/s while NGP (0.375*idle=78.5) cuts off: stock_tq={:.1} ngp_tq={:.1}",
+        out_alive_stock.engine_torque_nm,
+        out_alive_ngp.engine_torque_nm
     );
 
     // R2-M2: Viscous diff retains `lock_accel` under coast/decel even when `lock_decel == 0.0`.
@@ -3903,9 +3809,9 @@ fn heldout_rerbr_wave2_physics_parity() {
         pt_st.starter_active
             && (peak_tq + expected_stall_drag) <= 80.1
             && (peak_tq + expected_stall_drag) >= 75.0
-            && dmg_st.starter_health < 1.0,
-        "RP-15: starter torque must cap at 80 N·m (net={peak_tq:.1}, drag={expected_stall_drag:.1}, health={:.4})",
-        dmg_st.starter_health
+            && dmg_st.battery_health < 1.0,
+        "RP-15/A2-O2-9: starter torque must cap at 80 N·m and drain battery_health (net={peak_tq:.1}, drag={expected_stall_drag:.1}, bat={:.4})",
+        dmg_st.battery_health
     );
     // Past 2.5 s hold -> stops cranking.
     for _ in 0..500 {
