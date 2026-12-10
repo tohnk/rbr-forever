@@ -132,7 +132,8 @@ fn load_mech_loop(
     loose_rel: &str,
     dat_suffix: &str,
 ) -> Option<MechanicalLoop> {
-    let loose_path = game_root.join(loose_rel);
+    let loose_path = rbr_formats::vfs::resolve_path_ci(game_root, loose_rel)
+        .unwrap_or_else(|| game_root.join(loose_rel));
     if let Ok(bytes) = std::fs::read(&loose_path) {
         let lp = decode_wav_loop_points(&bytes);
         if let Ok(clip) = decode_wav(&bytes)
@@ -391,7 +392,8 @@ impl EngineSynth {
             return (synth, Some(oneshots));
         }
 
-        let dat_path = game_root.join("audio.dat");
+        let dat_path = rbr_formats::vfs::resolve_path_ci(game_root, "audio.dat")
+            .unwrap_or_else(|| game_root.join("audio.dat"));
         let dat_bytes = std::fs::read(&dat_path).ok();
         let dat_archive = dat_bytes.as_deref().and_then(|b| DatArchive::parse(b).ok());
         let dat_ctx = dat_bytes.as_deref().zip(dat_archive.as_ref());

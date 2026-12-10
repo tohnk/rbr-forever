@@ -1489,9 +1489,6 @@ impl DriverProfile {
 
     /// Saves this profile cleanly to a `.pro` INI file (creating parent directories if needed).
     pub fn save_pro(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let medals_csv: String = self
             .school_medals
             .iter()
@@ -1537,7 +1534,7 @@ impl DriverProfile {
             },
             medals_csv,
         );
-        fs::write(path, out)
+        crate::ini::write_atomic_bytes(path, out.as_bytes())
     }
 
     /// Decodes a retail binary `SavedGames/pf*.rbr` buffer (`RBR!0x0049ea80`, `RF-11`).
@@ -1678,8 +1675,9 @@ impl DriverProfile {
         }
 
         // 2. Shipped retail `SavedGames/pf*.rbr` & `SavedGames/*.pro` profiles (`RBR!0x004533f0`).
-        let sg_dir = game_root.join("SavedGames");
-        if let Ok(entries) = fs::read_dir(&sg_dir) {
+        if let Some(sg_dir) = crate::vfs::resolve_path_ci(game_root, "SavedGames")
+            && let Ok(entries) = fs::read_dir(&sg_dir)
+        {
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             paths.sort();
             for p in paths {

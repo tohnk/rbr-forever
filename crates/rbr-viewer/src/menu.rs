@@ -1538,6 +1538,7 @@ impl LauncherMenu {
             catalog: GameCatalog {
                 stages: Vec::new(),
                 cars: Vec::new(),
+                tracks_ini_overrides: std::collections::HashMap::new(),
             },
             records,
             race_history,
@@ -2653,7 +2654,10 @@ impl LauncherMenu {
     fn stage_hint_surface_stem(&self) -> &'static str {
         self.current_stage()
             .map(|s| {
-                let h = s.surface_hint.to_ascii_lowercase();
+                let h = self
+                    .catalog
+                    .stage_surface_hint(s, self.fidelity_mode)
+                    .to_ascii_lowercase();
                 if h.contains("tarmac") {
                     "tarmac"
                 } else if h.contains("snow") {
@@ -3901,8 +3905,10 @@ impl LauncherMenu {
                 stage_spec: stage_spec.to_string(),
                 stage_name: matched_stage
                     .map_or_else(|| stage_spec.to_string(), |s| s.display_name.clone()),
-                surface: matched_stage
-                    .map_or_else(|| "Gravel".to_string(), |s| s.surface_hint.clone()),
+                surface: matched_stage.map_or_else(
+                    || "Gravel".to_string(),
+                    |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                ),
                 length_km: matched_stage.map_or(0.0, |s| s.length_km),
                 format: matched_stage.map_or_else(
                     || "Classic".to_string(),
@@ -5893,6 +5899,8 @@ impl LauncherMenu {
                 b.device = None;
                 b.axis = None;
                 b.cal.rest_baseline = 0.0;
+                b.cal.combined_half = CombinedHalf::Full;
+                b.cal.invert = false;
                 self.status_message = Some(format!("CLEARED {} AXIS -> AUTO", kind.label()));
             }
             HidCaptureTarget::HShifterGate(slot) => {
@@ -6240,6 +6248,9 @@ impl LauncherMenu {
                     }
                     _ => return MenuCommand::None,
                 }
+                if self.selected_control_row <= 9 {
+                    let _ = self.persist_controls_ini();
+                }
                 return self.apply_controls_cmd();
             }
             KeyCode::KeyF => {
@@ -6332,6 +6343,7 @@ impl LauncherMenu {
                     return self.handle_controls_key(KeyCode::ArrowRight, can_resume);
                 } else if self.selected_control_row == 9 {
                     self.ffb_settings.invert = !self.ffb_settings.invert;
+                    let _ = self.persist_controls_ini();
                     self.status_message = Some(format!(
                         "INVERT FFB POLARITY: {}",
                         if self.ffb_settings.invert { "YES" } else { "NO" }
@@ -7444,7 +7456,7 @@ impl LauncherMenu {
                 };
                 MenuStageItem {
                     name: s.display_name.clone(),
-                    surface: self.tr_surface(&s.surface_hint),
+                    surface: self.tr_surface(self.catalog.stage_surface_hint(s, self.fidelity_mode)),
                     length_text,
                     is_btb: s.kind == StageFormatKind::BtbRx,
                     pb_text,
@@ -7517,8 +7529,9 @@ impl LauncherMenu {
         let surf_str = if self.setup_identity.is_some() {
             self.setup_surface.as_str()
         } else {
-            self.current_stage()
-                .map_or(self.setup_surface.as_str(), |s| s.surface_hint.as_str())
+            self.current_stage().map_or(self.setup_surface.as_str(), |s| {
+                self.catalog.stage_surface_hint(s, self.fidelity_mode)
+            })
         };
         let tyre = if surf_str.eq_ignore_ascii_case("tarmac") {
             TyreKind::Tarmac
@@ -7615,16 +7628,21 @@ impl LauncherMenu {
                 } else {
                     st.display_name.to_uppercase()
                 };
-                Some((st.spec.clone(), title, self.tr_surface(&st.surface_hint)))
+                Some((
+                    st.spec.clone(),
+                    title,
+                    self.tr_surface(self.catalog.stage_surface_hint(st, self.fidelity_mode)),
+                ))
             }
             MenuTab::Rally => {
                 if self.in_service_park() {
                     return None;
                 }
                 if let Some(hs) = &self.active_hotseat {
-                    let surface = self
-                        .catalog_stage_for_spec(&hs.stage_spec)
-                        .map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                    let surface = self.catalog_stage_for_spec(&hs.stage_spec).map_or_else(
+                        || "GRAVEL".to_string(),
+                        |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                    );
                     return Some((
                         hs.stage_spec.clone(),
                         hs.stage_name.to_uppercase(),
@@ -7637,9 +7655,10 @@ impl LauncherMenu {
                 {
                     let st = camp.current_stage().or_else(|| camp.itinerary.last())?;
                     let spec = self.stage_spec_for_id(st.stage_id);
-                    let surface = self
-                        .catalog_stage_for_spec(&spec)
-                        .map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                    let surface = self.catalog_stage_for_spec(&spec).map_or_else(
+                        || "GRAVEL".to_string(),
+                        |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                    );
                     let title = format!(
                         "SS{} {}",
                         st.stage_index + 1,
@@ -7656,7 +7675,10 @@ impl LauncherMenu {
                     || format!("STAGE #{}", ss1.stage_id),
                     |s| s.display_name.clone(),
                 );
-                let surface = cat.map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                let surface = cat.map_or_else(
+                    || "GRAVEL".to_string(),
+                    |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                );
                 Some((spec, format!("SS1 {}", name.to_uppercase()), self.tr_surface(&surface)))
             }
             MenuTab::School => {
@@ -7677,7 +7699,10 @@ impl LauncherMenu {
                 let title = cat
                     .map_or_else(|| it.title.clone(), |s| s.display_name.clone())
                     .to_uppercase();
-                let surface = cat.map_or_else(|| "GRAVEL".to_string(), |s| s.surface_hint.clone());
+                let surface = cat.map_or_else(
+                    || "GRAVEL".to_string(),
+                    |s| self.catalog.stage_surface_hint(s, self.fidelity_mode).to_string(),
+                );
                 Some((spec, title, self.tr_surface(&surface)))
             }
             MenuTab::Garage | MenuTab::Controls => None,
@@ -8506,8 +8531,11 @@ impl LauncherMenu {
                         self.ai_difficulty_level,
                         &self.times_ini_fallback,
                     );
-                    let est_par =
-                        synthesize_stage_par_time_s(st.length_km, &st.surface_hint, ratio);
+                    let est_par = synthesize_stage_par_time_s(
+                        st.length_km,
+                        self.catalog.stage_surface_hint(st, self.fidelity_mode),
+                        ratio,
+                    );
                     standings_rows.push((
                         format!("AI PAR EST ({theme_tag})"),
                         format_stage_time(est_par),
@@ -13825,19 +13853,53 @@ pub(crate) fn resolve_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf 
     if let Some(btb) = rbr_formats::btb::resolve_btb_stage_dir(game_root, stage_stem) {
         return btb;
     }
-    let norm_stem = stage_stem.replace('\\', "/");
-    let p = PathBuf::from(&norm_stem);
-    if p.is_absolute() {
-        return p.with_extension("");
+    let norm_stem = stage_stem.trim().replace('\\', "/");
+    fn strip_known_ext(s: &str) -> &str {
+        for ext in [".lbs", ".col", ".colx", ".dls", ".trk", ".mat"] {
+            if let Some(prefix) = s.len().checked_sub(ext.len())
+                && prefix > 0
+                && s.is_char_boundary(prefix)
+                && s[prefix..].eq_ignore_ascii_case(ext)
+            {
+                return &s[..prefix];
+            }
+        }
+        s
     }
-    let direct = game_root.join(&norm_stem).with_extension("");
+    let clean = strip_known_ext(&norm_stem);
+    let p = PathBuf::from(clean);
+    if p.is_absolute() {
+        for ext in ["col", "lbs", "mat"] {
+            if let Some(found) = rbr_formats::vfs::resolve_with_ext_ci(&p, ext) {
+                return found.with_extension("");
+            }
+        }
+        return p;
+    }
+    for prefix in ["", "Maps/"] {
+        if !prefix.is_empty() && clean.to_ascii_lowercase().starts_with("maps/") {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            clean.to_string()
+        } else {
+            format!("{prefix}{clean}")
+        };
+        for ext in ["col", "lbs", "mat"] {
+            if let Some(found) = rbr_formats::vfs::resolve_path_ci(game_root, &format!("{rel}.{ext}"))
+            {
+                return found.with_extension("");
+            }
+        }
+    }
+    let direct = game_root.join(clean);
     if direct.with_extension("col").is_file()
         || fs::symlink_metadata(direct.with_extension("mat")).is_ok()
-        || norm_stem.to_ascii_lowercase().starts_with("maps/")
+        || clean.to_ascii_lowercase().starts_with("maps/")
     {
         return direct;
     }
-    game_root.join("Maps").join(&norm_stem).with_extension("")
+    game_root.join("Maps").join(clean)
 }
 
 const STAGE_PREVIEW_CACHE_CAP: usize = 64;

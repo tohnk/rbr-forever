@@ -66,55 +66,18 @@ pub fn parse_ordered_sections(text: &str) -> OrderedIniSections {
 /// Normalizes a relative asset path (`\` → `/`) and trims leading `./` or `/`.
 #[must_use]
 pub fn normalize_rel_path(rel: &str) -> String {
-    let s = rel.trim().replace('\\', "/");
-    s.trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
+    crate::vfs::normalize_rel_path_preserve_case(rel)
 }
 
-/// Resolves a relative path beneath `base` case-insensitively segment-by-segment.
-#[must_use]
-pub fn resolve_path_ci(base: &Path, rel: &str) -> Option<PathBuf> {
-    let norm = normalize_rel_path(rel);
-    if norm.is_empty() {
-        return None;
+pub use crate::vfs::resolve_path_ci;
+
+fn read_text_utf8_or_latin1(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match std::str::from_utf8(trimmed) {
+        Ok(s) => Some(s.to_string()),
+        Err(_) => Some(crate::reader::decode_latin1(trimmed)),
     }
-    let direct = base.join(&norm);
-    if direct.exists() {
-        return Some(direct);
-    }
-    let mut cur = base.to_path_buf();
-    for seg in norm.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            cur = cur.parent()?.to_path_buf();
-            continue;
-        }
-        let exact = cur.join(seg);
-        if exact.exists() {
-            cur = exact;
-            continue;
-        }
-        let target_lower = seg.to_ascii_lowercase();
-        let mut found = None;
-        if let Ok(rd) = fs::read_dir(&cur) {
-            for ent in rd.flatten() {
-                if ent
-                    .file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    == target_lower
-                {
-                    found = Some(ent.path());
-                    break;
-                }
-            }
-        }
-        cur = found?;
-    }
-    Some(cur)
 }
 
 /// Returns the `Plugins/RBRHUD` root directory beneath `game_root` if present.
@@ -264,7 +227,7 @@ impl RbrHudConfig {
         let Some(path) = resolve_path_ci(&root, "rbrhud.ini") else {
             return Self::default();
         };
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Some(text) = read_text_utf8_or_latin1(&path) else {
             return Self::default();
         };
         Self::parse(&text)
@@ -413,36 +376,85 @@ fn collect_car_fix_files(
     ini_files: &mut BTreeMap<String, PathBuf>,
     dds_files: &mut BTreeMap<String, PathBuf>,
 ) {
-    let Ok(rd) = fs::read_dir(dir) else {
+    let mut ancestors = Vec::new();
+    let mut dirs_visited = 0usize;
+    collect_car_fix_files_depth(
+        root,
+        dir,
+        0,
+        &mut ancestors,
+        &mut dirs_visited,
+        ini_files,
+        dds_files,
+    );
+}
+
+fn collect_car_fix_files_depth(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    ancestors: &mut Vec<PathBuf>,
+    dirs_visited: &mut usize,
+    ini_files: &mut BTreeMap<String, PathBuf>,
+    dds_files: &mut BTreeMap<String, PathBuf>,
+) {
+    const MAX_DEPTH: usize = 16;
+    const MAX_DIRS: usize = 4_096;
+    if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
+        return;
+    }
+    let Ok(canon) = fs::canonicalize(dir) else {
         return;
     };
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if path.is_dir() {
-            collect_car_fix_files(root, &path, ini_files, dds_files);
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase);
-        let fname = ent.file_name().to_string_lossy().to_ascii_lowercase();
-        match ext.as_deref() {
-            Some("ini") => {
-                // Retail `0x102cae1b`: exact `.ini` extension only (ignores extensionless
-                // `Opel_Ascona_400/Opel_Ascona_400` and `.txt` markers).
-                ini_files.insert(fname, path);
+    if ancestors.contains(&canon) {
+        return;
+    }
+    *dirs_visited += 1;
+    ancestors.push(canon);
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                collect_car_fix_files_depth(
+                    root,
+                    &path,
+                    depth + 1,
+                    ancestors,
+                    dirs_visited,
+                    ini_files,
+                    dds_files,
+                );
+                continue;
             }
-            Some("dds") => {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    let rel_key = normalize_rel_path(&rel.to_string_lossy()).to_ascii_lowercase();
-                    dds_files.insert(rel_key, path.clone());
+            if !meta.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase);
+            let fname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            match ext.as_deref() {
+                Some("ini") => {
+                    // Retail `0x102cae1b`: exact `.ini` extension only (ignores extensionless
+                    // `Opel_Ascona_400/Opel_Ascona_400` and `.txt` markers).
+                    ini_files.insert(fname, path);
                 }
-                dds_files.entry(fname).or_insert(path);
+                Some("dds") => {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        let rel_key = normalize_rel_path(&rel.to_string_lossy()).to_ascii_lowercase();
+                        dds_files.insert(rel_key, path.clone());
+                    }
+                    dds_files.entry(fname).or_insert(path);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
+    ancestors.pop();
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +507,7 @@ impl MudTextureTable {
         let root = rbrhud_root(game_root)?;
         let ini_path = resolve_path_ci(&root, "mud_textures.ini")?;
         let mud_dir = resolve_path_ci(&root, "MudTextures")?;
-        let text = fs::read_to_string(&ini_path).ok()?;
+        let text = read_text_utf8_or_latin1(&ini_path)?;
         Some(Self::parse(&text, mud_dir))
     }
 
@@ -613,7 +625,7 @@ impl TextureMigrationTable {
     pub fn load(game_root: &Path) -> Option<Self> {
         let root = rbrhud_root(game_root)?;
         let path = resolve_path_ci(&root, "texture_migrations.ini")?;
-        let text = fs::read_to_string(&path).ok()?;
+        let text = read_text_utf8_or_latin1(&path)?;
         Some(Self::parse(&text))
     }
 
@@ -1898,7 +1910,7 @@ impl RbrHudCarGauges {
 
 fn load_gauge_selection(rbrhud_root: &Path, car_folder: &str) -> Option<String> {
     let path = resolve_path_ci(rbrhud_root, "gauge_selections.ini")?;
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_text_utf8_or_latin1(&path)?;
     for (_sec, kvs) in parse_ordered_sections(&text) {
         if let Some(v) = kv_get(&kvs, car_folder)
             && !v.trim().is_empty()

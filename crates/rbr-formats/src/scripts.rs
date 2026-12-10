@@ -58,8 +58,8 @@ impl ScriptsIndex {
         const MAX_SCRIPTS_TOTAL_BYTES: usize = 32 * 1024 * 1024;
         let mut entries = HashMap::new();
         let mut total_bytes = 0usize;
-        let rbz = game_root.join("Scripts.rbz");
-        if let Ok(file) = fs::File::open(rbz)
+        if let Some(rbz) = crate::vfs::resolve_path_ci(game_root, "Scripts.rbz")
+            && let Ok(file) = fs::File::open(rbz)
             && let Ok(mut zip) = zip::ZipArchive::new(file)
         {
             for i in 0..zip.len() {
@@ -85,42 +85,89 @@ impl ScriptsIndex {
         }
         // Loose `game_root/Scripts/` overrides take precedence over `Scripts.rbz`, matching
         // `RBR!0x0043cdd0` file search order while respecting the same byte budget.
-        let loose_root = game_root.join("Scripts");
-        if loose_root.is_dir() && total_bytes < MAX_SCRIPTS_TOTAL_BYTES {
-            let mut dirs = vec![loose_root.clone()];
-            while let Some(dir) = dirs.pop() {
-                if total_bytes >= MAX_SCRIPTS_TOTAL_BYTES {
-                    break;
+        if let Some(loose_root) =
+            crate::vfs::resolve_path_ci(game_root, "Scripts").filter(|p| p.is_dir())
+            && total_bytes < MAX_SCRIPTS_TOTAL_BYTES
+        {
+            fn walk_scripts(
+                game_root: &Path,
+                dir: &Path,
+                depth: usize,
+                ancestors: &mut Vec<std::path::PathBuf>,
+                dirs_visited: &mut usize,
+                total_bytes: &mut usize,
+                entries: &mut HashMap<String, String>,
+            ) {
+                const MAX_DEPTH: usize = 32;
+                const MAX_DIRS: usize = 4_096;
+                if depth > MAX_DEPTH
+                    || *dirs_visited >= MAX_DIRS
+                    || *total_bytes >= MAX_SCRIPTS_TOTAL_BYTES
+                {
+                    return;
                 }
-                let Ok(rd) = fs::read_dir(&dir) else {
-                    continue;
+                let Ok(canon) = fs::canonicalize(dir) else {
+                    return;
                 };
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        dirs.push(path);
-                        continue;
-                    }
-                    let Ok(rel) = path.strip_prefix(game_root) else {
-                        continue;
-                    };
-                    let key = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-                    if !key.ends_with(".lua") {
-                        continue;
-                    }
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    let remaining_budget = (MAX_SCRIPTS_TOTAL_BYTES - total_bytes) as u64;
-                    if meta.len() > MAX_SCRIPT_BYTES.min(remaining_budget) {
-                        continue;
-                    }
-                    if let Ok(buf) = fs::read(&path) {
-                        total_bytes = total_bytes.saturating_add(buf.len());
-                        entries.insert(key, crate::reader::decode_latin1(&buf));
+                if ancestors.contains(&canon) {
+                    return;
+                }
+                *dirs_visited += 1;
+                ancestors.push(canon);
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for entry in rd.flatten() {
+                        if *total_bytes >= MAX_SCRIPTS_TOTAL_BYTES {
+                            break;
+                        }
+                        let path = entry.path();
+                        let Ok(meta) = fs::metadata(&path) else {
+                            continue;
+                        };
+                        if meta.is_dir() {
+                            walk_scripts(
+                                game_root,
+                                &path,
+                                depth + 1,
+                                ancestors,
+                                dirs_visited,
+                                total_bytes,
+                                entries,
+                            );
+                            continue;
+                        }
+                        if !meta.is_file() {
+                            continue;
+                        }
+                        let Ok(rel) = path.strip_prefix(game_root) else {
+                            continue;
+                        };
+                        let key = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                        if !key.ends_with(".lua") {
+                            continue;
+                        }
+                        let remaining_budget = (MAX_SCRIPTS_TOTAL_BYTES - *total_bytes) as u64;
+                        if meta.len() > MAX_SCRIPT_BYTES.min(remaining_budget) {
+                            continue;
+                        }
+                        if let Ok(buf) = fs::read(&path) {
+                            *total_bytes = total_bytes.saturating_add(buf.len());
+                            entries.insert(key, crate::reader::decode_latin1(&buf));
+                        }
                     }
                 }
+                ancestors.pop();
             }
+            let mut ancestors = Vec::new();
+            let mut dirs_visited = 0usize;
+            walk_scripts(
+                game_root,
+                &loose_root,
+                0,
+                &mut ancestors,
+                &mut dirs_visited,
+                &mut total_bytes,
+                &mut entries,
+            );
         }
         Self { entries }
     }

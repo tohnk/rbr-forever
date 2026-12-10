@@ -120,10 +120,10 @@ Quick Start:
   3. Optional desktop launcher install: run `./install-desktop.sh` (`--uninstall` removes it).
 
 Runtime Prerequisites:
-  - Vulkan driver (`libvulkan1` + Mesa/NVIDIA Vulkan ICD)
-  - ALSA (`libasound2`) & udev (`libudev1`) for audio and wheel/gamepad input
-  - Optional: `zenity` or `kdialog` for native Browse dialog (drag-and-drop and manual
-    paste work even without them)
+  - Vulkan driver (Fedora: `vulkan-loader` + Mesa/NVIDIA ICD; Debian/Ubuntu: `libvulkan1`)
+  - ALSA & udev (Fedora: `alsa-lib`, `systemd-libs`; Debian/Ubuntu: `libasound2`, `libudev1`)
+  - Optional: `zenity` or `kdialog` for native Browse dialog, and `wl-clipboard` (Wayland) or
+    `xclip` (X11) for Ctrl+V path paste (drag-and-drop and manual typing always work)
 
 Config & Saves Paths:
   - Default config: ${XDG_CONFIG_HOME:-~/.config}/rsf-rbr/app_config.ini

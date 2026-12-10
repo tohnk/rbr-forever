@@ -533,12 +533,7 @@ impl ReplayRecording {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.encode())?;
+        crate::ini::write_atomic_bytes(path, &self.encode())?;
         Ok(())
     }
 
@@ -939,6 +934,9 @@ impl StageRecordBook {
             let Some(best_time_s) = sec.get_f32("best_time_s") else {
                 continue;
             };
+            if !best_time_s.is_finite() || best_time_s <= 0.0 {
+                continue;
+            }
             let stage_spec = sec
                 .get_unquoted("stage_spec_pct")
                 .and_then(pct_decode_utf8)
@@ -1046,12 +1044,15 @@ impl StageRecordBook {
             }
             out.push('\n');
         }
-        fs::write(path, out)?;
+        crate::ini::write_atomic_bytes(path, out.as_bytes())?;
         Ok(())
     }
 
     /// Updates the personal best if `new_rec` beats any existing time; returns `true` if a new PB was set.
     pub fn submit(&mut self, new_rec: StageRecord) -> bool {
+        if !new_rec.best_time_s.is_finite() || new_rec.best_time_s <= 0.0 {
+            return false;
+        }
         let is_pb = self
             .records
             .get(&new_rec.stage_spec)
@@ -1227,9 +1228,7 @@ impl RaceStatHistory {
                 sanitize_tsv_cell(&e.setup_name),
             ));
         }
-        let tmp = path.with_extension("tsv.tmp");
-        fs::write(&tmp, out.as_bytes())?;
-        fs::rename(&tmp, path)?;
+        crate::ini::write_atomic_bytes(path, out.as_bytes())?;
         Ok(())
     }
 
@@ -1381,9 +1380,7 @@ impl ReplayMetadataSidecar {
             fmt_val(&self.profile),
             u8::from(self.retired),
         );
-        let tmp = path.with_extension("ini.tmp");
-        fs::write(&tmp, body.as_bytes())?;
-        fs::rename(&tmp, &path)?;
+        crate::ini::write_atomic_bytes(&path, body.as_bytes())?;
         Ok(())
     }
 }

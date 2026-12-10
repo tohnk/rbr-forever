@@ -111,8 +111,8 @@ fn main() -> ExitCode {
 }
 
 fn inspect_spec(spec: &str) -> Result<String, Box<dyn std::error::Error>> {
-    // Support `archive.rbz::member/path` and `archive.zip::member/path`.
-    if let Some((archive_str, member)) = spec.split_once("::") {
+    // Support `archive.rbz::member/path` and `archive.zip::member/path` even when parent dir has `::`.
+    if let Some((archive_str, member)) = spec.rsplit_once("::") {
         let archive_path = Path::new(archive_str);
         if !archive_path.is_file() {
             return Err(format!("archive not found: {}", archive_path.display()).into());
@@ -627,18 +627,58 @@ fn inspect_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> 
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let mut ancestors = Vec::new();
+    let mut dirs_visited = 0usize;
+    collect_files_recursive_depth(dir, 0, &mut ancestors, &mut dirs_visited, out);
+}
+
+fn collect_files_recursive_depth(
+    dir: &Path,
+    depth: usize,
+    ancestors: &mut Vec<PathBuf>,
+    dirs_visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    const MAX_DEPTH: usize = 32;
+    const MAX_DIRS: usize = 16_384;
+    if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
+        return;
+    }
+    let Ok(canon) = fs::canonicalize(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
-            collect_files_recursive(&p, out);
-        } else if p.is_file() {
+    if ancestors.contains(&canon) {
+        return;
+    }
+    *dirs_visited += 1;
+    ancestors.push(canon);
+    let Ok(entries) = fs::read_dir(dir) else {
+        ancestors.pop();
+        return;
+    };
+    let mut items: Vec<(PathBuf, bool)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let meta = fs::metadata(&p).ok()?;
+            if meta.is_dir() {
+                Some((p, true))
+            } else if meta.is_file() {
+                Some((p, false))
+            } else {
+                None
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, is_dir) in items {
+        if is_dir {
+            collect_files_recursive_depth(&p, depth + 1, ancestors, dirs_visited, out);
+        } else {
             out.push(p);
         }
     }
+    ancestors.pop();
 }
 
 fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -670,8 +710,11 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
         ("sescenes", &["arp"][..]),
     ];
     for (sub, exts) in subdirs {
+        let Some(sub_dir) = rbr_formats::vfs::resolve_path_ci(root, sub) else {
+            continue;
+        };
         let mut files = Vec::new();
-        collect_files_recursive(&root.join(sub), &mut files);
+        collect_files_recursive(&sub_dir, &mut files);
         for f in files {
             let ext = f
                 .extension()
@@ -705,26 +748,33 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
 
     // 2. Top-level DATs (`audio.dat`, `trackinfo.dat`, `season.dat`).
     for top_dat in ["audio.dat", "trackinfo.dat", "season.dat"] {
-        let p = root.join(top_dat);
-        if p.is_file() {
+        if let Some(p) = rbr_formats::vfs::resolve_path_ci(root, top_dat)
+            && p.is_file()
+        {
             record("dat", p.display().to_string(), inspect_file(&p));
         }
     }
 
     // 3. BTB stage directories under `RX_CONTENT/Tracks/`.
-    if let Ok(entries) = fs::read_dir(root.join("RX_CONTENT/Tracks")) {
-        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        dirs.sort();
-        for d in dirs {
-            if is_btb_stage_dir(&d) {
-                record("btb", d.display().to_string(), inspect_btb_dir(&d));
+    let mut seen_btb = std::collections::HashSet::new();
+    for tracks_dir in rbr_formats::vfs::find_all_paths_ci(root, "RX_CONTENT/Tracks") {
+        if let Ok(entries) = fs::read_dir(tracks_dir) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for d in dirs {
+                if is_btb_stage_dir(&d) {
+                    let canon = fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
+                    if seen_btb.insert(canon) {
+                        record("btb", d.display().to_string(), inspect_btb_dir(&d));
+                    }
+                }
             }
         }
     }
 
     // 4. Embedded `.rpl`/`.gho`/`.arp` inside `ghosts.rbz`.
-    let ghosts_rbz = root.join("ghosts.rbz");
-    if ghosts_rbz.is_file()
+    if let Some(ghosts_rbz) =
+        rbr_formats::vfs::resolve_path_ci(root, "ghosts.rbz").filter(|p| p.is_file())
         && let Ok(entries) = list_rbz_entries(&ghosts_rbz)
     {
         for member in entries {
@@ -738,8 +788,11 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
             } else {
                 continue;
             };
-            let spec = format!("{}::{member}", ghosts_rbz.display());
-            record(cat, spec.clone(), inspect_spec(&spec));
+            let label = format!("{}::{member}", ghosts_rbz.display());
+            let res = read_rbz_entry(&ghosts_rbz, &member)
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                .and_then(|bytes| inspect_bytes(&label, &member, &bytes));
+            record(cat, label, res);
         }
     }
 

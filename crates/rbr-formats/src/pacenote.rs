@@ -300,25 +300,51 @@ impl PaceNoteCatalog {
     /// Discovers all installed `.ogg` co-driver voice packs under `Plugins/Pacenote/sounds/`.
     #[must_use]
     pub fn discover_voice_packs(game_root: &Path) -> Vec<VoicePackInfo> {
-        let sounds_root = resolve_pacenote_root(game_root).join("sounds");
+        let pn_root = resolve_pacenote_root(game_root);
+        let Some(sounds_root) =
+            crate::vfs::resolve_path_ci(&pn_root, "sounds").filter(|p| p.is_dir())
+        else {
+            return Vec::new();
+        };
         let mut packs = Vec::new();
-        if !sounds_root.is_dir() {
-            return packs;
-        }
-        fn walk(root: &Path, cur: &Path, out: &mut Vec<VoicePackInfo>) {
+        fn walk(
+            root: &Path,
+            cur: &Path,
+            depth: usize,
+            ancestors: &mut Vec<PathBuf>,
+            dirs_visited: &mut usize,
+            out: &mut Vec<VoicePackInfo>,
+        ) {
+            const MAX_DEPTH: usize = 16;
+            const MAX_DIRS: usize = 4_096;
+            if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
+                return;
+            }
+            let Ok(canon) = fs::canonicalize(cur) else {
+                return;
+            };
+            if ancestors.contains(&canon) {
+                return;
+            }
+            *dirs_visited += 1;
+            ancestors.push(canon);
             let Ok(entries) = fs::read_dir(cur) else {
+                ancestors.pop();
                 return;
             };
             let mut ogg_count = 0usize;
             let mut subdirs = Vec::new();
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
+                let Ok(meta) = fs::metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
                     subdirs.push(p);
-                } else if p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ogg"))
+                } else if meta.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ogg"))
                 {
                     ogg_count += 1;
                 }
@@ -345,10 +371,20 @@ impl PaceNoteCatalog {
             }
             subdirs.sort();
             for sd in subdirs {
-                walk(root, &sd, out);
+                walk(root, &sd, depth + 1, ancestors, dirs_visited, out);
             }
+            ancestors.pop();
         }
-        walk(&sounds_root, &sounds_root, &mut packs);
+        let mut ancestors = Vec::new();
+        let mut dirs_visited = 0usize;
+        walk(
+            &sounds_root,
+            &sounds_root,
+            0,
+            &mut ancestors,
+            &mut dirs_visited,
+            &mut packs,
+        );
         packs.sort_by(|a, b| b.clip_count.cmp(&a.clip_count).then_with(|| a.id.cmp(&b.id)));
         packs
     }
@@ -357,9 +393,11 @@ impl PaceNoteCatalog {
     /// under `Plugins/PaceNote/config/pacenotes/`.
     #[must_use]
     pub fn discover_styles(game_root: &Path) -> Vec<String> {
-        let dir = resolve_pacenote_root(game_root).join("config/pacenotes");
+        let pn_root = resolve_pacenote_root(game_root);
         let mut styles = Vec::new();
-        if let Ok(entries) = fs::read_dir(&dir) {
+        if let Some(dir) = crate::vfs::resolve_path_ci(&pn_root, "config/pacenotes")
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file()
@@ -441,17 +479,17 @@ impl PaceNoteCatalog {
             voice_rel = ov.trim().replace('\\', "/");
         }
         let voice_dir = {
-            let p = pn_root.join("sounds").join(&voice_rel);
-            if p.is_dir() {
+            let rel_path = format!("sounds/{voice_rel}");
+            if let Some(p) = crate::vfs::resolve_path_ci(&pn_root, &rel_path).filter(|p| p.is_dir()) {
                 Some(p)
+            } else if let Some(fallback) =
+                crate::vfs::resolve_path_ci(&pn_root, "sounds/english/male/steve")
+                    .filter(|p| p.is_dir())
+            {
+                voice_rel = "english/male/steve".to_string();
+                Some(fallback)
             } else {
-                let fallback = pn_root.join("sounds/english/male/steve");
-                if fallback.is_dir() {
-                    voice_rel = "english/male/steve".to_string();
-                    Some(fallback)
-                } else {
-                    None
-                }
+                None
             }
         };
 
@@ -470,7 +508,8 @@ impl PaceNoteCatalog {
         let range_buckets = load_extended_range_buckets(&pn_root);
 
         // Overlay ID -> sound/category/fallback mappings from baseline + Extended package INIs.
-        let pkg_dir = pn_root.join("config/pacenotes/packages");
+        let pkg_dir = crate::vfs::resolve_path_ci(&pn_root, "config/pacenotes/packages")
+            .unwrap_or_else(|| pn_root.join("config/pacenotes/packages"));
         let base_packages: &[(&str, PaceNoteCategory)] = &[
             ("corners/Numeric.ini", PaceNoteCategory::Corners),
             ("cautions/Extended.ini", PaceNoteCategory::Cautions),
@@ -487,25 +526,30 @@ impl PaceNoteCatalog {
             ("links/Extended.ini", PaceNoteCategory::Links),
         ];
         for &(rel, cat) in base_packages {
-            let p = pkg_dir.join(rel);
-            if let Ok(bytes) = fs::read(&p) {
+            if let Some(p) = crate::vfs::resolve_path_ci(&pkg_dir, rel)
+                && let Ok(bytes) = fs::read(&p)
+            {
                 parse_package_ini(&bytes, cat, false, &strings, &mut defs);
             }
         }
 
         // Apply direct `packages/corners/<style>.ini` if present and non-default.
-        if !is_default_numeric {
-            let corner_p = pkg_dir.join(format!("corners/{active_style}.ini"));
-            if let Ok(bytes) = fs::read(&corner_p) {
-                parse_package_ini(&bytes, PaceNoteCategory::Corners, true, &strings, &mut defs);
-            }
+        if !is_default_numeric
+            && let Some(corner_p) =
+                crate::vfs::resolve_path_ci(&pkg_dir, &format!("corners/{active_style}.ini"))
+            && let Ok(bytes) = fs::read(&corner_p)
+        {
+            parse_package_ini(&bytes, PaceNoteCategory::Corners, true, &strings, &mut defs);
         }
 
         // Traverse 2-level top-level style wrapper INI (`config/pacenotes/<style>.ini`):
         // `[PACKAGE::*]` `fileN=` -> `packages/<pkg>.ini` `[CATEGORY::<NAME>]` `file=` -> leaf INI.
-        let config_dir = pn_root.join("config/pacenotes");
-        let top_style_ini = config_dir.join(format!("{active_style}.ini"));
-        if let Ok(bytes) = fs::read(&top_style_ini) {
+        let config_dir = crate::vfs::resolve_path_ci(&pn_root, "config/pacenotes")
+            .unwrap_or_else(|| pn_root.join("config/pacenotes"));
+        if let Some(top_style_ini) =
+            crate::vfs::resolve_path_ci(&config_dir, &format!("{active_style}.ini"))
+            && let Ok(bytes) = fs::read(&top_style_ini)
+        {
             let doc = IniDoc::parse_bytes(&bytes);
             for sec in doc.sections() {
                 for (k, v) in sec.iter() {
@@ -513,7 +557,9 @@ impl PaceNoteCatalog {
                         continue;
                     }
                     let rel = strip_ini_comment(v).trim_matches('"').replace('\\', "/");
-                    let sub_path = config_dir.join(&rel);
+                    let Some(sub_path) = crate::vfs::resolve_path_ci(&config_dir, &rel) else {
+                        continue;
+                    };
                     let Ok(sub_bytes) = fs::read(&sub_path) else {
                         continue;
                     };
@@ -534,8 +580,10 @@ impl PaceNoteCatalog {
                                 }
                                 let leaf_rel =
                                     strip_ini_comment(cv).trim_matches('"').replace('\\', "/");
-                                let leaf_path = sub_parent.join(&leaf_rel);
-                                if let Ok(leaf_bytes) = fs::read(&leaf_path) {
+                                if let Some(leaf_path) =
+                                    crate::vfs::resolve_path_ci(sub_parent, &leaf_rel)
+                                    && let Ok(leaf_bytes) = fs::read(&leaf_path)
+                                {
                                     let override_labels =
                                         !is_default_numeric && cat == PaceNoteCategory::Corners;
                                     parse_package_ini(
@@ -1050,7 +1098,7 @@ impl StagePaceNoteOverrides {
     /// Parses either a saved [`StagePaceNoteOverrides`] file (`[META]` + `[PACENOTES]`) or a stock
     /// BTB `pacenotes.ini` file (supporting European comma-decimal floats and extended `0x4000` IDs).
     pub fn parse_ini_str(text: &str, fallback_stage_spec: &str) -> Result<Self> {
-        let doc = IniDoc::parse_bytes(text.as_bytes());
+        let doc = IniDoc::parse_str(text);
         let stage_spec = doc
             .section("META")
             .and_then(|s| s.get_unquoted("stage_spec"))
@@ -1159,10 +1207,12 @@ impl StagePaceNoteOverrides {
         let Some(root) = game_root else {
             return Ok(None);
         };
-        let my_pn_dir = root.join("Plugins/NGPCarMenu/MyPacenotes");
-        if !my_pn_dir.is_dir() {
+        let Some(my_pn_dir) =
+            crate::vfs::resolve_path_ci(root, "Plugins/NGPCarMenu/MyPacenotes")
+                .filter(|p| p.is_dir())
+        else {
             return Ok(None);
-        }
+        };
         let norm = Self::normalize_stage_key(stage_spec);
         let stem = norm.rsplit('/').next().unwrap_or(&norm);
         let wants = [
@@ -1191,9 +1241,7 @@ impl StagePaceNoteOverrides {
             fs::create_dir_all(parent)?;
         }
         let body = self.to_btb_ini_string(catalog);
-        let tmp = path.with_extension("ini.tmp");
-        fs::write(&tmp, body.as_bytes())?;
-        fs::rename(&tmp, path)?;
+        crate::ini::write_atomic_bytes(path, body.as_bytes())?;
         Ok(())
     }
 
@@ -1268,25 +1316,25 @@ fn category_from_rel_path(rel: &str) -> PaceNoteCategory {
 
 fn load_pacenote_strings_for_lang(pn_root: &Path, lang: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let lang_pkgs = pn_root
-        .join("language")
-        .join(lang)
-        .join("pacenotes/packages");
+    let Some(lang_pkgs) = crate::vfs::resolve_path_ci(
+        pn_root,
+        &format!("language/{lang}/pacenotes/packages"),
+    ) else {
+        return out;
+    };
     let Ok(entries) = fs::read_dir(&lang_pkgs) else {
         return out;
     };
     let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     dirs.sort();
     for dir in dirs {
-        let strings_ini = dir.join("strings.ini");
+        let Some(strings_ini) = crate::vfs::resolve_path_ci(&dir, "strings.ini") else {
+            continue;
+        };
         let Ok(bytes) = fs::read(&strings_ini) else {
             continue;
         };
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => decode_latin1(&bytes),
-        };
-        let doc = IniDoc::parse_bytes(text.as_bytes());
+        let doc = IniDoc::parse_utf8_or_latin1(&bytes);
         if let Some(sec) = doc.section("STRINGS") {
             for (k, v) in sec.iter() {
                 let clean = strip_ini_comment(v).trim_matches('"').trim();
@@ -1301,12 +1349,15 @@ fn load_pacenote_strings_for_lang(pn_root: &Path, lang: &str) -> HashMap<String,
 
 fn load_extended_range_buckets(pn_root: &Path) -> Vec<u32> {
     let mut buckets: Vec<u32> = Vec::new();
-    let leaf_paths = [
-        pn_root.join("config/ranges/packages/extended/Extended.ini"),
-        pn_root.join("config/ranges/packages/Extended.ini"),
-        pn_root.join("config/ranges/Extended.ini"),
+    let leaf_rels = [
+        "config/ranges/packages/extended/Extended.ini",
+        "config/ranges/packages/Extended.ini",
+        "config/ranges/Extended.ini",
     ];
-    for p in leaf_paths {
+    for rel in leaf_rels {
+        let Some(p) = crate::vfs::resolve_path_ci(pn_root, rel) else {
+            continue;
+        };
         let Ok(bytes) = fs::read(&p) else {
             continue;
         };
@@ -2036,6 +2087,36 @@ mod tests {
         assert!(cat.ini_settings.show_replay_hud);
         assert!(!cat.ini_settings.mute_replay_pacenotes);
         assert!(cat.ini_settings.no_wrong_way);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_playtest_fmt1_utf8_pacenote_strings_and_overrides_avoid_double_latin1_mojibake() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_fmt1_utf8_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pkg = tmp.join("language/czech/pacenotes/packages/corners");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("strings.ini"), "[STRINGS]\nSQUARE_LEFT=\"90°levá\"\n").unwrap();
+        let strings = load_pacenote_strings_for_lang(&tmp, "czech");
+        assert_eq!(
+            strings.get("SQUARE_LEFT").map(String::as_str),
+            Some("90°LEVÁ"),
+            "UTF-8 strings.ini must not be double-decoded as Latin-1"
+        );
+
+        let ov = StagePaceNoteOverrides::parse_ini_str(
+            "[META]\nstage_spec=Maps/Český_Stage\nstyle=Český\n[PACENOTES]\ncount=0\n",
+            "fallback",
+        )
+        .expect("parse UTF-8 override");
+        assert_eq!(ov.stage_spec, "Maps/Český_Stage");
+        assert_eq!(ov.style.as_deref(), Some("Český"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

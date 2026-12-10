@@ -61,7 +61,7 @@ struct ShadowVsOut {
 
 @vertex
 fn vs_shadow(in: VsIn) -> ShadowVsOut {
-    let slot = min(u32(draw.params.z + 0.5), 28u);
+    let slot = min(u32(draw.params.z + 0.5), 63u);
     let world_p = (frame.models[slot] * vec4<f32>(in.position, 1.0)).xyz;
     var out: ShadowVsOut;
     out.clip_pos = frame.shadow_vp * vec4<f32>(world_p, 1.0);
@@ -163,7 +163,7 @@ struct MeshVsOut {
 
 @vertex
 fn vs_mesh(in: VsIn) -> MeshVsOut {
-    let slot = min(u32(draw.params.z + 0.5), 28u);
+    let slot = min(u32(draw.params.z + 0.5), 63u);
     let model = frame.models[slot];
     var world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
 

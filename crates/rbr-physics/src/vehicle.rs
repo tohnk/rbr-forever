@@ -750,6 +750,7 @@ pub struct VehicleSnapshot {
     pub hinged_vel_rads: [f32; 4],
     pub hinged_spring_pos: [f32; 4],
     pub passenger_gforce: PassengerGForceState,
+    pub panel_loosen_cooldown_s: [f32; 7],
 }
 
 /// Persistent per-wheel 8-sector tyre tread wear and brake pad wear carried across consecutive
@@ -1194,6 +1195,8 @@ impl VehicleSim {
         if damage.radiator_damage <= 0.0 {
             self.powertrain.engine_coolant_mass_kg =
                 self.config.engine.thermal.engine_coolant_mass_kg.max(0.5);
+            self.powertrain.radiator_coolant_mass_kg =
+                self.config.engine.thermal.radiator_coolant_mass_kg.max(0.5);
         }
         for i in 0..4 {
             self.state.wheels[i].damper_fade = damage.damper_fade[i];
@@ -1289,6 +1292,15 @@ impl VehicleSim {
     pub fn set_stage_start_damage(&mut self, damage: VehicleDamageState) {
         self.set_damage(damage);
         self.stage_start_damage = self.state.damage;
+    }
+
+    /// Updates the active damage difficulty tier (`Off` / `Safe` / `Reduced` / `Realistic`) on
+    /// both live `state.damage` and `stage_start_damage` so full stage restarts (`reset`) preserve
+    /// the session's configured damage rules (`BN-1`).
+    pub fn set_damage_difficulty(&mut self, difficulty: crate::damage_graph::DamageDifficulty) {
+        let tier = difficulty as u8;
+        self.state.damage.damage_difficulty = tier;
+        self.stage_start_damage.damage_difficulty = tier;
     }
 
     /// Sets the `[NGP] headGasketDurability` divisor (`NGP.dll!0x100e73a0`, `>= 1.0`, unclamped).
@@ -1457,6 +1469,7 @@ impl VehicleSim {
             hinged_vel_rads: self.hinged_vel_rads,
             hinged_spring_pos: self.hinged_spring_pos,
             passenger_gforce: self.passenger_gforce,
+            panel_loosen_cooldown_s: self.panel_loosen_cooldown_s,
         }
     }
 
@@ -1483,12 +1496,16 @@ impl VehicleSim {
     pub fn restore_snapshot(&mut self, snap: &VehicleSnapshot) {
         let live_cb_mode = self.powertrain.clutch_bite_mode;
         let live_cb_thresh = self.powertrain.clutch_bite_threshold;
+        let live_neutral_lock = self.powertrain.neutral_lock;
+        let live_gear_protection = self.powertrain.gear_protection;
         self.tyre_states = snap.tyre_states;
         self.strut_travel = snap.strut_travel;
         self.strut_vel = snap.strut_vel;
         self.powertrain = snap.powertrain;
         self.powertrain.clutch_bite_mode = live_cb_mode;
         self.powertrain.clutch_bite_threshold = live_cb_thresh;
+        self.powertrain.neutral_lock = live_neutral_lock;
+        self.powertrain.gear_protection = live_gear_protection;
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         self.powertrain.current_gear = self.powertrain.current_gear.min(max_gear);
         self.powertrain.target_gear = self.powertrain.target_gear.min(max_gear);
@@ -1529,6 +1546,7 @@ impl VehicleSim {
         self.hinged_vel_rads = snap.hinged_vel_rads;
         self.hinged_spring_pos = snap.hinged_spring_pos;
         self.passenger_gforce = snap.passenger_gforce;
+        self.panel_loosen_cooldown_s = snap.panel_loosen_cooldown_s;
         self.state.damage.stage_b_deform_propagate_all =
             self.fidelity_mode.fixes_deform_neighbor_propagation();
         self.powertrain.experimental_als_enthalpy = self.experimental_als_enthalpy;
@@ -1680,6 +1698,8 @@ impl VehicleSim {
             }
             let preserved_bite_mode = self.powertrain.clutch_bite_mode;
             let preserved_bite_thresh = self.powertrain.clutch_bite_threshold;
+            let preserved_neutral_lock = self.powertrain.neutral_lock;
+            let preserved_gear_protection = self.powertrain.gear_protection;
             self.powertrain = PowertrainState::new(&self.config);
             for i in 0..4 {
                 self.powertrain.brake_wear[i] =
@@ -1687,6 +1707,8 @@ impl VehicleSim {
             }
             self.powertrain.clutch_bite_mode = preserved_bite_mode;
             self.powertrain.clutch_bite_threshold = preserved_bite_thresh;
+            self.powertrain.neutral_lock = preserved_neutral_lock;
+            self.powertrain.gear_protection = preserved_gear_protection;
             self.powertrain.experimental_als_enthalpy = self.experimental_als_enthalpy;
             if target_damage.hydrolocked {
                 self.powertrain.water_intake_load = 1.0;
@@ -1715,7 +1737,9 @@ impl VehicleSim {
             self.powertrain.target_gear = 2;
             self.powertrain.shift_timer_s = 0.0;
             self.powertrain.gear_engaged = true;
+            self.powertrain.gear_popped_out = false;
             self.powertrain.torque_cut_timer_s = 0.0;
+            self.passenger_gforce = PassengerGForceState::default();
             self.powertrain.auto_clutch_pedal = 1.0;
             self.powertrain.center_diff_lock_nm = 0.0;
             self.powertrain.front_diff_lock_nm = 0.0;
@@ -1851,6 +1875,7 @@ impl VehicleSim {
             }),
             ..VehicleState::default()
         };
+        self.state.is_mechanically_drivable = self.is_mechanically_drivable();
     }
 
     /// Requests a manual upshift via RBR's dog-box shift actuator (clamped to top gear).
@@ -1910,6 +1935,7 @@ impl VehicleSim {
             }
         };
         let prev_target = self.powertrain.target_gear;
+        let was_popped_out = self.powertrain.gear_popped_out;
         let admitted = self.powertrain.admit_gear_request(
             &self.config,
             &mut self.state.damage,
@@ -1932,7 +1958,7 @@ impl VehicleSim {
         self.state.gear_grinding = self.powertrain.gear_grinding;
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
-        if admitted && self.powertrain.target_gear != prev_target {
+        if admitted && (self.powertrain.target_gear != prev_target || was_popped_out) {
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
                     .max(self.config.drive.shift_latency_s);
@@ -3111,29 +3137,35 @@ impl VehicleSim {
         }
         self.state.car_origin_phys = self.state.cog_pos_phys - new_rot * self.config.cog_vf;
 
-        // Heavy corner chassis/rock/kerb impacts can puncture the adjacent tyre.
-        for i in 0..4 {
-            let corner_imp = col_report.wheel_corner_impulses_ns[i];
-            if corner_imp > 9_500.0 {
-                let nom_p = self.config.wheels[i].tyre_pressure_pa;
-                let nom_r = self.config.wheels[i].radius;
-                self.tyre_states[i].inflict_puncture(true, nom_p);
-                let ts = &self.tyre_states[i];
-                let ws = &mut self.state.wheels[i];
-                ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
-                ws.puncture_state = ts.puncture_state;
-                ws.inflation_ratio = ts.inflation_ratio(nom_p);
-                ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
-            } else if corner_imp > 5_500.0 {
-                let nom_p = self.config.wheels[i].tyre_pressure_pa;
-                let nom_r = self.config.wheels[i].radius;
-                self.tyre_states[i].inflict_puncture(false, nom_p);
-                let ts = &self.tyre_states[i];
-                let ws = &mut self.state.wheels[i];
-                ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
-                ws.puncture_state = ts.puncture_state;
-                ws.inflation_ratio = ts.inflation_ratio(nom_p);
-                ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+        // Heavy corner chassis/rock/kerb impacts can puncture the adjacent tyre
+        // (gated by `DamageDifficulty::wheel_scale() > 0.0` matching pinch/axial punctures).
+        if crate::damage_graph::DamageDifficulty::from_u8(self.state.damage.damage_difficulty)
+            .wheel_scale()
+            > 0.0
+        {
+            for i in 0..4 {
+                let corner_imp = col_report.wheel_corner_impulses_ns[i];
+                if corner_imp > 9_500.0 {
+                    let nom_p = self.config.wheels[i].tyre_pressure_pa;
+                    let nom_r = self.config.wheels[i].radius;
+                    self.tyre_states[i].inflict_puncture(true, nom_p);
+                    let ts = &self.tyre_states[i];
+                    let ws = &mut self.state.wheels[i];
+                    ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
+                    ws.puncture_state = ts.puncture_state;
+                    ws.inflation_ratio = ts.inflation_ratio(nom_p);
+                    ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+                } else if corner_imp > 5_500.0 {
+                    let nom_p = self.config.wheels[i].tyre_pressure_pa;
+                    let nom_r = self.config.wheels[i].radius;
+                    self.tyre_states[i].inflict_puncture(false, nom_p);
+                    let ts = &self.tyre_states[i];
+                    let ws = &mut self.state.wheels[i];
+                    ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
+                    ws.puncture_state = ts.puncture_state;
+                    ws.inflation_ratio = ts.inflation_ratio(nom_p);
+                    ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+                }
             }
         }
         step_dynamic_props(&mut self.dynamic_props, stage, dt);
@@ -3190,8 +3222,7 @@ impl VehicleSim {
             self.state.passenger_head_pos_vf = self.passenger_gforce.head_pos;
             self.state.passenger_torso_pos_vf = self.passenger_gforce.torso_pos;
             let local_omega = new_rot.conjugate() * self.state.angular_vel_phys;
-            let local_alpha = new_rot.conjugate()
-                * (total_torque * self.config.inertia_diag.recip());
+            let local_alpha = (new_rot.conjugate() * total_torque) / safe_inertia;
             let lat_accel = local_accel.x;
             let vert_jolt = local_accel.z.clamp(-40.0, 40.0);
             let (_, _, air_density) = crate::drivetrain::isa_atmosphere(self.state.cog_pos_phys.z);
@@ -3460,6 +3491,36 @@ impl VehicleSim {
         let shift_window = (self.config.drive.gear_disengage_time_s
             + self.config.drive.gear_engage_time_s)
             .max(self.config.drive.shift_latency_s);
+
+        // Recover automatically after a Realistic torque-overload pop-out (`PHYS-B1`): select
+        // the speed-appropriate forward gear so auto-shift drivers never soft-lock in Neutral.
+        if self.powertrain.gear_popped_out && (throttle > 0.15 || v_fwd > 2.0) {
+            let mut reengage = max_gear.max(2);
+            for g in 2..=max_gear {
+                let ratio = self.config.drive.total_ratio(g).abs();
+                let ground_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
+                    * ratio
+                    * crate::drivetrain::RPM_PER_RAD_PER_SEC;
+                let up_rpm = self
+                    .config
+                    .engine
+                    .upshift_rpm
+                    .get(g)
+                    .copied()
+                    .filter(|&r| r > 2000.0)
+                    .unwrap_or(self.config.engine.rpm_limit * 0.93);
+                if ground_rpm <= up_rpm {
+                    reengage = g;
+                    break;
+                }
+            }
+            self.auto_shift_redline_floor = None;
+            self.powertrain.request_shift(reengage);
+            self.state.target_gear = reengage;
+            self.state.shift_cooldown_s = shift_window;
+            self.auto_shift_hold_s = 0.35;
+            return;
+        }
 
         // Return to 1st when pressing throttle from Reverse or Neutral.
         if throttle > 0.15 && cur_gear <= 1 && v_fwd > -1.0 {
@@ -5505,5 +5566,111 @@ mod snapshot_tests {
             "high-speed rolling wheel (v_hub_mag=30 m/s) must keep static-scrub SAT inactive, got {:?}",
             sim.tyre_states[0].scrub_heading_world
         );
+    }
+
+    #[test]
+    fn pre_playtest_phys_b1_b3_l1_l3_bn1_regressions() {
+        let empty = LspDocument::parse_str("").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "pre_playtest_phys_check".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        let stage = flat_test_stage(53);
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+
+        // PHYS-B3 + BN-1: neutral_lock, gear_protection, and damage_difficulty survive reset() & snapshot restore.
+        sim.powertrain.neutral_lock = true;
+        sim.powertrain.gear_protection = true;
+        sim.set_damage_difficulty(crate::damage_graph::DamageDifficulty::Safe);
+        sim.reset(&stage);
+        assert!(sim.powertrain.neutral_lock, "reset must preserve neutral_lock");
+        assert!(sim.powertrain.gear_protection, "reset must preserve gear_protection");
+        assert_eq!(
+            sim.state.damage.damage_difficulty,
+            crate::damage_graph::DamageDifficulty::Safe as u8,
+            "reset must preserve damage_difficulty set via set_damage_difficulty"
+        );
+        let snap = sim.capture_snapshot();
+        sim.powertrain.neutral_lock = false;
+        sim.powertrain.gear_protection = false;
+        sim.panel_loosen_cooldown_s = [0.25; 7];
+        sim.restore_snapshot(&snap);
+        assert!(!sim.powertrain.neutral_lock, "restore_snapshot must preserve live neutral_lock");
+        assert!(!sim.powertrain.gear_protection, "restore_snapshot must preserve live gear_protection");
+        assert_eq!(sim.panel_loosen_cooldown_s, [0.0; 7], "restore_snapshot must restore panel_loosen_cooldown_s");
+
+        // PHYS-B1: torque-overload popout must NOT lock auto_shift in Neutral or block manual re-slot.
+        sim.set_damage_difficulty(crate::damage_graph::DamageDifficulty::Realistic);
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
+        sim.powertrain.gear_engaged = false;
+        sim.powertrain.gear_popped_out = true;
+        assert!(
+            !sim.powertrain.shift_in_progress(),
+            "popped-out gear must not report shift_in_progress() == true forever"
+        );
+        // Step with auto_shift + throttle -> must clear gear_popped_out and re-engage forward gear.
+        for _ in 0..200 {
+            sim.step_fixed(
+                &stage,
+                CarInputs {
+                    throttle: 0.6,
+                    auto_shift: true,
+                    ..CarInputs::default()
+                },
+                FIXED_DT,
+            );
+        }
+        assert!(!sim.powertrain.gear_popped_out, "auto_shift must recover from torque pop-out");
+        assert!(sim.powertrain.gear_engaged, "auto_shift must re-engage gear after pop-out");
+
+        // Manual select_gear(current_gear) also re-engages after pop-out, and CFH clears gear_popped_out.
+        sim.powertrain.gear_engaged = false;
+        sim.powertrain.gear_popped_out = true;
+        let cur = sim.powertrain.current_gear;
+        sim.select_gear(cur);
+        assert!(!sim.powertrain.gear_popped_out, "manual select_gear(cur) must clear pop-out");
+        sim.powertrain.gear_engaged = false;
+        sim.powertrain.gear_popped_out = true;
+        sim.passenger_gforce.head_vel = Vec3::new(5.0, 5.0, 5.0);
+        sim.state.damage.engine_alive = false;
+        sim.reset_to_pose(&stage, Vec3::new(0.0, 0.0, 0.1), Vec3::NEG_Y, false);
+        assert!(!sim.powertrain.gear_popped_out, "CFH reset must clear gear_popped_out");
+        assert_eq!(sim.passenger_gforce.head_vel, Vec3::ZERO, "CFH reset must clear passenger_gforce");
+        assert!(!sim.state.is_mechanically_drivable, "CFH reset must reflect dead engine drivability");
+
+        // PHYS-L3: set_damage with radiator_damage <= 0 refills radiator_coolant_mass_kg too.
+        sim.powertrain.radiator_coolant_mass_kg = 0.0;
+        sim.set_damage(VehicleDamageState::default());
+        assert!(
+            sim.powertrain.radiator_coolant_mass_kg >= 0.5,
+            "set_damage with repaired radiator must refill radiator_coolant_mass_kg"
+        );
+
+        // PHYS-L1: DamageDifficulty::Off skips mechanical wear & panel detachment in zone fallback.
+        let mut dmg_off = VehicleDamageState {
+            damage_difficulty: crate::damage_graph::DamageDifficulty::Off as u8,
+            ..VehicleDamageState::default()
+        };
+        let detached_off = crate::body_collision::apply_zone_impact_damage_for_mass(
+            crate::body_collision::DamageZone::FrontCenter,
+            25_000.0,
+            1_230.0,
+            &mut dmg_off,
+        );
+        assert_eq!(dmg_off.radiator_damage, 0.0, "DamageDifficulty::Off must skip radiator damage");
+        assert_eq!(dmg_off.engine_health, 1.0, "DamageDifficulty::Off must skip engine wear");
+        assert!(detached_off.is_empty(), "DamageDifficulty::Off must not detach aero panels");
     }
 }

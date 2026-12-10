@@ -456,7 +456,9 @@ impl StageParTimes {
 
     /// Loads `Misc/times.ini` or `Misc/rbctimes.ini` from `<game_root>/misc.rbz`.
     pub fn load_from_misc_rbz(game_root: &Path, entry_path: &str) -> Result<Self> {
-        let bytes = read_rbz_entry(&game_root.join("misc.rbz"), entry_path)?;
+        let rbz = crate::vfs::resolve_path_ci(game_root, "misc.rbz")
+            .unwrap_or_else(|| game_root.join("misc.rbz"));
+        let bytes = read_rbz_entry(&rbz, entry_path)?;
         Self::parse_bytes(&bytes)
     }
 
@@ -864,7 +866,9 @@ impl AiAccidentStrings {
         } else {
             "usa"
         };
-        let bytes = read_rbz_entry(&game_root.join("misc.rbz"), &format!("Misc/ai/acci{suffix}.ini"))?;
+        let rbz = crate::vfs::resolve_path_ci(game_root, "misc.rbz")
+            .unwrap_or_else(|| game_root.join("misc.rbz"));
+        let bytes = read_rbz_entry(&rbz, &format!("Misc/ai/acci{suffix}.ini"))?;
         Self::parse_bytes(&bytes)
     }
 
@@ -1069,7 +1073,9 @@ impl AiDriverRoster {
     }
 
     pub fn load_from_misc_rbz(game_root: &Path) -> Result<Self> {
-        let bytes = read_rbz_entry(&game_root.join("misc.rbz"), "Misc/ai/aidrv.ini")?;
+        let rbz = crate::vfs::resolve_path_ci(game_root, "misc.rbz")
+            .unwrap_or_else(|| game_root.join("misc.rbz"));
+        let bytes = read_rbz_entry(&rbz, "Misc/ai/aidrv.ini")?;
         Self::parse_bytes(&bytes)
     }
 }
@@ -1573,7 +1579,9 @@ impl AiSimConfig {
     }
 
     pub fn load_from_misc_rbz(game_root: &Path) -> Result<Self> {
-        let bytes = read_rbz_entry(&game_root.join("misc.rbz"), "Misc/ai/ai.ini")?;
+        let rbz = crate::vfs::resolve_path_ci(game_root, "misc.rbz")
+            .unwrap_or_else(|| game_root.join("misc.rbz"));
+        let bytes = read_rbz_entry(&rbz, "Misc/ai/ai.ini")?;
         Self::parse_bytes(&bytes)
     }
 
@@ -1922,7 +1930,12 @@ impl AiThemeCatalog {
             available_levels: Vec::new(),
         }];
 
-        let themes_dir = game_root.join("Misc").join("ai").join("themes");
+        let Some(themes_dir) = crate::vfs::resolve_path_ci(game_root, "Misc/ai/themes") else {
+            return Self {
+                packs,
+                stock_ai_par,
+            };
+        };
         let Ok(rd) = std::fs::read_dir(&themes_dir) else {
             return Self {
                 packs,
@@ -2315,7 +2328,9 @@ impl SeasonData {
     }
 
     pub fn load_from_game_root(game_root: &Path) -> Result<Self> {
-        let bytes = std::fs::read(game_root.join("season.dat"))?;
+        let p = crate::vfs::resolve_path_ci(game_root, "season.dat")
+            .unwrap_or_else(|| game_root.join("season.dat"));
+        let bytes = std::fs::read(p)?;
         Self::parse(&bytes)
     }
 }

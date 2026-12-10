@@ -559,18 +559,18 @@ pub struct GaugerPresetEntry {
 #[must_use]
 pub fn discover_gauger_presets(game_root: &Path) -> Vec<GaugerPresetEntry> {
     let mut out = Vec::new();
-    let plugin_cfg = game_root.join("Plugins").join("GaugerPlugin.cfg");
-    if plugin_cfg.is_file() {
+    if let Some(plugin_cfg) =
+        crate::vfs::resolve_path_ci(game_root, "Plugins/GaugerPlugin.cfg").filter(|p| p.is_file())
+    {
         out.push(GaugerPresetEntry {
             name: "Plugins/GaugerPlugin.cfg".to_string(),
             path: plugin_cfg,
         });
     }
-    let styles_dir = game_root
-        .join("rsf_launcher")
-        .join("Dashboards")
-        .join("GaugerStyles");
-    if let Ok(rd) = std::fs::read_dir(styles_dir) {
+    if let Some(styles_dir) =
+        crate::vfs::resolve_path_ci(game_root, "rsf_launcher/Dashboards/GaugerStyles")
+        && let Ok(rd) = std::fs::read_dir(styles_dir)
+    {
         let mut entries: Vec<GaugerPresetEntry> = rd
             .flatten()
             .filter_map(|e| {

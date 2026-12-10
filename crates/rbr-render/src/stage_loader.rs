@@ -78,7 +78,8 @@ pub fn sample_backdrop_col_floor_z(
     if !(x.is_finite() && y.is_finite() && max_z.is_finite()) {
         return None;
     }
-    let col_path = game_root.join(format!("{stage_stem}.col"));
+    let col_path = rbr_formats::vfs::resolve_path_ci(game_root, &format!("{stage_stem}.col"))
+        .unwrap_or_else(|| game_root.join(format!("{stage_stem}.col")));
     let col_bytes = fs::read(&col_path).ok()?;
     let col = rbr_formats::col::ColFile::parse(&col_bytes).ok()?;
     let mut best: Option<f32> = None;
@@ -198,8 +199,10 @@ pub fn load_stage_with_cache(
 
     progress(0.05, "READING STAGE GEOMETRY");
     let stem_path = resolve_stage_stem(game_root, &opts.stage_stem)?;
-    let lbs_path = stem_path.with_extension("lbs");
-    let lb2_path = stem_path.with_extension("lb2");
+    let lbs_path = rbr_formats::vfs::resolve_with_ext_ci(&stem_path, "lbs")
+        .unwrap_or_else(|| stem_path.with_extension("lbs"));
+    let lb2_path = rbr_formats::vfs::resolve_with_ext_ci(&stem_path, "lb2")
+        .unwrap_or_else(|| stem_path.with_extension("lb2"));
     let lbs_stamped = StampedPath::from_path(&lbs_path);
     let lb2_stamped = lb2_path.is_file().then(|| StampedPath::from_path(&lb2_path)).flatten();
 
@@ -240,7 +243,8 @@ pub fn load_stage_with_cache(
     scene.start_pose = compute_start_pose(&stem_path, &stage);
     scene.stage_animated_placements = stage.header.animated_placements.clone();
     scene.stage_animation_groups = stage.header.animation_groups.clone();
-    if let Ok(dls_bytes) = fs::read(stem_path.with_extension("dls"))
+    if let Some(dls_path) = rbr_formats::vfs::resolve_with_ext_ci(&stem_path, "dls")
+        && let Ok(dls_bytes) = fs::read(&dls_path)
         && let Ok(dls) = DlsFile::parse(&dls_bytes)
         && let Some(dl) = dls.driveline_set()
     {
@@ -288,8 +292,8 @@ pub fn load_stage_with_cache(
     progress(0.20, "INDEXING STAGE TEXTURES");
     let mut tex_index =
         StageTextureIndex::build(game_root, &stem_path, &opts.condition, opts.wear, cache);
-    let stage_ini_doc = fs::read(stem_path.with_extension("ini"))
-        .ok()
+    let stage_ini_doc = rbr_formats::vfs::resolve_with_ext_ci(&stem_path, "ini")
+        .and_then(|p| fs::read(p).ok())
         .map(|b| IniDoc::parse_bytes(&b));
     let stage_opacity_map = stage_ini_doc
         .as_ref()
@@ -1311,8 +1315,10 @@ fn append_retail_clouds(
     scene: &mut SceneData,
 ) -> Result<()> {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-    let maps_dir = game_root.join("Maps");
-    let clouds_lbs_path = maps_dir.join("Clouds.lbs");
+    let maps_dir = rbr_formats::vfs::resolve_path_ci(game_root, "Maps")
+        .unwrap_or_else(|| game_root.join("Maps"));
+    let clouds_lbs_path = rbr_formats::vfs::resolve_path_ci(&maps_dir, "Clouds.lbs")
+        .unwrap_or_else(|| maps_dir.join("Clouds.lbs"));
     if !clouds_lbs_path.is_file() {
         return Ok(());
     }
@@ -1342,7 +1348,8 @@ fn append_retail_clouds(
     }
 
     // Index `Maps/Clouds_textures.rbz` via `AssetCache` so warm reloads incur 0 ZIP directory scans.
-    let clouds_rbz_path = maps_dir.join("Clouds_textures.rbz");
+    let clouds_rbz_path = rbr_formats::vfs::resolve_path_ci(&maps_dir, "Clouds_textures.rbz")
+        .unwrap_or_else(|| maps_dir.join("Clouds_textures.rbz"));
     let rbz_stamped = StampedPath::from_path(&clouds_rbz_path);
     let rbz_entries: Arc<[String]> = if let Some(ref sp) = rbz_stamped {
         if let Some(cached) = cache.get_archive_dir(sp) {
@@ -1516,7 +1523,9 @@ fn append_retail_clouds(
 /// Builds renderable posts and textured span quads for sibling `<stem>.fnc` stage fences using
 /// `Textures/fence.dat` (`RBR!0x00604610`, `0x00604960`, `0x006058c0`, `RR-4`).
 fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut SceneData) {
-    let fnc_path = stem_path.with_extension("fnc");
+    let Some(fnc_path) = rbr_formats::vfs::resolve_with_ext_ci(stem_path, "fnc") else {
+        return;
+    };
     let Ok(fnc_bytes) = fs::read(&fnc_path) else {
         return;
     };
@@ -1528,7 +1537,8 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
     }
 
     // Load referenced `.fnc` textures from `Textures/fence.dat` (`CHELALIC` `.dat` archive).
-    let dat_bytes = fs::read(game_root.join("Textures/fence.dat")).ok();
+    let dat_bytes = rbr_formats::vfs::resolve_path_ci(game_root, "Textures/fence.dat")
+        .and_then(|p| fs::read(p).ok());
     let dat_archive = dat_bytes
         .as_deref()
         .and_then(|b| DatArchive::parse(b).ok());
@@ -1833,20 +1843,36 @@ fn is_texture_transparent(tex: &LbsTextureRef, opacity_map: &BTreeMap<String, bo
         || (base.contains("tree") && !base.contains("trunk") && !base.contains("street"))
 }
 
-fn resolve_stage_stem(game_root: &Path, stage_stem: &str) -> Result<PathBuf> {
-    let cleaned = stage_stem
-        .trim()
-        .replace('\\', "/")
-        .trim_end_matches(".lbs")
-        .trim_end_matches(".LBS")
-        .to_string();
-    let direct = game_root.join(&cleaned);
-    if direct.with_extension("lbs").is_file() {
-        return Ok(direct);
+fn strip_lbs_suffix_ci(s: &str) -> &str {
+    if let Some(prefix) = s.len().checked_sub(4)
+        && s.is_char_boundary(prefix)
+        && s[prefix..].eq_ignore_ascii_case(".lbs")
+    {
+        &s[..prefix]
+    } else {
+        s
     }
-    let direct_abs = PathBuf::from(&cleaned);
-    if direct_abs.with_extension("lbs").is_file() {
-        return Ok(direct_abs);
+}
+
+fn resolve_stage_stem(game_root: &Path, stage_stem: &str) -> Result<PathBuf> {
+    let raw = stage_stem.trim().replace('\\', "/");
+    let cleaned = strip_lbs_suffix_ci(&raw);
+    let direct = game_root.join(cleaned);
+    if let Some(lbs) = rbr_formats::vfs::resolve_with_ext_ci(&direct, "lbs")
+        && lbs.is_file()
+    {
+        return Ok(lbs.with_extension(""));
+    }
+    let direct_abs = PathBuf::from(cleaned);
+    if let Some(lbs) = rbr_formats::vfs::resolve_with_ext_ci(&direct_abs, "lbs")
+        && lbs.is_file()
+    {
+        return Ok(lbs.with_extension(""));
+    }
+    if let Some(found) = rbr_formats::vfs::resolve_path_ci(game_root, &format!("{cleaned}.lbs"))
+        && found.is_file()
+    {
+        return Ok(found.with_extension(""));
     }
     Err(RenderError::Io(std::io::Error::new(
         std::io::ErrorKind::NotFound,
@@ -1877,7 +1903,8 @@ fn compute_start_pose(stem_path: &Path, stage: &LbsStageGeometry) -> StageStartP
         .collect();
 
     if pts.is_empty()
-        && let Ok(trk_bytes) = fs::read(stem_path.with_extension("trk"))
+        && let Some(trk_path) = rbr_formats::vfs::resolve_with_ext_ci(stem_path, "trk")
+        && let Ok(trk_bytes) = fs::read(&trk_path)
         && let Ok(trk) = TrkFile::parse(&trk_bytes)
     {
         pts = trk
@@ -1894,7 +1921,8 @@ fn compute_start_pose(stem_path: &Path, stage: &LbsStageGeometry) -> StageStartP
     // Look for Start marker in sibling .dls driveline set (note_id 21 = Stage Start in triggers,
     // otherwise pick a point ~25m down the driveline on the main road).
     let mut target_dist: Option<f32> = None;
-    if let Ok(dls_bytes) = fs::read(stem_path.with_extension("dls"))
+    if let Some(dls_path) = rbr_formats::vfs::resolve_with_ext_ci(stem_path, "dls")
+        && let Ok(dls_bytes) = fs::read(&dls_path)
         && let Ok(dls) = DlsFile::parse(&dls_bytes)
         && let Some(markers) = dls.stage_markers()
     {
@@ -2018,8 +2046,10 @@ impl StageTextureIndex {
         };
 
         // 1. Load binary `Maps/TextureFilenameMap.dat` (RSF weather-variant deduplication) via cache.
-        let maps_dir = game_root.join("Maps");
-        let maps_dat = maps_dir.join("TextureFilenameMap.dat");
+        let maps_dir = rbr_formats::vfs::resolve_path_ci(game_root, "Maps")
+            .unwrap_or_else(|| game_root.join("Maps"));
+        let maps_dat = rbr_formats::vfs::resolve_path_ci(&maps_dir, "TextureFilenameMap.dat")
+            .unwrap_or_else(|| maps_dir.join("TextureFilenameMap.dat"));
         if let Some(sp) = StampedPath::from_path(&maps_dat) {
             if let Some(cached) = cache.get_tex_map(&sp) {
                 idx.base_remap = Some(cached);
@@ -2066,7 +2096,17 @@ impl StageTextureIndex {
         }
 
         // 3. Primary `_textures.rbz` for this exact stem.
-        let primary_rbz = PathBuf::from(format!("{}_textures.rbz", stem_path.display()));
+        let primary_rbz_name = format!(
+            "{}_textures.rbz",
+            stem_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        let primary_rbz = stem_path
+            .parent()
+            .and_then(|dir| rbr_formats::vfs::resolve_path_ci(dir, &primary_rbz_name))
+            .unwrap_or_else(|| PathBuf::from(format!("{}_textures.rbz", stem_path.display())));
         if primary_rbz.is_file() {
             idx.index_rbz(&primary_rbz, &cond, &wear, 0, cache);
         }
@@ -2798,5 +2838,23 @@ mod tests {
             fringes, 1,
             "L4: OneBitOpacity=true must suppress Pass-2 Transparent fringe (HedgeHog3D!0x10050da0), expected 1 fringe for leaf_soft.tga only, got {fringes}"
         );
+    }
+
+    #[test]
+    fn pre_playtest_rnd03_stage_stem_ci_and_dot_safe() {
+        let tmp = std::env::temp_dir().join(format!("rbr_stage_stem_ci_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Maps/Custom.v1")).unwrap();
+        let lbs = tmp.join("Maps/Custom.v1/track.41_O.LBS");
+        fs::write(&lbs, b"LBS").unwrap();
+        let resolved = resolve_stage_stem(&tmp, "maps\\custom.v1\\track.41_o")
+            .expect("resolve mixed-case dotted stage stem");
+        let resolved_lbs = rbr_formats::vfs::resolve_with_ext_ci(&resolved, "lbs")
+            .expect("resolve .LBS sibling without clobbering dot in stem");
+        assert!(resolved_lbs.is_file());
+        // UTF-8 multi-byte boundary safety when suffix probe lands mid-codepoint (e.g. Turkish 'ı').
+        assert_eq!(strip_lbs_suffix_ci("Maps/Kızıl_Stage"), "Maps/Kızıl_Stage");
+        assert_eq!(strip_lbs_suffix_ci("Maps/Kızıl.LBS"), "Maps/Kızıl");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

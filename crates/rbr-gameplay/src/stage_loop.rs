@@ -885,8 +885,8 @@ impl StageSession {
         self.wrong_way_cooldown_s = 0.0;
         self.wrong_way_active = false;
         self.clear_outside_assistance_and_cinematics();
-        self.stage_b_active_during_run = matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
-        self.experimental_als_active_during_run = self.experimental_als_enthalpy;
+        self.stage_b_active_during_run = false;
+        self.experimental_als_active_during_run = false;
         self.practice_tainted = false;
         self.practice_rewinds_used = 0;
         self.practice_sector = PracticeSector::Start;
@@ -1800,6 +1800,7 @@ impl StageSession {
         self.sync_clocks_before_write();
         let was_running = matches!(self.phase, StagePhase::Running);
         let mut jump_started_this_tick = false;
+        let mut crossed_go_this_tick = false;
         if let StagePhase::Countdown { remaining_s } = &mut self.phase {
             *remaining_s -= dt;
             let rem = *remaining_s;
@@ -1896,16 +1897,22 @@ impl StageSession {
                     kind: BannerKind::Go,
                     remaining_s: 1.4,
                 });
+                crossed_go_this_tick = true;
             }
         }
 
-        if matches!(self.phase, StagePhase::Running) && (was_running || jump_started_this_tick) {
+        if matches!(self.phase, StagePhase::Running)
+            && (was_running || jump_started_this_tick || crossed_go_this_tick)
+        {
             if matches!(self.fidelity_mode, FidelityMode::StageBEnhanced) {
                 self.stage_b_active_during_run = true;
             }
             if self.experimental_als_enthalpy {
                 self.experimental_als_active_during_run = true;
             }
+        }
+
+        if matches!(self.phase, StagePhase::Running) && (was_running || jump_started_this_tick) {
             // Track retail rollover timer (`car+0x9e8`, `RBR!0x004e5cb9`: accumulates while
             // `< 3` wheels grounded, resets otherwise) and car right axis for `flip_mode 2/3`.
             let grounded_count = vehicle.wheels.iter().filter(|w| w.grounded).count();
@@ -4009,6 +4016,71 @@ mod tests {
         assert!(
             matches!((split1_pos, split2_pos, finish_pos), (Some(a), Some(b), Some(c)) if a < b && b < c),
             "single-tick jump past split1/split2/finish must fire in strict ascending order: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn pre_playtest_ax3_5_reset_does_not_taint_countdown_and_go_frame_latches() {
+        let samples: Vec<DrivelineSample> = (0..=40)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 2.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 2.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 0.0,
+            split1_m: Some(20.0),
+            split2_m: Some(40.0),
+            finish_m: 60.0,
+            stop_control_m: Some(120.0),
+        };
+        let mut sess = StageSession::from_parts(
+            "AX3-5".into(),
+            10,
+            dl,
+            markers,
+            PaceNoteScheduler::new(
+                Vec::new(),
+                PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+            ),
+            Vec3::ZERO,
+            false,
+        );
+        // Enable Stage B + EXP ALS, reset, then turn both OFF during Countdown before GO!
+        sess.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        sess.set_experimental_als_enthalpy(true);
+        sess.reset();
+        assert!(!sess.stage_b_active_during_run, "reset() must not taint before GO");
+        assert!(!sess.experimental_als_active_during_run, "reset() must not taint before GO");
+        sess.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        sess.set_experimental_als_enthalpy(false);
+        let idle = VehicleState {
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        // Cross GO in Authentic / no-EXP-ALS (DEFAULT_COUNTDOWN_S = 7.0 s).
+        for _ in 0..80 {
+            sess.update(&idle, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(sess.phase, StagePhase::Running));
+        assert!(!sess.stage_b_active_during_run, "clean Authentic run after countdown toggle must not be tainted");
+        assert!(!sess.experimental_als_active_during_run);
+
+        // Now reset with Stage B + EXP ALS ON and verify the exact GO crossing frame latches both!
+        sess.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        sess.set_experimental_als_enthalpy(true);
+        sess.reset();
+        let mut remaining_ticks = 0;
+        while matches!(sess.phase, StagePhase::Countdown { .. }) && remaining_ticks < 100 {
+            sess.update(&idle, &CarInputs::default(), 0.1);
+            remaining_ticks += 1;
+        }
+        assert!(matches!(sess.phase, StagePhase::Running));
+        assert!(
+            sess.stage_b_active_during_run && sess.experimental_als_active_during_run,
+            "exact GO-crossing tick must latch Stage B and EXP ALS taint flags"
         );
     }
 }

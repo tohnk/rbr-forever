@@ -563,11 +563,12 @@ pub fn load_lm_driver_config(game_root: &Path) -> LmDriverConfig {
 
 fn read_misc_text(game_root: &Path, rel: &str) -> Option<String> {
     const MAX_MISC_TEXT_BYTES: u64 = 4 * 1024 * 1024;
-    let loose = game_root.join(rel);
-    if let Ok(bytes) = fs::read(&loose) {
+    if let Some(loose) = crate::vfs::resolve_path_ci(game_root, rel)
+        && let Ok(bytes) = fs::read(&loose)
+    {
         return Some(crate::reader::decode_latin1(&bytes));
     }
-    let rbz = game_root.join("misc.rbz");
+    let rbz = crate::vfs::resolve_path_ci(game_root, "misc.rbz")?;
     let file = fs::File::open(rbz).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
     let target = rel.replace('\\', "/").to_ascii_lowercase();

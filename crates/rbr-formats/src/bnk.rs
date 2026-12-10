@@ -128,8 +128,9 @@ impl FmodVorbisCodebookTable {
             "fmod.dll",
         ];
         for rel in CANDIDATES {
-            let p = game_root.join(rel);
-            if p.is_file() {
+            if let Some(p) = crate::vfs::resolve_path_ci(game_root, rel)
+                && p.is_file()
+            {
                 let bytes = fs::read(&p)?;
                 let tbl = Self::parse_from_fmod_dll(&bytes)?;
                 if !tbl.headers.is_empty() {

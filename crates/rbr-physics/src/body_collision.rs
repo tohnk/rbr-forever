@@ -1500,6 +1500,12 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
         dmg.record_zone_deform(z, next);
     };
 
+    let diff = crate::damage_graph::DamageDifficulty::from_u8(damage.damage_difficulty);
+    let mech_scale = diff.damage_scale();
+    let shock_scale = diff.shock_scale();
+    let mech_sev = sev * mech_scale;
+    let shock_sev = sev * shock_scale;
+
     let prev_z1 = damage.deform_zones[1];
     let prev_z2 = damage.deform_zones[2];
     let prev_z3 = damage.deform_zones[3];
@@ -1507,20 +1513,25 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
 
     match zone {
         DamageZone::FrontCenter => {
-            damage.radiator_damage = (damage.radiator_damage + sev * 0.95).clamp(0.0, 1.0);
-            damage.engine_health = (damage.engine_health - sev * 0.55).clamp(0.0, 1.0);
-            damage.turbo_damage = (damage.turbo_damage + sev * 0.45).clamp(0.0, 1.0);
-            if sev > 0.30 {
-                let cyl_add = (sev - 0.30) * 0.70;
-                for c in &mut damage.cylinder_damage {
-                    *c = (*c + cyl_add).clamp(0.0, 1.0);
+            if mech_scale > 0.0 {
+                damage.radiator_damage = (damage.radiator_damage + mech_sev * 0.95).clamp(0.0, 1.0);
+                damage.engine_health = (damage.engine_health - mech_sev * 0.55).clamp(0.0, 1.0);
+                damage.turbo_damage = (damage.turbo_damage + mech_sev * 0.45).clamp(0.0, 1.0);
+                if sev > 0.30 {
+                    let cyl_add = (sev - 0.30) * 0.70 * mech_scale;
+                    for c in &mut damage.cylinder_damage {
+                        *c = (*c + cyl_add).clamp(0.0, 1.0);
+                    }
                 }
-            }
-            damage.headlight_damage[0] = (damage.headlight_damage[0] + sev * 0.70).clamp(0.0, 1.0);
-            damage.headlight_damage[1] = (damage.headlight_damage[1] + sev * 0.70).clamp(0.0, 1.0);
-            if sev > 0.25 {
-                damage.windshield_damage =
-                    (damage.windshield_damage + (sev - 0.25) * 1.20).clamp(0.0, 1.0);
+                damage.headlight_damage[0] =
+                    (damage.headlight_damage[0] + mech_sev * 0.70).clamp(0.0, 1.0);
+                damage.headlight_damage[1] =
+                    (damage.headlight_damage[1] + mech_sev * 0.70).clamp(0.0, 1.0);
+                if sev > 0.25 {
+                    damage.windshield_damage =
+                        (damage.windshield_damage + (sev - 0.25) * 1.20 * mech_scale)
+                            .clamp(0.0, 1.0);
+                }
             }
             for z in [1, 5, 6, 7, 8] {
                 accum(damage, z, def_level);
@@ -1531,14 +1542,21 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
         }
         DamageZone::FrontLeft | DamageZone::FrontRight => {
             let wi = if zone == DamageZone::FrontLeft { 0 } else { 1 };
-            damage.damper_fade[wi] = (damage.damper_fade[wi] + sev * 0.75).clamp(0.0, 1.0);
-            // Neighbor zone propagation into radiator & engine (`FUN_004f12a0` lines 158-167).
-            damage.radiator_damage = (damage.radiator_damage + sev * 0.35).clamp(0.0, 1.0);
-            damage.engine_health = (damage.engine_health - sev * 0.18).clamp(0.0, 1.0);
-            damage.headlight_damage[wi] = (damage.headlight_damage[wi] + sev * 0.95).clamp(0.0, 1.0);
-            if sev > 0.35 {
-                damage.windshield_damage =
-                    (damage.windshield_damage + (sev - 0.35) * 0.85).clamp(0.0, 1.0);
+            if shock_scale > 0.0 {
+                damage.damper_fade[wi] =
+                    (damage.damper_fade[wi] + shock_sev * 0.75).clamp(0.0, 1.0);
+            }
+            if mech_scale > 0.0 {
+                // Neighbor zone propagation into radiator & engine (`FUN_004f12a0` lines 158-167).
+                damage.radiator_damage = (damage.radiator_damage + mech_sev * 0.35).clamp(0.0, 1.0);
+                damage.engine_health = (damage.engine_health - mech_sev * 0.18).clamp(0.0, 1.0);
+                damage.headlight_damage[wi] =
+                    (damage.headlight_damage[wi] + mech_sev * 0.95).clamp(0.0, 1.0);
+                if sev > 0.35 {
+                    damage.windshield_damage =
+                        (damage.windshield_damage + (sev - 0.35) * 0.85 * mech_scale)
+                            .clamp(0.0, 1.0);
+                }
             }
             let (side_z, sub_zones) = if zone == DamageZone::FrontLeft {
                 (4, [6, 7, 13, 14])
@@ -1558,7 +1576,10 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
         }
         DamageZone::RearLeft | DamageZone::RearRight => {
             let wi = if zone == DamageZone::RearLeft { 2 } else { 3 };
-            damage.damper_fade[wi] = (damage.damper_fade[wi] + sev * 0.75).clamp(0.0, 1.0);
+            if shock_scale > 0.0 {
+                damage.damper_fade[wi] =
+                    (damage.damper_fade[wi] + shock_sev * 0.75).clamp(0.0, 1.0);
+            }
             let (side_z, sub_zones) = if zone == DamageZone::RearLeft {
                 (4, [21, 22, 25, 26])
             } else {
@@ -1571,28 +1592,34 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
             }
         }
         DamageZone::SideLeft => {
-            damage.damper_fade[0] = (damage.damper_fade[0] + sev * 0.40).clamp(0.0, 1.0);
-            damage.damper_fade[2] = (damage.damper_fade[2] + sev * 0.40).clamp(0.0, 1.0);
+            if shock_scale > 0.0 {
+                damage.damper_fade[0] = (damage.damper_fade[0] + shock_sev * 0.40).clamp(0.0, 1.0);
+                damage.damper_fade[2] = (damage.damper_fade[2] + shock_sev * 0.40).clamp(0.0, 1.0);
+            }
             for z in [4, 17, 18] {
                 accum(damage, z, def_level);
             }
         }
         DamageZone::SideRight => {
-            damage.damper_fade[1] = (damage.damper_fade[1] + sev * 0.40).clamp(0.0, 1.0);
-            damage.damper_fade[3] = (damage.damper_fade[3] + sev * 0.40).clamp(0.0, 1.0);
+            if shock_scale > 0.0 {
+                damage.damper_fade[1] = (damage.damper_fade[1] + shock_sev * 0.40).clamp(0.0, 1.0);
+                damage.damper_fade[3] = (damage.damper_fade[3] + shock_sev * 0.40).clamp(0.0, 1.0);
+            }
             for z in [3, 19, 20] {
                 accum(damage, z, def_level);
             }
         }
         DamageZone::Roof | DamageZone::Underbody => {
-            if sev > 0.30 {
-                let s = sev - 0.30;
+            if mech_scale > 0.0 && sev > 0.30 {
+                let s = (sev - 0.30) * mech_scale;
                 damage.engine_health = (damage.engine_health - s * 0.25).clamp(0.0, 1.0);
                 damage.radiator_damage = (damage.radiator_damage + s * 0.20).clamp(0.0, 1.0);
             }
             if zone == DamageZone::Roof {
-                damage.windshield_damage =
-                    (damage.windshield_damage + sev * 1.35).clamp(0.0, 1.0);
+                if mech_scale > 0.0 {
+                    damage.windshield_damage =
+                        (damage.windshield_damage + mech_sev * 1.35).clamp(0.0, 1.0);
+                }
                 for z in [29, 30, 31, 32] {
                     accum(damage, z, def_level);
                 }
@@ -1601,6 +1628,10 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
                 accum(damage, 2, def_level * 0.35);
             }
         }
+    }
+
+    if mech_scale <= 0.0 {
+        return newly_detached;
     }
 
     // Evaluate retail 2-stage panel failure (`RBR!0x0046b160`, `0x004ed200`, `0x004ecb20`,

@@ -1775,7 +1775,7 @@ impl ServiceParkSession {
                 tyre_sector_wear[wi] = [0.0; 8];
                 continue;
             }
-            if let Some(wi) = Self::brake_corner_from_node(item.physics_id, &item.part_name) {
+            if let Some(wi) = Self::brake_pad_corner_from_node(item.physics_id, &item.part_name) {
                 brake_wear[wi] = 0.0;
                 continue;
             }
@@ -2148,15 +2148,13 @@ impl RallyCampaign {
         }
     }
 
-    /// Updates the campaign's Stage A/B fidelity mode, propagating into persistent damage and any
-    /// open Service Park session.
+    /// Updates the campaign's Stage A/B fidelity mode, propagating into persistent damage.
+    /// An already-open Service Park session keeps its entry fidelity mode pinned so toggling
+    /// fidelity mid-service cannot remap `pid 90`/`91` differentials against stale item lists.
     pub fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
         self.fidelity_mode = mode;
         self.persistent_damage.stage_b_deform_propagate_all =
             mode.fixes_deform_neighbor_propagation();
-        if let Some(sp) = self.active_service_park.as_mut() {
-            sp.fidelity_mode = mode;
-        }
     }
 
     /// Returns `(start_precip, target_precip)` for the current stage (`STAGE-B-S4-7`):
@@ -3091,6 +3089,8 @@ impl RallyCampaign {
         if !self.persistent_damage.is_car_drivable() && non_final_stage {
             if self.superally_enabled {
                 self.persistent_damage = VehicleDamageState::default();
+                self.persistent_damage.stage_b_deform_propagate_all =
+                    self.fidelity_mode.fixes_deform_neighbor_propagation();
             } else {
                 if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
                     player.retired = true;
@@ -3223,6 +3223,8 @@ impl RallyCampaign {
             }
             // Retail Mode 5 (`0x00480e04 -> 0x00566030`): resets car damage so player can continue!
             self.persistent_damage = VehicleDamageState::default();
+            self.persistent_damage.stage_b_deform_propagate_all =
+                self.fidelity_mode.fixes_deform_neighbor_propagation();
             self.sort_standings_retail();
             if let Some(service_mins) = stage.service_after_minutes {
                 self.apply_ai_service_park(service_mins);
@@ -5782,5 +5784,97 @@ mod tests {
         assert_eq!(camp_w.current_stage_precip_ramp(), Some((0.0, 0.0)));
         camp_w.set_fidelity_mode(FidelityMode::StageBEnhanced);
         assert_eq!(camp_w.current_stage_precip_ramp(), Some((0.0, 100.0)));
+    }
+
+    #[test]
+    fn pre_playtest_ax3_2_brake_caliper_repair_and_ax3_3_service_park_fidelity_pin() {
+        use rbr_formats::FidelityMode;
+
+        let make_item = |part_name: &str, physics_id: i32| ServiceRepairItem {
+            part_name: part_name.into(),
+            physics_id,
+            importance: 3,
+            damage_01: 1.0,
+            severity_tier: 4,
+            severity_label: "Lost",
+            priority_score: 100,
+            depth: 0,
+            phase: RepairNodePhase::Pending,
+            repair_time_s: 960.0,
+            selected: true,
+            node_idx: None,
+            covered_descendants: Vec::new(),
+        };
+
+        // AX3-2: Selecting a broken BrakeCaliper (`pid 108`) in Service Park must actually repair
+        // `brake_caliper_intact[0]` (not early-continue as brake pad wear).
+        let mut dmg = VehicleDamageState::default();
+        dmg.brake_caliper_intact[0] = false;
+        let wear = StageWearState::default();
+        let mut sp = ServiceParkSession::from_damage_and_wear_with_fidelity(
+            "AX3-2".into(),
+            0,
+            None,
+            &dmg,
+            &wear,
+            45,
+            1,
+            4,
+            FidelityMode::AuthenticNgp75,
+        );
+        sp.items.push(make_item("BrakeCaliperLF", 108));
+        let mut tyres = [[0.0f32; 8]; 4];
+        let mut brakes = [0.5f32; 4];
+        let _ = sp.apply_repairs_with_wear(&mut dmg, &mut tyres, &mut brakes);
+        assert!(
+            dmg.brake_caliper_intact[0],
+            "AX3-2: BrakeCaliperLF (pid 108) repair must restore brake_caliper_intact[0]"
+        );
+
+        // AX3-3: Toggling campaign fidelity while Service Park is open must NOT flip the open
+        // ServiceParkSession's fidelity_mode (preventing pid 90/91 diff slot mismatch).
+        let mut camp = RallyCampaign::from_season_rally(
+            &rbr_formats::season::SeasonRally {
+                name: "AX3-3".into(),
+                setup: Default::default(),
+                stages: vec![],
+            },
+            0,
+            1,
+            1,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            AiDriverRoster::default(),
+            "Player",
+        );
+        camp.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        let mut diff_dmg = VehicleDamageState::default();
+        diff_dmg.diff_health[0] = 0.2; // Center diff broken; Stage A maps pid 90 -> diff[0]
+        camp.persistent_damage = diff_dmg;
+        let mut sp_diff = ServiceParkSession::from_damage_and_wear_with_fidelity(
+            "AX3-3".into(),
+            0,
+            None,
+            &diff_dmg,
+            &wear,
+            45,
+            1,
+            4,
+            FidelityMode::AuthenticNgp75,
+        );
+        sp_diff.items.push(make_item("FrontDiff", 90));
+        camp.active_service_park = Some(sp_diff);
+        camp.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        let pinned_sp = camp.active_service_park.as_ref().unwrap();
+        assert_eq!(
+            pinned_sp.fidelity_mode,
+            FidelityMode::AuthenticNgp75,
+            "AX3-3: open ServiceParkSession must keep its construction FidelityMode pinned"
+        );
+        let _ = pinned_sp.apply_repairs(&mut diff_dmg);
+        assert!(
+            diff_dmg.diff_health[0] >= 0.99,
+            "AX3-3: committing pinned ServicePark must repair the originally targeted diff[0]"
+        );
     }
 }

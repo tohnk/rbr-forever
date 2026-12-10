@@ -380,6 +380,7 @@ fn os_default_config_dir(env: &StartupEnv) -> PathBuf {
         PlatformKind::Linux => env
             .xdg_config_home
             .as_ref()
+            .filter(|p| p.is_absolute())
             .map(|d| d.join(APP_DIR_LINUX))
             .or_else(|| env.home.as_ref().map(|h| h.join(".config").join(APP_DIR_LINUX)))
             .unwrap_or_else(|| env.temp_dir.join(APP_DIR_LINUX)),
@@ -410,6 +411,7 @@ fn os_default_saves_dir(env: &StartupEnv) -> PathBuf {
         PlatformKind::Linux => env
             .xdg_data_home
             .as_ref()
+            .filter(|p| p.is_absolute())
             .map(|d| d.join(APP_DIR_LINUX).join("saves"))
             .or_else(|| {
                 env.home
@@ -818,8 +820,10 @@ fn count_classic_stages_in_dir(dir: &Path) -> usize {
     }
     let mut count = 0usize;
     for lbs in lbs_stems {
-        let col = lbs.with_extension("col");
-        if col.is_file() && col_has_oc7r_magic(&col) {
+        if let Some(col) = rbr_formats::vfs::resolve_sibling_ext_ci(&lbs, "col")
+            && col.is_file()
+            && col_has_oc7r_magic(&col)
+        {
             count += 1;
         }
     }
@@ -833,11 +837,11 @@ fn count_classic_stages_in_dir(dir: &Path) -> usize {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("lbs"))
+                && let Some(col) = rbr_formats::vfs::resolve_sibling_ext_ci(&path, "col")
+                && col.is_file()
+                && col_has_oc7r_magic(&col)
             {
-                let col = path.with_extension("col");
-                if col.is_file() && col_has_oc7r_magic(&col) {
-                    count += 1;
-                }
+                count += 1;
             }
         }
     }
@@ -1406,6 +1410,19 @@ mod tests {
         let res_linux = resolve_startup_paths(&zero_cli, &linux_env);
         assert_eq!(res_linux.config_path, tmp.join("xdg_cfg/rsf-rbr/app_config.ini"));
         assert_eq!(res_linux.saves_dir, tmp.join("xdg_data/rsf-rbr/saves"));
+
+        // AX5-7: Relative XDG_CONFIG_HOME / XDG_DATA_HOME must be ignored per XDG Base Dir Spec.
+        linux_env.xdg_config_home = Some(PathBuf::from("relative/cfg"));
+        linux_env.xdg_data_home = Some(PathBuf::from("relative/data"));
+        let res_linux_rel = resolve_startup_paths(&zero_cli, &linux_env);
+        assert_eq!(
+            res_linux_rel.config_path,
+            tmp.join("home/.config/rsf-rbr/app_config.ini")
+        );
+        assert_eq!(
+            res_linux_rel.saves_dir,
+            tmp.join("home/.local/share/rsf-rbr/saves")
+        );
 
         let mut win_env = base_env.clone();
         win_env.platform = PlatformKind::Windows;

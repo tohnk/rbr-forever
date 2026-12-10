@@ -165,41 +165,28 @@ pub struct BtbStage {
 #[must_use]
 pub fn is_btb_stage_dir(path: &Path) -> bool {
     path.is_dir()
-        && path.join("objectlist.ini").is_file()
-        && path.join("materials.ini").is_file()
+        && crate::vfs::resolve_path_ci(path, "objectlist.ini").is_some_and(|p| p.is_file())
+        && crate::vfs::resolve_path_ci(path, "materials.ini").is_some_and(|p| p.is_file())
 }
 
 /// Resolves a user-supplied BTB stage identifier (path or folder name under `RX_CONTENT/Tracks/`).
 #[must_use]
 pub fn resolve_btb_stage_dir(game_root: &Path, stage_spec: &str) -> Option<PathBuf> {
-    let cleaned = stage_spec.replace('\\', "/");
+    let cleaned = stage_spec.trim().replace('\\', "/");
     let direct_abs = PathBuf::from(&cleaned);
     if is_btb_stage_dir(&direct_abs) {
         return Some(direct_abs);
     }
-    let under_root = game_root.join(&cleaned);
-    if is_btb_stage_dir(&under_root) {
+    if let Some(under_root) = crate::vfs::resolve_path_ci(game_root, &cleaned)
+        && is_btb_stage_dir(&under_root)
+    {
         return Some(under_root);
     }
-    for sub in ["RX_CONTENT/Tracks", "RX_CONTENT/TRACKS"] {
-        let tracks_dir = game_root.join(sub);
-        let cand = tracks_dir.join(&cleaned);
-        if is_btb_stage_dir(&cand) {
+    for tracks_dir in crate::vfs::find_all_paths_ci(game_root, "RX_CONTENT/Tracks") {
+        if let Some(cand) = crate::vfs::resolve_path_ci(&tracks_dir, &cleaned)
+            && is_btb_stage_dir(&cand)
+        {
             return Some(cand);
-        }
-        // Case-insensitive directory match under RX_CONTENT/Tracks/.
-        if let Ok(rd) = fs::read_dir(&tracks_dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if is_btb_stage_dir(&p)
-                    && entry
-                        .file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&cleaned)
-                {
-                    return Some(p);
-                }
-            }
         }
     }
     None
@@ -224,8 +211,10 @@ impl BtbStage {
             "pacenotes.ini",
             "mat.ini",
         ] {
-            let p = dir.join(req);
-            if fs::symlink_metadata(&p).is_ok() && !fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            if let Some(p) = crate::vfs::resolve_path_ci(dir, req)
+                && fs::symlink_metadata(&p).is_ok()
+                && !fs::metadata(&p).is_ok_and(|m| m.is_file())
+            {
                 return Err(FormatError::InvalidData {
                     context: "btb",
                     detail: format!("non-regular BTB metadata file: {}", p.display()),
@@ -273,12 +262,20 @@ impl BtbStage {
 
     /// Opens an indexed asset reader over `Objects.zip` (plus loose `Objects/` fallback).
     pub fn open_objects_archive(&self) -> Result<BtbZipBundle> {
-        BtbZipBundle::open(&self.dir.join("Objects.zip"), &self.dir.join("Objects"))
+        let zip_p = crate::vfs::resolve_path_ci(&self.dir, "Objects.zip")
+            .unwrap_or_else(|| self.dir.join("Objects.zip"));
+        let loose_p = crate::vfs::resolve_path_ci(&self.dir, "Objects")
+            .unwrap_or_else(|| self.dir.join("Objects"));
+        BtbZipBundle::open(&zip_p, &loose_p)
     }
 
     /// Opens an indexed asset reader over `Textures.zip` (plus loose `Textures/` fallback).
     pub fn open_textures_archive(&self) -> Result<BtbZipBundle> {
-        BtbZipBundle::open(&self.dir.join("Textures.zip"), &self.dir.join("Textures"))
+        let zip_p = crate::vfs::resolve_path_ci(&self.dir, "Textures.zip")
+            .unwrap_or_else(|| self.dir.join("Textures.zip"));
+        let loose_p = crate::vfs::resolve_path_ci(&self.dir, "Textures")
+            .unwrap_or_else(|| self.dir.join("Textures"));
+        BtbZipBundle::open(&zip_p, &loose_p)
     }
 }
 
@@ -365,14 +362,17 @@ impl BtbZipBundle {
         self.by_basename.get(&key).map(String::as_str)
     }
 
-    /// Resolves a basename (case-insensitive) to a loose file under `loose_dir`, if present.
+    /// Resolves a relative path or basename (case-insensitive, normalizing `\`) to a loose file
+    /// under `loose_dir`, if present.
     #[must_use]
     pub fn resolve_loose_path(&self, name: &str) -> Option<PathBuf> {
-        let direct = self.loose_dir.join(name);
-        if direct.is_file() {
-            return Some(direct);
+        let norm = name.trim().replace('\\', "/");
+        if let Some(p) = crate::vfs::resolve_path_ci(&self.loose_dir, &norm)
+            && p.is_file()
+        {
+            return Some(p);
         }
-        let key = basename_lower(name);
+        let key = basename_lower(&norm);
         if let Ok(rd) = fs::read_dir(&self.loose_dir) {
             for entry in rd.flatten() {
                 if entry
@@ -809,7 +809,8 @@ fn load_track_info(dir: &Path) -> BtbTrackInfo {
         .and_then(|n| n.to_str())
         .unwrap_or("BTB Stage")
         .to_string();
-    let track_ini_path = dir.join("track.ini");
+    let track_ini_path = crate::vfs::resolve_path_ci(dir, "track.ini")
+        .unwrap_or_else(|| dir.join("track.ini"));
     let exists = fs::symlink_metadata(&track_ini_path).is_ok();
     if exists && !fs::metadata(&track_ini_path).is_ok_and(|m| m.is_file()) {
         return BtbTrackInfo {
@@ -867,7 +868,10 @@ fn load_track_info(dir: &Path) -> BtbTrackInfo {
 
 fn load_sun_dir(dir: &Path) -> [f32; 3] {
     let default = [0.6, 0.72, 0.35];
-    let Ok(bytes) = fs::read(dir.join("settings.ini")) else {
+    let Ok(bytes) = fs::read(
+        crate::vfs::resolve_path_ci(dir, "settings.ini")
+            .unwrap_or_else(|| dir.join("settings.ini")),
+    ) else {
         return default;
     };
     let doc = IniDoc::parse_bytes(&bytes);
@@ -895,7 +899,10 @@ fn load_sun_dir(dir: &Path) -> [f32; 3] {
 }
 
 fn load_spawn(dir: &Path) -> BtbSpawn {
-    let Ok(bytes) = fs::read(dir.join("spawn.ini")) else {
+    let Ok(bytes) = fs::read(
+        crate::vfs::resolve_path_ci(dir, "spawn.ini")
+            .unwrap_or_else(|| dir.join("spawn.ini")),
+    ) else {
         return BtbSpawn::default();
     };
     let doc = IniDoc::parse_bytes(&bytes);
@@ -937,7 +944,10 @@ pub fn load_btb_driveline_and_markers(
 }
 
 fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
-    let Ok(bytes) = fs::read(dir.join("driveline.ini")) else {
+    let Ok(bytes) = fs::read(
+        crate::vfs::resolve_path_ci(dir, "driveline.ini")
+            .unwrap_or_else(|| dir.join("driveline.ini")),
+    ) else {
         return Vec::new();
     };
     let doc = IniDoc::parse_bytes(&bytes);
@@ -973,7 +983,10 @@ fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
 fn load_pacenotes(
     dir: &Path,
 ) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>, Vec<DlsControlNote>) {
-    let Ok(bytes) = fs::read(dir.join("pacenotes.ini")) else {
+    let Ok(bytes) = fs::read(
+        crate::vfs::resolve_path_ci(dir, "pacenotes.ini")
+            .unwrap_or_else(|| dir.join("pacenotes.ini")),
+    ) else {
         return (None, Vec::new(), Vec::new());
     };
     let doc = IniDoc::parse_bytes(&bytes);
@@ -1143,7 +1156,10 @@ pub fn parse_materials_ini_str(input: &str) -> HashMap<String, BtbMaterial> {
 }
 
 fn load_materials(dir: &Path) -> Result<HashMap<String, BtbMaterial>> {
-    let bytes = fs::read(dir.join("materials.ini"))?;
+    let bytes = fs::read(
+        crate::vfs::resolve_path_ci(dir, "materials.ini")
+            .unwrap_or_else(|| dir.join("materials.ini")),
+    )?;
     let doc = IniDoc::parse_bytes(&bytes);
     Ok(parse_materials_doc(&doc))
 }
@@ -1239,7 +1255,9 @@ fn parse_materials_doc(doc: &IniDoc) -> HashMap<String, BtbMaterial> {
 ///
 /// Provenance: rbr_rx_dll:0x10021fa0, rbr_rx_dll:0x100218c0
 fn load_mat_maps(dir: &Path) -> HashMap<String, BtbMatMap> {
-    let Ok(bytes) = fs::read(dir.join("mat.ini")) else {
+    let Ok(bytes) = fs::read(
+        crate::vfs::resolve_path_ci(dir, "mat.ini").unwrap_or_else(|| dir.join("mat.ini")),
+    ) else {
         return HashMap::new();
     };
     let doc = IniDoc::parse_bytes(&bytes);
@@ -1292,7 +1310,10 @@ fn load_mat_maps(dir: &Path) -> HashMap<String, BtbMatMap> {
 }
 
 fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
-    let bytes = fs::read(dir.join("objectlist.ini"))?;
+    let bytes = fs::read(
+        crate::vfs::resolve_path_ci(dir, "objectlist.ini")
+            .unwrap_or_else(|| dir.join("objectlist.ini")),
+    )?;
     let doc = IniDoc::parse_bytes(&bytes);
     let count = doc
         .section("OBJECTS")

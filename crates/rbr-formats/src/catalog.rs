@@ -99,6 +99,10 @@ pub struct CatalogCar {
 pub struct GameCatalog {
     pub stages: Vec<CatalogStage>,
     pub cars: Vec<CatalogCar>,
+    /// `Maps/Tracks*.ini` `[MapNNN] Surface=` overrides (`0=Tarmac, 1=Gravel, 2=Snow`), retained
+    /// so [`Self::stage_surface_hint`] can dynamically apply `STAGE-B-S6-10` (`map_id == 94`)
+    /// when `FidelityMode` toggles live.
+    pub tracks_ini_overrides: HashMap<u32, u32>,
 }
 
 impl GameCatalog {
@@ -106,8 +110,9 @@ impl GameCatalog {
     /// launchable non-encrypted stages and cars.
     #[must_use]
     pub fn scan(game_root: &Path) -> Self {
+        let tracks_ini_overrides = load_tracks_ini_surface_overrides(game_root);
         let mut stages = Vec::new();
-        scan_classic_stages(game_root, &mut stages);
+        scan_classic_stages(game_root, &tracks_ini_overrides, &mut stages);
         scan_btb_stages(game_root, &mut stages);
         stages.sort_by(|a, b| {
             a.display_name
@@ -123,28 +128,78 @@ impl GameCatalog {
                 .cmp(&b.display_name.to_ascii_lowercase())
         });
 
-        Self { stages, cars }
+        Self {
+            stages,
+            cars,
+            tracks_ini_overrides,
+        }
+    }
+
+    /// Returns the effective surface hint (`"TARMAC"`, `"GRAVEL"`, `"SNOW"`) for `stage` under
+    /// `fidelity` (`STAGE-B-S6-10`: `map_id == 94` without a `Tracks.ini` override resolves to
+    /// `"GRAVEL"` in Stage A `AuthenticNgp75` and `"TARMAC"` in `StageBEnhanced`).
+    #[must_use]
+    pub fn stage_surface_hint<'a>(
+        &self,
+        stage: &'a CatalogStage,
+        fidelity: crate::fidelity::FidelityMode,
+    ) -> &'a str {
+        if stage.kind == StageFormatKind::ClassicLbs {
+            let stem_low = Path::new(&stage.spec)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(track_id) = extract_vanilla_track_id(&stem_low)
+                && track_id <= 94
+            {
+                return match crate::ini::ngp_resolve_stage_surface_code_with_fidelity(
+                    track_id,
+                    self.tracks_ini_overrides.get(&track_id).copied(),
+                    fidelity,
+                ) {
+                    1 => "TARMAC",
+                    2 => "SNOW",
+                    _ => "GRAVEL",
+                };
+            }
+        }
+        stage.surface_hint.as_str()
     }
 }
 
 fn load_tracks_ini_surface_overrides(game_root: &Path) -> HashMap<u32, u32> {
     let mut map = HashMap::new();
-    let maps_dir = game_root.join("Maps");
+    let Some(maps_dir) = crate::vfs::resolve_path_ci(game_root, "Maps") else {
+        return map;
+    };
     let Ok(rd) = fs::read_dir(&maps_dir) else {
         return map;
     };
-    let mut ini_files: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    let low = n.to_ascii_lowercase();
-                    low.starts_with("tracks") && low.ends_with(".ini")
-                })
+    let is_tracks_ini = |p: &Path| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            let low = n.to_ascii_lowercase();
+            low.starts_with("tracks")
+                && !low.starts_with("tracksettings")
+                && low.ends_with(".ini")
         })
-        .collect();
+    };
+    let mut ini_files: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() && is_tracks_ini(&p) {
+            ini_files.push(p);
+        } else if p.is_dir()
+            && let Ok(sub_rd) = fs::read_dir(&p)
+        {
+            for sub in sub_rd.flatten() {
+                let sp = sub.path();
+                if sp.is_file() && is_tracks_ini(&sp) {
+                    ini_files.push(sp);
+                }
+            }
+        }
+    }
     ini_files.sort();
     for path in ini_files {
         if let Ok(bytes) = fs::read(&path) {
@@ -161,12 +216,17 @@ fn load_tracks_ini_surface_overrides(game_root: &Path) -> HashMap<u32, u32> {
     map
 }
 
-fn scan_classic_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
-    let maps_dir = game_root.join("Maps");
+fn scan_classic_stages(
+    game_root: &Path,
+    surface_overrides: &HashMap<u32, u32>,
+    out: &mut Vec<CatalogStage>,
+) {
+    let Some(maps_dir) = crate::vfs::resolve_path_ci(game_root, "Maps") else {
+        return;
+    };
     let Ok(rd) = fs::read_dir(&maps_dir) else {
         return;
     };
-    let surface_overrides = load_tracks_ini_surface_overrides(game_root);
 
     for entry in rd.flatten() {
         let p = entry.path();
@@ -198,7 +258,7 @@ fn scan_classic_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
                     let surface_hint = resolve_classic_surface_hint(
                         &folder_name,
                         &stem,
-                        &surface_overrides,
+                        surface_overrides,
                     );
                     out.push(CatalogStage {
                         display_name: display,
@@ -228,7 +288,7 @@ fn scan_classic_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
                 let length_km = stage_length_from_dls(&stem);
                 let display = vanilla_track_display_name(&fname);
                 let surface_hint =
-                    resolve_classic_surface_hint(&fname, &stem, &surface_overrides);
+                    resolve_classic_surface_hint(&fname, &stem, surface_overrides);
                 out.push(CatalogStage {
                     display_name: display,
                     spec: rel,
@@ -259,7 +319,9 @@ fn pick_preferred_variant(files: &[PathBuf]) -> Option<PathBuf> {
 
 /// Checks that a classic stage has a valid unencrypted `.col` (`OC7R` magic) alongside its `.lbs`.
 fn is_readable_classic_stage(lbs_path: &Path) -> bool {
-    let col_path = lbs_path.with_extension("col");
+    let Some(col_path) = crate::vfs::resolve_sibling_ext_ci(lbs_path, "col") else {
+        return false;
+    };
     let Ok(mut f) = fs::File::open(col_path) else {
         return false;
     };
@@ -269,7 +331,10 @@ fn is_readable_classic_stage(lbs_path: &Path) -> bool {
 }
 
 fn stage_length_from_dls(stem: &Path) -> f32 {
-    fs::read(stem.with_extension("dls"))
+    let Some(dls_path) = crate::vfs::resolve_with_ext_ci(stem, "dls") else {
+        return 0.0;
+    };
+    fs::read(dls_path)
         .ok()
         .and_then(|b| DlsFile::parse(&b).ok())
         .and_then(|d| d.stage_markers())
@@ -347,17 +412,41 @@ fn resolve_classic_surface_hint(
     stem: &Path,
     overrides: &HashMap<u32, u32>,
 ) -> String {
+    resolve_classic_surface_hint_with_fidelity(
+        name,
+        stem,
+        overrides,
+        crate::fidelity::FidelityMode::AuthenticNgp75,
+    )
+}
+
+fn resolve_classic_surface_hint_with_fidelity(
+    name: &str,
+    stem: &Path,
+    overrides: &HashMap<u32, u32>,
+    fidelity: crate::fidelity::FidelityMode,
+) -> String {
     let stem_low = stem
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if let Some(track_id) = extract_vanilla_track_id(&stem_low)
-        && let Some(hint) = crate::ini::ngp_surface_hint_from_tracks_ini(
-            overrides.get(&track_id).copied(),
-        )
-    {
-        return hint.to_string();
+    if let Some(track_id) = extract_vanilla_track_id(&stem_low) {
+        if let Some(hint) =
+            crate::ini::ngp_surface_hint_from_tracks_ini(overrides.get(&track_id).copied())
+        {
+            return hint.to_string();
+        }
+        if track_id <= 94 {
+            return match crate::ini::ngp_resolve_stage_surface_code_with_fidelity(
+                track_id, None, fidelity,
+            ) {
+                1 => "TARMAC",
+                2 => "SNOW",
+                _ => "GRAVEL",
+            }
+            .to_string();
+        }
     }
     infer_surface_hint(name, stem)
 }
@@ -395,14 +484,18 @@ fn infer_surface_hint(name: &str, stem: &Path) -> String {
 ///
 /// Provenance: rbr_rx_dll:0x100077e0, rbr_rx_dll:0x10007920
 fn scan_btb_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
-    for sub in ["RX_CONTENT/Tracks", "RX_CONTENT/TRACKS"] {
-        let tracks_dir = game_root.join(sub);
+    let mut seen_dirs = std::collections::HashSet::new();
+    for tracks_dir in crate::vfs::find_all_paths_ci(game_root, "RX_CONTENT/Tracks") {
         let Ok(rd) = fs::read_dir(&tracks_dir) else {
             continue;
         };
         for entry in rd.flatten() {
             let p = entry.path();
             if !is_btb_stage_dir(&p) {
+                continue;
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen_dirs.insert(canon) {
                 continue;
             }
             let rel = p
@@ -442,12 +535,13 @@ fn scan_btb_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
                 length_km: len_km,
             });
         }
-        break; // Avoid scanning twice on case-insensitive macOS filesystems.
     }
 }
 
 fn scan_cars(game_root: &Path, out: &mut Vec<CatalogCar>) {
-    let cars_dir = game_root.join("Cars");
+    let Some(cars_dir) = crate::vfs::resolve_path_ci(game_root, "Cars") else {
+        return;
+    };
     let Ok(rd) = fs::read_dir(&cars_dir) else {
         return;
     };
@@ -563,16 +657,23 @@ pub fn infer_fia_class(name: &str) -> String {
 }
 
 fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSummary)> {
-    let phys_dir = game_root.join("Physics");
+    let Some(phys_dir) = crate::vfs::resolve_path_ci(game_root, "Physics") else {
+        return Vec::new();
+    };
     let Ok(rd) = fs::read_dir(&phys_dir) else {
         return Vec::new();
     };
     let mut packs = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        if !p.is_dir() || !p.join("common.lsp").is_file() {
+        if !p.is_dir() {
             continue;
         }
+        let Some(common_path) =
+            crate::vfs::resolve_path_ci(&p, "common.lsp").filter(|cp| cp.is_file())
+        else {
+            continue;
+        };
         let pack_name = entry.file_name().to_string_lossy().to_string();
         let mut meta = CarMetaSummary {
             fia_class: infer_fia_class(&pack_name),
@@ -580,8 +681,9 @@ fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSu
             ..CarMetaSummary::default()
         };
         // Parse 4-line RSF/NGP metadata file `Physics/<Pack>/<Pack>` (present in 102/104 packs).
-        let meta_file = p.join(&pack_name);
-        if let Ok(bytes) = fs::read(&meta_file) {
+        if let Some(meta_file) = crate::vfs::resolve_path_ci(&p, &pack_name)
+            && let Ok(bytes) = fs::read(&meta_file)
+        {
             let text = String::from_utf8_lossy(&bytes);
             for (idx, line) in text.lines().enumerate() {
                 let t = line.trim();
@@ -616,12 +718,12 @@ fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSu
         // Lightweight `common.lsp` + `r_gravel.lsp` (or `r_tarmac`/`r_snow`) scan for authentic
         // NGP 7.5 mass (`1 / InverseMass`), drivetrain (`Features_NGP & 0xF` / `DriveType`),
         // forward gears (`NumberOfGears - 2`), peak torque (`MaxTorque_NGP`), and peak HP.
-        let common_text = fs::read(p.join("common.lsp"))
+        let common_text = fs::read(&common_path)
             .ok()
             .map(|b| String::from_utf8_lossy(&b).into_owned());
         let surf_text = ["r_gravel.lsp", "r_tarmac.lsp", "r_snow.lsp"]
             .into_iter()
-            .find_map(|f| fs::read(p.join(f)).ok())
+            .find_map(|f| crate::vfs::resolve_path_ci(&p, f).and_then(|sp| fs::read(sp).ok()))
             .map(|b| String::from_utf8_lossy(&b).into_owned());
         parse_quick_ngp_lsp_specs(common_text.as_deref(), surf_text.as_deref(), &mut meta);
         let norm = normalize_car_match_key(&pack_name);
@@ -1116,6 +1218,32 @@ mod tests {
         assert_eq!(
             resolve_classic_surface_hint("track-10_O", Path::new("Maps/track-10_O"), &overrides),
             "SNOW"
+        );
+
+        // FMT-7 / STAGE-B-S6-10: map_id == 94 without Tracks.ini override is GRAVEL in Stage A
+        // (matching NGP 0x100d12b3 10..=86 switch) and TARMAC in Stage B (`StageBEnhanced`).
+        assert_eq!(
+            resolve_classic_surface_hint("track-94_M", Path::new("Maps/track-94_M"), &overrides),
+            "GRAVEL"
+        );
+        let cat = GameCatalog {
+            stages: vec![CatalogStage {
+                display_name: "Track 94".into(),
+                spec: "Maps/track-94_M".into(),
+                kind: StageFormatKind::ClassicLbs,
+                surface_hint: "GRAVEL".into(),
+                length_km: 5.0,
+            }],
+            cars: Vec::new(),
+            tracks_ini_overrides: HashMap::new(),
+        };
+        assert_eq!(
+            cat.stage_surface_hint(&cat.stages[0], crate::fidelity::FidelityMode::AuthenticNgp75),
+            "GRAVEL"
+        );
+        assert_eq!(
+            cat.stage_surface_hint(&cat.stages[0], crate::fidelity::FidelityMode::StageBEnhanced),
+            "TARMAC"
         );
     }
 }

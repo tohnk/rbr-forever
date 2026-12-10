@@ -462,6 +462,21 @@ impl StageSurfaceOutcome {
     }
 }
 
+fn resolve_stage_ext_ci(stage_base_path: &Path, ext_no_dot: &str) -> std::path::PathBuf {
+    let direct = stage_base_path.with_extension(ext_no_dot);
+    if fs::symlink_metadata(&direct).is_ok() {
+        return direct;
+    }
+    if let (Some(parent), Some(fname)) = (
+        direct.parent().filter(|p| !p.as_os_str().is_empty()),
+        direct.file_name().and_then(|n| n.to_str()),
+    ) && let Some(found) = rbr_formats::vfs::resolve_path_ci(parent, fname)
+    {
+        return found;
+    }
+    direct
+}
+
 impl StageCollision {
     /// Resolves the canonical [`StageSurface`] (`Tarmac` / `Gravel` / `Snow`) and provenance
     /// (`Explicit` vs `DefaultFallback`) for a classic or BTB/RX stage without loading
@@ -494,8 +509,8 @@ impl StageCollision {
                 },
             };
         }
-        let col_path = stage_base_path.with_extension("col");
-        let mat_path = stage_base_path.with_extension("mat");
+        let col_path = resolve_stage_ext_ci(stage_base_path, "col");
+        let mat_path = resolve_stage_ext_ci(stage_base_path, "mat");
         if fs::symlink_metadata(&mat_path).is_ok() {
             if !fs::metadata(&mat_path).is_ok_and(|m| m.is_file()) {
                 return None;
@@ -536,16 +551,13 @@ impl StageCollision {
     /// Provenance: ngp_dll:0x1009a0f0
     #[must_use]
     pub fn resolve_stage_col_path(stage_base_path: &Path, ngp_disable_colx: bool) -> std::path::PathBuf {
-        let base_col = stage_base_path.with_extension("col");
         if !ngp_disable_colx {
-            let mut os = base_col.as_os_str().to_os_string();
-            os.push("x");
-            let colx = std::path::PathBuf::from(os);
+            let colx = resolve_stage_ext_ci(stage_base_path, "colx");
             if colx.is_file() {
                 return colx;
             }
         }
-        base_col
+        resolve_stage_ext_ci(stage_base_path, "col")
     }
 
     /// Loads `<stage_stem>.col` (preferring `<stage_stem>.colx` when present per `NGP!0x1009a0f0`)
@@ -583,7 +595,7 @@ impl StageCollision {
         }
         let col = ColFile::parse(&fs::read(&col_path)?)?;
 
-        let mat_path = stage_base_path.with_extension("mat");
+        let mat_path = resolve_stage_ext_ci(stage_base_path, "mat");
         let mat = if fs::symlink_metadata(&mat_path).is_ok() {
             if !fs::metadata(&mat_path).is_ok_and(|m| m.is_file()) {
                 return Err(PhysicsError::InvalidData(format!(
@@ -616,7 +628,7 @@ impl StageCollision {
         let mut next_prop_id = 1u32;
         let mut instance_count = 0usize;
 
-        let trk_path = stage_base_path.with_extension("trk");
+        let trk_path = resolve_stage_ext_ci(stage_base_path, "trk");
         if trk_path.is_file()
             && let Ok(raw) = fs::read(&trk_path)
             && let Ok(trk) = TrkFile::parse(&raw)
@@ -697,6 +709,7 @@ impl StageCollision {
                 // size (`len / 64`), ignoring stale `cloneCount` values in `objectlist.ini`.
                 for raw_xf in &xforms {
                     let m = Mat4::from_cols_array(raw_xf);
+                    let neg_det = m.determinant() < 0.0;
                     for (tri_i, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
                         if i0 == i1 || i1 == i2 || i0 == i2 {
                             continue;
@@ -712,9 +725,14 @@ impl StageCollision {
                         let w1 = m.transform_point3(Vec3::from(p1));
                         let w2 = m.transform_point3(Vec3::from(p2));
                         // Swap Y/Z from BTB LH Y-up to RBR Physics RH Z-up (`FUN_10022770`).
+                        // Mirror negative-determinant instances by swapping `(v1, v2)` to match
+                        // `btb_loader.rs` and preserve consistent outward winding.
                         let v0 = Vec3::new(w0.x, w0.z, w0.y);
-                        let v1 = Vec3::new(w1.x, w1.z, w1.y);
-                        let v2 = Vec3::new(w2.x, w2.z, w2.y);
+                        let (v1, v2) = if neg_det {
+                            (Vec3::new(w2.x, w2.z, w2.y), Vec3::new(w1.x, w1.z, w1.y))
+                        } else {
+                            (Vec3::new(w1.x, w1.z, w1.y), Vec3::new(w2.x, w2.z, w2.y))
+                        };
 
                         let mat_idx = mesh.tri_materials.get(tri_i).copied().unwrap_or(0) as usize;
                         let surface_id = mesh
@@ -2148,8 +2166,11 @@ impl StageCollision {
                                 if !tri_overlaps_query(tri.v0, tri.v1, tri.v2) {
                                     continue;
                                 }
-                                let n = (tri.v1 - tri.v0)
-                                    .cross(tri.v2 - tri.v0)
+                                // BTB `.x` triangles are DirectX LH CW; after Y/Z swap in
+                                // `load_btb_stage`, `(v2 - v0) × (v1 - v0)` points outward (`+Z`
+                                // up on flat terrain), matching `.col` at `query_aabb_triangles`.
+                                let n = (tri.v2 - tri.v0)
+                                    .cross(tri.v1 - tri.v0)
                                     .normalize_or_zero();
                                 if n.length_squared() > 0.25 {
                                     out.push(WorldCollisionTriangle {
@@ -6571,5 +6592,62 @@ mod tests {
         assert_eq!(StageCollision::resolve_stage_col_path(&base, true), col);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_playtest_phys_b2_btb_query_aabb_normals_point_up() {
+        // DirectX LH CW floor quad in Y-up: p0=(0,0,0), p1=(0,0,10), p2=(10,0,0)
+        // After Y/Z swap into RBR Physics RH Z-up (`v = (x, z, y)`):
+        // v0=(0,0,0), v1=(0,10,0), v2=(10,0,0).
+        // `(v2 - v0) × (v1 - v0) = (10,0,0) × (0,10,0) = (0,0,+100)` -> `+Z` up!
+        let tri = BtbColTri {
+            v0: Vec3::new(0.0, 0.0, 0.0),
+            v1: Vec3::new(0.0, 10.0, 0.0),
+            v2: Vec3::new(10.0, 0.0, 0.0),
+            surface_id: 1,
+        };
+        let mut stage = StageCollision::from_parts(
+            ColFile {
+                root: ColChunk {
+                    file_offset: 0,
+                    version: 4,
+                    kind: 3,
+                    tree_path: 0,
+                    vertices: Vec::new(),
+                    bvh_nodes: Vec::new(),
+                    triangles: Vec::new(),
+                    has_brake_wall: false,
+                    brake_wall: None,
+                    water_volumes: Vec::new(),
+                    wet_water_volumes: Vec::new(),
+                },
+                subchunks: Vec::new(),
+            },
+            None,
+            SurfaceDatabase::default(),
+        );
+        stage.btb_bvh = Some(build_btb_bvh(vec![tri]));
+        let mut out = Vec::new();
+        let ignored = BTreeSet::new();
+        stage.query_aabb_triangles(
+            Vec3::new(2.0, 2.0, 0.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &ignored,
+            16,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].normal.z > 0.99,
+            "BTB terrain normal in query_aabb_triangles must point +Z up (got {:?})",
+            out[0].normal
+        );
+        // Push-out for a chase camera slightly above the BTB road must stay above ground (+Z),
+        // not get pushed underground (-Z).
+        let (pushed, _) = stage.push_sphere_out_of_triangles(Vec3::new(2.0, 2.0, 0.15), 0.35);
+        assert!(
+            pushed.z >= 0.34,
+            "BTB camera push-out must stay above road (+Z), got {pushed:?}"
+        );
     }
 }

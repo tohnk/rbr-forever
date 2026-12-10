@@ -3428,19 +3428,32 @@ fn resolve_car_sgc(game_root: &Path, sgc_rel: &str) -> Result<PathBuf> {
     if abs.is_file() {
         return Ok(abs);
     }
+    // Case-insensitive relative lookup for Linux ext4/btrfs where `Cars/Cars.ini`
+    // (`Cars\impreza03\impreza03.sgc`) differs in casing from `Cars/IMPREZA03/impreza03.sgc`.
+    if let Some(found) = rbr_formats::vfs::resolve_path_ci(game_root, &cleaned)
+        && found.is_file()
+    {
+        return Ok(found);
+    }
     // Convenience: allow passing just the car folder name (e.g. `"xsara"` or `"124_Abarth_RGT"`).
-    let folder = game_root.join("Cars").join(&cleaned);
+    let folder = rbr_formats::vfs::resolve_path_ci(game_root, &format!("Cars/{cleaned}"))
+        .unwrap_or_else(|| game_root.join("Cars").join(&cleaned));
     if folder.is_dir()
         && let Ok(rd) = fs::read_dir(&folder)
     {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("sgc"))
-            {
-                return Ok(p);
-            }
+        let mut sgc_candidates: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("sgc"))
+            })
+            .collect();
+        sgc_candidates.sort();
+        if let Some(p) = sgc_candidates.into_iter().next() {
+            return Ok(p);
         }
     }
     Err(RenderError::Io(std::io::Error::new(
@@ -4444,5 +4457,42 @@ ShineStrength = 0.5
             rhd[0][0] < lhd[0][0] - 0.15 && rhd[1][0] < lhd[1][0] - 0.15,
             "L4: mirrored RHD wiper dummy nodes must shift projected UV pivots (lhd={lhd:?}, rhd={rhd:?})"
         );
+    }
+
+    #[test]
+    fn pre_playtest_rnd01_shader_slots_and_rnd02_car_sgc_ci() {
+        // RND-01: Both main and turntable shaders must allow all 64 model matrix slots (0..=63),
+        // not clamp at 28u (which collapsed grunk 29..=32 and susp links 33..=48 onto slot 28).
+        let main_wgsl = include_str!("shader.wgsl");
+        let tt_wgsl = include_str!("turntable.wgsl");
+        assert!(
+            !main_wgsl.contains(", 28u)"),
+            "shader.wgsl must not clamp model slots at 28u"
+        );
+        assert!(
+            main_wgsl.contains(", 63u)"),
+            "shader.wgsl must clamp model slots to 63u (MAX_MODEL_SLOTS - 1)"
+        );
+        assert!(
+            !tt_wgsl.contains(", 28u)"),
+            "turntable.wgsl must not clamp model slots at 28u"
+        );
+        assert_eq!(
+            tt_wgsl.matches(", 63u)").count(),
+            2,
+            "turntable.wgsl vs_shadow and vs_mesh must both clamp model slots to 63u"
+        );
+
+        // RND-02: Case-insensitive car .sgc resolution across Cars/Cars.ini casing mismatches.
+        let tmp = std::env::temp_dir().join(format!("rbr_car_sgc_ci_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Cars/IMPREZA03")).unwrap();
+        let on_disk = tmp.join("Cars/IMPREZA03/impreza03.sgc");
+        fs::write(&on_disk, b"SGC").unwrap();
+        let resolved_rel = resolve_car_sgc(&tmp, "Cars\\impreza03\\IMPREZA03.SGC").expect("CI rel .sgc");
+        assert!(resolved_rel.is_file());
+        let resolved_folder = resolve_car_sgc(&tmp, "impreza03").expect("CI folder .sgc");
+        assert!(resolved_folder.is_file());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

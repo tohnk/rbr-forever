@@ -152,7 +152,7 @@ fn resolve_model_matrix(inst: InstIn) -> mat4x4<f32> {
     if (draw.inst_flags.x > 0.5) {
         return mat4x4<f32>(inst.inst_col0, inst.inst_col1, inst.inst_col2, inst.inst_col3);
     }
-    let slot = min(u32(draw.extra.z + 0.5), 28u);
+    let slot = min(u32(draw.extra.z + 0.5), 63u);
     return frame.models[slot];
 }
 

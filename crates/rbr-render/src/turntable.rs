@@ -24,7 +24,6 @@ use crate::scene::{
 const TURNTABLE_SHADOW_SIZE: u32 = 512;
 const TURNTABLE_MAX_RTT_W: u32 = 1024;
 const TURNTABLE_MAX_RTT_H: u32 = 512;
-const TURNTABLE_MSAA_SAMPLES: u32 = 4;
 const PLINTH_RADIUS_M: f32 = 2.95;
 const REFLECTION_CLIP_RADIUS_M: f32 = 2.88;
 const DRAW_UNIFORM_STRIDE: usize = 256;
@@ -202,8 +201,7 @@ struct TurntableGpuCar {
 struct TurntableRttTargets {
     width: u32,
     height: u32,
-    _msaa_tex: wgpu::Texture,
-    msaa_view: wgpu::TextureView,
+    msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
     _resolved_tex: wgpu::Texture,
     resolved_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
@@ -243,6 +241,7 @@ pub(crate) struct CarTurntableRenderer {
 
     overlay_uniform_buf: wgpu::Buffer,
     encode_srgb: bool,
+    msaa_samples: u32,
 
     rtt: Option<TurntableRttTargets>,
     car: Option<TurntableGpuCar>,
@@ -255,7 +254,9 @@ impl CarTurntableRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         color_format: wgpu::TextureFormat,
+        msaa_samples: u32,
     ) -> Self {
+        let msaa_samples = crate::renderer::sanitize_msaa_samples(msaa_samples);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("turntable_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("turntable.wgsl").into()),
@@ -658,7 +659,7 @@ impl CarTurntableRenderer {
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState {
-                count: TURNTABLE_MSAA_SAMPLES,
+                count: msaa_samples,
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
@@ -705,7 +706,7 @@ impl CarTurntableRenderer {
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState {
-                    count: TURNTABLE_MSAA_SAMPLES,
+                    count: msaa_samples,
                     mask: !0,
                     alpha_to_coverage_enabled: false,
                 },
@@ -826,6 +827,7 @@ impl CarTurntableRenderer {
             plinth_draw_bg,
             overlay_uniform_buf,
             encode_srgb: !color_format.is_srgb(),
+            msaa_samples,
             rtt: None,
             car: None,
             pose: TurntablePose::default(),
@@ -1060,17 +1062,20 @@ impl CarTurntableRenderer {
             height: target_h,
             depth_or_array_layers: 1,
         };
-        let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("turntable_rtt_msaa"),
-            size,
-            mip_level_count: 1,
-            sample_count: TURNTABLE_MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: rtt_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
+        let msaa = (self.msaa_samples > 1).then(|| {
+            let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("turntable_rtt_msaa"),
+                size,
+                mip_level_count: 1,
+                sample_count: self.msaa_samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: rtt_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let msaa_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (msaa_tex, msaa_view)
         });
-        let msaa_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let resolved_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("turntable_rtt_resolved"),
@@ -1088,7 +1093,7 @@ impl CarTurntableRenderer {
             label: Some("turntable_rtt_depth"),
             size,
             mip_level_count: 1,
-            sample_count: TURNTABLE_MSAA_SAMPLES,
+            sample_count: self.msaa_samples,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1118,8 +1123,7 @@ impl CarTurntableRenderer {
         self.rtt = Some(TurntableRttTargets {
             width: target_w,
             height: target_h,
-            _msaa_tex: msaa_tex,
-            msaa_view,
+            msaa,
             _resolved_tex: resolved_tex,
             resolved_view,
             _depth_tex: depth_tex,
@@ -1422,13 +1426,17 @@ impl CarTurntableRenderer {
             .collect();
         trans_indices.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        // Pass 2: 4x MSAA studio pass -> resolves to `rtt.resolved_view` (`StoreOp::Discard` on MSAA)
+        // Pass 2: Studio RTT pass (4x MSAA resolve when enabled, direct 1x render otherwise)
         {
+            let (color_view, resolve_target, store_op) = match &rtt.msaa {
+                Some((_, msaa_view)) => (msaa_view, Some(&rtt.resolved_view), wgpu::StoreOp::Discard),
+                None => (&rtt.resolved_view, None, wgpu::StoreOp::Store),
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("turntable_studio_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &rtt.msaa_view,
-                    resolve_target: Some(&rtt.resolved_view),
+                    view: color_view,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.015,
@@ -1436,7 +1444,7 @@ impl CarTurntableRenderer {
                             b: 0.030,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Discard,
+                        store: store_op,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {

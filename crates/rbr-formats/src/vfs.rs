@@ -77,21 +77,67 @@ impl RbrVfs {
     }
 
     /// Recursively indexes loose files under `dir` relative to `self.root`.
+    /// Follows legitimate acyclic symlinks (e.g. Linux mod packs or shared car packs) while
+    /// guarding against cyclic symlink trees via canonical ancestor tracking, a depth cap (`32`),
+    /// and a directory visit budget (`16_384`).
     pub fn index_loose_tree(&mut self, dir: &Path) -> Result<()> {
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(cur) = stack.pop() {
-            for entry in fs::read_dir(&cur)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file()
-                    && let Ok(rel) = path.strip_prefix(&self.root)
-                {
-                    let key = normalize_rel_path(&rel.to_string_lossy());
-                    self.loose_index.insert(key, path);
-                }
+        let mut ancestors = Vec::new();
+        let mut dirs_visited = 0usize;
+        self.index_loose_tree_rec(dir, 0, &mut ancestors, &mut dirs_visited, true)
+    }
+
+    fn index_loose_tree_rec(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        ancestors: &mut Vec<PathBuf>,
+        dirs_visited: &mut usize,
+        propagate_root_err: bool,
+    ) -> Result<()> {
+        const MAX_DEPTH: usize = 32;
+        const MAX_DIRS: usize = 16_384;
+        if depth > MAX_DEPTH || *dirs_visited >= MAX_DIRS {
+            return Ok(());
+        }
+        let canon = match fs::canonicalize(dir) {
+            Ok(c) => c,
+            Err(e) if propagate_root_err => return Err(e.into()),
+            Err(_) => return Ok(()),
+        };
+        if ancestors.contains(&canon) {
+            return Ok(());
+        }
+        *dirs_visited += 1;
+        ancestors.push(canon);
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if propagate_root_err => {
+                ancestors.pop();
+                return Err(e.into());
+            }
+            Err(_) => {
+                ancestors.pop();
+                return Ok(());
+            }
+        };
+        for entry in rd {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                let _ = self.index_loose_tree_rec(&path, depth + 1, ancestors, dirs_visited, false);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(&self.root)
+            {
+                let key = normalize_rel_path(&rel.to_string_lossy());
+                self.loose_index.insert(key, path);
             }
         }
+        ancestors.pop();
         Ok(())
     }
 
@@ -609,6 +655,162 @@ impl CarPhysicsSource {
     }
 }
 
+/// Normalizes a relative asset path (`\` -> `/`) without altering letter case,
+/// trimming leading `./` and `/` prefixes.
+#[must_use]
+pub fn normalize_rel_path_preserve_case(rel: &str) -> String {
+    let mut s = rel.trim().replace('\\', "/");
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Resolves a relative path beneath `base` case-insensitively segment-by-segment.
+///
+/// Uses an O(1) exact-case fast path first before scanning directories on case-sensitive
+/// filesystems (Linux ext4/btrfs), breaking multi-match ties deterministically.
+#[must_use]
+pub fn resolve_path_ci(base: &Path, rel: &str) -> Option<PathBuf> {
+    let norm = normalize_rel_path_preserve_case(rel);
+    if norm.is_empty() {
+        return None;
+    }
+    let direct = base.join(&norm);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let mut cur = base.to_path_buf();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            cur = cur.parent()?.to_path_buf();
+            continue;
+        }
+        let exact = cur.join(seg);
+        if exact.exists() {
+            cur = exact;
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else {
+            return None;
+        };
+        let mut best: Option<(String, PathBuf)> = None;
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case(seg)
+                && best.as_ref().is_none_or(|(prev, _)| name < *prev)
+            {
+                best = Some((name, ent.path()));
+            }
+        }
+        cur = best?.1;
+    }
+    Some(cur)
+}
+
+/// Resolves all distinct on-disk paths matching `rel` case-insensitively beneath `base`
+/// (e.g., both `RX_CONTENT/Tracks` and `RX_CONTENT/TRACKS` on case-sensitive Linux),
+/// deduplicated by canonical path in deterministic sorted order.
+#[must_use]
+pub fn find_all_paths_ci(base: &Path, rel: &str) -> Vec<PathBuf> {
+    let norm = normalize_rel_path_preserve_case(rel);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut frontier = vec![base.to_path_buf()];
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        let mut next = Vec::new();
+        for cur in frontier {
+            if seg == ".." {
+                if let Some(parent) = cur.parent() {
+                    next.push(parent.to_path_buf());
+                }
+                continue;
+            }
+            if let Ok(rd) = fs::read_dir(&cur) {
+                let mut matches: Vec<PathBuf> = rd
+                    .flatten()
+                    .filter(|ent| ent.file_name().to_string_lossy().eq_ignore_ascii_case(seg))
+                    .map(|ent| ent.path())
+                    .collect();
+                matches.sort();
+                next.extend(matches);
+            } else {
+                let exact = cur.join(seg);
+                if exact.exists() {
+                    next.push(exact);
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in frontier {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Appends `.{ext_no_dot}` to `stem_path` (safe even when `stem_path` itself contains dots)
+/// and resolves the resulting filename case-insensitively inside its parent directory.
+#[must_use]
+pub fn resolve_with_ext_ci(stem_path: &Path, ext_no_dot: &str) -> Option<PathBuf> {
+    let ext = ext_no_dot.trim_start_matches('.');
+    let mut os = stem_path.as_os_str().to_os_string();
+    os.push(".");
+    os.push(ext);
+    let direct = PathBuf::from(os);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let parent = direct
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let target_name = direct.file_name()?.to_string_lossy().to_string();
+    let Ok(rd) = fs::read_dir(parent) else {
+        return None;
+    };
+    let mut best: Option<(String, PathBuf)> = None;
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.eq_ignore_ascii_case(&target_name)
+            && best.as_ref().is_none_or(|(prev, _)| name < *prev)
+        {
+            best = Some((name, ent.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Replaces the final extension of `file_path` with `ext_no_dot` (preserving earlier dots in the
+/// stem) and resolves the sibling file case-insensitively inside its parent directory.
+#[must_use]
+pub fn resolve_sibling_ext_ci(file_path: &Path, ext_no_dot: &str) -> Option<PathBuf> {
+    let stem = file_path.with_extension("");
+    resolve_with_ext_ci(&stem, ext_no_dot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +856,101 @@ mod tests {
         assert_eq!(vfs.read("Maps/foo/bar.txt").unwrap(), b"from_sub_rbz");
         assert_eq!(vfs.read("Maps/foo/override.txt").unwrap(), b"from_loose");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_playtest_fmt_ci_path_helpers_and_record_book_guards() {
+        let tmp = std::env::temp_dir().join(format!("rbr_fmt_ci_helpers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Maps/SubDir")).unwrap();
+        fs::write(tmp.join("Maps/SubDir/stage.v1.2.LBS"), b"lbs").unwrap();
+        fs::write(tmp.join("Maps/SubDir/stage.v1.2.COL"), b"OC7R").unwrap();
+        assert!(resolve_path_ci(&tmp, "maps\\subdir\\STAGE.V1.2.lbs").is_some());
+        let lbs = resolve_path_ci(&tmp, "Maps/SubDir/stage.v1.2.lbs").unwrap();
+        assert!(resolve_sibling_ext_ci(&lbs, "col").is_some());
+        assert!(resolve_with_ext_ci(&tmp.join("Maps/SubDir/stage.v1.2"), "col").is_some());
+
+        let mut book = crate::replay::StageRecordBook::default();
+        assert!(!book.submit(crate::replay::StageRecord {
+            stage_spec: "Maps/track-41_O".into(),
+            best_time_s: f32::NAN,
+            split1_s: None,
+            split2_s: None,
+            car_name: "XSARA".into(),
+            replay_path: None,
+        }));
+        assert!(!book.submit(crate::replay::StageRecord {
+            stage_spec: "Maps/track-41_O".into(),
+            best_time_s: 0.0,
+            split1_s: None,
+            split2_s: None,
+            car_name: "XSARA".into(),
+            replay_path: None,
+        }));
+        assert!(book.get("Maps/track-41_O").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vfs_index_follows_acyclic_dir_symlinks_and_stops_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("rbr_vfs_symlink_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("game");
+        let external_pack = tmp.join("external_pack");
+        fs::create_dir_all(root.join("Physics")).unwrap();
+        fs::create_dir_all(&external_pack).unwrap();
+        fs::write(external_pack.join("common.lsp"), b"(\"Car\")").unwrap();
+
+        // Legitimate acyclic directory symlink (e.g. shared car physics pack).
+        symlink(&external_pack, root.join("Physics/c_xsara")).unwrap();
+        // Adversarial cycle back to root.
+        symlink(&root, root.join("Physics/loop_back")).unwrap();
+
+        let vfs = RbrVfs::open_game_root(&root).expect("open_game_root must terminate on cycle");
+        assert!(
+            vfs.exists("Physics/c_xsara/common.lsp"),
+            "acyclic directory symlink must be indexed"
+        );
+        assert_eq!(vfs.read("Physics/c_xsara/common.lsp").unwrap(), b"(\"Car\")");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn regression_review_discover_styles_weather_parent_and_bare_cwd_ext_ci() {
+        let tmp = std::env::temp_dir().join(format!("rbr_regrev_fmt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Maps/127-Loch Ard")).unwrap();
+        // 1. Missing `Plugins/Pacenote/config/pacenotes/` still returns default `["Numeric"]`.
+        assert_eq!(
+            crate::pacenote::PaceNoteCatalog::discover_styles(&tmp),
+            vec!["Numeric".to_string()]
+        );
+        // 2. Stage-local `TrackSettings127.ini` resolves even when `stage_stem` directory casing
+        //    differs from disk (extensionless stem resolves parent dir case-insensitively).
+        fs::write(
+            tmp.join("Maps/127-Loch Ard/TrackSettings127.ini"),
+            "[Track127_N_Clear_Dry]\nFogEnd = 432.0\n",
+        )
+        .unwrap();
+        let preset = crate::ini::load_track_weather_preset(
+            &tmp,
+            "maps/127-loch ard/track-127_N",
+            crate::ini::WeatherPresetKind::Clear,
+            0.0,
+        );
+        assert!(
+            (preset.fog_end - 432.0).abs() < 1e-3,
+            "expected FogEnd=432.0 from mixed-case parent dir, got {}",
+            preset.fog_end
+        );
+        // 3. Bare relative filename in CWD (`direct.parent() == ""`) resolves via `"."`.
+        assert!(
+            resolve_with_ext_ci(Path::new("CARGO"), "TOML").is_some(),
+            "bare relative Cargo.toml in crate CWD must resolve case-insensitively"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }
