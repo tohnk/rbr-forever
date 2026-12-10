@@ -58,14 +58,17 @@ for target in "${REQUIRED_TARGETS[@]}"; do
   echo "=== Clippy (cross-target: ${target}) ==="
   if [[ "$target" == *-linux-* && "$HOST_TRIPLE" != *-linux-* ]]; then
     LINUX_PC_DIR="$(ensure_linux_pc_stubs)"
+    # `pipewire-sys` invokes `bindgen` against Linux `pipewire-0.3`/`spa-0.2` C headers that
+    # cannot be stubbed on non-Linux hosts; `--no-default-features` skips only `cpal/pipewire`
+    # while still compiling pure-Rust `cpal/pulseaudio`, `alsa`, and 100% of our Linux Rust code.
     PKG_CONFIG_ALLOW_CROSS=1 \
       PKG_CONFIG_LIBDIR="$LINUX_PC_DIR" \
       PKG_CONFIG_PATH="$LINUX_PC_DIR" \
-      cargo clippy --workspace --target "$target" --all-targets --all-features -- -D warnings
+      cargo clippy --workspace --target "$target" --all-targets --no-default-features --features rbr-viewer/gui-subsystem -- -D warnings
     PKG_CONFIG_ALLOW_CROSS=1 \
       PKG_CONFIG_LIBDIR="$LINUX_PC_DIR" \
       PKG_CONFIG_PATH="$LINUX_PC_DIR" \
-      cargo clippy --workspace --target "$target" --lib --bins --all-features -- -D warnings -D unused-crate-dependencies
+      cargo clippy --workspace --target "$target" --lib --bins --no-default-features --features rbr-viewer/gui-subsystem -- -D warnings -D unused-crate-dependencies
   else
     cargo clippy --workspace --target "$target" --all-targets --all-features -- -D warnings
     cargo clippy --workspace --target "$target" --lib --bins --all-features -- -D warnings -D unused-crate-dependencies
