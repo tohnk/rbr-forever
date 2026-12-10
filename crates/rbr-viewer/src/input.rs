@@ -5523,27 +5523,71 @@ mod tests {
         let mut a3 = PadActions::default();
         eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[2, 3, 4]), &[], JoyPollMode::Menu, 0.016, &mut a3);
         assert!(!a3.restart && !a3.cycle_cam && !a3.wipers, "Driving context stays gated in Menu");
-        // Frame 4 (Replay): CycleCamera & RestartStage fire, while Wipers stays gated.
+        // Frame 4 (Replay): CycleCamera, RestartStage, PacenoteEarlier, PacenoteLater fire, while Wipers stays gated.
+        let mut bindings_replay = bindings.clone();
+        bindings_replay.push(JoyToKeyBinding {
+            action: JoyAction::PacenoteEarlier,
+            button: ButtonBinding {
+                device: Some(dev_key.clone()),
+                button: HidButtonId::RawCode(5),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Driving,
+        });
         let mut a4 = PadActions::default();
-        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[2, 3, 4]), &[], JoyPollMode::Replay, 0.016, &mut a4);
-        assert!(a4.cycle_cam && a4.restart && !a4.wipers, "A6-R2-3: Replay fires CycleCamera & RestartStage while gating Wipers");
+        eval.update_with_latched_presses_mode(&bindings_replay, &mk_dev(&[2, 3, 4, 5]), &[], JoyPollMode::Replay, 0.016, &mut a4);
+        assert!(
+            a4.cycle_cam && a4.restart && a4.pacenote_earlier && !a4.wipers,
+            "A6-R2-3: Replay fires CycleCamera, RestartStage & PacenoteEarlier while gating Wipers"
+        );
+        // Shared ShortHold (Pause, All) + LongHold (RestartStage, Driving) on same button in Pause
+        // must detect sibling LongHold via `mode.allows_binding(other)` so releasing at 850 ms fires ShortHold!
+        let shared_btn = ButtonBinding {
+            device: Some(dev_key.clone()),
+            button: HidButtonId::RawCode(9),
+        };
+        let shared_binds = vec![
+            JoyToKeyBinding {
+                action: JoyAction::Pause,
+                button: shared_btn.clone(),
+                trigger: JoyTriggerType::ShortHold,
+                context: JoyContext::All,
+            },
+            JoyToKeyBinding {
+                action: JoyAction::RestartStage,
+                button: shared_btn,
+                trigger: JoyTriggerType::LongHold,
+                context: JoyContext::Driving,
+            },
+        ];
+        let mut eval_sh = JoyToKeyEvaluator::default();
+        for _ in 0..17 {
+            let mut a = PadActions::default();
+            eval_sh.update_with_latched_presses_mode(&shared_binds, &mk_dev(&[9]), &[], JoyPollMode::Pause, 0.05, &mut a);
+            assert!(!a.pause && !a.restart, "has_sibling_long must defer ShortHold until release in Pause");
+        }
+        let mut a_rel = PadActions::default();
+        eval_sh.update_with_latched_presses_mode(&shared_binds, &mk_dev(&[]), &[], JoyPollMode::Pause, 0.05, &mut a_rel);
+        assert!(a_rel.pause && !a_rel.restart, "releasing at 850 ms in Pause must fire deferred ShortHold");
 
-        // 3. `InputManager::poll_joy_to_key` resets `joy_eval` when unfocused and preserves slot
-        //    state when focused.
+        // 3. `InputManager::poll_joy_to_key` preserves `joy_eval` slots when focused and
+        //    directly resets them when `window_focused == false` (bypassing `set_window_focused`
+        //    so `poll_joy_to_key`'s own unfocused guard is discriminated).
         mgr.sim_rig.joy_to_key = bindings;
         mgr.joy_eval = eval;
         assert!(!mgr.joy_eval.slots.is_empty());
-        mgr.set_window_focused(true);
+        mgr.window_focused = true;
         let _ = mgr.poll_joy_to_key(JoyPollMode::Pause, 0.016);
         assert!(
             !mgr.joy_eval.slots.is_empty(),
             "focused poll_joy_to_key must preserve joy_eval slots across frames"
         );
-        mgr.set_window_focused(false);
+        mgr.window_focused = false;
+        assert!(!mgr.joy_eval.slots.is_empty(), "precondition: slots still populated prior to unfocused poll");
         let _ = mgr.poll_joy_to_key(JoyPollMode::Pause, 0.016);
         assert!(
             mgr.joy_eval.slots.is_empty(),
-            "unfocused poll_joy_to_key must drain and reset joy_eval"
+            "unfocused poll_joy_to_key must drain and reset joy_eval directly"
         );
     }
 }

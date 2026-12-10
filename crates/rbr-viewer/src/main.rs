@@ -5453,8 +5453,11 @@ fn sync_renderer_to_replay_pose_with_cam(
     let replay_exterior = !cam_view.interior_shell;
     renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
     // `A6-R2-2`: match live driving (`15890-15953`) so Bonnet (incl. DLS `-16` `CutToOnboardMode4`)
-    // and Bumper replay cameras activate camera-lens rain/dirt mode & windscreen visibility.
-    let lens_active = matches!(eff_cam_mode, DriveCameraMode::Bonnet | DriveCameraMode::Bumper);
+    // and Bumper replay cameras activate camera-lens rain/dirt mode & windscreen visibility, while
+    // Replay Director and custom cameras keep lens overlay suppressed.
+    let lens_active = !rrig.director_active
+        && active_custom_camera.is_none()
+        && matches!(eff_cam_mode, DriveCameraMode::Bonnet | DriveCameraMode::Bumper);
     let speed_mps = car_vel_render.length();
     let wet_scale = rrig
         .weather_preset
@@ -34725,11 +34728,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         let (snap_prof, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, Some(&app_opt.menu));
         assert_eq!(snap_prof.driver_name, "MULLIGATAWNY");
 
-        // A6-R2-1 & A6-R2-2: Headless replay with DLS `-16` (`CutToOnboardMode4` -> `Bonnet`,
-        // authored `near_clip = 1.0`) and heavy rain must:
-        // (1) preserve `<car>.ini` / default Bonnet near plane (`< 0.5 m`, NOT overwritten to `1.0 m`), and
-        // (2) activate camera-lens rain droplets (`windscreen_drop_count() > 0`) via
-        //     `sync_renderer_to_replay_pose_with_cam` (`set_windscreen_camera_lens` + `lens_active`).
+        // A6-R2-2: Use dry wet-road weather (`Clear`, `wetness = 1.0`, `precip_intensity = 0.0`)
+        // so `WindscreenRenderer::step` ONLY spawns droplets when `set_windscreen_camera_lens(true, rate > 0.01)`
+        // is active, AND compare rendered RGBA pixels between visible Bonnet cut vs suppressed
+        // Director / custom camera modes (proving both `camera_lens_mode` and `visible` discriminate!).
         let mut rrig_lens = rrig;
         rrig_lens.cam_mode = crate::DriveCameraMode::TracksideTv;
         rrig_lens.last_tv_frame = Some(TvCameraFrame {
@@ -34737,9 +34739,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             ..mk_tv(DlsTvCameraMode::CutToOnboardMode4)
         });
         rrig_lens.weather_preset = super::TrackWeatherPreset::default_for(
-            super::WeatherPresetKind::HeavyRain,
+            super::WeatherPresetKind::Clear,
             1.0,
         );
+        rrig_lens.weather_preset.precipitation_intensity = 0.0;
         let mut eye = glam::Vec3::ZERO;
         let mut target = glam::Vec3::Z;
         let tv_backseat_cut = TvCameraFrame {
@@ -34783,53 +34786,112 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             track_cam.near_plane
         );
         let empty_scene = rbr_render::SceneData::new();
-        if let Ok(mut headless_r) = rbr_render::Renderer::new_headless(&empty_scene) {
-            // A6-O2-2: `apply_headless_render_quality` & `sync_retail_options_to_runtime` resolve
-            // extended draw-distance map ID from `replay_rig.stage_name` (overriding stale `cli.stage`).
-            let ini_def = rbr_formats::ini::RbrIniSettings::default();
-            super::apply_headless_render_quality(&mut headless_r, &ini_def, "Maps/track-88_M");
-            assert!(
-                headless_r.render_quality_config().extended_draw_distance_map,
-                "A6-O2-2: apply_headless_render_quality must enable extended_draw_distance_map for map 88"
+        let mut headless_r = rbr_render::Renderer::new_headless(&empty_scene)
+            .expect("A6-O2-2 / A6-R2-2: headless renderer must initialize");
+        // A6-O2-2: `apply_headless_render_quality` & `sync_retail_options_to_runtime` resolve
+        // extended draw-distance map ID from `replay_rig.stage_spec` (overriding stale `cli.stage`).
+        let ini_def = rbr_formats::ini::RbrIniSettings::default();
+        super::apply_headless_render_quality(&mut headless_r, &ini_def, "Maps/track-88_M");
+        assert!(
+            headless_r.render_quality_config().extended_draw_distance_map,
+            "A6-O2-2: apply_headless_render_quality must enable extended_draw_distance_map for map 88"
+        );
+        super::apply_headless_render_quality(&mut headless_r, &ini_def, "Maps/track-41_M");
+        assert!(
+            !headless_r.render_quality_config().extended_draw_distance_map,
+            "A6-O2-2: apply_headless_render_quality must disable extended_draw_distance_map for map 41"
+        );
+        // 1) Replay Director on Bonnet/Bumper must keep camera-lens dirt suppressed (`0` drops).
+        rrig_lens.cam_mode = crate::DriveCameraMode::Bonnet;
+        rrig_lens.director_active = true;
+        for _ in 0..8 {
+            super::sync_renderer_to_replay_pose_localized(
+                &mut headless_r,
+                &rrig_lens,
+                &pose,
+                glam::Vec3::new(0.0, 0.0, 20.0),
+                0.25,
+                None,
             );
-            super::apply_headless_render_quality(&mut headless_r, &ini_def, "Maps/track-41_M");
-            assert!(
-                !headless_r.render_quality_config().extended_draw_distance_map,
-                "A6-O2-2: apply_headless_render_quality must disable extended_draw_distance_map for map 41"
-            );
-            for _ in 0..8 {
-                super::sync_renderer_to_replay_pose_localized(
-                    &mut headless_r,
-                    &rrig_lens,
-                    &pose,
-                    glam::Vec3::new(0.0, 0.0, 20.0),
-                    0.25,
-                    None,
-                );
-            }
-            assert!(
-                headless_r.windscreen_drop_count() > 0,
-                "A6-R2-2: replay DLS -16 Bonnet cut in rain must spawn camera-lens droplets (got 0)"
-            );
-            app_opt.renderer = Some(headless_r);
-            app_opt.cli.stage = Some("Maps/track-41_M".into());
-            rrig_lens.stage_name = "track-88_M".into();
-            rrig_lens.player.recording.header.stage_spec = "Maps/track-88_M".into();
-            app_opt.rig = None;
-            app_opt.replay_rig = Some(rrig_lens);
-            app_opt.sync_retail_options_to_runtime();
-            assert!(
-                app_opt
-                    .renderer
-                    .as_ref()
-                    .unwrap()
-                    .render_quality_config()
-                    .extended_draw_distance_map,
-                "A6-O2-2: sync_retail_options_to_runtime must prefer replay_rig stage_spec (Maps/track-88_M) over stale cli.stage (Maps/track-41_M)"
-            );
-        } else {
-            app_opt.replay_rig = Some(rrig_lens);
         }
+        assert_eq!(
+            headless_r.windscreen_drop_count(),
+            0,
+            "A6-R2-2: Replay Director on Bonnet must NOT activate camera-lens dirt"
+        );
+        // 2) Active custom camera on Bonnet must ALSO keep camera-lens dirt suppressed (`0` drops).
+        rrig_lens.director_active = false;
+        for _ in 0..8 {
+            super::sync_renderer_to_replay_pose_with_cam(
+                &mut headless_r,
+                &rrig_lens,
+                &pose,
+                glam::Vec3::new(0.0, 0.0, 20.0),
+                0.25,
+                None,
+                None,
+                Some("CustomExt"),
+            );
+        }
+        assert_eq!(
+            headless_r.windscreen_drop_count(),
+            0,
+            "A6-R2-2: custom camera on Bonnet must NOT activate camera-lens dirt"
+        );
+        // 3) DLS `-16` (`CutToOnboardMode4` -> `Bonnet`) in dry wet-road weather activates
+        //    `set_windscreen_camera_lens(true, rate > 0.01)` and renders visible lens dirt!
+        rrig_lens.cam_mode = crate::DriveCameraMode::TracksideTv;
+        for _ in 0..8 {
+            super::sync_renderer_to_replay_pose_localized(
+                &mut headless_r,
+                &rrig_lens,
+                &pose,
+                glam::Vec3::new(0.0, 0.0, 20.0),
+                0.25,
+                None,
+            );
+        }
+        assert!(
+            headless_r.windscreen_drop_count() > 0,
+            "A6-R2-2: dry wet-road DLS -16 Bonnet cut must spawn camera-lens dirt droplets (got 0)"
+        );
+        let rgba_visible = headless_r
+            .render_to_rgba8(128, 72, &cut_cam)
+            .expect("render Bonnet lens dirt visible");
+        // Switching to Director hides the lens overlay (`visible = false`), changing rendered pixels!
+        rrig_lens.director_active = true;
+        super::sync_renderer_to_replay_pose_localized(
+            &mut headless_r,
+            &rrig_lens,
+            &pose,
+            glam::Vec3::new(0.0, 0.0, 20.0),
+            0.0,
+            None,
+        );
+        let rgba_hidden = headless_r
+            .render_to_rgba8(128, 72, &cut_cam)
+            .expect("render Director lens hidden");
+        assert_ne!(
+            rgba_visible, rgba_hidden,
+            "A6-R2-2: Bonnet lens overlay (`visible=true`) must visibly differ from Director (`visible=false`)"
+        );
+        rrig_lens.director_active = false;
+        app_opt.renderer = Some(headless_r);
+        app_opt.cli.stage = Some("Maps/track-41_M".into());
+        rrig_lens.stage_name = "track-88_M".into();
+        rrig_lens.player.recording.header.stage_spec = "Maps/track-88_M".into();
+        app_opt.rig = None;
+        app_opt.replay_rig = Some(rrig_lens);
+        app_opt.sync_retail_options_to_runtime();
+        assert!(
+            app_opt
+                .renderer
+                .as_ref()
+                .unwrap()
+                .render_quality_config()
+                .extended_draw_distance_map,
+            "A6-O2-2: sync_retail_options_to_runtime must prefer replay_rig stage_spec (Maps/track-88_M) over stale cli.stage (Maps/track-41_M)"
+        );
 
         // A6-O2-5: `ApplyLiveControls` updates `self.replay_rig.pacenotes` even when `self.rig` is `None`.
         let pn_cat = rbr_formats::pacenote::PaceNoteCatalog::load_from_game_root(

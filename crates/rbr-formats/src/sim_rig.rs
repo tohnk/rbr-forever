@@ -1428,15 +1428,18 @@ impl SimRigConfig {
     }
 
     /// Sets or clears the primary joy-to-key binding for `action`, clearing conflicting Instant
-    /// bindings on the exact same `(device, button, trigger, context)`.
+    /// bindings on the same `(device, button)` whose context overlaps `action.default_context()`
+    /// (`All` overlaps both `Driving` and `Menu`; only disjoint `Driving` vs `Menu` coexist).
     pub fn set_joy_binding(&mut self, action: JoyAction, binding: Option<ButtonBinding>) {
         self.joy_to_key.retain(|b| b.action != action);
         if let Some(btn) = binding {
             let ctx = action.default_context();
             self.joy_to_key.retain(|b| {
+                let contexts_overlap =
+                    b.context == JoyContext::All || ctx == JoyContext::All || b.context == ctx;
                 !(b.button.same_target(&btn)
                     && b.trigger == JoyTriggerType::Instant
-                    && b.context == ctx)
+                    && contexts_overlap)
             });
             self.joy_to_key.push(JoyToKeyBinding {
                 action,
@@ -1928,6 +1931,47 @@ seq_debounce_ms = 99999
             assert_eq!(act.default_context(), JoyContext::All, "{act:?} default_context");
         }
         assert_eq!(JoyAction::Wipers.default_context(), JoyContext::Driving);
+
+        // Batch (2, 2) A1 fix: `set_joy_binding` must clear overlapping `Driving` <-> `All`
+        // Instant conflicts in both directions while keeping disjoint `Driving` vs `Menu` intact.
+        let btn = ButtonBinding {
+            device: Some(HidDeviceKey::new("WheelBox", None, 0)),
+            button: HidButtonId::RawCode(9),
+        };
+        let mut cfg_j = SimRigConfig::default();
+        cfg_j.set_joy_binding(JoyAction::Wipers, Some(btn.clone()));
+        assert!(cfg_j.joy_binding(JoyAction::Wipers).is_some());
+        cfg_j.set_joy_binding(JoyAction::CycleCamera, Some(btn.clone()));
+        assert!(
+            cfg_j.joy_binding(JoyAction::Wipers).is_none()
+                && cfg_j.joy_binding(JoyAction::CycleCamera).is_some(),
+            "All action CycleCamera must clear overlapping Driving action Wipers on the same button"
+        );
+        cfg_j.set_joy_binding(JoyAction::Wipers, Some(btn.clone()));
+        assert!(
+            cfg_j.joy_binding(JoyAction::CycleCamera).is_none()
+                && cfg_j.joy_binding(JoyAction::Wipers).is_some(),
+            "Driving action Wipers must clear overlapping All action CycleCamera on the same button"
+        );
+        // Disjoint Menu-only binding coexists with Driving Wipers, but is cleared by All Pause.
+        cfg_j.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Headlights,
+            button: btn.clone(),
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Menu,
+        });
+        cfg_j.set_joy_binding(JoyAction::Wipers, Some(btn.clone()));
+        assert!(
+            cfg_j.joy_binding(JoyAction::Headlights).is_some(),
+            "Driving binding must preserve disjoint Menu-only binding on same button"
+        );
+        cfg_j.set_joy_binding(JoyAction::Pause, Some(btn));
+        assert!(
+            cfg_j.joy_binding(JoyAction::Headlights).is_none()
+                && cfg_j.joy_binding(JoyAction::Wipers).is_none()
+                && cfg_j.joy_binding(JoyAction::Pause).is_some(),
+            "All binding Pause must clear both Driving and Menu bindings on the same button"
+        );
     }
 
     #[test]
