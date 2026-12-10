@@ -1092,10 +1092,11 @@ impl PaceNoteScheduler {
     }
 
     /// Retail `E12_SeekD` (`RBR!0x00476bf0`) + `E12_DistToNext` (`0x00476b10`, `RG2-1`) +
-    /// `PaceNote.dll!0x10033c49..0x10034210` (`D1-3`, `A4-O1-4`): skip intervening non-distance
-    /// stage markers (`21..=24`) and control notes (`0xfec`, `0xfee`, `0xfef`, `0xff5..=0xff7`,
-    /// `0xffe..=0xfff`) to check for `DISTANCE_CALL (13)`, then measure from that marker to the
-    /// next non-skip (`13`, `21..=24`), non-suppressed target note within `(0.0, 1000.0] m`.
+    /// `PaceNote.dll!0x10033c49..0x10034210` (`D1-3`, `A4-O1-4`, `A4-1`): skip intervening
+    /// non-distance stage markers (`21..=24`) and control notes (`0xfec`, `0xfee`, `0xfef`,
+    /// `0xff5..=0xff7`, `0xffe..=0xfff`) to check for `DISTANCE_CALL (13)`, then scan via
+    /// `PaceNote.dll!0x10033da0(note, dl=1)` (`skip_suppressed = true` at `0x10033c9c`) to
+    /// measure from that marker to the next link-bearing target note within `(0.0, 1000.0] m`.
     fn explicit_distance_call_after(&self, idx: usize) -> Option<(f32, u32)> {
         let mut scan = idx + 1;
         while let Some(n) = self.notes.get(scan) {
@@ -1112,26 +1113,53 @@ impl PaceNoteScheduler {
         if next.note_id != DISTANCE_CALL_NOTE_ID {
             return None;
         }
-        let spoken = self.notes.get(scan + 1..)?.iter().find(|n| {
-            !matches!(n.note_id, 13 | 21..=24)
-                && n.note_id != EMPTY_CALL_NOTE_ID
-                && !self.note_is_link_suppressed(n.note_id)
-                && self.catalog.format_callout(n.note_id, n.flags).is_some()
-        })?;
+        let spoken = self.find_link_target_after(scan + 1, true)?;
         let gap = spoken.distance_m - next.distance_m;
         (gap.is_finite() && gap > 0.0 && gap <= 1000.0).then_some((gap, spoken.note_id))
     }
 
+    /// Retail `PaceNote.dll!0x10034c86 -> 0x10033da0(note, dl=0)` (`skip_suppressed = false`):
+    /// scan for the immediate following link target note within `(0.0, 1000.0] m`.
     fn gap_to_following(&self, idx: usize) -> Option<(f32, u32)> {
         let cur = self.notes.get(idx)?;
-        let next = self.notes.get(idx + 1..)?.iter().find(|n| {
-            !matches!(n.note_id, 13 | 21..=24)
-                && n.note_id != EMPTY_CALL_NOTE_ID
-                && !self.note_is_link_suppressed(n.note_id)
-                && self.catalog.format_callout(n.note_id, n.flags).is_some()
-        })?;
+        let next = self.find_link_target_after(idx + 1, false)?;
         let gap = next.distance_m - cur.distance_m;
         (gap.is_finite() && gap > 0.0 && gap <= 1000.0).then_some((gap, next.note_id))
+    }
+
+    /// Exact `PaceNote.dll!0x10033da0` (`0x10033f34..0x100340df`, `A4-1`) forward target scan:
+    /// - Skips `0x0fea` (`EMPTY_CALL`), `jt1` skip set `{13, 21..=24}`, `jt2` skip set
+    ///   `{0x0fec, 0x0fee, 0x0fef, 0x0ff2..=0x0ff7, 0x0ffe..=0x0fff}`, and undefined notes.
+    /// - On the first remaining defined note: if its `link=` is empty (`Suppress`), returns
+    ///   `None` immediately when `skip_suppressed == false` (`dl = 0` at `0x10034c86`, implicit
+    ///   short-link scan) or continues scanning when `skip_suppressed == true` (`dl = 1` at
+    ///   `0x10033c9c`, explicit `DISTANCE_CALL (13)`).
+    fn find_link_target_after(&self, start_idx: usize, skip_suppressed: bool) -> Option<&DlsCalloutNote> {
+        for n in self.notes.get(start_idx..)? {
+            if matches!(
+                n.note_id,
+                13 | 21..=24
+                    | EMPTY_CALL_NOTE_ID
+                    | 0x0fec
+                    | 0x0fee
+                    | 0x0fef
+                    | 0x0ff2..=0x0ff7
+                    | 0x0ffe..=0x0fff
+            ) {
+                continue;
+            }
+            if self.catalog.format_callout(n.note_id, n.flags).is_none() {
+                continue;
+            }
+            if self.note_is_link_suppressed(n.note_id) {
+                if skip_suppressed {
+                    continue;
+                }
+                return None;
+            }
+            return Some(n);
+        }
+        None
     }
 }
 
@@ -1795,6 +1823,70 @@ mod tests {
             bareyo_sched.active_note().map(|a| a.note_id),
             Some(0x0fed),
             "A1-R2-1: 0x0fed CAUTION_WATER must still display on the 2D HUD"
+        );
+    }
+
+    #[test]
+    fn parked_a4_1_implicit_link_scan_stops_at_empty_link_note() {
+        // Retail `PaceNote.dll!0x10033da0` (`0x10033f34..0x100340df`):
+        // - Implicit short-link scan (`0x10034c86`, `dl = 0`) terminates returning `None` on the
+        //   first non-skipped defined note whose `link=` is empty (e.g., `0x0ff8` `TIGHTENS`,
+        //   `30` `KEEP LEFT`), instead of skipping across it to a later corner.
+        // - Spoken link IDs `{0x0ff2..=0x0ff4}` are in `jt2`'s skip set (`idx 0`), so implicit
+        //   links DO skip across them.
+        // - Explicit `DISTANCE_CALL (13)` (`0x10033c9c`, `dl = 1`) DOES skip empty-`link=` notes.
+        let cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent_rbr_root"));
+        let mut sched = PaceNoteScheduler::new(
+            vec![
+                // Case 1: `FOUR RIGHT (3)` -> `TIGHTENS (0x0ff8)` -> `FIVE LEFT (9)` (+8 m)
+                DlsCalloutNote { distance_m: 100.0, note_id: 3, flags: 0 },
+                DlsCalloutNote { distance_m: 102.0, note_id: 0x0ff8, flags: 0 },
+                DlsCalloutNote { distance_m: 108.0, note_id: 9, flags: 0 },
+                // Case 2: `FOUR RIGHT (3)` -> `KEEP LEFT (30)` -> `FIVE LEFT (9)` (+8 m)
+                DlsCalloutNote { distance_m: 300.0, note_id: 3, flags: 0 },
+                DlsCalloutNote { distance_m: 303.0, note_id: 30, flags: 0 },
+                DlsCalloutNote { distance_m: 308.0, note_id: 9, flags: 0 },
+                // Case 3: `FOUR RIGHT (3)` -> `INTO (0x0ff3, jt2 skip)` -> `FIVE LEFT (9)` (+8 m)
+                DlsCalloutNote { distance_m: 500.0, note_id: 3, flags: 0 },
+                DlsCalloutNote { distance_m: 500.5, note_id: 0x0ff3, flags: 0 },
+                DlsCalloutNote { distance_m: 508.0, note_id: 9, flags: 0 },
+                // Case 4: `FOUR RIGHT (3)` -> `DISTANCE_CALL (13)` -> `TIGHTENS (0x0ff8)` -> `FIVE LEFT (9)` (+60 m)
+                DlsCalloutNote { distance_m: 700.0, note_id: 3, flags: 0 },
+                DlsCalloutNote { distance_m: 705.0, note_id: 13, flags: 0 },
+                DlsCalloutNote { distance_m: 707.0, note_id: 0x0ff8, flags: 0 },
+                DlsCalloutNote { distance_m: 765.0, note_id: 9, flags: 0 },
+            ],
+            cat,
+        );
+
+        let f1 = sched.update(85.0, 15.0, 0.016);
+        let n1 = f1.iter().find(|e| (e.hud_note.note_distance_m - 100.0).abs() < 0.1).unwrap();
+        assert_eq!(
+            n1.hud_note.next_link, None,
+            "A4-1: intervening 0x0ff8 TIGHTENS (empty link=) must terminate implicit short-link scan"
+        );
+
+        let f2 = sched.update(285.0, 15.0, 0.016);
+        let n2 = f2.iter().find(|e| (e.hud_note.note_distance_m - 300.0).abs() < 0.1).unwrap();
+        assert_eq!(
+            n2.hud_note.next_link, None,
+            "A4-1: intervening KEEP LEFT (30, empty link=) must terminate implicit short-link scan"
+        );
+
+        let f3 = sched.update(485.0, 15.0, 0.016);
+        let n3 = f3.iter().find(|e| (e.hud_note.note_distance_m - 500.0).abs() < 0.1).unwrap();
+        assert_eq!(
+            n3.hud_note.next_link,
+            Some(PaceNoteLink::Into),
+            "A4-1: 0x0ff3 INTO is in jt2 skip set, so implicit short-link scan skips it to FIVE LEFT"
+        );
+
+        let f4 = sched.update(685.0, 15.0, 0.016);
+        let n4 = f4.iter().find(|e| (e.hud_note.note_distance_m - 700.0).abs() < 0.1).unwrap();
+        assert_eq!(
+            n4.hud_note.next_gap_m,
+            Some(70),
+            "A4-1: explicit DISTANCE_CALL (13) uses dl=1 and skips empty-link 0x0ff8 to measure 60 m (stock bucket 70)"
         );
     }
 }

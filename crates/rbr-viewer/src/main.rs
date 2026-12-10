@@ -2727,16 +2727,82 @@ fn log_render_stats(renderer: &Renderer) {
     );
 }
 
-/// Maps retail `.dls` Trackside TV car-cut sentinels (`RBR!0x00489f8c..0x0048a010`, `A6-O2-1`)
-/// to their exact retail camera modes: `-16` (`0xffff_fff0`) -> Mode 4 `Bonnet`,
-/// `-15` (`0xffff_fff1`) -> Mode 6 `Backseat`, `-14` (`0xffff_fff2`) -> Mode 1 `Chase`.
+/// Maps retail `.dls` Trackside TV car-cut sentinels (`RBR!0x00474ee0..0x00474efb`,
+/// `0x00489f8c..0x0048a010`, `A6-O2-1`) to their exact retail 1.02 camera modes:
+/// `-16` (`0xffff_fff0`) and `-15` (`0xffff_fff1`) both collapse to `-16` -> Mode 4 `Bonnet`
+/// (leaving `0x00489fe1` Mode 6 `Backseat` unreachable in retail 1.02; logged in `stage-b-backlog.md`),
+/// and `-14` (`0xffff_fff2`) -> Mode 1 `Chase`.
 #[inline]
 fn dls_tv_cut_override_mode(mode: rbr_formats::dls::DlsTvCameraMode) -> Option<DriveCameraMode> {
     match mode {
-        rbr_formats::dls::DlsTvCameraMode::CutToOnboardMode4 => Some(DriveCameraMode::Bonnet),
-        rbr_formats::dls::DlsTvCameraMode::CutToBackseatMode6 => Some(DriveCameraMode::Backseat),
+        rbr_formats::dls::DlsTvCameraMode::CutToOnboardMode4
+        | rbr_formats::dls::DlsTvCameraMode::CutToBackseatMode6 => Some(DriveCameraMode::Bonnet),
         rbr_formats::dls::DlsTvCameraMode::CutToChaseMode1 => Some(DriveCameraMode::Chase),
         _ => None,
+    }
+}
+
+/// Returns whether the live driving lens-dirt/raindrop overlay (`Bonnet`/`Bumper`) should be
+/// active, suppressed during external cinematics (Rescue Helicopter / Car Flip) and custom presets (`A6-5`).
+#[inline]
+const fn is_live_lens_overlay_active(
+    eff_live_cam_mode: DriveCameraMode,
+    external_cinematic_cam: bool,
+    has_custom_cam: bool,
+) -> bool {
+    !external_cinematic_cam
+        && !has_custom_cam
+        && matches!(
+            eff_live_cam_mode,
+            DriveCameraMode::Bonnet | DriveCameraMode::Bumper
+        )
+}
+
+/// Resolves the onboard car orientation Euler `[roll, pitch, yaw]` feeding `VrHorizonLock`,
+/// honoring effective `.dls` TV car cuts while suppressing external cinematics, Replay Director,
+/// and custom camera presets (`A6-7`).
+fn resolve_vr_horizon_lock_euler(
+    rig: Option<&DrivingRig>,
+    replay_rig: Option<&ReplayRig>,
+    custom_cam_active: bool,
+) -> Option<[f32; 3]> {
+    if custom_cam_active {
+        return None;
+    }
+    if let Some(rig) = rig {
+        let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
+            || (rig.session.outside_assistance_flip_active
+                && rig.session.outside_assistance_flip_mode.is_some());
+        if external_cinematic_cam {
+            return None;
+        }
+        let eff = effective_drive_camera_mode(rig.cam_mode, rig.last_tv_frame, false);
+        if matches!(
+            eff,
+            DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
+        ) {
+            return Some(rbr_render::car_euler_rpy_from_render_body_matrix(
+                rig.sim.state.render_body_matrix(),
+            ));
+        }
+        None
+    } else if let Some(rrig) = replay_rig {
+        if rrig.director_active {
+            return None;
+        }
+        let eff = effective_drive_camera_mode(rrig.cam_mode, rrig.last_tv_frame, false);
+        if matches!(
+            eff,
+            DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
+        ) && let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
+        {
+            return Some(rbr_render::car_euler_rpy_from_render_body_matrix(
+                pose.body_render_mat,
+            ));
+        }
+        None
+    } else {
+        None
     }
 }
 
@@ -3957,7 +4023,7 @@ fn build_hud_state_localized(
     } else {
         HudLampState::Off
     };
-    let battery_v = 12.0 * alt_health;
+    let battery_v = 12.0 * st.damage.battery_health.clamp(0.0, 1.0);
     let battery = if battery_v < 8.0 {
         HudLampState::Critical
     } else if battery_v < 10.0 {
@@ -4071,7 +4137,7 @@ fn build_hud_state_localized(
         handbrake: rig.last_inputs.handbrake,
         steer: rig.last_inputs.steer,
         ffb_output: st.ffb_output,
-        off_track: sess.is_off_track(),
+        off_track: sess.cfh_prompt_active,
         call_for_help_penalty_s: sess.outside_assistance_penalty_s(),
         call_for_help_key_label: cfh_key_label,
         camera_label: rig.cam_mode.label().to_string(),
@@ -4925,18 +4991,47 @@ fn sync_renderer_to_sim_with_cam(
         renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     }
 
-    let mut hud = build_hud_state_localized(
-        rig,
-        pause_menu,
-        stage_results,
-        school_prompt,
-        bindings,
-        menu,
-    );
-    if let Some(custom) = active_custom_camera {
-        hud.camera_label = custom.to_ascii_uppercase();
+    if rig.session.is_rescue_helicopter_active() {
+        // Retail `CHUD::Render` (`RBR!0x00578c36 -> CRescueHelicopter::IsActive() -> 0x579427`,
+        // `A4-3`): suppress all driving HUD widgets while the rescue helicopter cinematic is active.
+        // Full-screen `screen_fade_alpha` renders independently in `hud.rs:2504`; if Pause or Stage
+        // Results is open, keep only the modal overlay with driving chrome stripped.
+        if pause_menu.is_none() && stage_results.is_none() {
+            renderer.set_hud(None);
+        } else {
+            let mut hud = build_hud_state_localized(
+                rig,
+                pause_menu,
+                stage_results,
+                None,
+                bindings,
+                menu,
+            );
+            hud.dash_mode = HudDashMode::Off;
+            hud.hud_config.show_timer = false;
+            hud.hud_config.show_dash = false;
+            hud.hud_config.show_pacenotes = false;
+            hud.off_track = false;
+            hud.mechanical_alert = None;
+            hud.pacenote = None;
+            hud.banner = None;
+            hud.countdown_overlay = None;
+            renderer.set_hud(Some(hud));
+        }
+    } else {
+        let mut hud = build_hud_state_localized(
+            rig,
+            pause_menu,
+            stage_results,
+            school_prompt,
+            bindings,
+            menu,
+        );
+        if let Some(custom) = active_custom_camera {
+            hud.camera_label = custom.to_ascii_uppercase();
+        }
+        renderer.set_hud(Some(hud));
     }
-    renderer.set_hud(Some(hud));
 }
 
 fn resolve_rbrhud_checkpoints(
@@ -7082,11 +7177,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rig.cam_mode = cam_mode;
+            let dt_tv_frame = if cam_mode == DriveCameraMode::TracksideTv {
+                let dist_m = rig.session.projection.distance_m;
+                let tv = rig.tv_cam.evaluate(
+                    dist_m,
+                    rig.sim.state.cog_pos_phys,
+                    rig.sim.state.linear_vel_phys,
+                    1.0,
+                );
+                rig.last_tv_frame = Some(tv);
+                Some(tv)
+            } else {
+                rig.last_tv_frame = None;
+                None
+            };
+            let eff_dt_cam_mode = effective_drive_camera_mode(cam_mode, dt_tv_frame, false);
             let dt_cam_view = resolve_camera_view_state(
-                cam_mode,
+                eff_dt_cam_mode,
                 scene.car_ini.as_ref(),
                 None,
-                cam_mode == DriveCameraMode::TracksideTv,
+                false,
                 menu.cockpit_config.visibility,
             );
             for (wheels_fx, vel_r, dt_fx) in &drive_test_effect_frames {
@@ -7121,14 +7231,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut eye = Vec3::NAN;
             let mut target = Vec3::NAN;
             let aspect = cli.width as f32 / cli.height.max(1) as f32;
-            let cam = if cam_mode == DriveCameraMode::TracksideTv {
-                let dist_m = rig.session.projection.distance_m;
-                let tv = rig.tv_cam.evaluate(
-                    dist_m,
-                    rig.sim.state.cog_pos_phys,
-                    rig.sim.state.linear_vel_phys,
-                    1.0,
-                );
+            let cam = if let Some(tv) = dt_tv_frame {
                 eprintln!(
                     "Drive-test TV camera: cam_id={} zone={}/{} fov={:.1} deg (authored_dls={})",
                     tv.active_cam_id,
@@ -7137,7 +7240,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tv.fov_deg,
                     tv.authored_dls
                 );
-                Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+                build_dls_tv_camera_for_pose(
+                    tv,
+                    rig.sim.state.render_body_matrix(),
+                    phys_to_render(rig.sim.state.cog_pos_phys),
+                    rig.sim.state.render_forward(),
+                    scene.car_ini.as_ref(),
+                    scene.car_ground_offset_y,
+                    aspect,
+                    &mut eye,
+                    &mut target,
+                    10.0,
+                    false,
+                )
             } else {
                 compute_chase_camera(
                     &rig.sim,
@@ -15272,6 +15387,11 @@ impl ViewerApp {
                         rig.spectator_reset_cooldown_s = 2.0;
                         events.push(event);
                     }
+                    rbr_gameplay::SpectatorIncidentOutcome::RetiredImmediately { event } => {
+                        // Retail Rally School (`RBR!0x005662c0`): immediate abort without helicopter.
+                        rig.spectator_reset_cooldown_s = 2.0;
+                        events.push(event);
+                    }
                 }
             }
             let mut school_updated_this_tick = false;
@@ -15733,10 +15853,15 @@ impl ViewerApp {
                 );
                 let (rbrhud_snap, rbrhud_phase) =
                     build_rbrhud_telemetry_live(rig, Some(&self.menu));
+                let rbrhud_pack = if rig.session.is_rescue_helicopter_active() {
+                    RbrHudOverlayPack::Off
+                } else {
+                    self.menu.hud_config.rbrhud_overlay_pack
+                };
                 renderer.set_rbrhud_telemetry(
                     rbrhud_snap,
                     rbrhud_phase,
-                    self.menu.hud_config.rbrhud_overlay_pack,
+                    rbrhud_pack,
                     drive_dt,
                 );
                 birdstrike_hits_this_frame = renderer.drain_birdstrike_impacts().len();
@@ -15936,9 +16061,10 @@ impl ViewerApp {
                     drive_dt,
                     phys_to_render(rig.sim.state.linear_vel_phys),
                 );
-                let lens_active = matches!(
+                let lens_active = is_live_lens_overlay_active(
                     eff_live_cam_mode,
-                    DriveCameraMode::Bonnet | DriveCameraMode::Bumper
+                    external_cinematic_cam,
+                    drive_custom_cam_pre.is_some(),
                 );
                 let lens_dirt_rate = if lens_active {
                     // Retail `0x005f6ef0` (`[ecx+0x2c]`): Slot 11 = `[Effect Camera Dirt]`.
@@ -16736,28 +16862,11 @@ impl ViewerApp {
         // 180° Y-rotation so roll/pitch/yaw match `Camera`'s forward-facing basis, `VR-H1`).
         let dp = &self.menu.display_plugins;
         if dp.vr_output_mode.is_active() && dt_s > 0.0 {
-            let onboard_euler = if let Some(rig) = self.rig.as_ref()
-                && matches!(
-                    rig.cam_mode,
-                    DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
-                )
-            {
-                Some(rbr_render::car_euler_rpy_from_render_body_matrix(
-                    rig.sim.state.render_body_matrix(),
-                ))
-            } else if let Some(rrig) = self.replay_rig.as_ref()
-                && matches!(
-                    rrig.cam_mode,
-                    DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
-                )
-                && let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
-            {
-                Some(rbr_render::car_euler_rpy_from_render_body_matrix(
-                    pose.body_render_mat,
-                ))
-            } else {
-                None
-            };
+            let onboard_euler = resolve_vr_horizon_lock_euler(
+                self.rig.as_ref(),
+                self.replay_rig.as_ref(),
+                self.active_custom_camera.is_some(),
+            );
             if let Some(car_rpy) = onboard_euler {
                 let _ = self.vr_horizon_lock.step(
                     car_rpy,
@@ -16875,8 +16984,12 @@ impl ViewerApp {
                     16.7
                 },
             });
+            let rescue_heli_active = self
+                .rig
+                .as_ref()
+                .is_some_and(|r| r.session.is_rescue_helicopter_active());
             renderer.set_gauger_state(rbr_render::GaugerOverlayState {
-                enabled: dp.gauger_enabled,
+                enabled: dp.gauger_enabled && !rescue_heli_active,
                 test_mode: dp.gauger_test_mode,
                 preset_name: dp.gauger_preset_name.clone(),
                 config: dp.gauger_config.clone(),
@@ -34484,14 +34597,16 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         use rbr_gameplay::TvCameraFrame;
         use std::collections::HashMap;
 
-        // 1. A6-O2-1: DLS TV `-16` -> Bonnet (Mode 4), `-15` -> Backseat (Mode 6, interior shell + audio).
+        // 1. A6-O2-1 & retail `RBR!0x00474ee0..0x00474efb`: DLS TV `-16` and `-15` BOTH collapse
+        //    to Mode 4 `Bonnet` in retail 1.02 (`-15` -> Mode 6 `0x00489fe1` is unreachable; logged
+        //    in `stage-b-backlog.md`), and `-14` -> Mode 1 `Chase`.
         assert_eq!(
             crate::dls_tv_cut_override_mode(DlsTvCameraMode::CutToOnboardMode4),
             Some(crate::DriveCameraMode::Bonnet)
         );
         assert_eq!(
             crate::dls_tv_cut_override_mode(DlsTvCameraMode::CutToBackseatMode6),
-            Some(crate::DriveCameraMode::Backseat)
+            Some(crate::DriveCameraMode::Bonnet)
         );
         assert_eq!(
             crate::dls_tv_cut_override_mode(DlsTvCameraMode::CutToChaseMode1),
@@ -34513,15 +34628,15 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             track_player_car: true,
             mode,
         };
-        let eff_backseat = crate::effective_drive_camera_mode(
+        let eff_sentinel_m15 = crate::effective_drive_camera_mode(
             crate::DriveCameraMode::TracksideTv,
             Some(mk_tv(DlsTvCameraMode::CutToBackseatMode6)),
             false,
         );
-        assert_eq!(eff_backseat, crate::DriveCameraMode::Backseat);
+        assert_eq!(eff_sentinel_m15, crate::DriveCameraMode::Bonnet);
         let vis = rbr_render::CockpitVisibilityOverrides::default();
-        let backseat_view = crate::resolve_camera_view_state(eff_backseat, None, None, false, vis);
-        assert!(backseat_view.interior_shell && backseat_view.audio_interior && backseat_view.show_windscreen);
+        let m15_view = crate::resolve_camera_view_state(eff_sentinel_m15, None, None, false, vis);
+        assert!(!m15_view.interior_shell && !m15_view.show_windscreen && m15_view.audio_interior);
         let eff_bonnet = crate::effective_drive_camera_mode(
             crate::DriveCameraMode::TracksideTv,
             Some(mk_tv(DlsTvCameraMode::CutToOnboardMode4)),
@@ -34908,6 +35023,201 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             (updated_rrig.pacenotes.as_ref().unwrap().callout_lead_s() - 5.5).abs() < 1e-4,
             "A6-O2-5: ApplyLiveControls must propagate pacenote_lead_s=5.5 to replay_rig when rig is None"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn parked_a4_3_and_a6_5_6_7_9_hud_lens_vr_battery_invariants() {
+        use rbr_formats::dls::DlsTvCameraMode;
+        use rbr_gameplay::TvCameraFrame;
+        use rbr_render::{HudLampState, Renderer, RendererConfig, SceneData};
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_parked_a4_a6_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let mut cli = test_cli_args(root);
+        cli.saves_dir = tmp_saves.clone();
+        cli.stage = Some("Maps/track-41_O".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = true;
+        let (_scene, rig_opt) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
+        let mut rig = rig_opt.expect("drive rig");
+        rig.cam_mode = super::DriveCameraMode::TracksideTv;
+        rig.session.race_time_s = 12.0;
+
+        // 1. A6-9: Battery warning lamp reads `damage.battery_health` (0x3aa4), independent of
+        //    `engine_health` (alternator).
+        rig.sim.state.damage.engine_health = 1.0;
+        rig.sim.state.damage.battery_health = 0.5; // 6.0 V -> Critical (< 8.0 V)
+        let hud_bat = super::build_hud_state_localized(
+            &rig,
+            None,
+            None,
+            None,
+            &super::ControlBindings::default(),
+            None,
+        );
+        assert_eq!(hud_bat.warnings.alternator, HudLampState::Off);
+        assert_eq!(
+            hud_bat.warnings.battery,
+            HudLampState::Critical,
+            "A6-9: battery_health=0.5 (6 V) must trip Critical battery lamp even when engine_health=1.0"
+        );
+        rig.sim.state.damage.battery_health = 0.75; // 9.0 V -> Warn (8..10 V)
+        let hud_bat_warn = super::build_hud_state_localized(
+            &rig,
+            None,
+            None,
+            None,
+            &super::ControlBindings::default(),
+            None,
+        );
+        assert_eq!(hud_bat_warn.warnings.battery, HudLampState::Warn);
+
+        // 2. A6-6: `HudState.off_track` follows `session.cfh_prompt_active`, not raw `is_off_track()`.
+        rig.session.projection.lateral_offset_m = 25.0; // raw is_off_track() == true
+        assert!(rig.session.is_off_track());
+        rig.session.cfh_prompt_active = false;
+        let hud_cfh_off = super::build_hud_state_localized(
+            &rig,
+            None,
+            None,
+            None,
+            &super::ControlBindings::default(),
+            None,
+        );
+        assert!(
+            !hud_cfh_off.off_track,
+            "A6-6: HudState.off_track must stay false when cfh_prompt_active is false"
+        );
+        rig.session.cfh_prompt_active = true;
+        let hud_cfh_on = super::build_hud_state_localized(
+            &rig,
+            None,
+            None,
+            None,
+            &super::ControlBindings::default(),
+            None,
+        );
+        assert!(
+            hud_cfh_on.off_track,
+            "A6-6: HudState.off_track must turn true when cfh_prompt_active is true"
+        );
+
+        // 3. A6-5: Live `is_live_lens_overlay_active` suppresses Bonnet/Bumper lens dirt during
+        //    external cinematics or custom camera presets.
+        assert!(super::is_live_lens_overlay_active(
+            super::DriveCameraMode::Bonnet,
+            false,
+            false
+        ));
+        assert!(!super::is_live_lens_overlay_active(
+            super::DriveCameraMode::Bonnet,
+            true,
+            false
+        ));
+        assert!(!super::is_live_lens_overlay_active(
+            super::DriveCameraMode::Bumper,
+            false,
+            true
+        ));
+
+        // 4. A6-7: `resolve_vr_horizon_lock_euler` honors DLS TV Mode 4 Bonnet cuts and suppresses
+        //    custom presets and Rescue Helicopter external cinematics.
+        let tv_bonnet_cut = TvCameraFrame {
+            eye_render: glam::Vec3::ZERO,
+            target_render: glam::Vec3::Z,
+            up_render: glam::Vec3::Y,
+            eye_phys: glam::Vec3::ZERO,
+            fov_deg: 55.0,
+            near_clip: 0.2,
+            active_cam_id: 0,
+            zone_index: 0,
+            total_zones: 1,
+            authored_dls: true,
+            is_helicopter: false,
+            knocked_down: false,
+            track_player_car: true,
+            mode: DlsTvCameraMode::CutToOnboardMode4,
+        };
+        rig.last_tv_frame = Some(tv_bonnet_cut);
+        assert!(
+            super::resolve_vr_horizon_lock_euler(Some(&rig), None, false).is_some(),
+            "A6-7: TracksideTv cutting to Mode 4 Bonnet must enable VR horizon lock"
+        );
+        assert!(
+            super::resolve_vr_horizon_lock_euler(Some(&rig), None, true).is_none(),
+            "A6-7: active custom camera must suppress VR horizon lock"
+        );
+
+        // 5. A4-3 (`RBR!0x00578c36`): Rescue Helicopter hides driving HUD via `renderer.set_hud(None)`
+        //    while `screen_fade_alpha` remains active, and suppresses VR horizon lock.
+        let mut r_hud = Renderer::new_headless_with_config(
+            &SceneData::new(),
+            RendererConfig::default(),
+        )
+        .expect("headless renderer");
+        super::sync_renderer_to_sim_with_cam(
+            &mut r_hud,
+            &rig,
+            None,
+            None,
+            None,
+            &super::ControlBindings::default(),
+            None,
+            None,
+            None,
+        );
+        let cam = rbr_render::Camera::look_at(
+            glam::Vec3::new(0.0, 2.0, -5.0),
+            glam::Vec3::ZERO,
+            60.0,
+        );
+        let rgba_normal = r_hud
+            .render_to_rgba8(160, 90, &cam)
+            .expect("render normal HUD");
+
+        assert!(rig.session.arm_rescue_helicopter_retire());
+        assert!(
+            super::resolve_vr_horizon_lock_euler(Some(&rig), None, false).is_none(),
+            "A6-7: Rescue Helicopter external cinematic must suppress VR horizon lock"
+        );
+        r_hud.set_screen_fade_alpha(0.0);
+        super::sync_renderer_to_sim_with_cam(
+            &mut r_hud,
+            &rig,
+            None,
+            None,
+            None,
+            &super::ControlBindings::default(),
+            None,
+            None,
+            None,
+        );
+        let rgba_heli_no_hud = r_hud
+            .render_to_rgba8(160, 90, &cam)
+            .expect("render rescue heli hidden HUD");
+        assert_ne!(
+            rgba_normal, rgba_heli_no_hud,
+            "A4-3: activating Rescue Helicopter must hide the driving HUD (`RBR!0x00578c36`)"
+        );
+        // Confirm screen fade still renders solid black even with HUD hidden (`None`).
+        r_hud.set_screen_fade_alpha(1.0);
+        let rgba_heli_fade = r_hud
+            .render_to_rgba8(160, 90, &cam)
+            .expect("render rescue heli black fade");
+        assert!(
+            rgba_heli_fade
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
+            "A4-3: full-screen Rescue Helicopter black fade must still render while HUD is hidden"
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

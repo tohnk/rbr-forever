@@ -1427,26 +1427,36 @@ impl SimRigConfig {
         self.joy_to_key.iter().find(|b| b.action == action)
     }
 
+    /// Sets a full [`JoyToKeyBinding`] (preserving explicit trigger & context), replacing any
+    /// prior binding for `binding.action` and clearing only same-button, same-trigger conflicts
+    /// whose context overlaps `binding.context` (`All` overlaps both `Driving` and `Menu`;
+    /// disjoint `Driving` vs `Menu` coexist).
+    pub fn set_joy_binding_full(&mut self, binding: JoyToKeyBinding) {
+        self.joy_to_key.retain(|b| {
+            let contexts_overlap = b.context == JoyContext::All
+                || binding.context == JoyContext::All
+                || b.context == binding.context;
+            b.action != binding.action
+                && !(b.button.same_target(&binding.button)
+                    && b.trigger == binding.trigger
+                    && contexts_overlap)
+        });
+        self.joy_to_key.push(binding);
+    }
+
     /// Sets or clears the primary joy-to-key binding for `action`, clearing conflicting Instant
     /// bindings on the same `(device, button)` whose context overlaps `action.default_context()`
     /// (`All` overlaps both `Driving` and `Menu`; only disjoint `Driving` vs `Menu` coexist).
     pub fn set_joy_binding(&mut self, action: JoyAction, binding: Option<ButtonBinding>) {
-        self.joy_to_key.retain(|b| b.action != action);
         if let Some(btn) = binding {
-            let ctx = action.default_context();
-            self.joy_to_key.retain(|b| {
-                let contexts_overlap =
-                    b.context == JoyContext::All || ctx == JoyContext::All || b.context == ctx;
-                !(b.button.same_target(&btn)
-                    && b.trigger == JoyTriggerType::Instant
-                    && contexts_overlap)
-            });
-            self.joy_to_key.push(JoyToKeyBinding {
+            self.set_joy_binding_full(JoyToKeyBinding {
                 action,
                 button: btn,
                 trigger: JoyTriggerType::Instant,
-                context: ctx,
+                context: action.default_context(),
             });
+        } else {
+            self.joy_to_key.retain(|b| b.action != action);
         }
     }
 

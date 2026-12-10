@@ -2223,6 +2223,9 @@ pub struct InputManager {
     /// Live car gearbox index (`0=R, 1=N, 2=1st, ...`) used for duplicate H-shifter suppression
     /// (`NGP.dll!0x1008eb43..0x1008eb48`).
     live_gear_0based: i32,
+    /// Latched HID button/axis activity observed during `drain_events_inner()` (e.g., when
+    /// `poll_joy_to_key()` runs before `poll_any_gamepad_activity()` in the same frame, `A6-8`).
+    pending_gamepad_activity: bool,
 }
 
 impl InputManager {
@@ -2307,6 +2310,7 @@ impl InputManager {
                 seq_down_cooldown_s: 0.0,
                 async_poller: AsyncInputPoller::new(0, false),
                 live_gear_0based: 1,
+                pending_gamepad_activity: false,
             };
         }
         let (ffb_rate_hz, input_rate_hz) = game_root
@@ -2364,6 +2368,7 @@ impl InputManager {
                 seq_down_cooldown_s: 0.0,
                 async_poller: AsyncInputPoller::new(input_rate_hz, true),
                 live_gear_0based: 1,
+                pending_gamepad_activity: false,
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -2415,6 +2420,7 @@ impl InputManager {
                         seq_down_cooldown_s: 0.0,
                         async_poller: AsyncInputPoller::new(input_rate_hz, true),
                         live_gear_0based: 1,
+                        pending_gamepad_activity: false,
                     }
                 }
                 Err(err) => {
@@ -2450,6 +2456,7 @@ impl InputManager {
                         seq_down_cooldown_s: 0.0,
                         async_poller: AsyncInputPoller::new(input_rate_hz, false),
                         live_gear_0based: 1,
+                        pending_gamepad_activity: false,
                     }
                 }
             }
@@ -2987,6 +2994,7 @@ impl InputManager {
     /// Controls calibration monitor so stale presses never fire on resume).
     pub fn drain_events(&mut self) {
         let _ = self.drain_events_inner();
+        self.pending_gamepad_activity = false;
         self.joy_eval.reset();
     }
 
@@ -3025,6 +3033,9 @@ impl InputManager {
             if self.active_pad_name.is_none() {
                 self.pad_steer_state = 0.0;
             }
+        }
+        if delta.activity {
+            self.pending_gamepad_activity = true;
         }
         delta.pressed_buttons
     }
@@ -3098,6 +3109,10 @@ impl InputManager {
                                         // and defer later burst samples to next frame (`AX5-6`).
                                         self.deferred_raw_axes.insert(key, val);
                                     } else {
+                                        let prev = *e.get();
+                                        if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
+                                            self.pending_gamepad_activity = true;
+                                        }
                                         e.insert(val);
                                     }
                                 }
@@ -3107,6 +3122,7 @@ impl InputManager {
                     EventType::ButtonPressed(btn, code) => {
                         let raw_code = code.into_u32();
                         self.raw_buttons.insert((ev.id, raw_code), (true, 1.0));
+                        self.pending_gamepad_activity = true;
                         pressed_ev.push((ev.id, btn, raw_code));
                     }
                     EventType::ButtonReleased(_, code) => {
@@ -3115,8 +3131,13 @@ impl InputManager {
                     }
                     EventType::ButtonChanged(_, val, code) => {
                         let v = if val.is_finite() { val } else { 0.0 };
-                        self.raw_buttons
-                            .insert((ev.id, code.into_u32()), (v > 0.5, v));
+                        let prev = self
+                            .raw_buttons
+                            .insert((ev.id, code.into_u32()), (v > 0.5, v))
+                            .is_some_and(|(p, _)| p);
+                        if !prev && v > 0.5 {
+                            self.pending_gamepad_activity = true;
+                        }
                     }
                     _ => {}
                 }
@@ -3320,6 +3341,7 @@ impl InputManager {
         dt: f32,
     ) -> (CarInputs, PadActions, bool) {
         let mut actions = PadActions::default();
+        self.pending_gamepad_activity = false;
         let mut pad_steer = 0.0f32;
         let mut pad_throttle = 0.0f32;
         let mut pad_brake = 0.0f32;
@@ -4059,7 +4081,7 @@ impl InputManager {
     /// (`RBR!0x005452b0..0x00545483`). Returns `true` when any connected controller presses a
     /// button or deflects an axis significantly (`|v| > 0.45`).
     pub fn poll_any_gamepad_activity(&mut self) -> bool {
-        let mut active = false;
+        let mut active = std::mem::take(&mut self.pending_gamepad_activity);
         #[cfg(target_os = "linux")]
         {
             let delta = self.linux_evdev.poll(false);
@@ -5588,6 +5610,33 @@ mod tests {
         assert!(
             mgr.joy_eval.slots.is_empty(),
             "unfocused poll_joy_to_key must drain and reset joy_eval directly"
+        );
+    }
+
+    #[test]
+    fn parked_a6_8_poll_any_gamepad_activity_consumes_latched_activity() {
+        // A6-8: `poll_joy_to_key()` calls `drain_events_inner()` before `poll_any_gamepad_activity()`
+        // runs in Menu / Attract Replay frames, so HID activity observed during `drain_events_inner()`
+        // must latch in `pending_gamepad_activity` until consumed by `poll_any_gamepad_activity()`,
+        // while `drain_events()` / focus loss clears any stale latch.
+        let mut mgr = InputManager::new(false);
+        assert!(!mgr.poll_any_gamepad_activity());
+
+        mgr.pending_gamepad_activity = true;
+        assert!(
+            mgr.poll_any_gamepad_activity(),
+            "A6-8: poll_any_gamepad_activity must observe latched activity drained earlier in the frame"
+        );
+        assert!(
+            !mgr.poll_any_gamepad_activity(),
+            "A6-8: latched activity must be consumed once so subsequent idle polls return false"
+        );
+
+        mgr.pending_gamepad_activity = true;
+        mgr.set_window_focused(false);
+        assert!(
+            !mgr.poll_any_gamepad_activity(),
+            "A6-8: focus loss / drain_events must discard stale latched gamepad activity"
         );
     }
 }

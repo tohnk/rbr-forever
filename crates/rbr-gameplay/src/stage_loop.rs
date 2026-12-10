@@ -171,6 +171,11 @@ pub enum SpectatorIncidentOutcome {
     RescueHelicopterArmed {
         event: StageEvent,
     },
+    /// Rally School (`[CGameflow] == 7`, `RBR!0x005662c0`): `CGameflow::OnRetireCar` aborts
+    /// immediately before the `case 0..=4` switch without arming the `24.0 s` rescue helicopter.
+    RetiredImmediately {
+        event: StageEvent,
+    },
 }
 
 /// Retail `RBR!0x00579df0` (`CHUD::Tick`) maximum stage time limit before auto-retirement (`0x00746828`).
@@ -1146,6 +1151,14 @@ impl StageSession {
             return None;
         }
         if !self.assistance_rule.allows_spectator_recovery() {
+            if self.is_rally_school {
+                // Retail `CGameflow::OnRetireCar` (`RBR!0x005662c0 cmp [ecx], 7; je 0x566314`)
+                // aborts Rally School immediately BEFORE the `case 0..=4` switch (including
+                // `case 3` spectator incidents), without arming the `24.0 s` rescue helicopter.
+                return self
+                    .retire_now(StageRetireReason::SpectatorIncident)
+                    .map(|event| SpectatorIncidentOutcome::RetiredImmediately { event });
+            }
             if self.arm_rescue_helicopter_retire() {
                 return Some(SpectatorIncidentOutcome::RescueHelicopterArmed {
                     event: StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli),
@@ -1176,7 +1189,11 @@ impl StageSession {
             return None;
         }
         if !self.assistance_rule.allows_spectator_recovery() {
-            self.arm_rescue_helicopter_retire();
+            if self.is_rally_school {
+                let _ = self.retire_now(StageRetireReason::SpectatorIncident);
+            } else {
+                self.arm_rescue_helicopter_retire();
+            }
             return None;
         }
         self.trigger_spectator_recovery_inner()
@@ -1802,9 +1819,16 @@ impl StageSession {
             }
 
             // Wire `.col` bit-15 `respawn_on_contact` off-stage boundary (`RBR!0x004e4570` / `0x00573950`),
-            // suppressed on BTB stages per `rbr_rx.dll!0x1000d8b0`.
+            // suppressed on BTB stages per `rbr_rx.dll!0x1000d8b0`. In Rally School (`RBR!0x005662c0`),
+            // `CGameflow::OnRetireCar` (`case 4`) aborts immediately before the `1.0 s` offstage timer.
             if was_running && !self.is_btb_stage && vehicle.brake_wall_respawn_hit {
-                self.arm_offstage_retire();
+                if self.is_rally_school {
+                    if let Some(ev) = self.retire_now(StageRetireReason::OffStage) {
+                        events.push(ev);
+                    }
+                } else {
+                    self.arm_offstage_retire();
+                }
             }
 
             // Check Finish crossing first, then authentic retail auto-retirement triggers (`RBR!0x00579df0`).
@@ -1914,15 +1938,27 @@ impl StageSession {
                             }
                         } else if self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP && !drivable {
                             // Retail `RBR!0x004e9bc6..0x004e9c5b` + `CHUD::OnCarStandStill` (`0x005735b0`,
-                            // `NGP!0x100f9834..0x100f9897`, `A4-O2-1`): stopped non-drivable car emits
-                            // `CSigCarStandStill(1)` (`[CHUD+0x2d0] = 4.0 s`, `"MSG_DAMAGE_PC"`) and
-                            // suppresses CFH without retiring the stage or emitting `SendHeli`.
+                            // `NGP!0x100f9834..0x100f9897`, `A4-O2-1`, `A4-2`): stopped non-drivable car emits
+                            // `CSigCarStandStill(1)` (`[CHUD+0x2d0] = 4.0 s`) and suppresses CFH without
+                            // retiring the stage or emitting `SendHeli`. `CHUD::Render` (`RBR!0x00575623 ->
+                            // 0x00575770[0] -> 0x0057572d`) displays `SCHOOL_DEAD_PC` (`"Press escape to
+                            // try again."`, `[CHUD+0x128]`) in Rally School (`mode == 7`), and
+                            // `MSG_DAMAGE_PC` (`[CHUD+0xe0]`) in all other modes.
                             self.cfh_prompt_active = false;
-                            self.banner = Some(StageBanner {
-                                title: "CAR DAMAGED".to_string(),
-                                subtitle: "CAR IS TOO DAMAGED TO CONTINUE".to_string(),
-                                kind: BannerKind::Warning,
-                                remaining_s: 4.0,
+                            self.banner = Some(if self.is_rally_school {
+                                StageBanner {
+                                    title: "CAR DAMAGED".to_string(),
+                                    subtitle: "PRESS ESCAPE TO TRY AGAIN.".to_string(),
+                                    kind: BannerKind::Warning,
+                                    remaining_s: 4.0,
+                                }
+                            } else {
+                                StageBanner {
+                                    title: "CAR DAMAGED".to_string(),
+                                    subtitle: "CAR IS TOO DAMAGED TO CONTINUE".to_string(),
+                                    kind: BannerKind::Warning,
+                                    remaining_s: 4.0,
+                                }
                             });
                         } else if self.rollover_timer_s > FEW_WHEELS_CFH_PROMPT_S
                             || self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
@@ -1947,8 +1983,12 @@ impl StageSession {
     }
 
     /// Arms retail `MSG_RETIRE_OFFSTAGE` (`RBR!0x00573950 -> 0x00579e7e`), retiring the stage after
-    /// `1.0 s` if still running.
+    /// `1.0 s` if still running (or immediately in Rally School per `RBR!0x005662c0`).
     pub fn arm_offstage_retire(&mut self) {
+        if self.is_rally_school {
+            let _ = self.retire_now(StageRetireReason::OffStage);
+            return;
+        }
         if matches!(self.phase, StagePhase::Running) && self.offstage_retire_countdown_s.is_none() {
             self.offstage_retire_countdown_s = Some(OFFSTAGE_RETIRE_DELAY_S);
             self.banner = Some(StageBanner {
@@ -3641,5 +3681,113 @@ mod tests {
             sess.resets_count, 1,
             "A4-O1-3: water-stuck recovery must trigger once control_lock_remaining_s <= 0"
         );
+    }
+
+    #[test]
+    fn parked_a4_2_and_a4_4_rally_school_dead_banner_and_immediate_retire() {
+        let samples: Vec<DrivelineSample> = (0..500)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 2.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 2.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let mk_running = |is_school: bool, rule: OutsideAssistanceRule| {
+            let mut s = StageSession::from_parts(
+                "Rally School".to_string(),
+                0,
+                dl.clone(),
+                DlsStageMarkers {
+                    start_m: 0.0,
+                    split1_m: None,
+                    split2_m: None,
+                    finish_m: 900.0,
+                    stop_control_m: None,
+                },
+                PaceNoteScheduler::new(
+                    Vec::new(),
+                    PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+                ),
+                Vec3::ZERO,
+                true,
+            );
+            s.phase = StagePhase::Running;
+            s.race_time_s = 10.0;
+            s.is_rally_school = is_school;
+            s.assistance_rule = rule;
+            s
+        };
+
+        // 1. A4-2 (`RBR!0x00575623 -> 0x00575770[0] -> 0x0057572d`): stopped non-drivable car in
+        //    Rally School shows `SCHOOL_DEAD_PC` ("PRESS ESCAPE TO TRY AGAIN."), whereas non-school
+        //    shows `MSG_DAMAGE_PC` ("CAR IS TOO DAMAGED TO CONTINUE").
+        let dead_car = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -10.0, 0.0),
+            linear_vel_phys: Vec3::ZERO,
+            is_mechanically_drivable: false,
+            ..VehicleState::default()
+        };
+        let mut school_dead = mk_running(true, OutsideAssistanceRule::default());
+        school_dead.stopped_prev_dist_m = 10.0;
+        school_dead.stopped_ticks = STOPPED_RETIRE_TICKS_NGP;
+        school_dead.stopped_sample_accum_s = STOPPED_SAMPLE_INTERVAL_S - 0.01;
+        let _ = school_dead.update(&dead_car, &CarInputs::default(), 0.02);
+        let sb = school_dead.banner.as_ref().expect("Rally School dead banner");
+        assert_eq!(sb.subtitle, "PRESS ESCAPE TO TRY AGAIN.");
+        assert!((sb.remaining_s - 4.0).abs() < 1e-4);
+
+        let mut stage_dead = mk_running(false, OutsideAssistanceRule::default());
+        stage_dead.stopped_prev_dist_m = 10.0;
+        stage_dead.stopped_ticks = STOPPED_RETIRE_TICKS_NGP;
+        stage_dead.stopped_sample_accum_s = STOPPED_SAMPLE_INTERVAL_S - 0.01;
+        let _ = stage_dead.update(&dead_car, &CarInputs::default(), 0.02);
+        let nb = stage_dead.banner.as_ref().expect("Normal stage dead banner");
+        assert_eq!(nb.subtitle, "CAR IS TOO DAMAGED TO CONTINUE");
+
+        // 2. A4-4 (`RBR!0x005662c0`): Rally School spectator incident (`case 3`, assistance closed)
+        //    retires immediately instead of arming the 24.0 s Rescue Helicopter.
+        let mut school_spec = mk_running(true, OutsideAssistanceRule::SeasonTier(3));
+        let out = school_spec.handle_spectator_incident();
+        assert!(
+            matches!(
+                out,
+                Some(SpectatorIncidentOutcome::RetiredImmediately {
+                    event: StageEvent::StageFinished { .. }
+                })
+            ),
+            "A4-4: Rally School spectator retire must abort immediately, got {out:?}"
+        );
+        assert!(!school_spec.is_rescue_helicopter_active());
+        assert!(matches!(
+            school_spec.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::SpectatorIncident)
+        ));
+
+        let mut school_spec_trig = mk_running(true, OutsideAssistanceRule::SeasonTier(3));
+        assert!(school_spec_trig.trigger_spectator_recovery().is_none());
+        assert!(!school_spec_trig.is_rescue_helicopter_active());
+        assert!(matches!(
+            school_spec_trig.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::SpectatorIncident)
+        ));
+
+        // 3. A4-4 (`RBR!0x005662c0`): Rally School `brake_wall_respawn_hit` (`case 4`) aborts
+        //    immediately on the same tick instead of arming the 1.0 s off-stage countdown.
+        let mut school_wall = mk_running(true, OutsideAssistanceRule::default());
+        let wall_car = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -10.0, 0.0),
+            brake_wall_respawn_hit: true,
+            ..VehicleState::default()
+        };
+        let evs = school_wall.update(&wall_car, &CarInputs::default(), 0.016);
+        assert!(
+            evs.iter().any(|e| matches!(e, StageEvent::StageFinished { .. })),
+            "A4-4: Rally School brake_wall_respawn_hit must emit immediate OffStage retirement, got {evs:?}"
+        );
+        assert!(matches!(
+            school_wall.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
+        ));
     }
 }

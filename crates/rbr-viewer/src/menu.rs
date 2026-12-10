@@ -2187,13 +2187,9 @@ impl LauncherMenu {
                                 .map_or((JoyTriggerType::Instant, action.default_context()), |j| {
                                     (j.trigger, j.context)
                                 });
-                            // Replace any prior binding for this action and clear same-button same-trigger conflict.
-                            self.sim_rig_config.joy_to_key.retain(|j| {
-                                j.action != action
-                                    && !(j.button.same_target(&new_btn)
-                                        && j.trigger == existing_trigger)
-                            });
-                            self.sim_rig_config.joy_to_key.push(JoyToKeyBinding {
+                            // Replace any prior binding for this action and clear only overlapping-context
+                            // same-button/same-trigger conflicts (`A6-10`, preserving custom trigger/context).
+                            self.sim_rig_config.set_joy_binding_full(JoyToKeyBinding {
                                 action,
                                 button: new_btn,
                                 trigger: existing_trigger,
@@ -16148,6 +16144,108 @@ telemetryTics = 3
         assert_eq!(seeded.extra_udp_endpoints, vec!["127.0.0.1:6777".to_string()]);
         assert!(seeded.record_tsv, "telemetryRecording=1 must enable TSV recording");
         assert_eq!(seeded.record_rate_hz, 100, "telemetryTics=3 => 300/3 = 100 Hz");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parked_a6_10_hid_capture_preserves_disjoint_context_joy_bindings() {
+        use std::collections::HashMap;
+        use rbr_formats::sim_rig::{
+            ButtonBinding, HidButtonId, HidDeviceKey, JoyAction, JoyContext, JoyToKeyBinding,
+            JoyTriggerType,
+        };
+        use crate::input::{LiveHidDevice, SimRigLiveSnapshot};
+        use super::{HidCaptureSession, HidCaptureTarget};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a6_10_joy_capture_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        let dev_key = HidDeviceKey::new("Test Wheel", None, 0);
+        let btn = HidButtonId::RawCode(12);
+        let shared_btn = ButtonBinding {
+            device: Some(dev_key.clone()),
+            button: btn,
+        };
+
+        // Pre-seed two same-button/same-trigger bindings:
+        // - `Pause` with `JoyContext::Menu` (disjoint from `Driving`) -> MUST be preserved!
+        // - `Wipers` with `JoyContext::Driving` (overlapping with `Driving`) -> MUST be replaced!
+        menu.sim_rig_config.joy_to_key = vec![
+            JoyToKeyBinding {
+                action: JoyAction::Pause,
+                button: shared_btn.clone(),
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Menu,
+            },
+            JoyToKeyBinding {
+                action: JoyAction::Wipers,
+                button: shared_btn,
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving,
+            },
+        ];
+
+        // Arm capture for `Headlights` (default context = `Driving`, trigger = `Instant`).
+        menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::JoyToKey(
+            JoyAction::Headlights,
+        )));
+
+        // Frame 0: button released -> seeds baseline.
+        let mut released_btns = HashMap::new();
+        released_btns.insert(btn, (false, 0.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: HashMap::new(),
+                buttons: released_btns,
+                ff_supported: false,
+            }],
+            axes_raw_cal: [(None, 0.0); 5],
+            active_hshifter_gate: None,
+        });
+
+        // Frame 1: rising edge on `btn` commits `Headlights` via `set_joy_binding`.
+        let mut pressed_btns = HashMap::new();
+        pressed_btns.insert(btn, (true, 1.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key,
+                axes: HashMap::new(),
+                buttons: pressed_btns,
+                ff_supported: false,
+            }],
+            axes_raw_cal: [(None, 0.0); 5],
+            active_hshifter_gate: None,
+        });
+
+        assert!(menu.awaiting_hid_capture.is_none());
+        assert!(
+            menu.sim_rig_config
+                .joy_to_key
+                .iter()
+                .any(|j| j.action == JoyAction::Headlights),
+            "A6-10: captured Headlights binding must be added"
+        );
+        assert!(
+            menu.sim_rig_config
+                .joy_to_key
+                .iter()
+                .any(|j| j.action == JoyAction::Pause && j.context == JoyContext::Menu),
+            "A6-10: disjoint Menu-context binding on same button must be preserved"
+        );
+        assert!(
+            !menu
+                .sim_rig_config
+                .joy_to_key
+                .iter()
+                .any(|j| j.action == JoyAction::Wipers),
+            "A6-10: overlapping Driving-context conflict on same button must be cleared"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
