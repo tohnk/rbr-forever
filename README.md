@@ -12,7 +12,7 @@ A native, cross-platform Rust + `wgpu` reimplementation of offline **RallySimFan
 - **Physics & Damage (`rbr-physics`):** Deterministic 300 Hz rigid-body vehicle dynamics, MacPherson/strut suspension, all 7 NGP 7.5 rev 779 tyre compounds, two-chamber adiabatic turbo/wastegate/BOV & thermostat/coolant ODEs, mechanical/viscous/active differentials, retail 64-zone body damage graph, 1-DOF hinged/detaching body panels, `RBRControls` synchro & dogbox clutch-bite physics, and dynamic tearing `.fnc` fence cloth.
 - **Faithful Direct-LDR Renderer (`rbr-render`):** Hardware MSAA (`1×` / `4×`) `wgpu` renderer for classic `.lbs` and BTB `.x`/`.rbr_rx` stages, retail `SkyDome`/`Clouds`/Hoffman-Preetham scattering, foliage wind sway, ground-conforming under-car drop shadow, sun flares, windscreen droplets/wipers/cracks, progressive car mud/scrape/env-cubemap/hot brake discs/whip antennas, `LocoMotion` 2-bone driver IK, `filter.rbz` post-process filters, `RBRHUD` 3D cockpit gauges & 2D overlays, `RBRCountdown`, `openRBRTriples`, `GaugerPlugin`, and `openRBRVR` (stereo/horizon-lock + zero-C-SDK `VrRuntimeBackend` trait).
 - **Real-Time Audio (`rbr-audio`):** Zero-allocation real-time mixer (pure-Rust PipeWire-Pulse/PulseAudio Unix socket + runtime `dlopen` ALSA fallback on Linux; `cpal` CoreAudio/WASAPI on macOS/Windows), 57-bank FMOD Studio synthesizer with pure-Rust UPOLS FFT convolution reverb, legacy `.eng` engine synth, 10-band car EQ, 7-locale co-driver pacenotes & Rally School voiceovers, wall reflections, and ambient/incident SFX.
-- **Modes, Garage, Replays & Telemetry (`rbr-gameplay`, `rbr-viewer`):** Single Stage, Championship Season (with Service Park `NRepair` & RSF AI Theme Packs), Hotseat (2–4 players), Rally School (17 lessons + `.arp` demos), full 10-page retail + NGP Garage (127 setup slots), Replay Theater (`.rbrrpl`, retail v8 `.rpl`, `.gho`/`.ghc`, `.arp`, clean-room Replay Director), Split-Wings Pacenote Editor, PaceNote per-car Camera Editor, 8-language UI localization, multi-USB HID + Force Feedback (DirectInput8 / Linux `evdev` / macOS IOKit) + TrackIR/OpenTrack head tracking, and live 664-byte NGP UDP, 190-column TSV, and MoTeC i2 Pro `.ld`/`.ldx` telemetry export.
+- **Modes, Garage, Replays & Telemetry (`rbr-gameplay`, `rbr-viewer`):** Single Stage, Championship Season (with Service Park `NRepair` & RSF AI Theme Packs), Hotseat (2–4 players), Rally School (17 lessons + `.arp` demos), full 10-page retail + NGP Garage (127 setup slots), retail `Textures/splash.dat` loading screens, rotating 3D `CPC_MenuMap3D` stock stage previews (`Misc/maps.rmb`), `Misc/credz_E.txt` Credits, Replay Theater (`.rbrrpl`, retail v8 `.rpl`, `.gho`/`.ghc`, `.arp`, clean-room Replay Director), Split-Wings Pacenote Editor, PaceNote per-car Camera Editor, 8-language UI localization, multi-USB HID + Force Feedback (DirectInput8 / Linux `evdev` / macOS IOKit) + TrackIR/OpenTrack head tracking, and live 664-byte NGP UDP, 190-column TSV, and MoTeC i2 Pro `.ld`/`.ldx` telemetry export.
 
 ---
 
@@ -122,8 +122,8 @@ All driving controls, wheel/pedal/H-shifter USB HID axes, and Joy-to-Key binding
 ```text
 crates/
 ├── rbr-formats/   # Parsers & codecs (.rbz, .lbs, .col, .trk, .dls, .sgc, .sgs, .sga, .fnc,
-│                  #   .x, .mat, .lsp, .ini, .dat, .eng, .bank, .rpl/.gho/.arp, .rbr, RBRHUD,
-│                  #   openRBRTriples, GaugerPlugin, openRBRVR, Lua 4.0 VM)
+│                  #   .x, .mat, .lsp, .ini, .dat/splash.dat, .rmb/.m2b, credz_E.txt, .eng, .bank,
+│                  #   .rpl/.gho/.arp, .rbr, RBRHUD, openRBRTriples, GaugerPlugin, openRBRVR, Lua 4.0 VM)
 ├── rbr-physics/   # 300 Hz vehicle dynamics, NGP 7.5 tyres, adiabatic turbo/thermostat ODEs,
 │                  #   diffs, 64-zone damage graph, hinged panels, collision & TOI rollback
 ├── rbr-gameplay/  # Stage loop, driveline, pacenotes, Rally Championship, Service Park,

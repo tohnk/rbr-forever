@@ -164,6 +164,7 @@ fn build_preview_from_shipped(
         max_elev_m: max_e,
         total_climb_m: climb,
         total_descent_m: desc,
+        map_3d: None,
     })
 }
 
@@ -439,5 +440,154 @@ fn p6_stage_minimap_single_stage_and_panel_gpu_render_png() {
     assert!(
         elev_diff_px > 500,
         "mountain climb (track-61_O) and flat stage (track-69_O) must render visibly distinct elevation profiles (diff={elev_diff_px})"
+    );
+}
+
+#[test]
+fn tier2a_menumap3d_rotating_ribbon_renders_distinct_angles_with_zero_leakage() {
+    let root = game_root_dir();
+    if !root.join("misc.rbz").is_file() {
+        return;
+    }
+    let bank = rbr_formats::menumap::MenuMapBank::load_from_game_root(&root)
+        .expect("load Misc/maps.rmb");
+    let (entry, is_rev) = bank.lookup_stage(41).expect("track 41 in maps.rmb");
+    assert!(!is_rev);
+    let swap_yz = |p: [f32; 3]| [p[0], p[2], p[1]];
+    let m3d = rbr_render::MenuMap3DPreview {
+        ribbon_verts: entry.vertices.iter().map(|v| swap_yz(v.pos)).collect(),
+        ribbon_v: entry.vertices.iter().map(|v| v.uv[1]).collect(),
+        start_pos: entry
+            .markers
+            .iter()
+            .find(|m| m.marker_type == rbr_formats::menumap::MENUMAP_MARKER_START)
+            .map(|m| swap_yz(m.pos)),
+        finish_pos: entry
+            .markers
+            .iter()
+            .find(|m| m.marker_type == rbr_formats::menumap::MENUMAP_MARKER_FINISH)
+            .map(|m| swap_yz(m.pos)),
+        split_positions: entry
+            .markers
+            .iter()
+            .filter(|m| m.marker_type == rbr_formats::menumap::MENUMAP_MARKER_SPLIT)
+            .map(|m| swap_yz(m.pos))
+            .collect(),
+        is_reversed: false,
+    };
+
+    let (w, h) = (1280u32, 720u32);
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::from_preset(rbr_render::CameraPreset::Chase, scene.start_pose);
+
+    let base_menu = MenuOverlayState {
+        active_tab: MenuTab::SingleStage,
+        stages: vec![MenuStageItem {
+            name: "HARWOOD FOREST".to_string(),
+            surface: "GRAVEL".to_string(),
+            length_text: "6.0 KM".to_string(),
+            is_btb: false,
+            pb_text: None,
+        }],
+        cars: vec![MenuCarItem {
+            name: "SUBARU IMPREZA 03".to_string(),
+            tag: "NGP7".to_string(),
+        }],
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: false,
+        has_pb_replay: false,
+        status_message: None,
+        hovered_tab: None,
+        hovered_row: None,
+        panel: None,
+        stage_minimap: None,
+        has_3d_backdrop: false,
+    };
+
+    let mut preview = StageMinimapPreview {
+        title: "HARWOOD FOREST".to_string(),
+        surface: "GRAVEL".to_string(),
+        points_2d: vec![[-0.4, 0.2], [0.4, -0.2]],
+        extent_norm: [1.0, 0.5],
+        segment_severity: vec![1],
+        split1_vertex: None,
+        split2_vertex: None,
+        split1_frac: Some(0.35),
+        split2_frac: Some(0.70),
+        elevation_m: vec![100.0; 64],
+        length_km: 6.0,
+        min_elev_m: 100.0,
+        max_elev_m: 140.0,
+        total_climb_m: 40.0,
+        total_descent_m: 25.0,
+        map_3d: Some(m3d),
+    };
+    let mut menu_3d = base_menu.clone();
+    menu_3d.stage_minimap = Some(Arc::new(preview.clone()));
+
+    let rect = stage_minimap_rect((w, h), &menu_3d).expect("minimap rect");
+
+    renderer.set_menu_map3d_yaw(0.2);
+    renderer.set_menu(Some(menu_3d.clone()));
+    let yaw_a = renderer.render_to_rgba8(w, h, &cam).expect("render yaw A");
+
+    renderer.set_menu_map3d_yaw(1.45);
+    let yaw_b = renderer.render_to_rgba8(w, h, &cam).expect("render yaw B");
+
+    // 3D ribbon vs 2D fallback must be visually distinct inside the left map well AND have
+    // 0 pixel leakage outside `stage_minimap_rect` across both rotations and 3D-vs-2D modes.
+    preview.map_3d = None;
+    let mut menu_2d = menu_3d;
+    menu_2d.stage_minimap = Some(Arc::new(preview));
+    renderer.set_menu(Some(menu_2d));
+    let map_2d = renderer.render_to_rgba8(w, h, &cam).expect("render 2d fallback");
+
+    let rx0 = rect[0].floor().max(0.0) as u32;
+    let ry0 = rect[1].floor().max(0.0) as u32;
+    let rx1 = (rect[0] + rect[2]).ceil().min(w as f32) as u32;
+    let ry1 = (rect[1] + rect[3]).ceil().min(h as f32) as u32;
+    let mut leaked = 0usize;
+    let mut rotated_diff = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let o = ((y * w + x) * 4) as usize;
+            let inside = x >= rx0 && x < rx1 && y >= ry0 && y < ry1;
+            if !inside {
+                if yaw_a[o..o + 3] != yaw_b[o..o + 3] || yaw_a[o..o + 3] != map_2d[o..o + 3] {
+                    leaked += 1;
+                }
+            } else if yaw_a[o].abs_diff(yaw_b[o]) > 14
+                || yaw_a[o + 1].abs_diff(yaw_b[o + 1]) > 14
+                || yaw_a[o + 2].abs_diff(yaw_b[o + 2]) > 14
+            {
+                rotated_diff += 1;
+            }
+        }
+    }
+    assert_eq!(leaked, 0, "3D MenuMap must have 0 pixel leakage outside stage_minimap_rect");
+    assert!(
+        rotated_diff > 150,
+        "rotating CPC_MenuMap3D yaw must visibly rotate the 3D road ribbon (diff={rotated_diff})"
+    );
+    let mut diff_3d_vs_2d = 0usize;
+    for y in ry0..ry1 {
+        for x in rx0..(rx0 + (rx1 - rx0) / 2) {
+            let o = ((y * w + x) * 4) as usize;
+            if yaw_a[o].abs_diff(map_2d[o]) > 14
+                || yaw_a[o + 1].abs_diff(map_2d[o + 1]) > 14
+                || yaw_a[o + 2].abs_diff(map_2d[o + 2]) > 14
+            {
+                diff_3d_vs_2d += 1;
+            }
+        }
+    }
+    assert!(
+        diff_3d_vs_2d > 200,
+        "3D CPC_MenuMap3D ribbon must render distinctly from 2D fallback (diff={diff_3d_vs_2d})"
     );
 }

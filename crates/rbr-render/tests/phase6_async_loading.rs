@@ -243,3 +243,63 @@ fn p6_loading_overlay_gpu_visual_regression_and_fast_path() {
         &img_2560,
     );
 }
+
+#[test]
+fn tier2a_retail_splash_dat_loading_backdrop_uploads_and_renders() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    if !root.join("Textures/splash.dat").is_file() {
+        return;
+    }
+    let splash = rbr_formats::splash::load_retail_loading_splash_rgba(&root, Some(41), None)
+        .expect("decode Harwood Forest LOAD_23.dds splash");
+    assert_eq!(splash.load_id, 23);
+    assert_eq!((splash.width, splash.height), (1024, 1024));
+
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::from_preset(rbr_render::CameraPreset::Chase, scene.start_pose);
+
+    let state = LoadingOverlayState {
+        mode_label: "SINGLE STAGE".to_string(),
+        stage_name: "HARWOOD FOREST".to_string(),
+        car_name: "SUBARU IMPREZA 03".to_string(),
+        condition_label: "GRAVEL | DRY".to_string(),
+        phase_label: "LOADING STAGE GEOMETRY".to_string(),
+        progress_01: 0.45,
+        elapsed_s: 0.8,
+        cancellable: true,
+        tip_text: "RETAIL SPLASH TEST".to_string(),
+    };
+
+    assert!(!renderer.has_loading_splash());
+    renderer.set_loading(Some(state.clone()));
+    let img_plain = renderer.render_to_rgba8(1280, 720, &cam).expect("render plain");
+
+    renderer.set_loading_splash(Some((&splash.rgba, splash.width, splash.height)));
+    assert!(renderer.has_loading_splash());
+    let img_splash = renderer.render_to_rgba8(1280, 720, &cam).expect("render splash");
+
+    // Upper center (300..980, 40..340) is dark flat background without splash, rich image with splash.
+    let mut diff_px = 0usize;
+    for y in 40u32..340 {
+        for x in 300u32..980 {
+            let o = ((y * 1280 + x) * 4) as usize;
+            if img_splash[o].abs_diff(img_plain[o]) > 14
+                || img_splash[o + 1].abs_diff(img_plain[o + 1]) > 14
+                || img_splash[o + 2].abs_diff(img_plain[o + 2]) > 14
+            {
+                diff_px += 1;
+            }
+        }
+    }
+    assert!(
+        diff_px > 50_000,
+        "retail splash.dat texture must visibly paint the loading screen backdrop (diff_px={diff_px})"
+    );
+
+    // Clearing splash cleanly returns to the non-splash fallback.
+    renderer.set_loading_splash(None);
+    assert!(!renderer.has_loading_splash());
+    let img_cleared = renderer.render_to_rgba8(1280, 720, &cam).expect("render cleared");
+    assert_eq!(img_cleared, img_plain, "clearing splash must match plain loading overlay exactly");
+}
