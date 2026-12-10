@@ -328,7 +328,9 @@ impl RallySchoolLesson {
         stage_spec: &str,
     ) -> Option<ReplayRecording> {
         let entry = self.demo_arp_rbz_entry.as_deref()?;
-        let bytes = read_rbz_entry(&game_root.join("ghosts.rbz"), entry).ok()?;
+        let ghosts_rbz = rbr_formats::vfs::resolve_path_ci(game_root, "ghosts.rbz")
+            .unwrap_or_else(|| game_root.join("ghosts.rbz"));
+        let bytes = read_rbz_entry(&ghosts_rbz, entry).ok()?;
         let arp = ArpFile::parse(&bytes).ok()?;
         if arp.body_frames().is_empty() {
             return None;
@@ -345,8 +347,10 @@ impl RallySchoolLesson {
         game_root: &Path,
         stage_spec: &str,
     ) -> Option<ReplayRecording> {
+        let ghosts_rbz = rbr_formats::vfs::resolve_path_ci(game_root, "ghosts.rbz")
+            .unwrap_or_else(|| game_root.join("ghosts.rbz"));
         if let Some(entry) = self.ghost_rbz_entry.as_deref()
-            && let Ok(bytes) = read_rbz_entry(&game_root.join("ghosts.rbz"), entry)
+            && let Ok(bytes) = read_rbz_entry(&ghosts_rbz, entry)
             && let Ok(gho) = GhoGhostFile::parse(&bytes)
             && !gho.samples.is_empty()
         {
@@ -493,44 +497,52 @@ impl RallySchoolCurriculum {
         };
         let doc = IniDoc::parse_bytes(&bytes);
         for lesson in &mut self.lessons {
-            if let Some(sec) = doc.section(&lesson.code)
-                && let Some(t) = sec.get_f32("best_time_s")
-                && t.is_finite()
-                && t > 0.0
-            {
-                if let Some(raw_medal) = sec.get_unquoted("medal")
-                    && let Some(saved_medal) = SchoolMedal::parse_label(raw_medal)
-                {
-                    if saved_medal == SchoolMedal::None {
+            let Some(sec) = doc.section(&lesson.code) else {
+                continue;
+            };
+            let saved_medal = sec
+                .get_unquoted("medal")
+                .and_then(SchoolMedal::parse_label);
+            if let Some(raw_time) = sec.get_unquoted("best_time_s") {
+                let Ok(t) = raw_time.trim().parse::<f32>() else {
+                    continue;
+                };
+                if !t.is_finite() || t <= 0.0 {
+                    continue;
+                }
+                if let Some(medal) = saved_medal {
+                    if medal == SchoolMedal::None {
                         if lesson.best_time_s.is_none_or(|b| t < b) {
                             lesson.best_time_s = Some(t);
                         }
                     } else {
-                        lesson.record_graded_attempt(t, saved_medal);
+                        lesson.record_graded_attempt(t, medal);
                     }
                 } else {
                     // Legacy `school.ini` without a saved `medal` key: retain time-only fallback.
                     lesson.record_attempt(t);
                 }
+            } else if let Some(medal) = saved_medal
+                && medal > lesson.medal
+            {
+                // Retroactively backfilled prior lesson (`RBR!0x00569a1f`): medal without a recorded time.
+                lesson.medal = medal;
             }
         }
     }
 
     pub fn save_progress(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let mut out = String::new();
         for lesson in &self.lessons {
-            if let Some(best) = lesson.best_time_s {
+            if lesson.best_time_s.is_some() || lesson.medal != SchoolMedal::None {
                 out.push_str(&format!("[{}]\n", lesson.code));
-                out.push_str(&format!("best_time_s = {:.3}\n", best));
+                if let Some(best) = lesson.best_time_s {
+                    out.push_str(&format!("best_time_s = {:.3}\n", best));
+                }
                 out.push_str(&format!("medal = \"{}\"\n\n", lesson.medal.label()));
             }
         }
-        fs::write(path, out)
+        rbr_formats::ini::write_atomic_bytes(path, out.as_bytes())
     }
 
     /// Retail Basic Diploma tier (`rbr_sse_non4gb:0x00565a80` `is_basic = 1`: checks `B1..B5`,
@@ -2190,5 +2202,39 @@ mod tests {
             Ok(SchoolMedal::Gold),
             "0x0056999e: B6 Forest Experience must award Gold regardless of slow time or damage"
         );
+    }
+
+    #[test]
+    fn pre_playtest_ax3_4_backfilled_medals_and_diplomas_roundtrip_school_ini() {
+        let mut school = RallySchoolCurriculum::build(None);
+        // Passing B5 (`idx 4`) retroactively backfills B1..B4 with Silver and best_time_s = None.
+        let _ = school.record_lesson_pass(4, 24.0, SchoolMedal::Silver);
+        assert_eq!(school.basic_diploma(), SchoolMedal::Silver);
+        assert_eq!(school.lessons[0].best_time_s, None);
+        assert_eq!(school.lessons[0].medal, SchoolMedal::Silver);
+
+        let ini_path = std::env::temp_dir().join(format!("rbr_school_ax3_4_{}.ini", std::process::id()));
+        school.save_progress(&ini_path).expect("save school.ini");
+
+        let mut reloaded = RallySchoolCurriculum::build(None);
+        reloaded.load_progress(&ini_path);
+        assert_eq!(
+            reloaded.basic_diploma(),
+            SchoolMedal::Silver,
+            "AX3-4: backfilled B1..B4 medals & Basic Diploma must survive school.ini reload"
+        );
+        for i in 0..4 {
+            assert_eq!(reloaded.lessons[i].medal, SchoolMedal::Silver);
+            assert_eq!(reloaded.lessons[i].best_time_s, None);
+        }
+        assert_eq!(reloaded.lessons[4].medal, SchoolMedal::Silver);
+        assert!(reloaded.lessons[4].best_time_s.is_some());
+
+        // Present invalid best_time_s must still be rejected.
+        fs::write(&ini_path, "[B1]\nbest_time_s = -5.0\nmedal = \"Gold\"\n").unwrap();
+        let mut bad = RallySchoolCurriculum::build(None);
+        bad.load_progress(&ini_path);
+        assert_eq!(bad.lessons[0].medal, SchoolMedal::None);
+        let _ = fs::remove_file(&ini_path);
     }
 }

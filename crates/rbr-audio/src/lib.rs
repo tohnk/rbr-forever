@@ -1429,7 +1429,7 @@ impl AudioEngine {
         ];
 
         // Parse `audio.dat` once for spatial impact, gravel ping, scrape, wiper, wind, crowd & music pools.
-        let dat_bytes = std::fs::read(game_root.join("audio.dat")).ok();
+        let dat_bytes = std::fs::read(resolve_existing_ci(&game_root.join("audio.dat"))).ok();
         let dat_archive = dat_bytes.as_deref().and_then(|b| DatArchive::parse(b).ok());
         let dat_ctx = dat_bytes
             .as_deref()
@@ -1751,7 +1751,7 @@ impl AudioEngine {
         if loc == self.speech_locale {
             return;
         }
-        let dat_bytes = std::fs::read(game_root.join("audio.dat")).ok();
+        let dat_bytes = std::fs::read(resolve_existing_ci(&game_root.join("audio.dat"))).ok();
         let dat_archive = dat_bytes.as_deref().and_then(|b| DatArchive::parse(b).ok());
         let dat_ctx = dat_bytes.as_deref().zip(dat_archive.as_ref());
         let (damage_speech, incident_chopper) = load_localized_speech_clips(game_root, dat_ctx, loc);
@@ -1770,7 +1770,7 @@ impl AudioEngine {
         if loc == self.speech_locale {
             return;
         }
-        let dat_bytes = std::fs::read(game_root.join("audio.dat")).ok();
+        let dat_bytes = std::fs::read(resolve_existing_ci(&game_root.join("audio.dat"))).ok();
         let dat_archive = dat_bytes.as_deref().and_then(|b| DatArchive::parse(b).ok());
         let dat_ctx = dat_bytes.as_deref().zip(dat_archive.as_ref());
         let (damage_speech, incident_chopper) = load_localized_speech_clips(game_root, dat_ctx, loc);
@@ -3264,7 +3264,7 @@ impl AudioEngine {
         if size == 0 || size > MAX_COMPRESSED_AUDIO_BYTES {
             return None;
         }
-        let mut file = std::fs::File::open(game_root.join("audio.dat")).ok()?;
+        let mut file = std::fs::File::open(resolve_existing_ci(&game_root.join("audio.dat"))).ok()?;
         file.seek(SeekFrom::Start(abs_off as u64)).ok()?;
         let mut raw = vec![0u8; size];
         file.read_exact(&mut raw).ok()?;
@@ -3420,12 +3420,40 @@ impl AudioEngine {
     }
 }
 
+/// Resolves an off-RT audio asset path case-insensitively on case-sensitive filesystems
+/// (Linux ext4/btrfs) while keeping an O(1) fast path when the exact path exists.
+fn resolve_existing_ci(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let mut missing_rev: Vec<String> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        missing_rev.push(name.to_string_lossy().into_owned());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        if parent.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        cur = parent;
+    }
+    missing_rev.reverse();
+    let rel = missing_rev.join("/");
+    rbr_formats::vfs::resolve_path_ci(cur, &rel).unwrap_or_else(|| path.to_path_buf())
+}
+
 fn load_clip_opt(path: &Path) -> Option<Arc<AudioClip>> {
-    load_audio_file(path).ok().map(Arc::new)
+    let resolved = resolve_existing_ci(path);
+    load_audio_file(&resolved).ok().map(Arc::new)
 }
 
 fn load_stereo_clip_opt(path: &Path) -> Option<Arc<StereoAudioClip>> {
-    load_audio_file_stereo(path)
+    let resolved = resolve_existing_ci(path);
+    load_audio_file_stereo(&resolved)
         .ok()
         .filter(|c| c.sample_rate > 0 && !c.frames.is_empty())
         .map(Arc::new)
@@ -3475,7 +3503,8 @@ fn load_dat_dir_clips(
 }
 
 fn load_dir_wavs(dir: &Path, max_clips: usize) -> Vec<Arc<AudioClip>> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let resolved = resolve_existing_ci(dir);
+    let Ok(rd) = std::fs::read_dir(&resolved) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = rd
@@ -3532,7 +3561,7 @@ fn load_ini_loose_or_dat(
     loose_rel: &str,
     dat_suffix: &str,
 ) -> Option<IniDoc> {
-    if let Ok(bytes) = std::fs::read(game_root.join(loose_rel)) {
+    if let Ok(bytes) = std::fs::read(resolve_existing_ci(&game_root.join(loose_rel))) {
         return Some(IniDoc::parse_bytes(&bytes));
     }
     load_dat_bytes(dat, dat_suffix).map(IniDoc::parse_bytes)
@@ -3573,7 +3602,7 @@ fn load_wav_with_loop(
     loose_rel: &str,
     dat_suffix: &str,
 ) -> (Option<Arc<AudioClip>>, Option<(u32, u32)>) {
-    if let Ok(raw) = std::fs::read(game_root.join(loose_rel))
+    if let Ok(raw) = std::fs::read(resolve_existing_ci(&game_root.join(loose_rel)))
         && let Ok(clip) = decode_audio_bytes(&raw)
     {
         let lp = decode_wav_loop_points(&raw);
@@ -3658,7 +3687,7 @@ fn load_stereo_clip_and_meta(
     dat: Option<(&[u8], &DatArchive)>,
     rel_path: &str,
 ) -> Option<(Arc<StereoAudioClip>, OggTrackMetadata)> {
-    if let Ok(raw) = std::fs::read(game_root.join(rel_path))
+    if let Ok(raw) = std::fs::read(resolve_existing_ci(&game_root.join(rel_path)))
         && let Ok(clip) = decode_audio_bytes_stereo(&raw)
         && clip.sample_rate > 0
         && !clip.frames.is_empty()
@@ -4442,6 +4471,130 @@ pub fn mix_into_u16_zero_alloc(mixer: &mut MixerState, data: &mut [u16], channel
     }
 }
 
+#[inline]
+fn f32_to_i32(sample: f32) -> i32 {
+    if !sample.is_finite() {
+        return 0;
+    }
+    let clamped = f64::from(sample.clamp(-1.0, 1.0));
+    (clamped * 2_147_483_647.0).round() as i32
+}
+
+/// Zero-allocation RT callback helper for `SampleFormat::I32` (`S32_LE` Linux ALSA/PipeWire USB DACs
+/// and HDMI/DP audio sinks).
+pub fn mix_into_i32_zero_alloc(mixer: &mut MixerState, data: &mut [i32], channels: usize) {
+    if channels == 0 || data.is_empty() {
+        return;
+    }
+    const STACK_SAMPLES: usize = 512;
+    if channels > STACK_SAMPLES {
+        let mut stereo = [0.0f32; 2];
+        let mut chunks = data.chunks_exact_mut(channels);
+        for frame in chunks.by_ref() {
+            mixer.mix_interleaved(&mut stereo, 2);
+            frame[0] = f32_to_i32(stereo[0]);
+            frame[1] = f32_to_i32(stereo[1]);
+            frame[2..].fill(0);
+        }
+        chunks.into_remainder().fill(0);
+        return;
+    }
+
+    let frames_per_chunk = STACK_SAMPLES / channels;
+    let chunk_samples = frames_per_chunk * channels;
+    let mut stack_buf = [0.0f32; STACK_SAMPLES];
+
+    let mut offset = 0usize;
+    let full_len = (data.len() / channels) * channels;
+    while offset < full_len {
+        let n = (full_len - offset).min(chunk_samples);
+        let slice = &mut stack_buf[..n];
+        mixer.mix_interleaved(slice, channels);
+        for (dst, &src) in data[offset..offset + n].iter_mut().zip(slice.iter()) {
+            *dst = f32_to_i32(src);
+        }
+        offset += n;
+    }
+    if full_len < data.len() {
+        data[full_len..].fill(0);
+    }
+}
+
+/// Selects the optimal output stream config from supported ranges, preferring stereo `48_000` Hz
+/// (then `44_100` Hz, then closest rate to `48_000` Hz) and `F32 > I16 > I32 > U16`.
+///
+/// Prevents `cpal` ALSA `default_output_config()` from selecting `192_000`/`384_000` Hz when
+/// `44_100` Hz is absent on HDMI/DP/USB DACs (`AX3-1`).
+pub(crate) fn choose_best_output_config(
+    ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+) -> Option<cpal::SupportedStreamConfig> {
+    let mut best: Option<((u8, u8, u64, u8, u16), cpal::SupportedStreamConfig)> = None;
+    for range in ranges {
+        let fmt_rank = match range.sample_format() {
+            SampleFormat::F32 => 0u8,
+            SampleFormat::I16 => 1u8,
+            SampleFormat::I32 => 2u8,
+            SampleFormat::U16 => 3u8,
+            _ => continue,
+        };
+        let min_sr = range.min_sample_rate().0;
+        let max_sr = range.max_sample_rate().0;
+        if min_sr == 0 || max_sr < min_sr {
+            continue;
+        }
+        let (rate_rank, chosen_sr) = if min_sr <= 48_000 && 48_000 <= max_sr {
+            (0u8, 48_000u32)
+        } else if min_sr <= 44_100 && 44_100 <= max_sr {
+            (1u8, 44_100u32)
+        } else {
+            (2u8, 48_000u32.clamp(min_sr, max_sr))
+        };
+        let channels = range.channels();
+        if channels == 0 {
+            continue;
+        }
+        let ch_rank = if channels == 2 {
+            0u8
+        } else if channels > 2 {
+            1u8
+        } else {
+            2u8
+        };
+        let rate_dist = u64::from(chosen_sr.abs_diff(48_000));
+        let key = (ch_rank, rate_rank, rate_dist, fmt_rank, channels);
+        if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
+            best = Some((key, range.with_sample_rate(cpal::SampleRate(chosen_sr))));
+        }
+    }
+    best.map(|(_, cfg)| cfg)
+}
+
+fn select_preferred_output_config(
+    device: &cpal::Device,
+) -> std::result::Result<cpal::SupportedStreamConfig, String> {
+    if let Ok(ranges) = device.supported_output_configs()
+        && let Some(best) = choose_best_output_config(ranges)
+    {
+        return Ok(best);
+    }
+    device.default_output_config().map_err(|e| e.to_string())
+}
+
+fn output_device_priority(name: &str) -> u8 {
+    let low = name.to_ascii_lowercase();
+    if low == "pipewire" || low.contains("pipewire") {
+        0
+    } else if low == "pulse" || low.contains("pulse") {
+        1
+    } else if low == "default" {
+        2
+    } else if low.starts_with("sysdefault") {
+        3
+    } else {
+        4
+    }
+}
+
 /// Helper encapsulating stream-build/play failure recovery so callers always retain their prepared
 /// `MixerState` (tested directly by injecting synthetic device failures).
 pub fn recover_mixer_on_stream_error<T, E: ToString>(
@@ -4508,32 +4661,32 @@ where
     Ok((stream, sample_rate))
 }
 
-fn open_cpal_stream(
+fn open_cpal_stream_on_device(
+    device: &cpal::Device,
     mixer: MixerState,
     shared_params: Arc<AtomicVehicleParams>,
     mailbox: Arc<AudioMailbox>,
 ) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
-    let host = cpal::default_host();
-    let Some(device) = host.default_output_device() else {
-        return Err((
-            AudioError::Device("no default output device".to_string()),
-            Box::new(mixer),
-        ));
-    };
-    let supported = match device.default_output_config() {
+    let supported = match select_preferred_output_config(device) {
         Ok(cfg) => cfg,
-        Err(e) => return Err((AudioError::Device(e.to_string()), Box::new(mixer))),
+        Err(e) => return Err((AudioError::Device(e), Box::new(mixer))),
     };
     let sample_rate = supported.sample_rate().0;
     let channels = usize::from(supported.channels());
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
+    let err_logged = Arc::new(AtomicBool::new(false));
 
     open_stream_with(
         mixer,
         sample_rate,
         |cb_mixer| {
-            let err_fn = |err| eprintln!("cpal audio stream error: {err}");
+            let err_logged_cb = Arc::clone(&err_logged);
+            let err_fn = move |err| {
+                if !err_logged_cb.swap(true, Ordering::Relaxed) {
+                    eprintln!("cpal audio stream error (further errors suppressed): {err}");
+                }
+            };
             match sample_format {
                 SampleFormat::F32 => device
                     .build_output_stream(
@@ -4565,6 +4718,21 @@ fn open_cpal_stream(
                         None,
                     )
                     .map_err(|e| e.to_string()),
+                SampleFormat::I32 => device
+                    .build_output_stream(
+                        &config,
+                        move |data: &mut [i32], _| {
+                            if let Ok(mut m) = cb_mixer.try_lock() {
+                                sync_mixer_inputs(&mut m, &shared_params, &mailbox);
+                                mix_into_i32_zero_alloc(&mut m, data, channels);
+                            } else {
+                                data.fill(0);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string()),
                 SampleFormat::U16 => device
                     .build_output_stream(
                         &config,
@@ -4585,6 +4753,55 @@ fn open_cpal_stream(
         },
         |stream| stream.play(),
     )
+}
+
+fn open_cpal_stream(
+    mut mixer: MixerState,
+    shared_params: Arc<AtomicVehicleParams>,
+    mailbox: Arc<AudioMailbox>,
+) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
+    let host = cpal::default_host();
+    let mut candidates: Vec<cpal::Device> = Vec::new();
+    let mut default_name: Option<String> = None;
+    if let Some(dev) = host.default_output_device() {
+        default_name = dev.name().ok();
+        candidates.push(dev);
+    }
+    if let Ok(devs) = host.output_devices() {
+        let mut extras: Vec<(u8, String, cpal::Device)> = Vec::new();
+        for dev in devs {
+            let name = dev.name().unwrap_or_default();
+            if default_name.as_deref().is_some_and(|dn| dn == name) {
+                continue;
+            }
+            extras.push((output_device_priority(&name), name, dev));
+        }
+        extras.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.extend(extras.into_iter().map(|(_, _, dev)| dev));
+    }
+    if candidates.is_empty() {
+        return Err((
+            AudioError::Device("no output audio devices available".to_string()),
+            Box::new(mixer),
+        ));
+    }
+
+    let mut last_err = AudioError::Device("no usable output audio device".to_string());
+    for device in candidates {
+        match open_cpal_stream_on_device(
+            &device,
+            mixer,
+            Arc::clone(&shared_params),
+            Arc::clone(&mailbox),
+        ) {
+            Ok(opened) => return Ok(opened),
+            Err((err, recovered)) => {
+                last_err = err;
+                mixer = *recovered;
+            }
+        }
+    }
+    Err((last_err, Box::new(mixer)))
 }
 
 #[cfg(test)]
@@ -5818,5 +6035,86 @@ mod tests {
             l_rms > r_rms * 1.2 && l_rms > 0.02,
             "P-10: FL wheel 0 SuspensionHit must pan left in interior view (L={l_rms:.5}, R={r_rms:.5})"
         );
+    }
+
+    #[test]
+    fn pre_playtest_ax3_1_and_ax3_6_config_negotiation_i32_and_ci_paths() {
+        // AX3-1: HDMI/DP/USB DAC offering [48k..192k] S32_LE + mono 44.1k must select stereo 48k I32
+        // instead of cpal ALSA default_output_config()'s 192k max_sample_rate().
+        let ranges = vec![
+            cpal::SupportedStreamConfigRange::new(
+                1,
+                cpal::SampleRate(44_100),
+                cpal::SampleRate(44_100),
+                cpal::SupportedBufferSize::Unknown,
+                SampleFormat::F32,
+            ),
+            cpal::SupportedStreamConfigRange::new(
+                2,
+                cpal::SampleRate(48_000),
+                cpal::SampleRate(192_000),
+                cpal::SupportedBufferSize::Unknown,
+                SampleFormat::I32,
+            ),
+            cpal::SupportedStreamConfigRange::new(
+                8,
+                cpal::SampleRate(48_000),
+                cpal::SampleRate(192_000),
+                cpal::SupportedBufferSize::Unknown,
+                SampleFormat::F32,
+            ),
+        ];
+        let picked = choose_best_output_config(ranges).expect("supported stereo I32 config");
+        assert_eq!(picked.channels(), 2);
+        assert_eq!(picked.sample_rate().0, 48_000);
+        assert_eq!(picked.sample_format(), SampleFormat::I32);
+
+        // Zero-alloc I32 conversion clamps finite/non-finite samples cleanly.
+        assert_eq!(f32_to_i32(0.0), 0);
+        assert_eq!(f32_to_i32(f32::NAN), 0);
+        assert_eq!(f32_to_i32(1.0), i32::MAX);
+        assert_eq!(f32_to_i32(-1.0), -i32::MAX);
+        let make_mixer = || {
+            let engine = EngineSynth::from_eng(
+                "i32_test".to_string(),
+                &rbr_formats::eng::EngSound {
+                    version: 0x100,
+                    parts: Vec::new(),
+                    trailing_curve_a: Vec::new(),
+                    trailing_curve_b: Vec::new(),
+                },
+                None,
+            );
+            let mut m = MixerState::new(48_000.0, engine, [None, None, None], [None, None, None]);
+            m.play_ui_one_shot(
+                Arc::new(AudioClip::synth_chime(48_000, &[440.0], 0.1)),
+                0.8,
+                1.0,
+            );
+            m
+        };
+        let mut mixer_f32 = make_mixer();
+        let mut mixer_i32 = make_mixer();
+        let mut f32_buf = [0.0f32; 64];
+        let mut i32_buf = [1234i32; 64];
+        mixer_f32.mix_interleaved(&mut f32_buf, 2);
+        mix_into_i32_zero_alloc(&mut mixer_i32, &mut i32_buf, 2);
+        assert!(
+            i32_buf.iter().any(|&v| v.abs() > 1_000_000),
+            "active chime must emit full-scale I32 PCM"
+        );
+        for (i, (&f, &q)) in f32_buf.iter().zip(i32_buf.iter()).enumerate() {
+            assert_eq!(q, f32_to_i32(f), "I32 sample mismatch at index {i}");
+        }
+
+        // AX3-6: resolve_existing_ci handles mixed-case relative subpaths cleanly.
+        let tmp = std::env::temp_dir().join(format!("rbr_audio_ci_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Audio/Cars/Effects/Bang")).unwrap();
+        let wav = tmp.join("Audio/Cars/Effects/Bang/01.wav");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        let found = resolve_existing_ci(&tmp.join("audio/cars/effects/bang/01.WAV"));
+        assert!(found.is_file(), "CI path resolution must locate {found:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
