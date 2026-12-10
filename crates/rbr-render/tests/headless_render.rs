@@ -1540,9 +1540,6 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         banner: None,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: None,
     };
@@ -1712,9 +1709,6 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         stage_results: None,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: None,
     };
@@ -1892,9 +1886,6 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         }),
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: None,
         pause_menu: None,
@@ -2178,9 +2169,6 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         stage_results: None,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: None,
     };
@@ -2379,9 +2367,6 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         banner: None,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: None,
         pause_menu: Some(PauseMenuOverlay {
@@ -2567,7 +2552,7 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         "invalidate_car_deformation must force GPU re-upload even when restored revision == 1"
     );
 
-    // 2. Top-Right Mode Badges + PostStageResultsOverlay mode_badges GPU rendering check.
+    // 2. PostStageResultsOverlay mode_badges (e.g. retirement reason pills) GPU rendering check.
     let clean_hud = HudState {
         stage_name: "HARWOOD FOREST".to_string(),
         surface_name: "GRAVEL".to_string(),
@@ -2608,53 +2593,10 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         stage_results: None,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: None,
     };
-    renderer.set_hud(Some(clean_hud.clone()));
-    let frame_clean = renderer.render_to_rgba8(1280, 720, &cam).expect("clean HUD");
-
-    let mut badged_hud = clean_hud.clone();
-    badged_hud.fidelity_mode = rbr_render::FidelityMode::StageBEnhanced;
-    badged_hud.practice_badge = rbr_render::HudPracticeBadge {
-        practice_tainted: true,
-        has_checkpoint: true,
-        rewinds_used: 2,
-    };
-    renderer.set_hud(Some(badged_hud));
-    let frame_badged = renderer.render_to_rgba8(1280, 720, &cam).expect("badged HUD");
-
-    let mut top_right_diff = 0usize;
-    let mut left_half_diff = 0usize;
-    for y in 0..720usize {
-        for x in 0..1280usize {
-            let o = (y * 1280 + x) * 4;
-            let dr = frame_clean[o].abs_diff(frame_badged[o]);
-            let dg = frame_clean[o + 1].abs_diff(frame_badged[o + 1]);
-            let db = frame_clean[o + 2].abs_diff(frame_badged[o + 2]);
-            if dr.max(dg).max(db) > 10 {
-                if x >= 900 && y <= 100 {
-                    top_right_diff += 1;
-                } else if x < 640 {
-                    left_half_diff += 1;
-                }
-            }
-        }
-    }
-    assert!(
-        top_right_diff > 1_200,
-        "expected visible top-right Practice/Stage B pills, got {top_right_diff} diff px"
-    );
-    assert_eq!(
-        left_half_diff, 0,
-        "top-right pills must leave left half of HUD pixel-identical"
-    );
-
-    // PostStageResultsOverlay mode_badges renders cleanly vs clean Authentic empty mode_badges.
-    let mut res_clean = clean_hud.clone();
+    let mut res_clean = clean_hud;
     res_clean.stage_results = Some(PostStageResultsOverlay {
         title: "STAGE COMPLETE // TIMING SHEET".to_string(),
         stage_name: "HARWOOD FOREST".to_string(),
@@ -2674,10 +2616,8 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
     let frame_res_clean = renderer.render_to_rgba8(1280, 720, &cam).expect("results clean");
 
     let mut res_badged = res_clean;
-    res_badged.stage_results.as_mut().unwrap().mode_badges = vec![
-        ("PRACTICE - NO PB".to_string(), MenuTone::Warning),
-        ("STAGE B".to_string(), MenuTone::Accent),
-    ];
+    res_badged.stage_results.as_mut().unwrap().mode_badges =
+        vec![("RETIRED: TERMINAL DAMAGE".to_string(), MenuTone::Warning)];
     renderer.set_hud(Some(res_badged));
     let frame_res_badged = renderer.render_to_rgba8(1280, 720, &cam).expect("results badged");
     assert!(
@@ -2963,9 +2903,6 @@ fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
         banner,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: rem,
     };
@@ -3895,9 +3832,6 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         banner: None,
         replay_theater: None,
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: hud_cfg,
         countdown_overlay: None,
     };

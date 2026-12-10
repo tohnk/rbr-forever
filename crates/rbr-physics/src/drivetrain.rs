@@ -192,11 +192,6 @@ pub struct VehicleDamageState {
     /// Last `CSigCarDamage` event code (`0..=5`) & part index (`+0x3e60/+0x3e68`).
     pub last_signal_event_code: u8,
     pub last_signal_part_idx: u8,
-    /// Stage B toggle for `RBR!0x004edee0`: when `false` (default, Stage A retail parity), preserves
-    /// the binary's C++ short-circuit `||` at `0x004edf66` (neighbors only propagate when primary zone
-    /// fails to exceed its prior `deform_raw`); when `true` (Stage B), propagates all deform neighbors
-    /// unconditionally.
-    pub stage_b_deform_propagate_all: bool,
 }
 
 impl Default for VehicleDamageState {
@@ -260,7 +255,6 @@ impl Default for VehicleDamageState {
             last_damage_speech_code: None,
             last_signal_event_code: 0,
             last_signal_part_idx: 0,
-            stage_b_deform_propagate_all: false,
         }
     }
 }
@@ -1041,37 +1035,16 @@ impl VehicleDamageState {
     /// ngp_dll:0x10063dc0, ngp_dll:0x1005fc10, ngp_dll:0x100624c0
     #[must_use]
     pub fn part_severity_tier(&self, physics_id: i32) -> u8 {
-        self.part_severity_tier_with_fidelity(physics_id, rbr_formats::FidelityMode::AuthenticNgp75)
-    }
-
-    /// Fidelity-aware Service Park severity tier (`0..=5`, `STAGE-B-S4-3` & `STAGE-B-S4-6`):
-    /// - Stage A (`AuthenticNgp75`): matches retail `NRepair::*Damage::vfn_00` verbatim.
-    /// - Stage B (`StageBEnhanced`): fixes sorted radiator (`0.90`) & turbo-hosing (`[0.0, 0.02, 0.05]`)
-    ///   thresholds, clamps `turbo_damage`/`turbo_oil_damage > 0.80` to tier `4`, and maps
-    ///   `repair.ini` `pid 90 (FrontDiff)` -> `diff[1]` and `pid 91 (CenterDiff)` -> `diff[0]`.
-    #[must_use]
-    pub fn part_severity_tier_with_fidelity(
-        &self,
-        physics_id: i32,
-        fidelity: rbr_formats::FidelityMode,
-    ) -> u8 {
-        let fix = fidelity.fixes_service_park_nrepair_bugs();
         let norm_id = if physics_id == 115 { 125 } else { physics_id };
         match norm_id {
-            // `CEngineRadiatorDamage::vfn_00` (`0x00500d60`): Stage A unsorted `[0.80, 0.09, 0.97, 0.995]`
-            // (`STAGE-B-S4-3`: `0.09` typo masks tier 3) vs Stage B sorted `[0.80, 0.90, 0.97, 0.995]`.
+            // `CEngineRadiatorDamage::vfn_00` (`0x00500d60`): retail unsorted `[0.80, 0.09, 0.97, 0.995]`.
             10 => {
                 let d = if self.radiator_damage.is_finite() {
                     self.radiator_damage.clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let thresholds = if fix {
-                    [0.80, 0.90, 0.97, 0.995]
-                } else {
-                    [0.80, 0.09, 0.97, 0.995]
-                };
-                eval_nrepair_threshold_table(1.0 - d, &thresholds, &[4, 3, 2, 1], 0)
+                eval_nrepair_threshold_table(1.0 - d, &[0.80, 0.09, 0.97, 0.995], &[4, 3, 2, 1], 0)
             }
             // `CWaterPumpDamage::vfn_00` (`0x00501c50`).
             11 => if !self.water_pump_intact { 4 } else { 0 },
@@ -1086,74 +1059,28 @@ impl VehicleDamageState {
                 if d.is_finite() && d > 0.0 { 4 } else { 0 }
             }
             // `CTurboDamage::vfn_00` (`0x00500b90`): raw damage against `[0.1, 0.2, 0.4, 0.8]`
-            // and `[0.1, 0.2, 0.4, 0.6, 0.8]` (`STAGE-B-S4-3`: Stage A falls past `> 0.80` to 0;
-            // Stage B clamps `> 0.80` cleanly to tier 4).
+            // and `[0.1, 0.2, 0.4, 0.6, 0.8]`.
             20 => {
-                if fix {
-                    let td = if self.turbo_damage.is_finite() {
-                        self.turbo_damage.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let tod = if self.turbo_oil_damage.is_finite() {
-                        self.turbo_oil_damage.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let t1 = if td > 0.8 {
-                        4
-                    } else {
-                        eval_nrepair_threshold_table(td, &[0.1, 0.2, 0.4, 0.8], &[0, 1, 2, 3], 0)
-                    };
-                    let t2 = if tod > 0.8 {
-                        4
-                    } else {
-                        eval_nrepair_threshold_table(
-                            tod,
-                            &[0.1, 0.2, 0.4, 0.6, 0.8],
-                            &[0, 1, 2, 3, 4],
-                            0,
-                        )
-                    };
-                    t1.max(t2)
-                } else {
-                    let t1 = eval_nrepair_threshold_table(
-                        self.turbo_damage,
-                        &[0.1, 0.2, 0.4, 0.8],
-                        &[0, 1, 2, 3],
-                        0,
-                    );
-                    eval_nrepair_threshold_table(
-                        self.turbo_oil_damage,
-                        &[0.1, 0.2, 0.4, 0.6, 0.8],
-                        &[0, 1, 2, 3, 4],
-                        t1,
-                    )
-                }
+                let t1 = eval_nrepair_threshold_table(
+                    self.turbo_damage,
+                    &[0.1, 0.2, 0.4, 0.8],
+                    &[0, 1, 2, 3],
+                    0,
+                );
+                eval_nrepair_threshold_table(
+                    self.turbo_oil_damage,
+                    &[0.1, 0.2, 0.4, 0.6, 0.8],
+                    &[0, 1, 2, 3, 4],
+                    t1,
+                )
             }
-            // `CTurboHosingDamage::vfn_00` (`0x00500cb0`): Stage A unsorted `[0.0, 0.05, 0.02] -> [0, 2, 3]`
-            // (fallback `0`) vs Stage B sorted `[0.0, 0.02, 0.05] -> [0, 2, 3]` (fallback `4`).
-            21 => {
-                if fix {
-                    let d = if self.turbo_hosing_damage.is_finite() {
-                        self.turbo_hosing_damage.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    if d > 0.05 {
-                        4
-                    } else {
-                        eval_nrepair_threshold_table(d, &[0.0, 0.02, 0.05], &[0, 2, 3], 0)
-                    }
-                } else {
-                    eval_nrepair_threshold_table(
-                        self.turbo_hosing_damage,
-                        &[0.0, 0.05, 0.02],
-                        &[0, 2, 3],
-                        0,
-                    )
-                }
-            }
+            // `CTurboHosingDamage::vfn_00` (`0x00500cb0`): retail unsorted `[0.0, 0.05, 0.02] -> [0, 2, 3]`.
+            21 => eval_nrepair_threshold_table(
+                self.turbo_hosing_damage,
+                &[0.0, 0.05, 0.02],
+                &[0, 2, 3],
+                0,
+            ),
             // `CTurboIntercoolerDamage::vfn_00` (`0x00501b80`): shares `+0x3b10` (`turbo_hosing_damage`).
             22 => {
                 let d = if self.turbo_hosing_damage.is_finite() {
@@ -1316,19 +1243,10 @@ impl VehicleDamageState {
                     0
                 }
             }
-            // `CDifferentialDamage::vfn_00` (`0x00501520`): Stage A maps `pid 90/91/92 -> diff[0/1/2]`
-            // directly (swapping `repair.ini` `90=FrontDiff`/`91=CenterDiff` vs `CDrive::CDamage`
-            // `[0=Center, 1=Front, 2=Rear]`, `STAGE-B-S4-6`); Stage B restores symmetric `90->1, 91->0, 92->2`.
+            // `CDifferentialDamage::vfn_00` (`0x00501520`): retail maps `pid 90/91/92 -> diff[0/1/2]`
+            // directly (matching `repair.ini` `90=FrontDiff`/`91=CenterDiff` vs `CDrive::CDamage`).
             90..=92 => {
-                let idx = if fix {
-                    match norm_id {
-                        90 => 1, // FrontDiff -> diff[1] (Front)
-                        91 => 0, // CenterDiff -> diff[0] (Center)
-                        _ => 2,  // RearDiff -> diff[2] (Rear)
-                    }
-                } else {
-                    (norm_id - 90) as usize
-                };
+                let idx = (norm_id - 90) as usize;
                 let init = if !self.diff_intact[idx] { 4 } else { 0 };
                 eval_nrepair_threshold_table(
                     self.diff_health[idx],
@@ -1422,88 +1340,48 @@ impl VehicleDamageState {
     /// Evaluates discrete Service Park severity tier (`0..=5`) for a canonical [`RepairChannel`].
     #[must_use]
     pub fn channel_severity_tier(&self, channel: RepairChannel) -> u8 {
-        self.channel_severity_tier_with_fidelity(channel, rbr_formats::FidelityMode::AuthenticNgp75)
-    }
-
-    /// Fidelity-aware discrete Service Park severity tier (`0..=5`) for a canonical [`RepairChannel`].
-    #[must_use]
-    pub fn channel_severity_tier_with_fidelity(
-        &self,
-        channel: RepairChannel,
-        fidelity: rbr_formats::FidelityMode,
-    ) -> u8 {
-        let fix = fidelity.fixes_service_park_nrepair_bugs();
         match channel {
-            RepairChannel::EngineBlock => self.part_severity_tier_with_fidelity(23, fidelity),
+            RepairChannel::EngineBlock => self.part_severity_tier(23),
             RepairChannel::Cylinder(idx) => {
                 let d = self.cylinder_damage[idx].clamp(0.0, 1.0);
                 eval_nrepair_threshold_table(1.0 - d, &[0.30, 0.80, 0.95, 0.97], &[4, 3, 2, 1], 0)
             }
-            RepairChannel::Turbo => self.part_severity_tier_with_fidelity(20, fidelity),
-            RepairChannel::TurboHosing => self.part_severity_tier_with_fidelity(21, fidelity),
-            RepairChannel::TurboIntercooler => self.part_severity_tier_with_fidelity(22, fidelity),
-            RepairChannel::OilSystem => self.part_severity_tier_with_fidelity(13, fidelity),
-            RepairChannel::OilPump => self.part_severity_tier_with_fidelity(12, fidelity),
-            RepairChannel::Radiator => self.part_severity_tier_with_fidelity(10, fidelity),
-            RepairChannel::WaterPump => self.part_severity_tier_with_fidelity(11, fidelity),
-            RepairChannel::Gearbox => self.part_severity_tier_with_fidelity(30, fidelity),
-            RepairChannel::GearActuator => self.part_severity_tier_with_fidelity(31, fidelity),
-            RepairChannel::Clutch => self.part_severity_tier_with_fidelity(32, fidelity),
-            RepairChannel::Starter => self.part_severity_tier_with_fidelity(33, fidelity),
-            RepairChannel::Battery => self.part_severity_tier_with_fidelity(34, fidelity),
-            RepairChannel::Hydraulics => self.part_severity_tier_with_fidelity(35, fidelity),
-            RepairChannel::Electrical => self.part_severity_tier_with_fidelity(36, fidelity),
-            RepairChannel::BrakeCircuit => self.part_severity_tier_with_fidelity(37, fidelity),
-            RepairChannel::Differential(i) => {
-                let pid = if fix {
-                    match i {
-                        0 => 91, // Center (`diff[0]`) -> `pid 91` (`CenterDiff`)
-                        1 => 90, // Front (`diff[1]`) -> `pid 90` (`FrontDiff`)
-                        _ => 92, // Rear (`diff[2]`) -> `pid 92` (`RearDiff`)
-                    }
-                } else {
-                    90 + i as i32
-                };
-                self.part_severity_tier_with_fidelity(pid, fidelity)
-            }
-            RepairChannel::DriveShaft(c) => {
-                self.part_severity_tier_with_fidelity(102 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::BrakeCaliper(c) => {
-                self.part_severity_tier_with_fidelity(108 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::Damper(c) => {
-                self.part_severity_tier_with_fidelity(101 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::TopMount(c) => {
-                self.part_severity_tier_with_fidelity(110 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::ControlArm(c) => {
-                self.part_severity_tier_with_fidelity(103 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::SteeringRod(c) => {
-                self.part_severity_tier_with_fidelity(104 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::WheelHub(c) => {
-                self.part_severity_tier_with_fidelity(111 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::WheelRim(c) => {
-                self.part_severity_tier_with_fidelity(105 + (c as i32) * 20, fidelity)
-            }
-            RepairChannel::FrontBumper => self.part_severity_tier_with_fidelity(50, fidelity),
-            RepairChannel::RearBumper => self.part_severity_tier_with_fidelity(51, fidelity),
-            RepairChannel::Bonnet => self.part_severity_tier_with_fidelity(44, fidelity),
-            RepairChannel::RearWing => self.part_severity_tier_with_fidelity(52, fidelity),
-            RepairChannel::LeftDoor => self.part_severity_tier_with_fidelity(40, fidelity),
-            RepairChannel::RightDoor => self.part_severity_tier_with_fidelity(42, fidelity),
-            RepairChannel::Exhaust => self.part_severity_tier_with_fidelity(46, fidelity),
-            RepairChannel::HingedLock(i) => {
-                self.part_severity_tier_with_fidelity(41 + (i as i32) * 2, fidelity)
-            }
-            RepairChannel::ExhaustSpring => self.part_severity_tier_with_fidelity(47, fidelity),
-            RepairChannel::Windshield => self.part_severity_tier_with_fidelity(28, fidelity),
-            RepairChannel::Headlights => self.part_severity_tier_with_fidelity(53, fidelity),
-            RepairChannel::Bodywork => self.part_severity_tier_with_fidelity(29, fidelity),
+            RepairChannel::Turbo => self.part_severity_tier(20),
+            RepairChannel::TurboHosing => self.part_severity_tier(21),
+            RepairChannel::TurboIntercooler => self.part_severity_tier(22),
+            RepairChannel::OilSystem => self.part_severity_tier(13),
+            RepairChannel::OilPump => self.part_severity_tier(12),
+            RepairChannel::Radiator => self.part_severity_tier(10),
+            RepairChannel::WaterPump => self.part_severity_tier(11),
+            RepairChannel::Gearbox => self.part_severity_tier(30),
+            RepairChannel::GearActuator => self.part_severity_tier(31),
+            RepairChannel::Clutch => self.part_severity_tier(32),
+            RepairChannel::Starter => self.part_severity_tier(33),
+            RepairChannel::Battery => self.part_severity_tier(34),
+            RepairChannel::Hydraulics => self.part_severity_tier(35),
+            RepairChannel::Electrical => self.part_severity_tier(36),
+            RepairChannel::BrakeCircuit => self.part_severity_tier(37),
+            RepairChannel::Differential(i) => self.part_severity_tier(90 + i as i32),
+            RepairChannel::DriveShaft(c) => self.part_severity_tier(102 + (c as i32) * 20),
+            RepairChannel::BrakeCaliper(c) => self.part_severity_tier(108 + (c as i32) * 20),
+            RepairChannel::Damper(c) => self.part_severity_tier(101 + (c as i32) * 20),
+            RepairChannel::TopMount(c) => self.part_severity_tier(110 + (c as i32) * 20),
+            RepairChannel::ControlArm(c) => self.part_severity_tier(103 + (c as i32) * 20),
+            RepairChannel::SteeringRod(c) => self.part_severity_tier(104 + (c as i32) * 20),
+            RepairChannel::WheelHub(c) => self.part_severity_tier(111 + (c as i32) * 20),
+            RepairChannel::WheelRim(c) => self.part_severity_tier(105 + (c as i32) * 20),
+            RepairChannel::FrontBumper => self.part_severity_tier(50),
+            RepairChannel::RearBumper => self.part_severity_tier(51),
+            RepairChannel::Bonnet => self.part_severity_tier(44),
+            RepairChannel::RearWing => self.part_severity_tier(52),
+            RepairChannel::LeftDoor => self.part_severity_tier(40),
+            RepairChannel::RightDoor => self.part_severity_tier(42),
+            RepairChannel::Exhaust => self.part_severity_tier(46),
+            RepairChannel::HingedLock(i) => self.part_severity_tier(41 + (i as i32) * 2),
+            RepairChannel::ExhaustSpring => self.part_severity_tier(47),
+            RepairChannel::Windshield => self.part_severity_tier(28),
+            RepairChannel::Headlights => self.part_severity_tier(53),
+            RepairChannel::Bodywork => self.part_severity_tier(29),
         }
     }
 
@@ -1511,26 +1389,10 @@ impl VehicleDamageState {
     /// (`physics_id` authoritative first, falling back to `part_name` only for synthetic IDs).
     #[must_use]
     pub fn node_severity_tier(&self, physics_id: i32, part_name: &str) -> u8 {
-        self.node_severity_tier_with_fidelity(
-            physics_id,
-            part_name,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        )
-    }
-
-    /// Fidelity-aware discrete Service Park severity tier for an RBR `repair.ini` node.
-    #[must_use]
-    pub fn node_severity_tier_with_fidelity(
-        &self,
-        physics_id: i32,
-        part_name: &str,
-        fidelity: rbr_formats::FidelityMode,
-    ) -> u8 {
-        if let Some(ch) = Self::repair_channel_for_node_with_fidelity(physics_id, part_name, fidelity)
-        {
-            self.channel_severity_tier_with_fidelity(ch, fidelity)
+        if let Some(ch) = Self::repair_channel_for_node(physics_id, part_name) {
+            self.channel_severity_tier(ch)
         } else {
-            self.part_severity_tier_with_fidelity(physics_id, fidelity)
+            self.part_severity_tier(physics_id)
         }
     }
 
@@ -1549,17 +1411,8 @@ impl VehicleDamageState {
     /// rbr_sse_non4gb:0x00501b40, rbr_sse_non4gb:0x00501c10, rbr_sse_non4gb:0x00501c70,
     /// rbr_sse_non4gb:0x00501ce0, rbr_sse_non4gb:0x00501d40
     pub fn apply_nrepair(&mut self, physics_id: i32) {
-        self.apply_nrepair_with_fidelity(physics_id, rbr_formats::FidelityMode::AuthenticNgp75);
-    }
-
-    /// Fidelity-aware `NRepair::*Damage::vfn_01` repair by `physics_id`.
-    pub fn apply_nrepair_with_fidelity(
-        &mut self,
-        physics_id: i32,
-        fidelity: rbr_formats::FidelityMode,
-    ) {
-        if let Some(ch) = Self::repair_channel_for_node_with_fidelity(physics_id, "", fidelity) {
-            self.repair_channel_with_fidelity(ch, fidelity);
+        if let Some(ch) = Self::repair_channel_for_node(physics_id, "") {
+            self.repair_channel(ch);
         }
     }
 
@@ -1568,20 +1421,6 @@ impl VehicleDamageState {
     /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0, rbr_sse_non4gb:0x004f22b0
     #[must_use]
     pub fn repair_channel_for_part(part_name: &str) -> Option<RepairChannel> {
-        Self::repair_channel_for_part_with_fidelity(
-            part_name,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        )
-    }
-
-    /// Fidelity-aware variant of [`Self::repair_channel_for_part`] (`STAGE-B-S4-6`):
-    /// Stage B maps `"FrontDiff"` -> `Differential(1)` (Front) and `"CenterDiff"` ->
-    /// `Differential(0)` (Center) matching `CDrive::CDamage` `[Center, Front, Rear]`.
-    #[must_use]
-    pub fn repair_channel_for_part_with_fidelity(
-        part_name: &str,
-        fidelity: rbr_formats::FidelityMode,
-    ) -> Option<RepairChannel> {
         let low = part_name.trim().to_ascii_lowercase();
         if matches!(
             low.as_str(),
@@ -1658,22 +1497,10 @@ impl VehicleDamageState {
             return Some(RepairChannel::BrakeCircuit);
         }
         if matches!(low.as_str(), "frontdiff" | "front_diff" | "diff_f") {
-            return Some(RepairChannel::Differential(
-                if fidelity.fixes_service_park_nrepair_bugs() {
-                    1
-                } else {
-                    0
-                },
-            ));
+            return Some(RepairChannel::Differential(0));
         }
         if matches!(low.as_str(), "centerdiff" | "centre_diff" | "center_diff" | "diff_c") {
-            return Some(RepairChannel::Differential(
-                if fidelity.fixes_service_park_nrepair_bugs() {
-                    0
-                } else {
-                    1
-                },
-            ));
+            return Some(RepairChannel::Differential(1));
         }
         if matches!(low.as_str(), "reardiff" | "rear_diff" | "diff_r") {
             return Some(RepairChannel::Differential(2));
@@ -1757,23 +1584,6 @@ impl VehicleDamageState {
     /// Provenance: rbr_sse_non4gb:0x004f22b0, ngp_dll:0x10062fa0
     #[must_use]
     pub fn repair_channel_for_node(physics_id: i32, part_name: &str) -> Option<RepairChannel> {
-        Self::repair_channel_for_node_with_fidelity(
-            physics_id,
-            part_name,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        )
-    }
-
-    /// Fidelity-aware variant of [`Self::repair_channel_for_node`] (`STAGE-B-S4-6`):
-    /// Stage B maps `pid 90` (`FrontDiff`) -> `Differential(1)` (Front) and `pid 91` (`CenterDiff`)
-    /// -> `Differential(0)` (Center) matching `CDrive::CDamage` `[Center, Front, Rear]`.
-    #[must_use]
-    pub fn repair_channel_for_node_with_fidelity(
-        physics_id: i32,
-        part_name: &str,
-        fidelity: rbr_formats::FidelityMode,
-    ) -> Option<RepairChannel> {
-        let fix = fidelity.fixes_service_park_nrepair_bugs();
         match physics_id {
             10 => Some(RepairChannel::Radiator),
             11 => Some(RepairChannel::WaterPump),
@@ -1805,18 +1615,7 @@ impl VehicleDamageState {
             51 => Some(RepairChannel::RearBumper),
             52 => Some(RepairChannel::RearWing),
             53 => Some(RepairChannel::Headlights),
-            90..=92 => {
-                let idx = if fix {
-                    match physics_id {
-                        90 => 1, // FrontDiff -> diff[1] (Front)
-                        91 => 0, // CenterDiff -> diff[0] (Center)
-                        _ => 2,  // RearDiff -> diff[2] (Rear)
-                    }
-                } else {
-                    (physics_id - 90) as usize
-                };
-                Some(RepairChannel::Differential(idx))
-            }
+            90..=92 => Some(RepairChannel::Differential((physics_id - 90) as usize)),
             101 | 121 | 141 | 161 => Some(RepairChannel::Damper(((physics_id - 101) / 20) as usize)),
             102 | 122 | 142 | 162 => {
                 Some(RepairChannel::DriveShaft(((physics_id - 102) / 20) as usize))
@@ -1843,7 +1642,7 @@ impl VehicleDamageState {
             // Tyre (`106/116/126/146/166`), brake disc (`107+20c`, vanilla no-op), and brake pad
             // (`109+20c`, wear-managed) are handled by `StageWearState` in Service Park.
             106 | 107 | 109 | 116 | 126 | 127 | 129 | 146 | 147 | 149 | 166 | 167 | 169 => None,
-            _ => Self::repair_channel_for_part_with_fidelity(part_name, fidelity),
+            _ => Self::repair_channel_for_part(part_name),
         }
     }
 
@@ -1996,18 +1795,6 @@ impl VehicleDamageState {
     /// Repairs a single canonical [`RepairChannel`] without clearing unrelated subsystems,
     /// matching `NRepair::*Damage::vfn_01` (`rbr_sse_non4gb:0x005005f0..0x00501d40`).
     pub fn repair_channel(&mut self, channel: RepairChannel) {
-        self.repair_channel_with_fidelity(channel, rbr_formats::FidelityMode::AuthenticNgp75);
-    }
-
-    /// Fidelity-aware Service Park subsystem repair (`STAGE-B-S4-3`):
-    /// under `FidelityMode::StageBEnhanced`, `Gearbox` also restores `gearbox_oil_health = 1.0`
-    /// and `Bodywork` fully zeroes all 64 deformation zones (`0.0` instead of retail's `<= 0.15f`).
-    pub fn repair_channel_with_fidelity(
-        &mut self,
-        channel: RepairChannel,
-        fidelity: rbr_formats::FidelityMode,
-    ) {
-        let fix = fidelity.fixes_service_park_nrepair_bugs();
         match channel {
             RepairChannel::EngineBlock => {
                 self.engine_health = 1.0;
@@ -2042,20 +1829,14 @@ impl VehicleDamageState {
             }
             RepairChannel::Gearbox => {
                 // Retail `CGearboxDamage::vfn_01` (`0x005005f0`): restores `gear[0..9] = 1.0` and
-                // `gear_actuator_intact = 1`, leaving `gearbox_oil_health` untouched (`STAGE-B-S4-3`);
-                // Stage B also restores `gearbox_oil_health = 1.0`.
+                // `gear_actuator_intact = 1`, leaving `gearbox_oil_health` untouched.
                 self.gear_health = [1.0; 10];
                 self.gear_actuator_intact = true;
-                if fix {
-                    self.gearbox_oil_health = 1.0;
-                    self.gearbox_health = 1.0;
+                self.gearbox_health = if self.gearbox_oil_health.is_finite() {
+                    self.gearbox_oil_health.clamp(0.0, 1.0)
                 } else {
-                    self.gearbox_health = if self.gearbox_oil_health.is_finite() {
-                        self.gearbox_oil_health.clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                }
+                    1.0
+                };
             }
             RepairChannel::GearActuator => {
                 self.gear_actuator_intact = true;
@@ -2160,24 +1941,19 @@ impl VehicleDamageState {
             }
             RepairChannel::Bodywork => {
                 // Exact retail `CBodyWorkDamage::vfn_01` (`rbr_sse_non4gb:0x00500870`): clamps
-                // all 64 deformation zones to `<= 0.15f`; Stage B (`STAGE-B-S4-3`) zeroes them.
-                if fix {
-                    self.deform_raw = [0.0; 64];
-                    self.deform_zones = [0.0; 64];
-                } else {
-                    for d in &mut self.deform_raw {
-                        if !d.is_finite() || *d < 0.0 {
-                            *d = 0.0;
-                        } else if *d > 0.15 {
-                            *d = 0.15;
-                        }
+                // all 64 deformation zones to `<= 0.15f`.
+                for d in &mut self.deform_raw {
+                    if !d.is_finite() || *d < 0.0 {
+                        *d = 0.0;
+                    } else if *d > 0.15 {
+                        *d = 0.15;
                     }
-                    for d in &mut self.deform_zones {
-                        if !d.is_finite() || *d < 0.0 {
-                            *d = 0.0;
-                        } else if *d > 0.15 {
-                            *d = 0.15;
-                        }
+                }
+                for d in &mut self.deform_zones {
+                    if !d.is_finite() || *d < 0.0 {
+                        *d = 0.0;
+                    } else if *d > 0.15 {
+                        *d = 0.15;
                     }
                 }
                 self.deform_revision = self.deform_revision.wrapping_add(1);
@@ -2208,23 +1984,8 @@ impl VehicleDamageState {
     /// Repairs the subsystem corresponding to an RBR `repair.ini` node (`physics_id` first,
     /// `RBR!0x004f22b0`).
     pub fn repair_node(&mut self, physics_id: i32, part_name: &str) {
-        self.repair_node_with_fidelity(
-            physics_id,
-            part_name,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        );
-    }
-
-    /// Fidelity-aware `repair.ini` node repair (`STAGE-B-S4-3`, `STAGE-B-S4-6`).
-    pub fn repair_node_with_fidelity(
-        &mut self,
-        physics_id: i32,
-        part_name: &str,
-        fidelity: rbr_formats::FidelityMode,
-    ) {
-        if let Some(ch) = Self::repair_channel_for_node_with_fidelity(physics_id, part_name, fidelity)
-        {
-            self.repair_channel_with_fidelity(ch, fidelity);
+        if let Some(ch) = Self::repair_channel_for_node(physics_id, part_name) {
+            self.repair_channel(ch);
         }
     }
 }
@@ -2936,11 +2697,6 @@ pub struct PowertrainState {
     /// Retail `SGearSettings::neutral_lock` (`CS_NEUTRALLOCK`, `+0x10`): prevents sequential
     /// shift-down from 1st into Neutral/Reverse while moving.
     pub neutral_lock: bool,
-    /// Opt-in experimental `STAGE-B-S2-3` toggle (default `false`): injects late-combusted ALS
-    /// exhaust enthalpy into the pre-turbine `exhaust_chamber` on lifted-throttle high-RPM
-    /// overrun (`als_fac >= 2.0`, turbo + ALS-equipped cars only). Independent of `FidelityMode`
-    /// because NGP 7.5 cars were balanced around retail acoustic-only ALS pops.
-    pub experimental_als_enthalpy: bool,
     /// Retail `SGearSettings::gear_protection` (`GEAR_PROT`, `+0x18`): rejects sequential
     /// downshifts that would over-rev the engine above `1.05 * rpm_limit`.
     pub gear_protection: bool,
@@ -3040,7 +2796,6 @@ impl PowertrainState {
             backfire_cyl_cursor: 0,
             neutral_lock: false,
             gear_protection: false,
-            experimental_als_enthalpy: false,
         }
     }
 
@@ -4367,14 +4122,12 @@ fn step_engine_intake_thermo(
                 && state.omega_smooth > firing_min_omega
                 && state.cyl_firing[c]
                 && cyl_ignited;
-            let mut als_extra_fuel = 0.0f32;
             if firing {
                 state.combustion_heat_accum_j += m_fuel * q_lhv;
                 if cfg.engine.als_enabled && als_fac > 1.0 {
                     let m_unburned =
                         m_fuel * als_fac + if als_fac >= 2.0 { 0.0005 } else { 0.0 };
                     let extra = (m_unburned - m_fuel).max(0.0);
-                    als_extra_fuel = extra;
                     state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel + extra).min(2.0);
                     state.als_exhaust_energy_j =
                         (state.als_exhaust_energy_j + extra * q_lhv).min(60_000.0);
@@ -4400,9 +4153,6 @@ fn step_engine_intake_thermo(
                     } else {
                         0.0
                     };
-                if cfg.engine.als_enabled && als_fac >= 2.0 {
-                    als_extra_fuel = m_unburned;
-                }
                 state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel + m_unburned).min(2.0);
                 let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
                 if t_block_k > 400.0 && cyl_p_in > 0.0 {
@@ -4414,42 +4164,6 @@ fn step_engine_intake_thermo(
                         &mut state.lcg_seed,
                         dur,
                     );
-                }
-            }
-
-            // Opt-in experimental `STAGE-B-S2-3`: inject post-combusted ALS exhaust enthalpy
-            // (bypass air + late exhaust-manifold combustion) into the pre-turbine `exhaust_chamber`
-            // on lifted-throttle high-RPM overrun (`als_fac >= 2.0`, turbo + ALS-equipped cars only,
-            // excluding rev-limiter cut cylinders via `state.cyl_firing[c]`), naturally regulated by
-            // the existing NGP wastegate (`0x00517ec6`).
-            if state.experimental_als_enthalpy
-                && cfg.engine.is_turbo
-                && cfg.engine.als_enabled
-                && engine_running
-                && state.omega_smooth > firing_min_omega
-                && state.cyl_firing[c]
-                && als_fac >= 2.0
-                && als_extra_fuel > 0.0
-            {
-                let als_strength = ((als_fac - 1.0) / 10.0).clamp(0.0, 1.0);
-                let fuel_scale = (als_extra_fuel / 0.0005).clamp(0.25, 1.5);
-                let m_als = (0.55 * als_strength * v_cyl * rho_amb).max(1.0e-6);
-                let p_als = (3.8 * p_amb * als_strength * fuel_scale).min(4.75 * p_amb);
-                let mut als_parcel = GasChamber {
-                    mass: m_als,
-                    temp: 0.0,
-                    pressure: p_als,
-                    volume: v_cyl,
-                };
-                als_parcel.compute_temp(GAS_R_AIR);
-                if als_parcel.temp.is_finite() && als_parcel.temp > 0.0 {
-                    als_parcel.temp = als_parcel.temp.clamp(900.0, 2_600.0);
-                    als_parcel.compute_pressure(GAS_R_AIR);
-                    state.exhaust_chamber.add_adiabatic(als_parcel, GAS_R_AIR);
-                    if state.exhaust_chamber.temp > 3_200.0 {
-                        state.exhaust_chamber.temp = 3_200.0;
-                        state.exhaust_chamber.compute_pressure(GAS_R_AIR);
-                    }
                 }
             }
         }
@@ -7138,113 +6852,6 @@ mod rpl_damage_snapshot_tests {
     }
 
     #[test]
-    fn stage_b_s2_3_experimental_als_enthalpy_retains_off_throttle_spool_and_keeps_wot_invariant() {
-        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
-        let c3_dir = game_root.join("Physics/Citroen C3 WRC 2017");
-        if !c3_dir.is_dir() {
-            return;
-        }
-        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).unwrap();
-        let cfg = CarPhysicsConfig::load(
-            &vfs,
-            "Citroen C3 WRC 2017",
-            &rbr_formats::vfs::CarPhysicsSource::Directory(c3_dir),
-            crate::surface::StageSurface::Gravel,
-        )
-        .unwrap();
-        assert!(cfg.engine.is_turbo && cfg.engine.als_enabled);
-
-        let dt = 1.0 / 300.0;
-        let omega_hi = 6_000.0 * RAD_PER_SEC_PER_RPM;
-        let w_om = omega_hi / cfg.drive.total_ratio(4).max(1.0);
-        let mut inp = PowertrainStepInput {
-            wheel_omega: [w_om; 4],
-            car_speed_mps: 35.0,
-            throttle: 1.0,
-            clutch: 0.0,
-            auto_clutch: true,
-            dt,
-            ..PowertrainStepInput::default()
-        };
-
-        // 1. WOT spool for 1.5 s must be bit-for-bit invariant (ALS only activates on lifted throttle `als_fac >= 2.0`).
-        let mut st_off = PowertrainState::new(&cfg);
-        let mut st_exp = PowertrainState::new(&cfg);
-        st_exp.experimental_als_enthalpy = true;
-        let mut dmg_off = VehicleDamageState::default();
-        let mut dmg_exp = VehicleDamageState::default();
-        for _ in 0..450 {
-            st_off.engine_omega = omega_hi;
-            st_exp.engine_omega = omega_hi;
-            let _ = step_powertrain(&cfg, &mut st_off, &mut dmg_off, inp);
-            let _ = step_powertrain(&cfg, &mut st_exp, &mut dmg_exp, inp);
-        }
-        assert_eq!(
-            st_off.turbo_omega.to_bits(),
-            st_exp.turbo_omega.to_bits(),
-            "WOT spool must be 0-ULP identical when experimental ALS enthalpy is enabled"
-        );
-        assert_eq!(st_off.boost_bar.to_bits(), st_exp.boost_bar.to_bits());
-
-        // 2. Lift throttle 1.0 -> 0.0 for 0.8 s at 6,000 RPM (`als_fac >= 2.0`):
-        //    Experimental ALS must retain measurably higher turbine speed & exhaust pressure
-        //    while staying strictly finite and below max turbo speed.
-        inp.throttle = 0.0;
-        for _ in 0..240 {
-            st_off.engine_omega = omega_hi;
-            st_exp.engine_omega = omega_hi;
-            let _ = step_powertrain(&cfg, &mut st_off, &mut dmg_off, inp);
-            let _ = step_powertrain(&cfg, &mut st_exp, &mut dmg_exp, inp);
-            assert!(st_exp.exhaust_chamber.temp.is_finite() && st_exp.exhaust_chamber.temp > 0.0);
-            assert!(st_exp.turbo_omega.is_finite() && st_exp.turbo_omega <= TURBO_OMEGA_MAX_RAD_S);
-        }
-        assert!(
-            st_exp.turbo_rpm > st_off.turbo_rpm + 5_000.0,
-            "experimental ALS must retain substantially higher off-throttle turbo RPM: off={:.0}, exp={:.0}",
-            st_off.turbo_rpm,
-            st_exp.turbo_rpm
-        );
-        assert!(
-            st_exp.exhaust_chamber.pressure > st_off.exhaust_chamber.pressure + 10_000.0,
-            "experimental ALS must elevate pre-turbine exhaust pressure off-throttle: off={:.0} Pa, exp={:.0} Pa",
-            st_off.exhaust_chamber.pressure,
-            st_exp.exhaust_chamber.pressure
-        );
-
-        // 3. Re-apply WOT for 0.25 s: experimental ALS must recover boost faster than retail.
-        inp.throttle = 1.0;
-        for _ in 0..75 {
-            st_off.engine_omega = omega_hi;
-            st_exp.engine_omega = omega_hi;
-            let _ = step_powertrain(&cfg, &mut st_off, &mut dmg_off, inp);
-            let _ = step_powertrain(&cfg, &mut st_exp, &mut dmg_exp, inp);
-        }
-        assert!(
-            st_exp.boost_bar > st_off.boost_bar + 0.05,
-            "experimental ALS must recover boost faster on throttle re-application: off={:.3} bar, exp={:.3} bar",
-            st_off.boost_bar,
-            st_exp.boost_bar
-        );
-
-        // 4. Non-ALS turbo car (`als_enabled = false`) must be 0-ULP invariant even with toggle ON.
-        let mut cfg_no_als = cfg.clone();
-        cfg_no_als.engine.als_enabled = false;
-        let mut na_off = PowertrainState::new(&cfg_no_als);
-        let mut na_exp = PowertrainState::new(&cfg_no_als);
-        na_exp.experimental_als_enthalpy = true;
-        let mut d1 = VehicleDamageState::default();
-        let mut d2 = VehicleDamageState::default();
-        inp.throttle = 0.0;
-        for _ in 0..120 {
-            na_off.engine_omega = omega_hi;
-            na_exp.engine_omega = omega_hi;
-            let _ = step_powertrain(&cfg_no_als, &mut na_off, &mut d1, inp);
-            let _ = step_powertrain(&cfg_no_als, &mut na_exp, &mut d2, inp);
-        }
-        assert_eq!(na_off.turbo_omega.to_bits(), na_exp.turbo_omega.to_bits());
-    }
-
-    #[test]
     fn two_parcel_thermostat_mixer_and_water_pump_gate() {
         let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
         let cfg = CarPhysicsConfig::from_documents(
@@ -7372,64 +6979,26 @@ mod rpl_damage_snapshot_tests {
         assert!((rt.diff_health[0] - 0.7).abs() < 1e-5);
         assert!(!rt.brake_caliper_intact[1]);
 
-        // Stage B (`FidelityMode::StageBEnhanced`, `STAGE-B-S4-3` & `STAGE-B-S4-6`) vs Stage A:
-        let stage_b = rbr_formats::FidelityMode::StageBEnhanced;
-        // 1. Bodywork: Stage B zeroes all 64 zones cleanly instead of clamping to 0.15.
-        let mut dmg_b = VehicleDamageState {
-            deform_raw: [0.72; 64],
-            deform_zones: [0.72; 64],
+        // Retail `NRepair` parity checks (`0x00500d60`, `0x00500cb0`, `0x00500b90`, `0x00501520`):
+        let mut dmg_r = VehicleDamageState {
+            radiator_damage: 0.15,
             ..VehicleDamageState::default()
         };
-        dmg_b.apply_nrepair_with_fidelity(29, stage_b);
-        assert_eq!(dmg_b.deform_raw[0], 0.0);
-        assert_eq!(dmg_b.deform_zones[0], 0.0);
-        // 2. Gearbox: Stage B restores `gearbox_oil_health = 1.0` too.
-        dmg_b.gear_health[2] = 0.45;
-        dmg_b.gearbox_oil_health = 0.55;
-        dmg_b.apply_nrepair_with_fidelity(30, stage_b);
-        assert_eq!(dmg_b.gearbox_oil_health, 1.0);
-        assert_eq!(dmg_b.gearbox_health, 1.0);
-        // 3. Sorted radiator (`0.90` -> tier 3 reachable!) & turbo hosing (`[0.0, 0.02, 0.05] -> [0,2,3], >0.05 -> 4`).
-        dmg_b.radiator_damage = 0.15; // 1 - 0.15 = 0.85 <= 0.90 -> Stage A=2, Stage B=3!
-        assert_eq!(dmg_b.part_severity_tier(10), 2);
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(10, stage_b), 3);
-        dmg_b.turbo_hosing_damage = 0.0;
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(21, stage_b), 0);
-        dmg_b.turbo_hosing_damage = 0.01;
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(21, stage_b), 2);
-        dmg_b.turbo_hosing_damage = 0.03; // Stage A=2, Stage B=3!
-        assert_eq!(dmg_b.part_severity_tier(21), 2);
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(21, stage_b), 3);
-        dmg_b.turbo_hosing_damage = 0.08; // Stage A=0 (falls past table), Stage B=4!
-        assert_eq!(dmg_b.part_severity_tier(21), 0);
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(21, stage_b), 4);
-        // 4. Turbo `> 0.80` clamps to tier 4 in Stage B (falls past to 0 in Stage A), and `0.0` stays `0`.
-        dmg_b.turbo_damage = 0.0;
-        dmg_b.turbo_oil_damage = 0.0;
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(20, stage_b), 0);
-        dmg_b.turbo_damage = 0.15;
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(20, stage_b), 1);
-        dmg_b.turbo_damage = 0.92;
-        dmg_b.turbo_oil_damage = 0.0;
-        assert_eq!(dmg_b.part_severity_tier(20), 0);
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(20, stage_b), 4);
-        dmg_b.turbo_damage = 0.0;
-        dmg_b.turbo_oil_damage = 0.92;
-        assert_eq!(dmg_b.part_severity_tier(20), 0);
-        assert_eq!(dmg_b.part_severity_tier_with_fidelity(20, stage_b), 4);
-        // 5. `repair.ini` `pid 90 (FrontDiff)` / `pid 91 (CenterDiff)` symmetric diff mapping (`STAGE-B-S4-6`):
-        // Break ONLY Front diff (`diff_intact[1] = false`), keep Center (`diff_intact[0]`) intact.
-        dmg_b.diff_intact = [true, false, true];
-        dmg_b.diff_health = [1.0, 0.2, 1.0];
-        // Stage A bug: `pid 90` checks Center (`0`), `pid 91` checks Front (`4`).
-        assert_eq!(dmg_b.node_severity_tier(90, "FrontDiff"), 0);
-        assert_eq!(dmg_b.node_severity_tier(91, "CenterDiff"), 4);
-        // Stage B fix: `pid 90 (FrontDiff)` checks & repairs Front (`diff[1]`), `pid 91 (CenterDiff)` checks Center (`diff[0]`).
-        assert_eq!(dmg_b.node_severity_tier_with_fidelity(90, "FrontDiff", stage_b), 4);
-        assert_eq!(dmg_b.node_severity_tier_with_fidelity(91, "CenterDiff", stage_b), 0);
-        dmg_b.repair_node_with_fidelity(90, "FrontDiff", stage_b);
-        assert!(dmg_b.diff_intact[1] && dmg_b.diff_health[1] == 1.0);
-        assert_eq!(dmg_b.node_severity_tier_with_fidelity(90, "FrontDiff", stage_b), 0);
+        assert_eq!(dmg_r.part_severity_tier(10), 2);
+        dmg_r.turbo_hosing_damage = 0.03;
+        assert_eq!(dmg_r.part_severity_tier(21), 2);
+        dmg_r.turbo_hosing_damage = 0.08;
+        assert_eq!(dmg_r.part_severity_tier(21), 0);
+        dmg_r.turbo_damage = 0.92;
+        dmg_r.turbo_oil_damage = 0.0;
+        assert_eq!(dmg_r.part_severity_tier(20), 0);
+        dmg_r.turbo_damage = 0.0;
+        dmg_r.turbo_oil_damage = 0.92;
+        assert_eq!(dmg_r.part_severity_tier(20), 0);
+        dmg_r.diff_intact = [true, false, true];
+        dmg_r.diff_health = [1.0, 0.2, 1.0];
+        assert_eq!(dmg_r.node_severity_tier(90, "FrontDiff"), 0);
+        assert_eq!(dmg_r.node_severity_tier(91, "CenterDiff"), 4);
         assert!((rt.steering_rod_damage[0] - 0.3).abs() < 1e-5);
         assert!((rt.control_arm_damage[1] - 0.6).abs() < 1e-5);
         assert!((rt.rim_axial_quadrant_damage[0][3] - 0.4).abs() < 1e-5);

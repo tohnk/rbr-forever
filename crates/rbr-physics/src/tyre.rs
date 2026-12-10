@@ -331,7 +331,6 @@ pub fn step_static_scrub_aligning_torque(
     mu_lat: f32,
     v_hub_mag: f32,
     dt: f32,
-    symmetric_stage_b: bool,
 ) -> f32 {
     if !grounded || !v_hub_mag.is_finite() || !dt.is_finite() || dt <= 0.0 {
         state.scrub_heading_world = wheel_rear;
@@ -362,17 +361,10 @@ pub fn step_static_scrub_aligning_torque(
         * static_blend;
     let relax = (v_hub_mag.abs().clamp(0.3, 100.0) - 0.3) * dt;
     let mut modified = false;
-    if relax > 0.0 {
-        if symmetric_stage_b {
-            if lat_proj.abs() > 0.0 {
-                lat_proj = lat_proj.signum() * (lat_proj.abs() - relax).max(0.0);
-                modified = true;
-            }
-        } else if lat_proj > 0.0 {
-            // Retail `0x00531e80` quirk: only relaxes positive `lat_proj` in Stage A.
-            lat_proj = (lat_proj - relax).max(0.0);
-            modified = true;
-        }
+    if relax > 0.0 && lat_proj > 0.0 {
+        // Retail `0x00531e80`: relaxes positive `lat_proj` only.
+        lat_proj = (lat_proj - relax).max(0.0);
+        modified = true;
     }
     if lat_proj.abs() > max_lat {
         lat_proj = lat_proj.signum() * max_lat;
@@ -1701,7 +1693,7 @@ mod wave6_low_tests {
         let lat0 = glam::Vec3::X;
         // Prime stationary heading aligned with `rear0`.
         let mz0 = step_static_scrub_aligning_torque(
-            &mut st, true, n, rear0, lat0, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
+            &mut st, true, n, rear0, lat0, 4500.0, 1.0, 0.0, 1.0 / 360.0,
         );
         assert!(mz0.abs() < 1e-5);
 
@@ -1713,28 +1705,28 @@ mod wave6_low_tests {
         let rear_s = glam::Vec3::new(-ang.sin(), ang.cos(), 0.0);
         let lat_s = glam::Vec3::new(ang.cos(), ang.sin(), 0.0);
         let mz_scrub = step_static_scrub_aligning_torque(
-            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 0.0, 1.0 / 360.0,
         );
         assert!(
             (-90.001..-10.0).contains(&mz_scrub),
             "stationary +15 deg left steer must produce NEGATIVE restoring scrub torque in [-90, -10) N·m, got {mz_scrub}"
         );
 
-        // Stage A creep relaxation at `v_hub = 1.0 m/s` decays positive `lat_proj` (left steer) toward 0.
+        // Retail creep relaxation at `v_hub = 1.0 m/s` decays positive `lat_proj` (left steer) toward 0.
         let mz_before = step_static_scrub_aligning_torque(
-            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 1.0, 0.05, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 1.0, 0.05,
         );
         let mz_after = step_static_scrub_aligning_torque(
-            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 1.0, 0.05, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 1.0, 0.05,
         );
         assert!(
             mz_after.abs() < mz_before.abs(),
-            "Stage A creep relaxation at v_hub=1.0 m/s must decay left-steer scrub torque: before={mz_before} after={mz_after}"
+            "Retail creep relaxation at v_hub=1.0 m/s must decay left-steer scrub torque: before={mz_before} after={mz_after}"
         );
 
         // High hub speed (`v_hub = 3.0 m/s`, `static_blend = 0`): returns 0.0 and snaps heading to `wheel_rear`.
         let mz_fast = step_static_scrub_aligning_torque(
-            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 3.0, 1.0 / 360.0, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 3.0, 1.0 / 360.0,
         );
         assert_eq!(mz_fast, 0.0);
         assert!((st.scrub_heading_world - rear_s).length() < 1e-5);

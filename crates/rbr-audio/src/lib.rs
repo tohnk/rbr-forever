@@ -2843,8 +2843,15 @@ impl AudioEngine {
                 StageEvent::DamageSpeech(kind) => {
                     // Retail `RBR!0x004ab95c`: suppress damage callouts in Replay mode;
                     // `RBR!0x004dd4d0` inserts `Damage` priority ahead of queued `PaceNote`s.
+                    // Retail `CCarSound::OnEngineFire` (`0x004ae3a0`) / `OnDamper` (`0x004ae260`)
+                    // swap `SuspensionBroke` (`weve_got_fire.ogg`) and `EngineFire` (`sus_broke.ogg`).
+                    let retail_idx = match kind {
+                        DamageSpeechKind::SuspensionBroke => DamageSpeechKind::EngineFire.index(),
+                        DamageSpeechKind::EngineFire => DamageSpeechKind::SuspensionBroke.index(),
+                        other => other.index(),
+                    };
                     if self.music_mode != MusicMode::Replay
-                        && let Some(clip) = &self.sfx.damage_speech[kind.index()]
+                        && let Some(clip) = &self.sfx.damage_speech[retail_idx]
                     {
                         self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
                             clip: Arc::clone(clip),
@@ -2856,32 +2863,35 @@ impl AudioEngine {
                 }
                 StageEvent::IncidentSpeech(kind) => {
                     // Retail `RBR!0x00577567`: suppress incident callouts in Replay mode.
-                    // `RBR!0x004b7d22..0x004b7d43`: `SpectatorChopper` purges active & queued speech.
+                    // Retail `CRallyIncidentSnd` (`RBR!0x004b7d10`): clears/stops `CDXSpeech` and
+                    // formats `snd_chopper.wav` into a stack buffer without ever calling Enqueue.
                     if self.music_mode != MusicMode::Replay {
-                        let purge_queue = matches!(kind, IncidentSpeechKind::SpectatorChopper);
-                        let clip_opt = match kind {
+                        match kind {
                             IncidentSpeechKind::SpectatorChopper => {
-                                self.sfx.incident_chopper.as_ref().map(Arc::clone)
+                                self.clear_codriver_queue();
                             }
                             IncidentSpeechKind::SendHeli => {
-                                self.sfx.incident_sendheli.as_ref().map(Arc::clone)
+                                if let Some(clip) = self.sfx.incident_sendheli.as_ref().map(Arc::clone) {
+                                    self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
+                                        clip,
+                                        priority: SpeechPriority::Incident,
+                                        gain: 0.95,
+                                        purge_queue: false,
+                                    });
+                                }
                             }
                             IncidentSpeechKind::WrongWay => {
                                 if !self.sfx.incident_wrong_way.is_empty() {
                                     let idx = self.next_idx(self.sfx.incident_wrong_way.len());
-                                    Some(Arc::clone(&self.sfx.incident_wrong_way[idx]))
-                                } else {
-                                    None
+                                    let clip = Arc::clone(&self.sfx.incident_wrong_way[idx]);
+                                    self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
+                                        clip,
+                                        priority: SpeechPriority::Incident,
+                                        gain: 0.95,
+                                        purge_queue: false,
+                                    });
                                 }
                             }
-                        };
-                        if let Some(clip) = clip_opt {
-                            self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
-                                clip,
-                                priority: SpeechPriority::Incident,
-                                gain: 0.95,
-                                purge_queue,
-                            });
                         }
                     }
                 }
@@ -5338,13 +5348,24 @@ mod tests {
             ae.set_music_mode(MusicMode::Off);
             ae.handle_stage_events(&[
                 StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp),
-                StageEvent::IncidentSpeech(IncidentSpeechKind::SpectatorChopper),
+                StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli),
                 StageEvent::ImpactReaction { intensity: 1.0 },
             ]);
             assert_eq!(
                 ae.pending_command_count(),
                 3,
-                "Non-replay interior mode must enqueue DamageSpeech, IncidentSpeech, and ImpactReaction"
+                "Non-replay interior mode must enqueue DamageSpeech, SendHeli, and ImpactReaction"
+            );
+            // Retail `CRallyIncidentSnd` (`0x004b7d10`): `SpectatorChopper` clears queued speech
+            // commands (`DamageSpeech` + `SendHeli`) and emits `ClearSpeech` without enqueuing
+            // `snd_chopper.wav` (leaving `ImpactReaction` + `ClearSpeech` = 2 pending commands).
+            ae.handle_stage_events(&[StageEvent::IncidentSpeech(
+                IncidentSpeechKind::SpectatorChopper,
+            )]);
+            assert_eq!(
+                ae.pending_command_count(),
+                2,
+                "SpectatorChopper must clear queued speech without enqueuing snd_chopper.wav (0x004b7d10)"
             );
 
             // 5. Birdstrike audio (`[IMPACT::VARIOUS]` -> `birdhit.wav`) loads from shipped assets

@@ -167,32 +167,15 @@ impl Default for AiDriverRuntimeState {
 impl AiDriverRuntimeState {
     /// Retail `CAIDriver::GetEffectiveTechnique` (`rbr_sse_non4gb:0x005cd370`, jtab `0x5cd3b4`):
     /// `0 -> base`, `1..=5 -> max(1, base - 1)`, `6 -> max(1, base - 2)`, **`7 -> base`**
-    /// (Stage A retail quirk `STAGE-B-S4-4`).
+    /// (retail quirk `STAGE-B-S4-4`).
     ///
     /// Provenance: rbr_sse_non4gb:0x005cd370
     #[must_use]
     pub fn effective_technique(&self, base_technique: u8) -> u8 {
-        self.effective_technique_with_fidelity(
-            base_technique,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        )
-    }
-
-    /// Fidelity-aware `CAIDriver::GetEffectiveTechnique` (`STAGE-B-S4-4`):
-    /// Stage B maps injury level `7` to `max(1, base - 2)` instead of retail's `base`.
-    ///
-    /// Provenance: rbr_sse_non4gb:0x005cd370
-    #[must_use]
-    pub fn effective_technique_with_fidelity(
-        &self,
-        base_technique: u8,
-        fidelity: rbr_formats::FidelityMode,
-    ) -> u8 {
         let base = i32::from(base_technique.clamp(1, 5));
         match self.driver_injury {
             1..=5 => (base - 1).max(1) as u8,
             6 => (base - 2).max(1) as u8,
-            7 if fidelity.fixes_ai_damage_and_injury_bugs() => (base - 2).max(1) as u8,
             _ => base as u8,
         }
     }
@@ -673,9 +656,6 @@ pub struct ServiceParkSession {
     pub post_complete_delay_s: f32,
     /// `true` once live ticking or `start_repairs()` has advanced `remaining_s`.
     pub live_clock_used: bool,
-    /// Active Stage A/B fidelity mode governing `NRepair` tier evaluation and repair actions
-    /// (`STAGE-B-S4-3`, `STAGE-B-S4-6`).
-    pub fidelity_mode: rbr_formats::FidelityMode,
 }
 
 impl ServiceParkSession {
@@ -725,33 +705,6 @@ impl ServiceParkSession {
         skill_tier: usize,
         mechanic_count: usize,
     ) -> Self {
-        Self::from_damage_and_wear_with_fidelity(
-            rally_name,
-            completed_stage_index,
-            tree,
-            damage,
-            wear,
-            allowed_minutes,
-            skill_tier,
-            mechanic_count,
-            rbr_formats::FidelityMode::AuthenticNgp75,
-        )
-    }
-
-    /// Fidelity-aware Service Park builder (`STAGE-B-S4-3`, `STAGE-B-S4-6`).
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_damage_and_wear_with_fidelity(
-        rally_name: String,
-        completed_stage_index: usize,
-        tree: Option<&RepairPartTree>,
-        damage: &VehicleDamageState,
-        wear: &StageWearState,
-        allowed_minutes: u32,
-        skill_tier: usize,
-        mechanic_count: usize,
-        fidelity_mode: rbr_formats::FidelityMode,
-    ) -> Self {
         let mechanic_count =
             mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
         let clean_wear = wear.sanitized();
@@ -787,14 +740,10 @@ impl ServiceParkSession {
                 }
                 return (0, 0.0);
             }
-            let Some(ch) = VehicleDamageState::repair_channel_for_node_with_fidelity(
-                physics_id,
-                part_name,
-                fidelity_mode,
-            ) else {
+            let Some(ch) = VehicleDamageState::repair_channel_for_node(physics_id, part_name) else {
                 return (0, 0.0);
             };
-            let tier = damage.channel_severity_tier_with_fidelity(ch, fidelity_mode);
+            let tier = damage.channel_severity_tier(ch);
             let d = damage.channel_damage_01(ch).clamp(0.0, 1.0);
             (tier, d)
         };
@@ -931,11 +880,7 @@ impl ServiceParkSession {
                     });
                     continue;
                 }
-                let Some(ch) = VehicleDamageState::repair_channel_for_node_with_fidelity(
-                    pid,
-                    &pname,
-                    fidelity_mode,
-                ) else {
+                let Some(ch) = VehicleDamageState::repair_channel_for_node(pid, &pname) else {
                     continue;
                 };
                 if covered_channels.contains(&ch) || tier == 0 {
@@ -948,11 +893,9 @@ impl ServiceParkSession {
                 while let Some(cidx) = stack.pop() {
                     let cnode = &tree_nodes[cidx];
                     covered_descendants.push((cnode.physics_id, cnode.part_name.clone()));
-                    if let Some(child_ch) = VehicleDamageState::repair_channel_for_node_with_fidelity(
-                        cnode.physics_id,
-                        &cnode.part_name,
-                        fidelity_mode,
-                    ) && !covered_channels.contains(&child_ch)
+                    if let Some(child_ch) =
+                        VehicleDamageState::repair_channel_for_node(cnode.physics_id, &cnode.part_name)
+                        && !covered_channels.contains(&child_ch)
                     {
                         covered_channels.push(child_ch);
                     }
@@ -1108,9 +1051,7 @@ impl ServiceParkSession {
         };
 
         for (name, pid, imp, base_s) in fallback_parts {
-            let Some(ch) =
-                VehicleDamageState::repair_channel_for_node_with_fidelity(pid, name, fidelity_mode)
-            else {
+            let Some(ch) = VehicleDamageState::repair_channel_for_node(pid, name) else {
                 continue;
             };
             if covered_channels.contains(&ch) {
@@ -1125,7 +1066,7 @@ impl ServiceParkSession {
             {
                 continue;
             }
-            let tier = damage.channel_severity_tier_with_fidelity(ch, fidelity_mode);
+            let tier = damage.channel_severity_tier(ch);
             if tier > 0 {
                 let d = damage.channel_damage_01(ch).clamp(0.0, 1.0);
                 covered_channels.push(ch);
@@ -1181,7 +1122,6 @@ impl ServiceParkSession {
             repair_in_progress: false,
             post_complete_delay_s: 0.0,
             live_clock_used: false,
-            fidelity_mode,
         }
     }
 
@@ -1788,10 +1728,10 @@ impl ServiceParkSession {
                 *brake_wear = [0.0; 4];
                 continue;
             }
-            damage.repair_node_with_fidelity(item.physics_id, &item.part_name, self.fidelity_mode);
+            damage.repair_node(item.physics_id, &item.part_name);
             Self::maybe_reset_corner_brake_wear(item.physics_id, &item.part_name, brake_wear);
             for (desc_pid, desc_name) in &item.covered_descendants {
-                damage.repair_node_with_fidelity(*desc_pid, desc_name, self.fidelity_mode);
+                damage.repair_node(*desc_pid, desc_name);
                 Self::maybe_reset_corner_brake_wear(*desc_pid, desc_name, brake_wear);
             }
         }
@@ -1929,9 +1869,6 @@ pub struct RallyCampaign {
     pub ai_runtime: BTreeMap<String, AiDriverRuntimeState>,
     /// Per-team retail budget/spend state (`0x005d6a00`, `0x005d6df0`, `0x005d23d0`).
     pub ai_team_budgets: Vec<AiTeamBudgetState>,
-    /// Stage A/B fidelity mode governing AI ratings/repairs, Service Park repairs, and Season
-    /// stage precipitation evolution (`STAGE-B-S4-3`, `STAGE-B-S4-4`, `STAGE-B-S4-6`, `STAGE-B-S4-7`).
-    pub fidelity_mode: rbr_formats::FidelityMode,
 }
 
 impl RallyCampaign {
@@ -2144,35 +2081,16 @@ impl RallyCampaign {
             ai_false_starts: BTreeMap::new(),
             ai_runtime,
             ai_team_budgets,
-            fidelity_mode: rbr_formats::FidelityMode::default(),
         }
     }
 
-    /// Updates the campaign's Stage A/B fidelity mode, propagating into persistent damage.
-    /// An already-open Service Park session keeps its entry fidelity mode pinned so toggling
-    /// fidelity mid-service cannot remap `pid 90`/`91` differentials against stale item lists.
-    pub fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
-        self.fidelity_mode = mode;
-        self.persistent_damage.stage_b_deform_propagate_all =
-            mode.fixes_deform_neighbor_propagation();
-    }
-
-    /// Returns `(start_precip, target_precip)` for the current stage (`STAGE-B-S4-7`):
-    /// - Stage A (`AuthenticNgp75`): matches retail `0x005d0640`/`0x005d0660` (`target == start`).
-    /// - Stage B (`StageBEnhanced`): ramps toward the next itinerary stage's `precip_intensity`
-    ///   so Season forecasts evolve organically across legs.
+    /// Returns `(start_precip, target_precip)` for the current stage matching retail
+    /// `0x005d0640`/`0x005d0660` (`target == start`, `STAGE-B-S4-7`).
     #[must_use]
     pub fn current_stage_precip_ramp(&self) -> Option<(f32, f32)> {
         let cur = self.current_stage()?;
         let start = cur.precip_intensity.clamp(0.0, 100.0);
-        let target = if self.fidelity_mode.fixes_weather_and_wind_bugs() {
-            self.itinerary
-                .get(self.current_stage_idx + 1)
-                .map_or(start, |next| next.precip_intensity.clamp(0.0, 100.0))
-        } else {
-            start
-        };
-        Some((start, target))
+        Some((start, start))
     }
 
     /// Builds a full Championship rally from `SeasonData` by index (`0..season.rallies.len()`).
@@ -2446,14 +2364,10 @@ impl RallyCampaign {
                     for &(check_type, check_val) in &checks {
                         // Retail `0x005c971a..0x005c97fa`: re-query damaged car & injured driver
                         // ratings on every check (`0x005cce30/60/90` + `0x005cd370`).
-                        let eff_tech =
-                            rt.effective_technique_with_fidelity(base_tech, self.fidelity_mode);
-                        let eff_ctrl = car_ref
-                            .effective_control_with_fidelity(&rt.part_damage, self.fidelity_mode);
-                        let eff_pwr = car_ref
-                            .effective_power_with_fidelity(&rt.part_damage, self.fidelity_mode);
-                        let eff_hand = car_ref
-                            .effective_handling_with_fidelity(&rt.part_damage, self.fidelity_mode);
+                        let eff_tech = rt.effective_technique(base_tech);
+                        let eff_ctrl = car_ref.effective_control(&rt.part_damage);
+                        let eff_pwr = car_ref.effective_power(&rt.part_damage);
+                        let eff_hand = car_ref.effective_handling(&rt.part_damage);
                         let (skill_sum, par_idx) = match check_type {
                             0 => (
                                 mat_mod + i32::from(eff_tech) + i32::from(eff_hand) + i32::from(eff_ctrl),
@@ -2696,8 +2610,7 @@ impl RallyCampaign {
 
                     // Retail `CAICarDmgPenaltyTable` (`0x005c9d73..0x005c9dd4`):
                     // excess over effective technique (`0x005cd370`).
-                    let eff_tech_end =
-                        rt.effective_technique_with_fidelity(base_tech, self.fidelity_mode);
+                    let eff_tech_end = rt.effective_technique(base_tech);
                     let dmg_sum: u32 = rt.part_damage.iter().map(|&p| u32::from(p)).sum();
                     let dmg_excess = dmg_sum.saturating_sub(u32::from(eff_tech_end));
                     if dmg_excess > 0 {
@@ -2934,14 +2847,10 @@ impl RallyCampaign {
             if !exited_early && rt.part_damage[0] != 0 && try_repair_and_check_stop(0, rt) {
                 exited_early = true;
             }
-            // Pass 3 (`0x5ca511..0x5ca6e0`):
-            // - Stage A (`AuthenticNgp75`): retail `dmg + stat` (+20 penalty for `dmg == 1`),
-            //   picking lowest score (so `dmg == 2` ranks ahead of `dmg == 3`).
-            // - Stage B (`StageBEnhanced`, `STAGE-B-S4-6`): severity-first priority (`dmg == 3`
-            //   before `dmg == 2` before `dmg == 1`), breaking ties by lowest stat.
+            // Pass 3 (`0x5ca511..0x5ca6e0`, `STAGE-B-S4-6`): retail `dmg + stat` (+20 penalty for
+            // `dmg == 1`), picking lowest score (so `dmg == 2` ranks ahead of `dmg == 3`).
             if !exited_early {
-                let eff_tech = rt.effective_technique_with_fidelity(base_tech, self.fidelity_mode);
-                let stage_b_pass3 = self.fidelity_mode.fixes_ai_damage_and_injury_bugs();
+                let eff_tech = rt.effective_technique(base_tech);
                 let mut tried = [false; 8];
                 loop {
                     let mut best: Option<(usize, u32)> = None;
@@ -2951,15 +2860,10 @@ impl RallyCampaign {
                             continue;
                         }
                         let stat = if matches!(part_id, 3..=5) { speed } else { eff_tech };
-                        let score = if stage_b_pass3 {
-                            u32::from(4u8.saturating_sub(dmg.min(4))) * 16 + u32::from(stat)
-                        } else {
-                            let mut s = u32::from(dmg) + u32::from(stat);
-                            if dmg == 1 {
-                                s += 20;
-                            }
-                            s
-                        };
+                        let mut score = u32::from(dmg) + u32::from(stat);
+                        if dmg == 1 {
+                            score += 20;
+                        }
                         if best.is_none_or(|(_, bs)| score < bs) {
                             best = Some((part_id, score));
                         }
@@ -3089,8 +2993,6 @@ impl RallyCampaign {
         if !self.persistent_damage.is_car_drivable() && non_final_stage {
             if self.superally_enabled {
                 self.persistent_damage = VehicleDamageState::default();
-                self.persistent_damage.stage_b_deform_propagate_all =
-                    self.fidelity_mode.fixes_deform_neighbor_propagation();
             } else {
                 if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
                     player.retired = true;
@@ -3122,7 +3024,7 @@ impl RallyCampaign {
 
         if let Some(service_mins) = stage.service_after_minutes {
             self.apply_ai_service_park(service_mins);
-            self.active_service_park = Some(ServiceParkSession::from_damage_and_wear_with_fidelity(
+            self.active_service_park = Some(ServiceParkSession::from_damage_and_wear(
                 self.title.clone(),
                 self.current_stage_idx,
                 repair_tree,
@@ -3131,7 +3033,6 @@ impl RallyCampaign {
                 service_mins,
                 self.mechanic_skill_tier,
                 self.mechanic_count,
-                self.fidelity_mode,
             ));
         } else {
             self.advance_stage();
@@ -3223,24 +3124,19 @@ impl RallyCampaign {
             }
             // Retail Mode 5 (`0x00480e04 -> 0x00566030`): resets car damage so player can continue!
             self.persistent_damage = VehicleDamageState::default();
-            self.persistent_damage.stage_b_deform_propagate_all =
-                self.fidelity_mode.fixes_deform_neighbor_propagation();
             self.sort_standings_retail();
             if let Some(service_mins) = stage.service_after_minutes {
                 self.apply_ai_service_park(service_mins);
-                self.active_service_park = Some(
-                    ServiceParkSession::from_damage_and_wear_with_fidelity(
-                        self.title.clone(),
-                        self.current_stage_idx,
-                        repair_tree,
-                        &self.persistent_damage,
-                        &clean_wear,
-                        service_mins,
-                        self.mechanic_skill_tier,
-                        self.mechanic_count,
-                        self.fidelity_mode,
-                    ),
-                );
+                self.active_service_park = Some(ServiceParkSession::from_damage_and_wear(
+                    self.title.clone(),
+                    self.current_stage_idx,
+                    repair_tree,
+                    &self.persistent_damage,
+                    &clean_wear,
+                    service_mins,
+                    self.mechanic_skill_tier,
+                    self.mechanic_count,
+                ));
             } else {
                 self.advance_stage();
             }
@@ -3331,8 +3227,10 @@ impl RallyCampaign {
 
     /// Retail `CAINewsBulletin::SortByStandingsProximity` (`RBR!0x005446c0`, cap `32` per
     /// `0x00543dc0`): reorders `last_stage_bulletins` by the exact 8-state standings-proximity
-    /// priority order relative to the player's 1-based overall rank `p`:
-    /// `[1st, p-1, p-2, p-3, p+1, p+2, 2nd, remaining 2..=N ascending]`.
+    /// state machine relative to the player's 1-based overall rank `p` (`[1st, p-1, p-2, p-3,
+    /// p+1, p+2, 2nd, remaining unvisited 2..=N ascending]`), including retail `0x005448a8..0x005449df`
+    /// where state 3 emits `p - 3 = 1` without a visited check at `p == 4` (duplicating 1st-place
+    /// bulletins, `STAGE-B-S4-8`).
     ///
     /// Provenance: rbr_sse_non4gb:0x005446c0
     pub fn sort_bulletins_by_standings_proximity(&mut self) {
@@ -3345,57 +3243,68 @@ impl RallyCampaign {
             .iter()
             .position(|e| e.is_player)
             .map_or(1, |i| i + 1);
-        let mut rank_order: Vec<usize> = Vec::with_capacity(n);
-        let mut push_rank = |r: usize| {
-            if r >= 1 && r <= n && !rank_order.contains(&r) {
-                rank_order.push(r);
-            }
-        };
-        push_rank(1);
-        if p > 2 {
-            push_rank(p - 1);
-            if p > 3 {
-                push_rank(p - 2);
-                push_rank(p - 3);
-            }
-        }
-        if p < n {
-            push_rank(p + 1);
-            if p + 2 <= n {
-                push_rank(p + 2);
-            }
-        }
-        if n >= 2 {
-            push_rank(2);
-        }
-        for r in 2..=n {
-            push_rank(r);
-        }
+        let source = std::mem::take(&mut self.last_stage_bulletins);
+        let mut visited = vec![false; n + 1];
+        let mut ordered = Vec::with_capacity(source.len().min(32));
+        let mut emitted_indices = vec![false; source.len()];
 
-        let mut remaining = std::mem::take(&mut self.last_stage_bulletins);
-        let mut ordered = Vec::with_capacity(remaining.len().min(32));
-        for rank in rank_order {
+        let mut emit_rank = |rank: usize, check_visited: bool| {
+            if rank < 1 || rank > n {
+                return;
+            }
+            if check_visited && visited[rank] {
+                return;
+            }
             let drv_name = &self.standings[rank - 1].driver_name;
-            let mut i = 0;
-            while i < remaining.len() {
-                if remaining[i].driver_name == *drv_name {
-                    ordered.push(remaining.remove(i));
-                    if ordered.len() >= 32 {
-                        break;
-                    }
-                } else {
-                    i += 1;
+            for (idx, b) in source.iter().enumerate() {
+                if ordered.len() >= 32 {
+                    break;
+                }
+                if b.driver_name == *drv_name {
+                    ordered.push(b.clone());
+                    emitted_indices[idx] = true;
                 }
             }
-            if ordered.len() >= 32 {
-                break;
+            visited[rank] = true;
+        };
+
+        // State 0 (`0x544862`): 1st place (unconditional).
+        emit_rank(1, false);
+        // State 1 (`0x54486e`): `p - 1` when `p > 2`; else jumps to state 4.
+        if p > 2 {
+            emit_rank(p - 1, false);
+            // State 2 (`0x544885`): `p - 2` when `p > 3`; else jumps to state 4.
+            if p > 3 {
+                emit_rank(p - 2, false);
+                // State 3 (`0x5448a8`): `p - 3` unconditionally (when `p == 4`, emits rank `1`
+                // a second time without checking `visited[1]`, matching retail `0x5448b2`..`0x5449cf`).
+                emit_rank(p - 3, false);
             }
         }
-        for b in remaining {
+        // State 4 (`0x5448bf`): `p + 1` when `p < n`; else jumps to state 6.
+        if p < n {
+            emit_rank(p + 1, false);
+            // State 5 (`0x5448db`): `p + 2` when `p + 2 <= n`.
+            if p + 2 <= n {
+                emit_rank(p + 2, false);
+            }
+        }
+        // State 6 (`0x5448ed`): 2nd place if not yet visited.
+        if n >= 2 {
+            emit_rank(2, true);
+        }
+        // State 7 (`0x54492e`): remaining unvisited `2..=n` ascending.
+        for r in 2..=n {
+            emit_rank(r, true);
+        }
+        // Preserve any bulletins whose driver name was not in `standings`.
+        for (idx, b) in source.into_iter().enumerate() {
             if ordered.len() >= 32 {
                 break;
             }
-            ordered.push(b);
+            if !emitted_indices[idx] {
+                ordered.push(b);
+            }
         }
         self.last_stage_bulletins = ordered;
     }
@@ -5589,24 +5498,31 @@ mod tests {
                 .collect();
             assert_eq!(got_b, expected, "boundary p={p}");
         }
+        // Retail `0x005448a8..0x005449cf` (`STAGE-B-S4-8`): when player is 4th (`p == 4`), state 3
+        // emits `p - 3 = 1` without a visited check, duplicating 1st-place bulletins.
+        camp.standings = (1..=14).map(|r| make_standing(r, r == 4)).collect();
+        camp.last_stage_bulletins = [1, 2, 3, 5, 6].into_iter().map(make_bulletin).collect();
+        camp.sort_bulletins_by_standings_proximity();
+        let got_p4: Vec<&str> = camp
+            .last_stage_bulletins
+            .iter()
+            .map(|b| b.driver_name.as_str())
+            .collect();
+        assert_eq!(got_p4, vec!["D1", "D3", "D2", "D1", "D5", "D6"]);
     }
 
     #[test]
-    fn stage_b_service_park_ai_injury_pass3_and_season_weather_target() {
-        use rbr_formats::FidelityMode;
-
-        // 1. `STAGE-B-S4-4`: injury level 7 technique penalty (`base` in Stage A -> `max(1, base - 2)` in Stage B).
+    fn retail_service_park_ai_injury_pass3_and_season_weather_target() {
+        // 1. Retail `0x005cd370` (`STAGE-B-S4-4`): injury level 7 maps to `base` technique.
         let rt = AiDriverRuntimeState {
             driver_injury: 7,
             ..AiDriverRuntimeState::default()
         };
-        assert_eq!(rt.effective_technique_with_fidelity(4, FidelityMode::AuthenticNgp75), 4);
-        assert_eq!(rt.effective_technique_with_fidelity(4, FidelityMode::StageBEnhanced), 2);
-        assert_eq!(rt.effective_technique_with_fidelity(2, FidelityMode::StageBEnhanced), 1);
+        assert_eq!(rt.effective_technique(4), 4);
 
-        // 2. `STAGE-B-S4-3` & `STAGE-B-S4-6`: ServiceParkSession under Stage B detects FrontDiff (`pid 90`)
-        //    broken (`diff_intact[1] = false`) & radiator `0.15` at tier 3, zeroes bodywork & restores gearbox oil.
-        let mut dmg_a = VehicleDamageState {
+        // 2. Retail `NRepair` (`STAGE-B-S4-3` & `STAGE-B-S4-6`): `pid 90` reads `diff[0]`,
+        //    bodywork clamps to `0.15`, gearbox leaves `gearbox_oil_health` untouched.
+        let mut dmg = VehicleDamageState {
             deform_raw: [0.75; 64],
             deform_zones: [0.75; 64],
             gearbox_oil_health: 0.5,
@@ -5614,121 +5530,88 @@ mod tests {
             diff_health: [1.0, 0.2, 1.0],
             ..VehicleDamageState::default()
         };
-        dmg_a.gear_health[1] = 0.4;
-        let mut dmg_b = dmg_a;
+        dmg.gear_health[1] = 0.4;
         let wear = StageWearState::default();
-
-        let sp_a = ServiceParkSession::from_damage_and_wear_with_fidelity(
+        let sp = ServiceParkSession::from_damage_and_wear(
             "Rally".into(),
             0,
             None,
-            &dmg_a,
+            &dmg,
             &wear,
             60,
             2,
             3,
-            FidelityMode::AuthenticNgp75,
-        );
-        let sp_b = ServiceParkSession::from_damage_and_wear_with_fidelity(
-            "Rally".into(),
-            0,
-            None,
-            &dmg_b,
-            &wear,
-            60,
-            2,
-            3,
-            FidelityMode::StageBEnhanced,
-        );
-        // Under Stage A, `FrontDiff` (`pid 90`) reads `diff[0]` (intact), while `CenterDiff` (`pid 91`) reads `diff[1]`.
-        assert!(
-            !sp_a.items.iter().any(|i| i.physics_id == 90),
-            "Stage A pid 90 must read intact diff[0]"
         );
         assert!(
-            sp_b.items.iter().any(|i| i.physics_id == 90 && i.severity_tier == 4),
-            "Stage B pid 90 (FrontDiff) must detect broken diff[1] at tier 4"
+            !sp.items.iter().any(|i| i.physics_id == 90),
+            "retail pid 90 must read intact diff[0]"
         );
         let mut tw = [[0.0; 8]; 4];
         let mut bw = [0.0; 4];
-        let _ = sp_a.apply_repairs_with_wear(&mut dmg_a, &mut tw, &mut bw);
-        let _ = sp_b.apply_repairs_with_wear(&mut dmg_b, &mut tw, &mut bw);
-        assert!((dmg_a.deform_zones[0] - 0.15).abs() < 1e-6);
-        assert_eq!(dmg_b.deform_zones[0], 0.0, "Stage B bodywork repair must zero all zones");
-        assert!((dmg_a.gearbox_oil_health - 0.5).abs() < 1e-6);
-        assert_eq!(dmg_b.gearbox_oil_health, 1.0, "Stage B gearbox repair must restore oil health");
-        assert!(dmg_b.diff_intact[1], "Stage B FrontDiff repair must restore diff[1]");
+        let _ = sp.apply_repairs_with_wear(&mut dmg, &mut tw, &mut bw);
+        assert!((dmg.deform_zones[0] - 0.15).abs() < 1e-6);
+        assert!((dmg.gearbox_oil_health - 0.5).abs() < 1e-6);
 
-        // 3. `STAGE-B-S4-6`: AI Service Park Pass-3 repairs severity-3 part before severity-2 under Stage B
-        //    (given budget/time enough for ONLY one of the two parts!), whereas Stage A picks severity-2 first!
-        let make_camp = |mode: FidelityMode| {
-            let roster = AiDriverRoster {
-                drivers: vec![rbr_formats::season::AiDriverProfile {
-                    name: "AiTest".into(),
-                    codriver: "Co".into(),
-                    photo_id: 0,
-                    tarmac_skill: 3,
-                    gravel_skill: 3,
-                    snow_skill: 3,
-                    wet_skill: 3,
-                    speed: 3,
-                    technique: 3,
-                    endurance: 3,
-                    temperament: 0,
-                    physical_condition: 9,
-                    history_string_id: 0,
-                    nationality: 0,
-                }],
-                teams: vec![rbr_formats::season::AiTeamProfile {
-                    name: "Team0".into(),
-                    budget: 50,
-                    manager_style: 2, // Erratic: strictly forbids overtime (`used_min <= 20`)
-                    mechanics_count: 3,
-                    engineering_skill: 3,
-                    tech_specialities: vec![],
-                    tech_difficulties: vec![],
-                    history_string_id: 0,
-                    manager_nationality: 0,
-                    manager_name: "Boss".into(),
-                }],
-                ..AiDriverRoster::default()
-            };
-            let mut c = RallyCampaign::from_season_rally(
-                &rbr_formats::season::SeasonRally {
-                    name: "Test".into(),
-                    setup: Default::default(),
-                    stages: vec![],
-                },
-                0,
-                1,
-                1,
-                &rbr_formats::catalog::GameCatalog::default(),
-                &rbr_formats::season::StageParTimes::default(),
-                roster,
-                "Player",
-            );
-            c.set_fidelity_mode(mode);
-            // Slot 4 (Engine, 20 min) = dmg 2, Slot 7 (Differential, 15 min) = dmg 3.
-            // Both fit individually in the 20-min short service (`forbid_overtime = true`),
-            // while `20 + 15 = 35 > 20` prevents repairing both — discriminating Pass-3 order!
-            c.ai_runtime.insert(
-                "AiTest".into(),
-                AiDriverRuntimeState {
-                    part_damage: [0, 0, 0, 0, 2, 0, 0, 3],
-                    ..AiDriverRuntimeState::default()
-                },
-            );
-            c.apply_ai_service_park(20);
-            c.ai_runtime["AiTest"].part_damage
+        // 3. Retail `0x5ca649` (`STAGE-B-S4-6`): AI Service Park Pass 3 picks lower `dmg + stat`
+        //    (`dmg == 2` ahead of `dmg == 3`).
+        let roster = AiDriverRoster {
+            drivers: vec![rbr_formats::season::AiDriverProfile {
+                name: "AiTest".into(),
+                codriver: "Co".into(),
+                photo_id: 0,
+                tarmac_skill: 3,
+                gravel_skill: 3,
+                snow_skill: 3,
+                wet_skill: 3,
+                speed: 3,
+                technique: 3,
+                endurance: 3,
+                temperament: 0,
+                physical_condition: 9,
+                history_string_id: 0,
+                nationality: 0,
+            }],
+            teams: vec![rbr_formats::season::AiTeamProfile {
+                name: "Team0".into(),
+                budget: 50,
+                manager_style: 2, // Erratic: strictly forbids overtime (`used_min <= 20`)
+                mechanics_count: 3,
+                engineering_skill: 3,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 0,
+                manager_name: "Boss".into(),
+            }],
+            ..AiDriverRoster::default()
         };
-        let after_a = make_camp(FidelityMode::AuthenticNgp75);
-        let after_b = make_camp(FidelityMode::StageBEnhanced);
-        assert_eq!(after_a[4], 0, "Stage A Pass 3 must pick lower-score dmg=2 slot 4 first");
-        assert_eq!(after_a[7], 3, "Stage A Pass 3 must leave dmg=3 slot 7 unrepaired");
-        assert_eq!(after_b[7], 0, "Stage B Pass 3 must prioritize higher-severity dmg=3 slot 7 first");
-        assert_eq!(after_b[4], 2, "Stage B Pass 3 must leave dmg=2 slot 4 when time fits only one");
+        let mut c = RallyCampaign::from_season_rally(
+            &rbr_formats::season::SeasonRally {
+                name: "Test".into(),
+                setup: Default::default(),
+                stages: vec![],
+            },
+            0,
+            1,
+            1,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        c.ai_runtime.insert(
+            "AiTest".into(),
+            AiDriverRuntimeState {
+                part_damage: [0, 0, 0, 0, 2, 0, 0, 3],
+                ..AiDriverRuntimeState::default()
+            },
+        );
+        c.apply_ai_service_park(20);
+        let after = c.ai_runtime["AiTest"].part_damage;
+        assert_eq!(after[4], 0, "retail Pass 3 must pick lower-score dmg=2 slot 4 first");
+        assert_eq!(after[7], 3, "retail Pass 3 must leave dmg=3 slot 7 unrepaired");
 
-        // 4. `STAGE-B-S4-7`: Season stage precipitation ramp stays flat in Stage A vs targets next stage in Stage B.
+        // 4. Retail `0x005d0640`/`0x005d0660` (`STAGE-B-S4-7`): Season precip ramp stays flat.
         let mut camp_w = RallyCampaign::from_season_rally(
             &rbr_formats::season::SeasonRally {
                 name: "Rain".into(),
@@ -5782,14 +5665,10 @@ mod tests {
             },
         ];
         assert_eq!(camp_w.current_stage_precip_ramp(), Some((0.0, 0.0)));
-        camp_w.set_fidelity_mode(FidelityMode::StageBEnhanced);
-        assert_eq!(camp_w.current_stage_precip_ramp(), Some((0.0, 100.0)));
     }
 
     #[test]
-    fn pre_playtest_ax3_2_brake_caliper_repair_and_ax3_3_service_park_fidelity_pin() {
-        use rbr_formats::FidelityMode;
-
+    fn pre_playtest_ax3_2_brake_caliper_repair() {
         let make_item = |part_name: &str, physics_id: i32| ServiceRepairItem {
             part_name: part_name.into(),
             physics_id,
@@ -5811,7 +5690,7 @@ mod tests {
         let mut dmg = VehicleDamageState::default();
         dmg.brake_caliper_intact[0] = false;
         let wear = StageWearState::default();
-        let mut sp = ServiceParkSession::from_damage_and_wear_with_fidelity(
+        let mut sp = ServiceParkSession::from_damage_and_wear(
             "AX3-2".into(),
             0,
             None,
@@ -5820,7 +5699,6 @@ mod tests {
             45,
             1,
             4,
-            FidelityMode::AuthenticNgp75,
         );
         sp.items.push(make_item("BrakeCaliperLF", 108));
         let mut tyres = [[0.0f32; 8]; 4];
@@ -5829,52 +5707,6 @@ mod tests {
         assert!(
             dmg.brake_caliper_intact[0],
             "AX3-2: BrakeCaliperLF (pid 108) repair must restore brake_caliper_intact[0]"
-        );
-
-        // AX3-3: Toggling campaign fidelity while Service Park is open must NOT flip the open
-        // ServiceParkSession's fidelity_mode (preventing pid 90/91 diff slot mismatch).
-        let mut camp = RallyCampaign::from_season_rally(
-            &rbr_formats::season::SeasonRally {
-                name: "AX3-3".into(),
-                setup: Default::default(),
-                stages: vec![],
-            },
-            0,
-            1,
-            1,
-            &rbr_formats::catalog::GameCatalog::default(),
-            &rbr_formats::season::StageParTimes::default(),
-            AiDriverRoster::default(),
-            "Player",
-        );
-        camp.set_fidelity_mode(FidelityMode::AuthenticNgp75);
-        let mut diff_dmg = VehicleDamageState::default();
-        diff_dmg.diff_health[0] = 0.2; // Center diff broken; Stage A maps pid 90 -> diff[0]
-        camp.persistent_damage = diff_dmg;
-        let mut sp_diff = ServiceParkSession::from_damage_and_wear_with_fidelity(
-            "AX3-3".into(),
-            0,
-            None,
-            &diff_dmg,
-            &wear,
-            45,
-            1,
-            4,
-            FidelityMode::AuthenticNgp75,
-        );
-        sp_diff.items.push(make_item("FrontDiff", 90));
-        camp.active_service_park = Some(sp_diff);
-        camp.set_fidelity_mode(FidelityMode::StageBEnhanced);
-        let pinned_sp = camp.active_service_park.as_ref().unwrap();
-        assert_eq!(
-            pinned_sp.fidelity_mode,
-            FidelityMode::AuthenticNgp75,
-            "AX3-3: open ServiceParkSession must keep its construction FidelityMode pinned"
-        );
-        let _ = pinned_sp.apply_repairs(&mut diff_dmg);
-        assert!(
-            diff_dmg.diff_health[0] >= 0.99,
-            "AX3-3: committing pinned ServicePark must repair the originally targeted diff[0]"
         );
     }
 }

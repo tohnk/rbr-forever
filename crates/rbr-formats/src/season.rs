@@ -605,28 +605,9 @@ impl AiCarProfile {
     /// Provenance: rbr_sse_non4gb:0x005cce30
     #[must_use]
     pub fn effective_control(&self, part_damage: &[u8; 8]) -> u8 {
-        self.effective_control_with_fidelity(part_damage, crate::fidelity::FidelityMode::AuthenticNgp75)
-    }
-
-    /// Fidelity-aware `CAICar::GetEffectiveControl` (`STAGE-B-S4-4`): Stage A (`AuthenticNgp75`)
-    /// preserves retail exact `slot == 2`; Stage B (`StageBEnhanced`) treats any severe `slot >= 2`
-    /// degradation as forcing effective control to `1`.
-    ///
-    /// Provenance: rbr_sse_non4gb:0x005cce30
-    #[must_use]
-    pub fn effective_control_with_fidelity(
-        &self,
-        part_damage: &[u8; 8],
-        fidelity: crate::fidelity::FidelityMode,
-    ) -> u8 {
         let susp = part_damage[1];
         let steer = part_damage[6];
-        let severe = if fidelity.fixes_ai_damage_and_injury_bugs() {
-            susp >= 2 || steer >= 2
-        } else {
-            susp == 2 || steer == 2
-        };
-        if severe {
+        if susp == 2 || steer == 2 {
             return 1;
         }
         (i32::from(self.control) - i32::from(steer) - i32::from(susp)).max(1) as u8
@@ -639,28 +620,10 @@ impl AiCarProfile {
     /// Provenance: rbr_sse_non4gb:0x005cce60
     #[must_use]
     pub fn effective_power(&self, part_damage: &[u8; 8]) -> u8 {
-        self.effective_power_with_fidelity(part_damage, crate::fidelity::FidelityMode::AuthenticNgp75)
-    }
-
-    /// Fidelity-aware `CAICar::GetEffectivePower` (`STAGE-B-S4-4`): Stage B treats `slot >= 2`
-    /// as severe degradation (`1`).
-    ///
-    /// Provenance: rbr_sse_non4gb:0x005cce60
-    #[must_use]
-    pub fn effective_power_with_fidelity(
-        &self,
-        part_damage: &[u8; 8],
-        fidelity: crate::fidelity::FidelityMode,
-    ) -> u8 {
         let turbo = part_damage[3];
         let engine = part_damage[4];
         let trans = part_damage[5];
-        let severe = if fidelity.fixes_ai_damage_and_injury_bugs() {
-            turbo >= 2 || engine >= 2 || trans >= 2
-        } else {
-            turbo == 2 || engine == 2 || trans == 2
-        };
-        if severe {
+        if turbo == 2 || engine == 2 || trans == 2 {
             return 1;
         }
         (i32::from(self.power) - i32::from(turbo) - i32::from(engine) - i32::from(trans)).max(1)
@@ -674,28 +637,10 @@ impl AiCarProfile {
     /// Provenance: rbr_sse_non4gb:0x005cce90
     #[must_use]
     pub fn effective_handling(&self, part_damage: &[u8; 8]) -> u8 {
-        self.effective_handling_with_fidelity(part_damage, crate::fidelity::FidelityMode::AuthenticNgp75)
-    }
-
-    /// Fidelity-aware `CAICar::GetEffectiveHandling` (`STAGE-B-S4-4`): Stage B treats `slot >= 2`
-    /// as severe degradation (`1`).
-    ///
-    /// Provenance: rbr_sse_non4gb:0x005cce90
-    #[must_use]
-    pub fn effective_handling_with_fidelity(
-        &self,
-        part_damage: &[u8; 8],
-        fidelity: crate::fidelity::FidelityMode,
-    ) -> u8 {
         let tyres = part_damage[0];
         let brakes = part_damage[2];
         let diff = part_damage[7];
-        let severe = if fidelity.fixes_ai_damage_and_injury_bugs() {
-            tyres >= 2 || brakes >= 2 || diff >= 2
-        } else {
-            tyres == 2 || brakes == 2 || diff == 2
-        };
-        if severe {
+        if tyres == 2 || brakes == 2 || diff == 2 {
             return 1;
         }
         (i32::from(self.handling) - i32::from(brakes) - i32::from(tyres) - i32::from(diff)).max(1)
@@ -2984,42 +2929,8 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         assert_eq!(car.effective_power(&[0, 0, 0, 1, 1, 1, 0, 0]), 2);
         assert_eq!(car.effective_handling(&[0, 0, 2, 0, 0, 0, 0, 0]), 1);
         assert_eq!(car.effective_handling(&[1, 0, 0, 0, 0, 0, 0, 3]), 1);
-        // `STAGE-B-S4-4`: Stage B treats `slot >= 2` (e.g. `3`) as severe (`1`).
-        assert_eq!(
-            car.effective_control_with_fidelity(
-                &[0, 3, 0, 0, 0, 0, 0, 0],
-                crate::fidelity::FidelityMode::StageBEnhanced,
-            ),
-            1
-        );
-        assert_eq!(
-            car.effective_power_with_fidelity(
-                &[0, 0, 0, 0, 3, 0, 0, 0],
-                crate::fidelity::FidelityMode::AuthenticNgp75,
-            ),
-            2
-        );
-        assert_eq!(
-            car.effective_power_with_fidelity(
-                &[0, 0, 0, 0, 3, 0, 0, 0],
-                crate::fidelity::FidelityMode::StageBEnhanced,
-            ),
-            1
-        );
-        assert_eq!(
-            car.effective_handling_with_fidelity(
-                &[0, 0, 3, 0, 0, 0, 0, 0],
-                crate::fidelity::FidelityMode::AuthenticNgp75,
-            ),
-            2
-        );
-        assert_eq!(
-            car.effective_handling_with_fidelity(
-                &[0, 0, 3, 0, 0, 0, 0, 0],
-                crate::fidelity::FidelityMode::StageBEnhanced,
-            ),
-            1
-        );
+        assert_eq!(car.effective_power(&[0, 0, 0, 0, 3, 0, 0, 0]), 2);
+        assert_eq!(car.effective_handling(&[0, 0, 3, 0, 0, 0, 0, 0]), 2);
 
         // Verify shipped stock `Misc/ai/ai.ini` + all 6 `Misc/ai/acci*.ini` + RSF themes.
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");

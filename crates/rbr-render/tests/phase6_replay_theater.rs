@@ -112,9 +112,6 @@ fn make_replay_theater_hud(
         },
         replay_theater: Some(theater),
         pacenote_editor: None,
-        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
-        experimental_als_enthalpy: false,
-        practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         countdown_overlay: None,
     }

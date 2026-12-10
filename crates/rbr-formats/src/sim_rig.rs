@@ -1105,7 +1105,6 @@ pub enum JoyAction {
     Wipers,
     Headlights,
     CallForHelp,
-    QuickRewind,
     Pause,
     PacenoteEarlier,
     PacenoteLater,
@@ -1115,7 +1114,7 @@ pub enum JoyAction {
 
 impl JoyAction {
     /// Ordered list of joy-to-key actions surfaced in `[5] CONTROLS -> SIM-RIG & AXES` & `[JOY_TO_KEY]`.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::ShiftUp,
         Self::ShiftDown,
         Self::Neutral,
@@ -1124,7 +1123,6 @@ impl JoyAction {
         Self::Wipers,
         Self::Headlights,
         Self::CallForHelp,
-        Self::QuickRewind,
         Self::Pause,
         Self::PacenoteEarlier,
         Self::PacenoteLater,
@@ -1143,7 +1141,6 @@ impl JoyAction {
             Self::Wipers => "wipers",
             Self::Headlights => "headlights",
             Self::CallForHelp => "call_for_help",
-            Self::QuickRewind => "quick_rewind",
             Self::Pause => "pause",
             Self::PacenoteEarlier => "pacenote_earlier",
             Self::PacenoteLater => "pacenote_later",
@@ -1171,7 +1168,6 @@ impl JoyAction {
             Self::Wipers => "JOY: WIPERS",
             Self::Headlights => "JOY: HEADLIGHTS",
             Self::CallForHelp => "JOY: CALL FOR HELP",
-            Self::QuickRewind => "JOY: QUICK REWIND",
             Self::Pause => "JOY: PAUSE",
             Self::PacenoteEarlier => "JOY: NOTES EARLIER",
             Self::PacenoteLater => "JOY: NOTES LATER",

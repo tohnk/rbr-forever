@@ -621,11 +621,9 @@ pub(crate) struct EffectsRenderer {
     /// Stage `Misc/track_w.ini` precipitation emitter configs (`RBR!0x004a0910`).
     precip_rain_cfg: PrecipEmitterConfig,
     precip_snow_cfg: PrecipEmitterConfig,
-    /// Active stage wind vector in LH Y-up render space (`RBR!0x005d8b00` XZ drag in Stage A;
-    /// 3D XYZ drag in Stage B per `STAGE-B-S6-8`).
+    /// Active stage wind vector in LH Y-up render space (`RBR!0x005d8b00` XZ horizontal drag only,
+    /// `STAGE-B-S6-8`).
     wind_render: Vec3,
-    /// Stage A/B fidelity mode governing particle wind drag (`STAGE-B-S6-8`).
-    fidelity_mode: rbr_formats::FidelityMode,
     /// Optional stage `Maps/PS_*.ini` + NGP fallback skidmark preset table (`ngp_dll:0x10038ba0`).
     skidmark_table: Option<SkidmarkTable>,
     /// Per-wheel smoothed `PS_*.ini` signal-handler emit rate (`RBR!0x005ddc60`).
@@ -896,7 +894,6 @@ impl EffectsRenderer {
             precip_rain_cfg: TrackWindConfig::default().rain_emitter,
             precip_snow_cfg: TrackWindConfig::default().snow_emitter,
             wind_render: Vec3::ZERO,
-            fidelity_mode: rbr_formats::FidelityMode::default(),
             skidmark_table: None,
             wheel_signal_rates: [0.0; 4],
             dls_stage_emitters: Vec::new(),
@@ -973,11 +970,6 @@ impl EffectsRenderer {
         } else {
             Vec3::ZERO
         };
-    }
-
-    /// Updates Stage A/B fidelity mode for particle wind affector (`STAGE-B-S6-8`).
-    pub(crate) fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
-        self.fidelity_mode = mode;
     }
 
     /// Installs stage `Maps/PS_*.ini` + NGP 6-category fallback skidmark presets (`ngp_dll:0x10038ba0`).
@@ -1874,18 +1866,15 @@ impl EffectsRenderer {
             }
             let damping = (-p.drag * dt).exp();
             p.vel *= damping;
-            // Retail particle affector type 4 (`RBR!0x005d8b00`): horizontal wind drag on XZ only
-            // (`alpha = clamp(affector.strength * dt / particle.mass, 0.0, 1.0)`), discarding Z-up
-            // vertical drag in Stage A; Stage B (`STAGE-B-S6-8`) applies full 3D wind drag (XYZ).
+            // Retail particle affector type 4 (`RBR!0x005d8b00`, `STAGE-B-S6-8`): horizontal wind
+            // drag on XZ only (`alpha = clamp(affector.strength * dt / particle.mass, 0.0, 1.0)`),
+            // discarding Z-up vertical drag.
             if (p.mode <= 4.5 || (p.mode - 9.0).abs() < 0.1)
                 && self.wind_render.length_squared() > 1e-4
                 && p.wind_strength > 0.0
             {
                 let k = (p.wind_strength * dt / p.mass.max(1e-3)).clamp(0.0, 1.0);
                 p.vel.x += (self.wind_render.x - p.vel.x) * k;
-                if self.fidelity_mode.fixes_weather_and_wind_bugs() {
-                    p.vel.y += (self.wind_render.y - p.vel.y) * k;
-                }
                 p.vel.z += (self.wind_render.z - p.vel.z) * k;
             }
             p.vel.y += p.gravity * dt;
@@ -2735,7 +2724,8 @@ impl EffectsRenderer {
             } else {
                 self.precip_rain_cfg
             };
-            let span_xz = if self.precip_is_snow { 22.0 } else { 20.0 };
+            // Retail `CPrecipBox::Init` (`RBR!0x005daa90`, `STAGE-B-S6-12`): `15.0 m` rain / `10.0 m` snow.
+            let span_xz = if self.precip_is_snow { 10.0 } else { 15.0 };
             let span_y = active_precip_cfg.fall_height_m.clamp(4.0, 30.0);
             let fwd_shift = if multi_view_wide {
                 // Keep precipitation box centered closer to the camera so angled side monitors
@@ -3323,17 +3313,6 @@ mod tests {
         assert!((fx.particles[0].vel.x - fx.wind_render.x * 0.2).abs() < 1e-4);
         assert!((fx.particles[0].vel.z - fx.wind_render.z * 0.2).abs() < 1e-4);
         assert_eq!(fx.particles[0].vel.y, 0.0, "0x005d8b00 must leave vertical velocity untouched");
-
-        // `STAGE-B-S6-8`: Stage B restores vertical Y wind drag on particles.
-        fx.set_fidelity_mode(rbr_formats::FidelityMode::StageBEnhanced);
-        fx.particles[0].vel = Vec3::ZERO;
-        fx.update(&[WheelEffectInput::default(); 4], 0.1);
-        assert!(
-            (fx.particles[0].vel.y - fx.wind_render.y * 0.2).abs() < 1e-4,
-            "Stage B must apply 3D wind Y drag: got {}, expected {}",
-            fx.particles[0].vel.y,
-            fx.wind_render.y * 0.2
-        );
 
         // Negative raw signal preserves signed state (`-2.0`) across ticks (`0x005ddd49..0x005ddec6`),
         // while emitted rate is clamped `>= 0.0`.

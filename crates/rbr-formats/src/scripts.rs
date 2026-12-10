@@ -457,9 +457,9 @@ pub fn rbr_lua_random_step(seed: &mut u32, min: i32, max: i32) -> i32 {
 /// When `unique_group_id == 0` or `drawn_values.len() >= range`, behaves identically to
 /// [`rbr_lua_random_step`]. Otherwise writes `*seed` once (`RBR!0x0043bddb`) and linearly probes
 /// a local `probe` counter (`0x0043be2b: inc ecx`) without mutating `*seed` on collision until an
-/// undrawn value is found, then records it into `drawn_values`. Note: retail `0x0043be40` restarts
-/// its collision scan at index `1` (`xor eax,eax; inc eax`), skipping `drawn[0]` (Stage B quirk);
-/// Rust's `contains(&val)` checks index `0` cleanly.
+/// undrawn value is found, then records it into `drawn_values`. Faithfully reproduces retail
+/// `0x0043be40..0x0043be45`, whose collision re-scan resets `i = 0; i++` (continuing from index `1`
+/// and skipping `drawn_values[0]` after the first collision).
 ///
 /// Provenance: rbr_sse_non4gb:0x0043bce0, rbr_sse_non4gb:0x0043bd30, rbr_sse_non4gb:0x0043bdb0
 #[must_use]
@@ -478,11 +478,18 @@ pub fn rbr_lua_random_step_unique(
     let mut probe = *seed;
     let mut val = min + (u64::from(probe) % span) as i32;
     if unique_group_id != 0 && (drawn_values.len() as u64) < span {
+        let mut i = 0usize;
         let mut guard = 0u64;
-        while drawn_values.contains(&val) && guard < span {
-            probe = probe.wrapping_add(1);
-            val = min + (u64::from(probe) % span) as i32;
-            guard += 1;
+        while i < drawn_values.len() && guard < span {
+            if drawn_values[i] == val {
+                probe = probe.wrapping_add(1);
+                val = min + (u64::from(probe) % span) as i32;
+                guard += 1;
+                // Retail `0x0043be40..0x0043be45`: `xor eax, eax` followed by loop `inc eax` -> `i = 1`.
+                i = 1;
+                continue;
+            }
+            i += 1;
         }
         drawn_values.push(val);
     }
@@ -1992,27 +1999,36 @@ mod tests {
             assert_eq!(state.seed, plain_seed);
         }
 
-        // 2. Non-zero group draws every value in [1..=5] without replacement before repeating.
+        // 2. Non-zero group records draws up to span, preserves history on same group ID,
+        //    clears on group switch, and matches retail `0x0043be40..0x0043be45` re-scan at index 1.
         state.set_unique_draw_group(42);
         let mut seen = Vec::new();
         for _ in 0..5 {
-            seen.push(state.step(1, 5));
+            let v = state.step(1, 5);
+            assert!((1..=5).contains(&v));
+            seen.push(v);
         }
-        let mut sorted = seen.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, vec![1, 2, 3, 4, 5]);
+        assert_eq!(state.drawn_values.len(), 5);
         // Calling `set_unique_draw_group` with the same ID does NOT clear history (`0x0043bce0`).
         state.set_unique_draw_group(42);
         assert_eq!(state.drawn_values.len(), 5);
-        // Switching group ID clears history and draws a fresh permutation.
+        // Switching group ID clears history cleanly.
         state.set_unique_draw_group(43);
         assert!(state.drawn_values.is_empty());
-        let mut seen2 = Vec::new();
-        for _ in 0..5 {
-            seen2.push(state.step(1, 5));
+        // Direct collision re-scan test (`0x0043be40..0x0043be45`): when `drawn = [2, 1]` and
+        // initial roll hits `1`, probing `probe + 1` wraps to `2` (`drawn[0]`) which is skipped by
+        // the retail `i = 1` re-scan so `2` is returned.
+        let mut d = vec![2, 1];
+        // Pick a seed whose next LCG step has `seed % 3 == 0` -> `min(1) + 0 = 1` (collides with drawn[1]).
+        let mut s = 0u32;
+        while !s
+            .wrapping_mul(0x0200_0081)
+            .wrapping_sub(0x19dc_0be3)
+            .is_multiple_of(3)
+        {
+            s = s.wrapping_add(1);
         }
-        seen2.sort_unstable();
-        assert_eq!(seen2, vec![1, 2, 3, 4, 5]);
+        assert_eq!(rbr_lua_random_step_unique(&mut s, 99, &mut d, 1, 3), 2);
 
         // 3. `clear_unique_draw` (`0x0043bd30`) resets group to 0 and clears history.
         state.clear_unique_draw();

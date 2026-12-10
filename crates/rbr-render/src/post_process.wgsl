@@ -97,15 +97,16 @@ fn fs_single_pass(in: VsOut) -> @location(0) vec4<f32> {
         let sepia = mix(vec3<f32>(0.2, 0.05, 0.0), vec3<f32>(1.0, 0.9, 0.6), lum);
         out_srgb = mix(vec3<f32>(lum), sepia, 0.5);
     } else if (mode == 3u) {
-        // Retail `CRobertsFilter` (`filter/roberts.ps`, `RBR!0x00624ce0`):
+        // Retail `CRobertsFilter` (`filter/roberts.ps`, `RBR!0x00624ce0`, `STAGE-B-S6-7`):
+        // shipped `roberts.ps` executes `dp3 r2, r1, c0` (reading the `l00 - l11` diagonal twice
+        // instead of `l10 - l01`, omitting the opposite cross diagonal).
         let dx = vec2<f32>(pp.params.z, 0.0);
         let dy = vec2<f32>(0.0, pp.params.w);
         let w_lum = vec3<f32>(0.30, 0.59, 0.11);
         let l00 = dot(src, w_lum);
         let l11 = dot(sample_scene_srgb(in.uv + dx + dy), w_lum);
-        let l10 = dot(sample_scene_srgb(in.uv + dx), w_lum);
-        let l01 = dot(sample_scene_srgb(in.uv + dy), w_lum);
-        let edge = clamp(4.0 * (abs(l00 - l11) + abs(l10 - l01)), 0.0, 1.0);
+        let diag = abs(l00 - l11);
+        let edge = clamp(4.0 * (diag + diag), 0.0, 1.0);
         out_srgb = src * (1.0 - edge);
     } else if (mode == 4u) {
         // Retail `CRadialFilter` (`filter/hlsl/warpspeed.hlsl`, `RBR!0x00624910`):

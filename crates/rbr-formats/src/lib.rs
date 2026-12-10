@@ -15,10 +15,8 @@ pub mod dds;
 pub mod digidash;
 pub mod dls;
 pub mod eng;
-pub mod fidelity;
 pub mod fmod_studio;
 
-pub use fidelity::FidelityMode;
 pub use replay::StageWear;
 pub mod fnc;
 pub mod gauger;
