@@ -858,6 +858,49 @@ pub fn evaluate_codriver_pose_with_shake(
     evaluate_codriver_pose_with_passenger(ch, anim, elapsed_s, time_offset_s, drv, scale, None)
 }
 
+/// Evaluates the co-driver pose gated by Stage A/B [`rbr_formats::FidelityMode`] (`STAGE-B-S2-4`):
+/// - Stage A (`AuthenticNgp75`): suppresses both 2-body `CPassenger` and fallback `shake_accel_local`
+///   to match retail `RBR!0x00523210` hardcoding `car_id = 0` (leaving co-driver unshaken).
+/// - Stage B (`StageBEnhanced`): restores live co-driver interior G-force shake (`0x10023000`).
+///
+/// Provenance: rbr_sse_non4gb:0x00523210, locomotion_dll:0x1001e360, locomotion_dll:0x10023000
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn evaluate_codriver_pose_with_fidelity(
+    ch: &SgsCharacter,
+    anim: Option<&SgaAnimation>,
+    elapsed_s: f32,
+    time_offset_s: f32,
+    drv: DriverAnimInput,
+    scale: f32,
+    passenger_vf: Option<(Vec3, Vec3)>,
+    fidelity_mode: rbr_formats::FidelityMode,
+) -> Vec<SgsPosedMesh> {
+    if fidelity_mode.fixes_passenger_proper_accel_and_codriver_shake() {
+        evaluate_codriver_pose_with_passenger(
+            ch,
+            anim,
+            elapsed_s,
+            time_offset_s,
+            drv,
+            scale,
+            passenger_vf,
+        )
+    } else {
+        let mut no_shake = drv;
+        no_shake.shake_accel_local = [0.0; 3];
+        evaluate_codriver_pose_with_passenger(
+            ch,
+            anim,
+            elapsed_s,
+            time_offset_s,
+            no_shake,
+            scale,
+            None,
+        )
+    }
+}
+
 /// Evaluates the co-driver pose with optional 2-body `CPassenger` car-local G-force displacements
 /// `(torso_pos_vf, head_pos_vf)` (`RBR!0x00523210` -> `LocoMotion.dll!0x10023000`).
 pub fn evaluate_codriver_pose_with_passenger(
@@ -1315,6 +1358,80 @@ mod tests {
         assert!(
             (CODRIVER_LOOP_PERIOD_S - (424.0 / 30.0)).abs() < 1e-6,
             "L10: LocoMotion.dll!0x1005971c loop period is 424/30 = 14.1333332s, got {CODRIVER_LOOP_PERIOD_S}"
+        );
+    }
+
+    #[test]
+    fn stage_b_s2_4_codriver_shake_gated_by_fidelity_mode() {
+        use rbr_formats::FidelityMode;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        let sgs_path = root.join("SGS/richard.sgs");
+        let sga_path = root.join("SGA/richard.sga");
+        if !sgs_path.is_file() || !sga_path.is_file() {
+            return;
+        }
+        let ch = SgsCharacter::parse(&std::fs::read(&sgs_path).unwrap()).unwrap();
+        let anim = SgaAnimation::parse(&std::fs::read(&sga_path).unwrap()).unwrap();
+
+        let calm_drv = DriverAnimInput {
+            steer_wheel_angle_rad: 0.0,
+            gear_shift_timer_s: 0.0,
+            handbrake_01: 0.0,
+            shake_accel_local: [0.0; 3],
+        };
+        let shaken_drv = DriverAnimInput {
+            shake_accel_local: [18.0, -15.0, 12.0],
+            ..calm_drv
+        };
+        let passenger_vf = Some((Vec3::new(0.08, -0.06, 0.04), Vec3::new(0.12, -0.10, 0.06)));
+
+        let baseline = evaluate_codriver_pose_with_passenger(
+            &ch,
+            Some(&anim),
+            1.5,
+            0.0,
+            calm_drv,
+            0.001,
+            None,
+        );
+        let stage_a = evaluate_codriver_pose_with_fidelity(
+            &ch,
+            Some(&anim),
+            1.5,
+            0.0,
+            shaken_drv,
+            0.001,
+            passenger_vf,
+            FidelityMode::AuthenticNgp75,
+        );
+        let stage_b = evaluate_codriver_pose_with_fidelity(
+            &ch,
+            Some(&anim),
+            1.5,
+            0.0,
+            shaken_drv,
+            0.001,
+            passenger_vf,
+            FidelityMode::StageBEnhanced,
+        );
+
+        let max_diff = |a: &[SgsPosedMesh], b: &[SgsPosedMesh]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .flat_map(|(ma, mb)| ma.positions.iter().zip(mb.positions.iter()))
+                .map(|(pa, pb)| Vec3::from(*pa).distance(Vec3::from(*pb)))
+                .fold(0.0f32, f32::max)
+        };
+        assert_eq!(
+            max_diff(&baseline, &stage_a),
+            0.0,
+            "Stage A must suppress both 2-body and fallback co-driver shake (RBR!0x00523210)"
+        );
+        assert!(
+            max_diff(&baseline, &stage_b) > 0.01,
+            "Stage B must displace co-driver spine/head vertices under passenger G-force"
         );
     }
 }

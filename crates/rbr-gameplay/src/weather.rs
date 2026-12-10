@@ -67,6 +67,9 @@ pub struct DynamicWeatherDaemon {
     pub clock_hour: f32,
     pub clock_min: f32,
     pub clock_sec: f32,
+    /// Stage A/B fidelity mode (`AuthenticNgp75` default; `StageBEnhanced` fixes `STAGE-B-S2-5`
+    /// `ApplyNiceWeather` snow temperature and `STAGE-B-S6-8` `>= 24:00` midnight rollover).
+    pub fidelity_mode: rbr_formats::FidelityMode,
     rng_seed: u32,
 }
 
@@ -107,10 +110,16 @@ impl DynamicWeatherDaemon {
             clock_hour: 12.0,
             clock_min: 22.0,
             clock_sec: 0.0,
+            fidelity_mode: rbr_formats::FidelityMode::default(),
             rng_seed: rng_seed.max(1),
         };
         daemon.init_stage_clock_from_tod();
         daemon
+    }
+
+    /// Updates the Stage A/B fidelity mode for weather selection and clock rollover.
+    pub fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
+        self.fidelity_mode = mode;
     }
 
     fn next_rand_u15(&mut self) -> u32 {
@@ -188,10 +197,15 @@ impl DynamicWeatherDaemon {
             match selection {
                 // Retail `0x004aa630` (`0x004aa6ee`): `ApplyNiceWeather` unconditionally writes
                 // `surface_age = 0` (`new`) and `temperature_c = 15.0` (including snow `nice_w` rows;
-                // see `stage-b-backlog.md`).
+                // `STAGE-B-S2-5`); Stage B sets `-10.0°C` on snow stages matching Bad/Random.
                 QuickWeatherSelection::Nice => {
                     self.surface_age = 0;
-                    self.temperature_c = 15.0;
+                    self.temperature_c =
+                        if self.fidelity_mode.fixes_weather_and_wind_bugs() && row.is_snow() {
+                            -10.0
+                        } else {
+                            15.0
+                        };
                 }
                 // Retail `0x004aa760` (`ApplyBadWeather`): preserves existing `surface_age`.
                 QuickWeatherSelection::Bad => {
@@ -273,7 +287,12 @@ impl DynamicWeatherDaemon {
             if self.clock_min >= 60.0 {
                 self.clock_min -= 60.0;
                 self.clock_hour += 1.0;
-                if self.clock_hour > 24.0 {
+                let midnight_wrap = if self.fidelity_mode.fixes_weather_and_wind_bugs() {
+                    self.clock_hour >= 24.0
+                } else {
+                    self.clock_hour > 24.0
+                };
+                if midnight_wrap {
                     self.clock_hour = 0.0;
                 }
             }
@@ -838,5 +857,37 @@ mod tests {
             }
         }
         assert!(saw_uncapped_precip && saw_dry_zero_chance);
+    }
+
+    #[test]
+    fn stage_b_nice_weather_snow_temp_and_midnight_clock_rollover() {
+        // `STAGE-B-S2-5`: snow track `track-10` (Finland) under `Nice` weather:
+        // Stage A writes `15.0°C`, Stage B writes `-10.0°C`.
+        let snow_nice = WeatherPoolIndices { indices: vec![1] }; // Track 10 snow row (weather=5)
+        let empty = WeatherPoolIndices::default();
+        let mut da = DynamicWeatherDaemon::new(10, None, 7);
+        let row_a = da
+            .select_stage_weather(QuickWeatherSelection::Nice, &snow_nice, &empty)
+            .expect("track 10 nice row");
+        assert!(row_a.is_snow());
+        assert_eq!(da.temperature_c, 15.0, "Stage A must preserve retail 15.0°C on snow Nice");
+
+        let mut db = DynamicWeatherDaemon::new(10, None, 7);
+        db.set_fidelity_mode(rbr_formats::FidelityMode::StageBEnhanced);
+        db.select_stage_weather(QuickWeatherSelection::Nice, &snow_nice, &empty);
+        assert_eq!(db.temperature_c, -10.0, "Stage B must set -10.0°C on snow Nice");
+
+        // `STAGE-B-S6-8`: 23:59:59 + 2 s -> Stage A allows `24:00`, Stage B wraps cleanly to `00:00`.
+        da.clock_hour = 23.0;
+        da.clock_min = 59.0;
+        da.clock_sec = 59.0;
+        da.step(2.0);
+        assert_eq!(da.clock_hour, 24.0, "Stage A preserves retail `> 24.0` quirk (allows 24:xx)");
+
+        db.clock_hour = 23.0;
+        db.clock_min = 59.0;
+        db.clock_sec = 59.0;
+        db.step(2.0);
+        assert_eq!(db.clock_hour, 0.0, "Stage B wraps `>= 24.0` cleanly to 00:00");
     }
 }

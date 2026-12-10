@@ -1765,9 +1765,15 @@ impl LauncherMenu {
     }
 
     /// Switches the Stage A / Stage B rules fidelity mode live and immediately persists
-    /// `[FIDELITY] mode = ...` to `controls.ini`.
+    /// `[FIDELITY] mode = ...` to `controls.ini`, propagating into any active or staged campaign.
     pub fn set_fidelity_mode(&mut self, mode: FidelityMode) {
         self.fidelity_mode = mode;
+        if let Some(camp) = self.active_campaign.as_mut() {
+            camp.set_fidelity_mode(mode);
+        }
+        if let Some((_, camp)) = self.pending_launch_campaign.as_mut() {
+            camp.set_fidelity_mode(mode);
+        }
         let _ = self.persist_controls_ini();
     }
 
@@ -3242,7 +3248,8 @@ impl LauncherMenu {
             .unwrap_or(ActiveRunMode::SingleStage);
         self.active_run_mode = mode;
         if self.active_run_mode == ActiveRunMode::RallyCampaign {
-            if let Some((rally_idx, camp)) = self.pending_launch_campaign.take() {
+            if let Some((rally_idx, mut camp)) = self.pending_launch_campaign.take() {
+                camp.set_fidelity_mode(self.fidelity_mode);
                 self.selected_rally_idx = rally_idx;
                 self.active_campaign = Some(camp);
             }
@@ -4693,10 +4700,11 @@ impl LauncherMenu {
                                 self.ai_config.clone(),
                             )
                             .with_synthesized_par_pace_ratio(theme_ratio);
-                        let camp = match carried_points.as_ref() {
+                        let mut camp = match carried_points.as_ref() {
                             Some(pts) => camp.with_prior_championship_points(pts),
                             None => camp,
                         };
+                        camp.set_fidelity_mode(self.fidelity_mode);
                         for st in &camp.itinerary {
                             self.record_stage_sidecar_expectation(&st.stage_spec);
                         }
@@ -6244,6 +6252,12 @@ impl LauncherMenu {
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
                 self.fidelity_mode = FidelityMode::AuthenticNgp75;
+                if let Some(camp) = self.active_campaign.as_mut() {
+                    camp.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+                }
+                if let Some((_, camp)) = self.pending_launch_campaign.as_mut() {
+                    camp.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+                }
                 self.hud_config = HudCustomization::default();
                 self.bindings = ControlBindings::default();
                 self.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
@@ -8634,17 +8648,22 @@ impl LauncherMenu {
         self.stock_car_specs.get(idx)
     }
 
-    /// Returns the generated Season weather `(weather_row, precip_intensity)` for the active or
-    /// staged Championship Rally stage (`RBR!0x005cea80`, Phase 2 L2).
+    /// Returns the generated Season weather `(weather_row, start_precip, target_precip, temp_c)`
+    /// for the active or staged Championship Rally stage (`RBR!0x005cea80`, `STAGE-B-S4-7`).
     #[must_use]
-    pub fn active_campaign_stage_weather(&self) -> Option<(Option<rbr_formats::ini::WeatherPresetRow>, f32)> {
+    pub fn active_campaign_stage_weather(
+        &self,
+    ) -> Option<(Option<rbr_formats::ini::WeatherPresetRow>, f32, f32, f32)> {
         let camp = self
             .pending_launch_campaign
             .as_ref()
             .map(|(_, c)| c)
             .or(self.active_campaign.as_ref())?;
         let st = camp.current_stage()?;
-        Some((st.weather_row, st.precip_intensity))
+        let (start_p, target_p) = camp
+            .current_stage_precip_ramp()
+            .unwrap_or((st.precip_intensity, st.precip_intensity));
+        Some((st.weather_row, start_p, target_p, st.temperature_c))
     }
 
     fn build_rally_sub_tabs() -> Vec<String> {

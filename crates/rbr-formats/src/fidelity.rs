@@ -102,6 +102,79 @@ impl FidelityMode {
     pub const fn uses_f64_stage_clock(self) -> bool {
         matches!(self, Self::StageBEnhanced)
     }
+
+    /// `STAGE-B-S2-2`: propagates 64-zone bodywork deformation impulses to all outgoing graph
+    /// neighbors instead of retail's C++ short-circuit `||` (`rbr_sse_non4gb:0x004edf66`).
+    #[must_use]
+    pub const fn fixes_deform_neighbor_propagation(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S4-3` & `STAGE-B-S4-6`: fixes Service Park `NRepair` bugs — full bodywork deform
+    /// zeroing (`0x00500870`), gearbox oil restoration (`0x005005f0`), sorted radiator (`0.90`) &
+    /// turbo-hosing (`[0.0, 0.02, 0.05]`) thresholds (`0x00500d60`/`0x00500cb0`), tier-4 clamp for
+    /// `turbo_damage`/`turbo_oil_damage > 0.80` (`0x00500b90`), and symmetric `repair.ini`
+    /// differential `pid 90/91` (`FrontDiff`/`CenterDiff`) mapping against `CDrive::CDamage`.
+    #[must_use]
+    pub const fn fixes_service_park_nrepair_bugs(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S4-4` & `STAGE-B-S4-6`: fixes Season/AI rating and repair bugs — `CAICar` severe
+    /// damage checks (`part_damage >= 2` instead of `== 2`, `0x005cce30/60/90`), `CAIDriver`
+    /// level-7 injury technique penalty (`max(1, base - 2)` instead of `base`, `0x005cd370`), and
+    /// severity-first AI Service Park Pass-3 repair priority (`0x005ca649`).
+    #[must_use]
+    pub const fn fixes_ai_damage_and_injury_bugs(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S2-4` & `STAGE-B-S2-5`: fixes passenger proper-acceleration gravity sign
+    /// (`a_world - g` instead of retail `a_world + g`, `0x0052319f`) and restores co-driver
+    /// interior G-force shake (`0x00523210`, hardcoded to `car_id = 0` in retail).
+    #[must_use]
+    pub const fn fixes_passenger_proper_accel_and_codriver_shake(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S2-4`: pushes chase camera spheres along the exact closest-point-on-triangle
+    /// separation vector (`0x004fe5e0`) instead of over-pushing along the infinite face normal on
+    /// grazing triangle edges/corners.
+    #[must_use]
+    pub const fn fixes_chase_cam_closest_point_sphere_push(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S2-5`: applies symmetric `|lat_proj|` low-speed static-scrub relaxation instead
+    /// of retail's one-sided `lat_proj > 0.0` (`rbr_sse_non4gb:0x00531e80`).
+    #[must_use]
+    pub const fn fixes_static_scrub_symmetry(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S4-7`: uses exact `1 / 1609.344` (`0.0006213712`) miles conversion for both
+    /// Imperial remaining and driven HUD distances (`0x0055c158`/`0x0055c0f4`).
+    #[must_use]
+    pub const fn fixes_imperial_hud_distance(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S2-5`, `STAGE-B-S4-7`, `STAGE-B-S6-8`: fixes weather & wind bugs — `ApplyNiceWeather`
+    /// snow temperature (`-10.0°C` instead of `15.0°C`, `0x004aa6ee`), dynamic Season stage
+    /// precipitation evolution instead of flat `target == start` (`0x005d0640`/`0x005d0660`),
+    /// `>= 24.0` wall-clock midnight wrap (`0x004a9a20`), and 3D particle wind vertical drag
+    /// (`0x005d8b00`).
+    #[must_use]
+    pub const fn fixes_weather_and_wind_bugs(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S6-10`: restores vanilla `map_id == 94` Tarmac fallback when no `Tracks.ini`
+    /// surface override is present (`ngp_dll:0x100d12b3` vs `rbr_sse_non4gb:0x004a1330`).
+    #[must_use]
+    pub const fn fixes_tracks_ini_map94_tarmac(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
 }
 
 #[cfg(test)]
@@ -113,20 +186,34 @@ mod tests {
         assert_eq!(FidelityMode::default(), FidelityMode::AuthenticNgp75);
         assert_eq!(FidelityMode::AuthenticNgp75.hud_badge(), None);
         assert_eq!(FidelityMode::StageBEnhanced.hud_badge(), Some("STAGE B"));
-        assert!(!FidelityMode::AuthenticNgp75.fixes_outside_assistance_double_charge());
-        assert!(!FidelityMode::AuthenticNgp75.fixes_rear_wheel_gyro_steer_rate());
-        assert!(!FidelityMode::AuthenticNgp75.uses_f64_stage_clock());
-        assert!(FidelityMode::StageBEnhanced.fixes_rear_wheel_gyro_steer_rate());
-        assert!(FidelityMode::StageBEnhanced.uses_f64_stage_clock());
-        assert!(FidelityMode::StageBEnhanced.fixes_outside_assistance_double_charge());
-        assert_eq!(
-            FidelityMode::AuthenticNgp75.toggle(),
-            FidelityMode::StageBEnhanced
-        );
-        assert_eq!(
-            FidelityMode::StageBEnhanced.toggle(),
-            FidelityMode::AuthenticNgp75
-        );
+        let a = FidelityMode::AuthenticNgp75;
+        let b = FidelityMode::StageBEnhanced;
+        assert!(!a.fixes_outside_assistance_double_charge());
+        assert!(!a.fixes_rear_wheel_gyro_steer_rate());
+        assert!(!a.uses_f64_stage_clock());
+        assert!(!a.fixes_deform_neighbor_propagation());
+        assert!(!a.fixes_service_park_nrepair_bugs());
+        assert!(!a.fixes_ai_damage_and_injury_bugs());
+        assert!(!a.fixes_passenger_proper_accel_and_codriver_shake());
+        assert!(!a.fixes_chase_cam_closest_point_sphere_push());
+        assert!(!a.fixes_static_scrub_symmetry());
+        assert!(!a.fixes_imperial_hud_distance());
+        assert!(!a.fixes_weather_and_wind_bugs());
+        assert!(!a.fixes_tracks_ini_map94_tarmac());
+        assert!(b.fixes_outside_assistance_double_charge());
+        assert!(b.fixes_rear_wheel_gyro_steer_rate());
+        assert!(b.uses_f64_stage_clock());
+        assert!(b.fixes_deform_neighbor_propagation());
+        assert!(b.fixes_service_park_nrepair_bugs());
+        assert!(b.fixes_ai_damage_and_injury_bugs());
+        assert!(b.fixes_passenger_proper_accel_and_codriver_shake());
+        assert!(b.fixes_chase_cam_closest_point_sphere_push());
+        assert!(b.fixes_static_scrub_symmetry());
+        assert!(b.fixes_imperial_hud_distance());
+        assert!(b.fixes_weather_and_wind_bugs());
+        assert!(b.fixes_tracks_ini_map94_tarmac());
+        assert_eq!(a.toggle(), b);
+        assert_eq!(b.toggle(), a);
     }
 
     #[test]
