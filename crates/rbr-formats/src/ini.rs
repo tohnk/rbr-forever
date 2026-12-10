@@ -3945,9 +3945,17 @@ pub fn load_track_weather_preset(
         .as_deref()
         .and_then(|s| s.parse::<u32>().ok())
         .map(|n| format!("{n:02}"));
-    let stage_path = crate::vfs::resolve_path_ci(game_root, &norm)
-        .unwrap_or_else(|| game_root.join(&norm));
-    if let Some(parent) = stage_path.parent() {
+    let stage_parent = std::path::Path::new(&norm)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|d| crate::vfs::resolve_path_ci(game_root, d))
+        .or_else(|| {
+            crate::vfs::resolve_path_ci(game_root, &norm)
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        })
+        .or_else(|| game_root.join(&norm).parent().map(std::path::Path::to_path_buf));
+    if let Some(parent) = stage_parent.as_deref() {
         if let Some(ref id) = track_id {
             if let Some(p) = crate::vfs::resolve_path_ci(parent, &format!("TrackSettings{id}.ini")) {
                 candidate_files.push(p);

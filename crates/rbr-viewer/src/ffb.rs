@@ -157,6 +157,7 @@ impl FfbTestSequence {
         if !ffb.enabled {
             if self.elapsed_s >= Self::TOTAL_DURATION_S {
                 self.stop();
+                return None;
             }
             return Some((0.0, 0));
         }

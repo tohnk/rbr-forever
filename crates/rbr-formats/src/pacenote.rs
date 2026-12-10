@@ -394,11 +394,10 @@ impl PaceNoteCatalog {
     #[must_use]
     pub fn discover_styles(game_root: &Path) -> Vec<String> {
         let pn_root = resolve_pacenote_root(game_root);
-        let Some(dir) = crate::vfs::resolve_path_ci(&pn_root, "config/pacenotes") else {
-            return Vec::new();
-        };
         let mut styles = Vec::new();
-        if let Ok(entries) = fs::read_dir(&dir) {
+        if let Some(dir) = crate::vfs::resolve_path_ci(&pn_root, "config/pacenotes")
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file()

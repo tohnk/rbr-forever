@@ -3241,11 +3241,13 @@ impl AudioEngine {
             return Some(Arc::clone(cached));
         }
         // 1. Loose override `Audio/RS/<Loc>/<id>.ogg`.
-        let loose_path = game_root
-            .join("Audio")
-            .join("RS")
-            .join(loc)
-            .join(format!("{clip_id}.ogg"));
+        let loose_path = resolve_existing_ci(
+            &game_root
+                .join("Audio")
+                .join("RS")
+                .join(loc)
+                .join(format!("{clip_id}.ogg")),
+        );
         if loose_path.is_file()
             && let Ok(clip) = load_audio_file(&loose_path)
         {
@@ -4762,14 +4764,32 @@ fn open_cpal_stream(
     mailbox: Arc<AudioMailbox>,
 ) -> std::result::Result<(Stream, u32), (AudioError, Box<MixerState>)> {
     let host = cpal::default_host();
-    let mut candidates: Vec<cpal::Device> = Vec::new();
     let mut default_name: Option<String> = None;
+    let mut last_err: Option<AudioError> = None;
+
+    // Try the default output device FIRST before calling `host.output_devices()`.
+    // On Linux ALSA, `output_devices()` opens playback+capture handles for every PCM hint;
+    // trying the default device first avoids self-inflicted `EBUSY` on exclusive DACs and
+    // unnecessary ALSA hint probing on the PipeWire/PulseAudio happy path (`AX3-1`).
     if let Some(dev) = host.default_output_device() {
         default_name = dev.name().ok();
-        candidates.push(dev);
+        match open_cpal_stream_on_device(
+            &dev,
+            mixer,
+            Arc::clone(&shared_params),
+            Arc::clone(&mailbox),
+        ) {
+            Ok(opened) => return Ok(opened),
+            Err((err, recovered)) => {
+                last_err = Some(err);
+                mixer = *recovered;
+            }
+        }
+        // `dev` drops here before enumerating fallback devices.
     }
+
+    let mut extras: Vec<(u8, String, cpal::Device)> = Vec::new();
     if let Ok(devs) = host.output_devices() {
-        let mut extras: Vec<(u8, String, cpal::Device)> = Vec::new();
         for dev in devs {
             let name = dev.name().unwrap_or_default();
             if default_name.as_deref().is_some_and(|dn| dn == name) {
@@ -4778,17 +4798,16 @@ fn open_cpal_stream(
             extras.push((output_device_priority(&name), name, dev));
         }
         extras.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        candidates.extend(extras.into_iter().map(|(_, _, dev)| dev));
     }
-    if candidates.is_empty() {
+
+    if extras.is_empty() && last_err.is_none() {
         return Err((
             AudioError::Device("no output audio devices available".to_string()),
             Box::new(mixer),
         ));
     }
 
-    let mut last_err = AudioError::Device("no usable output audio device".to_string());
-    for device in candidates {
+    for (_, _, device) in extras {
         match open_cpal_stream_on_device(
             &device,
             mixer,
@@ -4797,12 +4816,15 @@ fn open_cpal_stream(
         ) {
             Ok(opened) => return Ok(opened),
             Err((err, recovered)) => {
-                last_err = err;
+                last_err = Some(err);
                 mixer = *recovered;
             }
         }
     }
-    Err((last_err, Box::new(mixer)))
+    Err((
+        last_err.unwrap_or_else(|| AudioError::Device("no usable output audio device".to_string())),
+        Box::new(mixer),
+    ))
 }
 
 #[cfg(test)]

@@ -783,7 +783,10 @@ pub fn resolve_with_ext_ci(stem_path: &Path, ext_no_dot: &str) -> Option<PathBuf
     if direct.exists() {
         return Some(direct);
     }
-    let parent = direct.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let parent = direct
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let target_name = direct.file_name()?.to_string_lossy().to_string();
     let Ok(rd) = fs::read_dir(parent) else {
         return None;
@@ -912,6 +915,42 @@ mod tests {
             "acyclic directory symlink must be indexed"
         );
         assert_eq!(vfs.read("Physics/c_xsara/common.lsp").unwrap(), b"(\"Car\")");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn regression_review_discover_styles_weather_parent_and_bare_cwd_ext_ci() {
+        let tmp = std::env::temp_dir().join(format!("rbr_regrev_fmt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Maps/127-Loch Ard")).unwrap();
+        // 1. Missing `Plugins/Pacenote/config/pacenotes/` still returns default `["Numeric"]`.
+        assert_eq!(
+            crate::pacenote::PaceNoteCatalog::discover_styles(&tmp),
+            vec!["Numeric".to_string()]
+        );
+        // 2. Stage-local `TrackSettings127.ini` resolves even when `stage_stem` directory casing
+        //    differs from disk (extensionless stem resolves parent dir case-insensitively).
+        fs::write(
+            tmp.join("Maps/127-Loch Ard/TrackSettings127.ini"),
+            "[Track127_N_Clear_Dry]\nFogEnd = 432.0\n",
+        )
+        .unwrap();
+        let preset = crate::ini::load_track_weather_preset(
+            &tmp,
+            "maps/127-loch ard/track-127_N",
+            crate::ini::WeatherPresetKind::Clear,
+            0.0,
+        );
+        assert!(
+            (preset.fog_end - 432.0).abs() < 1e-3,
+            "expected FogEnd=432.0 from mixed-case parent dir, got {}",
+            preset.fog_end
+        );
+        // 3. Bare relative filename in CWD (`direct.parent() == ""`) resolves via `"."`.
+        assert!(
+            resolve_with_ext_ci(Path::new("CARGO"), "TOML").is_some(),
+            "bare relative Cargo.toml in crate CWD must resolve case-insensitively"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

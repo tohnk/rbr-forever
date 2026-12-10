@@ -810,6 +810,7 @@ const ALL_GILRS_BUTTONS: [Button; 19] = [
 fn snapshot_connected_gilrs_devices(
     gilrs: &Gilrs,
     raw_axes: &HashMap<(GamepadId, u32), f32>,
+    deferred_raw_axes: &HashMap<(GamepadId, u32), f32>,
     raw_buttons: &HashMap<(GamepadId, u32), (bool, f32)>,
 ) -> Vec<(GamepadId, LiveHidDevice)> {
     let mut occ_counts: HashMap<(Option<(u16, u16)>, String), u8> = HashMap::new();
@@ -871,6 +872,25 @@ fn snapshot_connected_gilrs_devices(
         for (&(gid, raw_code), &val) in raw_axes {
             if gid == id && val.is_finite() {
                 axes.entry(HidAxisId::RawCode(raw_code)).or_insert(val);
+            }
+        }
+        // AX5-6 non-Linux burst preservation: when a first-seen axis received a multi-event burst
+        // in one frame, `raw_axes` preserves Frame-0 baseline `v0` while `deferred_raw_axes` holds
+        // the newer value for Frame 1. Override `gp.state()`'s newer value on Frame 0 for both
+        // `RawCode(raw_code)` and any `Mapped(m)` referencing `raw_code`.
+        for &(gid, raw_code) in deferred_raw_axes.keys() {
+            if gid == id
+                && let Some(&v0) = raw_axes.get(&(id, raw_code))
+                && v0.is_finite()
+            {
+                axes.insert(HidAxisId::RawCode(raw_code), v0);
+                for &ax in &ALL_GILRS_AXES {
+                    if let Some(m) = map_gilrs_axis(ax)
+                        && gp.axis_code(ax).is_some_and(|c| c.into_u32() == raw_code)
+                    {
+                        axes.insert(HidAxisId::Mapped(m), v0);
+                    }
+                }
             }
         }
         for (&(gid, raw_code), &(pressed, val)) in raw_buttons {
@@ -1030,11 +1050,16 @@ mod linux_evdev {
 
     /// Reads initial `EVIOCGABS.value` for all non-MT axes of a `gilrs`-managed Linux evdev node
     /// so untouched pedals immediately carry their true resting baseline (`AX5-6`).
-    pub(super) fn read_initial_abs_axes(devpath: &Path) -> Vec<(u32, f32)> {
+    ///
+    /// Skips `EV_ABS` codes that `gilrs` maps to buttons (e.g. analog `LeftTrigger2`/`RightTrigger2`
+    /// on Xbox/DualSense) and negates axes mapped to `LeftStickY`/`RightStickY`/`DPadY` to match
+    /// `gilrs-core`'s Linux `IS_Y_AXIS_REVERSED = true` sign convention.
+    pub(super) fn read_initial_abs_axes_for_gamepad(gp: gilrs::Gamepad<'_>) -> Vec<(u32, f32)> {
+        use gilrs::{Axis, LinuxGamepadExt};
         let Ok(file) = OpenOptions::new()
             .read(true)
             .custom_flags(O_NONBLOCK)
-            .open(devpath)
+            .open(gp.devpath())
         else {
             return Vec::new();
         };
@@ -1049,6 +1074,13 @@ mod linux_evdev {
             if !test_bit(&abs_bits, code) {
                 continue;
             }
+            let encoded = encode_ev_code(EV_ABS, code as u16);
+            if super::ALL_GILRS_BUTTONS
+                .iter()
+                .any(|&b| gp.button_code(b).is_some_and(|c| c.into_u32() == encoded))
+            {
+                continue;
+            }
             let mut info = InputAbsInfo::default();
             // SAFETY: `eviocgabs` writes one `InputAbsInfo` (24 bytes).
             if unsafe {
@@ -1060,9 +1092,15 @@ mod linux_evdev {
             } >= 0
                 && info.maximum > info.minimum
             {
-                let norm = normalize_abs(info.value, info.minimum, info.maximum);
+                let mut norm = normalize_abs(info.value, info.minimum, info.maximum);
                 if norm.is_finite() {
-                    out.push((encode_ev_code(EV_ABS, code as u16), norm));
+                    let reversed_y = [Axis::LeftStickY, Axis::RightStickY, Axis::DPadY]
+                        .into_iter()
+                        .any(|ax| gp.axis_code(ax).is_some_and(|c| c.into_u32() == encoded));
+                    if reversed_y {
+                        norm = -norm;
+                    }
+                    out.push((encoded, norm));
                 }
             }
         }
@@ -1297,6 +1335,13 @@ mod linux_evdev {
         }
     }
 
+    #[derive(Default)]
+    pub(super) struct EvdevPollDelta {
+        pub activity: bool,
+        pub added_ff_names: Vec<String>,
+        pub removed_ff_names: Vec<String>,
+    }
+
     pub(super) struct LinuxEvdevSupplement {
         devices: Vec<EvdevSupplementalDevice>,
         last_scan: Instant,
@@ -1310,13 +1355,14 @@ mod linux_evdev {
             }
         }
 
-        pub(super) fn scan_now(&mut self, gilrs_devpaths: &HashSet<PathBuf>) {
+        pub(super) fn scan_now(&mut self, gilrs_devpaths: &HashSet<PathBuf>) -> Vec<String> {
             self.last_scan = Instant::now();
             self.devices.retain(|d| !gilrs_devpaths.contains(&d.devpath));
             let already_open: HashSet<PathBuf> =
                 self.devices.iter().map(|d| d.devpath.clone()).collect();
+            let mut added_ff = Vec::new();
             let Ok(entries) = std::fs::read_dir("/dev/input") else {
-                return;
+                return added_ff;
             };
             let mut paths: Vec<(u32, PathBuf)> = Vec::new();
             for entry in entries.flatten() {
@@ -1342,25 +1388,36 @@ mod linux_evdev {
                         dev.name,
                         path.display()
                     );
+                    if dev.ff_supported {
+                        added_ff.push(dev.name.clone());
+                    }
                     self.devices.push(dev);
                 }
             }
+            added_ff
         }
 
-        pub(super) fn poll(&mut self, gilrs_devpaths: &HashSet<PathBuf>, force_rescan: bool) -> bool {
+        pub(super) fn poll(
+            &mut self,
+            gilrs_devpaths: &HashSet<PathBuf>,
+            force_rescan: bool,
+        ) -> EvdevPollDelta {
+            let mut delta = EvdevPollDelta::default();
             if force_rescan || self.last_scan.elapsed() >= Duration::from_secs(2) {
-                self.scan_now(gilrs_devpaths);
+                delta.added_ff_names = self.scan_now(gilrs_devpaths);
             }
-            let mut any_activity = false;
             self.devices.retain_mut(|d| {
                 if gilrs_devpaths.contains(&d.devpath) {
                     return false;
                 }
                 let (alive, act) = d.poll();
-                any_activity |= act;
+                delta.activity |= act;
+                if !alive && d.ff_supported {
+                    delta.removed_ff_names.push(d.name.clone());
+                }
                 alive
             });
-            any_activity
+            delta
         }
 
         pub(super) fn append_live_devices(&self, out: &mut Vec<LiveHidDevice>) {
@@ -1963,10 +2020,9 @@ impl InputManager {
                 let mut raw_axes = HashMap::new();
                 #[cfg(target_os = "linux")]
                 {
-                    use gilrs::LinuxGamepadExt;
                     for (id, gp) in gilrs.gamepads() {
                         if gp.is_connected() {
-                            for (code, val) in linux_evdev::read_initial_abs_axes(gp.devpath()) {
+                            for (code, val) in linux_evdev::read_initial_abs_axes_for_gamepad(gp) {
                                 raw_axes.entry((id, code)).or_insert(val);
                             }
                         }
@@ -1977,7 +2033,7 @@ impl InputManager {
                 #[cfg(target_os = "linux")]
                 {
                     let devpaths = linux_evdev::collect_gilrs_devpaths(Some(&gilrs));
-                    linux_evdev.scan_now(&devpaths);
+                    let _ = linux_evdev.scan_now(&devpaths);
                 }
                 Self {
                     gilrs: Some(gilrs),
@@ -2285,6 +2341,22 @@ impl InputManager {
         }
     }
 
+    fn constant_force_matches_name(cf_name: &str, dev_name: &str) -> bool {
+        let a = cf_name.trim().to_ascii_lowercase();
+        let b = dev_name.trim().to_ascii_lowercase();
+        !a.is_empty() && !b.is_empty() && (a == b || a.contains(&b) || b.contains(&a))
+    }
+
+    fn maybe_disconnect_constant_force(&mut self, disconnected_name: &str) {
+        if self
+            .constant_force
+            .device_name()
+            .is_some_and(|cf| Self::constant_force_matches_name(cf, disconnected_name))
+        {
+            self.constant_force = ConstantForceController::disconnected();
+        }
+    }
+
     fn try_reprobe_constant_force(&mut self, preferred_name: Option<&str>) {
         if self.constant_force.is_connected() {
             return;
@@ -2407,7 +2479,12 @@ impl InputManager {
         };
         // Prefer the FF-capable device bound to Steering, then primary pad, then any non-shifter FF HID.
         let steer_ff_id = if self.sim_rig.steer.device.is_some() {
-            let live = snapshot_connected_gilrs_devices(gilrs, &self.raw_axes, &self.raw_buttons);
+            let live = snapshot_connected_gilrs_devices(
+                gilrs,
+                &self.raw_axes,
+                &self.deferred_raw_axes,
+                &self.raw_buttons,
+            );
             let devs: Vec<LiveHidDevice> = live.iter().map(|(_, d)| d.clone()).collect();
             resolve_device_index(&devs, &self.sim_rig.steer.device).and_then(|idx| {
                 let (gid, dev) = &live[idx];
@@ -2466,6 +2543,7 @@ impl InputManager {
             self.raw_axes.insert(k, v);
         }
         let mut connected_name: Option<String> = None;
+        let mut disconnected_names: Vec<String> = Vec::new();
         let mut hotplug_changed = false;
         let mut newly_seen_axes: HashSet<(GamepadId, u32)> = HashSet::new();
         if let Some(gilrs) = self.gilrs.as_mut() {
@@ -2473,14 +2551,12 @@ impl InputManager {
                 match ev.event {
                     EventType::Connected => {
                         hotplug_changed = true;
-                        let name = gilrs.gamepad(ev.id).name().to_string();
+                        let gp = gilrs.gamepad(ev.id);
+                        let name = gp.name().to_string();
                         eprintln!("Controller connected: {name}");
                         #[cfg(target_os = "linux")]
                         {
-                            use gilrs::LinuxGamepadExt;
-                            for (code, val) in
-                                linux_evdev::read_initial_abs_axes(gilrs.gamepad(ev.id).devpath())
-                            {
+                            for (code, val) in linux_evdev::read_initial_abs_axes_for_gamepad(gp) {
                                 self.raw_axes.entry((ev.id, code)).or_insert(val);
                             }
                         }
@@ -2500,6 +2576,8 @@ impl InputManager {
                         let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
                         if is_dedicated_shifter_name(&disconnected_name) {
                             self.hshifter.reset();
+                        } else {
+                            disconnected_names.push(disconnected_name);
                         }
                         if self.primary_pad_id == Some(ev.id) {
                             self.pad_steer_state = 0.0;
@@ -2557,13 +2635,22 @@ impl InputManager {
                 }
             }
         }
+        for name in &disconnected_names {
+            self.maybe_disconnect_constant_force(name);
+        }
         if let Some(name) = connected_name {
             self.try_reprobe_constant_force(Some(&name));
         }
         #[cfg(target_os = "linux")]
         {
             let devpaths = linux_evdev::collect_gilrs_devpaths(self.gilrs.as_ref());
-            let _ = self.linux_evdev.poll(&devpaths, hotplug_changed);
+            let delta = self.linux_evdev.poll(&devpaths, hotplug_changed);
+            for name in &delta.removed_ff_names {
+                self.maybe_disconnect_constant_force(name);
+            }
+            for name in &delta.added_ff_names {
+                self.try_reprobe_constant_force(Some(name));
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2585,10 +2672,15 @@ impl InputManager {
         self.drain_events();
         #[allow(unused_mut)]
         let mut devices: Vec<LiveHidDevice> = if let Some(gilrs) = self.gilrs.as_ref() {
-            snapshot_connected_gilrs_devices(gilrs, &self.raw_axes, &self.raw_buttons)
-                .into_iter()
-                .map(|(_, d)| d)
-                .collect()
+            snapshot_connected_gilrs_devices(
+                gilrs,
+                &self.raw_axes,
+                &self.deferred_raw_axes,
+                &self.raw_buttons,
+            )
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect()
         } else {
             Vec::new()
         };
@@ -2703,20 +2795,21 @@ impl InputManager {
             }
             let mut legacy_pressed_events: Vec<(gilrs::GamepadId, Button, u32)> = Vec::new();
             let mut connected_name: Option<String> = None;
+            let mut disconnected_names: Vec<String> = Vec::new();
             let mut hotplug_changed = false;
             let live_pairs = if let Some(gilrs) = self.gilrs.as_mut() {
                 while let Some(ev) = next_gilrs_event_filtered(gilrs) {
                     match ev.event {
                         EventType::Connected => {
                             hotplug_changed = true;
-                            let name = gilrs.gamepad(ev.id).name().to_string();
+                            let gp = gilrs.gamepad(ev.id);
+                            let name = gp.name().to_string();
                             eprintln!("Controller connected: {name}");
                             #[cfg(target_os = "linux")]
                             {
-                                use gilrs::LinuxGamepadExt;
-                                for (code, val) in linux_evdev::read_initial_abs_axes(
-                                    gilrs.gamepad(ev.id).devpath(),
-                                ) {
+                                for (code, val) in
+                                    linux_evdev::read_initial_abs_axes_for_gamepad(gp)
+                                {
                                     self.raw_axes.entry((ev.id, code)).or_insert(val);
                                 }
                             }
@@ -2731,10 +2824,13 @@ impl InputManager {
                         EventType::Disconnected => {
                             hotplug_changed = true;
                             self.raw_axes.retain(|&(gid, _), _| gid != ev.id);
+                            self.deferred_raw_axes.retain(|&(gid, _), _| gid != ev.id);
                             self.raw_buttons.retain(|&(gid, _), _| gid != ev.id);
                             let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
                             if is_dedicated_shifter_name(&disconnected_name) {
                                 self.hshifter.reset();
+                            } else {
+                                disconnected_names.push(disconnected_name);
                             }
                             if self.primary_pad_id == Some(ev.id) {
                                 self.pad_steer_state = 0.0;
@@ -2779,10 +2875,18 @@ impl InputManager {
                         _ => {}
                     }
                 }
-                snapshot_connected_gilrs_devices(gilrs, &self.raw_axes, &self.raw_buttons)
+                snapshot_connected_gilrs_devices(
+                    gilrs,
+                    &self.raw_axes,
+                    &self.deferred_raw_axes,
+                    &self.raw_buttons,
+                )
             } else {
                 Vec::new()
             };
+            for name in &disconnected_names {
+                self.maybe_disconnect_constant_force(name);
+            }
             if let Some(name) = connected_name {
                 self.try_reprobe_constant_force(Some(&name));
             }
@@ -2792,7 +2896,13 @@ impl InputManager {
             #[cfg(target_os = "linux")]
             {
                 let devpaths = linux_evdev::collect_gilrs_devpaths(self.gilrs.as_ref());
-                let _ = self.linux_evdev.poll(&devpaths, hotplug_changed);
+                let delta = self.linux_evdev.poll(&devpaths, hotplug_changed);
+                for name in &delta.removed_ff_names {
+                    self.maybe_disconnect_constant_force(name);
+                }
+                for name in &delta.added_ff_names {
+                    self.try_reprobe_constant_force(Some(name));
+                }
                 self.linux_evdev.append_live_devices(&mut live_devices);
             }
             #[cfg(not(target_os = "linux"))]
@@ -3213,9 +3323,36 @@ impl InputManager {
     /// button or deflects an axis significantly (`|v| > 0.45`).
     pub fn poll_any_gamepad_activity(&mut self) -> bool {
         let mut active = false;
+        let mut connected_name: Option<String> = None;
+        let mut disconnected_names: Vec<String> = Vec::new();
+        let mut hotplug_changed = false;
         if let Some(gilrs) = self.gilrs.as_mut() {
             while let Some(ev) = next_gilrs_event_filtered(gilrs) {
                 match ev.event {
+                    EventType::Connected => {
+                        hotplug_changed = true;
+                        let gp = gilrs.gamepad(ev.id);
+                        let name = gp.name().to_string();
+                        #[cfg(target_os = "linux")]
+                        {
+                            for (code, val) in linux_evdev::read_initial_abs_axes_for_gamepad(gp) {
+                                self.raw_axes.entry((ev.id, code)).or_insert(val);
+                            }
+                        }
+                        if !is_dedicated_shifter_name(&name) {
+                            connected_name = Some(name);
+                        }
+                    }
+                    EventType::Disconnected => {
+                        hotplug_changed = true;
+                        self.raw_axes.retain(|&(gid, _), _| gid != ev.id);
+                        self.deferred_raw_axes.retain(|&(gid, _), _| gid != ev.id);
+                        self.raw_buttons.retain(|&(gid, _), _| gid != ev.id);
+                        let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
+                        if !is_dedicated_shifter_name(&disconnected_name) {
+                            disconnected_names.push(disconnected_name);
+                        }
+                    }
                     EventType::ButtonPressed(_, code) => {
                         self.raw_buttons
                             .insert((ev.id, code.into_u32()), (true, 1.0));
@@ -3248,12 +3385,29 @@ impl InputManager {
                 }
             }
         }
+        for name in &disconnected_names {
+            self.maybe_disconnect_constant_force(name);
+        }
+        if let Some(name) = connected_name {
+            self.try_reprobe_constant_force(Some(&name));
+        }
         #[cfg(target_os = "linux")]
         {
             let devpaths = linux_evdev::collect_gilrs_devpaths(self.gilrs.as_ref());
-            if self.linux_evdev.poll(&devpaths, false) {
+            let delta = self.linux_evdev.poll(&devpaths, hotplug_changed);
+            for name in &delta.removed_ff_names {
+                self.maybe_disconnect_constant_force(name);
+            }
+            for name in &delta.added_ff_names {
+                self.try_reprobe_constant_force(Some(name));
+            }
+            if delta.activity {
                 active = true;
             }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = hotplug_changed;
         }
         active
     }
@@ -4280,5 +4434,31 @@ mod tests {
         assert_eq!(async_poller.latest_steer().to_bits(), 0.625f32.to_bits());
         let drained = async_poller.drain_packets();
         assert_eq!(drained, vec![p_new_gear, p_dup_gear]);
+    }
+
+    #[test]
+    fn regression_review_constant_force_disconnect_teardown_matches_wheel_name() {
+        struct MockWheel(&'static str);
+        impl crate::ffb::ConstantForceBackend for MockWheel {
+            fn device_name(&self) -> &str {
+                self.0
+            }
+            fn set_constant_force(&mut self, _di_magnitude: i32) -> bool {
+                true
+            }
+            fn stop(&mut self) {}
+        }
+        let mut im = InputManager::new(false);
+        im.constant_force = ConstantForceController::with_backend(
+            Box::new(MockWheel("Logitech G29 Driving Force Racing Wheel")),
+            0,
+        );
+        assert!(im.constant_force.is_connected());
+        // Unrelated controller disconnect must leave wheel FFB intact.
+        im.maybe_disconnect_constant_force("Xbox Wireless Controller");
+        assert!(im.constant_force.is_connected());
+        // Matching wheel disconnect tears down the stale controller so replug re-probes cleanly.
+        im.maybe_disconnect_constant_force("logitech g29 driving force racing wheel");
+        assert!(!im.constant_force.is_connected());
     }
 }
