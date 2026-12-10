@@ -359,8 +359,6 @@ pub struct CarCrewAnchors {
     pub hand_r_gear_pos: Option<Vec3>,
     /// Car-local `D_hand R_handbrake` handbrake target.
     pub hand_r_handbrake_pos: Option<Vec3>,
-    /// Car-local rearview interior mirror centroid (for rear RTT camera placement).
-    pub interior_mirror_pos: Option<Vec3>,
 }
 
 /// Driver-local (meters) `.sgc` cabin anchors extracted for `driver_ik` (`D4-12`):
@@ -602,19 +600,6 @@ pub enum BtbShaderMode {
     LbsFoliageSway = 7,
 }
 
-/// Directional stage shadow pipeline strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ShadowMode {
-    /// Faithful retail classic `.lbs` shadow strategy (`HedgeHog3D.dll!0x1006ada0`, `RBR!0x00605100`):
-    /// baked `.lbs` static lightmaps untouched (zero double-shadowing), `car_dpshad2.tga` under-car
-    /// contact decal (`Car_Deep_Shadow_Alpha`), plus car-only directional shadow in cascade 0 scaled
-    /// by exact `Car_Shadow_Alpha` (skipped when `Car_Shadow_Alpha <= 0.005`).
-    RetailClassic,
-    /// Full 3-cascade world + car CSM (`ShadowCaster` parity on community BTB stages & CSM unit tests).
-    #[default]
-    FullCsm,
-}
-
 /// RSF `Plugins/RBRHUD/Shaders/car/ps/general/CarGlassInternal.pso` windscreen opacity controls
 /// (`RBRHUD.dll!0x10362c6f..0x10366597`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -669,9 +654,9 @@ pub struct FrameRenderStats {
     pub main_draws_culled_lod: usize,
     /// Triangles submitted in the main camera pass.
     pub main_tris_submitted: u64,
-    /// Draws submitted in each of the 3 CSM directional shadow cascades `[near, mid, far]`.
-    pub shadow_cascade_draws: [usize; 3],
-    /// Static draws skipped by orthographic cascade frustum/LOD culling across all 3 cascades.
+    /// Draws submitted in the retail car-only directional shadow pass.
+    pub shadow_draws_submitted: usize,
+    /// Static/dynamic draws skipped by orthographic shadow frustum/LOD culling.
     pub shadow_draws_culled: usize,
     /// Instanced draw calls submitted in the main camera pass (subset of `main_draws_submitted`).
     pub instanced_draws_submitted: usize,
@@ -679,21 +664,17 @@ pub struct FrameRenderStats {
     pub instances_submitted: usize,
     /// Total instances culled (frustum or LOD/distance) in the main pass Pass-1 cull.
     pub instances_culled: usize,
-    /// Instanced draw calls submitted per CSM shadow cascade (subset of `shadow_cascade_draws`).
-    pub shadow_instanced_draws: [usize; 3],
-    /// Total draws submitted in the offscreen rearview-mirror RTT pass.
-    pub mirror_draws_submitted: usize,
     /// Dynamic car environment cubemap faces rendered this frame (`6` on prime, `1` steady, `0` skipped).
     pub env_cube_faces_updated: usize,
     /// Total draws submitted across active car environment cubemap face pass(es) this frame.
     pub env_cube_draws_submitted: usize,
-    /// Total `set_pipeline` calls across shadow, mirror, and main 3D passes.
+    /// Total `set_pipeline` calls across shadow, env-cubemap, and main 3D passes.
     pub pipeline_switches: usize,
-    /// Total `set_bind_group` calls across shadow, mirror, and main 3D passes.
+    /// Total `set_bind_group` calls across shadow, env-cubemap, and main 3D passes.
     pub bind_group_switches: usize,
     /// `set_bind_group` calls inside the main 3D pass.
     pub main_bind_group_switches: usize,
-    /// `set_bind_group` calls inside all 3 CSM shadow cascade passes.
+    /// `set_bind_group` calls inside the directional car shadow pass.
     pub shadow_bind_group_switches: usize,
     /// Deduplicated texture bind-group count for the active uploaded scene.
     pub unique_tex_sets: usize,
@@ -985,10 +966,8 @@ pub struct DrawSurface {
     pub detachable_panel: Option<SgcDetachablePanelKind>,
     /// Optional interior crew role (`Driver` hidden in driver-eye `Cockpit` camera).
     pub crew_role: Option<CrewRole>,
-    /// When `true`, binds the live offscreen rearview-mirror RTT texture instead of `tex0`.
-    pub is_rearview_mirror: bool,
-    /// When `true`, this draw belongs to the player's own vehicle (static or dynamic) and is
-    /// excluded from the offscreen rearview-mirror RTT pass.
+    /// When `true`, this draw belongs to the player's own vehicle (static or dynamic) and casts
+    /// the retail directional car shadow.
     pub is_player_car: bool,
     /// Optional `START_CLOCK` static launch lamp state (`Some(false)` = red lamp, `Some(true)` =
     /// green lamp), gated dynamically by `StartClockDisplayState`.
@@ -1069,7 +1048,6 @@ impl Default for DrawSurface {
             light_switch: None,
             detachable_panel: None,
             crew_role: None,
-            is_rearview_mirror: false,
             is_player_car: false,
             start_clock_lamp: None,
             animated_char_idx: None,
@@ -1815,8 +1793,6 @@ pub struct SceneData {
     /// `UnormSrgb`, required for BTB normal maps and `.lbs` linear shadow maps; `RR-5`, `RR-8`).
     pub texture_is_linear: Vec<bool>,
     pub atmosphere: Atmosphere,
-    /// Directional shadow strategy (`RetailClassic` for classic `.lbs`, `FullCsm` for BTB & CSM tests).
-    pub shadow_mode: ShadowMode,
     pub start_pose: StageStartPose,
     /// Optional game root path used by `Renderer` to load `Textures/particles.dat` & `Textures/WS_Broken.dds`.
     pub game_root: Option<std::path::PathBuf>,
@@ -1925,7 +1901,6 @@ impl SceneData {
             textures: vec![TextureAsset::solid_rgba("<white>", [255, 255, 255, 255])],
             texture_is_linear: vec![false],
             atmosphere: Atmosphere::default(),
-            shadow_mode: ShadowMode::FullCsm,
             start_pose: StageStartPose::default(),
             game_root: None,
             car_initial_body_matrix: Mat4::IDENTITY,

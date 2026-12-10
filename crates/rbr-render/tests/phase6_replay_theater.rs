@@ -95,7 +95,6 @@ fn make_replay_theater_hud(
         audio_label: "FMOD".to_string(),
         dash_mode,
         warnings: HudWarnings::default(),
-        virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,
         mechanical_alert: None,
@@ -117,7 +116,6 @@ fn make_replay_theater_hud(
         experimental_als_enthalpy: false,
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     }
 }

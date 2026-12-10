@@ -83,7 +83,6 @@ fn make_draw(vbase: u32, ibase: u32, layer: RenderLayer, lod: LodClass) -> DrawS
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,
@@ -346,172 +345,6 @@ fn s5b_h5_dynamic_props_render_before_transparent_foreground() {
     assert!(
         r > 80 && g > 50,
         "foreground red transparent quad must blend over background green dynamic prop (got r={r}, g={g})"
-    );
-}
-
-#[test]
-fn s5b_h6_physical_mirror_local_anchor_uv_remap_unshaded_at_night_and_i_mirror_int() {
-    let Some(root) = game_root() else {
-        return;
-    };
-
-    // 1. Static `124_Abarth_RGT` at far world pose: mirror anchor stays car-local and UVs map `[0, 1]^2`.
-    if root.join("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc").is_file() {
-        let mut scene = SceneData::new();
-        let mut opts = CarLoadOptions::new("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc");
-        opts.dynamic_car = false;
-        opts.pose_override = Some(StageStartPose {
-            position: Vec3::new(500.0, 20.0, -300.0),
-            forward: Vec3::Z,
-        });
-        load_car_into_scene(&root, &opts, &mut scene).expect("load static 124_Abarth_RGT");
-        let mirror_pos = scene
-            .car_crew_anchors
-            .interior_mirror_pos
-            .expect("interior_mirror_pos recorded");
-        assert!(
-            mirror_pos.length() < 3.0,
-            "static car interior_mirror_pos must stay car-local, got {mirror_pos:?}"
-        );
-        let mirror_draw = scene
-            .draws
-            .iter()
-            .find(|d| d.is_rearview_mirror)
-            .expect("124_Abarth_RGT mirror draw");
-        assert!(mirror_draw.is_player_car);
-        let mut min_u = f32::INFINITY;
-        let mut max_u = f32::NEG_INFINITY;
-        let mut min_v = f32::INFINITY;
-        let mut max_v = f32::NEG_INFINITY;
-        for i in 0..mirror_draw.index_count as usize {
-            let idx = scene.indices[mirror_draw.first_index as usize + i];
-            let v = scene.vertices[(mirror_draw.vertex_offset + idx) as usize];
-            min_u = min_u.min(v.uv0[0]);
-            max_u = max_u.max(v.uv0[0]);
-            min_v = min_v.min(v.uv0[1]);
-            max_v = max_v.max(v.uv0[1]);
-        }
-        assert!(
-            min_u <= 0.02 && max_u >= 0.98 && min_v <= 0.02 && max_v >= 0.98,
-            "mirror UVs must span full [0, 1]^2 instead of tiny atlas sub-rect: u=[{min_u},{max_u}], v=[{min_v},{max_v}]"
-        );
-    }
-
-    // 2. `Peugeot106_rally`: `e_mirror_int` (`ExteriorOnly`) and `i_mirror_int` (`InteriorOnly`)
-    // must each own a single unoccluded live RTT draw for their active camera scope (and chrome
-    // non-mirror hardware like `i_bolt_f` using material `mirror_int` must NOT bind mirror RTT),
-    // producing live RTT pixels when mirror is ON vs dark glass when OFF in both camera modes.
-    if root.join("Cars/Peugeot106_rally/Peugeot106_rally.sgc").is_file() {
-        let mut scene = SceneData::new();
-        let mut opts = CarLoadOptions::new("Cars/Peugeot106_rally/Peugeot106_rally.sgc");
-        opts.dynamic_car = true;
-        load_car_into_scene(&root, &opts, &mut scene).expect("load Peugeot106_rally");
-        let ext_mirror_draws = scene
-            .draws
-            .iter()
-            .filter(|d| d.is_rearview_mirror && d.car_view_scope != rbr_render::CarViewScope::InteriorOnly)
-            .count();
-        let int_mirror_draws = scene
-            .draws
-            .iter()
-            .filter(|d| d.is_rearview_mirror && d.car_view_scope != rbr_render::CarViewScope::ExteriorOnly)
-            .count();
-        let total_mirror_draws = scene.draws.iter().filter(|d| d.is_rearview_mirror).count();
-        assert_eq!(
-            (ext_mirror_draws, int_mirror_draws, total_mirror_draws),
-            (1, 1, 2),
-            "Peugeot106_rally must emit exactly 1 ExteriorOnly + 1 InteriorOnly mirror RTT draw (never i_bolt_f)"
-        );
-        let mp = scene
-            .car_crew_anchors
-            .interior_mirror_pos
-            .expect("Peugeot106_rally mirror anchor");
-        let mut r = Renderer::new_headless(&scene).expect("peugeot renderer");
-        r.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
-        let cam = Camera::look_at(mp + Vec3::new(0.0, -0.02, 0.35), mp, 40.0);
-        for interior_mode in [false, true] {
-            r.set_cockpit_interior_mode(interior_mode);
-            r.set_rearview_mirror(true, false);
-            let on_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror on");
-            r.set_rearview_mirror(false, false);
-            let off_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror off");
-            let diff_px = on_px
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(off_px.as_chunks::<4>().0.iter())
-                .filter(|(a, b)| {
-                    a[0].abs_diff(b[0]) > 10 || a[1].abs_diff(b[1]) > 10 || a[2].abs_diff(b[2]) > 10
-                })
-                .count();
-            assert!(
-                diff_px >= 40,
-                "Peugeot106_rally interior mirror (interior_mode={interior_mode}) must visibly display live RTT pixels when ON (diff_px={diff_px})"
-            );
-        }
-    }
-
-    // 3. Synthetic physical mirror quad at `night_dusk = 1.0` must NOT double-darken by `day_scale^2`.
-    let mut scene = SceneData::new();
-    scene.car_is_dynamic = true;
-    scene.car_initial_body_matrix = Mat4::IDENTITY;
-    // Bright self-lit wall behind the car (`+Z`, car forward is `-Z`, so rear view looks toward `+Z`).
-    // CW winding as seen from `(0, 1.2, 0)` looking along `+Z` (matching `opaque_pipeline` `FrontFace::Cw`).
-    let (b_vb, b_ib) = push_quad(
-        &mut scene,
-        [
-            Vec3::new(-8.0, -2.0, 12.0),
-            Vec3::new(-8.0, 8.0, 12.0),
-            Vec3::new(8.0, 8.0, 12.0),
-            Vec3::new(8.0, -2.0, 12.0),
-        ],
-        Vec3::NEG_Z,
-        [1.0, 1.0, 1.0, 1.0],
-    );
-    let mut rear_wall = make_draw(b_vb, b_ib, RenderLayer::Opaque, LodClass::Always);
-    rear_wall.emissive_boost = 1.5;
-    scene.draws.push(rear_wall);
-
-    // Physical mirror glass quad in front of camera (`z = -3.0`) facing camera at `z = 0`.
-    let (m_vb, m_ib) = push_quad(
-        &mut scene,
-        [
-            Vec3::new(-1.5, 0.2, -3.0),
-            Vec3::new(1.5, 0.2, -3.0),
-            Vec3::new(1.5, 2.2, -3.0),
-            Vec3::new(-1.5, 2.2, -3.0),
-        ],
-        Vec3::Z,
-        [1.0, 1.0, 1.0, 1.0],
-    );
-    let mut mirror_draw = make_draw(m_vb, m_ib, RenderLayer::Opaque, LodClass::Always);
-    mirror_draw.is_rearview_mirror = true;
-    scene.draws.push(mirror_draw);
-
-    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
-    renderer.set_night_dusk(1.0);
-    renderer.set_rearview_mirror(true, false);
-    renderer.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
-    let cam = Camera::look_at(Vec3::new(0.0, 1.2, 0.0), Vec3::new(0.0, 1.2, -3.0), 60.0);
-    let rgba = renderer.render_to_rgba8(128, 128, &cam).expect("render night mirror");
-    let c = (64 * 128 + 64) * 4;
-    let luma = (u32::from(rgba[c]) + u32::from(rgba[c + 1]) + u32::from(rgba[c + 2])) / 3;
-    assert!(
-        luma > 160,
-        "physical 3D rearview mirror must not double-darken at night (center luma={luma})"
-    );
-
-    // 4. When mirror RTT is disabled at night (`mirror_enabled = false`), the 3D mirror must stay
-    // dark neutral glass instead of glowing unshaded daylight texture.
-    renderer.set_rearview_mirror(false, false);
-    let rgba_off = renderer
-        .render_to_rgba8(128, 128, &cam)
-        .expect("render night mirror off");
-    let luma_off =
-        (u32::from(rgba_off[c]) + u32::from(rgba_off[c + 1]) + u32::from(rgba_off[c + 2])) / 3;
-    assert!(
-        luma_off < 25,
-        "disabled 3D rearview mirror at night must stay dark neutral glass (center luma={luma_off})"
     );
 }
 
@@ -1042,7 +875,6 @@ fn s5b_m14_clear_effects_clears_dynamic_props_and_menu_suppresses_windscreen() {
         hovered_row: None,
         panel: None,
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     };
     renderer.set_menu(Some(menu.clone()));
@@ -1661,8 +1493,7 @@ fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marsh
         "start-clock launch flare must still render visibly (green vs red) even when 80 car flares saturate MAX_LIGHT_FLARES"
     );
 
-    // 4. L16-ren: Menu active without 3D mirror mesh skips mirror RTT cleanly with no panic.
-    r_flare.set_rearview_mirror(true, true);
+    // 4. Menu active renders cleanly with no panic.
     r_flare.set_menu(Some(MenuOverlayState {
         active_tab: MenuTab::SingleStage,
         focus: MenuFocusPane::Stages,
@@ -1679,12 +1510,11 @@ fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marsh
         hovered_row: None,
         panel: None,
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     }));
     let _ = r_flare
         .render_to_rgba8(160, 120, &low_cam)
-        .expect("render menu skipping mirror RTT");
+        .expect("render menu overlay");
 
     // 5. L14-ws & L17-lw: StartMarshal gets `time_offset_s == 0.0` from `spawn_stage_start_marshals`
     //    and syncs pose cleanly to start-clock countdown vs green light (holding final pose)!

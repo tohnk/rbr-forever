@@ -401,7 +401,6 @@ fn load_character_cached(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: opts.crew_role,
-                is_rearview_mirror: false,
                 is_player_car: false,
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
@@ -479,7 +478,6 @@ fn load_character_cached(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: opts.crew_role,
-                is_rearview_mirror: false,
                 is_player_car: false,
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
@@ -1337,8 +1335,7 @@ const FLARE_SHADER_WGSL: &str = r#"
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    cascade_view_proj: array<mat4x4<f32>, 3>,
-    cascade_splits: vec4<f32>,
+    shadow_view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient_color: vec4<f32>,
@@ -1475,8 +1472,7 @@ const DROP_SHADOW_SHADER_WGSL: &str = r#"
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    cascade_view_proj: array<mat4x4<f32>, 3>,
-    cascade_splits: vec4<f32>,
+    shadow_view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
 };

@@ -297,7 +297,7 @@ pub fn load_car_into_scene_with_cache(
                 && !m.indices.is_empty()
         });
     let parsed_car_ini = car_ini.as_deref().map(parse_car_ini);
-    let ext_parts = CarPartPresence::detect(&car_scene, car_ini.as_deref());
+    let ext_parts = CarPartPresence::detect(&car_scene);
 
     // Build merged material specs and resolve GPU textures only for non-ghost cars (ghost cars
     // hardcode `tex0: 0` with translucent cyan shading, so decoding/uploading car DDS textures
@@ -1190,57 +1190,15 @@ pub fn load_car_into_scene_with_cache(
             _ if is_interior_mesh && is_cockpit_cluster_mesh(&mesh_low) => -0.82,
             _ => 0.0,
         };
-        let is_wing_mirror = mesh_low.contains("_lf")
-            || mesh_low.contains("_rf")
-            || mesh_low.ends_with("_l")
-            || mesh_low.ends_with("_r");
-        let is_rearview_mirror = !opts.as_ghost && is_interior_mirror_mesh_name(&mesh_low);
-        let is_window_mesh = !is_rearview_mirror
-            && (mesh_low.contains("window")
-                || mesh_low.contains("windscreen")
-                || mesh_low.contains("glass"));
-
-        let record_mirror_anchor = |indices: &[u16], scene: &mut SceneData| {
-            let mut sum = Vec3::ZERO;
-            let mut cnt = 0u32;
-            for &idx in indices {
-                if let Some(&p) = mesh.positions.get(idx as usize) {
-                    let lp = car_local_mat.transform_point3(Vec3::from(p));
-                    if lp.is_finite() {
-                        sum += lp;
-                        cnt += 1;
-                    }
-                }
-            }
-            if cnt > 0 {
-                scene.car_crew_anchors.interior_mirror_pos = Some(sum / cnt as f32);
-            }
-        };
-
-        if is_rearview_mirror
-            && (is_interior_mesh || scene.car_crew_anchors.interior_mirror_pos.is_none())
-        {
-            let all_idx: Vec<u16> = (0..mesh.positions.len()).map(|i| i as u16).collect();
-            record_mirror_anchor(&all_idx, scene);
-        }
+        let is_window_mesh = mesh_low.contains("window")
+            || mesh_low.contains("windscreen")
+            || mesh_low.contains("glass");
 
         if mesh.face_blocks.is_empty() {
-            let (draw_vbase, ibase, index_count) = if is_rearview_mirror {
-                push_remapped_mirror_slice(
-                    scene,
-                    vbase,
-                    &mesh.indices,
-                    flip_winding,
-                )
-            } else {
-                let ib = scene.indices.len() as u32;
-                push_indices(&mut scene.indices, &mesh.indices, flip_winding);
-                (vbase, ib, (mesh.indices.len() / 3 * 3) as u32)
-            };
-            let (w_tex1, w_tex2, mut car_wear_flags) = if opts.as_ghost
-                || opts.preview_only
-                || is_rearview_mirror
-            {
+            let ibase = scene.indices.len() as u32;
+            push_indices(&mut scene.indices, &mesh.indices, flip_winding);
+            let index_count = (mesh.indices.len() / 3 * 3) as u32;
+            let (w_tex1, w_tex2, mut car_wear_flags) = if opts.as_ghost || opts.preview_only {
                 (None, None, 0)
             } else {
                 classify_car_wear_binding(
@@ -1254,7 +1212,7 @@ pub fn load_car_into_scene_with_cache(
                     light_switch.is_some(),
                 )
             };
-            if !opts.as_ghost && !opts.preview_only && !is_rearview_mirror {
+            if !opts.as_ghost && !opts.preview_only {
                 let (shader_class, hemi_ambient) = classify_retail_car_shader(
                     "",
                     is_interior_mesh,
@@ -1284,7 +1242,7 @@ pub fn load_car_into_scene_with_cache(
                 bounds_max: Vec3::splat(f32::NEG_INFINITY),
                 min_draw_dist: 0.0,
                 max_draw_dist: 0.0,
-                vertex_offset: draw_vbase,
+                vertex_offset: vbase,
                 first_index: ibase,
                 index_count,
                 tex0: 0,
@@ -1297,13 +1255,11 @@ pub fn load_car_into_scene_with_cache(
                 specular_color: [1.0, 1.0, 1.0],
                 alpha_cutout: false,
                 alpha_ref: 0.0,
-                lit: !is_rearview_mirror,
+                lit: true,
                 is_sky: false,
                 emissive_boost,
                 base_color: if opts.as_ghost {
                     [0.36, 0.86, 1.0, 0.34]
-                } else if is_rearview_mirror {
-                    [1.0, 1.0, 1.0, 1.0]
                 } else {
                     [0.7, 0.7, 0.72, if is_window_mesh { 0.4 } else { 1.0 }]
                 },
@@ -1312,20 +1268,12 @@ pub fn load_car_into_scene_with_cache(
                 light_switch,
                 detachable_panel,
                 crew_role: embedded_crew_role,
-                is_rearview_mirror,
                 is_player_car: !opts.as_ghost,
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
                 car_wear_flags,
-                car_view_scope: if is_rearview_mirror
-                    && !is_interior_mesh
-                    && !ext_parts.int_interior_mirror
-                {
-                    CarViewScope::Both
-                } else {
-                    mesh_view_scope
-                },
+                car_view_scope: mesh_view_scope,
                 cockpit_part: if opts.as_ghost {
                     crate::scene::CockpitPartKind::None
                 } else if is_steering_wheel {
@@ -1399,33 +1347,20 @@ pub fn load_car_into_scene_with_cache(
 
             let is_diffuse_shader = !opts.as_ghost && ini_shader == "diffuse";
 
-            let is_mirror_fb = is_rearview_mirror
-                || (!opts.as_ghost
-                    && !is_wing_mirror
-                    && mesh_low.contains("mirror")
-                    && (mat_name_low.contains("mirror_int") || mat_name_low.contains("mirrorglass")));
-            if is_mirror_fb
-                && (is_interior_mesh || scene.car_crew_anchors.interior_mirror_pos.is_none())
-            {
-                record_mirror_anchor(&mesh.indices[start..start + count], scene);
-            }
-            let is_glass = !is_mirror_fb
-                && (is_window_mesh
-                    || ini_shader.contains("glass")
-                    || mat_name_low.contains("glass")
-                    || resolved.transparent);
+            let is_glass = is_window_mesh
+                || ini_shader.contains("glass")
+                || mat_name_low.contains("glass")
+                || resolved.transparent;
             // `RR-12`: `CShaderCarPlastic::Load` (`HedgeHog3D.dll!0x1007dc09`) uses
             // `ZWrite=TRUE, AlphaTest>0 (AlphaRef=0), AlphaBlend=SRCALPHA/INVSRCALPHA, Cull=NONE`
             // for opacity-mapped plastic rather than hard-clipping at `alpha_ref = 0.35`.
             let is_car_plastic_opacity = !opts.as_ghost
-                && !is_mirror_fb
                 && resolved.transparent
                 && !is_window_mesh
                 && !ini_shader.contains("glass")
                 && !mat_name_low.contains("glass")
                 && (ini_shader.contains("plastic") || mat_name_low.contains("plastic"));
-            let is_cutout = !is_mirror_fb
-                && !is_car_plastic_opacity
+            let is_cutout = !is_car_plastic_opacity
                 && resolved.transparent
                 && !is_window_mesh
                 && !ini_shader.contains("glass")
@@ -1460,8 +1395,6 @@ pub fn load_car_into_scene_with_cache(
             let (mat_lighting_scale, car_shader_params, car_cook_torrance_bm) = if opts.as_ghost {
                 // `RR-14`: pass `GhostCarSettings.ini` `FadeDistance` in `specular_color[0]`.
                 ([ghost_settings.fade_distance, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
-            } else if is_mirror_fb {
-                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
             } else if is_diffuse_shader {
                 // Retail `HedgeHog3D.dll!0x1003f1e0` / `0x1003ec60` (`CHH_ShaderDiffuse`):
                 // forward authored `Ambient` luminance into `Ka` and `Specular * ShineStrength`
@@ -1562,27 +1495,16 @@ pub fn load_car_into_scene_with_cache(
                 1.0
             };
 
-            let (draw_vbase, ibase, index_count) = if is_mirror_fb {
-                push_remapped_mirror_slice(
-                    scene,
-                    vbase,
-                    &mesh.indices[start..start + count],
-                    flip_winding,
-                )
-            } else {
-                let ib = scene.indices.len() as u32;
-                push_indices(
-                    &mut scene.indices,
-                    &mesh.indices[start..start + count],
-                    flip_winding,
-                );
-                (vbase, ib, count as u32)
-            };
+            let ibase = scene.indices.len() as u32;
+            push_indices(
+                &mut scene.indices,
+                &mesh.indices[start..start + count],
+                flip_winding,
+            );
+            let index_count = count as u32;
+            let draw_vbase = vbase;
 
-            let (w_tex1, w_tex2, mut car_wear_flags) = if opts.as_ghost
-                || opts.preview_only
-                || is_mirror_fb
-            {
+            let (w_tex1, w_tex2, mut car_wear_flags) = if opts.as_ghost || opts.preview_only {
                 (None, None, 0)
             } else {
                 classify_car_wear_binding(
@@ -1597,7 +1519,6 @@ pub fn load_car_into_scene_with_cache(
                 )
             };
             let (draw_tex3, draw_emissive_boost) = if !opts.as_ghost
-                && !is_mirror_fb
                 && let Some(em_idx) = resolved.emissive_mask_tex
             {
                 car_wear_flags |= CAR_WEAR_FLAG_EMISSIVE_MASK;
@@ -1607,7 +1528,7 @@ pub fn load_car_into_scene_with_cache(
             } else {
                 (None, emissive_boost)
             };
-            if !opts.as_ghost && !opts.preview_only && !is_mirror_fb {
+            if !opts.as_ghost && !opts.preview_only {
                 let (shader_class, hemi_ambient) = if is_diffuse_shader {
                     // Retail `CHH_ShaderDiffuse` (`0x1003f1e0` + `0x1003ec60`): fixed-function
                     // Diffuse + optional Specular, zero EnvCube.
@@ -1671,7 +1592,7 @@ pub fn load_car_into_scene_with_cache(
                     is_cutout || is_car_plastic_opacity
                 },
                 alpha_ref: if is_car_plastic_opacity { 0.004 } else { 0.35 },
-                lit: !is_mirror_fb,
+                lit: true,
                 is_sky: false,
                 emissive_boost: draw_emissive_boost,
                 base_color: if opts.as_ghost {
@@ -1681,8 +1602,6 @@ pub fn load_car_into_scene_with_cache(
                         ghost_settings.ambient[2],
                         ghost_settings.max_opacity,
                     ]
-                } else if is_mirror_fb {
-                    [1.0, 1.0, 1.0, 1.0]
                 } else if is_diffuse_shader {
                     // Retail `0x1003f1e0` untextured `CHH_ShaderDiffuse`: `(Diffuse.rgb, 1 - Transparency)`.
                     [
@@ -1760,20 +1679,12 @@ pub fn load_car_into_scene_with_cache(
                 light_switch,
                 detachable_panel,
                 crew_role: embedded_crew_role,
-                is_rearview_mirror: is_mirror_fb,
                 is_player_car: !opts.as_ghost,
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
                 car_wear_flags,
-                car_view_scope: if is_mirror_fb
-                    && !is_interior_mesh
-                    && !ext_parts.int_interior_mirror
-                {
-                    CarViewScope::Both
-                } else {
-                    mesh_view_scope
-                },
+                car_view_scope: mesh_view_scope,
                 cockpit_part: if opts.as_ghost {
                     crate::scene::CockpitPartKind::None
                 } else if is_steering_wheel {
@@ -1791,7 +1702,6 @@ pub fn load_car_into_scene_with_cache(
                 lamp_role,
                 car_plastic_opacity: is_car_plastic_opacity,
                 cull_backface: !opts.as_ghost
-                    && !is_mirror_fb
                     && !resolved.two_sided
                     && layer == RenderLayer::Transparent
                     && (mesh_low.starts_with("e_")
@@ -1807,10 +1717,7 @@ pub fn load_car_into_scene_with_cache(
     if !opts.as_ghost {
         // Extract LocoMotion car dummy anchors (`D_driver_use`, `D_codriver_use`, `D_hand L/R`,
         // `D_hand R_gear`, `D_hand R_handbrake` — `LocoMotion.dll!0x1001d630`).
-        let mut anchors = CarCrewAnchors {
-            interior_mirror_pos: scene.car_crew_anchors.interior_mirror_pos,
-            ..CarCrewAnchors::default()
-        };
+        let mut anchors = CarCrewAnchors::default();
         let resolve_shifted = |name: &str| -> Option<Mat4> {
             car_scene
                 .find_node_world_matrix(name)
@@ -2335,123 +2242,12 @@ fn resolve_mesh_light_switch(
     None
 }
 
-/// Emits a dedicated vertex/index slice for a 3D rearview mirror glass surface whose `uv0`
-/// atlas sub-rect is normalized to `[0, 1]^2` and horizontally flipped (`1.0 - u`) so the full
-/// offscreen rearview-mirror RTT fills the physical glass with authentic mirror orientation.
-fn push_remapped_mirror_slice(
-    scene: &mut SceneData,
-    src_vbase: u32,
-    indices: &[u16],
-    flip_winding: bool,
-) -> (u32, u32, u32) {
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut min_x = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-
-    for &idx in indices {
-        if let Some(v) = scene.vertices.get((src_vbase + u32::from(idx)) as usize) {
-            if v.uv0[0].is_finite() && v.uv0[1].is_finite() {
-                min_u = min_u.min(v.uv0[0]);
-                max_u = max_u.max(v.uv0[0]);
-                min_v = min_v.min(v.uv0[1]);
-                max_v = max_v.max(v.uv0[1]);
-            }
-            if v.position[0].is_finite() && v.position[1].is_finite() {
-                min_x = min_x.min(v.position[0]);
-                max_x = max_x.max(v.position[0]);
-                min_y = min_y.min(v.position[1]);
-                max_y = max_y.max(v.position[1]);
-            }
-        }
-    }
-    let span_u = max_u - min_u;
-    let span_v = max_v - min_v;
-    let use_uv = span_u.is_finite() && span_v.is_finite() && span_u > 1e-4 && span_v > 1e-4;
-    let span_x = (max_x - min_x).max(1e-4);
-    let span_y = (max_y - min_y).max(1e-4);
-
-    let new_vbase = scene.vertices.len() as u32;
-    let ibase = scene.indices.len() as u32;
-    let mut remap: BTreeMap<u16, u32> = BTreeMap::new();
-    let tri_count = indices.len() / 3;
-    scene.indices.reserve(tri_count * 3);
-
-    for tri in indices.as_chunks::<3>().0 {
-        let ordered = if flip_winding {
-            [tri[0], tri[2], tri[1]]
-        } else {
-            [tri[0], tri[1], tri[2]]
-        };
-        for orig_idx in ordered {
-            let local_idx = *remap.entry(orig_idx).or_insert_with(|| {
-                let mut v = scene
-                    .vertices
-                    .get((src_vbase + u32::from(orig_idx)) as usize)
-                    .copied()
-                    .unwrap_or(GpuVertex {
-                        position: [0.0; 3],
-                        normal: [0.0, 1.0, 0.0],
-                        color: [1.0; 4],
-                        uv0: [0.5, 0.5],
-                        uv1: [0.5, 0.5],
-                        uv2: [0.5, 0.5],
-                        uv3: [0.5, 0.5],
-                        weights: [0.0, 0.0],
-                    });
-                let (u_norm, v_norm) = if use_uv {
-                    (
-                        ((v.uv0[0] - min_u) / span_u).clamp(0.0, 1.0),
-                        ((v.uv0[1] - min_v) / span_v).clamp(0.0, 1.0),
-                    )
-                } else {
-                    (
-                        // `.sgc` LH car space has `+X = left`, so `max_x - x` places car-left at
-                        // `u_norm = 0` and car-right at `u_norm = 1`, making the `1.0 - u_norm`
-                        // mirror flip below match real left/right reflection orientation.
-                        ((max_x - v.position[0]) / span_x).clamp(0.0, 1.0),
-                        (1.0 - (v.position[1] - min_y) / span_y).clamp(0.0, 1.0),
-                    )
-                };
-                // Horizontally flip RTT (`1.0 - u`) to match a real mirror reflection.
-                v.uv0 = [1.0 - u_norm, v_norm];
-                v.uv1 = v.uv0;
-                let dst = (scene.vertices.len() as u32) - new_vbase;
-                scene.vertices.push(v);
-                dst
-            });
-            scene.indices.push(local_idx);
-        }
-    }
-
-    (new_vbase, ibase, (tri_count * 3) as u32)
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CarPartPresence {
     ext_steering_wheel: bool,
     ext_wiper_l: bool,
     ext_wiper_r: bool,
     ext_interior_mirror: bool,
-    int_interior_mirror: bool,
-}
-
-fn is_interior_mirror_mesh_name(low: &str) -> bool {
-    let is_wing =
-        low.contains("_lf") || low.contains("_rf") || low.ends_with("_l") || low.ends_with("_r");
-    !is_wing
-        && (low.contains("mirror_intglass")
-            || low.contains("mirrorglass_int")
-            || low == "e_mirror_int"
-            || low == "i_mirror_int"
-            || low == "e_room_mirror"
-            || low == "i_room_mirror"
-            || low == "e_roommirror"
-            || low == "i_roommirror")
 }
 
 /// Identifies dedicated interior gauge-cluster / LCD submeshes that should receive subtle
@@ -2482,12 +2278,11 @@ fn is_cockpit_cluster_mesh(mesh_low: &str) -> bool {
 }
 
 impl CarPartPresence {
-    fn detect(car_scene: &SgcScene, car_ini: Option<&IniDoc>) -> Self {
+    fn detect(car_scene: &SgcScene) -> Self {
         let mut ext_steering_wheel = false;
         let mut ext_wiper_l = false;
         let mut ext_wiper_r = false;
         let mut ext_interior_mirror = false;
-        let mut int_interior_mirror = false;
 
         for m in &car_scene.meshes {
             let low = m.name.to_ascii_lowercase();
@@ -2497,34 +2292,8 @@ impl CarPartPresence {
                 ext_wiper_l = true;
             } else if low == "e_wiper_r" {
                 ext_wiper_r = true;
-            }
-            if low.starts_with("e_") && is_interior_mirror_mesh_name(&low) {
+            } else if low == "e_mirror_int" {
                 ext_interior_mirror = true;
-            }
-            if low.starts_with("i_") {
-                if is_interior_mirror_mesh_name(&low) {
-                    int_interior_mirror = true;
-                } else if low.contains("mirror") {
-                    let is_wing = low.contains("_lf")
-                        || low.contains("_rf")
-                        || low.ends_with("_l")
-                        || low.ends_with("_r");
-                    if !is_wing {
-                        for (fb_idx, fb) in m.face_blocks.iter().enumerate() {
-                            let mat_low = car_ini
-                                .and_then(|ini| ini.section(&m.name))
-                                .and_then(|sec| {
-                                    sec.get_unquoted(&format!("FaceBlock{fb_idx}_Material"))
-                                })
-                                .map(str::to_ascii_lowercase)
-                                .unwrap_or_else(|| fb.material_name.to_ascii_lowercase());
-                            if mat_low.contains("mirror_int") || mat_low.contains("mirrorglass") {
-                                int_interior_mirror = true;
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -2533,7 +2302,6 @@ impl CarPartPresence {
             ext_wiper_l,
             ext_wiper_r,
             ext_interior_mirror,
-            int_interior_mirror,
         }
     }
 }
@@ -3863,17 +3631,6 @@ mod tests {
                 "{rel} must capture interior steering NodeTM"
             );
 
-            // If a car has a 3D rearview mirror draw, at least one mirror draw must remain visible in Cockpit.
-            let any_mirror = scene.draws.iter().any(|d| d.is_rearview_mirror);
-            if any_mirror {
-                assert!(
-                    scene.draws.iter().any(|d| {
-                        d.is_rearview_mirror && d.car_view_scope != CarViewScope::ExteriorOnly
-                    }),
-                    "{rel} rearview mirror must remain visible in Cockpit mode"
-                );
-            }
-
             if rel.contains("5GTT") {
                 let ext_sw = scene
                     .car_steering_node_matrix
@@ -4241,7 +3998,6 @@ mod tests {
             ext_wiper_l: false,
             ext_wiper_r: false,
             ext_interior_mirror: false,
-            int_interior_mirror: false,
         };
         let pc_win = make_mesh("pc_e_window_f");
         assert_eq!(
@@ -4461,10 +4217,9 @@ ShineStrength = 0.5
 
     #[test]
     fn pre_playtest_rnd01_shader_slots_and_rnd02_car_sgc_ci() {
-        // RND-01: Both main and turntable shaders must allow all 64 model matrix slots (0..=63),
+        // RND-01: Main shader must allow all 64 model matrix slots (0..=63),
         // not clamp at 28u (which collapsed grunk 29..=32 and susp links 33..=48 onto slot 28).
         let main_wgsl = include_str!("shader.wgsl");
-        let tt_wgsl = include_str!("turntable.wgsl");
         assert!(
             !main_wgsl.contains(", 28u)"),
             "shader.wgsl must not clamp model slots at 28u"
@@ -4472,15 +4227,6 @@ ShineStrength = 0.5
         assert!(
             main_wgsl.contains(", 63u)"),
             "shader.wgsl must clamp model slots to 63u (MAX_MODEL_SLOTS - 1)"
-        );
-        assert!(
-            !tt_wgsl.contains(", 28u)"),
-            "turntable.wgsl must not clamp model slots at 28u"
-        );
-        assert_eq!(
-            tt_wgsl.matches(", 63u)").count(),
-            2,
-            "turntable.wgsl vs_shadow and vs_mesh must both clamp model slots to 63u"
         );
 
         // RND-02: Case-insensitive car .sgc resolution across Cars/Cars.ini casing mismatches.

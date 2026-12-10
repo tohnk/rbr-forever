@@ -252,7 +252,6 @@ fn p6_stage_minimap_single_stage_and_panel_gpu_render_png() {
         hovered_row: Some((MenuFocusPane::Stages, 1)),
         panel: None,
         stage_minimap: Some(Arc::new(bareyo)),
-        car_preview: None,
         has_3d_backdrop: false,
     };
     let ss_rect = stage_minimap_rect((w, h), &ss_menu).expect("SingleStage minimap rect");
@@ -370,7 +369,6 @@ fn p6_stage_minimap_single_stage_and_panel_gpu_render_png() {
             footer_actions: "[ENTER] START RALLY   [LEFT/RIGHT] TIER (1-3)   [H] 2P HOTSEAT".to_string(),
         }),
         stage_minimap: None,
-        car_preview: None,
         has_3d_backdrop: false,
     };
     renderer.set_menu(Some(base_rally.clone()));

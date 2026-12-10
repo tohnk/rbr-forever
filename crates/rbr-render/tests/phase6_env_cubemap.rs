@@ -75,7 +75,6 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         light_switch: None,
         detachable_panel: None,
         crew_role: None,
-        is_rearview_mirror: false,
         is_player_car: false,
         start_clock_lamp: None,
         animated_char_idx: None,

@@ -93,7 +93,7 @@ use rbr_gameplay::{
     PracticeRewindBuffer, PracticeSector,
     PracticeSnapshot, REWIND_STEP_S, ReplayDirectorTrack, ReplayDrivelineCursor, ReplayPlayer,
     ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary, SchoolTriggerSession,
-    StageEvent, StagePhase, StageSession, TELEMETRY_SAMPLE_HZ, TelemetryHistory, TelemetryRecorder,
+    StageEvent, StagePhase, StageSession, TelemetryRecorder,
     TelemetryRunMetadata, TracksideTvCameraController, TvCameraFrame, UdpTelemetryBroadcaster,
     analyze_replay_timeline, format_stage_time, rolled_up_vector, simulate_rpl_deterministically,
     verify_rpl_bitwise_determinism,
@@ -112,19 +112,17 @@ use rbr_render::{
     HudBannerKind, HudCustomization,
     HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
     HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState,
-    HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit,
+    HudWarnings, LoadingOverlayState, MenuTab, MenuTone, PaceNoteEditorHit,
     PaceNoteEditorOverlay, PaceNoteEditorRow, PacenoteBillboardInput, PauseMenuOverlay,
     PostStageResultsOverlay,
     REPLAY_SPEED_STEPS, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot, RenderError,
     RenderQualityConfig, Renderer, RendererConfig, ReplayCameraPill,
     ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
-    SkidmarkTable, StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
-    TelemetryGraphOverlay,
-    TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
+    SkidmarkTable, StageLoadOptions, StageWear, StartClockDisplayState, TyreKind, VehicleLightState,
     WheelEffectInput, WindscreenOverlayInput, adapter_supports_msaa_4x,
     arp_pose_to_backdrop_body_matrix, eval_camera_lens_dirt_rate, global_asset_cache,
-    load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test,
+    load_car_into_scene_with_cache, load_stage_with_cache, pacenote_editor_hit_test,
     pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction,
     sample_backdrop_col_floor_z, save_png, setup_hit_test,
     spawn_stage_start_marshals_with_cache,
@@ -149,9 +147,8 @@ use crate::menu::{
 #[cfg(test)]
 use crate::menu::{
     CONTROL_KEYBIND_ROW_START, CONTROL_ROW_FIDELITY_MODE, CONTROL_ROW_GAME_ROOT,
-    CONTROL_ROW_HUD_DASH, CONTROL_ROW_HUD_MIRROR, CONTROL_ROW_HUD_PACENOTES,
-    CONTROL_ROW_HUD_PRESET, CONTROL_ROW_HUD_SCALE, CONTROL_ROW_HUD_STATUS,
-    CONTROL_ROW_HUD_TELEMETRY, CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
+    CONTROL_ROW_HUD_DASH, CONTROL_ROW_HUD_PACENOTES, CONTROL_ROW_HUD_PRESET,
+    CONTROL_ROW_HUD_SCALE, CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
 };
 
 const PAUSE_IDX_RESUME: usize = 0;
@@ -871,7 +868,6 @@ struct DrivingRig<A = Option<AudioEngine>> {
     auto_shift: bool,
     manual_clutch: bool,
     dash_mode: HudDashMode,
-    virtual_mirror_enabled: bool,
     digidash_layout: Arc<DigidashLayout>,
     minidash_layout: Arc<MinidashLayout>,
     prev_gear_idx: usize,
@@ -898,9 +894,6 @@ struct DrivingRig<A = Option<AudioEngine>> {
     saved_notes_fingerprint: u64,
     practice_rewind: PracticeRewindBuffer,
     practice_checkpoint: Option<PracticeCheckpoint>,
-    telemetry_history: TelemetryHistory,
-    telemetry_hud_slots: [Arc<TelemetryGraphOverlay>; 2],
-    telemetry_hud_active: usize,
     telemetry_recorder: Option<TelemetryRecorder>,
     /// Retail `CWeatherDaemon` dynamic precipitation ramp & `track_w.ini` wind gusts (`0x004a9a20`).
     weather_daemon: DynamicWeatherDaemon,
@@ -937,61 +930,6 @@ struct DrivingRig<A = Option<AudioEngine>> {
 type PreparedDrivingRig = DrivingRig<Option<DeferredStageAudioSpec>>;
 
 impl<A> DrivingRig<A> {
-    /// Refreshes an unshared pre-allocated ping-pong `TelemetryGraphOverlay` slot in place
-    /// (zero heap allocations per frame) and publishes it as `telemetry_hud_active`.
-    fn refresh_telemetry_hud_snapshot(&mut self) {
-        let inactive = self.telemetry_hud_active ^ 1;
-        let target_idx = if Arc::strong_count(&self.telemetry_hud_slots[inactive]) == 1 {
-            inactive
-        } else if Arc::strong_count(&self.telemetry_hud_slots[self.telemetry_hud_active]) == 1 {
-            self.telemetry_hud_active
-        } else {
-            inactive
-        };
-        let ov = Arc::make_mut(&mut self.telemetry_hud_slots[target_idx]);
-        ov.window_s = TELEMETRY_GRAPH_CAPACITY as f32 / TELEMETRY_SAMPLE_HZ;
-        ov.static_sag_01 = self.telemetry_history.static_sag_01();
-        ov.tyre_optimal_temp_c = self.telemetry_history.tyre_optimal_temp_c();
-        let mut count = 0usize;
-        for s in self.telemetry_history.iter().take(TELEMETRY_GRAPH_CAPACITY) {
-            ov.samples[count] = TelemetryGraphSample {
-                throttle: s.throttle,
-                brake: s.brake,
-                handbrake: s.handbrake,
-                steer: s.steer,
-                speed_kmh: s.speed_kmh,
-                rpm_ratio: s.rpm_ratio,
-                max_slip_ratio: s.max_slip_ratio,
-            };
-            count += 1;
-        }
-        ov.sample_count = count;
-        if let Some(latest) = self.telemetry_history.latest() {
-            ov.wheel_jounce_01 = latest.wheel_jounce_01;
-            ov.wheel_grounded = [
-                (latest.wheel_grounded_mask & 1) != 0,
-                (latest.wheel_grounded_mask & 2) != 0,
-                (latest.wheel_grounded_mask & 4) != 0,
-                (latest.wheel_grounded_mask & 8) != 0,
-            ];
-            ov.tyre_temp_c = latest.tyre_temp_c;
-            ov.tyre_grip_01 = latest.tyre_grip_01;
-            ov.tyre_punctured = [
-                (latest.tyre_punctured_mask & 1) != 0,
-                (latest.tyre_punctured_mask & 2) != 0,
-                (latest.tyre_punctured_mask & 4) != 0,
-                (latest.tyre_punctured_mask & 8) != 0,
-            ];
-        } else {
-            ov.wheel_jounce_01 = ov.static_sag_01;
-            ov.wheel_grounded = [true; 4];
-            ov.tyre_temp_c = [45.0; 4];
-            ov.tyre_grip_01 = [1.0; 4];
-            ov.tyre_punctured = [false; 4];
-        }
-        self.telemetry_hud_active = target_idx;
-    }
-
     fn map_audio<B>(self, f: impl FnOnce(A) -> B) -> DrivingRig<B> {
         DrivingRig {
             stage_spec: self.stage_spec,
@@ -1017,7 +955,6 @@ impl<A> DrivingRig<A> {
             auto_shift: self.auto_shift,
             manual_clutch: self.manual_clutch,
             dash_mode: self.dash_mode,
-            virtual_mirror_enabled: self.virtual_mirror_enabled,
             digidash_layout: self.digidash_layout,
             minidash_layout: self.minidash_layout,
             prev_gear_idx: self.prev_gear_idx,
@@ -1042,9 +979,6 @@ impl<A> DrivingRig<A> {
             saved_notes_fingerprint: self.saved_notes_fingerprint,
             practice_rewind: self.practice_rewind,
             practice_checkpoint: self.practice_checkpoint,
-            telemetry_history: self.telemetry_history,
-            telemetry_hud_slots: self.telemetry_hud_slots,
-            telemetry_hud_active: self.telemetry_hud_active,
             telemetry_recorder: self.telemetry_recorder,
             weather_daemon: self.weather_daemon,
             initial_weather_daemon: self.initial_weather_daemon,
@@ -1099,7 +1033,6 @@ struct ReplayRig<A = Option<AudioEngine>> {
     theater_hovered: Option<ReplayTheaterHit>,
     timeline: ReplayTimelineSummary,
     last_tv_frame: Option<TvCameraFrame>,
-    virtual_mirror_enabled: bool,
     digidash_layout: Arc<DigidashLayout>,
     minidash_layout: Arc<MinidashLayout>,
     audio_muted: bool,
@@ -1170,7 +1103,6 @@ impl<A> ReplayRig<A> {
             theater_hovered: self.theater_hovered,
             timeline: self.timeline,
             last_tv_frame: self.last_tv_frame,
-            virtual_mirror_enabled: self.virtual_mirror_enabled,
             digidash_layout: self.digidash_layout,
             minidash_layout: self.minidash_layout,
             audio_muted: self.audio_muted,
@@ -1453,30 +1385,6 @@ impl DriveCameraMode {
     const fn is_interior(self) -> bool {
         matches!(self, Self::Bonnet | Self::Cockpit | Self::Backseat)
     }
-
-    const fn wants_virtual_mirror(self) -> bool {
-        matches!(self, Self::Cockpit | Self::Bonnet | Self::Bumper)
-    }
-
-    const fn sees_physical_mirror(self) -> bool {
-        matches!(
-            self,
-            Self::Cockpit | Self::Backseat | Self::TracksideHero | Self::FreeFly
-        )
-    }
-}
-
-/// Computes `(rtt_enabled, virtual_overlay_visible)` for the rearview mirror pass.
-///
-/// Toggling the HUD virtual mirror overlay (`I`) must NEVER disable the physical 3D cockpit
-/// rearview mirror glass (`i_mirror_intglass`) when viewing inside the cabin.
-const fn resolve_rearview_mirror_flags(
-    cam_mode: DriveCameraMode,
-    virtual_mirror_enabled: bool,
-) -> (bool, bool) {
-    let virtual_overlay = virtual_mirror_enabled && cam_mode.wants_virtual_mirror();
-    let rtt_enabled = virtual_overlay || cam_mode.sees_physical_mirror();
-    (rtt_enabled, virtual_overlay)
 }
 
 fn load_stage_dls_audio_and_tv(
@@ -2739,7 +2647,6 @@ fn build_driving_rig_prepared(
             } else {
                 HudDashMode::Digidash
             },
-            virtual_mirror_enabled: true,
             digidash_layout,
             minidash_layout,
             prev_gear_idx,
@@ -2771,12 +2678,6 @@ fn build_driving_rig_prepared(
             saved_notes_fingerprint,
             practice_rewind: PracticeRewindBuffer::new(),
             practice_checkpoint: None,
-            telemetry_history: TelemetryHistory::new(),
-            telemetry_hud_slots: [
-                Arc::new(TelemetryGraphOverlay::default()),
-                Arc::new(TelemetryGraphOverlay::default()),
-            ],
-            telemetry_hud_active: 0,
             telemetry_recorder: None,
             initial_weather_daemon: b4_res.weather_daemon.clone(),
             weather_daemon: b4_res.weather_daemon,
@@ -2818,14 +2719,14 @@ fn log_render_stats(renderer: &Renderer) {
         0.0
     };
     eprintln!(
-        "  [Render stats]: main={}/{} draws ({:.1}% culled: {} frustum, {} lod), tris={}, shadow_cascades={:?}",
+        "  [Render stats]: main={}/{} draws ({:.1}% culled: {} frustum, {} lod), tris={}, shadow_draws={}",
         s.main_draws_submitted,
         s.total_draws,
         culled_pct,
         s.main_draws_culled_frustum,
         s.main_draws_culled_lod,
         s.main_tris_submitted,
-        s.shadow_cascade_draws,
+        s.shadow_draws_submitted,
     );
 }
 
@@ -3784,7 +3685,6 @@ fn build_replay_scene_from_recording_prepared(
             theater_hovered: None,
             timeline,
             last_tv_frame: None,
-            virtual_mirror_enabled: true,
             digidash_layout,
             minidash_layout,
             audio_muted: cli.no_audio,
@@ -4004,21 +3904,6 @@ fn build_hud_state_localized(
         school_prompt
     };
     let hud_config = menu.map_or_else(HudCustomization::default, |m| m.hud_config);
-    let external_cinematic_cam = sess.is_rescue_helicopter_active()
-        || (sess.outside_assistance_flip_active && sess.outside_assistance_flip_mode.is_some());
-    let (_, virtual_mirror_active) = if external_cinematic_cam {
-        (false, false)
-    } else {
-        resolve_rearview_mirror_flags(
-            rig.cam_mode,
-            rig.virtual_mirror_enabled && hud_config.show_virtual_mirror,
-        )
-    };
-    let telemetry_graph = if hud_config.show_telemetry_graph {
-        Some(Arc::clone(&rig.telemetry_hud_slots[rig.telemetry_hud_active]))
-    } else {
-        None
-    };
 
     let base_surface = friendly_surface_label(st.current_surface_name());
     let surface_name = menu.map_or(base_surface.clone(), |m| m.tr_surface(&base_surface));
@@ -4085,7 +3970,6 @@ fn build_hud_state_localized(
         audio_label,
         dash_mode: rig.dash_mode,
         warnings,
-        virtual_mirror_active,
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert,
@@ -4113,7 +3997,6 @@ fn build_hud_state_localized(
             rewinds_used: sess.practice_rewinds_used.min(u16::MAX as u32) as u16,
         },
         hud_config,
-        telemetry_graph,
         countdown_overlay,
     }
 }
@@ -4344,15 +4227,6 @@ fn build_replay_hud_state_localized(
             HudDashMode::Off
         },
         warnings: HudWarnings::default(),
-        virtual_mirror_active: resolve_rearview_mirror_flags(
-            if rig.director_active {
-                DriveCameraMode::FreeFly
-            } else {
-                rig.cam_mode
-            },
-            rig.virtual_mirror_enabled && !rig.clean_video && hud_config.show_virtual_mirror,
-        )
-        .1,
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
@@ -4375,7 +4249,6 @@ fn build_replay_hud_state_localized(
         experimental_als_enthalpy: false,
         practice_badge: HudPracticeBadge::default(),
         hud_config,
-        telemetry_graph: None,
         countdown_overlay: None,
     }
 }
@@ -4427,15 +4300,6 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
             HudDashMode::Off
         },
         warnings: HudWarnings::default(),
-        virtual_mirror_active: resolve_rearview_mirror_flags(
-            if rig.director_active {
-                DriveCameraMode::FreeFly
-            } else {
-                rig.cam_mode
-            },
-            rig.virtual_mirror_enabled,
-        )
-        .1,
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string()),
@@ -4453,7 +4317,6 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         experimental_als_enthalpy: false,
         practice_badge: HudPracticeBadge::default(),
         hud_config: HudCustomization::default(),
-        telemetry_graph: None,
         countdown_overlay: None,
     }
 }
@@ -4867,13 +4730,12 @@ fn sync_renderer_to_sim_with_cam(
     ]);
 
     // Sync interior crew visibility, retail `i_*` cockpit switching (`Cockpit` & `Backseat`; `RR-7`),
-    // LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
-    // Force exterior rendering & disable virtual mirror during Mode-8 Rescue Helicopter and
-    // Mode-13 Car-Flip exterior cameras (`Audit C H8`).
+    // LM_Driver.ini animation, and 3D START_CLOCK.
+    // Force exterior rendering during Mode-8 Rescue Helicopter and Mode-13 Car-Flip exterior
+    // cameras (`Audit C H8`).
     let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
         || (rig.session.outside_assistance_flip_active
             && rig.session.outside_assistance_flip_mode.is_some());
-    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
         m.cockpit_config.visibility
     });
@@ -4883,7 +4745,6 @@ fn sync_renderer_to_sim_with_cam(
             None,
             None,
             external_cinematic_cam,
-            rig.virtual_mirror_enabled && hud_show_mirror,
             cockpit_vis,
         )
     });
@@ -4900,7 +4761,6 @@ fn sync_renderer_to_sim_with_cam(
             renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
         }
     }
-    renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     let clock_state = match rig.session.phase {
         StagePhase::Countdown { remaining_s } => {
             StartClockDisplayState::from_seconds(remaining_s, false)
@@ -4953,7 +4813,6 @@ fn sync_renderer_to_sim_with_cam(
     if let Some(custom) = active_custom_camera {
         hud.camera_label = custom.to_ascii_uppercase();
     }
-    hud.virtual_mirror_active = cam_view.mirror_virtual;
     renderer.set_hud(Some(hud));
 }
 
@@ -5453,7 +5312,6 @@ fn sync_renderer_to_replay_pose_with_cam(
     });
     renderer.set_detached_panels(replay_panels);
     renderer.set_brake_disc_temps([293.15; 4]);
-    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
         m.cockpit_config.visibility
     });
@@ -5463,7 +5321,6 @@ fn sync_renderer_to_replay_pose_with_cam(
             None,
             None,
             rrig.director_active,
-            rrig.virtual_mirror_enabled && !rrig.clean_video && hud_show_mirror,
             cockpit_vis,
         )
     });
@@ -5494,7 +5351,6 @@ fn sync_renderer_to_replay_pose_with_cam(
             renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
         }
     }
-    renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
         rrig.player.time_s,
         true,
@@ -5524,7 +5380,6 @@ fn sync_renderer_to_replay_pose_with_cam(
     {
         replay_hud.camera_label = custom.to_ascii_uppercase();
     }
-    replay_hud.virtual_mirror_active = cam_view.mirror_virtual;
     renderer.set_hud(Some(replay_hud));
     let (rbrhud_snap, rbrhud_phase) = build_rbrhud_telemetry_replay(rrig, pose);
     let rbrhud_pack = if rrig.show_hud && !rrig.clean_video {
@@ -6731,7 +6586,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             apply_cli_display_plugin_overrides(&cli, &mut menu)?;
             if cli.open_menu {
                 renderer.set_ui_locale(menu.build_ui_locale_labels());
-                sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
                 renderer.set_hud(None);
                 renderer.set_menu(Some(menu.to_overlay_state()));
             }
@@ -7072,7 +6926,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scene.car_ini.as_ref(),
                 None,
                 cam_mode == DriveCameraMode::TracksideTv,
-                rig.virtual_mirror_enabled && menu.hud_config.show_virtual_mirror,
                 menu.cockpit_config.visibility,
             );
             for (wheels_fx, vel_r, dt_fx) in &drive_test_effect_frames {
@@ -7197,7 +7050,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         apply_cli_display_plugin_overrides(&cli, &mut menu)?;
         if menu.open {
-            sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
             renderer.set_hud(None);
             renderer.set_menu(Some(menu.to_overlay_state()));
         }
@@ -7264,7 +7116,7 @@ fn run_window_app(
     cli: CliArgs,
     scene: SceneData,
     mut rig: Option<DrivingRig>,
-    mut replay_rig: Option<ReplayRig>,
+    replay_rig: Option<ReplayRig>,
     mut menu: LauncherMenu,
     initial_cam: Camera,
     initial_async: Option<InitialAsyncRequest>,
@@ -7317,10 +7169,6 @@ fn run_window_app(
             .set_experimental_als_enthalpy(menu.experimental_als_enthalpy);
         r.weather_daemon.set_fidelity_mode(menu.fidelity_mode);
         r.initial_weather_daemon.set_fidelity_mode(menu.fidelity_mode);
-        r.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
-    }
-    if let Some(rr) = replay_rig.as_mut() {
-        rr.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
     }
     // Lightweight frontend AudioEngine when opening directly into `--menu` or async startup with no
     // stage AudioEngine active yet (deferred while unconfigured first-run Setup screen is active).
@@ -7381,10 +7229,6 @@ fn run_window_app(
         keys_down: HashSet::new(),
         mouse_dragging: false,
         last_cursor: None,
-        turntable_dragging: false,
-        turntable_last_cursor: None,
-        turntable_orbit: TurntableOrbitState::default(),
-        turntable_loader: CarTurntableLoader::default(),
         backdrop_loader: BackdropSceneLoader::default(),
         backdrop_runtime: None,
         mouse_pos: (0.0, 0.0),
@@ -7539,314 +7383,6 @@ impl SurfaceLifecycle {
             | SurfaceAcquireStatus::Occluded
             | SurfaceAcquireStatus::Validation => SurfaceAcquireOutcome::SkipFrame,
         }
-    }
-}
-
-const TURNTABLE_DEBOUNCE_MS: u64 = 120;
-const TURNTABLE_IDLE_RESUME_S: f32 = 2.5;
-const TURNTABLE_AUTO_SPIN_RAD_S: f32 = 0.30;
-
-/// Loads a preview-only car `.sgc` into an isolated `SceneData` for the Launcher/Garage 3D
-/// turntable without touching any loaded stage scene.
-fn load_turntable_preview_scene_sync(
-    game_root: &Path,
-    key: &TurntableCarKey,
-    asset_cache: &AssetCache,
-    cancel: Option<&AtomicBool>,
-) -> std::result::Result<SceneData, RenderError> {
-    let mut scene = SceneData::new();
-    scene.game_root = Some(game_root.to_path_buf());
-    let mut opts = CarLoadOptions::new(&key.sgc_path);
-    opts.tyre = key.tyre;
-    opts.dynamic_car = true;
-    opts.preview_only = true;
-    load_car_into_scene_with_cache(
-        game_root,
-        &opts,
-        &mut scene,
-        &mut |_, _| {},
-        cancel,
-        asset_cache,
-    )?;
-    Ok(scene)
-}
-
-/// Synchronously populates the 3D car turntable for headless `--screenshot --menu` captures.
-fn sync_menu_turntable_for_screenshot(
-    game_root: &Path,
-    menu: &mut LauncherMenu,
-    renderer: &mut Renderer,
-) {
-    if let Some((key, _)) = menu.desired_turntable_car() {
-        match load_turntable_preview_scene_sync(game_root, &key, global_asset_cache(), None) {
-            Ok(car_scene) => {
-                renderer.set_turntable_car(key, &car_scene, (Vec3::ZERO, Vec3::ZERO));
-                let (camber, front_ride, rear_ride) = menu.garage_turntable_stance();
-                renderer.set_turntable_pose(TurntablePose {
-                    headlights: menu.preview_headlights,
-                    front_camber_rad: camber,
-                    front_ride_delta_m: front_ride,
-                    rear_ride_delta_m: rear_ride,
-                    ..TurntablePose::default()
-                });
-                menu.preview_has_model = renderer.has_turntable_car();
-                menu.preview_loading = false;
-                menu.preview_error = None;
-            }
-            Err(err) => {
-                menu.preview_has_model = false;
-                menu.preview_loading = false;
-                menu.preview_error = Some(format!("3D PREVIEW UNAVAILABLE: {err}"));
-            }
-        }
-    }
-}
-
-/// Interactive camera orbit, zoom, and idle auto-spin controller for the 3D car turntable.
-#[derive(Debug, Clone, Copy)]
-struct TurntableOrbitState {
-    yaw_rad: f32,
-    pitch_rad: f32,
-    zoom_factor: f32,
-    idle_timer_s: f32,
-}
-
-impl Default for TurntableOrbitState {
-    fn default() -> Self {
-        let def = TurntablePose::default();
-        Self {
-            yaw_rad: def.yaw_rad,
-            pitch_rad: def.pitch_rad,
-            zoom_factor: def.zoom_factor,
-            idle_timer_s: TURNTABLE_IDLE_RESUME_S,
-        }
-    }
-}
-
-impl TurntableOrbitState {
-    fn reset(&mut self) {
-        let def = TurntablePose::default();
-        self.yaw_rad = def.yaw_rad;
-        self.pitch_rad = def.pitch_rad;
-        self.zoom_factor = def.zoom_factor;
-        self.idle_timer_s = 0.0;
-    }
-
-    fn apply_drag_delta(&mut self, dx_phys: f64, dy_phys: f64, scale_factor: f64) {
-        let inv_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            (1.0 / scale_factor) as f32
-        } else {
-            1.0
-        };
-        let dx = if dx_phys.is_finite() {
-            dx_phys as f32 * inv_scale
-        } else {
-            0.0
-        };
-        let dy = if dy_phys.is_finite() {
-            dy_phys as f32 * inv_scale
-        } else {
-            0.0
-        };
-        self.yaw_rad = (self.yaw_rad + dx * 0.0085).rem_euclid(std::f32::consts::TAU);
-        self.pitch_rad = (self.pitch_rad + dy * 0.0065).clamp(0.06, 0.78);
-        self.idle_timer_s = 0.0;
-    }
-
-    fn apply_zoom_units(&mut self, scroll_units: f32) {
-        if !scroll_units.is_finite() {
-            return;
-        }
-        self.zoom_factor = (self.zoom_factor * (1.0 - scroll_units * 0.10)).clamp(0.65, 1.85);
-    }
-
-    fn step(&mut self, dt: f32, dragging: bool) {
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
-        }
-        if dragging {
-            self.idle_timer_s = 0.0;
-            return;
-        }
-        self.idle_timer_s = (self.idle_timer_s + dt).min(TURNTABLE_IDLE_RESUME_S + 1.0);
-        if self.idle_timer_s >= TURNTABLE_IDLE_RESUME_S {
-            self.yaw_rad =
-                (self.yaw_rad + dt * TURNTABLE_AUTO_SPIN_RAD_S).rem_euclid(std::f32::consts::TAU);
-        }
-    }
-}
-
-struct TurntableLoadJob {
-    key: TurntableCarKey,
-    generation: u64,
-    cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<(u64, std::result::Result<SceneData, RenderError>)>,
-}
-
-/// Debounced background loader for the Launcher/Garage 3D car turntable (`0 ms` initial load,
-/// `120 ms` scroll debounce, `AtomicBool` cancellation + `generation` filtering).
-#[derive(Default)]
-struct CarTurntableLoader {
-    desired_key: Option<TurntableCarKey>,
-    pending_since: Option<Instant>,
-    loaded_key: Option<TurntableCarKey>,
-    next_gen: u64,
-    active_job: Option<TurntableLoadJob>,
-    last_error: Option<String>,
-}
-
-impl CarTurntableLoader {
-    fn is_loading(&self) -> bool {
-        self.active_job.is_some()
-            || (self.desired_key.is_some()
-                && self.desired_key != self.loaded_key
-                && self.pending_since.is_some())
-    }
-
-    fn cancel_and_clear(&mut self) {
-        if let Some(job) = self.active_job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
-        }
-        self.desired_key = None;
-        self.pending_since = None;
-        self.loaded_key = None;
-        self.last_error = None;
-    }
-
-    fn sync_and_poll_with_spawner<F>(
-        &mut self,
-        desired: Option<TurntableCarKey>,
-        now: Instant,
-        mut spawn_worker: F,
-    ) -> Option<(TurntableCarKey, SceneData)>
-    where
-        F: FnMut(
-            TurntableCarKey,
-            u64,
-            Arc<AtomicBool>,
-            mpsc::Sender<(u64, std::result::Result<SceneData, RenderError>)>,
-        ),
-    {
-        // Keep the current loaded car warm across tab switches (e.g. SingleStage -> Rally -> Garage)
-        // while cancelling any in-flight job whose target is no longer desired.
-        if let Some(ref want) = desired {
-            if self.desired_key.as_ref() != Some(want) {
-                self.desired_key = Some(want.clone());
-                self.last_error = None;
-                if let Some(job) = self.active_job.as_ref()
-                    && &job.key != want
-                {
-                    job.cancel.store(true, Ordering::Relaxed);
-                    self.active_job = None;
-                }
-                if self.loaded_key.as_ref() != Some(want) {
-                    self.pending_since = Some(now);
-                } else {
-                    self.pending_since = None;
-                }
-            }
-        } else {
-            self.desired_key = None;
-            self.pending_since = None;
-            if let Some(job) = self.active_job.take() {
-                job.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-
-        // Poll active background worker (non-blocking).
-        let mut completed: Option<(TurntableCarKey, SceneData)> = None;
-        let mut job_done = false;
-        if let Some(job) = self.active_job.as_ref() {
-            match job.rx.try_recv() {
-                Ok((reply_gen, result)) => {
-                    job_done = true;
-                    if reply_gen == job.generation && self.desired_key.as_ref() == Some(&job.key) {
-                        match result {
-                            Ok(scene) => {
-                                self.loaded_key = Some(job.key.clone());
-                                self.last_error = None;
-                                completed = Some((job.key.clone(), scene));
-                            }
-                            Err(RenderError::Cancelled) => {}
-                            Err(err) => {
-                                self.last_error = Some(format!("3D PREVIEW UNAVAILABLE: {err}"));
-                            }
-                        }
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    job_done = true;
-                }
-            }
-        }
-        if job_done {
-            self.active_job = None;
-        }
-
-        // Launch a new background worker once debounce expires (0 ms initial, 120 ms when switching).
-        if self.active_job.is_none()
-            && let Some(key) = self.desired_key.clone()
-            && self.loaded_key.as_ref() != Some(&key)
-            && let Some(since) = self.pending_since
-        {
-            let debounce = if self.loaded_key.is_none() {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(TURNTABLE_DEBOUNCE_MS)
-            };
-            if now.saturating_duration_since(since) >= debounce {
-                self.pending_since = None;
-                self.next_gen = self.next_gen.wrapping_add(1);
-                let generation = self.next_gen;
-                let cancel = Arc::new(AtomicBool::new(false));
-                let (tx, rx) = mpsc::channel();
-                spawn_worker(key.clone(), generation, Arc::clone(&cancel), tx);
-                self.active_job = Some(TurntableLoadJob {
-                    key,
-                    generation,
-                    cancel,
-                    rx,
-                });
-            }
-        }
-
-        completed
-    }
-
-    fn sync_and_poll(
-        &mut self,
-        game_root: &Path,
-        desired: Option<TurntableCarKey>,
-        asset_cache: &Arc<AssetCache>,
-        now: Instant,
-    ) -> Option<(TurntableCarKey, SceneData)> {
-        let root_owned = game_root.to_path_buf();
-        let cache_owned = Arc::clone(asset_cache);
-        self.sync_and_poll_with_spawner(desired, now, |key, generation, cancel, tx| {
-            let root_bg = root_owned.clone();
-            let cache_bg = Arc::clone(&cache_owned);
-            let tx_bg = tx.clone();
-            let spawn_res = std::thread::Builder::new()
-                .name("rbr-turntable-loader".to_string())
-                .spawn(move || {
-                    let res = load_turntable_preview_scene_sync(
-                        &root_bg,
-                        &key,
-                        &cache_bg,
-                        Some(&cancel),
-                    );
-                    let _ = tx_bg.send((generation, res));
-                });
-            if spawn_res.is_err() {
-                let _ = tx.send((
-                    generation,
-                    Err(RenderError::Gpu(
-                        "failed to spawn turntable preview thread".to_string(),
-                    )),
-                ));
-            }
-        })
     }
 }
 
@@ -8362,8 +7898,6 @@ fn resolve_camera_interior_flags(
 struct ResolvedCameraViewState {
     hide_driver: bool,
     interior_shell: bool,
-    mirror_rtt: bool,
-    mirror_virtual: bool,
     show_windscreen: bool,
     audio_interior: bool,
 }
@@ -8373,7 +7907,6 @@ fn resolve_camera_view_state(
     car_ini: Option<&CarIniData>,
     custom_cam: Option<&CarCameraDef>,
     external_cinematic_cam: bool,
-    virtual_mirror_allowed: bool,
     cockpit_vis: rbr_render::CockpitVisibilityOverrides,
 ) -> ResolvedCameraViewState {
     let (hide_driver, interior_shell) =
@@ -8382,26 +7915,10 @@ fn resolve_camera_view_state(
         return ResolvedCameraViewState {
             hide_driver: false,
             interior_shell: false,
-            mirror_rtt: false,
-            mirror_virtual: false,
             show_windscreen: false,
             audio_interior: false,
         };
     }
-    let custom_exterior = custom_cam.is_some_and(|d| d.show_exterior);
-    let mirror_virtual = if custom_cam.is_some() {
-        interior_shell && virtual_mirror_allowed
-    } else {
-        let (_, virt) = resolve_rearview_mirror_flags(cam_mode, virtual_mirror_allowed);
-        virt
-    };
-    let mirror_rtt = if custom_exterior {
-        false
-    } else if custom_cam.is_some() {
-        interior_shell || mirror_virtual
-    } else {
-        interior_shell || mirror_virtual || cam_mode.sees_physical_mirror()
-    };
     let show_windscreen =
         interior_shell && cockpit_vis.windscreen != rbr_render::CockpitPartVisibility::Hide;
     let audio_interior = if custom_cam.is_some() {
@@ -8412,8 +7929,6 @@ fn resolve_camera_view_state(
     ResolvedCameraViewState {
         hide_driver,
         interior_shell,
-        mirror_rtt,
-        mirror_virtual,
         show_windscreen,
         audio_interior,
     }
@@ -9011,10 +8526,6 @@ struct ViewerApp {
     keys_down: HashSet<KeyCode>,
     mouse_dragging: bool,
     last_cursor: Option<(f64, f64)>,
-    turntable_dragging: bool,
-    turntable_last_cursor: Option<(f64, f64)>,
-    turntable_orbit: TurntableOrbitState,
-    turntable_loader: CarTurntableLoader,
     backdrop_loader: BackdropSceneLoader,
     backdrop_runtime: Option<BackdropRuntime>,
     mouse_pos: (f32, f32),
@@ -9389,11 +8900,6 @@ impl ViewerApp {
     fn reset_mouse_drag(&mut self) {
         self.mouse_dragging = false;
         self.last_cursor = None;
-    }
-
-    fn reset_turntable_drag(&mut self) {
-        self.turntable_dragging = false;
-        self.turntable_last_cursor = None;
     }
 
     fn reset_replay_scrub_drag(&mut self) {
@@ -9906,7 +9412,6 @@ impl ViewerApp {
             self.keys_down.clear();
             self.mouse_dragging = false;
             self.last_cursor = None;
-            self.reset_turntable_drag();
             self.reset_replay_scrub_drag();
             self.menu.cancel_active_capture();
             if self.ffb_test.is_active() {
@@ -10133,56 +9638,6 @@ impl ViewerApp {
         self.sync_telemetry_runtime_status();
     }
 
-    fn clear_turntable_preview(&mut self) {
-        self.reset_turntable_drag();
-        self.turntable_loader.cancel_and_clear();
-        if let Some(renderer) = self.renderer.as_mut()
-            && renderer.has_turntable_car()
-        {
-            renderer.clear_turntable_car();
-        }
-        self.menu.preview_loading = false;
-        self.menu.preview_has_model = false;
-        self.menu.preview_error = None;
-        self.menu.hovered_car_preview = false;
-    }
-
-    fn update_turntable_preview(&mut self) {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
-        // Keep loader's `loaded_key` synchronized if `Renderer` was rebuilt (e.g. after stage load).
-        if self.turntable_loader.loaded_key.as_ref() != renderer.turntable_car_key() {
-            self.turntable_loader.loaded_key = renderer.turntable_car_key().cloned();
-        }
-        let desired = self.menu.desired_turntable_car().map(|(k, _)| k);
-        let now = Instant::now();
-        if let Some((key, car_scene)) = self.turntable_loader.sync_and_poll(
-            &self.cli.game_root,
-            desired,
-            &self.asset_cache,
-            now,
-        ) {
-            renderer.set_turntable_car(key, &car_scene, (Vec3::ZERO, Vec3::ZERO));
-        }
-
-        let (camber, front_ride, rear_ride) = self.menu.garage_turntable_stance();
-        renderer.set_turntable_pose(TurntablePose {
-            yaw_rad: self.turntable_orbit.yaw_rad,
-            pitch_rad: self.turntable_orbit.pitch_rad,
-            zoom_factor: self.turntable_orbit.zoom_factor,
-            headlights: self.menu.preview_headlights,
-            front_camber_rad: camber,
-            front_ride_delta_m: front_ride,
-            rear_ride_delta_m: rear_ride,
-            front_steer_rad: 0.14,
-        });
-
-        self.menu.preview_loading = self.turntable_loader.is_loading();
-        self.menu.preview_has_model = renderer.has_turntable_car();
-        self.menu.preview_error = self.turntable_loader.last_error.clone();
-    }
-
     fn clear_backdrop_scene(&mut self) {
         self.backdrop_loader.cancel_and_clear();
         self.backdrop_runtime = None;
@@ -10281,14 +9736,13 @@ impl ViewerApp {
         }
 
         let desired_key = desired.as_ref().map(|(k, _, _)| k.clone());
-        let defer_spawn = self.turntable_loader.is_loading();
         let now = Instant::now();
         if let Some((key, bundle)) = self.backdrop_loader.sync_and_poll(
             &self.cli.game_root,
             desired_key,
             &self.asset_cache,
             now,
-            defer_spawn,
+            false,
         ) {
             if self
                 .rig
@@ -10301,7 +9755,7 @@ impl ViewerApp {
                 self.restore_menu_audio_if_idle();
             }
             if let Some(renderer) = self.renderer.as_mut() {
-                renderer.reload_scene_keep_turntable(&bundle.scene);
+                renderer.reload_scene_keep_overlays(&bundle.scene);
             }
             let (ev_set, ev_name) = desired
                 .as_ref()
@@ -10407,39 +9861,9 @@ impl ViewerApp {
     }
 
     /// Handles a mouse-wheel scroll delta while the launcher menu is open; returns `true` if the
-    /// active menu list selection changed (zooms 3D car turntable when cursor is over `CarPreview`).
+    /// active menu list selection changed.
     fn handle_mouse_wheel_headless(&mut self, delta: MouseScrollDelta, scale_factor: f64) -> bool {
         if !self.menu.open {
-            self.menu_wheel_accum = 0.0;
-            return false;
-        }
-        let overlay = self.menu.to_overlay_state();
-        let (ui_vp, (umx, umy)) =
-            self.ui_hit_viewport_and_cursor(self.mouse_pos.0, self.mouse_pos.1);
-        if menu_hit_test(ui_vp, (umx, umy), &overlay) == MenuHit::CarPreview {
-            let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
-                scale_factor as f32
-            } else {
-                1.0
-            };
-            let scroll_units = match delta {
-                MouseScrollDelta::LineDelta(_x, y) => {
-                    if y.is_finite() {
-                        y.clamp(-5.0, 5.0)
-                    } else {
-                        0.0
-                    }
-                }
-                MouseScrollDelta::PixelDelta(pos) => {
-                    let py = pos.y as f32;
-                    if py.is_finite() {
-                        (py / (240.0 * sf)).clamp(-2.5, 2.5)
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            self.turntable_orbit.apply_zoom_units(scroll_units);
             self.menu_wheel_accum = 0.0;
             return false;
         }
@@ -11340,7 +10764,6 @@ impl ViewerApp {
         notice: Option<String>,
         can_cancel: bool,
     ) {
-        self.clear_turntable_preview();
         self.reset_mouse_drag();
         self.reset_replay_scrub_drag();
         self.keys_down.clear();
@@ -11494,7 +10917,6 @@ impl ViewerApp {
         self.keys_down.clear();
         self.reset_mouse_drag();
         self.reset_replay_scrub_drag();
-        self.clear_turntable_preview();
         self.clear_backdrop_scene();
         self.flush_active_telemetry_recorder("Switched");
         self.rig = None;
@@ -11869,11 +11291,7 @@ impl ViewerApp {
         self.car_camera_overrides.custom_presets.get(name)
     }
 
-    fn resolve_live_camera_view_state(
-        &self,
-        rig: &DrivingRig,
-        virtual_mirror_allowed: bool,
-    ) -> ResolvedCameraViewState {
+    fn resolve_live_camera_view_state(&self, rig: &DrivingRig) -> ResolvedCameraViewState {
         let custom_def = self.active_custom_camera_def();
         let eff_ini = self.effective_car_ini();
         let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
@@ -11884,16 +11302,11 @@ impl ViewerApp {
             eff_ini,
             custom_def.as_ref(),
             external_cinematic_cam,
-            virtual_mirror_allowed,
             self.menu.cockpit_config.visibility,
         )
     }
 
-    fn resolve_replay_camera_view_state(
-        &self,
-        rrig: &ReplayRig,
-        virtual_mirror_allowed: bool,
-    ) -> ResolvedCameraViewState {
+    fn resolve_replay_camera_view_state(&self, rrig: &ReplayRig) -> ResolvedCameraViewState {
         let custom_def = self.active_custom_camera_def();
         let eff_ini = self.effective_car_ini();
         resolve_camera_view_state(
@@ -11901,7 +11314,6 @@ impl ViewerApp {
             eff_ini,
             custom_def.as_ref(),
             rrig.director_active,
-            virtual_mirror_allowed,
             self.menu.cockpit_config.visibility,
         )
     }
@@ -11909,26 +11321,14 @@ impl ViewerApp {
     fn apply_camera_interior_and_editor_to_renderer(&mut self) {
         let vis = self.menu.cockpit_config.visibility;
         let editor_overlay = self.build_camera_editor_overlay();
-        let suppress_virtual_mirror =
-            self.is_pause_clean_freeze() || self.pacenote_editor.is_some();
-        let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
         let (view_state, car_body_mat) = if let Some(rig) = &self.rig {
             (
-                Some(self.resolve_live_camera_view_state(
-                    rig,
-                    !suppress_virtual_mirror && rig.virtual_mirror_enabled && hud_show_mirror,
-                )),
+                Some(self.resolve_live_camera_view_state(rig)),
                 Some(rig.sim.state.render_body_matrix()),
             )
         } else if let Some(rrig) = &self.replay_rig {
             (
-                Some(self.resolve_replay_camera_view_state(
-                    rrig,
-                    !suppress_virtual_mirror
-                        && rrig.virtual_mirror_enabled
-                        && !rrig.clean_video
-                        && hud_show_mirror,
-                )),
+                Some(self.resolve_replay_camera_view_state(rrig)),
                 rrig.player
                     .sample_at(rrig.player.time_s)
                     .map(|p| p.body_render_mat),
@@ -11940,7 +11340,6 @@ impl ViewerApp {
             if let Some(vs) = view_state {
                 renderer.set_hide_driver_in_cockpit(vs.hide_driver);
                 renderer.set_cockpit_interior_mode(vs.interior_shell);
-                renderer.set_rearview_mirror(vs.mirror_rtt, vs.mirror_virtual);
                 if let Some(body_mat) = car_body_mat {
                     renderer.update_car_antennas(body_mat, !vs.interior_shell, 0.0);
                 }
@@ -12514,7 +11913,6 @@ impl ViewerApp {
                 new_rrig.cam_mode = DriveCameraMode::TracksideTv;
                 new_rrig.show_hud = false;
                 new_rrig.clean_video = true;
-                new_rrig.virtual_mirror_enabled = false;
                 self.menu.open = false;
                 self.menu_audio = None;
                 self.pause_menu_open = false;
@@ -12565,7 +11963,6 @@ impl ViewerApp {
     }
 
     fn reload_gpu_scene(&mut self, new_scene: SceneData) {
-        self.clear_turntable_preview();
         self.clear_backdrop_scene();
         self.scene = new_scene;
         self.active_custom_camera = None;
@@ -12694,9 +12091,6 @@ impl ViewerApp {
                         rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
                         rrig.prev_replay_gear = pose.frame.gear_idx;
                     } else {
-                        let (mirror_rtt, mirror_virtual) =
-                            resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled);
-                        renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
                         renderer.set_hud(Some(build_empty_replay_hud_state(rrig)));
                     }
                 }
@@ -12787,7 +12181,6 @@ impl ViewerApp {
         self.pause_menu_hovered = None;
         self.close_pacenote_editor();
         self.menu.open = false;
-        self.clear_turntable_preview();
         self.clear_backdrop_scene();
         self.reset_mouse_drag();
         self.keys_down.clear();
@@ -13067,7 +12460,6 @@ impl ViewerApp {
                         r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
                         r.initial_weather_daemon
                             .set_fidelity_mode(self.menu.fidelity_mode);
-                        r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 } else {
                     self.stage_results_dismissed = false;
@@ -13082,7 +12474,6 @@ impl ViewerApp {
                         r.weather_daemon.set_fidelity_mode(self.menu.fidelity_mode);
                         r.initial_weather_daemon
                             .set_fidelity_mode(self.menu.fidelity_mode);
-                        r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 }
                 let preset = if from_menu_launch {
@@ -13115,9 +12506,8 @@ impl ViewerApp {
                 initial_title,
             } => {
                 let scene = *scene;
-                let mut new_rrig =
+                let new_rrig =
                     replay_rig.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
-                new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                 if new_rrig.player.recording.frames.is_empty() {
                     self.menu.status_message =
                         Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
@@ -13399,15 +12789,10 @@ impl ViewerApp {
                         .set_experimental_als_enthalpy(experimental_als_enthalpy);
                     rig.weather_daemon.set_fidelity_mode(fidelity_mode);
                     rig.initial_weather_daemon.set_fidelity_mode(fidelity_mode);
-                    rig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
                     let widget_reenabled = (hud_config.show_dash && !prev_hud.show_dash)
-                        || (hud_config.show_timer && !prev_hud.show_timer)
-                        || (hud_config.show_status_bar && !prev_hud.show_status_bar);
+                        || (hud_config.show_timer && !prev_hud.show_timer);
                     if !self.cli.no_hud && rig.dash_mode == HudDashMode::Off && widget_reenabled {
                         rig.dash_mode = HudDashMode::Digidash;
-                    }
-                    if hud_config.show_telemetry_graph {
-                        rig.refresh_telemetry_hud_snapshot();
                     }
                     let voice_changed = rig.active_pacenote_voice.as_ref().is_none_or(|(v, s)| {
                         !v.eq_ignore_ascii_case(&voice_pack)
@@ -13438,9 +12823,6 @@ impl ViewerApp {
                         audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
                     }
                     rig.session.pacenotes.set_callout_lead_s(pacenote_lead_s);
-                }
-                if let Some(rrig) = self.replay_rig.as_mut() {
-                    rrig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
                 }
                 self.refresh_car_camera_overrides(false);
                 self.apply_camera_interior_and_editor_to_renderer();
@@ -13726,9 +13108,6 @@ impl ViewerApp {
                             );
                         }
                     }
-                    if let Some(rig) = new_rig.as_mut() {
-                        rig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
-                    }
                     self.flush_active_telemetry_recorder("Switched");
                     self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                     self.replay_rig = None;
@@ -13780,9 +13159,8 @@ impl ViewerApp {
                         if let Some(prev) = self.replay_rig.as_mut() {
                             prev.audio = None;
                         }
-                        let mut new_rrig = prepared_rrig
+                        let new_rrig = prepared_rrig
                             .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
-                        new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
                             &new_rrig,
                             new_rrig.player.sample_at(0.0).as_ref(),
@@ -13903,7 +13281,6 @@ impl ViewerApp {
                         if force_bonnet_demo {
                             new_rrig.cam_mode = DriveCameraMode::Bonnet;
                         }
-                        new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
                             &new_rrig,
                             new_rrig.player.sample_at(0.0).as_ref(),
@@ -14206,11 +13583,9 @@ impl ViewerApp {
                                     if let Some(prev) = self.replay_rig.as_mut() {
                                         prev.audio = None;
                                     }
-                                    let mut new_rrig = prepared_rrig.map_audio(|spec| {
+                                    let new_rrig = prepared_rrig.map_audio(|spec| {
                                         spec.map(DeferredStageAudioSpec::instantiate)
                                     });
-                                    new_rrig.virtual_mirror_enabled =
-                                        self.menu.hud_config.show_virtual_mirror;
                                     let initial_title = format_replay_window_title(
                                         &new_rrig,
                                         new_rrig.player.sample_at(0.0).as_ref(),
@@ -14353,8 +13728,6 @@ impl ViewerApp {
             rig.finish_elapsed_s = 0.0;
             rig.practice_rewind.clear();
             rig.practice_checkpoint = None;
-            rig.telemetry_history.clear();
-            rig.refresh_telemetry_hud_snapshot();
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
                 rec.reset_for_new_run();
             }
@@ -14491,11 +13864,9 @@ impl ViewerApp {
                 format!("REWOUND TO {} (PRACTICE - NO PB)", format_stage_time(snap.race_time_s)),
             );
             rig.recorder.truncate_to_time(rig.session.race_time_s);
-            rig.telemetry_history.truncate_after(rig.session.race_time_s);
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
                 rec.truncate_after(rig.session.total_time_s());
             }
-            rig.refresh_telemetry_hud_snapshot();
             snap.school
         };
         self.school_tracker = restored;
@@ -14584,7 +13955,6 @@ impl ViewerApp {
             rig.recorder.truncate_to_time(rig.session.race_time_s);
             rig.practice_rewind.clear();
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
-            rig.telemetry_history.clear();
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
                 if rec.is_flushed() {
                     // Recalling a checkpoint from a practice-tainted `Finished` run re-arms the
@@ -14594,7 +13964,6 @@ impl ViewerApp {
                     rec.truncate_after(rig.session.total_time_s());
                 }
             }
-            rig.refresh_telemetry_hud_snapshot();
             cp.snapshot.school
         };
         self.stage_results_dismissed = false;
@@ -14653,11 +14022,9 @@ impl ViewerApp {
                 rig.recorder.mark_reset_on_track();
             }
             rig.practice_rewind.clear();
-            rig.telemetry_history.clear();
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
                 rec.reset_for_new_run();
             }
-            rig.refresh_telemetry_hud_snapshot();
         }
         self.stage_results_dismissed = false;
         self.menu.clear_finish_outcome();
@@ -14759,11 +14126,6 @@ impl ViewerApp {
                 self.input_mgr.drain_events();
                 self.input_mgr.stop_ffb();
             }
-            self.turntable_orbit.step(dt, self.turntable_dragging);
-            if !matches!(self.menu.active_tab, MenuTab::SingleStage | MenuTab::Garage) {
-                self.reset_turntable_drag();
-            }
-            self.update_turntable_preview();
             self.menu.tick_service_park(dt);
             self.update_backdrop_scene(dt);
             let music_mode = if self.menu.in_service_park() {
@@ -14809,7 +14171,6 @@ impl ViewerApp {
             self.sync_display_plugins_to_renderer(0.0);
             return;
         }
-        self.clear_turntable_preview();
         self.clear_backdrop_scene();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_menu(None);
@@ -14817,7 +14178,7 @@ impl ViewerApp {
 
         // In-Stage Pause Menu / Clean Freeze modal (`D1-5`): freeze physics/stage clock & FFB.
         // In `pause_freeze_clean` mode (`is_pause_clean_freeze()`), keep `MusicMode::Off` and hide
-        // HUD, RBRHUD, and virtual mirror for clean `[F11]` screenshot capture.
+        // HUD and RBRHUD for clean `[F11]` screenshot capture.
         if self.pause_menu_open {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
@@ -14830,13 +14191,10 @@ impl ViewerApp {
                 .as_ref()
                 .map(SchoolTriggerSession::hud_objective_prompt);
             let bindings = self.input_mgr.bindings().clone();
-            let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
-            let live_cam_view = self.rig.as_ref().map(|rig| {
-                self.resolve_live_camera_view_state(
-                    rig,
-                    !clean_freeze && rig.virtual_mirror_enabled && hud_show_mirror,
-                )
-            });
+            let live_cam_view = self
+                .rig
+                .as_ref()
+                .map(|rig| self.resolve_live_camera_view_state(rig));
             if let Some(rig) = self.rig.as_mut() {
                 // Break inertial shake finite-difference baseline across pause (`D4-8`).
                 rig.prev_world_vel_render = None;
@@ -14901,19 +14259,14 @@ impl ViewerApp {
             self.input_mgr.stop_ffb();
             self.evaluate_active_camera_snapshot();
             let bindings = self.input_mgr.bindings().clone();
-            let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
-            let live_cam_view = self.rig.as_ref().map(|rig| {
-                self.resolve_live_camera_view_state(
-                    rig,
-                    rig.virtual_mirror_enabled && hud_show_mirror,
-                )
-            });
-            let replay_cam_view = self.replay_rig.as_ref().map(|rrig| {
-                self.resolve_replay_camera_view_state(
-                    rrig,
-                    rrig.virtual_mirror_enabled && !rrig.clean_video && hud_show_mirror,
-                )
-            });
+            let live_cam_view = self
+                .rig
+                .as_ref()
+                .map(|rig| self.resolve_live_camera_view_state(rig));
+            let replay_cam_view = self
+                .replay_rig
+                .as_ref()
+                .map(|rrig| self.resolve_replay_camera_view_state(rrig));
             if let Some(rig) = self.rig.as_mut() {
                 // Break inertial shake finite-difference baseline across pause (`D4-8`).
                 rig.prev_world_vel_render = None;
@@ -14989,7 +14342,7 @@ impl ViewerApp {
             let live_cam_view = self
                 .rig
                 .as_ref()
-                .map(|rig| self.resolve_live_camera_view_state(rig, false));
+                .map(|rig| self.resolve_live_camera_view_state(rig));
             if let Some(rig) = self.rig.as_mut() {
                 // Break inertial shake finite-difference baseline across pause (`D4-8`).
                 rig.prev_world_vel_render = None;
@@ -15036,7 +14389,6 @@ impl ViewerApp {
                     if let Some(custom) = self.active_custom_camera.as_deref() {
                         hud.camera_label = custom.to_ascii_uppercase();
                     }
-                    hud.virtual_mirror_active = false;
                     hud.pacenote_editor = editor_overlay;
                     renderer.set_hud(Some(hud));
                 }
@@ -15348,9 +14700,6 @@ impl ViewerApp {
                     replay_eff_ini,
                     replay_custom_cam.as_ref(),
                     rrig.director_active,
-                    rrig.virtual_mirror_enabled
-                        && !rrig.clean_video
-                        && self.menu.hud_config.show_virtual_mirror,
                     self.menu.cockpit_config.visibility,
                 );
                 let interior = replay_cam_view.audio_interior;
@@ -15599,9 +14948,6 @@ impl ViewerApp {
                     audio.set_music_mode(MusicMode::Replay);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
-                    let (mirror_rtt, mirror_virtual) =
-                        resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled);
-                    renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
                     let mut empty_hud = build_empty_replay_hud_state(rrig);
                     if !rrig.director_active
                         && let Some(custom) = self.active_custom_camera.as_deref()
@@ -15875,13 +15221,6 @@ impl ViewerApp {
                 }
                 rig.mr_replay_recorder
                     .flush_tick(rig.sim.state.physics_steps, rig.session.race_time_s);
-
-                let pushed = rig
-                    .telemetry_history
-                    .sample_live(&rig.session, &rig.sim, &inputs, drive_dt);
-                if pushed && self.menu.hud_config.show_telemetry_graph {
-                    rig.refresh_telemetry_hud_snapshot();
-                }
             }
             // Persist Championship rally false-start count immediately on jump-start (`RBR!0x005ce2e0`).
             if !restarted_this_frame
@@ -16291,7 +15630,6 @@ impl ViewerApp {
                 drive_eff_ini_pre,
                 drive_custom_cam_pre.as_ref(),
                 external_cinematic_cam,
-                rig.virtual_mirror_enabled && self.menu.hud_config.show_virtual_mirror,
                 self.menu.cockpit_config.visibility,
             );
             let interior = live_cam_view.audio_interior;
@@ -18068,16 +17406,6 @@ impl ViewerApp {
                             self.toggle_replay_clean_video();
                             return false;
                         }
-                        KeyCode::KeyI if !repeat => {
-                            if let Some(rrig) = self.replay_rig.as_mut() {
-                                rrig.virtual_mirror_enabled = !rrig.virtual_mirror_enabled;
-                                self.menu.hud_config.show_virtual_mirror =
-                                    rrig.virtual_mirror_enabled;
-                                self.prev_applied_hud_config.show_virtual_mirror =
-                                    rrig.virtual_mirror_enabled;
-                            }
-                            return false;
-                        }
                         KeyCode::KeyN if !repeat => {
                             if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.audio_muted = !rrig.audio_muted;
@@ -18406,18 +17734,6 @@ impl ViewerApp {
                                 }
                                 return false;
                             }
-                            if code == KeyCode::KeyG {
-                                self.menu.hud_config.show_telemetry_graph =
-                                    !self.menu.hud_config.show_telemetry_graph;
-                                self.prev_applied_hud_config.show_telemetry_graph =
-                                    self.menu.hud_config.show_telemetry_graph;
-                                if self.menu.hud_config.show_telemetry_graph
-                                    && let Some(rig) = self.rig.as_mut()
-                                {
-                                    rig.refresh_telemetry_hud_snapshot();
-                                }
-                                return false;
-                            }
                         }
 
                         match code {
@@ -18504,16 +17820,6 @@ impl ViewerApp {
                                     } else {
                                         rig.dash_mode = rig.dash_mode.next();
                                     }
-                                }
-                                return false;
-                            }
-                            KeyCode::KeyI => {
-                                if let Some(rig) = self.rig.as_mut() {
-                                    rig.virtual_mirror_enabled = !rig.virtual_mirror_enabled;
-                                    self.menu.hud_config.show_virtual_mirror =
-                                        rig.virtual_mirror_enabled;
-                                    self.prev_applied_hud_config.show_virtual_mirror =
-                                        rig.virtual_mirror_enabled;
                                 }
                                 return false;
                             }
@@ -18953,7 +18259,6 @@ impl ApplicationHandler for ViewerApp {
                 ..
             } => {
                 if self.active_load.is_some() {
-                    self.reset_turntable_drag();
                     self.reset_replay_scrub_drag();
                     return;
                 }
@@ -18968,7 +18273,6 @@ impl ApplicationHandler for ViewerApp {
                     return;
                 }
                 if state == ElementState::Released {
-                    self.reset_turntable_drag();
                     self.handle_replay_mouse_release_headless();
                 }
                 if state == ElementState::Pressed {
@@ -18979,15 +18283,6 @@ impl ApplicationHandler for ViewerApp {
                     let (raw_mx, raw_my) = self.mouse_pos;
                     let (ui_vp, (mx, my)) = self.ui_hit_viewport_and_cursor(raw_mx, raw_my);
                     if self.menu.open {
-                        let overlay = self.menu.to_overlay_state();
-                        if menu_hit_test(ui_vp, (mx, my), &overlay)
-                            == MenuHit::CarPreview
-                        {
-                            self.turntable_dragging = true;
-                            self.turntable_last_cursor = Some((f64::from(raw_mx), f64::from(raw_my)));
-                            self.menu.hovered_car_preview = true;
-                            return;
-                        }
                         let can_resume = self.rig.is_some() || self.replay_rig.is_some();
                         let (cmd, hit) = self.menu.handle_mouse_click(
                             ui_vp,
@@ -19032,20 +18327,6 @@ impl ApplicationHandler for ViewerApp {
                     self.last_cursor = None;
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Right,
-                ..
-            } => {
-                if self.active_load.is_none() && self.setup_overlay.is_none() && self.menu.open {
-                    let overlay = self.menu.to_overlay_state();
-                    let (ui_vp, (umx, umy)) =
-                        self.ui_hit_viewport_and_cursor(self.mouse_pos.0, self.mouse_pos.1);
-                    if menu_hit_test(ui_vp, (umx, umy), &overlay) == MenuHit::CarPreview {
-                        self.turntable_orbit.reset();
-                    }
-                }
-            }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.active_load.is_some()
                     || self.setup_overlay.is_some()
@@ -19075,20 +18356,6 @@ impl ApplicationHandler for ViewerApp {
                     return;
                 }
                 if self.menu.open {
-                    if self.turntable_dragging {
-                        if let Some((lx, ly)) = self.turntable_last_cursor {
-                            let scale_factor =
-                                self.window.as_ref().map_or(1.0, |w| w.scale_factor());
-                            self.turntable_orbit.apply_drag_delta(
-                                position.x - lx,
-                                position.y - ly,
-                                scale_factor,
-                            );
-                        }
-                        self.turntable_last_cursor = Some((position.x, position.y));
-                        self.menu.hovered_car_preview = true;
-                        return;
-                    }
                     let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
                     self.menu.handle_mouse_move(ui_vp, umx, umy);
                     return;
@@ -19267,48 +18534,7 @@ fn cycle_time_of_day(
 
 #[cfg(test)]
 mod tests {
-    use super::{DriveCameraMode, cycle_time_of_day, resolve_rearview_mirror_flags};
-
-    #[test]
-    fn disabling_virtual_mirror_keeps_physical_cockpit_mirror_rtt_active() {
-        // Cockpit & Backseat: disabling virtual overlay still renders RTT for physical 3D mirror.
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::Cockpit, true),
-            (true, true)
-        );
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::Cockpit, false),
-            (true, false)
-        );
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::Backseat, false),
-            (true, false)
-        );
-
-        // Bonnet / Bumper: virtual mirror toggles RTT cleanly since no 3D cabin mirror is visible.
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::Bonnet, true),
-            (true, true)
-        );
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::Bonnet, false),
-            (false, false)
-        );
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::Bumper, false),
-            (false, false)
-        );
-
-        // Exterior chase / TV cameras: neither virtual overlay nor physical cockpit mirror needed.
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::Chase, true),
-            (false, false)
-        );
-        assert_eq!(
-            resolve_rearview_mirror_flags(DriveCameraMode::TracksideTv, true),
-            (false, false)
-        );
-    }
+    use super::{DriveCameraMode, cycle_time_of_day};
 
     #[test]
     fn time_of_day_cycle_turns_auto_headlights_back_off_in_daylight() {
@@ -23916,10 +23142,6 @@ mod tests {
             keys_down: std::collections::HashSet::new(),
             mouse_dragging: false,
             last_cursor: None,
-            turntable_dragging: false,
-            turntable_last_cursor: None,
-            turntable_orbit: super::TurntableOrbitState::default(),
-            turntable_loader: super::CarTurntableLoader::default(),
             backdrop_loader: super::BackdropSceneLoader::default(),
             backdrop_runtime: None,
             mouse_pos: (0.0, 0.0),
@@ -24286,7 +23508,6 @@ mod tests {
                 theater_hovered: None,
                 timeline: super::ReplayTimelineSummary::default(),
                 last_tv_frame: None,
-                virtual_mirror_enabled: false,
                 digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
                 minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
                 audio_muted: true,
@@ -26515,7 +25736,6 @@ mod tests {
         app.input_mgr.set_bindings(b);
         app.menu.open = false;
 
-        let orig_mirror = app.rig.as_ref().unwrap().virtual_mirror_enabled;
         let orig_manual_clutch = app.rig.as_ref().unwrap().manual_clutch;
         let sentinel_eye = glam::Vec3::new(123.0, 45.0, -67.0);
         app.camera.eye = sentinel_eye;
@@ -26528,11 +25748,6 @@ mod tests {
         ] {
             app.handle_key_input_headless(code, winit::event::ElementState::Pressed, false);
         }
-        assert_eq!(
-            app.rig.as_ref().unwrap().virtual_mirror_enabled,
-            orig_mirror,
-            "Throttle=KeyI must not toggle virtual mirror"
-        );
         assert_eq!(
             app.rig.as_ref().unwrap().manual_clutch,
             orig_manual_clutch,
@@ -29919,186 +29134,6 @@ mod tests {
     }
 
     #[test]
-    fn p6_turntable_async_debounce_cancel_and_drag_zoom() {
-        use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
-
-        use rbr_render::{MenuTab, SceneData, TurntableCarKey, TyreKind, car_turntable_rects};
-        use winit::event::MouseScrollDelta;
-        use winit::keyboard::KeyCode;
-
-        use super::{CarTurntableLoader, TURNTABLE_DEBOUNCE_MS};
-
-        // 1. Deterministic debounce + AtomicBool cancellation + stale generation rejection + cache reuse
-        let mut loader = CarTurntableLoader::default();
-        let t0 = Instant::now();
-        let mut spawned: Vec<(TurntableCarKey, u64, std::sync::Arc<std::sync::atomic::AtomicBool>)> =
-            Vec::new();
-        let mut senders = Vec::new();
-
-        let key0 = TurntableCarKey {
-            sgc_path: "Cars/car0/car0.sgc".to_string(),
-            tyre: TyreKind::Tarmac,
-        };
-        // Initial load has 0 ms debounce -> spawns immediately!
-        assert!(
-            loader
-                .sync_and_poll_with_spawner(Some(key0.clone()), t0, |k, g, c, tx| {
-                    spawned.push((k, g, c));
-                    senders.push((g, tx));
-                })
-                .is_none()
-        );
-        assert_eq!(spawned.len(), 1, "initial car load must trigger at 0 ms debounce");
-        let (gen0, tx0) = senders.pop().unwrap();
-        tx0.send((gen0, Ok(SceneData::new()))).unwrap();
-        let done0 = loader
-            .sync_and_poll_with_spawner(Some(key0.clone()), t0 + Duration::from_millis(5), |_, _, _, _| {
-                panic!("must not respawn while receiving")
-            })
-            .expect("car0 must complete");
-        assert_eq!(done0.0, key0);
-
-        // Rapidly step across 10 cars within < 120 ms -> debounce must collapse to 0 spawns until idle!
-        let mut cur_t = t0 + Duration::from_millis(10);
-        for i in 1..=10 {
-            let k = TurntableCarKey {
-                sgc_path: format!("Cars/car{i}/car{i}.sgc"),
-                tyre: TyreKind::Gravel,
-            };
-            let res = loader.sync_and_poll_with_spawner(Some(k), cur_t, |k, g, c, tx| {
-                spawned.push((k, g, c));
-                senders.push((g, tx));
-            });
-            assert!(res.is_none());
-            cur_t += Duration::from_millis(10);
-        }
-        assert_eq!(
-            spawned.len(),
-            1,
-            "rapid 10-car scroll within < 120 ms must not spawn intermediate workers"
-        );
-
-        // Once 120 ms passes after car10, exactly 1 worker spawns for car10!
-        let key10 = TurntableCarKey {
-            sgc_path: "Cars/car10/car10.sgc".to_string(),
-            tyre: TyreKind::Gravel,
-        };
-        cur_t += Duration::from_millis(TURNTABLE_DEBOUNCE_MS + 10);
-        let _ = loader.sync_and_poll_with_spawner(Some(key10.clone()), cur_t, |k, g, c, tx| {
-            spawned.push((k, g, c));
-            senders.push((g, tx));
-        });
-        assert_eq!(spawned.len(), 2);
-        assert_eq!(spawned[1].0, key10);
-        let cancel_10 = std::sync::Arc::clone(&spawned[1].2);
-        let (gen10, tx10) = senders.pop().unwrap();
-
-        // Switching to car11 while car10 is in flight MUST flip car10's AtomicBool cancel flag!
-        let key11 = TurntableCarKey {
-            sgc_path: "Cars/car11/car11.sgc".to_string(),
-            tyre: TyreKind::Snow,
-        };
-        cur_t += Duration::from_millis(5);
-        let _ = loader.sync_and_poll_with_spawner(Some(key11.clone()), cur_t, |k, g, c, tx| {
-            spawned.push((k, g, c));
-            senders.push((g, tx));
-        });
-        assert!(
-            cancel_10.load(Ordering::Relaxed),
-            "switching desired car must cancel in-flight worker AtomicBool"
-        );
-        // Even if the stale car10 worker still sends Ok, it must never overwrite car11!
-        let _ = tx10.send((gen10, Ok(SceneData::new())));
-        cur_t += Duration::from_millis(TURNTABLE_DEBOUNCE_MS + 5);
-        let _ = loader.sync_and_poll_with_spawner(Some(key11.clone()), cur_t, |k, g, c, tx| {
-            spawned.push((k, g, c));
-            senders.push((g, tx));
-        });
-        assert_eq!(spawned.len(), 3);
-        assert_eq!(spawned[2].0, key11);
-        let (gen11, tx11) = senders.pop().unwrap();
-        // Inject wrong generation first -> must be ignored cleanly!
-        tx11.send((gen11.wrapping_add(99), Ok(SceneData::new()))).unwrap();
-        assert!(
-            loader
-                .sync_and_poll_with_spawner(Some(key11.clone()), cur_t + Duration::from_millis(5), |_, _, _, _| {})
-                .is_none(),
-            "stale generation reply must be ignored"
-        );
-
-        // Switching off turntable tab (None) and back to key0 keeps cached loaded_key without respawning!
-        let _ = loader.sync_and_poll_with_spawner(None, cur_t + Duration::from_millis(10), |_, _, _, _| {});
-        let before_back = spawned.len();
-        let _ = loader.sync_and_poll_with_spawner(Some(key0.clone()), cur_t + Duration::from_millis(200), |k, g, c, tx| {
-            spawned.push((k, g, c));
-            senders.push((g, tx));
-        });
-        assert_eq!(
-            spawned.len(),
-            before_back,
-            "returning to cached (car, tyre) across tab switch must reuse without respawning"
-        );
-
-        // 2. ViewerApp drag/zoom isolation, [H] headlight toggle, and mouse_dragging non-interference
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
-        if !root.join("Maps/track-10_O.lbs").is_file() {
-            return;
-        }
-        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../out/test_turntable_app_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-        std::fs::create_dir_all(&tmp_saves).expect("create test dir under out/");
-
-        let mut cli = test_cli_args(root.clone());
-        cli.saves_dir = tmp_saves.clone();
-        cli.no_audio = true;
-        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
-        app.menu.open = true;
-        app.menu.active_tab = MenuTab::SingleStage;
-        let overlay = app.menu.to_overlay_state();
-        let rects = car_turntable_rects((app.width, app.height), &overlay)
-            .expect("SingleStage turntable rects");
-
-        // Place cursor inside CarPreview viewport and wheel-scroll -> zooms turntable without scrolling cars!
-        let prev_car = app.menu.selected_car;
-        let prev_zoom = app.turntable_orbit.zoom_factor;
-        app.mouse_pos = (
-            rects.viewport[0] + rects.viewport[2] * 0.5,
-            rects.viewport[1] + rects.viewport[3] * 0.5,
-        );
-        let list_changed = app.handle_mouse_wheel_headless(MouseScrollDelta::LineDelta(0.0, 2.0), 1.0);
-        assert!(!list_changed, "wheel over CarPreview must zoom instead of scrolling list");
-        assert_eq!(app.menu.selected_car, prev_car);
-        assert!(
-            app.turntable_orbit.zoom_factor < prev_zoom,
-            "positive wheel scroll must zoom in"
-        );
-
-        // Dragging turntable orbits yaw/pitch independently of FreeFly `mouse_dragging` (which resets every frame)
-        app.turntable_dragging = true;
-        app.turntable_orbit.apply_drag_delta(80.0, 30.0, 2.0);
-        let yaw_after_drag = app.turntable_orbit.yaw_rad;
-        app.update_frame(0.016);
-        assert!(app.turntable_dragging, "update_frame must NOT reset turntable_dragging while menu.open");
-        assert!(!app.mouse_dragging);
-        assert!(
-            (app.turntable_orbit.yaw_rad - yaw_after_drag).abs() < 1e-5,
-            "auto-spin must stay paused while dragging"
-        );
-
-        // [H] toggles headlights on both SingleStage and Garage!
-        assert!(!app.menu.preview_headlights);
-        let _ = app.menu.handle_key(KeyCode::KeyH, false);
-        assert!(app.menu.preview_headlights);
-        app.menu.active_tab = MenuTab::Garage;
-        let _ = app.menu.handle_key(KeyCode::KeyH, false);
-        assert!(!app.menu.preview_headlights);
-
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-    }
-
-    #[test]
     fn p6_replay_theater_scrub_drag_camera_pills_frame_step_and_isolation() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
         let lbs_path = root.join("Maps/track-41_O.lbs");
@@ -30226,7 +29261,6 @@ mod tests {
             theater_hovered: None,
             timeline,
             last_tv_frame: None,
-            virtual_mirror_enabled: true,
             digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
             minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
             audio_muted: true,
@@ -30383,9 +29417,8 @@ mod tests {
         assert!(!app.handle_replay_mouse_press_headless());
         app.pause_menu_open = false;
 
-        // 7. `[U]` Clean-Video toggle: hides 2D virtual mirror in Cockpit while preserving physical
-        //    cockpit mirror RTT, reveals bottom-right restore pill on cursor hover in bottom band,
-        //    and clicking restore pill exits Clean-Video cleanly!
+        // 7. `[U]` Clean-Video toggle: reveals bottom-right restore pill on cursor hover in bottom
+        //    band, and clicking restore pill exits Clean-Video cleanly!
         app.set_replay_camera(super::DriveCameraMode::Cockpit);
         let _ = app.handle_key_input_headless(
             winit::keyboard::KeyCode::KeyU,
@@ -30393,13 +29426,6 @@ mod tests {
             false,
         );
         assert!(app.replay_rig.as_ref().unwrap().clean_video);
-        let (rtt_clean, virt_clean) = super::resolve_rearview_mirror_flags(
-            super::DriveCameraMode::Cockpit,
-            app.replay_rig.as_ref().unwrap().virtual_mirror_enabled
-                && !app.replay_rig.as_ref().unwrap().clean_video,
-        );
-        assert!(rtt_clean, "3D physical cockpit mirror RTT must stay live in Clean-Video");
-        assert!(!virt_clean, "2D HUD virtual mirror must be hidden in Clean-Video");
 
         // Moving cursor into top half keeps restore pill hidden; bottom band reveals it.
         let _ = app.handle_replay_mouse_move_headless(640.0, 200.0);
@@ -30529,7 +29555,6 @@ mod tests {
             theater_hovered: None,
             timeline: super::ReplayTimelineSummary::default(),
             last_tv_frame: None,
-            virtual_mirror_enabled: true,
             digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
             minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
             audio_muted: true,
@@ -31353,7 +30378,7 @@ mod tests {
         );
         assert_eq!(menu.fidelity_mode, FidelityMode::StageBEnhanced);
         assert!(!menu.experimental_als_enthalpy);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 40);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 37);
 
         // 2. Toggle row CAM_FFB_ROW_EXPERIMENTAL_ALS (22) on Controls Page 5 -> persists to
         //    controls.ini and survives reload independently of FidelityMode.
@@ -31800,11 +30825,11 @@ mod tests {
         assert_eq!(menu.locale_code, LocaleCode::Cze);
         assert_eq!(menu.hud_config, HudCustomization::default());
         assert_eq!(menu.hud_config.preset(), HudPreset::Full);
-        assert_eq!(super::CONTROL_ROW_GAME_ROOT, 25);
-        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 26);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 40);
+        assert_eq!(super::CONTROL_ROW_GAME_ROOT, 22);
+        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 23);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 37);
 
-        // 2. Keyboard edit of [5] CONTROLS rows 16..=23 (Preset, Scale, 6 widget toggles) +
+        // 2. Keyboard edit of [5] CONTROLS rows 16..=20 (Preset, Scale, 3 widget toggles) +
         //    controls.ini auto-save & fresh LauncherMenu reload round-trip.
         menu.active_tab = super::MenuTab::Controls;
         menu.selected_control_row = super::CONTROL_ROW_HUD_PRESET;
@@ -31817,16 +30842,16 @@ mod tests {
                 if hud_config.preset() == HudPreset::Minimal
         ));
 
-        // Step scale up 5x (1.00 -> 1.25) and toggle Telemetry Graph ON (-> Custom preset).
+        // Step scale up 5x (1.00 -> 1.25) and toggle Pacenotes OFF (-> Custom preset).
         menu.selected_control_row = super::CONTROL_ROW_HUD_SCALE;
         for _ in 0..5 {
             let _ = menu.handle_key(KeyCode::ArrowRight, true);
         }
         assert!((menu.hud_config.hud_scale - 1.25).abs() < 1e-4);
 
-        menu.selected_control_row = super::CONTROL_ROW_HUD_TELEMETRY;
+        menu.selected_control_row = super::CONTROL_ROW_HUD_PACENOTES;
         let _ = menu.handle_key(KeyCode::Enter, true);
-        assert!(menu.hud_config.show_telemetry_graph);
+        assert!(!menu.hud_config.show_pacenotes);
         assert_eq!(menu.hud_config.preset(), HudPreset::Custom);
 
         // Mouse click on currently-selected CONTROL_ROW_HUD_TIMER toggles show_timer live.
@@ -31872,21 +30897,17 @@ mod tests {
         for row in [
             super::CONTROL_ROW_HUD_PACENOTES,
             super::CONTROL_ROW_HUD_DASH,
-            super::CONTROL_ROW_HUD_STATUS,
-            super::CONTROL_ROW_HUD_MIRROR,
         ] {
             menu.selected_control_row = row;
             let _ = menu.handle_key(KeyCode::Enter, true);
         }
         assert!(!menu.hud_config.show_pacenotes);
         assert!(!menu.hud_config.show_dash);
-        assert!(!menu.hud_config.show_status_bar);
-        assert!(!menu.hud_config.show_virtual_mirror);
         let _ = menu.handle_key(KeyCode::KeyR, true);
         assert_eq!(menu.hud_config, HudCustomization::default());
 
         // 4. Live propagation through ViewerApp Pause -> Controls -> edit HUD -> Resume without
-        //    restarting stage (`race_time_s` preserved) + [G]/[I]/[H] hotkey sync!
+        //    restarting stage (`race_time_s` preserved) + [H] hotkey sync!
         let mut cli = test_cli_args(root.clone());
         cli.saves_dir = tmp_saves.clone();
         cli.stage = Some("Maps/track-41_O".to_string());
@@ -31900,10 +30921,9 @@ mod tests {
         let race_t_before = app.rig.as_ref().unwrap().session.race_time_s;
         assert!(race_t_before > 0.0);
 
-        // Apply live HUD update (timer OFF, mirror OFF, scale 1.25x) via Controls command.
+        // Apply live HUD update (timer OFF, scale 1.25x) via Controls command.
         let mut live_cfg = app.menu.hud_config;
         live_cfg.show_timer = false;
-        live_cfg.show_virtual_mirror = false;
         live_cfg.hud_scale = 1.25;
         app.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
             filter: app.menu.input_filter,
@@ -31923,7 +30943,6 @@ mod tests {
             race_t_before,
             "HUD customization live update must never restart active stage"
         );
-        assert!(!app.rig.as_ref().unwrap().virtual_mirror_enabled);
         let hud_live = super::build_hud_state_localized(
             app.rig.as_ref().unwrap(),
             None,
@@ -31933,14 +30952,7 @@ mod tests {
             Some(&app.menu),
         );
         assert!(!hud_live.hud_config.show_timer);
-        assert!(!hud_live.virtual_mirror_active);
         assert!((hud_live.hud_config.hud_scale - 1.25).abs() < 1e-4);
-        assert!(hud_live.telemetry_graph.is_none());
-
-        // [I] toggles virtual_mirror_enabled AND syncs menu.hud_config.show_virtual_mirror.
-        assert!(!app.handle_key_input_headless(KeyCode::KeyI, ElementState::Pressed, false));
-        assert!(app.rig.as_ref().unwrap().virtual_mirror_enabled);
-        assert!(app.menu.hud_config.show_virtual_mirror);
 
         // [H] when show_dash is false restores show_dash = true + HudDashMode::Digidash.
         app.menu.hud_config.show_dash = false;
@@ -31951,166 +30963,6 @@ mod tests {
             app.rig.as_ref().unwrap().dash_mode,
             rbr_render::HudDashMode::Digidash
         );
-
-        // [G] toggles telemetry graph live in-memory without touching controls.ini on disk.
-        let ini_before_g = std::fs::read_to_string(tmp_saves.join("controls.ini")).unwrap();
-        assert!(!app.menu.hud_config.show_telemetry_graph);
-        assert!(!app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false));
-        assert!(app.menu.hud_config.show_telemetry_graph);
-        let ini_after_g = std::fs::read_to_string(tmp_saves.join("controls.ini")).unwrap();
-        assert_eq!(ini_before_g, ini_after_g, "[G] hotkey must not write disk");
-        let hud_with_telem = super::build_hud_state_localized(
-            app.rig.as_ref().unwrap(),
-            None,
-            None,
-            None,
-            app.input_mgr.bindings(),
-            Some(&app.menu),
-        );
-        assert!(hud_with_telem.telemetry_graph.is_some());
-
-        // User-rebound KeyG takes precedence over telemetry graph toggle.
-        let mut custom_binds = app.menu.bindings.clone();
-        custom_binds.set(rbr_formats::profile::BindAction::Handbrake, "KeyG");
-        app.input_mgr.set_bindings(custom_binds);
-        assert!(!app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false));
-        assert!(
-            app.menu.hud_config.show_telemetry_graph,
-            "rebound KeyG driving action must win over telemetry graph toggle"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-    }
-
-    #[test]
-    fn p6_telemetry_graph_ping_pong_zero_alloc_and_rewind_truncation() {
-        use std::sync::Arc;
-        use winit::event::ElementState;
-        use winit::keyboard::KeyCode;
-
-        let root = std::path::PathBuf::from("../../out/rbr_game");
-        if !root.is_dir() {
-            return;
-        }
-        let tmp_saves = std::env::temp_dir().join(format!(
-            "rbr_p6_telem_pingpong_e2e_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_saves);
-        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
-
-        let mut cli = test_cli_args(root.clone());
-        cli.saves_dir = tmp_saves.clone();
-        cli.stage = Some("Maps/track-41_O".to_string());
-        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
-        cli.drive = true;
-        cli.no_countdown = true;
-        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
-        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig, None);
-
-        // Capture the 2 pre-allocated ping-pong Arc slot identities BEFORE stepping.
-        let slot0_ptr = Arc::as_ptr(&app.rig.as_ref().unwrap().telemetry_hud_slots[0]);
-        let slot1_ptr = Arc::as_ptr(&app.rig.as_ref().unwrap().telemetry_hud_slots[1]);
-        assert_ne!(slot0_ptr, slot1_ptr);
-
-        // Toggle telemetry graph ON via [G], hold throttle, and step 15 frames @ 0.04 s (0.6 s).
-        assert!(!app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false));
-        assert!(app.menu.hud_config.show_telemetry_graph);
-        app.keys_down.insert(KeyCode::ArrowUp);
-        let mut saw_slot0 = false;
-        let mut saw_slot1 = false;
-        for _ in 0..15 {
-            app.update_frame(0.04);
-            let hud = super::build_hud_state_localized(
-                app.rig.as_ref().unwrap(),
-                None,
-                None,
-                None,
-                app.input_mgr.bindings(),
-                Some(&app.menu),
-            );
-            let tg = hud.telemetry_graph.as_ref().expect("telemetry_graph active");
-            let ptr = Arc::as_ptr(tg);
-            assert!(
-                ptr == slot0_ptr || ptr == slot1_ptr,
-                "ping-pong TelemetryGraphOverlay must reuse pre-allocated Arc slots without reallocation"
-            );
-            saw_slot0 |= ptr == slot0_ptr;
-            saw_slot1 |= ptr == slot1_ptr;
-        }
-        assert!(
-            saw_slot0 && saw_slot1,
-            "expected ping-pong swap to alternate across both pre-allocated slots"
-        );
-        let rig_ref = app.rig.as_ref().unwrap();
-        assert!(
-            rig_ref.telemetry_history.len() >= 12,
-            "expected >= 12 samples at 30 Hz over 0.6 s, got {}",
-            rig_ref.telemetry_history.len()
-        );
-        let latest = rig_ref.telemetry_history.latest().expect("latest sample");
-        assert!(latest.throttle > 0.5 && latest.speed_kmh.is_finite());
-
-        // Advance to > 5.0 s so Quick Rewind (`[Z]` -4.0 s) rewinds into mid-history.
-        for _ in 0..120 {
-            app.update_frame(0.04);
-        }
-        let pre_rewind_t = app.rig.as_ref().unwrap().session.race_time_s;
-        assert!(pre_rewind_t >= 5.0, "expected >= 5.0 s before rewind, got {pre_rewind_t}");
-        let pre_rewind_len = app.rig.as_ref().unwrap().telemetry_history.len();
-        assert!(pre_rewind_len >= 100);
-
-        assert!(!app.handle_key_input_headless(KeyCode::KeyZ, ElementState::Pressed, false));
-        let post_rewind_t = app.rig.as_ref().unwrap().session.race_time_s;
-        assert!(post_rewind_t < pre_rewind_t - 2.0);
-        let hist = &app.rig.as_ref().unwrap().telemetry_history;
-        assert!(
-            !hist.is_empty() && hist.len() < pre_rewind_len,
-            "Quick Rewind must truncate future samples while preserving pre-rewind lead-in (len={}, pre={pre_rewind_len})",
-            hist.len()
-        );
-        assert!(
-            hist.latest().unwrap().stage_time_s <= post_rewind_t + 1e-3,
-            "truncated telemetry must not retain samples beyond rewound stage time"
-        );
-
-        // Checkpoint Recall (`]` after `[`) clears telemetry history cleanly.
-        assert!(!app.handle_key_input_headless(KeyCode::BracketLeft, ElementState::Pressed, false));
-        for _ in 0..10 {
-            app.update_frame(0.04);
-        }
-        assert!(!app.rig.as_ref().unwrap().telemetry_history.is_empty());
-        assert!(!app.handle_key_input_headless(KeyCode::BracketRight, ElementState::Pressed, false));
-        assert!(app.rig.as_ref().unwrap().telemetry_history.is_empty());
-        assert_eq!(
-            super::build_hud_state_localized(
-                app.rig.as_ref().unwrap(),
-                None,
-                None,
-                None,
-                app.input_mgr.bindings(),
-                Some(&app.menu),
-            )
-            .telemetry_graph
-            .unwrap()
-            .sample_count,
-            0
-        );
-
-        // Instant Sector Jump (`8`) and Full Restart (`R`) clear telemetry history cleanly.
-        for _ in 0..10 {
-            app.update_frame(0.04);
-        }
-        assert!(!app.rig.as_ref().unwrap().telemetry_history.is_empty());
-        assert!(!app.handle_key_input_headless(KeyCode::Digit8, ElementState::Pressed, false));
-        assert!(app.rig.as_ref().unwrap().telemetry_history.is_empty());
-
-        for _ in 0..10 {
-            app.update_frame(0.04);
-        }
-        assert!(!app.rig.as_ref().unwrap().telemetry_history.is_empty());
-        app.trigger_full_restart();
-        assert!(app.rig.as_ref().unwrap().telemetry_history.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
@@ -32220,10 +31072,6 @@ mod tests {
             keys_down: std::collections::HashSet::new(),
             mouse_dragging: false,
             last_cursor: None,
-            turntable_dragging: false,
-            turntable_last_cursor: None,
-            turntable_orbit: super::TurntableOrbitState::default(),
-            turntable_loader: super::CarTurntableLoader::default(),
             backdrop_loader: super::BackdropSceneLoader::default(),
             backdrop_runtime: None,
             mouse_pos: (0.0, 0.0),
@@ -32480,9 +31328,9 @@ mod tests {
         let mut menu = super::LauncherMenu::empty_unconfigured(tmp_dir.clone());
         assert_eq!(menu.locale_code, LocaleCode::Cze);
         assert_eq!(menu.controls_sub_page, ControlsSubPage::GeneralAndKeys);
-        assert_eq!(CONTROL_ROW_GAME_ROOT, 25);
-        assert_eq!(CONTROL_KEYBIND_ROW_START, 26);
-        assert_eq!(CONTROLS_ROW_COUNT, 40);
+        assert_eq!(CONTROL_ROW_GAME_ROOT, 22);
+        assert_eq!(CONTROL_KEYBIND_ROW_START, 23);
+        assert_eq!(CONTROLS_ROW_COUNT, 37);
         assert!(!menu.sim_rig_config.hshifter.enabled);
         assert!(!menu.telemetry_config.udp_enabled);
         assert!(!menu.telemetry_config.any_disk_recording());
@@ -33206,21 +32054,13 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "V-6: KeyL must allow manual focus up to DIRECTOR_FOCUS_MAX_M=500 m (got {f_after})"
         );
 
-        // V-16: Entering Director from Cockpit must suppress virtual_mirror_active in HUD and
-        // show `[DIRECTOR]` in the replay window title (not stale `[COCKPIT]`).
+        // V-16: Entering Director from Cockpit must show `[DIRECTOR]` in the replay window title
+        // (not stale `[COCKPIT]`).
         {
             let rrig = app.replay_rig.as_mut().unwrap();
             rrig.cam_mode = DriveCameraMode::Cockpit;
             rrig.director_active = true;
-            rrig.virtual_mirror_enabled = true;
             let pose = rrig.player.sample_at(0.5).unwrap();
-            let hud = super::build_replay_hud_state_localized(rrig, &pose, None);
-            assert!(
-                !hud.virtual_mirror_active,
-                "V-16: Replay Director must disable virtual_mirror_active even when prior cam was Cockpit"
-            );
-            let empty_hud = super::build_empty_replay_hud_state(rrig);
-            assert!(!empty_hud.virtual_mirror_active);
             let title = super::format_replay_window_title(rrig, Some(&pose));
             assert!(
                 title.ends_with("[DIRECTOR]"),
@@ -34078,7 +32918,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
     }
 
     #[test]
-    fn audit_c_r2_spectator_deferred_reset_and_cinematic_virtual_mirror_suppression() {
+    fn audit_c_r2_spectator_deferred_reset() {
         let root = std::path::PathBuf::from("../../out/rbr_game");
         if !root.exists() {
             return;
@@ -34098,43 +32938,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig, None);
         app.update_frame(0.05);
 
-        // 1. R2-L2: `build_hud_state_localized` must clear `virtual_mirror_active` during Mode-13
-        //    Car-Flip and Mode-8 Rescue Helicopter exterior cinematic cameras (matching renderer).
-        {
-            let r = app.rig.as_mut().unwrap();
-            r.cam_mode = super::DriveCameraMode::Bonnet;
-            r.virtual_mirror_enabled = true;
-            let bindings = super::ControlBindings::default();
-            let hud_normal =
-                super::build_hud_state_localized(r, None, None, None, &bindings, Some(&app.menu));
-            assert!(
-                hud_normal.virtual_mirror_active,
-                "Bonnet cam with virtual mirror enabled should normally activate virtual_mirror_active"
-            );
-
-            r.session.outside_assistance_flip_active = true;
-            r.session.outside_assistance_flip_mode = Some(1);
-            let hud_flip =
-                super::build_hud_state_localized(r, None, None, None, &bindings, Some(&app.menu));
-            assert!(
-                !hud_flip.virtual_mirror_active,
-                "R2-L2: Mode-13 Car-Flip exterior camera must suppress hud.virtual_mirror_active"
-            );
-            r.session.outside_assistance_flip_active = false;
-            r.session.outside_assistance_flip_mode = None;
-
-            r.session.arm_rescue_helicopter_retire();
-            let hud_heli =
-                super::build_hud_state_localized(r, None, None, None, &bindings, Some(&app.menu));
-            assert!(
-                !hud_heli.virtual_mirror_active,
-                "R2-L2: Mode-8 Rescue Helicopter camera must suppress hud.virtual_mirror_active"
-            );
-            r.session.reset();
-            r.session.phase = rbr_gameplay::StagePhase::Running;
-        }
-
-        // 2. R2-M3: `SpectatorIncidentOutcome::ResetToRoad` must NOT teleport the car at t = 0.0 s
+        // R2-M3: `SpectatorIncidentOutcome::ResetToRoad` must NOT teleport the car at t = 0.0 s
         //    before black fade; it must defer the physics reset until `age >= 0.5 s` behind black
         //    fade and never double-reset.
         let (road_pos, road_fwd) = app
@@ -34402,7 +33206,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         use winit::keyboard::KeyCode;
 
         // D1-6: Canonical `resolve_camera_view_state` enforces `showExterior` & custom cameras
-        // across Mirror RTT, Virtual Mirror, 2D Windscreen, and 3D Audio interior mix.
+        // across 2D Windscreen and 3D Audio interior mix.
         let cam_heli = CarCameraDef {
             fov_rad: 1.31,
             near: 0.5,
@@ -34417,15 +33221,13 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             None,
             Some(&cam_heli),
             false,
-            true,
             vis_def,
         );
         assert!(!vs_heli.interior_shell && !vs_heli.hide_driver);
-        assert!(!vs_heli.mirror_virtual && !vs_heli.mirror_rtt);
         assert!(!vs_heli.show_windscreen && !vs_heli.audio_interior);
 
-        // Dashcam `[Cam_bonnet2]` with `showExterior = 0` (`i20_WRC_21`): enables physical mirror RTT
-        // and 2D windscreen even when virtual mirror is off, and hides windscreen when `Hide` is set.
+        // Dashcam `[Cam_bonnet2]` with `showExterior = 0` (`i20_WRC_21`): enables 2D windscreen,
+        // and hides windscreen when `Hide` is set.
         let dash_def = CarCameraDef {
             fov_rad: 1.40,
             near: 0.11,
@@ -34443,10 +33245,9 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             Some(&ini),
             None,
             false,
-            false,
             vis_def,
         );
-        assert!(vs_dash.interior_shell && vs_dash.mirror_rtt && !vs_dash.mirror_virtual);
+        assert!(vs_dash.interior_shell);
         assert!(vs_dash.show_windscreen && vs_dash.audio_interior);
         let mut vis_hide_ws = vis_def;
         vis_hide_ws.windscreen = CockpitPartVisibility::Hide;
@@ -34454,7 +33255,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             super::DriveCameraMode::Bonnet,
             Some(&ini),
             None,
-            false,
             false,
             vis_hide_ws,
         );
@@ -34944,7 +33744,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             theater_hovered: None,
             timeline: super::ReplayTimelineSummary::default(),
             last_tv_frame: None,
-            virtual_mirror_enabled: true,
             digidash_layout: rig.digidash_layout.clone(),
             minidash_layout: rig.minidash_layout.clone(),
             audio_muted: true,
@@ -35724,10 +34523,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert_eq!(cli.vr_world_scale, Some(1100));
         assert_eq!(cli.vr_horizon_lock, Some(3));
 
-        // 2. Menu Page 6 (`ControlsSubPage::DisplayPlugins`) preserves Page 0 == 40 rows &
+        // 2. Menu Page 6 (`ControlsSubPage::DisplayPlugins`) preserves Page 0 == 37 rows &
         //    MenuTab::ALL.len() == 6, defaults all 3 plugins Off, and persists cleanly to controls.ini.
         assert_eq!(super::MenuTab::ALL.len(), 6);
-        assert_eq!(crate::menu::CONTROLS_ROW_COUNT, 40);
+        assert_eq!(crate::menu::CONTROLS_ROW_COUNT, 37);
         let tmp_saves = std::env::temp_dir().join(format!(
             "rbr_display_plugins_menu_test_{}",
             std::process::id()

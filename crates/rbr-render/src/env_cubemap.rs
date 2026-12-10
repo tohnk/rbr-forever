@@ -171,7 +171,7 @@ impl EnvCubemapRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_bgl: &wgpu::BindGroupLayout,
-        shadow_array_view: &wgpu::TextureView,
+        shadow_map_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
         color_format: wgpu::TextureFormat,
         frame_uniform_size: u64,
@@ -309,7 +309,7 @@ impl EnvCubemapRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_array_view),
+                        resource: wgpu::BindingResource::TextureView(shadow_map_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
