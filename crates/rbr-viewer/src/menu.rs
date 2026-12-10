@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use rbr_audio::AudioMixerGains;
 use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKind};
+use rbr_formats::credits::{CreditsDocument, CreditsLineStyle, RETAIL_CREDITS_PAGE_DURATION_S};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
 use rbr_formats::gauger::{GaugerConfig, GaugerPresetEntry, discover_gauger_presets};
 use rbr_formats::ini::{
@@ -33,6 +34,9 @@ use rbr_formats::ini::{
 use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
 use rbr_formats::locale::{LocaleCode, LocaleStringTable};
 use rbr_formats::lsp::LspDocument;
+use rbr_formats::menumap::{
+    MENUMAP_MARKER_FINISH, MENUMAP_MARKER_SPLIT, MENUMAP_MARKER_START, MenuMapBank,
+};
 use rbr_formats::openrbrvr::{
     DxvkConfOverrides, OpenRbrVrConfig, VR_HORIZON_LOCK_PITCH, VR_HORIZON_LOCK_ROLL,
     VR_HORIZON_LOCK_YAW,
@@ -56,6 +60,7 @@ use rbr_formats::sim_rig::{
     ButtonBinding, CombinedHalf, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyToKeyBinding,
     JoyTriggerType, MAX_AXIS_DEADZONE, MIN_AXIS_SPAN, SimRigAxisKind, SimRigConfig,
 };
+use rbr_formats::splash::track_id_from_stage_spec;
 use rbr_formats::trk::TrkFile;
 use rbr_formats::vfs::{
     CarPhysicsIdentity, ContentFingerprint, RbrVfs, list_rbz_entries, read_rbz_entry,
@@ -75,7 +80,8 @@ use rbr_physics::{
 use rbr_render::{
     CockpitPartVisibility, CockpitVisibilityOverrides, HUD_SCALE_MAX, HUD_SCALE_MIN,
     HudBannerDisplay, HudBannerKind, HudCustomization, MenuCarItem, MenuDetailLine, MenuFocusPane,
-    MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
+    MenuHit, MenuMap3DPreview, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem,
+    MenuTab, MenuTone,
     PaceNoteEditorLabels, PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview,
     StageWear, UiLocaleLabels, menu_hit_test,
 };
@@ -551,16 +557,19 @@ pub enum ControlsSubPage {
     CameraFfbFilters,
     /// Companion RSF Display Plugins (`openRBRTriples`, `GaugerPlugin`, `openRBRVR`).
     DisplayPlugins,
+    /// Retail `CCreditsDaemon` (`Misc/credz_E.txt`, `rbr_sse_non4gb:0x0055a8a0..0x0055ac00`).
+    Credits,
 }
 
 impl ControlsSubPage {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::GeneralAndKeys,
         Self::SimRigAndAxes,
         Self::Telemetry,
         Self::AudioAndHud,
         Self::CameraFfbFilters,
         Self::DisplayPlugins,
+        Self::Credits,
     ];
 
     #[must_use]
@@ -572,6 +581,7 @@ impl ControlsSubPage {
             Self::AudioAndHud => 3,
             Self::CameraFfbFilters => 4,
             Self::DisplayPlugins => 5,
+            Self::Credits => 6,
         }
     }
 
@@ -583,6 +593,7 @@ impl ControlsSubPage {
             3 => Self::AudioAndHud,
             4 => Self::CameraFfbFilters,
             5 => Self::DisplayPlugins,
+            6 => Self::Credits,
             _ => Self::GeneralAndKeys,
         }
     }
@@ -1062,6 +1073,18 @@ pub struct LauncherMenu {
     pub pending_ffb_test: bool,
     /// Live status string rendered on `FF_TEST` row while the 3-stage test is running.
     pub ffb_test_stage_label: Option<String>,
+    /// Retail `Misc/credz_E.txt` document (`rbr_sse_non4gb:0x0055ac00`).
+    pub credits_doc: Option<CreditsDocument>,
+    /// Current active page index into `credits_doc` (`CCreditsDaemon::page_idx`).
+    pub credits_page: usize,
+    /// Seconds elapsed on current Credits page (auto-advances at `4.0 s`, `0x0055ab9b`).
+    pub credits_timer_s: f32,
+    /// User toggle to pause/resume automatic `4.0 s` Credits paging.
+    pub credits_paused: bool,
+    /// Retail `Misc/maps.rmb` (`CPC_MenuMap3D`) bank for stock 3D stage previews (`0x004c0080`).
+    menumap_bank: Option<MenuMapBank>,
+    /// Smooth rotation yaw angle (radians) for the 3D `CPC_MenuMap3D` preview.
+    pub map3d_yaw_rad: f32,
 
     // [6] Replays & Ghosts Browser
     pub replay_items: Vec<ReplayBrowserItem>,
@@ -1445,6 +1468,12 @@ impl LauncherMenu {
             pending_audio_preview: None,
             pending_ffb_test: false,
             ffb_test_stage_label: None,
+            credits_doc: CreditsDocument::load_from_game_root(game_root),
+            credits_page: 0,
+            credits_timer_s: 0.0,
+            credits_paused: false,
+            menumap_bank: MenuMapBank::load_from_game_root(game_root).ok(),
+            map3d_yaw_rad: 0.45,
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
@@ -1608,6 +1637,12 @@ impl LauncherMenu {
             pending_audio_preview: None,
             pending_ffb_test: false,
             ffb_test_stage_label: None,
+            credits_doc: None,
+            credits_page: 0,
+            credits_timer_s: 0.0,
+            credits_paused: false,
+            menumap_bank: None,
+            map3d_yaw_rad: 0.45,
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
@@ -5886,6 +5921,58 @@ impl LauncherMenu {
             ControlsSubPage::DisplayPlugins => {
                 self.handle_controls_display_plugins_key(code, can_resume)
             }
+            ControlsSubPage::Credits => self.handle_controls_credits_key(code),
+        }
+    }
+
+    fn handle_controls_credits_key(&mut self, code: KeyCode) -> MenuCommand {
+        let count = self.credits_doc.as_ref().map_or(0, CreditsDocument::page_count);
+        if count == 0 {
+            return MenuCommand::None;
+        }
+        match code {
+            KeyCode::ArrowDown | KeyCode::KeyS | KeyCode::ArrowRight | KeyCode::KeyD
+            | KeyCode::Enter | KeyCode::Space | KeyCode::PageDown => {
+                self.credits_page = (self.credits_page + 1) % count;
+                self.credits_timer_s = 0.0;
+            }
+            KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::ArrowLeft | KeyCode::KeyA
+            | KeyCode::PageUp => {
+                self.credits_page = (self.credits_page + count - 1) % count;
+                self.credits_timer_s = 0.0;
+            }
+            KeyCode::KeyP => {
+                self.credits_paused = !self.credits_paused;
+            }
+            KeyCode::KeyR | KeyCode::Home => {
+                self.credits_page = 0;
+                self.credits_timer_s = 0.0;
+            }
+            _ => {}
+        }
+        MenuCommand::None
+    }
+
+    /// Advances live menu animations: smooth rotating 3D `CPC_MenuMap3D` yaw and retail
+    /// `CCreditsDaemon` `4.0 s` auto-paging (`rbr_sse_non4gb:0x0055ab90`) when Credits is open.
+    pub fn tick_menu_animations(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let dt = dt_s.min(0.25);
+        self.map3d_yaw_rad = (self.map3d_yaw_rad + dt * 0.45).rem_euclid(std::f32::consts::TAU);
+        if self.open
+            && self.active_tab == MenuTab::Controls
+            && self.controls_sub_page == ControlsSubPage::Credits
+            && !self.credits_paused
+            && let Some(doc) = &self.credits_doc
+            && doc.page_count() > 0
+        {
+            self.credits_timer_s += dt;
+            if self.credits_timer_s > RETAIL_CREDITS_PAGE_DURATION_S {
+                self.credits_page = (self.credits_page + 1) % doc.page_count();
+                self.credits_timer_s = 0.0;
+            }
         }
     }
 
@@ -7455,7 +7542,15 @@ impl LauncherMenu {
         );
         self.stage_preview_cache.borrow_mut().get_or_load(
             &cache_key,
-            || build_stage_minimap_preview_for_stage(&self.game_root, &spec, &title, &surface),
+            || {
+                build_stage_minimap_preview_for_stage_with_bank(
+                    &self.game_root,
+                    &spec,
+                    &title,
+                    &surface,
+                    self.menumap_bank.as_ref(),
+                )
+            },
         )
     }
 
@@ -7563,6 +7658,21 @@ impl LauncherMenu {
                     let prev = self.selected_display_plugins_row;
                     self.selected_display_plugins_row = clamp_step(prev, 22);
                     self.selected_display_plugins_row != prev
+                }
+                ControlsSubPage::Credits => {
+                    let count = self.credits_doc.as_ref().map_or(0, CreditsDocument::page_count);
+                    if count == 0 {
+                        false
+                    } else {
+                        let prev = self.credits_page;
+                        self.credits_page = clamp_step(prev, count);
+                        if self.credits_page != prev {
+                            self.credits_timer_s = 0.0;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             },
             MenuTab::Replays => {
@@ -7853,6 +7963,15 @@ impl LauncherMenu {
                             } else {
                                 MenuCommand::None
                             }
+                        }
+                        ControlsSubPage::Credits => {
+                            let count =
+                                self.credits_doc.as_ref().map_or(0, CreditsDocument::page_count);
+                            if count > 0 {
+                                self.credits_page = idx.min(count - 1);
+                                self.credits_timer_s = 0.0;
+                            }
+                            MenuCommand::None
                         }
                     },
                     MenuTab::Replays => {
@@ -10653,6 +10772,7 @@ impl LauncherMenu {
             "4: AUDIO/HUD".to_string(),
             "5: CAM/FFB".to_string(),
             "6: DISPLAY".to_string(),
+            format!("7: {}", self.tr_ui("CREDITS", "CREDITS")),
         ]
     }
 
@@ -10664,6 +10784,7 @@ impl LauncherMenu {
             ControlsSubPage::AudioAndHud => self.build_controls_audio_hud_panel(),
             ControlsSubPage::CameraFfbFilters => self.build_controls_camera_ffb_panel(),
             ControlsSubPage::DisplayPlugins => self.build_controls_display_plugins_panel(),
+            ControlsSubPage::Credits => self.build_controls_credits_panel(),
         }
     }
 
@@ -12210,6 +12331,162 @@ impl LauncherMenu {
         }
     }
 
+    fn build_controls_credits_panel(&self) -> MenuPanelView {
+        let title_str = self.tr_ui("CREDITS", "CREDITS");
+        let Some(doc) = &self.credits_doc else {
+            return MenuPanelView {
+                header_right: "MISC/CREDZ_E.TXT NOT FOUND".to_string(),
+                left_title: format!("{title_str} (UNAVAILABLE)"),
+                sub_tabs: self.build_controls_sub_tabs(),
+                active_sub_tab: ControlsSubPage::Credits.index(),
+                left_rows: vec![MenuPanelRow {
+                    label: "NO CREDITS FILE FOUND".to_string(),
+                    value_text: "misc.rbz".to_string(),
+                    badge: Some("MISSING".to_string()),
+                    badge_tone: MenuTone::Muted,
+                    bar_01: None,
+                    checked: None,
+                }],
+                selected_row: 0,
+                right_title: title_str,
+                right_lines: vec![MenuDetailLine {
+                    left: "Place retail misc.rbz (Misc/credz_E.txt) in game root.".to_string(),
+                    right: String::new(),
+                    tone: MenuTone::Muted,
+                }],
+                right_gauge: None,
+                footer_summary: "CREDITS UNAVAILABLE".to_string(),
+                footer_actions: "[Q/E] SUB-PAGE".to_string(),
+            };
+        };
+
+        let page_count = doc.page_count().max(1);
+        let cur_page = self.credits_page % page_count;
+        let locale_ref = self.locale.as_ref();
+
+        let left_rows: Vec<MenuPanelRow> = (0..page_count)
+            .map(|pi| {
+                let resolved = doc.resolve_page(pi, locale_ref);
+                let preview = resolved
+                    .iter()
+                    .find(|(st, t)| *st == CreditsLineStyle::Heading && !t.is_empty())
+                    .or_else(|| resolved.iter().find(|(_, t)| !t.is_empty()))
+                    .map_or_else(|| format!("PAGE {}", pi + 1), |(_, t)| t.clone());
+                MenuPanelRow {
+                    label: format!("PAGE {:02}", pi + 1),
+                    value_text: preview.chars().take(28).collect(),
+                    badge: if pi == cur_page {
+                        Some(if self.credits_paused { "PAUSED" } else { "LIVE" }.to_string())
+                    } else {
+                        None
+                    },
+                    badge_tone: if self.credits_paused {
+                        MenuTone::Warning
+                    } else {
+                        MenuTone::Accent
+                    },
+                    bar_01: None,
+                    checked: None,
+                }
+            })
+            .collect();
+
+        let resolved = doc.resolve_page(cur_page, locale_ref);
+        let mut right_lines: Vec<MenuDetailLine> = Vec::with_capacity(resolved.len());
+        for (style, text) in resolved {
+            match style {
+                CreditsLineStyle::Spacer => {
+                    right_lines.push(MenuDetailLine {
+                        left: String::new(),
+                        right: String::new(),
+                        tone: MenuTone::Normal,
+                    });
+                }
+                CreditsLineStyle::Heading => {
+                    right_lines.push(MenuDetailLine {
+                        left: text,
+                        right: String::new(),
+                        tone: MenuTone::Accent,
+                    });
+                }
+                CreditsLineStyle::Body => {
+                    if text.len() <= 56 {
+                        right_lines.push(MenuDetailLine {
+                            left: text,
+                            right: String::new(),
+                            tone: MenuTone::Normal,
+                        });
+                    } else {
+                        let mut cur = String::new();
+                        for word in text.split_whitespace() {
+                            if !cur.is_empty() && cur.len() + 1 + word.len() > 56 {
+                                right_lines.push(MenuDetailLine {
+                                    left: std::mem::take(&mut cur),
+                                    right: String::new(),
+                                    tone: MenuTone::Normal,
+                                });
+                            }
+                            if !cur.is_empty() {
+                                cur.push(' ');
+                            }
+                            cur.push_str(word);
+                        }
+                        if !cur.is_empty() {
+                            right_lines.push(MenuDetailLine {
+                                left: cur,
+                                right: String::new(),
+                                tone: MenuTone::Normal,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let timer_frac = (self.credits_timer_s / RETAIL_CREDITS_PAGE_DURATION_S).clamp(0.0, 1.0);
+        MenuPanelView {
+            header_right: format!(
+                "PAGE {:02} / {:02} // {}",
+                cur_page + 1,
+                page_count,
+                if self.credits_paused { "PAUSED" } else { "AUTO 4.0S" }
+            ),
+            left_title: format!("{title_str} (MISC/CREDZ_E.TXT)"),
+            sub_tabs: self.build_controls_sub_tabs(),
+            active_sub_tab: ControlsSubPage::Credits.index(),
+            left_rows,
+            selected_row: cur_page,
+            right_title: format!("{title_str} — PAGE {:02} / {:02}", cur_page + 1, page_count),
+            right_lines,
+            right_gauge: Some((
+                if self.credits_paused {
+                    "AUTO-ADVANCE PAUSED".to_string()
+                } else {
+                    format!(
+                        "NEXT PAGE ({:.1}S / {:.1}S)",
+                        self.credits_timer_s.min(RETAIL_CREDITS_PAGE_DURATION_S),
+                        RETAIL_CREDITS_PAGE_DURATION_S
+                    )
+                },
+                timer_frac,
+                if self.credits_paused {
+                    MenuTone::Muted
+                } else {
+                    MenuTone::Accent
+                },
+            )),
+            footer_summary: format!(
+                "RICHARD BURNS RALLY — PAGE {:02}/{:02} | LANGUAGE: {}",
+                cur_page + 1,
+                page_count,
+                self.locale_code.native_label()
+            ),
+            footer_actions:
+                "[Q/E] SUB-PAGE  [UP/DN/ENTER/SPACE] PAGE  [P] PAUSE/RESUME  [R] RESTART"
+                    .to_string(),
+        }
+    }
+
     fn build_replays_panel(&self) -> MenuPanelView {
         let left_rows: Vec<MenuPanelRow> = self
             .replay_items
@@ -13529,16 +13806,78 @@ impl StagePreviewCache {
     }
 }
 
+fn build_menumap3d_preview(bank: &MenuMapBank, stage_spec: &str) -> Option<MenuMap3DPreview> {
+    let tid = track_id_from_stage_spec(stage_spec)?;
+    let (entry, is_reversed) = bank.lookup_stage(tid)?;
+    if entry.vertices.len() < 4 {
+        return None;
+    }
+    // `CPC_MenuMap3D::Load` (`rbr_sse_non4gb:0x00596ee0`) swaps `(x, y, z) -> (x, z_elev, y)`.
+    let swap_yz = |p: [f32; 3]| [p[0], p[2], p[1]];
+    let ribbon_verts: Vec<[f32; 3]> = entry.vertices.iter().map(|v| swap_yz(v.pos)).collect();
+    let ribbon_v: Vec<f32> = entry.vertices.iter().map(|v| v.uv[1]).collect();
+    let start_raw = entry
+        .markers
+        .iter()
+        .find(|m| m.marker_type == MENUMAP_MARKER_START)
+        .map(|m| swap_yz(m.pos));
+    let finish_raw = entry
+        .markers
+        .iter()
+        .find(|m| m.marker_type == MENUMAP_MARKER_FINISH)
+        .map(|m| swap_yz(m.pos));
+    // `rbr_sse_non4gb:0x005834c0`: swap Start and Finish markers on reversed stock stages.
+    let (start_pos, finish_pos) = if is_reversed {
+        (finish_raw, start_raw)
+    } else {
+        (start_raw, finish_raw)
+    };
+    let split_positions: Vec<[f32; 3]> = entry
+        .markers
+        .iter()
+        .filter(|m| m.marker_type == MENUMAP_MARKER_SPLIT)
+        .map(|m| swap_yz(m.pos))
+        .collect();
+    Some(MenuMap3DPreview {
+        ribbon_verts,
+        ribbon_v,
+        start_pos,
+        finish_pos,
+        split_positions,
+        is_reversed,
+    })
+}
+
 /// Streams a stage's driveline & timing markers from disk (`<= 46 KB` for classic `.lbs`,
-/// `driveline.ini` + `pacenotes.ini` only for BTB) and builds a GPU-ready [`StageMinimapPreview`].
+/// `driveline.ini` + `pacenotes.ini` only for BTB) and builds a GPU-ready [`StageMinimapPreview`],
+/// attaching the retail rotating 3D `CPC_MenuMap3D` ribbon from `Misc/maps.rmb` for stock stages.
+#[cfg(test)]
 pub(crate) fn build_stage_minimap_preview_for_stage(
     game_root: &Path,
     stage_spec: &str,
     title: &str,
     surface: &str,
 ) -> Option<StageMinimapPreview> {
+    let bank = MenuMapBank::load_from_game_root(game_root).ok();
+    build_stage_minimap_preview_for_stage_with_bank(
+        game_root,
+        stage_spec,
+        title,
+        surface,
+        bank.as_ref(),
+    )
+}
+
+fn build_stage_minimap_preview_for_stage_with_bank(
+    game_root: &Path,
+    stage_spec: &str,
+    title: &str,
+    surface: &str,
+    menumap_bank: Option<&MenuMapBank>,
+) -> Option<StageMinimapPreview> {
     let stage_base = resolve_stage_base(game_root, stage_spec);
-    let (points, markers) = if rbr_formats::btb::is_btb_stage_dir(&stage_base) {
+    let is_btb = rbr_formats::btb::is_btb_stage_dir(&stage_base);
+    let (points, markers) = if is_btb {
         rbr_formats::btb::load_btb_driveline_and_markers(&stage_base)
     } else {
         let mut pts = LbsFile::read_driveline_from_file(&stage_base.with_extension("lbs"))
@@ -13565,7 +13904,13 @@ pub(crate) fn build_stage_minimap_preview_for_stage(
             .and_then(|dls| dls.stage_markers());
         (pts, markers)
     };
-    build_stage_minimap_preview_from_points(&points, markers, title, surface)
+    let mut preview = build_stage_minimap_preview_from_points(&points, markers, title, surface)?;
+    if !is_btb
+        && let Some(bank) = menumap_bank
+    {
+        preview.map_3d = build_menumap3d_preview(bank, stage_spec);
+    }
+    Some(preview)
 }
 
 /// Builds a normalized, RDP-downsampled [`StageMinimapPreview`] from raw physics RH Z-up
@@ -13776,6 +14121,7 @@ pub(crate) fn build_stage_minimap_preview_from_points(
         max_elev_m,
         total_climb_m,
         total_descent_m,
+        map_3d: None,
     })
 }
 

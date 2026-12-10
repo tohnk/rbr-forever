@@ -3075,6 +3075,23 @@ impl Renderer {
         self.loading_state = loading;
     }
 
+    /// Uploads or clears the retail `Textures/splash.dat` loading screen backdrop texture
+    /// (`rbr_sse_non4gb:0x00465a00` / `0x0059acf0`) using `0` additional GPU pipelines.
+    pub fn set_loading_splash(&mut self, rgba: Option<(&[u8], u32, u32)>) {
+        self.hud_renderer.set_loading_splash(&self.device, &self.queue, rgba);
+    }
+
+    /// Returns whether a `Textures/splash.dat` loading splash texture is currently active.
+    #[must_use]
+    pub const fn has_loading_splash(&self) -> bool {
+        self.hud_renderer.has_loading_splash()
+    }
+
+    /// Sets the live rotation yaw angle (radians) for the retail `CPC_MenuMap3D` stage preview.
+    pub fn set_menu_map3d_yaw(&mut self, yaw_rad: f32) {
+        self.hud_renderer.set_menu_map3d_yaw(yaw_rad);
+    }
+
     /// Sets or clears the full-screen Game-Folder Setup & Asset Validation overlay.
     pub fn set_setup(&mut self, setup: Option<SetupOverlayState>) {
         self.setup_state = setup;

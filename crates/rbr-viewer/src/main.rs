@@ -1205,6 +1205,8 @@ struct ActiveAsyncLoad {
     progress: Arc<Mutex<LoadProgressShared>>,
     cancel: Arc<AtomicBool>,
     stage: AsyncLoadStage,
+    /// Optional decoded retail `Textures/splash.dat` backdrop image (`rbr_sse_non4gb:0x0059acf0`).
+    splash_image: Option<rbr_formats::splash::DecodedSplashImage>,
 }
 
 impl ActiveAsyncLoad {
@@ -12066,6 +12068,7 @@ impl ViewerApp {
         stage_name: String,
         car_name: String,
         condition_label: String,
+        splash_track_id: Option<u32>,
         cancellable: bool,
         from_menu_launch: bool,
         is_drive_launch: bool,
@@ -12090,6 +12093,9 @@ impl ViewerApp {
         self.keys_down.clear();
         self.input_mgr.stop_ffb();
         self.prev_cam_eye = None;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_loading_splash(None);
+        }
 
         let tip_text = pick_loading_tip(&format!("{stage_name}:{car_name}"));
         let progress = Arc::new(Mutex::new(LoadProgressShared {
@@ -12114,6 +12120,11 @@ impl ViewerApp {
             )));
         }
 
+        let splash_image = rbr_formats::splash::load_retail_loading_splash_rgba(
+            &self.cli.game_root,
+            splash_track_id,
+            None,
+        );
         let load = ActiveAsyncLoad {
             mode_label,
             stage_name,
@@ -12128,10 +12139,16 @@ impl ViewerApp {
             progress,
             cancel,
             stage: AsyncLoadStage::Running { rx },
+            splash_image,
         };
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_menu(None);
             renderer.set_hud(None);
+            if let Some(img) = &load.splash_image {
+                renderer.set_loading_splash(Some((&img.rgba, img.width, img.height)));
+            } else {
+                renderer.set_loading_splash(None);
+            }
             renderer.set_loading(Some(load.to_overlay_state()));
         }
         self.active_load = Some(load);
@@ -12155,11 +12172,13 @@ impl ViewerApp {
         let asset_cache = Arc::clone(&self.asset_cache);
         let vfs_cache = self.vfs_cache.clone();
 
+        let splash_tid = rbr_formats::splash::track_id_from_stage_spec(stage_spec);
         self.spawn_async_load(
             "LOADING STAGE".to_string(),
             stage_name,
             car_name,
             condition_label,
+            splash_tid,
             true,
             false,
             true,
@@ -12224,6 +12243,7 @@ impl ViewerApp {
             stage_name,
             "REPLAY PLAYBACK".to_string(),
             cond,
+            None,
             true,
             from_menu_launch,
             false,
@@ -12274,6 +12294,7 @@ impl ViewerApp {
         self.restore_menu_audio_if_idle();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_loading(None);
+            renderer.set_loading_splash(None);
             renderer.set_hud(None);
             renderer.set_menu(Some(self.menu.to_overlay_state()));
         }
@@ -12290,6 +12311,7 @@ impl ViewerApp {
     ) {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_loading(None);
+            renderer.set_loading_splash(None);
         }
         match err {
             AsyncLoadError::Cancelled => {
@@ -12337,6 +12359,9 @@ impl ViewerApp {
         self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
         self.prev_cam_eye = None;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_loading_splash(None);
+        }
 
         match payload {
             AsyncLoadPayload::Drive {
@@ -12795,11 +12820,13 @@ impl ViewerApp {
                     let asset_cache = Arc::clone(&self.asset_cache);
                     let vfs_cache = self.vfs_cache.clone();
 
+                    let splash_tid = rbr_formats::splash::track_id_from_stage_spec(&stage_spec);
                     self.spawn_async_load(
                         mode_label,
                         stage_name,
                         car_name,
                         condition_label,
+                        splash_tid,
                         true,
                         true,
                         true,
@@ -13076,11 +13103,14 @@ impl ViewerApp {
                     let car_name = self.resolve_car_loading_name(&recording.header.car_path);
                     let asset_cache = Arc::clone(&self.asset_cache);
                     let vfs_cache = self.vfs_cache.clone();
+                    let splash_tid =
+                        rbr_formats::splash::track_id_from_stage_spec(&recording.header.stage_spec);
                     self.spawn_async_load(
                         "REPLAY THEATER".to_string(),
                         stage_name,
                         car_name,
                         cond,
+                        splash_tid,
                         true,
                         true,
                         false,
@@ -13212,11 +13242,14 @@ impl ViewerApp {
                         let asset_cache = Arc::clone(&self.asset_cache);
                         let vfs_cache = self.vfs_cache.clone();
                         self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
+                        let splash_tid =
+                            rbr_formats::splash::track_id_from_stage_spec(&stage_spec_hint);
                         self.spawn_async_load(
                             "GHOST RACE".to_string(),
                             stage_name,
                             car_name,
                             condition_label,
+                            splash_tid,
                             true,
                             true,
                             true,
@@ -13347,11 +13380,14 @@ impl ViewerApp {
                         rcli.tv_cam = true;
                         let asset_cache = Arc::clone(&self.asset_cache);
                         let vfs_cache = self.vfs_cache.clone();
+                        let splash_tid =
+                            rbr_formats::splash::track_id_from_stage_spec(&stage_spec_hint);
                         self.spawn_async_load(
                             "REPLAY THEATER".to_string(),
                             stage_name,
                             "RETAIL .RPL REPLAY".to_string(),
                             condition_label,
+                            splash_tid,
                             true,
                             true,
                             false,
@@ -13754,7 +13790,9 @@ impl ViewerApp {
             {
                 return;
             }
+            self.menu.tick_menu_animations(dt);
             if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_menu_map3d_yaw(self.menu.map3d_yaw_rad);
                 renderer.set_hud(None);
                 renderer.set_menu(Some(self.menu.to_overlay_state()));
             }
@@ -17652,6 +17690,9 @@ impl ApplicationHandler for ViewerApp {
             renderer.set_hud(None);
             renderer.set_menu(None);
             renderer.set_setup(None);
+            if let Some(img) = &load.splash_image {
+                renderer.set_loading_splash(Some((&img.rgba, img.width, img.height)));
+            }
             renderer.set_loading(Some(load.to_overlay_state()));
         } else if let Some(setup) = &self.setup_overlay {
             renderer.set_hud(None);
@@ -32702,7 +32743,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         );
         menu.active_tab = super::MenuTab::Controls;
 
-        // 6-tab `[Q]`/`[E]` wraparound while keeping indices 0..=4 identical.
+        // 7-tab `[Q]`/`[E]` wraparound while keeping indices 0..=5 identical.
         assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::GeneralAndKeys);
         let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
         assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::SimRigAndAxes);
@@ -32714,6 +32755,8 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::CameraFfbFilters);
         let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
         assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::DisplayPlugins);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::Credits);
         let _ = menu.handle_key(winit::keyboard::KeyCode::KeyE, false);
         assert_eq!(menu.controls_sub_page, crate::menu::ControlsSubPage::GeneralAndKeys);
 
@@ -33655,6 +33698,104 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             car_sgc, "Cars/IMPREZA03/impreza03.sgc",
             "AX6-2: slot 5 replay car must resolve to exact on-disk folder casing"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tier2a_credits_subpage_auto_advance_locale_and_stock_menumap3d_attachment() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("misc.rbz").is_file() {
+            return;
+        }
+        let tmp = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_tier2a_credits_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut menu = crate::menu::LauncherMenu::new(
+            &root,
+            tmp.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        menu.open = true;
+        menu.active_tab = rbr_render::MenuTab::Controls;
+        menu.controls_sub_page = crate::menu::ControlsSubPage::Credits;
+
+        // 1. Credits loads all 28 pages of Misc/credz_E.txt and resolves localized headings.
+        let doc = menu.credits_doc.as_ref().expect("credz_E.txt loaded");
+        assert_eq!(doc.page_count(), 28);
+        let ov_eng = menu.to_overlay_state();
+        let panel_eng = ov_eng.panel.as_ref().expect("credits panel");
+        assert_eq!(panel_eng.left_rows.len(), 28);
+        assert!(
+            panel_eng.right_lines.iter().any(|l| l.left.contains("www.sci.co.uk")),
+            "page 0 must contain retail publisher website"
+        );
+        let eng_head = panel_eng.right_lines[0].left.clone();
+        menu.set_locale(rbr_formats::locale::LocaleCode::Fre);
+        let ov_fre = menu.to_overlay_state();
+        let fre_head = ov_fre.panel.as_ref().unwrap().right_lines[0].left.clone();
+        assert_ne!(
+            eng_head, fre_head,
+            "switching UI locale must re-localize @C_PUBSCI heading on Credits page"
+        );
+
+        // 2. Retail 4.0 s auto-advance (`0x0055ab90`) + [P] pause + Enter/Left/R navigation.
+        assert_eq!(menu.credits_page, 0);
+        for _ in 0..21 {
+            menu.tick_menu_animations(0.2);
+        }
+        assert_eq!(menu.credits_page, 1, "4.2 s elapsed must advance Credits page 0 -> 1");
+        let yaw_before = menu.map3d_yaw_rad;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyP, false);
+        assert!(menu.credits_paused);
+        for _ in 0..25 {
+            menu.tick_menu_animations(0.2);
+        }
+        assert_eq!(menu.credits_page, 1, "paused Credits must not auto-advance");
+        assert_ne!(menu.map3d_yaw_rad, yaw_before, "3D MenuMap yaw still rotates smoothly");
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert_eq!(menu.credits_page, 2);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyR, false);
+        assert_eq!(menu.credits_page, 0);
+
+        // 3. Stock stage preview attaches 256-vertex 3D MenuMap (swapped for reverse track-46),
+        //    while BTB stage stays on 2D .dls minimap fallback (`map_3d == None`).
+        let p41 = crate::menu::build_stage_minimap_preview_for_stage(
+            &root,
+            "Maps/track-41_O",
+            "HARWOOD FOREST",
+            "GRAVEL",
+        )
+        .expect("track-41 preview");
+        let m41 = p41.map_3d.as_ref().expect("stock track-41 must attach maps.rmb 3D ribbon");
+        assert_eq!(m41.ribbon_verts.len(), 256);
+        assert!(!m41.is_reversed);
+
+        let p46 = crate::menu::build_stage_minimap_preview_for_stage(
+            &root,
+            "Maps/track-46_O",
+            "HARWOOD FOREST II",
+            "GRAVEL",
+        )
+        .expect("track-46 preview");
+        let m46 = p46.map_3d.as_ref().expect("reverse stock track-46 must attach maps.rmb 3D ribbon");
+        assert!(m46.is_reversed);
+        assert_eq!(m46.start_pos, m41.finish_pos, "reversed stage must swap Start/Finish");
+        assert_eq!(m46.finish_pos, m41.start_pos, "reversed stage must swap Start/Finish");
+
+        if root.join("RX_CONTENT/Tracks/Bareyo").is_dir() {
+            let btb = crate::menu::build_stage_minimap_preview_for_stage(
+                &root,
+                "Bareyo",
+                "BAREYO [BTB]",
+                "TARMAC",
+            )
+            .expect("Bareyo BTB preview");
+            assert!(btb.map_3d.is_none(), "BTB stage must use 2D .dls minimap fallback");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -335,7 +335,29 @@ pub struct MenuPanelView {
     pub footer_actions: String,
 }
 
-/// Compact, GPU-ready 2D stage plan-view & elevation profile preview rendered in the Launcher.
+/// Retail `CPC_MenuMap3D` (`Misc/maps.rmb` `MMAP` v2) rotating 3D stage road ribbon & markers
+/// (`rbr_sse_non4gb:0x004c0080`, `0x00583700`, `0x00583cb0`, `0x00596e40`).
+///
+/// Coordinates are already swapped into D3D Y-up `(x, z_elev, y)` space per `0x00596ee0`,
+/// and Start/Finish markers are swapped when `is_reversed == true` per `0x005834c0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuMap3DPreview {
+    /// Triangle-strip road ribbon vertices (`256` = `128` left/right pairs) in D3D Y-up space.
+    pub ribbon_verts: Vec<[f32; 3]>,
+    /// Stage progress `v ∈ [0.0, 1.0]` per ribbon vertex.
+    pub ribbon_v: Vec<f32>,
+    /// Start marker position (swapped with Finish when `is_reversed == true`).
+    pub start_pos: Option<[f32; 3]>,
+    /// Finish marker position (swapped with Start when `is_reversed == true`).
+    pub finish_pos: Option<[f32; 3]>,
+    /// Split checkpoint positions (`marker_type == 23`).
+    pub split_positions: Vec<[f32; 3]>,
+    /// True for reverse stock variants (`14,15,24,25,35,36,45,46,55,56,65,66`).
+    pub is_reversed: bool,
+}
+
+/// Compact, GPU-ready 2D stage plan-view & elevation profile preview rendered in the Launcher
+/// (upgraded to the retail rotating 3D `CPC_MenuMap3D` ribbon when `map_3d` is present for stock stages).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StageMinimapPreview {
     /// Display title for the preview card header (e.g. `"BAREYO [BTB]"` or `"SS1 HARWOOD FOREST"`).
@@ -364,6 +386,8 @@ pub struct StageMinimapPreview {
     pub max_elev_m: f32,
     pub total_climb_m: f32,
     pub total_descent_m: f32,
+    /// Optional retail rotating 3D stage ribbon from `Misc/maps.rmb` (`None` for BTB/RSF stages).
+    pub map_3d: Option<MenuMap3DPreview>,
 }
 
 /// Retail Replay music track overlay banner (`CMusic`, `RBR!0x004b4490` / `0x004b4bf0` / `0x004dc2b0`):
@@ -1674,9 +1698,19 @@ pub fn format_stage_remaining_label(rem_m: f32, metric_units: bool) -> String {
 /// GPU pipeline & dynamically-grown vertex/index buffers for the 2D rally HUD overlay.
 pub(crate) struct HudRenderer {
     pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    font_view: wgpu::TextureView,
     icon_tex: wgpu::Texture,
+    icon_view: wgpu::TextureView,
     countdown_tex: wgpu::Texture,
+    countdown_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    hud_uniform_buf: wgpu::Buffer,
+    splash_tex: wgpu::Texture,
+    splash_dims: (u32, u32),
+    splash_active: bool,
+    menu_map3d_yaw_rad: f32,
     countdown_available: bool,
     countdown_config: RbrCountdownConfig,
     /// `[NGP] gearChangeIndicatorDeltaRPM` from `RichardBurnsRally.ini` (`NGP.dll!0x100f0820`).
@@ -1871,8 +1905,54 @@ impl HudRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
+
+        let splash_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud_loading_splash_tex"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &splash_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0, 0, 0, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let splash_view = splash_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let hud_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hud_uniform_buf"),
@@ -1906,6 +1986,10 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&countdown_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&splash_view),
                 },
             ],
         });
@@ -1984,9 +2068,19 @@ impl HudRenderer {
         );
         Self {
             pipeline,
+            bgl,
             bind_group,
+            font_view,
             icon_tex,
+            icon_view,
             countdown_tex,
+            countdown_view,
+            sampler,
+            hud_uniform_buf,
+            splash_tex,
+            splash_dims: (1, 1),
+            splash_active: false,
+            menu_map3d_yaw_rad: 0.45,
             countdown_available: countdown_atlas.available,
             countdown_config: countdown_atlas.config,
             ngp_shift_delta_rpm,
@@ -2000,6 +2094,103 @@ impl HudRenderer {
             rbrhud_coverage: crate::rbrhud::RbrHudOverlayCoverage::default(),
             attract_overlay: None,
             screenshot_toast: None,
+        }
+    }
+
+    pub(crate) fn set_loading_splash(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: Option<(&[u8], u32, u32)>,
+    ) {
+        let Some((bytes, w, h)) = rgba else {
+            self.splash_active = false;
+            return;
+        };
+        let expected_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if w == 0 || h == 0 || bytes.len() != expected_len {
+            self.splash_active = false;
+            return;
+        }
+        if self.splash_dims != (w, h) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hud_loading_splash_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            let splash_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hud_bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.font_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.icon_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.hud_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&self.countdown_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&splash_view),
+                    },
+                ],
+            });
+            self.splash_tex = tex;
+            self.splash_dims = (w, h);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.splash_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.splash_active = true;
+    }
+
+    pub(crate) const fn has_loading_splash(&self) -> bool {
+        self.splash_active
+    }
+
+    pub(crate) fn set_menu_map3d_yaw(&mut self, yaw_rad: f32) {
+        if yaw_rad.is_finite() {
+            self.menu_map3d_yaw_rad = yaw_rad;
         }
     }
 
@@ -2180,11 +2371,11 @@ impl HudRenderer {
 
         // Overlay draw priority: loading > setup > menu > hud.
         if let Some(loading) = loading {
-            draw_loading_overlay(&mut b, loading, sw, sh, s);
+            draw_loading_overlay(&mut b, loading, self.splash_active, sw, sh, s);
         } else if let Some(setup) = setup {
             draw_setup_overlay(&mut b, setup, sw, sh, s);
         } else if let Some(menu) = menu {
-            draw_launcher_menu_localized(&mut b, menu, ui_locale, sw, sh, s);
+            draw_launcher_menu_localized(&mut b, menu, ui_locale, self.menu_map3d_yaw_rad, sw, sh, s);
         } else if let Some(hud) = hud {
             let clean_video = hud.replay_theater.as_ref().is_some_and(|rt| rt.clean_video);
             if clean_video {
@@ -2586,6 +2777,10 @@ impl<'a> HudBatch<'a> {
 
     pub(crate) fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         self.push_quad([x, y, w, h], [0.0, 0.0], [0.0, 0.0], color, [0.0, SDF_BIAS_REGULAR]);
+    }
+
+    fn splash_quad(&mut self, rect: [f32; 4], uv0: [f32; 2], uv1: [f32; 2], color: [f32; 4]) {
+        self.push_quad(rect, uv0, uv1, color, [5.0, 0.0]);
     }
 
     fn push_poly4(
@@ -4405,13 +4600,14 @@ fn surface_pill_color(label: &str) -> [f32; 4] {
 
 #[cfg(test)]
 fn draw_launcher_menu(b: &mut HudBatch<'_>, menu: &MenuOverlayState, sw: f32, sh: f32, s: f32) {
-    draw_launcher_menu_localized(b, menu, &UiLocaleLabels::default(), sw, sh, s);
+    draw_launcher_menu_localized(b, menu, &UiLocaleLabels::default(), 0.45, sw, sh, s);
 }
 
 fn draw_launcher_menu_localized(
     b: &mut HudBatch<'_>,
     menu: &MenuOverlayState,
     locale: &UiLocaleLabels,
+    map3d_yaw_rad: f32,
     sw: f32,
     sh: f32,
     _s: f32,
@@ -4521,6 +4717,7 @@ fn draw_launcher_menu_localized(
             menu.status_message.as_deref(),
             hovered_panel_row,
             minimap_panel,
+            map3d_yaw_rad,
         );
         return;
     }
@@ -4692,7 +4889,7 @@ fn draw_launcher_menu_localized(
     }
 
     if let (Some(preview), Some(rect)) = (menu.stage_minimap.as_deref(), left_minimap_rect) {
-        draw_stage_minimap_card(b, preview, rect, s);
+        draw_stage_minimap_card(b, preview, rect, s, map3d_yaw_rad);
     }
 
     // Bottom launch summary & keybinding strip
@@ -4923,6 +5120,7 @@ fn draw_generic_menu_panel(
     status_message: Option<&str>,
     hovered_row: Option<usize>,
     stage_minimap: Option<(&StageMinimapPreview, [f32; 4])>,
+    map3d_yaw_rad: f32,
 ) {
     let s = lay.s;
     let left_x = lay.left_x;
@@ -5134,7 +5332,7 @@ fn draw_generic_menu_panel(
     }
 
     if let Some((preview, rect)) = stage_minimap {
-        draw_stage_minimap_card(b, preview, rect, s);
+        draw_stage_minimap_card(b, preview, rect, s, map3d_yaw_rad);
     }
 
     // Bottom footer box
@@ -5216,7 +5414,216 @@ fn draw_menu_column_box(
     );
 }
 
-/// Renders the compact 2D stage plan-view map (left 47%) and elevation profile chart (right 53%)
+/// Projects and renders the retail rotating 3D `CPC_MenuMap3D` (`Misc/maps.rmb` `MMAP` v2)
+/// stage road ribbon and Start/Split/Finish markers inside `map_rect`, strictly clamping every
+/// emitted vertex inside `map_rect` (`0` pixel leakage, `0` extra GPU pipelines).
+///
+/// Provenance: rbr_sse_non4gb:0x00583cb0, rbr_sse_non4gb:0x005834c0, rbr_sse_non4gb:0x00596b50, rbr_sse_non4gb:0x00596e40
+fn draw_menumap3d_ribbon(
+    b: &mut HudBatch<'_>,
+    m3d: &MenuMap3DPreview,
+    map_rect: [f32; 4],
+    pad_m: f32,
+    s: f32,
+    yaw_rad: f32,
+) -> bool {
+    if m3d.ribbon_verts.len() < 4 {
+        return false;
+    }
+    let [map_x, map_y, map_w, map_h] = map_rect;
+    let min_sx = map_x + pad_m;
+    let max_sx = map_x + map_w - pad_m;
+    let min_sy = map_y + pad_m;
+    let max_sy = map_y + map_h - pad_m;
+    let inner_w = (max_sx - min_sx).max(1.0);
+    let inner_h = (max_sy - min_sy).max(1.0);
+    let map_cx = map_x + map_w * 0.5;
+    let map_cy = map_y + map_h * 0.5;
+
+    let yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.45 };
+    let (sy, cy) = yaw.sin_cos();
+    // Retail tilt (`0x00584137` uses `90.0 rad` -> ~26.6 deg above plane; 0.56 rad ~= 32 deg).
+    let (sp, cp) = (0.56f32).sin_cos();
+    let cam_dist = 3.25f32;
+    let fov_scale = 1.0 / (1.117_010_7f32 * 0.5).tan(); // retail 64 deg FOV (`0x00596bae`)
+    let scale_px = inner_w.min(inner_h) * 0.5 * 0.88;
+
+    let project = |p: [f32; 3]| -> Option<([f32; 2], f32)> {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return None;
+        }
+        // Y-up spin around vertical axis, then X tilt towards viewer.
+        let x1 = p[0] * cy + p[2] * sy;
+        let y1 = p[1] * 1.45; // subtle vertical relief readability
+        let z1 = -p[0] * sy + p[2] * cy;
+
+        let y2 = y1 * cp - z1 * sp;
+        let z2 = y1 * sp + z1 * cp + cam_dist;
+        if z2 <= 0.3 {
+            return None;
+        }
+        let inv_z = fov_scale / z2;
+        let sx = (map_cx + x1 * inv_z * scale_px).clamp(min_sx, max_sx);
+        let sy_px = (map_cy - y2 * inv_z * scale_px).clamp(min_sy, max_sy);
+        Some(([sx, sy_px], z2))
+    };
+
+    // Determine elevation range for smooth relief shading.
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+    for v in &m3d.ribbon_verts {
+        if v[1].is_finite() {
+            y_min = y_min.min(v[1]);
+            y_max = y_max.max(v[1]);
+        }
+    }
+    let y_span = (y_max - y_min).max(1e-4);
+
+    let pairs = m3d.ribbon_verts.len() / 2;
+    if pairs < 2 {
+        return false;
+    }
+
+    struct RibbonQuad {
+        depth: f32,
+        pts: [[f32; 2]; 4],
+        shadow_pts: [[f32; 2]; 4],
+        color: [f32; 4],
+    }
+
+    let min_half_w = (1.6 * s).max(1.2);
+    let mut quads: Vec<RibbonQuad> = Vec::with_capacity(pairs - 1);
+    for i in 0..(pairs - 1) {
+        let i0 = i * 2;
+        let i1 = i0 + 1;
+        let i2 = i0 + 2;
+        let i3 = i0 + 3;
+        let (Some((mut a0, z0)), Some((mut a1, z1)), Some((mut b0, z2)), Some((mut b1, z3))) = (
+            project(m3d.ribbon_verts[i0]),
+            project(m3d.ribbon_verts[i1]),
+            project(m3d.ribbon_verts[i2]),
+            project(m3d.ribbon_verts[i3]),
+        ) else {
+            continue;
+        };
+
+        // Ensure minimum visual thickness on narrow edges when viewed edge-on.
+        for (l, r) in [(&mut a0, &mut a1), (&mut b0, &mut b1)] {
+            let dx = r[0] - l[0];
+            let dy = r[1] - l[1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < min_half_w * 2.0 {
+                let mx = (l[0] + r[0]) * 0.5;
+                let my = (l[1] + r[1]) * 0.5;
+                let (nx, ny) = if len > 1e-4 {
+                    (dx / len, dy / len)
+                } else {
+                    (1.0, 0.0)
+                };
+                l[0] = (mx - nx * min_half_w).clamp(min_sx, max_sx);
+                l[1] = (my - ny * min_half_w).clamp(min_sy, max_sy);
+                r[0] = (mx + nx * min_half_w).clamp(min_sx, max_sx);
+                r[1] = (my + ny * min_half_w).clamp(min_sy, max_sy);
+            }
+        }
+
+        let avg_z = (z0 + z1 + z2 + z3) * 0.25;
+        let avg_y = (m3d.ribbon_verts[i0][1]
+            + m3d.ribbon_verts[i1][1]
+            + m3d.ribbon_verts[i2][1]
+            + m3d.ribbon_verts[i3][1])
+            * 0.25;
+        let elev_t = ((avg_y - y_min) / y_span).clamp(0.0, 1.0);
+        // Subtle depth cueing (closer quads slightly brighter, farther quads softer).
+        let depth_t = (1.0 - ((avg_z - 2.2) / 2.4).clamp(0.0, 0.45)).clamp(0.55, 1.0);
+        let prog_v = m3d
+            .ribbon_v
+            .get(i0)
+            .copied()
+            .unwrap_or(i as f32 / (pairs - 1) as f32);
+        let eff_v = if m3d.is_reversed { 1.0 - prog_v } else { prog_v };
+
+        // Retail amber-gold topographic palette: warm ochre lows -> rally gold -> bright ivory peaks
+        let r = ((188.0 + 64.0 * elev_t + 10.0 * (1.0 - eff_v)) * depth_t).clamp(0.0, 255.0) as u8;
+        let g = ((126.0 + 96.0 * elev_t) * depth_t).clamp(0.0, 255.0) as u8;
+        let bl = ((46.0 + 98.0 * elev_t + 26.0 * eff_v) * depth_t).clamp(0.0, 255.0) as u8;
+
+        let sh_dy = (2.4 * s).max(1.5);
+        let pts = [a0, a1, b1, b0];
+        let shadow_pts = pts.map(|p| [p[0], (p[1] + sh_dy).clamp(min_sy, max_sy)]);
+        quads.push(RibbonQuad {
+            depth: avg_z,
+            pts,
+            shadow_pts,
+            color: srgb(r, g, bl, 0.96),
+        });
+    }
+
+    if quads.is_empty() {
+        return false;
+    }
+
+    // Painter's sort: far-to-near so overlapping 3D switchbacks occlude cleanly.
+    quads.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    let zero_uv = [[0.0, 0.0]; 4];
+    let solid_params = [0.0, SDF_BIAS_REGULAR];
+
+    // Pass 1: grounded drop-shadow silhouette beneath the 3D ribbon.
+    for q in &quads {
+        b.push_poly4(q.shadow_pts, zero_uv, srgb(4, 7, 13, 0.72), solid_params);
+    }
+    // Pass 2: elevation-shaded 3D road ribbon.
+    for q in &quads {
+        b.push_poly4(q.pts, zero_uv, q.color, solid_params);
+    }
+
+    // Pass 3: Split pins (`marker_type == 23`), Start (green), Finish (checkered).
+    let split_outer_r = (3.4 * s).min(pad_m * 0.55);
+    let split_inner_r = (2.2 * s).min(split_outer_r * 0.72);
+    for (idx, sp) in m3d.split_positions.iter().enumerate() {
+        if let Some((pt, _)) = project(*sp) {
+            b.circle_aa(pt[0], pt[1], split_outer_r, srgb(245, 248, 255, 0.95));
+            let col = if idx % 2 == 0 {
+                srgb(58, 196, 255, 1.0)
+            } else {
+                srgb(255, 204, 46, 1.0)
+            };
+            b.circle_aa(pt[0], pt[1], split_inner_r, col);
+        }
+    }
+
+    if let Some(start_p) = m3d.start_pos.and_then(project).map(|(p, _)| p) {
+        let start_outer_r = (4.4 * s).min(pad_m * 0.65);
+        let start_inner_r = (3.0 * s).min(start_outer_r * 0.72);
+        b.circle_aa(start_p[0], start_p[1], start_outer_r, srgb(248, 252, 255, 0.98));
+        b.circle_aa(start_p[0], start_p[1], start_inner_r, srgb(42, 224, 108, 1.0));
+    }
+
+    if let Some(finish_p) = m3d.finish_pos.and_then(project).map(|(p, _)| p) {
+        let cell = (3.2 * s).max(2.0).min(pad_m * 0.42);
+        let fx = (finish_p[0] - cell).clamp(map_x + 2.0 * s, map_x + map_w - cell * 2.0 - 2.0 * s);
+        let fy = (finish_p[1] - cell).clamp(map_y + 2.0 * s, map_y + map_h - cell * 2.0 - 2.0 * s);
+        let w_sq = srgb(246, 250, 255, 0.98);
+        let b_sq = srgb(12, 16, 24, 0.98);
+        b.rect(fx, fy, cell, cell, w_sq);
+        b.rect(fx + cell, fy, cell, cell, b_sq);
+        b.rect(fx, fy + cell, cell, cell, b_sq);
+        b.rect(fx + cell, fy + cell, cell, cell, w_sq);
+        b.rect_outline(
+            fx - 1.0 * s,
+            fy - 1.0 * s,
+            cell * 2.0 + 2.0 * s,
+            cell * 2.0 + 2.0 * s,
+            (1.1 * s).max(0.8),
+            srgb(236, 52, 42, 0.98),
+        );
+    }
+
+    true
+}
+
+/// Renders the compact stage map (rotating retail 3D `CPC_MenuMap3D` ribbon for stock stages,
+/// or 2D `.dls` plan-view map for BTB/RSF stages; left 47%) and elevation profile chart (right 53%)
 /// inside `rect`, strictly clamping every emitted vertex within `rect` even under adversarial
 /// NaN/Inf inputs.
 fn draw_stage_minimap_card(
@@ -5224,6 +5631,7 @@ fn draw_stage_minimap_card(
     preview: &StageMinimapPreview,
     rect: [f32; 4],
     s: f32,
+    map3d_yaw_rad: f32,
 ) {
     let [x, y, w, h] = rect;
     if !(x.is_finite()
@@ -5336,20 +5744,31 @@ fn draw_stage_minimap_card(
         b.rect(gx, map_y + 1.0 * s, 1.0 * s, (map_h - 2.0 * s).max(0.0), srgb(180, 210, 245, alpha));
         b.rect(map_x + 1.0 * s, gy, (map_w - 2.0 * s).max(0.0), 1.0 * s, srgb(180, 210, 245, alpha));
     }
-    // Subtle North indicator in top-right of map well
+    // Subtle North / 3D indicator in top-right of map well
+    let has_3d_map = preview.map_3d.as_ref().is_some_and(|m| m.ribbon_verts.len() >= 4);
+    let badge_lbl = if has_3d_map { "3D" } else { "N" };
     let n_scale = 0.92 * s;
-    let n_w = b.text_width("N", n_scale);
+    let n_w = b.text_width(badge_lbl, n_scale);
     if map_w > n_w + 12.0 * s && map_h > 18.0 * s {
         b.text_bold(
             map_x + map_w - n_w - 5.0 * s,
             map_y + 3.0 * s,
-            "N",
+            badge_lbl,
             n_scale,
-            srgb(156, 178, 206, 0.62),
+            if has_3d_map {
+                srgb(245, 196, 84, 0.85)
+            } else {
+                srgb(156, 178, 206, 0.62)
+            },
         );
     }
 
     let pad_m = (12.0 * s).max(7.0).min(map_w.min(map_h) * 0.35);
+    let drew_3d = preview.map_3d.as_ref().is_some_and(|m3d| {
+        draw_menumap3d_ribbon(b, m3d, [map_x, map_y, map_w, map_h], pad_m, s, map3d_yaw_rad)
+    });
+
+    if !drew_3d {
     let inner_w = (map_w - 2.0 * pad_m).max(1.0);
     let inner_h = (map_h - 2.0 * pad_m).max(1.0);
     let ext_x = finite_clamp(preview.extent_norm[0], 0.02, 1.0, 1.0);
@@ -5475,6 +5894,7 @@ fn draw_stage_minimap_card(
             (1.1 * s).max(0.8),
             srgb(236, 52, 42, 0.98),
         );
+    }
     }
 
     // --- Right well: Elevation Profile & Telemetry ---
@@ -5695,17 +6115,37 @@ fn scroll_window_start(selected: usize, total: usize, visible: usize) -> usize {
     selected.saturating_sub(half).min(total - visible)
 }
 
-/// Renders the full-screen rally stage/car loading progress screen with animated sweep bar,
+/// Renders the full-screen rally stage/car loading progress screen with optional authentic
+/// `Textures/splash.dat` backdrop (`rbr_sse_non4gb:0x0059acf0`/`0x0059b4e0`), animated sweep bar,
 /// milestone indicators, live phase text, elapsed timer, and optional `[ESC] CANCEL` pill.
 fn draw_loading_overlay(
     b: &mut HudBatch<'_>,
     loading: &LoadingOverlayState,
+    has_splash: bool,
     sw: f32,
     sh: f32,
     s: f32,
 ) {
-    // Full-screen deep motorsport charcoal-navy backdrop.
-    b.rect(0.0, 0.0, sw, sh, srgb(8, 12, 20, 0.98));
+    let elapsed_fade = finite_clamp(loading.elapsed_s, 0.0, 9999.0, 0.0);
+    if has_splash {
+        // Dark base + subtle full-bleed dimmed backdrop + crisp centered retail 4:3 splash image
+        // (`Textures/splash.dat` `1024x1024` authored for 4:3 displays, `0x0059b4e0`).
+        b.rect(0.0, 0.0, sw, sh, srgb(6, 9, 14, 1.0));
+        b.splash_quad([0.0, 0.0, sw, sh], [0.0, 0.0], [1.0, 1.0], [0.22, 0.22, 0.22, 1.0]);
+        let target_w = (sh * (4.0 / 3.0)).min(sw);
+        let target_h = (target_w * 0.75).min(sh);
+        let sx = (sw - target_w) * 0.5;
+        let sy = (sh - target_h) * 0.5;
+        b.splash_quad([sx, sy, target_w, target_h], [0.0, 0.0], [1.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        // Retail `CQRTrackLoaderDecorator` 0.5 s fade-in scrim (`rbr_sse_non4gb:0x0059acf0`).
+        let fade_scrim = (1.0 - elapsed_fade / 0.5).clamp(0.0, 0.55);
+        if fade_scrim > 0.005 {
+            b.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, fade_scrim]);
+        }
+    } else {
+        // Full-screen deep motorsport charcoal-navy backdrop (fallback when splash.dat absent).
+        b.rect(0.0, 0.0, sw, sh, srgb(8, 12, 20, 0.98));
+    }
     // Subtle top rally crimson header stripe & bottom rail.
     b.rect(0.0, 0.0, sw, 5.0 * s, srgb(224, 48, 34, 0.98));
     b.rect(0.0, sh - 3.0 * s, sw, 3.0 * s, srgb(245, 166, 35, 0.55));
@@ -5713,12 +6153,17 @@ fn draw_loading_overlay(
     let card_w = (760.0 * s).min((sw - 40.0 * s).max(260.0 * s));
     let card_h = (284.0 * s).min((sh - 40.0 * s).max(200.0 * s));
     let cx = (sw - card_w) * 0.5;
-    let cy = (sh - card_h) * 0.5;
+    let cy = if has_splash {
+        (sh - card_h - 28.0 * s).max(20.0 * s)
+    } else {
+        (sh - card_h) * 0.5
+    };
     let pad = 26.0 * s;
     let inner_w = (card_w - 2.0 * pad).max(40.0 * s);
 
     // Card frame with rally-red left accent bar and subtle bevel outline.
-    b.rect(cx, cy, card_w, card_h, srgb(14, 20, 32, 0.96));
+    let card_alpha = if has_splash { 0.84 } else { 0.96 };
+    b.rect(cx, cy, card_w, card_h, srgb(14, 20, 32, card_alpha));
     b.rect(cx, cy, 5.0 * s, card_h, srgb(228, 52, 36, 0.98));
     b.rect_outline(cx, cy, card_w, card_h, 1.5 * s, srgb(255, 255, 255, 0.16));
 
@@ -9181,6 +9626,7 @@ mod tests {
                     max_elev_m: bad_val,
                     total_climb_m: bad_val,
                     total_descent_m: bad_val,
+                    map_3d: None,
                 })),
                 has_3d_backdrop: false,
             };
@@ -10066,6 +10512,7 @@ mod tests {
             max_elev_m: 315.0,
             total_climb_m: 287.0,
             total_descent_m: 162.0,
+            map_3d: None,
         });
 
         let adversarial_preview = StageMinimapPreview {
@@ -10089,6 +10536,7 @@ mod tests {
             max_elev_m: f32::INFINITY,
             total_climb_m: f32::NAN,
             total_descent_m: -50.0,
+            map_3d: None,
         };
 
         let stages: Vec<MenuStageItem> = (0..24)
@@ -10182,7 +10630,7 @@ mod tests {
                     verts: &mut verts,
                     inds: &mut inds,
                 };
-                draw_stage_minimap_card(&mut batch, preview_ref, rect, lay.s);
+                draw_stage_minimap_card(&mut batch, preview_ref, rect, lay.s, 0.45);
                 assert!(!verts.is_empty(), "{label} card emitted zero verts at {vw}x{vh}");
                 for v in &verts {
                     assert!(
