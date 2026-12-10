@@ -5732,26 +5732,41 @@ mod snapshot_tests {
                 && sim_turbo.state.water_intake_load == 0.0,
             "A2-R2-2: set_damage must sanitize non-retail hydrolocked=true"
         );
-        sim_turbo.set_stage_start_damage(VehicleDamageState {
-            hydrolocked: true,
-            ..VehicleDamageState::default()
-        });
+        // Directly mutate `stage_start_damage.hydrolocked` (bypassing `set_stage_start_damage` ->
+        // `set_damage`) so `reset_to_pose(..., true)`'s own sanitization is discriminated, and also
+        // test the `reset_sim_time == false` Call-for-Help branch with `state.damage.hydrolocked = true`.
+        sim_turbo.stage_start_damage.hydrolocked = true;
+        sim_turbo.powertrain.water_intake_load = 1.0;
         sim_turbo.reset_to_pose(&stage, Vec3::ZERO, Vec3::NEG_Y, true);
         assert!(
             sim_turbo.is_engine_alive()
                 && !sim_turbo.state.hydrolocked
                 && !sim_turbo.state.damage.hydrolocked
-                && sim_turbo.state.water_intake_load == 0.0,
-            "A2-R2-2: reset_to_pose must sanitize non-retail hydrolocked=true"
+                && sim_turbo.state.water_intake_load == 0.0
+                && sim_turbo.powertrain.water_intake_load == 0.0,
+            "A2-R2-2: reset_to_pose(true) must sanitize stage_start_damage.hydrolocked & water_intake_load"
         );
         sim_turbo.state.damage.hydrolocked = true;
+        sim_turbo.state.hydrolocked = true;
+        sim_turbo.reset_to_pose(&stage, Vec3::ZERO, Vec3::NEG_Y, false);
+        assert!(
+            sim_turbo.is_engine_alive()
+                && !sim_turbo.state.hydrolocked
+                && !sim_turbo.state.damage.hydrolocked
+                && sim_turbo.state.water_intake_load == 0.0,
+            "A2-R2-2: reset_to_pose(false) CFH branch must sanitize state.damage.hydrolocked"
+        );
+        sim_turbo.state.damage.hydrolocked = true;
+        sim_turbo.state.hydrolocked = true;
+        sim_turbo.powertrain.water_intake_load = 1.0;
         assert!(sim_turbo.is_engine_alive(), "A2-R2-2: VehicleSim::is_engine_alive must ignore hydrolocked");
         sim_turbo.step_fixed(&stage, CarInputs::default(), FIXED_DT);
         assert!(
             !sim_turbo.state.hydrolocked
                 && !sim_turbo.state.damage.hydrolocked
-                && sim_turbo.state.water_intake_load == 0.0,
-            "A2-R2-2: step_fixed must keep hydrolocked=false & water_intake_load=0.0"
+                && sim_turbo.state.water_intake_load == 0.0
+                && sim_turbo.powertrain.water_intake_load == 0.0,
+            "A2-R2-2: step_fixed must clear hydrolocked & water_intake_load"
         );
 
         // 3. `A2-R2-3` (`VehicleSim` airborne branch): restoring a snapshot with `SlowPuncture` +
