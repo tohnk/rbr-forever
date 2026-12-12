@@ -2191,6 +2191,9 @@ impl Renderer {
         };
         self.hud_renderer.clear_last_quad_count();
         self.env_cubemap.reset_for_scene();
+        // `A5-O3-2` (`HedgeHog3D.dll!0x1006939d..0x100693b6`): reset 5-sample car shadow ring on
+        // scene reload so dark canopy samples never leak across stage swaps or into Replay/Menus.
+        self.car_shadow_ring = CarShadowRingBuffer::new();
 
         self.scene_reloads += 1;
         self.pipelines_reused += self.pipelines_compiled;
@@ -2489,6 +2492,11 @@ impl Renderer {
         self.impact_fade_alpha = 0.0;
         self.brake_disc_temps_k = [293.15; 4];
         self.env_cubemap.reset_for_scene();
+        // `A5-O3-1` & `A5-O3-2`: reset FakeMotionBlur trail RT/timer, sun-flare occlusion slew,
+        // and 5-sample car canopy shadow ring across stage restarts.
+        self.post_process_renderer.reset_for_scene();
+        self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.car_shadow_ring = CarShadowRingBuffer::new();
     }
 
     /// Updates live telemetry and overlay settings feeding RSF `Plugins/RBRHUD/` 3D gauges and
@@ -8966,6 +8974,30 @@ mod tests {
         assert!(
             (glass_normal - paint_normal * 0.5).abs() < 1e-5,
             "near-normal CarGlass/Plastic/Rim must cap G at 0.5 (0.5x CarPaint): paint={paint_normal} glass={glass_normal}"
+        );
+
+        // 4. `A5-O3-1` & `A5-O3-2`: `clear_effects` and `reload_scene` reset `car_shadow_ring`
+        //    (no dark canopy leak) alongside post-process / sun-flare transient state.
+        let mut r_reset = Renderer::new_headless_with_config(
+            &SceneData::new(),
+            RendererConfig::default(),
+        )
+        .expect("headless renderer");
+        r_reset.prime_car_shadow_sample(0.2);
+        assert_eq!(r_reset.car_shadow_factor(), 0.0);
+        r_reset.clear_effects();
+        assert!(
+            (r_reset.car_shadow_factor() - 1.0).abs() < 1e-6,
+            "A5-O3-2: clear_effects must reset car_shadow_ring to 1.0, got {}",
+            r_reset.car_shadow_factor()
+        );
+        r_reset.prime_car_shadow_sample(0.2);
+        assert_eq!(r_reset.car_shadow_factor(), 0.0);
+        r_reset.reload_scene(&SceneData::new());
+        assert!(
+            (r_reset.car_shadow_factor() - 1.0).abs() < 1e-6,
+            "A5-O3-2: reload_scene must reset car_shadow_ring to 1.0, got {}",
+            r_reset.car_shadow_factor()
         );
     }
 

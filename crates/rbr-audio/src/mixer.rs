@@ -2205,9 +2205,11 @@ impl MixerState {
         };
         let scrape_atten = self.distance_envelopes.impact_ranged.eval(dist_m, p.interior_view);
 
-        // FMOD `event:/wind` only renders in cockpit (`int_mix > 1e-4`), so exterior Chase/Bonnet/
-        // Bumper views keep stock `Audio/Ambient/wind.wav` active even when an FMOD bank owns wind.
-        let fmod_owns_wind = self.engine.has_fmod_wind() && p.interior_view && !p.tv_cam_active;
+        // Exact `NGP.dll!0x100b32f6..0x100b3305` & `NgpFmodDaemon.exe!0x14000a4f0` (`A3-O3-2`):
+        // whenever `"event:/wind"` loads (`56/57` car `.bank` files; `Aston_Vantage_RGT` lacks it),
+        // NGP unconditionally mutes `CSoundMgr+0x10738` (`Audio/Ambient/wind.wav`) to `0.003f`
+        // (`-50.4 dB`) across ALL views (no camera/interior check).
+        let wind_fmod_mute = if self.engine.has_fmod_wind() { 0.003 } else { 1.0 };
         let target_water =
             ((p.water_depth * 0.90).max(p.road_wetness * 0.55) * (p.speed_mps / 14.0).clamp(0.0, 1.0))
                 .clamp(0.0, 0.85)
@@ -2225,13 +2227,11 @@ impl MixerState {
         // Exact `RBRControls.dll!0x1000f65f`: fast ~10 ms attack, 150 ms release decay.
         let alpha_grind_att = (1.0 - (-1.0 / (0.010 * f64::from(sr))).exp()) as f32;
         let alpha_grind_rel = (1.0 - (-1.0 / (0.150 * f64::from(sr))).exp()) as f32;
-        let target_wind = if fmod_owns_wind {
-            0.0
-        } else {
-            (p.wind_ambient * 0.22 + ((p.speed_mps - 12.0) / 55.0).clamp(0.0, 1.0) * 0.16)
-                * if p.interior_view { 0.55 } else { 1.0 }
-                * amp.wind
-        };
+        let target_wind = (p.wind_ambient * 0.22
+            + ((p.speed_mps - 12.0) / 55.0).clamp(0.0, 1.0) * 0.16)
+            * if p.interior_view { 0.55 } else { 1.0 }
+            * amp.wind
+            * wind_fmod_mute;
         let target_crowd = p.crowd_level * if p.interior_view { 0.22 } else { 0.36 };
         // Retail `RBR!0x004d58f0..0x004d595d` (`RA2-1`): active helicopter camera places the rotor
         // source `DS3DMODE_HEADRELATIVE` at `(0, -1, 0)` (`1 m < 50 m` MinDistance => full `1.0`
@@ -2312,25 +2312,35 @@ impl MixerState {
         } else {
             0.5 + 0.5 * (p.engine_rpm / 4500.0).clamp(0.0, 1.0)
         };
+        // Exact `NGP.dll!0x100b325e..0x100b329d` (`A3-O3-1`): whenever FMOD `event:/engine_int`
+        // is loaded (`57/57` car `.bank` files), NGP pushes BOTH `Engine` (`+0x10708`) and
+        // `EnviormentalReflections` (`+0x1073c`) to `0.003f` (`-50.4 dB`), muting both trackside
+        // wall reflections (`RBR!0x004b12eb`) and detached-door bleed (`0x004b13a1`).
+        let env_refl_amp = amp.environmental_reflections
+            * if self.engine.is_fmod_active() {
+                0.003
+            } else {
+                1.0
+            };
         let target_refl_l = if p.vehicle_paused {
             0.0
         } else {
-            p.wall_reflection_l * 0.34 * amp.environmental_reflections * refl_rpm_ramp
+            p.wall_reflection_l * 0.34 * env_refl_amp * refl_rpm_ramp
         };
         let target_refl_r = if p.vehicle_paused {
             0.0
         } else {
-            p.wall_reflection_r * 0.34 * amp.environmental_reflections * refl_rpm_ramp
+            p.wall_reflection_r * 0.34 * env_refl_amp * refl_rpm_ramp
         };
         // Retail `RBR!0x004b13b9..0x004b1438` (`RA2-4`): detached left/right door inside the cabin
         // leaks direct engine energy into that ear's reflection channel even away from walls.
         let door_leak_l = if p.interior_view && !p.vehicle_paused && p.door_detached_l {
-            0.26 * amp.environmental_reflections * refl_rpm_ramp
+            0.26 * env_refl_amp * refl_rpm_ramp
         } else {
             0.0
         };
         let door_leak_r = if p.interior_view && !p.vehicle_paused && p.door_detached_r {
-            0.26 * amp.environmental_reflections * refl_rpm_ramp
+            0.26 * env_refl_amp * refl_rpm_ramp
         } else {
             0.0
         };

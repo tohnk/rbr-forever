@@ -4489,8 +4489,10 @@ fn draw_digidash_cluster_sprites(
     let spr_norm = 110.0 / gear_bg_h;
     let unit_x = (panel_w - 8.0 * s) / 382.0;
     let unit_y = (dash_h - 6.0 * s) / 286.0;
-    let sx_scale = (panel_w - 8.0 * s) / ref_max_x.max(368.0);
-    let sy_scale = (dash_h - 6.0 * s) / ref_max_y.max(276.0);
+    // `A5-O3-3` (sibling of `A5-R1-1`/`A5-R2-1` on Minidash): honor dynamic `ref_max_x`/`ref_max_y`
+    // directly without a hardcoded `368`/`276` floor so `digidash_{640,800,1024}.ini` fill the bezel.
+    let sx_scale = (panel_w - 8.0 * s) / ref_max_x.max(120.0);
+    let sy_scale = (dash_h - 6.0 * s) / ref_max_y.max(100.0);
     let map_x = |vx: i32| ox + 4.0 * s + vx as f32 * sx_scale;
     let map_y = |vy: i32| oy + 3.0 * s + vy as f32 * sy_scale;
     let spr_sz = |sid: usize| -> Option<[f32; 2]> {
@@ -13987,5 +13989,99 @@ mod tests {
             super::draw_replay_music_banner(&mut b, &banner, 0.5, 720.0);
         }
         assert!(!verts0.is_empty());
+    }
+
+    #[test]
+    fn outer_r3_a5_o3_3_digidash_640_sprites_fill_bezel_without_368_crushing() {
+        // `A5-O3-3`: `draw_digidash_cluster_sprites` must use dynamic `ref_max_x`/`ref_max_y`
+        // rather than clamping up to `368`/`276` so `digidash_640.ini` fills the bezel cleanly.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Generic/PC_Generic_1280.bnk").is_file() {
+            return;
+        }
+        let layout_640 = rbr_formats::digidash::load_digidash_layout(&root, 640);
+        let atlas = crate::hud_generic::GenericHudAtlas::load(Some(&root));
+        if !atlas.available {
+            return;
+        }
+        let hud = super::HudState {
+            stage_name: "TEST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:10.00".to_string(),
+            penalty_text: None,
+            progress_01: 0.25,
+            distance_remaining_m: 1000.0,
+            distance_driven_m: 500.0,
+            speed_kmh: 85.0,
+            engine_rpm: 6500.0,
+            redline_rpm: 8000.0,
+            shift_upshift_rpm: Some(7500.0),
+            is_top_gear: false,
+            turbo_boost_01: 0.5,
+            turbo_pressure_pa: Some(150_000.0),
+            engine_temp_c: 90.0,
+            gear_label: "4".to_string(),
+            auto_shift: false,
+            throttle: 0.5,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.0,
+            ffb_output: 0.0,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "COCKPIT".to_string(),
+            input_label: "WHEEL".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: super::HudDashMode::Digidash,
+            warnings: super::HudWarnings::default(),
+            digidash_layout: Some(std::sync::Arc::new(layout_640)),
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            hud_config: super::HudCustomization::default(),
+            countdown_overlay: None,
+        };
+        let (mut verts, mut inds) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut verts,
+                &mut inds,
+                Some(&atlas),
+            );
+            super::draw_digidash_cluster(&mut b, &hud, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        // `ox = 1280 - 342 - 18 = 920`, right edge `= 1262`. Skip the first 4 generic_sprite quads
+        // (the 4 bezel corner arches) so we measure ONLY interior digidash gauge sprites (`params[0] == 6.0`).
+        // Before A5-O3-3, `ref_max_x.max(368)` crushed `digidash_640` interior sprites into the left
+        // half (`< ox + 210`); fixed dynamic scaling spreads them cleanly past `ox + 260`.
+        let ox = 1280.0 - 342.0 - 18.0;
+        let interior_sprite_quads: Vec<&[super::HudVertex; 4]> = verts
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|q| (q[0].params[0] - 6.0).abs() < 1e-4)
+            .skip(4)
+            .collect();
+        assert!(
+            !interior_sprite_quads.is_empty(),
+            "A5-O3-3: digidash_640 must emit interior generic sprites"
+        );
+        let max_sprite_x = interior_sprite_quads
+            .iter()
+            .flat_map(|q| q.iter().map(|v| (v.pos[0] + 1.0) * 0.5 * 1280.0))
+            .fold(ox, f32::max);
+        assert!(
+            max_sprite_x > ox + 260.0,
+            "A5-O3-3: digidash_640 interior sprites must span the bezel (> {:.1}), got max_x={max_sprite_x:.1}",
+            ox + 260.0
+        );
     }
 }

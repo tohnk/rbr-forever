@@ -130,20 +130,25 @@ fn starter_active_snapshot_matches_solver_for_auto_and_oilless_cranking() {
         Vec3::NEG_Y,
     );
 
-    // Automatic crank on stalled healthy engine respects NGP's 0.5..=2.5 s hold window (`NGP!0x100457ab`).
+    // `A2-O3-1` (`NGP.dll!0x10045770..0x1004591a`): NGP never auto-cranks without explicit
+    // `ignition_starter: true`; holding `ignition_starter` respects the `0.5..=2.5 s` crank window.
     sim.powertrain.engine_omega = 0.0;
     sim.powertrain.stalled = true;
     sim.powertrain.low_rpm_steps = 120;
     sim.powertrain.starter_hold_s = 0.0;
-    sim.step_fixed_once(&stage, CarInputs::default());
+    let manual_start = CarInputs {
+        ignition_starter: true,
+        ..CarInputs::default()
+    };
+    sim.step_fixed_once(&stage, manual_start);
     assert!(!sim.powertrain.starter_active, "must not crank before 0.5 s hold threshold");
     assert_eq!(sim.state.starter_active, sim.powertrain.starter_active);
 
-    // Once hold crosses 0.5 s, starter cranks and drains `starter_health`, with snapshot in sync.
+    // Once hold crosses 0.5 s under `ignition_starter`, starter cranks and drains `battery_health`.
     for _ in 0..160 {
         sim.powertrain.engine_omega = 0.0;
         sim.powertrain.stalled = true;
-        sim.step_fixed_once(&stage, CarInputs::default());
+        sim.step_fixed_once(&stage, manual_start);
     }
     assert!(sim.powertrain.starter_active, "must crank inside 0.5..=2.5 s window");
     assert_eq!(sim.state.starter_active, sim.powertrain.starter_active);
@@ -213,7 +218,8 @@ fn unified_gear_admission_cancels_shifts_and_locks_out_reverse_once_per_attempt(
     }
     assert_eq!((pt.current_gear, pt.target_gear, pt.gear_engaged), (2, 2, true));
 
-    // 3. Held direct_gear=Some(0) at 12 m/s charges crunch ONCE (0.92), not repeatedly to 0.15!
+    // 3. Held direct_gear=Some(0) at 12 m/s signals crunch ONCE, drops to Neutral, and charges
+    //    zero gearbox wear (`A2-O3-3`, `RBR!0x005093f2..0x00509475`, `NGP!0x1004740e..0x10047463`).
     let mut pt_rev = PowertrainState::new(&cfg);
     let mut dmg_rev = VehicleDamageState::default();
     let held_rev = PowertrainStepInput {
@@ -227,17 +233,17 @@ fn unified_gear_admission_cancels_shifts_and_locks_out_reverse_once_per_attempt(
         if tick == 1 {
             assert!(pt_rev.last_shift_crunched);
         } else {
-            assert!(!pt_rev.last_shift_crunched, "held rejected reverse must not re-charge on tick {tick}");
+            assert!(!pt_rev.last_shift_crunched, "held rejected reverse must not re-fire crunch on tick {tick}");
         }
         assert_eq!(pt_rev.current_gear, 1);
     }
     assert!(
-        (dmg_rev.gearbox_health - 0.92).abs() < 1e-5,
-        "held reverse should charge exactly -0.08 once (got {})",
+        (dmg_rev.gearbox_health - 1.0).abs() < 1e-5,
+        "A2-O3-3: rejected reverse lockout does not subtract gearbox_health (got {})",
         dmg_rev.gearbox_health
     );
 
-    // 4. Queued select_gear(0) at 12 m/s enforces the exact same Reverse lockout!
+    // 4. Queued select_gear(0) at 12 m/s enforces the exact same Reverse lockout (zero wear)!
     let mut sim = VehicleSim::new(
         cfg.clone(),
         TyreCompound::default_for(StageSurface::Gravel),
@@ -249,7 +255,7 @@ fn unified_gear_admission_cancels_shifts_and_locks_out_reverse_once_per_attempt(
     sim.select_gear(0);
     assert_eq!(sim.state.target_gear, 1, "select_gear(0) at 12 m/s must drop to Neutral");
     assert_eq!(sim.state.gear_idx, 1);
-    assert!((sim.damage().gearbox_health - 0.92).abs() < 1e-5);
+    assert!((sim.damage().gearbox_health - 1.0).abs() < 1e-5);
     assert!(sim.state.last_shift_crunched);
 
     // 5. Single unclutched H-shift charges crunch at most once (not again at engagement completion).
@@ -1212,8 +1218,8 @@ fn round2_reverse_lockout_parity_pending_and_already_engaged() {
     assert_eq!(pt_queued.target_gear, 1);
     assert_eq!(pt_held.current_gear, 1, "held pending reverse must drop to Neutral past 3 m/s");
     assert_eq!(pt_held.target_gear, 1);
-    assert!((dmg_queued.gearbox_health - 0.92).abs() < 1e-5);
-    assert!((dmg_held.gearbox_health - 0.92).abs() < 1e-5);
+    assert!((dmg_queued.gearbox_health - 1.0).abs() < 1e-5);
+    assert!((dmg_held.gearbox_health - 1.0).abs() < 1e-5);
 
     // Case B: Reverse ALREADY engaged `(0, 0, true)`, car rolls forward past 3.0 m/s (e.g. slope).
     // NEITHER queued (`direct_gear=None`) NOR held (`direct_gear=Some(0)`) may eject Reverse or charge wear!
@@ -1723,8 +1729,8 @@ fn round3_cancel_outgoing_reverse_and_neutral_settling_parity() {
     }
     assert_eq!((pt_q.current_gear, pt_q.target_gear, pt_q.gear_engaged), (1, 1, true));
     assert_eq!((pt_h.current_gear, pt_h.target_gear, pt_h.gear_engaged), (1, 1, true));
-    assert!((dmg_q.gearbox_health - 0.92).abs() < 1e-5);
-    assert!((dmg_h.gearbox_health - 0.92).abs() < 1e-5);
+    assert!((dmg_q.gearbox_health - 1.0).abs() < 1e-5);
+    assert!((dmg_h.gearbox_health - 1.0).abs() < 1e-5);
 }
 
 #[test]
@@ -1941,7 +1947,7 @@ fn round4_held_rejected_reverse_keeps_precedence_over_sequential_shift_up() {
         sim.step_fixed_once(&stage, held_r);
     }
     assert_eq!((sim.powertrain.current_gear, sim.powertrain.target_gear, sim.powertrain.gear_engaged), (1, 1, true));
-    assert!((sim.damage().gearbox_health - 0.92).abs() < 1e-5);
+    assert!((sim.damage().gearbox_health - 1.0).abs() < 1e-5);
 
     // Queue sequential shift_up while Reverse H-gate stays continuously held at +3.1 m/s.
     sim.shift_up();
@@ -1955,8 +1961,8 @@ fn round4_held_rejected_reverse_keeps_precedence_over_sequential_shift_up() {
         "held rejected Reverse gate must override sequential shift_up and remain in Neutral"
     );
     assert!(
-        (sim.damage().gearbox_health - 0.92).abs() < 1e-5,
-        "continuous held Reverse must not double-charge wear (got {})",
+        (sim.damage().gearbox_health - 1.0).abs() < 1e-5,
+        "A2-O3-3: held Reverse lockout must not subtract gearbox_health (got {})",
         sim.damage().gearbox_health
     );
 }
@@ -2176,8 +2182,8 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
     };
 
     // With Reverse continuously held at +3.1 m/s, queued Neutral, 1st, shift_up, and shift_down
-    // must NEVER clear the held-gate latch or charge extra wear beyond the initial -0.08 (0.92);
-    // physically releasing and re-pressing Reverse MUST charge -0.08 once (0.84).
+    // must NEVER clear the held-gate latch or re-fire crunch; physically releasing and re-pressing
+    // Reverse MUST fire `last_shift_crunched` once while keeping `gearbox_health == 1.0` (`A2-O3-3`).
     for cmd_kind in ["shift_up", "shift_down", "select_1st", "select_neutral"] {
         let mut sim = VehicleSim::new(
             cfg.clone(),
@@ -2186,11 +2192,16 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
             Vec3::ZERO,
             Vec3::NEG_Y,
         );
+        let mut initial_crunches = 0usize;
         for _ in 0..60 {
             sim.state.forward_speed_mps = 3.1;
             sim.step_fixed_once(&stage, held_r);
+            if sim.state.last_shift_crunched {
+                initial_crunches += 1;
+            }
         }
-        assert!((sim.damage().gearbox_health - 0.92).abs() < 1e-5);
+        assert_eq!(initial_crunches, 1, "{cmd_kind}: initial held Reverse must crunch exactly once");
+        assert!((sim.damage().gearbox_health - 1.0).abs() < 1e-5);
 
         sim.state.forward_speed_mps = 3.1;
         match cmd_kind {
@@ -2200,36 +2211,45 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
             "select_neutral" => sim.select_gear(1),
             _ => unreachable!(),
         }
+        let mut extra_crunches = 0usize;
         for _ in 0..60 {
             sim.state.forward_speed_mps = 3.1;
             sim.step_fixed_once(&stage, held_r);
+            if sim.state.last_shift_crunched {
+                extra_crunches += 1;
+            }
         }
         assert_eq!(
             (sim.powertrain.current_gear, sim.powertrain.target_gear, sim.powertrain.gear_engaged),
             (1, 1, true),
             "{cmd_kind}: held Reverse must remain settled in Neutral"
         );
-        assert!(
-            (sim.damage().gearbox_health - 0.92).abs() < 1e-5,
-            "{cmd_kind}: queued command must not re-charge continuously held Reverse (got {})",
-            sim.damage().gearbox_health
+        assert_eq!(
+            extra_crunches, 0,
+            "{cmd_kind}: queued command must not re-fire crunch on continuously held Reverse"
         );
+        assert!((sim.damage().gearbox_health - 1.0).abs() < 1e-5);
 
-        // Physically release H-shifter gate for one tick, then re-slam Reverse -> charges -0.08 once!
+        // Physically release H-shifter gate for one tick, then re-slam Reverse -> crunches once!
         sim.state.forward_speed_mps = 3.1;
         sim.step_fixed_once(&stage, CarInputs::default());
+        let mut repress_crunches = 0usize;
         for _ in 0..60 {
             sim.state.forward_speed_mps = 3.1;
             sim.step_fixed_once(&stage, held_r);
+            if sim.state.last_shift_crunched {
+                repress_crunches += 1;
+            }
         }
-        assert!(
-            (sim.damage().gearbox_health - 0.84).abs() < 1e-5,
-            "{cmd_kind}: physical release + repress must charge -0.08 once (got {})",
-            sim.damage().gearbox_health
+        assert_eq!(
+            repress_crunches, 1,
+            "{cmd_kind}: physical release + repress must crunch once"
         );
+        assert!((sim.damage().gearbox_health - 1.0).abs() < 1e-5);
     }
 
-    // Standalone queued Reverse attempts (no held H-shifter gate) still charge each attempt!
+    // Standalone queued Reverse attempts (no held H-shifter gate) still fire crunch each attempt
+    // while keeping `gearbox_health == 1.0` (`A2-O3-3`).
     let mut sim_q = VehicleSim::new(
         cfg.clone(),
         TyreCompound::default_for(StageSurface::Gravel),
@@ -2239,14 +2259,15 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
     );
     sim_q.state.forward_speed_mps = 3.1;
     sim_q.select_gear(0);
-    assert!((sim_q.damage().gearbox_health - 0.92).abs() < 1e-5);
+    assert!(sim_q.state.last_shift_crunched);
     sim_q.select_gear(0);
-    assert!((sim_q.damage().gearbox_health - 0.84).abs() < 1e-5);
+    assert!(sim_q.state.last_shift_crunched);
     sim_q.select_gear(0);
-    assert!((sim_q.damage().gearbox_health - 0.76).abs() < 1e-5);
+    assert!(sim_q.state.last_shift_crunched);
+    assert!((sim_q.damage().gearbox_health - 1.0).abs() < 1e-5);
 
     // Round 6 Finding #2A: boundary speed flutter (`3.01 -> 3.00 -> 3.01` repeated 10x) under an
-    // unbroken physical Reverse hold (no release, no engagement) must charge `-0.08` ONLY ONCE.
+    // unbroken physical Reverse hold (no release, no engagement) must crunch ONLY ONCE.
     let mut sim_flut = VehicleSim::new(
         cfg.clone(),
         TyreCompound::default_for(StageSurface::Gravel),
@@ -2254,35 +2275,34 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
         Vec3::ZERO,
         Vec3::NEG_Y,
     );
+    let mut flut_crunches = 0usize;
     for _ in 0..12 {
         sim_flut.state.forward_speed_mps = 3.01;
         sim_flut.step_fixed_once(&stage, held_r);
+        flut_crunches += usize::from(sim_flut.state.last_shift_crunched);
         sim_flut.state.forward_speed_mps = 3.00;
         sim_flut.step_fixed_once(&stage, held_r);
+        flut_crunches += usize::from(sim_flut.state.last_shift_crunched);
     }
     sim_flut.state.forward_speed_mps = 3.01;
     sim_flut.step_fixed_once(&stage, held_r);
-    assert!(
-        (sim_flut.damage().gearbox_health - 0.92).abs() < 1e-5,
-        "unbroken held Reverse speed flutter must stay at 0.92, got {}",
-        sim_flut.damage().gearbox_health
-    );
+    flut_crunches += usize::from(sim_flut.state.last_shift_crunched);
+    assert_eq!(flut_crunches, 1, "unbroken held Reverse speed flutter must crunch only once");
+    assert!((sim_flut.damage().gearbox_health - 1.0).abs() < 1e-5);
 
-    // Releasing the physical shifter mid-pending-shift after prior held rejection must not double-charge,
+    // Releasing the physical shifter mid-pending-shift after prior held rejection must not re-crunch,
     // both when releasing at `> 3.0` AND when releasing at `<= 3.0` before crossing `> 3.0` on a later tick!
     sim_flut.state.forward_speed_mps = 3.00;
     sim_flut.step_fixed_once(&stage, held_r);
     sim_flut.state.forward_speed_mps = 3.01;
     sim_flut.step_fixed_once(&stage, CarInputs::default());
     assert!(
-        (sim_flut.damage().gearbox_health - 0.92).abs() < 1e-5,
-        "releasing held Reverse mid-pending-shift at 3.01 must not double-charge, got {}",
-        sim_flut.damage().gearbox_health
+        !sim_flut.state.last_shift_crunched,
+        "releasing held Reverse mid-pending-shift at 3.01 must not re-crunch"
     );
 
-    // Round 7 Finding #1: `(3.01, R) -> (3.00, R) -> (3.00, None) -> (3.01, None)` must stay at
-    // `0.92` (no new Reverse request), while a subsequent fresh queued `select_gear(0)` at `3.01`
-    // charges independently to `0.84`.
+    // Round 7 Finding #1: `(3.01, R) -> (3.00, R) -> (3.00, None) -> (3.01, None)` must not re-crunch
+    // (no new Reverse request), while a subsequent fresh queued `select_gear(0)` at `3.01` crunches.
     let mut sim_rel = VehicleSim::new(
         cfg.clone(),
         TyreCompound::default_for(StageSurface::Gravel),
@@ -2292,7 +2312,7 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
     );
     sim_rel.state.forward_speed_mps = 3.01;
     sim_rel.step_fixed_once(&stage, held_r);
-    assert!((sim_rel.damage().gearbox_health - 0.92).abs() < 1e-5);
+    assert!(sim_rel.state.last_shift_crunched);
     sim_rel.state.forward_speed_mps = 3.00;
     sim_rel.step_fixed_once(&stage, held_r);
     sim_rel.state.forward_speed_mps = 3.00;
@@ -2300,21 +2320,17 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
     sim_rel.state.forward_speed_mps = 3.01;
     sim_rel.step_fixed_once(&stage, CarInputs::default());
     assert!(
-        (sim_rel.damage().gearbox_health - 0.92).abs() < 1e-5,
-        "releasing held Reverse at 3.00 then crossing 3.01 passively must not double-charge, got {}",
-        sim_rel.damage().gearbox_health
+        !sim_rel.state.last_shift_crunched,
+        "releasing held Reverse at 3.00 then crossing 3.01 passively must not re-crunch"
     );
-    // Fresh queued Reverse request after release still charges independently!
+    // Fresh queued Reverse request after release still crunches independently!
     sim_rel.state.forward_speed_mps = 3.01;
     sim_rel.select_gear(0);
-    assert!(
-        (sim_rel.damage().gearbox_health - 0.84).abs() < 1e-5,
-        "fresh queued Reverse after release must charge independently, got {}",
-        sim_rel.damage().gearbox_health
-    );
+    assert!(sim_rel.state.last_shift_crunched);
+    assert!((sim_rel.damage().gearbox_health - 1.0).abs() < 1e-5);
 
     // Round 6 Finding #2B: pending held Reverse at 3.00 + queued `select_gear(0)` at 3.01 + next
-    // held Reverse tick at 3.01 must charge `-0.08` ONLY ONCE (`0.92`, not `0.84`).
+    // held Reverse tick at 3.01 must crunch ONLY ONCE.
     let mut sim_mix = VehicleSim::new(
         cfg.clone(),
         TyreCompound::default_for(StageSurface::Gravel),
@@ -2324,20 +2340,20 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
     );
     sim_mix.state.forward_speed_mps = 3.00;
     sim_mix.step_fixed_once(&stage, held_r);
-    assert!((sim_mix.damage().gearbox_health - 1.0).abs() < 1e-5);
+    assert!(!sim_mix.state.last_shift_crunched);
     sim_mix.state.forward_speed_mps = 3.01;
     sim_mix.select_gear(0);
-    assert!((sim_mix.damage().gearbox_health - 0.92).abs() < 1e-5);
+    assert!(sim_mix.state.last_shift_crunched);
     sim_mix.state.forward_speed_mps = 3.01;
     sim_mix.step_fixed_once(&stage, held_r);
     assert!(
-        (sim_mix.damage().gearbox_health - 0.92).abs() < 1e-5,
-        "queued Reverse + next held Reverse tick on active hold must not double-charge, got {}",
-        sim_mix.damage().gearbox_health
+        !sim_mix.state.last_shift_crunched,
+        "queued Reverse + next held Reverse tick on active hold must not double-crunch"
     );
+    assert!((sim_mix.damage().gearbox_health - 1.0).abs() < 1e-5);
 
     // Same-tick queued `select_gear(0)` followed immediately by held Reverse tick (no prior hold)
-    // also arbitrates to a single `-0.08` charge.
+    // also arbitrates to a single crunch with zero wear.
     let mut sim_same = VehicleSim::new(
         cfg,
         TyreCompound::default_for(StageSurface::Gravel),
@@ -2347,13 +2363,14 @@ fn round5_queued_commands_preserve_held_reverse_latch_while_standalone_queues_ch
     );
     sim_same.state.forward_speed_mps = 3.01;
     sim_same.select_gear(0);
+    assert!(sim_same.state.last_shift_crunched);
     sim_same.state.forward_speed_mps = 3.01;
     sim_same.step_fixed_once(&stage, held_r);
     assert!(
-        (sim_same.damage().gearbox_health - 0.92).abs() < 1e-5,
-        "same-tick queued + held Reverse must arbitrate to single -0.08, got {}",
-        sim_same.damage().gearbox_health
+        !sim_same.state.last_shift_crunched,
+        "same-tick queued + held Reverse must arbitrate to single crunch"
     );
+    assert!((sim_same.damage().gearbox_health - 1.0).abs() < 1e-5);
 }
 
 #[test]

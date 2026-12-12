@@ -154,13 +154,9 @@ impl FfbTestSequence {
             self.stop();
             return None;
         }
-        if !ffb.enabled {
-            if self.elapsed_s >= Self::TOTAL_DURATION_S {
-                self.stop();
-                return None;
-            }
-            return Some((0.0, 0));
-        }
+        // Exact retail `RBR!0x004c5de0`, `0x005407b2`, `0x004c5f90` (`A6-O3-3`): `FF_TEST`
+        // diagnostic pulses run even when `FRCFEEDBK = OFF` (`!ffb.enabled`), still honoring
+        // `ffb.gain` (`[0x1660ed8]`) and `ffb.invert` (`[0x1660edc]`).
         let gain = if ffb.gain.is_finite() {
             ffb.gain.clamp(0.0, 1.5)
         } else {
@@ -2463,6 +2459,22 @@ mod tests {
         };
         let (f3_inv, m3_inv) = seq.step(0.2, 0.6, &inv_ffb).unwrap();
         assert!((f3_inv - 0.6).abs() < 1e-5 && m3_inv == 6_000);
+
+        // `A6-O3-3` (`RBR!0x004c5de0`, `0x005407b2`, `0x004c5f90`): `FF_TEST` still outputs
+        // diagnostic pulses when `FRCFEEDBK = OFF` (`enabled: false`), honoring `gain`/`invert`.
+        let mut seq_off = FfbTestSequence::default();
+        seq_off.start();
+        let ffb_off = rbr_physics::FfbSettings {
+            enabled: false,
+            gain: 0.75,
+            invert: false,
+            ..ffb
+        };
+        let (f_off, m_off) = seq_off.step(0.2, 0.0, &ffb_off).unwrap();
+        assert!(
+            (f_off - (-0.75)).abs() < 1e-5 && m_off == -7_500,
+            "A6-O3-3: FF_TEST must run when FRCFEEDBK=OFF (got f={f_off}, m={m_off})"
+        );
 
         // Advance past 6.0 s -> finishes cleanly.
         for _ in 0..10 {

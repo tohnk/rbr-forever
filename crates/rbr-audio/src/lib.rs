@@ -2767,7 +2767,9 @@ impl AudioEngine {
                 interior_view: frame.interior_view,
                 music_mode: self.music_mode,
                 vehicle_paused: frame.paused,
-                master_volume: if self.muted { 0.0 } else { 0.80 },
+                // `A3-O3-3`: match `MixerState::new` / `update_vehicle_spatial` / `set_muted(false)`
+                // (`0.85`); retail RBR & NGP apply no `-0.53 dB` replay-only master attenuation.
+                master_volume: if self.muted { 0.0 } else { 0.85 },
                 has_per_wheel_state: true,
                 wheel_speeds_kmh,
                 wheel_grounded: frame.wheel_grounded,
@@ -2874,13 +2876,10 @@ impl AudioEngine {
                 StageEvent::DamageSpeech(kind) => {
                     // Retail `RBR!0x004ab95c`: suppress damage callouts in Replay mode;
                     // `RBR!0x004dd4d0` inserts `Damage` priority ahead of queued `PaceNote`s.
-                    // Retail `CCarSound::OnEngineFire` (`0x004ae3a0`) / `OnDamper` (`0x004ae260`)
-                    // swap `SuspensionBroke` (`weve_got_fire.ogg`) and `EngineFire` (`sus_broke.ogg`).
-                    let retail_idx = match kind {
-                        DamageSpeechKind::SuspensionBroke => DamageSpeechKind::EngineFire.index(),
-                        DamageSpeechKind::EngineFire => DamageSpeechKind::SuspensionBroke.index(),
-                        other => other.index(),
-                    };
+                    // `NGP.dll!0x100ff001` & `0x100ff07b` unconditionally patch `RBR!0x004ae3c4`
+                    // (`6 -> 7`, `weve_got_fire`) and `RBR!0x004ae2ef` (`7 -> 6`, `sus_broke`) at
+                    // load time, fixing vanilla 1.02's swap (`A4-O3-3`).
+                    let retail_idx = kind.index();
                     if self.music_mode != MusicMode::Replay
                         && let Some(clip) = &self.sfx.damage_speech[retail_idx]
                     {
@@ -5500,8 +5499,43 @@ mod tests {
         });
         let (loaded, _) = ae.shared_params.load_with_gen();
         assert!(!loaded.engine_running, "replay engine must mute below engine_min_rpm");
+        assert!(
+            (loaded.master_volume - 0.85).abs() < 1e-6,
+            "A3-O3-3: update_replay_frame must use 0.85 master_volume matching live driving (got {})",
+            loaded.master_volume
+        );
         assert!(loaded.wheel_slips[0] > 2.0 && loaded.wheel_slip_vels_mps[0] > 20.0);
         assert!(loaded.wheel_slips[2] < 0.1 && loaded.wheel_slip_vels_mps[2] < 0.5);
+
+        // `A4-O3-3` (`NGP.dll!0x100ff001` & `0x100ff07b`): NGP 7.5 rev 779 patches vanilla's
+        // `0x004ae3c4` (`6->7`) and `0x004ae2ef` (`7->6`) swap at load time, so `SuspensionBroke`
+        // enqueues `sus_broke` (idx 5) and `EngineFire` enqueues `weve_got_fire` (idx 6) unswapped.
+        let mut ae_dmg = AudioEngine::new(Path::new("/nonexistent_rbr"), "synthetic", true);
+        let sus_clip = Arc::new(AudioClip {
+            sample_rate: 44_100,
+            samples: vec![0.25; 111],
+        });
+        let fire_clip = Arc::new(AudioClip {
+            sample_rate: 44_100,
+            samples: vec![0.50; 222],
+        });
+        ae_dmg.sfx.damage_speech[DamageSpeechKind::SuspensionBroke.index()] = Some(sus_clip);
+        ae_dmg.sfx.damage_speech[DamageSpeechKind::EngineFire.index()] = Some(fire_clip);
+        ae_dmg.handle_stage_events(&[
+            rbr_gameplay::StageEvent::DamageSpeech(DamageSpeechKind::SuspensionBroke),
+            rbr_gameplay::StageEvent::DamageSpeech(DamageSpeechKind::EngineFire),
+        ]);
+        let mut cmds = Vec::new();
+        for (_seq, c) in ae_dmg.mailbox.inner.lock().unwrap().queue.drain(..) {
+            if let AudioCommand::EnqueueSpeechClip { clip, .. } = c {
+                cmds.push(clip.samples.len());
+            }
+        }
+        assert_eq!(
+            cmds,
+            vec![111, 222],
+            "A4-O3-3: NGP patches STAGE-B-S6-1 swap so SuspensionBroke->sus_broke(111) and EngineFire->weve_got_fire(222)"
+        );
     }
 
     #[test]

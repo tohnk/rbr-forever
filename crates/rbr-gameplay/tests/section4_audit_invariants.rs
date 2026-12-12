@@ -3240,9 +3240,14 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
             let b2 = school.lessons.iter().find(|l| l.code == "B2").unwrap();
             let mut b2_fast = SchoolTriggerSession::for_lesson_with_dls(b2, Some(&b2_dls));
             b2_fast.update_with_inputs(55.0, 0.0, 1.0, 0.0, 0.0, Some(795.0), false, 0.1);
-            assert_eq!(
-                b2_fast.zone_status[1], 0,
-                "A4-O3-1: B2 zone[1] (min=0.0, max=40.0) must be skipped per RBR!0x00497dd0"
+            assert!(
+                !b2_fast.hud_objective_prompt().contains("FAIL: ABOVE"),
+                "A4-O3-1: B2 zone[1] (min=0.0, max=40.0) must be skipped per RBR!0x00497dd0, got prompt: {}",
+                b2_fast.hud_objective_prompt()
+            );
+            assert!(
+                b2_fast.evaluate_exercise_grade(25.0, b2).is_ok(),
+                "A4-O3-1: B2 zone[1] (min=0.0, max=40.0) must not fail exercise grade at 55 km/h"
             );
         }
     }
@@ -3517,13 +3522,17 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
         StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
     ));
 
-    // RG-12: TelemetryData::total_steps uses vehicle.physics_steps when non-zero!
+    // RG-12 + A4-O3-4 (`NGP.dll!0x1005a8e6`): TelemetryData::total_steps scales our 300 Hz
+    // `vehicle.physics_steps` into NGP 7.5's exact 720 Hz substep counter (`1500 * 720 / 300 = 3600`).
     let veh_phys = VehicleState {
         physics_steps: 1500,
         ..VehicleState::default()
     };
     let pkt = NgpTelemetryPacket::from_live(&s_bw, &veh_phys, &CarInputs::default(), None, None, 0.016);
-    assert_eq!(pkt.total_steps, 1500, "RG-12: total_steps must come from physics substep counter");
+    assert_eq!(
+        pkt.total_steps, 3600,
+        "RG-12 / A4-O3-4: total_steps must scale 300 Hz physics_steps into NGP 720 Hz ticks"
+    );
 }
 
 #[test]

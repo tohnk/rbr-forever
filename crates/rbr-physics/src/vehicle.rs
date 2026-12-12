@@ -1884,7 +1884,7 @@ impl VehicleSim {
         // out of 1st gear (`current_gear == 2`) whenever `|speed| > 2.7777779 m/s` (`10.0 km/h`).
         if self.powertrain.neutral_lock
             && self.powertrain.current_gear == 2
-            && self.state.forward_speed_mps.abs() > 2.777_777_9
+            && self.state.forward_speed_mps.abs() > 2.777_778
         {
             return;
         }
@@ -5938,8 +5938,10 @@ mod snapshot_tests {
 
         // `A2-O3-5` (2): `set_damage` killing engine stalls at 0 RPM; applying a repaired live
         // engine via `set_damage` must clear `stalled`, zero `low_rpm_steps*`, and restore idle.
-        let mut dead = VehicleDamageState::default();
-        dead.engine_alive = false;
+        let dead = VehicleDamageState {
+            engine_alive: false,
+            ..VehicleDamageState::default()
+        };
         sim.set_damage(dead);
         assert!(sim.state.stalled && sim.powertrain.engine_omega == 0.0);
         sim.set_damage(VehicleDamageState::default());
