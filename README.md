@@ -157,9 +157,9 @@ cargo build --release -p rbr-viewer
 
 ### Project Documentation
 
-- [plan.md](plan.md) — Roadmap, current snapshot, restore points, and Stage A / Stage B policy
+- [plan.md](plan.md) — Roadmap, current snapshot, and restore points
 - [parity-roadmap.md](parity-roadmap.md) — Visual/behavioral parity tiers (Tiers 1–4) & bottom-up static binary coverage ledger
-- [parity-audit.md](parity-audit.md) — Ghidra-first parity audit workflow (`tiered`, `broad`, `broad-cautious`)
+- [parity-audit.md](parity-audit.md) — Ghidra-first parity audit workflow (`tiered`, `broad`, `broad-cautious`) and Stage A / Stage B bug categories
 - [stage-b-backlog.md](stage-b-backlog.md) — Catalog of original-game quirks preserved 1:1 on `main`
 - [workflow.md](workflow.md) — Clean-room reverse-engineering, SQLite recovery map, and CodeQL workflow
 - [audit-archive.md](audit-archive.md) — Completed audit history and test/oracle records

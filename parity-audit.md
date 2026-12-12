@@ -1,31 +1,38 @@
 # RSF RBR — Ghidra-First Parity Audit Workflow (`parity-audit.md`)
 
-Instantiates [/Volumes/Extreme/antigravity/audit-methodology.md](/Volumes/Extreme/antigravity/audit-methodology.md) for `rbr-forever`. Follows `~/.gemini/GEMINI.md` and [GEMINI.md](GEMINI.md) hard boundaries, High/Medium/Low ASAP bug policy, commit grouping, and Merge Gate.
+Instantiates [/Volumes/Extreme/antigravity/parity-audit-methodology.md](/Volumes/Extreme/antigravity/parity-audit-methodology.md) for `rbr-forever`. Follows `~/.gemini/GEMINI.md` and [GEMINI.md](GEMINI.md) hard boundaries, High/Medium/Low ASAP bug policy, commit grouping, and Merge Gate.
 
 ---
 
-## 1. Core Principle: Bug Audit = Parity Audit
+## 1. Ground-Truth Oracles & Stage A vs. Stage B Categorization
 
-For `rbr-forever`, **a bug audit and a binary parity audit are the same thing**: any divergence between our Rust implementation and shipped offline **RBR 1.02 SSE + NGP 7.5 rev 779 + RSF/BTB** binaries/assets is a **Category 1 bug** unless explicitly classified as:
-- a faithful **Category 2 / 3b** original-game quirk preserved 1:1 on `main` ([stage-b-backlog.md](stage-b-backlog.md)), or
-- a **Category 3a** boundary safety guard preventing UB/crash/OOM/`NaN` on invalid inputs while preserving 1:1 valid-input behavior ([plan.md](plan.md)).
-
-Every audit pass MUST ground behavioral, numerical, layout, audio, rendering, and lifecycle claims directly in our ground-truth oracles — never Rust-only reading alone:
+Per [/Volumes/Extreme/antigravity/parity-audit-methodology.md](/Volumes/Extreme/antigravity/parity-audit-methodology.md) (§1 & §3), **a bug audit and a binary parity audit are the same thing** on `rbr-forever`: every behavioral, numerical, layout, audio, rendering, and lifecycle claim MUST be grounded directly in our retail oracles (never Rust-only reading alone):
 - `analysis/recovery/index.sqlite` (navigational atlas: symbols, call graph, RTTI vtables, hooks, claims, gaps)
-- `out/ghidra_exports/` & `objdump -d -M intel` on `out/rbr_game/` / `out/rbr_binaries/` binaries (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5 rev 779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`, offline RSF plugins)
+- `out/ghidra_exports/` & `objdump -d -M intel` on `out/rbr_game/` / `out/rbr_binaries/` (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5 rev 779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`, offline RSF plugins)
 - Shipped game assets under `out/rbr_game/` (`physics.rbz`, `AudioFMOD/*.bank`, `.dls`, `.lbs`, `.sgc`, `Strings/`, `Plugins/`, etc.)
 
 Speculative claims lacking binary/asset verification must be marked `Hypothesis` and independently verified or disproven in the main session before any edit.
+
+### RBR Stage A (`main`) vs. Stage B Bug Categorization
+
+| Category | RBR Scope | Stage A (`main` — 1:1 Faithful Baseline) | Stage B (Post-Baseline) |
+| --- | --- | --- | --- |
+| **Cat. 1 — Our Implementation Bugs & Parity Gaps** | Any verified objective mismatch (High, Medium, Low) in `crates/` relative to shipped offline RBR 1.02 SSE + NGP 7.5 rev 779 + RSF/BTB binaries/assets, crashes/panics/UB/OOM, state leaks, caller regressions, reachable `NaN`/`Inf`, or RT-audio heap allocations. | **Fix ASAP in the same round** with a discriminating test (counts toward `o_O` and `c_I`; never defer verified objective Low bugs). | — |
+| **Cat. 2 — Original-Game Gameplay/Physics Bugs & Quirks** | Retail RBR/NGP 7.5 physics approximations, constants, format quirks, or unintended retail bugs affecting driving, setups, timing, or rules. | **Keep faithful 1:1**; log newly discovered quirks with `(artifact_id, va)` and impact in [stage-b-backlog.md](stage-b-backlog.md). | Optional fixes gated behind a fidelity flag (`AuthenticNgp75` default) or downstream branch. |
+| **Cat. 3a — Original-Game Crashes / UB / OOM / `NaN`** | Inputs where the original C++ binary segfaults, hits UB, OOMs, or divides by zero into `NaN`/`Inf`. | **Guard safely at the boundary** while keeping 100% 1:1 parity on valid inputs. | Revisit if richer UX/recovery is desired. |
+| **Cat. 3b — Original-Game Non-Gameplay Glitches** | Non-crashing retail menu, UI, string, shader, or cosmetic glitches that do not alter driving/physics/stage rules. | **Keep faithful 1:1** (not a Cat. 1 bug); log newly discovered quirks in [stage-b-backlog.md](stage-b-backlog.md). | Fix freely on top of Stage A. |
+
+- **Zero undocumented divergences:** Any user-approved Stage A deviation from valid retail behavior must be recorded in `analysis/knowledge/divergences.jsonl` (none exist yet).
 
 ---
 
 ## 2. Runtime & Gating Profiles (Model-Agnostic, Always `xhigh`)
 
-Profiles are strictly **model-agnostic** (do not hard-code specific model names). **Always use `xhigh` / maximum reasoning effort** regardless of which model runs as coordinator or investigator, and independently verify every investigator claim in the main session before editing or dismissing it.
+Profiles are strictly **model-agnostic** (always run at **`xhigh` / maximum reasoning effort** regardless of model) and share independent main-session verification, universal shrinking inner regression fan-out, dual-window convergence (`outer_history` + `inner_history` with reset after architectural escalation), and automatic Merge Gate + close on a clean fresh outer pass:
 
 | Profile | Discovery Sharding | Inner Regression Fan-Out | Manual Approval Gates |
 | --- | --- | --- | --- |
-| **`tiered`** *(Sub-Sliced)* | Each axis below is further split into cohesive owner slices `S1..Sk` + thin seam slice `F` (`1` read-only investigator per slice). | **Shrinking per slice:** re-reviews only slices modified/impacted in the prior fix pass; skips clean untouched slices. | **Outer-gated by default** (loops inner regression automatically until clean or escalation; stops for manual approval before each fresh Outer Discovery round). *(Optional cautious mode gates inner batches too.)* |
+| **`tiered`** *(Sub-Sliced)* | Each axis below is split into cohesive owner slices `S1..Sk` + thin seam slice `F` (`1` read-only investigator per slice). | **Shrinking per slice:** re-reviews only slices modified/impacted in the prior fix pass; skips clean untouched slices. | **Outer-gated by default** (loops inner regression automatically until clean or escalation; stops for manual approval before each fresh Outer Discovery round). *(Optional cautious mode gates inner batches too.)* |
 | **`broad`** *(Default)* | `1` read-only investigator per broad axis (`A1..A6`); **all 6 axes** run together on every Outer Discovery round. | **Shrinking per axis:** re-reviews only axes modified/impacted in the prior fix pass (e.g., `6 -> 4 -> 2 -> 0`); skips clean untouched axes. | **Outer-gated:** stops for manual approval before each fresh 6-axis Outer Discovery round (`[MANUAL GATE 1]`); runs verification, fixes, and shrinking inner regression rounds **autonomously** through convergence or escalation. |
 | **`broad-cautious`** *(Quota-Cautious)* | `1` read-only investigator per broad axis (`A1..A6`); **all 6 axes** run together on every Outer Discovery round. | **Shrinking per axis:** re-reviews only modified/impacted axes; skips clean untouched axes. | **Batch-gated:** stops for manual approval before **every** subagent batch — both Outer Discovery (`[MANUAL GATE 1]`) and every Inner Regression batch (`[MANUAL GATE 2]`). |
 
@@ -46,33 +53,9 @@ Active partition for `audit/ghidra-broad-axis-parity` (future audits may define 
 
 ---
 
-## 4. RBR-Specific Loop & Convergence Rules
-
-Follows the full nested loop and dual-window convergence policy in [/Volumes/Extreme/antigravity/audit-methodology.md](/Volumes/Extreme/antigravity/audit-methodology.md) (§4):
+## 4. RBR Ledger, Hygiene & Auto-Close Rules
 
 - **On-disk ledger:** `out/tmp/cheap-parity-audit-ledger.md` on the active `audit/ghidra-broad-axis-parity` branch (`out/tmp/parity-audit-ledger.md` for future audit branches; always under git-ignored `out/tmp/`).
-- **Dual convergence windows:**
-  - `inner_history = [c_1, c_2, ...]` starts fresh (`[]`) on every new inner regression loop and resets (`[]`) after an inner escalation lands an architectural exit.
-  - `outer_history = [o_1, o_2, ...]` persists across inner regression loops (picking back up on Outer Round `O + 1`) and resets (`[]`) after an outer escalation lands an architectural exit.
-  - Both windows use the exact same **Green** (`k < 3` or `h_k < h_{k-2}`), **Yellow** (`k >= 3 && h_k >= h_{k-2}` → qualitative check of the 4 structural signatures), and **Red** (`k >= 5 && h_k >= h_{k-4}` → automatic `NON_CONVERGENCE_ESCALATION`) gates, counting **all verified objective bugs across High, Medium, and Low** (never deferring objective Lows).
-- **Read-only investigator hygiene:** Investigators NEVER edit files and NEVER run `cargo` builds/tests (avoiding `target/` lock contention). Main session is the sole writer and test/Clippy runner.
-- **Retail quirk exclusion:** Intentional Stage A quirks in [stage-b-backlog.md](stage-b-backlog.md) are **not** Cat. 1 bugs — keep faithful 1:1 and only log newly discovered undocumented retail quirks there.
-- **Automatic Close & Merge on Clean Outer Pass:** Once a fresh full-scope Outer Discovery round returns `o_O == 0` (**`0` verified objective bugs across all active axes/slices together**), automatically run the `GEMINI.md` Merge Gate (plus `python3 -B analysis/tools/rust_inventory.py check && python3 -B analysis/tools/rust_inventory.py stale-refs` when `analysis/knowledge/` changes), archive results in [audit-archive.md](audit-archive.md) and [plan.md](plan.md) in a separate `docs:` commit, merge `--no-ff` into `main`, and delete the audit branch.
-
----
-
-## 5. Ticket Packet Schema & Mode Charters
-
-1. **Ticket Packet:**
-   ```text
-   ID: A<1-6>-O<outer>-<n> | Severity: Blocking | Low-Objective | Cat2-Quirk | Deferred | Policy
-   Location: <path:line> (<symbol>)
-   Oracle: <artifact_id:0xVA or shipped asset path + exact observed constant/formula>
-   Evidence: Verified (<objdump/sqlite/file read>) | Hypothesis (<needs main-session check>)
-   Mechanism & Counterexample: <exact input / call path / discrepancy>
-   Blast Radius: <callers, downstream crates, or sibling sites>
-   Boundary Notes (optional): <assumed cross-crate contract for A6 / other axes>
-   ```
-2. **Mode Charters (include in every read-only `xhigh` investigator prompt):**
-   - **`DISCOVERY`:** Read-only. Audit *only* your assigned axis/slice against `index.sqlite`, `out/ghidra_exports/`, `objdump`, and shipped `out/rbr_game/` assets. Emit compact Ticket Packets + Boundary Notes, or `CLEAN (0 findings)`. Respect `exclusions` (`Previously Disproven`, `DEF-*`, `stage-b-backlog.md`) unless providing a new concrete counterexample. Never edit files. Never run `cargo`.
-   - **`REGRESSION_REVIEW`:** Read-only. Scope *strictly* to the provided `git diff`, frozen tickets + dispositions, immediate callers/callees, discriminating tests, and `Disproven` claims. Verify root-cause + sibling closure, zero caller/shared-state regressions, discriminating test validity, and `Disproven` disproofs. **Hard Scope Fence:** park unrelated spots under `Next Outer Round` without changing `blocking_count`. End with `blocking_count: <N>` and `REGRESSION_REVIEW: CLEAN | BLOCKED`.
+- **Read-only investigator hygiene:** Investigators NEVER edit files and NEVER run `cargo` builds/tests (preventing `target/` lock contention). Main session is the sole writer and test/Clippy runner.
+- **Automatic Close & Merge on Clean Outer Pass:** Once a fresh full-scope Outer Discovery round returns `o_O == 0` (**`0` verified Cat. 1 bugs across all active axes/slices together**), automatically run the `GEMINI.md` Merge Gate (plus `python3 -B analysis/tools/rust_inventory.py check && python3 -B analysis/tools/rust_inventory.py stale-refs` when `analysis/knowledge/` changes), archive results in [audit-archive.md](audit-archive.md) and [plan.md](plan.md) in a separate `docs:` commit, merge `--no-ff` into `main`, and delete the audit branch.
+- **Ticket Packet & Mode Charters:** Use the Ticket Packet schema and `DISCOVERY` / `SEAM` / `REGRESSION_REVIEW` / `FINAL_SIGN_OFF` charters in [/Volumes/Extreme/antigravity/parity-audit-methodology.md](/Volumes/Extreme/antigravity/parity-audit-methodology.md) (§6), passing `stage-b-backlog.md`, `Previously Disproven`, and `DEF-*` exclusions on Outer Round 2+.

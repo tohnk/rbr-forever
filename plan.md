@@ -39,15 +39,6 @@ Phases 1–6 (archived in [plan-archive.md](plan-archive.md)), all Stage 1A–1D
 
 ---
 
-## Policy for Original-Game Bugs vs. Faithful Quirks (Stage A vs. Stage B)
+## Original-Game Bug Policy (Stage A vs. Stage B)
 
-Keep **Stage A (1:1 faithful baseline on `main`)** cleanly separated from **Stage B (post-baseline improvements)** so fidelity remains measurable:
-
-| Category | Scope | Stage A (1:1 Faithful Baseline on `main`) | Stage B (Post-Baseline) |
-| --- | --- | --- | --- |
-| **Cat. 1 — Our Implementation Bugs & Fidelity Gaps** | Bugs, state leaks, crashes, or behavioral/numerical mismatches introduced by our Rust code relative to the shipped binaries/assets. | **Fix all verified objective bugs (High, Medium, and Low) ASAP in the same round before merge; defer only ambiguous / non-objective items.** | — |
-| **Cat. 2 — Original-Game Gameplay/Physics Bugs & Quirks** | Retail RBR/NGP 7.5 physics approximations, constants, format quirks, or unintended retail bugs that affect driving, setups, timing, or rules. | **Keep faithful 1:1** (log notable quirks in [stage-b-backlog.md](stage-b-backlog.md)). | Optional fixes gated behind an explicit `FidelityMode` flag (`AuthenticNgp75` stays default). |
-| **Cat. 3a — Original-Game Crashes / UB / OOM / `NaN`** | Inputs where the original C++ binary segfaults, hits UB, OOMs, or divides by zero into `NaN`/`Inf`. | **Guard safely at the boundary** while keeping 1:1 parity on valid inputs. | Revisit if richer UX/recovery is desired. |
-| **Cat. 3b — Original-Game Non-Gameplay Glitches** | Non-crashing retail menu, UI, string, or cosmetic glitches without changing driving/physics/stage rules. | **Keep faithful (or untouched) and log in [stage-b-backlog.md](stage-b-backlog.md)** with `(artifact_id, va)` and impact. | Fix freely on top of Stage A. |
-
-- **Zero undocumented divergences:** Any intentional Stage A deviation from valid retail behavior must be tracked in `analysis/knowledge/divergences.jsonl` (none exist yet).
+Authoritative Stage A (`main` 1:1 faithful baseline) vs. Stage B (`Cat. 1 / 2 / 3a / 3b`) categorization rules live in [parity-audit.md](parity-audit.md) (with faithful retail quirks cataloged in [stage-b-backlog.md](stage-b-backlog.md)).
