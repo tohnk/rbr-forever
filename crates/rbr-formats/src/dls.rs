@@ -1128,19 +1128,18 @@ impl DlsCameraTimelinePlayer {
         {
             fov_h_deg = v;
         }
-        // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook): substitute `0.5 m`
-        // (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m` (or non-finite).
+        // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook) & `RBR!0x0048a149`
+        // (`A1-O3-4`): substitute `0.5 m` (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m`
+        // (or non-finite), otherwise copy `desc.param5` verbatim without synthetic floor/cap.
         let near_clip = desc
             .map(|d| {
                 if !d.param5.is_finite() || d.param5 <= 0.01 {
                     0.5
-                } else if d.param5 <= 2.0 {
-                    d.param5.max(0.05)
                 } else {
-                    0.25
+                    d.param5
                 }
             })
-            .unwrap_or(0.25);
+            .unwrap_or(0.5);
 
         let target_id = desc.map_or(0, |d| d.target_id);
         let target_phys = if target_id == u32::MAX {
@@ -2294,14 +2293,13 @@ impl DlsFile {
             } else {
                 None
             };
-            // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook): substitute `0.5 m`
-            // (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m` (or non-finite).
+            // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook) & `RBR!0x0048a149`
+            // (`A1-O3-4`): substitute `0.5 m` (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m`
+            // (or non-finite), otherwise copy `desc.param5` verbatim without synthetic floor/cap.
             let near_clip = if !desc.param5.is_finite() || desc.param5 <= 0.01 {
                 0.5
-            } else if desc.param5 <= 50.0 {
-                desc.param5.max(0.05)
             } else {
-                0.15
+                desc.param5
             };
             zones.push(DlsTvCameraZone {
                 cam_id,
@@ -3673,6 +3671,62 @@ mod tests {
             assert!((idle_pl.current_t - idle_pl.end_t).abs() < 1e-5);
             assert!(idle_pl.take_reset_driveline_triggers(), "flags & 0x8 must set reset flag");
             assert!(!idle_pl.take_reset_driveline_triggers());
+        }
+    }
+
+    #[test]
+    fn outer_r3_a1_o3_4_dls_near_clip_verbatim_above_001() {
+        // Exact `NGP.dll!0x100089cb..0x100089ee` & `RBR!0x0048a149` (`A1-O3-4`):
+        // substitute `0.5` iff `param5 <= 0.01` (or non-finite); preserve all `> 0.01` verbatim
+        // (including `0.011..0.027` shipped cams and `> 2.0`/`> 50.0` without artificial clamps).
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps.is_dir() {
+            return;
+        }
+        let t36_path = maps.join("track-36_M.dls");
+        if t36_path.is_file() {
+            let mut d36 = DlsFile::parse(&std::fs::read(&t36_path).unwrap()).unwrap();
+            let zones = d36.tv_camera_zones();
+            let cam_tiny = zones
+                .iter()
+                .find(|z| z.cam_id == 78119)
+                .expect("track-36_M.dls cam 78119");
+            assert!(
+                cam_tiny.near_clip > 0.01 && cam_tiny.near_clip < 0.02,
+                "A1-O3-4: cam 78119 param5=0.011 must not be clamped up to 0.05, got {}",
+                cam_tiny.near_clip
+            );
+            // Verify boundary values `0.01 -> 0.5`, `0.011 -> 0.011`, `60.0 -> 60.0` directly.
+            if let Some(d) = d36.camera_descriptors.iter_mut().find(|d| d.cam_id == 78119) {
+                d.param5 = 0.01;
+            }
+            let z = d36.tv_camera_zones().into_iter().find(|z| z.cam_id == 78119).unwrap();
+            assert!((z.near_clip - 0.5).abs() < 1e-6, "param5=0.01 must map to 0.5, got {}", z.near_clip);
+            if let Some(d) = d36.camera_descriptors.iter_mut().find(|d| d.cam_id == 78119) {
+                d.param5 = 60.0;
+            }
+            let z2 = d36.tv_camera_zones().into_iter().find(|z| z.cam_id == 78119).unwrap();
+            assert!((z2.near_clip - 60.0).abs() < 1e-5, "param5=60.0 must stay verbatim, got {}", z2.near_clip);
+        }
+        let d4_path = maps.join("track-4_M.dls");
+        if d4_path.is_file() {
+            let mut d4 = DlsFile::parse(&std::fs::read(&d4_path).unwrap()).unwrap();
+            let pl = DlsCameraTimelinePlayer::from_dls(&d4, "MainMenu", "main_menu").unwrap();
+            for d in &mut d4.camera_descriptors {
+                d.param5 = 0.015;
+            }
+            let p1 = pl.evaluate(&d4, None).unwrap();
+            assert!((p1.near_clip - 0.015).abs() < 1e-6, "timeline param5=0.015 got {}", p1.near_clip);
+            for d in &mut d4.camera_descriptors {
+                d.param5 = 0.01;
+            }
+            let p2 = pl.evaluate(&d4, None).unwrap();
+            assert!((p2.near_clip - 0.5).abs() < 1e-6, "timeline param5=0.01 got {}", p2.near_clip);
+            for d in &mut d4.camera_descriptors {
+                d.param5 = 3.5;
+            }
+            let p3 = pl.evaluate(&d4, None).unwrap();
+            assert!((p3.near_clip - 3.5).abs() < 1e-5, "timeline param5=3.5 got {}", p3.near_clip);
         }
     }
 }

@@ -2703,10 +2703,13 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     for _ in 0..12 {
         live_sim.step_fixed_once(&stage, rev_in);
     }
+    // `A2-O3-3` (`RBR!0x005093f2..0x00509475`, `NGP.dll!0x1004740e..0x10047463`): rejecting Reverse
+    // above 3 m/s drops to Neutral cleanly without subtracting `-0.08` from `gear_health[0]`.
     assert!(
-        (live_sim.state.gearbox_health - 0.92).abs() < 1e-4,
-        "live held H-shifter Reverse debounce must charge -0.08 once (0.92), got {}",
-        live_sim.state.gearbox_health
+        (live_sim.state.gearbox_health - 1.0).abs() < 1e-4 && live_sim.state.gear_idx == 1,
+        "live held H-shifter Reverse lockout must drop to Neutral without -0.08 wear (health={}, gear={})",
+        live_sim.state.gearbox_health,
+        live_sim.state.gear_idx
     );
     live_sim.step_fixed_once(&stage, CarInputs { direct_gear: Some(2), ..base_in });
     for _ in 0..180 {
@@ -2718,8 +2721,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         "deterministic replay held Reverse + re-engage 1st must match live H-shifter bit-for-bit"
     );
 
-    // Releasing Reverse for 1 tick disarms held-gate lockout so a fresh second Reverse slam pays
-    // another -0.08 crunch (0.92 -> 0.84) and diverges from an unbroken 12-tick hold, matching live!
+    // Releasing Reverse for 1 tick and re-slamming Reverse preserves Neutral lockout and 1.0 health.
     let rpl_rev_reslam = make_rpl(vec![
         pkt(360, throttle_ctrl(0, 0)),
         pkt(5, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
@@ -2739,9 +2741,9 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     );
     assert_eq!(res_reslam.summary.shift_events, 1);
     assert!(
-        (res_hold.summary.final_gearbox_health - 0.92).abs() < 1e-4
-            && (res_reslam.summary.final_gearbox_health - 0.84).abs() < 1e-4,
-        "releasing Reverse gate must disarm lockout so a fresh slam charges wear again (hold={}, reslam={})",
+        (res_hold.summary.final_gearbox_health - 1.0).abs() < 1e-4
+            && (res_reslam.summary.final_gearbox_health - 1.0).abs() < 1e-4,
+        "A2-O3-3: Reverse lockout must keep gearbox_health = 1.0 (hold={}, reslam={})",
         res_hold.summary.final_gearbox_health,
         res_reslam.summary.final_gearbox_health
     );
@@ -2844,12 +2846,12 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     assert_eq!(res_600_rel.summary.shift_events, 1);
     assert_eq!(
         res_600_hold.summary.final_fingerprint, res_hold.summary.final_fingerprint,
-        "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold (live 0.92 health) bit-for-bit"
+        "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold bit-for-bit"
     );
     assert!(
-        (res_600_hold.summary.final_gearbox_health - 0.92).abs() < 1e-4
-            && (res_600_rel.summary.final_gearbox_health - 0.84).abs() < 1e-4,
-        "600 Hz zero-substep gate release must disarm Reverse lockout so a second slam pays wear (hold={}, rel={})",
+        (res_600_hold.summary.final_gearbox_health - 1.0).abs() < 1e-4
+            && (res_600_rel.summary.final_gearbox_health - 1.0).abs() < 1e-4,
+        "A2-O3-3: 600 Hz Reverse lockout preserves 1.0 health (hold={}, rel={})",
         res_600_hold.summary.final_gearbox_health,
         res_600_rel.summary.final_gearbox_health
     );
@@ -2933,34 +2935,24 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
 
         assert_eq!(
             res_same.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
-            "{hz} Hz same-sample queued+held Reverse must deduplicate to 1 charge (0.92)"
+            "{hz} Hz same-sample queued+held Reverse must match single queued Reverse bit-for-bit"
         );
         assert!(
-            (res_q1.summary.final_gearbox_health - 0.92).abs() < 1e-4
-                && (res_same.summary.final_gearbox_health - 0.92).abs() < 1e-4,
-            "{hz} Hz single / deduplicated Reverse charge must yield 0.92 health (q1={}, same={})",
-            res_q1.summary.final_gearbox_health,
-            res_same.summary.final_gearbox_health
+            (res_q1.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_same.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_q2.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_q_then_h.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_h_rel_on.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_h_rel_before.summary.final_gearbox_health - 1.0).abs() < 1e-4,
+            "{hz} Hz Reverse lockouts must keep gearbox_health = 1.0 per RBR!0x005093f2 / NGP!0x1004740e"
         );
-        assert!(
-            (res_q2.summary.final_gearbox_health - 0.84).abs() < 1e-4,
-            "{hz} Hz two separate queued Reverse samples must charge 2x (0.84 vs 0.92), got {}",
-            res_q2.summary.final_gearbox_health
+        assert_eq!(
+            res_q_then_h.summary.trajectory_hash_u64, res_q2.summary.trajectory_hash_u64,
+            "{hz} Hz separate queued then fresh held Reverse must match two separate queued Reverse samples"
         );
-        assert!(
-            (res_q_then_h.summary.final_gearbox_health - 0.84).abs() < 1e-4
-                && res_q_then_h.summary.trajectory_hash_u64 == res_q2.summary.trajectory_hash_u64,
-            "{hz} Hz separate queued then fresh held Reverse must charge 2x (0.84), not merge across zero-substep ticks (got {})",
-            res_q_then_h.summary.final_gearbox_health
-        );
-        assert!(
-            (res_h_rel_on.summary.final_gearbox_health - 0.84).abs() < 1e-4
-                && (res_h_rel_before.summary.final_gearbox_health - 0.84).abs() < 1e-4
-                && res_h_rel_on.summary.trajectory_hash_u64
-                    == res_h_rel_before.summary.trajectory_hash_u64,
-            "{hz} Hz releasing held Reverse on the queued-Reverse sample must match releasing one zero-substep tick earlier (0.84; on={}, before={})",
-            res_h_rel_on.summary.final_gearbox_health,
-            res_h_rel_before.summary.final_gearbox_health
+        assert_eq!(
+            res_h_rel_on.summary.trajectory_hash_u64, res_h_rel_before.summary.trajectory_hash_u64,
+            "{hz} Hz releasing held Reverse on the queued-Reverse sample must match releasing one zero-substep tick earlier"
         );
     }
 }
@@ -3238,7 +3230,9 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
         "RG-11: B5 must exempt car damage from SeverityMax cap"
     );
 
-    // RG-3: B2 zone[1] (`min=0, max=40 km/h` from target=20 ± 20 fallback) fails if speed > 40 km/h!
+    // `A4-O3-1` (`RBR!0x00497dd0..0x00497e18`): speed-zone evaluation skips any zone with
+    // `min_speed_kmh == 0.0` OR `max_speed_kmh == 0.0`! On Rally School `B2` (`track-87_M.dls`),
+    // `zone[1]` resolves to `(0.0, 40.0)`, so crossing at 55 km/h MUST NOT fail `zone[1]`.
     if let Some(root) = game_root() {
         let b2_dls_path = root.join("Maps/track-87_M.dls");
         if b2_dls_path.is_file() {
@@ -3246,9 +3240,9 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
             let b2 = school.lessons.iter().find(|l| l.code == "B2").unwrap();
             let mut b2_fast = SchoolTriggerSession::for_lesson_with_dls(b2, Some(&b2_dls));
             b2_fast.update_with_inputs(55.0, 0.0, 1.0, 0.0, 0.0, Some(795.0), false, 0.1);
-            assert!(
-                b2_fast.evaluate_pass().is_err(),
-                "RG-3: exceeding B2 zone[1] 40 km/h ceiling (min=0) must fail"
+            assert_eq!(
+                b2_fast.zone_status[1], 0,
+                "A4-O3-1: B2 zone[1] (min=0.0, max=40.0) must be skipped per RBR!0x00497dd0"
             );
         }
     }

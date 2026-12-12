@@ -3041,7 +3041,7 @@ impl InputFilterChannelConfig {
         {
             return 1.0;
         }
-        let fade = self.max_speed_fade.clamp(0.0, 0.95);
+        let fade = self.max_speed_fade;
         let speed = speed_mps.abs();
         if speed < self.max_speed_fade_speed {
             1.0 - (speed / self.max_speed_fade_speed) * fade
@@ -3137,37 +3137,43 @@ pub struct InputFilterConfig {
 impl Default for InputFilterConfig {
     fn default() -> Self {
         Self {
-            // Shipped `PC_InputFilter.ini.bak` defaults (`RiseRate=3.0`, `FallRate=5.0`,
-            // `maxSpeedFade=0.5`, `MaxSpeedFadeSpeed=27.0`).
+            // Retail `RBR!0x0048bb70` initializes all 20 filter channels to linear
+            // `(c1 = 1.0, c2 = 0.0, c3 = 0.0)`, and `RBR!0x0048b310` defaults
+            // `[STEER::BUTTON_DIGITAL]` to `RiseRate = 0.3` (`0x3e99999a`), `FallRate = 0.5`
+            // (`0x3f000000`), `MaxSpeedFade = 0.5`, `MaxSpeedFadeSpeed = 27.0` (`A1-O3-1`, `A1-O3-2`).
             steer_digital: InputFilterChannelConfig {
                 active: true,
                 parabolic: false,
                 curve_c1: 1.0,
                 curve_c2: 0.0,
                 curve_c3: 0.0,
-                rise_rate: 3.0,
-                fall_rate: 5.0,
+                rise_rate: 0.3,
+                fall_rate: 0.5,
                 max_speed_fade: 0.5,
                 max_speed_fade_speed: 27.0,
             },
+            // Retail `RBR!0x0048b55c..0x0048b6dc`: `[STEER::STICK]` defaults `Active = true`,
+            // `Parabolic = true`, `MaxSpeedFade = 0.5`, `MaxSpeedFadeSpeed = 27.0`, leaving
+            // `(curve_c1, curve_c2, curve_c3) = (1.0, 0.0, 0.0)` from `0x0048bb70` untouched.
             steer_stick: InputFilterChannelConfig {
                 active: true,
                 parabolic: true,
-                curve_c1: 0.0,
-                curve_c2: 1.0,
+                curve_c1: 1.0,
+                curve_c2: 0.0,
                 curve_c3: 0.0,
                 rise_rate: 0.0,
                 fall_rate: 0.0,
                 max_speed_fade: 0.5,
                 max_speed_fade_speed: 27.0,
             },
-            // Native `RBR!0x0048b310`: absent `[STEER::AXIS]` `Active` and `Parabolic` both default
-            // to `true`, `MaxSpeedFade = 0.3`, `MaxSpeedFadeSpeed = 35.0`.
+            // Retail `RBR!0x0048b6e2..0x0048b862`: `[STEER::AXIS]` defaults `Active = true`,
+            // `Parabolic = true`, `MaxSpeedFade = 0.3`, `MaxSpeedFadeSpeed = 35.0`, leaving
+            // `(curve_c1, curve_c2, curve_c3) = (1.0, 0.0, 0.0)` from `0x0048bb70` untouched.
             steer_axis: InputFilterChannelConfig {
                 active: true,
                 parabolic: true,
-                curve_c1: 0.0,
-                curve_c2: 1.0,
+                curve_c1: 1.0,
+                curve_c2: 0.0,
                 curve_c3: 0.0,
                 rise_rate: 0.0,
                 fall_rate: 0.0,
@@ -3180,7 +3186,7 @@ impl Default for InputFilterConfig {
 
 /// Parses `PC_InputFilter.ini` (or `PC_InputFilter.ini.bak`) per `RBR!0x0048b310`.
 ///
-/// Provenance: rbr_sse_non4gb:0x0048b310
+/// Provenance: rbr_sse_non4gb:0x0048b310, rbr_sse_non4gb:0x0048bb70
 #[must_use]
 pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
     let mut cfg = InputFilterConfig::default();
@@ -3189,84 +3195,56 @@ pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
         cfg.steer_digital.active = sec.get_bool("Active").unwrap_or(cfg.steer_digital.active);
         cfg.steer_digital.rise_rate = sec
             .get_f32("RiseRate")
-            .unwrap_or(cfg.steer_digital.rise_rate)
-            .clamp(0.0, 30.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.rise_rate);
         cfg.steer_digital.fall_rate = sec
             .get_f32("FallRate")
-            .unwrap_or(cfg.steer_digital.fall_rate)
-            .clamp(0.0, 30.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.fall_rate);
         cfg.steer_digital.max_speed_fade = sec
             .get_f32("MaxSpeedFade")
-            .unwrap_or(cfg.steer_digital.max_speed_fade)
-            .clamp(0.0, 0.95);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.max_speed_fade);
         cfg.steer_digital.max_speed_fade_speed = sec
             .get_f32("MaxSpeedFadeSpeed")
-            .unwrap_or(cfg.steer_digital.max_speed_fade_speed)
-            .clamp(0.0, 120.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.max_speed_fade_speed);
     }
 
+    // Retail `RBR!0x0048b55c..0x0048b6dc`: `[STEER::STICK]` reads only `Active`, `Parabolic`,
+    // `MaxSpeedFade`, and `MaxSpeedFadeSpeed` — never `RiseRate`/`FallRate`, and never overwrites
+    // the `(c1 = 1.0, c2 = 0.0, c3 = 0.0)` polynomial coefficients initialized by `0x0048bb70`.
     if let Some(sec) = doc.section("STEER::STICK") {
         cfg.steer_stick.active = sec.get_bool("Active").unwrap_or(cfg.steer_stick.active);
         cfg.steer_stick.parabolic = sec
             .get_bool("Parabolic")
             .unwrap_or(cfg.steer_stick.parabolic);
-        if cfg.steer_stick.parabolic {
-            cfg.steer_stick.curve_c1 = 0.0;
-            cfg.steer_stick.curve_c2 = 1.0;
-            cfg.steer_stick.curve_c3 = 0.0;
-        } else {
-            cfg.steer_stick.curve_c1 = 1.0;
-            cfg.steer_stick.curve_c2 = 0.0;
-            cfg.steer_stick.curve_c3 = 0.0;
-        }
-        cfg.steer_stick.rise_rate = sec
-            .get_f32("RiseRate")
-            .unwrap_or(cfg.steer_stick.rise_rate)
-            .clamp(0.0, 30.0);
-        cfg.steer_stick.fall_rate = sec
-            .get_f32("FallRate")
-            .unwrap_or(cfg.steer_stick.fall_rate)
-            .clamp(0.0, 30.0);
         cfg.steer_stick.max_speed_fade = sec
             .get_f32("MaxSpeedFade")
-            .unwrap_or(cfg.steer_stick.max_speed_fade)
-            .clamp(0.0, 0.95);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_stick.max_speed_fade);
         cfg.steer_stick.max_speed_fade_speed = sec
             .get_f32("MaxSpeedFadeSpeed")
-            .unwrap_or(cfg.steer_stick.max_speed_fade_speed)
-            .clamp(0.0, 120.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_stick.max_speed_fade_speed);
     }
 
+    // Retail `RBR!0x0048b6e2..0x0048b862`: `[STEER::AXIS]` reads only `Active`, `Parabolic`,
+    // `MaxSpeedFade`, and `MaxSpeedFadeSpeed` — never `RiseRate`/`FallRate`, and never overwrites
+    // `(c1 = 1.0, c2 = 0.0, c3 = 0.0)` initialized by `0x0048bb70`.
     if let Some(sec) = doc.section("STEER::AXIS") {
         cfg.steer_axis.active = sec.get_bool("Active").unwrap_or(cfg.steer_axis.active);
         cfg.steer_axis.parabolic = sec
             .get_bool("Parabolic")
             .unwrap_or(cfg.steer_axis.parabolic);
-        if cfg.steer_axis.parabolic {
-            cfg.steer_axis.curve_c1 = 0.0;
-            cfg.steer_axis.curve_c2 = 1.0;
-            cfg.steer_axis.curve_c3 = 0.0;
-        } else {
-            cfg.steer_axis.curve_c1 = 1.0;
-            cfg.steer_axis.curve_c2 = 0.0;
-            cfg.steer_axis.curve_c3 = 0.0;
-        }
-        cfg.steer_axis.rise_rate = sec
-            .get_f32("RiseRate")
-            .unwrap_or(cfg.steer_axis.rise_rate)
-            .clamp(0.0, 30.0);
-        cfg.steer_axis.fall_rate = sec
-            .get_f32("FallRate")
-            .unwrap_or(cfg.steer_axis.fall_rate)
-            .clamp(0.0, 30.0);
         cfg.steer_axis.max_speed_fade = sec
             .get_f32("MaxSpeedFade")
-            .unwrap_or(cfg.steer_axis.max_speed_fade)
-            .clamp(0.0, 0.95);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_axis.max_speed_fade);
         cfg.steer_axis.max_speed_fade_speed = sec
             .get_f32("MaxSpeedFadeSpeed")
-            .unwrap_or(cfg.steer_axis.max_speed_fade_speed)
-            .clamp(0.0, 120.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_axis.max_speed_fade_speed);
     }
 
     cfg
@@ -6166,14 +6144,50 @@ Active = false
             "holding full lock with raw != prev at 27 m/s should decay via FallRate*0.5 toward 0.5, got {hi_decay}"
         );
 
-        // Parabolic stick (`sign(x) * x^2`) with speed fade: raw=0.5 != prev=0.0 -> 0.25 at 0 m/s,
-        // while raw == prev == 0.5 returns 0.5 immediately per 0x0048af90.
-        let stick_low = cfg.steer_stick.step(0.5, 0.0, 0.0, 0.016);
+        // Retail `RBR!0x0048bb70` + `0x0048b310` (`A1-O3-1`): `Parabolic = true` preserves the
+        // `(c1 = 1.0, c2 = 0.0, c3 = 0.0)` linear coefficients until the player adjusts `CURVE1`/`CURVE2`.
+        assert_eq!(cfg.steer_stick.curve_c1, 1.0);
+        assert_eq!(cfg.steer_stick.curve_c2, 0.0);
+        assert_eq!(cfg.steer_stick.curve_c3, 0.0);
+        let stick_linear = cfg.steer_stick.step(0.5, 0.0, 0.0, 0.016);
+        assert!(
+            (stick_linear - 0.5).abs() < 1e-5,
+            "default parabolic=true with c1=1 must stay linear (0.5), got {stick_linear}"
+        );
+        let stick_linear_hi = cfg.steer_stick.step(-0.5, 0.0, 27.0, 0.016);
+        assert!(
+            (stick_linear_hi + 0.25).abs() < 1e-5,
+            "default parabolic=true at 27 m/s speed_scale=0.5 must give -0.25, got {stick_linear_hi}"
+        );
+        // Explicit `CURVE1` polynomial (`c1=0, c2=1, c3=0`) applies `sign(x) * x^2`:
+        let mut custom_stick = cfg.steer_stick;
+        custom_stick.set_curve_coeff(1, 1.0);
+        let stick_low = custom_stick.step(0.5, 0.0, 0.0, 0.016);
         assert!((stick_low - 0.25).abs() < 1e-5, "expected 0.25, got {stick_low}");
-        let stick_same = cfg.steer_stick.step(0.5, 0.5, 0.0, 0.016);
+        let stick_same = custom_stick.step(0.5, 0.5, 0.0, 0.016);
         assert!((stick_same - 0.5).abs() < 1e-6, "expected 0.5, got {stick_same}");
-        let stick_hi = cfg.steer_stick.step(-0.5, 0.0, 27.0, 0.016);
+        let stick_hi = custom_stick.step(-0.5, 0.0, 27.0, 0.016);
         assert!((stick_hi + 0.125).abs() < 1e-5, "expected -0.125, got {stick_hi}");
+
+        // `A1-O3-2`: retail empty-INI defaults (`0.3` / `0.5`), ignored stick/axis RiseRate/FallRate,
+        // and unclamped `max_speed_fade = 1.0` (`RBR!0x0048b3f3`, `0x0048b456`, `0x0048a4e0`).
+        let empty_cfg = parse_input_filter_ini(&IniDoc::parse_str(""));
+        assert!((empty_cfg.steer_digital.rise_rate - 0.3).abs() < 1e-6);
+        assert!((empty_cfg.steer_digital.fall_rate - 0.5).abs() < 1e-6);
+        let ignored_rates = parse_input_filter_ini(&IniDoc::parse_str(
+            "[STEER::BUTTON_DIGITAL]\nRiseRate = 45.0\nFallRate = 55.0\nMaxSpeedFade = 1.0\nMaxSpeedFadeSpeed = 150.0\n\
+             [STEER::STICK]\nRiseRate = 8.0\nFallRate = 9.0\n\
+             [STEER::AXIS]\nRiseRate = 6.0\nFallRate = 7.0\n",
+        ));
+        assert!((ignored_rates.steer_digital.rise_rate - 45.0).abs() < 1e-5);
+        assert!((ignored_rates.steer_digital.fall_rate - 55.0).abs() < 1e-5);
+        assert!((ignored_rates.steer_digital.max_speed_fade - 1.0).abs() < 1e-6);
+        assert!((ignored_rates.steer_digital.max_speed_fade_speed - 150.0).abs() < 1e-5);
+        assert!(ignored_rates.steer_digital.speed_scale(200.0).abs() < 1e-6);
+        assert_eq!(ignored_rates.steer_stick.rise_rate, 0.0);
+        assert_eq!(ignored_rates.steer_stick.fall_rate, 0.0);
+        assert_eq!(ignored_rates.steer_axis.rise_rate, 0.0);
+        assert_eq!(ignored_rates.steer_axis.fall_rate, 0.0);
 
         // Inactive axis passes through untouched.
         assert!((cfg.steer_axis.step(0.73, 0.0, 40.0, 0.016) - 0.73).abs() < 1e-6);

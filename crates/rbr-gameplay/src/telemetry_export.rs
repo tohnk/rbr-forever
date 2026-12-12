@@ -475,9 +475,16 @@ impl TelemetryRecorder {
             step_dt.max(1e-3)
         };
 
+        // Exact `NGP.dll!0x1002af99..0x1002b008`, `0x100bfeb3` (`A4-O3-4`): `totalSteps` counts
+        // 720 Hz NGP physics sub-steps without integer truncation (`720 / 50 = 14.4`, `720 / 100 = 7.2`).
         let sample_idx = self.samples.len() as u32;
-        let step_inc = (720u32 / u32::from(self.rate_hz.max(1))).max(1);
-        let total_steps = sample_idx.saturating_mul(step_inc);
+        let total_steps = if vehicle.physics_steps > 0 {
+            ((u64::from(vehicle.physics_steps) * 720 + 150) / 300).min(u64::from(u32::MAX)) as u32
+        } else {
+            ((f64::from(sample_idx) * 720.0) / f64::from(rate))
+                .round()
+                .clamp(0.0, f64::from(u32::MAX)) as u32
+        };
 
         let rot = if vehicle.orientation_phys.is_finite()
             && vehicle.orientation_phys.length_squared() > 1e-12
@@ -2558,6 +2565,47 @@ mod tests {
         assert_eq!(
             sample.wheels[1].inner_bump_deflection_vel, 0.0,
             "L3: inner_bump_deflection_vel must not be synthesized from defl_vel.min(0)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outer_r3_a4_o3_4_total_steps_counts_exact_720hz_steps_without_truncation() {
+        // Exact `NGP.dll!0x1002af99..0x1002b008`, `0x100bfeb3`, `0x100ccfec`:
+        // 50 samples at 50 Hz = 1.0 s = 720 steps (not truncated `50 * (720/50) = 700`), and
+        // live 300 Hz `vehicle.physics_steps = 300` maps to `720` in UDP `NgpTelemetryPacket`.
+        let dir = unique_test_dir("outer_r3_a4_o3_4");
+        let sess = test_session_running();
+        let mut rec = TelemetryRecorder::new(
+            true,
+            false,
+            50,
+            dir.clone(),
+            TelemetryRunMetadata::default(),
+        );
+        let v = sample_vehicle(0.0);
+        for _ in 0..51 {
+            assert!(rec.sample_live(&sess, &v, &CarInputs::default(), 0.02));
+        }
+        assert_eq!(
+            rec.samples[50].total_steps, 720,
+            "A4-O3-4: 50 Hz sample 50 must report 720 NGP steps (got {})",
+            rec.samples[50].total_steps
+        );
+        let mut v_live = sample_vehicle(1.0);
+        v_live.physics_steps = 300;
+        let pkt = crate::NgpTelemetryPacket::from_live(
+            &sess,
+            &v_live,
+            &CarInputs::default(),
+            None,
+            None,
+            0.02,
+        );
+        assert_eq!(
+            pkt.total_steps, 720,
+            "A4-O3-4: 300 Hz physics_steps=300 must scale to 720 Hz NGP totalSteps (got {})",
+            pkt.total_steps
         );
         let _ = fs::remove_dir_all(&dir);
     }

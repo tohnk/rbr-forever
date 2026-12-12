@@ -1714,61 +1714,51 @@ impl StageSession {
                         events.push(StageEvent::DamageSpeech(kind));
                     }
                 };
-                // Retail `RBR!0x004ae44b`: coolant > 120.0 °C (`393.15 K`).
+                // Retail `RBR!0x004ae44b`: coolant > 120.0 °C (`393.15 K`) -> id 5 (`water_temp`).
                 maybe_emit_damage(
                     DamageSpeechKind::WaterTemp,
                     vehicle.engine_coolant_temp_k.is_finite()
                         && vehicle.engine_coolant_temp_k > 393.15,
                 );
-                // Retail `RBR!0x004ae510` / `0x004ef5f0`: gearbox dog-ring/synchro or shift-actuator failure.
+                // Retail `RBR!0x004ae510` (broken gear / dog-ring rattle) & `0x004ef5f0` (gearbox
+                // shift actuator failure `[+0x3a90] -> 0`) -> id 8 (`gearbox_broke`, `A4-O3-3`).
                 maybe_emit_damage(
                     DamageSpeechKind::GearboxBroke,
                     !vehicle.damage.gear_actuator_intact
-                        || (vehicle.gearbox_health.is_finite() && vehicle.gearbox_health <= 0.25),
-                );
-                // Corrected semantic mapping (`sus_broke.ogg`, fixing retail's `0x004ae260` swap).
-                let sus_broken = vehicle
-                    .wheels
-                    .iter()
-                    .any(|w| w.damper_fade.is_finite() && w.damper_fade >= 0.85)
-                    || vehicle
-                        .damage
-                        .top_mount_damage
-                        .iter()
-                        .any(|&d| d.is_finite() && d >= 0.85);
-                maybe_emit_damage(DamageSpeechKind::SuspensionBroke, sus_broken);
-                // Retail `RBR!0x004ae414` / `0x004ec9a0`: front brake fade or hydraulic circuit failure.
-                let brakes_lost = !vehicle.damage.brake_circuit_intact
-                    || (inputs.brake > 0.25
-                        && vehicle
-                            .wheels
+                        || vehicle
+                            .damage
+                            .gear_health
                             .iter()
-                            .take(2)
-                            .any(|w| w.brake_cof_live.is_finite() && w.brake_cof_live <= 0.12));
-                maybe_emit_damage(DamageSpeechKind::LostBrakes, brakes_lost);
-                // Severe engine failure (`problem_engine.ogg`).
-                let eng_problem = !vehicle.damage.is_engine_alive()
-                    || (vehicle.damage.engine_health.is_finite()
-                        && vehicle.damage.engine_health <= 0.30);
-                maybe_emit_damage(DamageSpeechKind::ProblemEngine, eng_problem);
-                // Front lateral steering/tie-rod top-mount damage (`steering_broke.ogg`).
-                let steer_broken = vehicle.damage.top_mount_damage_side[..2]
+                            .take(8)
+                            .any(|&h| h.is_finite() && h <= 0.0),
+                );
+                // Retail `RBR!0x004ae260` (`OnDamper`: `[edi+0x10] == 0` damper destroyed, i.e.
+                // `damper_fade >= 1.0`) patched unconditionally by `NGP.dll!0x100ff07b`
+                // (`0x004ae2ef: 7 -> 6`, `sus_broke.ogg`, `A4-O3-3`).
+                let sus_broken = vehicle
+                    .damage
+                    .damper_fade
                     .iter()
-                    .any(|&d| d.is_finite() && d >= 0.85);
-                maybe_emit_damage(DamageSpeechKind::SteeringBroke, steer_broken);
-                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[1]`): flat battery / broken starter
-                // (`batterys_flat.ogg`, `!starter_intact` or `battery_health < 0.50`, `RBR!0x00504912`).
-                let battery_flat =
-                    !vehicle.damage.starter_intact || vehicle.damage.battery_health < 0.50;
+                    .any(|&d| d.is_finite() && d >= 1.0);
+                maybe_emit_damage(DamageSpeechKind::SuspensionBroke, sus_broken);
+                // Retail `RBR!0x004ae414` (`OnEngineStatus`: `[edi+0x2c] == 0.0` brake circuit
+                // destroyed -> id 4 `wv_lost_brakes.ogg`; no pad-fade heuristic, `A4-O3-3`).
+                maybe_emit_damage(
+                    DamageSpeechKind::LostBrakes,
+                    !vehicle.damage.brake_circuit_intact,
+                );
+                // Retail `RBR!0x004ae3e0` (`OnEngineStatus`: `[edi+0x30] <= 6.0 V`, i.e.
+                // `battery_health * 12.0 <= 6.0` -> id 1 `batterys_flat.ogg`; no `!starter_intact`
+                // check, `A4-O3-3`). (`ProblemEngine` id 3 & `SteeringBroke` id 2 have 0 retail callers.)
+                let battery_flat = vehicle.damage.battery_health.is_finite()
+                    && vehicle.damage.battery_health * 12.0 <= 6.0;
                 maybe_emit_damage(DamageSpeechKind::BatteryFlat, battery_flat);
-                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[7]`): thermal engine seizure or
-                // `RBR!0x004ef680` 5% catastrophic fire (`weve_got_fire.ogg`).
-                let engine_fire = vehicle.damage.engine_fire_triggered
-                    || (!vehicle.damage.is_engine_alive()
-                        && ((vehicle.engine_temp_k.is_finite() && vehicle.engine_temp_k >= 393.15)
-                            || (vehicle.engine_coolant_temp_k.is_finite()
-                                && vehicle.engine_coolant_temp_k > 393.15)));
-                maybe_emit_damage(DamageSpeechKind::EngineFire, engine_fire);
+                // Retail `RBR!0x004ae3a0` (`OnEngineFire`: `CSigEngineFire`) patched unconditionally
+                // by `NGP.dll!0x100ff001` (`0x004ae3c4: 6 -> 7`, `weve_got_fire.ogg`, `A4-O3-3`).
+                maybe_emit_damage(
+                    DamageSpeechKind::EngineFire,
+                    vehicle.damage.engine_fire_triggered,
+                );
 
                 // Heavy impact vocal reaction (`CCollisionSnd` `0x004b29d7`: impulse >= 8000 N·s).
                 if vehicle.last_impact_impulse_ns.is_finite()
@@ -2698,9 +2688,13 @@ mod tests {
             })
         ));
 
-        // RA-10: Bump-stop `StageEvent::SuspensionHit` (`compression_ratio > 0.80`) +
-        // `DamageSpeechKind::BatteryFlat` (`battery_health < 0.50`, `A2-O2-9`) +
-        // `DamageSpeechKind::EngineFire` (dead engine + overheat >= 393.15 K).
+        // RA-10 + A4-O3-3: Bump-stop `StageEvent::SuspensionHit` (`compression_ratio > 0.80`) +
+        // exact retail `CCarDamageSpeech` triggers (`RBR!0x004ae260..0x004ae589`, `0x004ef5f0`):
+        // - `BatteryFlat`: `battery_health * 12.0 <= 6.0` (no `!starter_intact` trigger)
+        // - `EngineFire`: `engine_fire_triggered` only (no synthetic `!is_engine_alive() && temp`)
+        // - `SuspensionBroke`: `damper_fade >= 1.0` only (no `0.85` / `top_mount_damage` heuristic)
+        // - `LostBrakes`: `!brake_circuit_intact` only (no pad-fade heuristic)
+        // - `ProblemEngine` & `SteeringBroke`: 0 retail callers.
         sess.reset();
         let mut st_ra10 = VehicleState::default();
         for _ in 0..6 {
@@ -2708,21 +2702,50 @@ mod tests {
         }
         st_ra10.wheels[0].grounded = true;
         st_ra10.wheels[0].compression_ratio = 0.92;
-        st_ra10.damage.battery_health = 0.40;
+        st_ra10.damage.starter_intact = false;
+        st_ra10.damage.battery_health = 0.60; // > 0.50 -> must NOT emit BatteryFlat
         st_ra10.damage.oil_pump_health = 0.05;
-        st_ra10.engine_temp_k = 415.0;
-        let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
-        assert!(
-            ev_ra10.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity, .. } if *intensity > 0.4)),
-            "RA-10: compression_ratio > 0.80 must emit SuspensionHit, got {ev_ra10:?}"
+        st_ra10.engine_temp_k = 415.0; // dead+hot without CSigEngineFire -> must NOT emit EngineFire/ProblemEngine
+        st_ra10.damage.damper_fade[0] = 0.90; // < 1.0 -> must NOT emit SuspensionBroke
+        st_ra10.damage.top_mount_damage_side[0] = 0.95; // must NOT emit SteeringBroke
+        st_ra10.wheels[0].brake_cof_live = 0.05; // brake_circuit_intact = true -> must NOT emit LostBrakes
+        let ev_no_heur = sess.update(
+            &st_ra10,
+            &CarInputs {
+                brake: 0.8,
+                ..CarInputs::default()
+            },
+            0.05,
         );
         assert!(
+            ev_no_heur.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity, .. } if *intensity > 0.4)),
+            "RA-10: compression_ratio > 0.80 must emit SuspensionHit, got {ev_no_heur:?}"
+        );
+        assert!(
+            !ev_no_heur.iter().any(|e| matches!(e, StageEvent::DamageSpeech(_))),
+            "A4-O3-3: non-retail heuristics must not emit DamageSpeech, got {ev_no_heur:?}"
+        );
+
+        st_ra10.damage.battery_health = 0.50; // 0.50 * 12.0 == 6.0 <= 6.0 -> BatteryFlat
+        st_ra10.damage.engine_fire_triggered = true; // CSigEngineFire -> EngineFire
+        st_ra10.damage.damper_fade[0] = 1.0; // blown damper -> SuspensionBroke
+        st_ra10.damage.brake_circuit_intact = false; // circuit failure -> LostBrakes
+        let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
+        assert!(
             ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::BatteryFlat))),
-            "RA-10: battery_health < 0.50 must emit BatteryFlat, got {ev_ra10:?}"
+            "A4-O3-3: battery_health <= 0.50 must emit BatteryFlat, got {ev_ra10:?}"
         );
         assert!(
             ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::EngineFire))),
-            "RA-10: dead overheated engine must emit EngineFire, got {ev_ra10:?}"
+            "A4-O3-3: engine_fire_triggered must emit EngineFire, got {ev_ra10:?}"
+        );
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::SuspensionBroke))),
+            "A4-O3-3: damper_fade >= 1.0 must emit SuspensionBroke, got {ev_ra10:?}"
+        );
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::LostBrakes))),
+            "A4-O3-3: !brake_circuit_intact must emit LostBrakes, got {ev_ra10:?}"
         );
     }
 

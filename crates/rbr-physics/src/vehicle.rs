@@ -1182,6 +1182,17 @@ impl VehicleSim {
             self.powertrain.low_rpm_steps = self.powertrain.low_rpm_steps.max(120);
             self.powertrain.low_rpm_steps_f = self.powertrain.low_rpm_steps_f.max(120.0);
             self.powertrain.starter_active = false;
+            self.powertrain.starter_hold_s = 0.0;
+        } else if self.powertrain.stalled && self.powertrain.engine_omega <= 0.0 {
+            // `A2-O3-5`: restoring a live engine via `set_damage` (e.g. Service Park repair)
+            // clears prior dead-engine stall latch and restores idle speed.
+            self.powertrain.engine_omega =
+                self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+            self.powertrain.stalled = false;
+            self.powertrain.low_rpm_steps = 0;
+            self.powertrain.low_rpm_steps_f = 0.0;
+            self.powertrain.starter_active = false;
+            self.powertrain.starter_hold_s = 0.0;
         }
         for c in 0..4 {
             if damage.cylinder_damage[c] <= 0.0 {
@@ -1715,6 +1726,7 @@ impl VehicleSim {
             self.powertrain.pending_reverse_wear_charged = false;
             self.powertrain.shift_crunch_charged = false;
             self.powertrain.starter_active = false;
+            self.powertrain.starter_hold_s = 0.0;
             self.powertrain.last_wheel_reaction_torque_nm = None;
             if engine_alive {
                 self.powertrain.engine_omega =
@@ -1868,10 +1880,15 @@ impl VehicleSim {
         if !self.state.damage.gear_actuator_intact {
             return;
         }
-        let base = self.powertrain.target_gear;
-        if self.powertrain.neutral_lock && base == 2 && self.state.forward_speed_mps.abs() > 0.5 {
+        // Exact retail `RBR!0x005370a0..0x00537108` (`CS_NEUTRALLOCK`, `A2-O3-4`): blocks downshift
+        // out of 1st gear (`current_gear == 2`) whenever `|speed| > 2.7777779 m/s` (`10.0 km/h`).
+        if self.powertrain.neutral_lock
+            && self.powertrain.current_gear == 2
+            && self.state.forward_speed_mps.abs() > 2.777_777_9
+        {
             return;
         }
+        let base = self.powertrain.target_gear;
         if base > 0 {
             self.select_gear(base - 1);
         }
@@ -5876,6 +5893,63 @@ mod snapshot_tests {
         assert!(
             real_mid > 0.0 && safe_mid == 0.0,
             "A2-O1-2: top_mount_damage must scale before threshold (real={real_mid}, safe={safe_mid})"
+        );
+    }
+
+    #[test]
+    fn outer_r3_a2_o3_4_neutral_lock_and_a2_o3_5_cfh_starter_hold_and_set_damage_revive() {
+        let empty = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let stage = flat_test_stage(37);
+        let cfg = CarPhysicsConfig::from_documents(
+            "outer_r3_a2_test".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::NEG_Y,
+        );
+        // `A2-O3-4` (`RBR!0x005370a0..0x00537108`): `neutral_lock` blocks downshift out of 1st
+        // (`current_gear == 2`) strictly above `2.7777779 m/s` (`10 km/h`), allowing `2.0 m/s`.
+        sim.powertrain.neutral_lock = true;
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
+        sim.state.forward_speed_mps = 3.0;
+        sim.shift_down();
+        assert_eq!(sim.powertrain.target_gear, 2, "A2-O3-4: > 2.78 m/s must block 1st->N");
+        sim.state.forward_speed_mps = 2.0;
+        sim.shift_down();
+        assert_eq!(sim.powertrain.target_gear, 1, "A2-O3-4: 2.0 m/s (<= 2.78 m/s) must allow 1st->N");
+
+        // `A2-O3-5` (1): `reset_to_pose(..., false)` (CFH) must reset `starter_hold_s = 0.0`.
+        sim.powertrain.starter_hold_s = 1.75;
+        sim.reset_to_pose(&stage, Vec3::new(0.0, 0.0, 1.0), Vec3::NEG_Y, false);
+        assert_eq!(
+            sim.powertrain.starter_hold_s, 0.0,
+            "A2-O3-5: CFH reset_to_pose must zero starter_hold_s"
+        );
+
+        // `A2-O3-5` (2): `set_damage` killing engine stalls at 0 RPM; applying a repaired live
+        // engine via `set_damage` must clear `stalled`, zero `low_rpm_steps*`, and restore idle.
+        let mut dead = VehicleDamageState::default();
+        dead.engine_alive = false;
+        sim.set_damage(dead);
+        assert!(sim.state.stalled && sim.powertrain.engine_omega == 0.0);
+        sim.set_damage(VehicleDamageState::default());
+        assert!(
+            !sim.state.stalled
+                && !sim.powertrain.stalled
+                && sim.powertrain.low_rpm_steps == 0
+                && sim.powertrain.low_rpm_steps_f == 0.0
+                && sim.powertrain.engine_omega > 50.0,
+            "A2-O3-5: repairing dead engine via set_damage must clear stall and restore idle RPM"
         );
     }
 }

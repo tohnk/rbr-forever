@@ -779,6 +779,40 @@ impl ArpEntity {
         out
     }
 
+    /// Returns the sign (`+1.0` or `-1.0`) mapping raw `ch2` (`[-1, +1]`) to left-positive
+    /// steering (`+` = left turn), matching `RBR!0x005fd370 -> 0x006007f0 -> 0x005ff830` (`A1-O3-3`).
+    ///
+    /// Probes `solve_wheels_3d` on the front steerable wheel(s) when valid MacPherson geometry is
+    /// present so cars with flipped steering linkages (`rse11.arp`/`rse12.arp`, `base_param_f32 =
+    /// +0.056`, `sgn_tie = -1`) steer in the exact same direction as `solve_wheels_3d`, falling back
+    /// to `-1.0` (standard RBR `ch2` polarity) for synthetic headers without wheel geometry.
+    fn steer_left_sign(&self) -> f32 {
+        let Some(head) = self.car_header.as_ref() else {
+            return -1.0;
+        };
+        let scale = if head.base_param_f32.is_finite() && head.base_param_f32.abs() > 1e-6 {
+            head.base_param_f32
+        } else {
+            return -1.0;
+        };
+        let descs = head.wheel_descriptors_decoded();
+        for d in descs.iter().take(2) {
+            if !d.is_steerable {
+                continue;
+            }
+            if let (Some(rest), Some(pos)) = (
+                d.solve_macpherson_3d(0.0, 0.0),
+                d.solve_macpherson_3d(0.0, scale),
+            ) {
+                let d_toe = pos.toe_rad - rest.toe_rad;
+                if d_toe.is_finite() && d_toe.abs() > 1e-4 {
+                    return if d_toe > 0.0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+        -1.0
+    }
+
     /// Samples decoded `channel 2` steering (`E88_Quant1` `0x005f9b00` × `head.base_param_f32`)
     /// at timestamp `time_s`, returning `(normalized_steer_in_neg1_pos1, scaled_steer)` (`RF-15`).
     #[must_use]
@@ -801,8 +835,8 @@ impl ArpEntity {
             0.0
         };
         let scaled = norm_raw * scale;
-        let sign = if scale < 0.0 { -1.0 } else { 1.0 };
-        Some(((norm_raw * sign).clamp(-1.0, 1.0), scaled))
+        let left_sign = self.steer_left_sign();
+        Some(((norm_raw * left_sign).clamp(-1.0, 1.0), scaled))
     }
 
     /// Slab-indexed bracket lookup across multi-block `.arp` channels (`RBR!0x005fa840` ch3
@@ -1399,6 +1433,7 @@ impl ArpFile {
             .and_then(|c| c.car_header.as_ref())
             .map(|h| h.base_param_f32)
             .filter(|v| v.is_finite() && v.abs() > 1e-6);
+        let ch2_steer_left_sign = primary_car.map_or(-1.0, ArpEntity::steer_left_sign);
         let initial_ch1_spin = primary_car
             .and_then(|c| c.sample_wheels_at(0.0, true))
             .map_or([0.0; 4], |(_, s)| s);
@@ -1425,7 +1460,7 @@ impl ArpFile {
             let fwd = quat_body_forward(q);
             let yaw = fwd[1].atan2(fwd[0]);
 
-            let (speed_mps, steer_rad, reverse) = if let Some(pp) = prev_pos {
+            let (speed_mps, fallback_steer_rad, reverse) = if let Some(pp) = prev_pos {
                 let dt = (raw.time_s - prev_time).max(1e-3);
                 let dx = f64::from(raw.position[0]) - f64::from(pp[0]);
                 let dy = f64::from(raw.position[1]) - f64::from(pp[1]);
@@ -1441,19 +1476,7 @@ impl ArpFile {
                 let signed_step = if rev { -bounded_step } else { bounded_step };
                 wheel_spin_accum = (wheel_spin_accum + signed_step / 0.31).clamp(-1.0e7, 1.0e7);
                 let spd = (dist_f64 / f64::from(dt)).min(90.0) as f32;
-                let steer = if !ch2_steer_samples.is_empty()
-                    && let Some(scale) = ch2_steer_scale
-                {
-                    let q = (raw.time_s.max(0.0) / ARP_STEER_DT_S)
-                        .min((ch2_steer_samples.len() - 1) as f32);
-                    let i0 = (q.floor() as usize).min(ch2_steer_samples.len() - 1);
-                    let i1 = (i0 + 1).min(ch2_steer_samples.len() - 1);
-                    let frac = (q - i0 as f32).clamp(0.0, 1.0);
-                    let v0 = f32::from(ch2_steer_samples[i0]) * ARP_STEER_BYTE_SCALE;
-                    let v1 = f32::from(ch2_steer_samples[i1]) * ARP_STEER_BYTE_SCALE;
-                    let norm = (v0 + (v1 - v0) * frac) * scale.signum();
-                    (norm.clamp(-1.0, 1.0)) * 0.42
-                } else if let Some(py) = prev_yaw {
+                let yaw_steer = if let Some(py) = prev_yaw {
                     let dyaw = wrap_angle_pi(yaw - py);
                     let omega_z = dyaw / dt;
                     if spd > 0.5 && !rev {
@@ -1466,9 +1489,22 @@ impl ArpFile {
                 } else {
                     0.0
                 };
-                (spd, steer, rev)
+                (spd, yaw_steer, rev)
             } else {
                 (0.0, 0.0, false)
+            };
+            let steer_rad = if !ch2_steer_samples.is_empty() && ch2_steer_scale.is_some() {
+                let q = (raw.time_s.max(0.0) / ARP_STEER_DT_S)
+                    .min((ch2_steer_samples.len() - 1) as f32);
+                let i0 = (q.floor() as usize).min(ch2_steer_samples.len() - 1);
+                let i1 = (i0 + 1).min(ch2_steer_samples.len() - 1);
+                let frac = (q - i0 as f32).clamp(0.0, 1.0);
+                let v0 = f32::from(ch2_steer_samples[i0]) * ARP_STEER_BYTE_SCALE;
+                let v1 = f32::from(ch2_steer_samples[i1]) * ARP_STEER_BYTE_SCALE;
+                let norm = (v0 + (v1 - v0) * frac) * ch2_steer_left_sign;
+                (norm.clamp(-1.0, 1.0)) * 0.42
+            } else {
+                fallback_steer_rad
             };
 
             prev_pos = Some(raw.position);
@@ -2291,5 +2327,42 @@ mod tests {
             }
         }
         assert!(checked_steered > 10, "rse1.arp must exercise steered frames");
+
+        // `A1-O3-3` (`RBR!0x005fd370 -> 0x006007f0 -> 0x005ff830`): verify flipped-linkage
+        // `Ghosts/rse11.arp` and `Ghosts/rse12.arp` (`base_param_f32 = +0.056`, `sgn_tie = -1`)
+        // align `sample_steer_at().0` and `to_replay_recording` `steer`/`wheel_steer[0]` with
+        // `solve_wheels_3d(rack_disp)` toe direction (positive = left).
+        for member in ["Ghosts/rse11.arp", "Ghosts/rse12.arp"] {
+            let Ok(bytes) = crate::vfs::read_rbz_entry(&rbz, member) else {
+                continue;
+            };
+            let arp = ArpFile::parse(&bytes).expect("parse flipped-linkage arp");
+            let car = arp.primary_car().expect("primary car");
+            let hdr = car.car_header.as_ref().expect("car header");
+            assert!(
+                hdr.base_param_f32 > 0.0,
+                "{member} expected positive base_param_f32"
+            );
+            let rest = hdr.solve_wheels_3d([0.0; 4], 0.0);
+            let rec = arp.to_replay_recording("Maps/track-71_M", "Cars/Impreza03");
+            let mut checked = 0usize;
+            for f in &rec.frames {
+                if let Some((norm, rack)) = car.sample_steer_at(f.time_s)
+                    && norm.abs() > 0.05
+                {
+                    let live = hdr.solve_wheels_3d([0.0; 4], rack);
+                    let d_toe = live[0].unwrap().toe_rad - rest[0].unwrap().toe_rad;
+                    assert!(
+                        norm * d_toe > 0.0 && f.steer * d_toe > 0.0 && f.wheel_steer[0] * d_toe > 0.0,
+                        "A1-O3-3 {member} t={}: norm={norm} steer={} w0={} must match solve_wheels_3d d_toe={d_toe}",
+                        f.time_s,
+                        f.steer,
+                        f.wheel_steer[0]
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(checked > 5, "{member} must exercise steered frames (checked={checked})");
+        }
     }
 }

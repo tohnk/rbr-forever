@@ -2864,23 +2864,20 @@ impl PowertrainState {
         self.torque_cut_timer_s = 0.05;
     }
 
-    /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral,
-    /// debouncing `-0.08` crunch wear across an unbroken physical H-shifter Reverse hold
-    /// (`last_rejected_gear == Some(0)`), honoring `pending_reverse_wear_charged` for passive
-    /// post-release speed crossings of an already-charged pending Reverse shift, arbitrating
-    /// same-tick queued+held Reverse requests without double-charging, and preserving independent
-    /// charges for standalone queued or fresh post-release Reverse requests.
+    /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral.
+    ///
+    /// Exact `RBR!0x005093f2..0x00509475` & `NGP.dll!0x1004740e..0x10047463` (`A2-O3-3`): forces
+    /// Neutral (`[+0x578] = 1`) and jumps past `0x00509210` (`apply_gear_crunch_wear`) without
+    /// subtracting `-0.08` from `gear_health[0]` (preserving `Off`/`Safe` damage immunity).
     fn reject_reverse_shift(
         &mut self,
-        damage: &mut VehicleDamageState,
+        _damage: &mut VehicleDamageState,
         held_gate: bool,
         pending_passive: bool,
     ) {
         let already_rejected = self.last_rejected_gear == Some(0)
             || (pending_passive && self.pending_reverse_wear_charged);
         if !already_rejected {
-            damage.gear_health[0] = (damage.gear_health[0] - 0.08).clamp(0.0, 1.0);
-            damage.sync_gearbox_health_from_gears();
             self.last_shift_crunched = true;
             self.last_crunch_amplitude = 1.0;
         }
@@ -2930,17 +2927,28 @@ impl PowertrainState {
         if !damage.gear_actuator_intact {
             return false;
         }
-        // Retail `SGearSettings::gear_protection` (`GEAR_PROT`, `+0x18`): reject downshifts
-        // whose predicted target-gear engine RPM would exceed `1.05 * rpm_limit`.
+        // Exact retail `SGearSettings::gear_protection` (`RBR!0x00536fe0..0x0053709e`, `A2-O3-4`):
+        // when `current_gear > 2`, reject sequential downshift if
+        // `engine_omega * 9.549296 * (ratio[req] / ratio[cur]) > 1.00 * rpm_limit`.
         if self.gear_protection
             && !held_gate
+            && self.current_gear > 2
             && req_gear >= 2
             && req_gear < self.current_gear
         {
-            let target_rpm =
-                (omega_driven * cfg.drive.total_ratio(req_gear)).abs() * RPM_PER_RAD_PER_SEC;
-            if target_rpm > cfg.engine.rpm_limit * 1.05 {
-                return false;
+            let cur_ratio = cfg
+                .drive
+                .gear_ratios
+                .get(self.current_gear)
+                .copied()
+                .unwrap_or(0.0);
+            let target_ratio = cfg.drive.gear_ratios.get(req_gear).copied().unwrap_or(0.0);
+            if cur_ratio.abs() > 1e-6 {
+                let target_rpm =
+                    self.engine_omega * RPM_PER_RAD_PER_SEC * (target_ratio / cur_ratio);
+                if target_rpm > cfg.engine.rpm_limit {
+                    return false;
+                }
             }
         }
         let prev_held = self.held_direct_gear;
@@ -4638,8 +4646,15 @@ pub fn step_powertrain(
             && (req_raw == 0 || req_raw >= 2)
             && !already_committed_or_engaged;
         if use_clutch_bite {
-            let signed_expected_rpm =
-                omega_driven * cfg.drive.total_ratio(req_raw) * RPM_PER_RAD_PER_SEC;
+            // Exact `RBRControls.dll!0x1002f3ed..0x1002f41f` (`A2-O3-2`): if `|total_ratio| < 1e-4`
+            // (neutral/invalid ratio), expected shaft RPM is `0.0`; otherwise keep signed expected RPM
+            // with NO synthetic `>= 300.0` floor and NO clutchless Reverse standstill bypass.
+            let total_ratio = cfg.drive.total_ratio(req_raw);
+            let signed_expected_rpm = if total_ratio.abs() >= 1e-4 {
+                omega_driven * total_ratio * RPM_PER_RAD_PER_SEC
+            } else {
+                0.0
+            };
             let engine_rpm = state.engine_omega.max(0.0) * RPM_PER_RAD_PER_SEC;
             if req_raw == 0 && car_speed_mps > 3.0 {
                 state.sync_match_timer_s = 0.0;
@@ -4667,46 +4682,32 @@ pub fn step_powertrain(
                 };
                 // Exact `RBRControls.dll!0x1002f220..0x1002f22f` strict `seta` clutch check.
                 let clutch_ok = clutch_in > thresh;
-                let is_upshift = req_raw >= 2
-                    && state.last_driven_gear >= 2
-                    && req_raw > state.last_driven_gear;
-                // Keep `signed_expected_rpm` signed (`RBRControls.dll!0x1002f3ed..0x1002f497`) so
-                // opposing shaft rotation (rolling backward + slotting 1st, or rolling forward +
-                // slotting Reverse) fails rev-match and sums shaft speeds in `diff_rpm`.
+                let is_upshift = req_raw > state.last_driven_gear;
+                // Exact `RBRControls.dll!0x1002f430..0x1002f767` (`A2-O3-2`): all gears (including
+                // Reverse `req_raw == 0`) evaluate the same clutch/rev-match windows with no `>= 300`
+                // floor and no clutchless Reverse standstill bypass.
                 let matched = match state.clutch_bite_mode {
                     ClutchBiteMode::Synchro => {
-                        if req_raw == 0 {
+                        if is_upshift {
                             clutch_ok
-                                || (car_speed_mps.abs() < 0.5
-                                    && engine_rpm <= cfg.engine.idle_rpm * 1.15)
-                        } else if is_upshift {
-                            clutch_ok
-                                || (signed_expected_rpm >= 300.0
-                                    && engine_rpm >= 0.90 * signed_expected_rpm
+                                || (engine_rpm >= 0.90 * signed_expected_rpm
                                     && engine_rpm <= 1.05 * signed_expected_rpm
                                     && throttle <= 0.50)
                         } else {
                             clutch_ok
-                                || (signed_expected_rpm >= 300.0
-                                    && engine_rpm >= 0.98 * signed_expected_rpm
+                                || (engine_rpm >= 0.98 * signed_expected_rpm
                                     && engine_rpm <= 1.25 * signed_expected_rpm)
                         }
                     }
                     ClutchBiteMode::Dogbox => {
-                        if req_raw == 0 {
+                        if is_upshift {
                             clutch_ok
-                                || (car_speed_mps.abs() < 0.5
-                                    && engine_rpm <= cfg.engine.idle_rpm * 1.25)
-                        } else if is_upshift {
-                            clutch_ok
-                                || (signed_expected_rpm >= 300.0
-                                    && engine_rpm >= 0.60 * signed_expected_rpm
+                                || (engine_rpm >= 0.60 * signed_expected_rpm
                                     && engine_rpm <= 1.60 * signed_expected_rpm
                                     && throttle <= 0.50)
                         } else {
                             clutch_ok
-                                || (signed_expected_rpm >= 300.0
-                                    && engine_rpm >= 0.80 * signed_expected_rpm
+                                || (engine_rpm >= 0.80 * signed_expected_rpm
                                     && engine_rpm <= 1.80 * signed_expected_rpm)
                         }
                     }
@@ -4732,6 +4733,8 @@ pub fn step_powertrain(
                     state.grind_grace_timer_s += dt;
                     state.last_committed_gear = None;
                     // Reject miss-shift into Neutral until driver clutches or rev-matches.
+                    // Exact `RBRControls.dll!0x1002f483..0x1002f7d8` (`A2-O3-2`): failed Synchro/
+                    // Dogbox gates play grind audio only and NEVER call `apply_gear_crunch_wear`.
                     state.current_gear = 1;
                     state.target_gear = 1;
                     state.gear_engaged = false;
@@ -4745,21 +4748,10 @@ pub fn step_powertrain(
                     if grind_active {
                         let diff_rpm = (signed_expected_rpm - engine_rpm).abs();
                         if diff_rpm > 200.0 {
-                            let dw_rad_s = diff_rpm * RAD_PER_SEC_PER_RPM;
-                            let amp = apply_gear_crunch_wear(
-                                cfg,
-                                damage,
-                                req_raw,
-                                dw_rad_s,
-                                0.35 * (dt * 300.0).clamp(0.1, 2.0),
-                                &mut state.lcg_seed,
-                            );
                             let intensity = ((diff_rpm - 200.0) / 1500.0).clamp(0.15, 1.0);
                             state.gear_grinding = true;
                             state.gear_grind_pitch = compute_gear_grind_pitch(diff_rpm);
                             state.gear_grind_intensity = intensity;
-                            state.last_shift_crunched = true;
-                            state.last_crunch_amplitude = amp;
                         }
                     }
                 }
@@ -4931,18 +4923,13 @@ pub fn step_powertrain(
             state.stalled = false;
         }
     }
-    let auto_wants_crank = input.auto_clutch
-        && (state.stalled || (state.starter_active && state.engine_omega < idle_omega * 0.90));
-    let wants_crank = input.ignition_starter || auto_wants_crank;
+    // Exact `NGP.dll!0x10045770..0x1004591a` (hooks `RBR!0x00507a3d` -> `0x00506c90`, `A2-O3-1`):
+    // cranking is gated strictly on `ignition_starter` (`[CDrive+0x50] != 0`, dropping vanilla's
+    // Neutral+throttle branch) within a single `0.5 s < hold <= 2.5 s` window; hold timer resets
+    // ONLY when `ignition_starter` is released (never auto-cranking or loop-resetting past `2.5 s`).
+    let wants_crank = input.ignition_starter;
     if wants_crank {
         state.starter_hold_s = (state.starter_hold_s + dt).min(10.0);
-        if input.auto_clutch
-            && !input.ignition_starter
-            && state.stalled
-            && state.starter_hold_s > 2.55
-        {
-            state.starter_hold_s = 0.0;
-        }
     } else {
         state.starter_hold_s = 0.0;
     }
@@ -5759,7 +5746,9 @@ mod rpl_damage_snapshot_tests {
         assert_eq!(st.current_gear, 1, "Synchro miss-shift must drop to Neutral");
         assert!(st.gear_grinding, "Synchro miss-shift must grind immediately (0 ms)");
         assert!(st.gear_grind_pitch >= 0.65 && st.gear_grind_pitch <= 1.85);
-        assert!(dmg.gearbox_health < 1.0);
+        // `A2-O3-2` (`RBRControls.dll!0x1002f483..0x1002f7d8`): failed Synchro/Dogbox gate plays
+        // grind audio only and never calls `apply_gear_crunch_wear`.
+        assert_eq!(dmg.gearbox_health, 1.0);
 
         // Pressing clutch > threshold for > 4 ms engages 3rd cleanly and clears grinding.
         let inp_clutch = PowertrainStepInput {
@@ -5989,7 +5978,8 @@ mod rpl_damage_snapshot_tests {
         assert_eq!(st.current_gear, 1, "Unclutched 1st while rolling backward must stay in Neutral");
         assert_eq!(st.target_gear, 1);
         assert!(st.gear_grinding, "Opposing shaft rotation must grind");
-        assert!(dmg.gearbox_health < 1.0);
+        // `A2-O3-2` (`RBRControls.dll!0x1002f483..0x1002f7d8`): audio grind only, 0 gearbox wear.
+        assert_eq!(dmg.gearbox_health, 1.0);
 
         // 2. Rolling forward slowly (+6.5 rad/s -> ~2.0 m/s) and slotting Reverse unclutched when
         //    engine_rpm equals |expected_rpm|: signed diff sums the two speeds instead of cancelling!
@@ -6025,7 +6015,8 @@ mod rpl_damage_snapshot_tests {
             abs_expected_rev, abs_expected_rev
         );
         assert!(st_rev.gear_grind_intensity > 0.5);
-        assert!(dmg_rev.gearbox_health < 1.0);
+        // `A2-O3-2` (`RBRControls.dll!0x1002f483..0x1002f7d8`): audio grind only, 0 gearbox wear.
+        assert_eq!(dmg_rev.gearbox_health, 1.0);
     }
 
     #[test]
@@ -6535,19 +6526,27 @@ mod rpl_damage_snapshot_tests {
             [false, false, false, false]
         );
 
-        // D2-9: per-gear `gear_health` accounting:
-        // (a) `reject_reverse_shift` must not double-penalize `gearbox_health` below `min(gear_health)`,
-        // (b) stripping Reverse must not slow healthy forward gear shifts (`gear_health[target_gear]`),
-        // (c) single-gear dog-ring crunch must not overwrite `.rpl` `gearbox_oil_health`.
+        // D2-9 + A2-O3-3: per-gear `gear_health` accounting:
+        // (a) `reject_reverse_shift` forces Neutral without subtracting `-0.08` from `gear_health[0]`
+        //     (`RBR!0x005093f2..0x00509475`, `NGP.dll!0x1004740e..0x10047463`),
+        // (b) `apply_gear_crunch_wear` syncs `gearbox_health = min(gear_health)` without overwriting
+        //     `.rpl` `gearbox_oil_health`,
+        // (c) stripping Reverse must not slow healthy forward gear shifts (`gear_health[target_gear]`).
         let mut dmg_d29 = VehicleDamageState::default();
         dmg_d29.gear_health[4] = 0.50;
         dmg_d29.sync_gearbox_health_from_gears();
         let mut pt_d29 = PowertrainState::new(&cfg_light);
         pt_d29.reject_reverse_shift(&mut dmg_d29, false, false);
-        assert!((dmg_d29.gear_health[0] - 0.92).abs() < 1e-6);
+        assert!(
+            (dmg_d29.gear_health[0] - 1.0).abs() < 1e-6,
+            "A2-O3-3: reject_reverse_shift must not subtract -0.08 from gear_health[0] (got {})",
+            dmg_d29.gear_health[0]
+        );
+        assert_eq!(pt_d29.current_gear, 1);
+        assert_eq!(pt_d29.target_gear, 1);
         assert!(
             (dmg_d29.gearbox_health - 0.50).abs() < 1e-6,
-            "reject_reverse_shift must sync gearbox_health=min(gear_health)=0.50, not double-subtract to 0.42 (got {})",
+            "reject_reverse_shift must keep gearbox_health=min(gear_health)=0.50 (got {})",
             dmg_d29.gearbox_health
         );
         let snap_d29 = dmg_d29.to_rpl_damage_snapshot();
@@ -7333,16 +7332,119 @@ mod rpl_damage_snapshot_tests {
             "stochastic misfire at cylinder_damage=0.55 must dump unburned fuel into exhaust"
         );
 
-        // P-3: gear_protection rejects over-revving sequential downshift.
+        // P-3 + A2-O3-4: exact `RBR!0x00536fe0..0x0053709e` `gear_protection`:
+        // checks `current_gear > 2` and `engine_omega * 9.549296 * (ratio[req] / ratio[cur]) > 1.00 * rpm_limit`.
         let mut pt_gp = PowertrainState::new(&cfg);
         pt_gp.current_gear = 5;
         pt_gp.target_gear = 5;
         pt_gp.gear_protection = true;
+        let r5 = cfg.drive.gear_ratios[5];
+        let r4 = cfg.drive.gear_ratios[4];
         let mut dmg_gp = VehicleDamageState::default();
-        let fast_omega_driven = (cfg.engine.rpm_limit * RAD_PER_SEC_PER_RPM) / cfg.drive.total_ratio(5).abs();
+        // Predicted 3rd-gear RPM = 1.02 * rpm_limit (> 1.00 * rpm_limit -> rejected even though < 1.05!).
+        pt_gp.engine_omega = (cfg.engine.rpm_limit * 1.02 * (r5 / r4)) * RAD_PER_SEC_PER_RPM;
         assert!(
-            !pt_gp.admit_gear_request(&cfg, &mut dmg_gp, 2, 45.0, fast_omega_driven, 0.0, true, false),
-            "gear_protection must reject downshift to 1st that exceeds 1.05*rpm_limit"
+            !pt_gp.admit_gear_request(&cfg, &mut dmg_gp, 4, 45.0, 10.0, 0.0, true, false),
+            "A2-O3-4: gear_protection must reject downshift whose engine_omega*(r_req/r_cur) exceeds 1.00*rpm_limit"
+        );
+        // Predicted 3rd-gear RPM = 0.98 * rpm_limit (<= 1.00 * rpm_limit -> allowed).
+        pt_gp.engine_omega = (cfg.engine.rpm_limit * 0.98 * (r5 / r4)) * RAD_PER_SEC_PER_RPM;
+        assert!(
+            pt_gp.admit_gear_request(&cfg, &mut dmg_gp, 4, 45.0, 10.0, 0.0, true, false),
+            "A2-O3-4: gear_protection must allow downshift at 0.98*rpm_limit"
+        );
+
+        // A2-O3-1: NGP `0x10045770..0x1004591a` never auto-cranks stalled auto-clutch cars with
+        // `ignition_starter = false`, and never loop-resets `starter_hold_s` past 2.5 s while held.
+        let mut pt_ac = PowertrainState::new(&cfg);
+        let mut dmg_ac = VehicleDamageState::default();
+        pt_ac.stalled = true;
+        pt_ac.engine_omega = 0.0;
+        for _ in 0..300 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut pt_ac,
+                &mut dmg_ac,
+                PowertrainStepInput {
+                    auto_clutch: true,
+                    throttle: 0.9,
+                    ignition_starter: false,
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+        }
+        assert!(
+            !pt_ac.starter_active && pt_ac.starter_hold_s == 0.0 && pt_ac.stalled,
+            "A2-O3-1: auto_clutch + throttle without ignition_starter must never crank"
+        );
+        // Holding ignition_starter continuously past 2.5 s must stop cranking and NOT loop-restart.
+        for _ in 0..900 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut pt_ac,
+                &mut dmg_ac,
+                PowertrainStepInput {
+                    auto_clutch: true,
+                    ignition_starter: true,
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+        }
+        assert!(
+            !pt_ac.starter_active && pt_ac.starter_hold_s > 2.5,
+            "A2-O3-1: continuous ignition_starter hold past 2.5 s must not loop-reset starter_hold_s"
+        );
+
+        // A2-O3-2: RBRControls has no clutchless Reverse standstill bypass and no >= 300 RPM floor.
+        let mut pt_cb = PowertrainState::new(&cfg);
+        let mut dmg_cb = VehicleDamageState::default();
+        pt_cb.clutch_bite_mode = ClutchBiteMode::Synchro;
+        pt_cb.current_gear = 1;
+        pt_cb.target_gear = 1;
+        pt_cb.engine_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_cb,
+            &mut dmg_cb,
+            PowertrainStepInput {
+                wheel_omega: [0.0; 4],
+                car_speed_mps: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                direct_gear: Some(0), // Reverse at standstill without clutch!
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(pt_cb.target_gear, 1, "A2-O3-2: Reverse at standstill without clutch must be rejected");
+        assert_eq!(dmg_cb.gearbox_health, 1.0, "A2-O3-2: rejected Synchro Reverse inflicts zero wear");
+        // Low-speed rev-match below 300 RPM (expected=200 RPM, engine=200 RPM) commits in Dogbox!
+        let mut pt_lo = PowertrainState::new(&cfg);
+        pt_lo.clutch_bite_mode = ClutchBiteMode::Dogbox;
+        pt_lo.current_gear = 1;
+        pt_lo.target_gear = 1;
+        let w_200 = (200.0 * RAD_PER_SEC_PER_RPM) / cfg.drive.total_ratio(2);
+        pt_lo.engine_omega = 200.0 * RAD_PER_SEC_PER_RPM;
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_lo,
+            &mut dmg_cb,
+            PowertrainStepInput {
+                wheel_omega: [w_200; 4],
+                car_speed_mps: 0.4,
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                direct_gear: Some(2),
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            pt_lo.target_gear, 2,
+            "A2-O3-2: Dogbox rev-match at 200 RPM (< 300) must commit with no synthetic 300 RPM floor"
         );
 
         // L3: DamageDifficulty::Off (`drive_scale() == 0.0`) inflicts 0 gear-crunch wear,

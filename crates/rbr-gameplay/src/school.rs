@@ -1094,7 +1094,7 @@ impl SchoolTriggerSession {
                         !self.zone_visited[zi] && prev_d < z.start_m && d > z.end_m;
                     if in_zone || jumped_over_zone {
                         self.zone_visited[zi] = true;
-                        if z.min_speed_kmh >= 0.0
+                        if z.min_speed_kmh > 0.0
                             && z.max_speed_kmh > 0.0
                             && self.zone_status[zi] == 0
                         {
@@ -1554,16 +1554,24 @@ impl SchoolTriggerSession {
                 if d < z.start_m {
                     SchoolCriterionStatus::Pending
                 } else if d <= z.end_m && st == 0 {
-                    let span = (z.max_speed_kmh - z.min_speed_kmh).max(1.0);
-                    let ratio = (current_speed_kmh - z.min_speed_kmh) / span;
+                    // Exact `RBR!0x005a1232..0x005a132d` (`CSchoolResultsUI`, `A4-O3-2`): piecewise
+                    // split around `target_speed_kmh` (`[0.0, 0.25) -> Early`, `[0.25, 0.75) -> Pass`,
+                    // `[0.75, 1.0] -> Late`, `< 0.0 || > 1.0 -> Failed`).
+                    let ratio = if current_speed_kmh < z.target_speed_kmh {
+                        let denom = (z.target_speed_kmh - z.min_speed_kmh).max(1e-3);
+                        (current_speed_kmh - z.min_speed_kmh) / denom - 0.5
+                    } else {
+                        let denom = (z.max_speed_kmh - z.target_speed_kmh).max(1e-3);
+                        (current_speed_kmh - z.target_speed_kmh) / denom + 0.5
+                    };
                     if ratio < 0.0 || ratio > 1.0 {
                         SchoolCriterionStatus::Failed
                     } else if ratio < 0.25 {
                         SchoolCriterionStatus::Early
-                    } else if ratio > 0.75 {
-                        SchoolCriterionStatus::Late
-                    } else {
+                    } else if ratio < 0.75 {
                         SchoolCriterionStatus::Pass
+                    } else {
+                        SchoolCriterionStatus::Late
                     }
                 } else if st != 0 {
                     SchoolCriterionStatus::Failed
@@ -2225,5 +2233,54 @@ mod tests {
         bad.load_progress(&ini_path);
         assert_eq!(bad.lessons[0].medal, SchoolMedal::None);
         let _ = fs::remove_file(&ini_path);
+    }
+
+    #[test]
+    fn outer_r3_a4_o3_2_speed_zone_score_rows_uses_piecewise_target_formula() {
+        // Exact `RBR!0x005a1232..0x005a132d`: asymmetric zone `(min=40, target=80, max=100)`.
+        // Uniform linear would put `s=50` at `(50-40)/60 = 0.167 (Early)`, whereas retail
+        // piecewise `(50-40)/(80-40) - 0.5 = -0.25 (< 0.0 -> Failed)`, `s=65 -> 0.125 (Early)`,
+        // `s=80 -> 0.50 (Pass)`, `s=85 -> 0.75 (Late)`, `s=90 -> 1.0 (Late)`, `s=95 -> 1.25 (Failed)`.
+        let school = RallySchoolCurriculum::build(None);
+        let mut tr = SchoolTriggerSession::for_lesson(&school.lessons[0]);
+        tr.exercise = Some(rbr_formats::dls::DlsSchoolExercise {
+            time_thresholds_s: [0.0; 3],
+            gates: Vec::new(),
+            speed_zones: vec![rbr_formats::dls::DlsSchoolSpeedZone {
+                start_m: 100.0,
+                end_m: 200.0,
+                target_speed_kmh: 80.0,
+                min_speed_kmh: 40.0,
+                max_speed_kmh: 100.0,
+                fail_key: None,
+            }],
+            instructor_cues: Vec::new(),
+        });
+        tr.zone_status = vec![0];
+        tr.zone_visited = vec![true];
+        assert_eq!(
+            tr.speed_zone_score_rows(Some(150.0), 50.0)[0].status,
+            SchoolCriterionStatus::Failed
+        );
+        assert_eq!(
+            tr.speed_zone_score_rows(Some(150.0), 65.0)[0].status,
+            SchoolCriterionStatus::Early
+        );
+        assert_eq!(
+            tr.speed_zone_score_rows(Some(150.0), 80.0)[0].status,
+            SchoolCriterionStatus::Pass
+        );
+        assert_eq!(
+            tr.speed_zone_score_rows(Some(150.0), 85.0)[0].status,
+            SchoolCriterionStatus::Late
+        );
+        assert_eq!(
+            tr.speed_zone_score_rows(Some(150.0), 90.0)[0].status,
+            SchoolCriterionStatus::Late
+        );
+        assert_eq!(
+            tr.speed_zone_score_rows(Some(150.0), 95.0)[0].status,
+            SchoolCriterionStatus::Failed
+        );
     }
 }

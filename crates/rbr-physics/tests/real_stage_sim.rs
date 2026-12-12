@@ -2740,9 +2740,13 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
             ..PowertrainStepInput::default()
         },
     );
+    // `A2-O3-3` (`RBR!0x005093f2..0x00509475`, `NGP.dll!0x1004740e..0x10047463`): slamming Reverse
+    // while moving forward > 3 m/s forces Neutral cleanly without subtracting `-0.08` from `gear_health[0]`.
     assert!(
-        pt_gb.last_shift_crunched && dmg_gb.gearbox_health < 0.95 && pt_gb.current_gear != 0,
-        "high-speed forward Reverse slam must crunch gearbox (crunched={}, health={:.3}, gear={})",
+        pt_gb.last_shift_crunched
+            && (dmg_gb.gearbox_health - 1.0).abs() < 1e-6
+            && pt_gb.current_gear == 1,
+        "high-speed forward Reverse slam must drop to Neutral without -0.08 wear (crunched={}, health={:.3}, gear={})",
         pt_gb.last_shift_crunched,
         dmg_gb.gearbox_health,
         pt_gb.current_gear
