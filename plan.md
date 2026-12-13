@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Plan & Roadmap
 
-Updated: 2026-12-12  
+Updated: 2026-12-13  
 Follows `~/.gemini/GEMINI.md` and [GEMINI.md](GEMINI.md) rules.  
 Parity Roadmap & Tiers: [parity-roadmap.md](parity-roadmap.md) · Parity Audit: [parity-audit.md](parity-audit.md) · RE Workflow: [workflow.md](workflow.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Stage B Backlog: [stage-b-backlog.md](stage-b-backlog.md) · Deferred Queue: [deferred-to-audit.md](deferred-to-audit.md) · Archives: [plan-archive.md](plan-archive.md) · [audit-archive.md](audit-archive.md) · [rerbr-oracle-audit-archive.md](rerbr-oracle-audit-archive.md)
 
@@ -20,22 +20,24 @@ Build a native, from-scratch Rust + `wgpu` reimplementation of **RallySimFans Ri
 
 ## Current Status Snapshot
 
-Phases 1–6 (archived in [plan-archive.md](plan-archive.md)), all Stage 1A–1D binary recovery & gap-closure waves, offline RSF display plugins (`openRBRTriples`, `GaugerPlugin`, `openRBRVR`), Pre-Playtest Fedora Linux hardening, self-contained zero-`-devel` Linux audio/input (`cce7c42`), and Visual/UI/Behavioral Parity **Tiers 1–3** ([parity-roadmap.md](parity-roadmap.md)) are complete:
+Phases 1–6 (archived in [plan-archive.md](plan-archive.md)), all Stage 1A–1D binary recovery & gap-closure waves, offline RSF display plugins (`openRBRTriples`, `GaugerPlugin`, `openRBRVR`), Pre-Playtest Fedora Linux hardening, self-contained zero-`-devel` Linux audio/input (`cce7c42`), Visual/UI/Behavioral Parity **Tiers 1–3** ([parity-roadmap.md](parity-roadmap.md)), and **Ghidra-First Broad-Axis Parity Audit Rounds 1–4 + Pre-R5 Parked-Leads Sweep** (`audit/ghidra-broad-axis-parity`, `150+` verified Cat. 1 fixes, `6 / 6` inner-regression `CLEAN`) are complete on `main`:
 
 - **Static Binary Coverage:** `100.0%` decided & `100.0%` exact non-circular Consequential Coverage (`1,283.0 / 1,283.0 KB`, `0.0 KB` missing, `0.0 KB` undecided) across all `6/6` core binaries (`45,070` RAM fns) & `9/9` active subsystems; `3,127` curated symbols; `22` tracked binary artifacts; `112/112` Rust files classified 1:1; `0` stale `impl_refs`; `0` open gaps workspace-wide.
-- **Verification Baseline (active `audit/ghidra-broad-axis-parity` branch, `0e2139c`):** `919` workspace release tests green (`0` failures), `0` cross-OS Clippy warnings (macOS, Linux, Windows), clean `rbr-viewer` release build, `0` open items in [deferred-to-audit.md](deferred-to-audit.md).
+- **Verification Baseline (`main`):** **`941`** workspace release tests green (`0` failures, `0` ignored across `36` suites), `0` cross-OS Clippy warnings (macOS, Linux, Windows), clean `rbr-viewer` release build, `0` open items in [deferred-to-audit.md](deferred-to-audit.md).
 
 ---
 
 ## Next Options — Ranked by Leverage (`payoff / total wall-clock time`)
 
+**Inter-Tier Cadence:** Build each remaining pure-Rust **Tier 4** sub-tier (`4A` → `4B` → `4C` [→ optional `4D`]) cleanly in `main` / feature branches, running a single **1-pass 7-worker `checkpoint` parity audit** (`A1, A2, A3a, A3b, A4, A5, A6` + shrinking inner regression to `CLEAN`, per [parity-audit.md](parity-audit.md)) between tiers. Once Tier 4 completes ("fully 1:1 in theory"), run the full multi-round `o_O == 0` parity audit (`broad` / `tiered`).
+
 | Rank | Option | Scope & Payoff | Recommended Mode & Split |
 | --- | --- | --- | --- |
-| **1 (In Progress — Ghidra-First Parity Audit)** | **Finish `audit/ghidra-broad-axis-parity` (Outer Round 3 Discovery)** | Fresh 6-axis Ghidra-first parity sweep across `A1..A6` on `0e2139c` per [parity-audit.md](parity-audit.md); auto-merges `--no-ff` into `main` on a clean pass. | **`/swarm`** (`6` read-only `xhigh` investigators, `A1..A6`, `broad` or `broad-cautious` profile) → main-session verification & fixes. |
-| **2 (Live Fedora Playtesting)** | **Push `main` & Live Fedora Linux Playtesting** | Playtest `rbr-viewer` on physical Fedora hardware (Vulkan/Wayland/X11, PipeWire/ALSA, pure-Rust `evdev` wheel/pedals/shifter + `FF_CONSTANT`, plus Tiers 2–3 splashes, 3D maps, `PC_Generic` dashes/fonts, 4:3 menu skin, and stereo Freeverb/`ChannelMix`). | **Manual playtesting**, followed by sequential or targeted `/swarm` fixes. |
-| **3 (Upcoming — Native Rust/Slint Launcher)** | **Native Rust + Slint RSF Launcher** | Dedicated desktop Rust + Slint frontend matching the real RSF RBR workflow without rebuilding vanilla's 8-car 2004 menu tree. | **Sequential** design & prototype in main session. |
-| **4 (Alternate-Framing Tiered Audit)** | **Fresh-Axis Tiered Parity Audit (`tiered` profile)** | Re-audit along freshly conceived axes and cohesive sub-slices per [parity-audit.md](parity-audit.md) (`tiered` profile) to break single-framing blind spots after launcher/playtest integration settles. | **`/swarm`** sized to the newly conceived axis/slice boundaries. |
-| **5 (Optional — Native OpenXR Backend)** | **Optional `#[cfg(feature = "openxr")]` Headset Backend for `VrRuntimeBackend`** | Plugs a feature-gated native OpenXR runtime behind the existing zero-C-SDK `VrRuntimeBackend` trait for live VR headset submission. | **Sequential** in main session. |
+| **1 (Next Tier — Tier 4A)** | **In-Game Retail `CFrontEndDaemon` Menus** | Replace our custom 2-column tabbed `LauncherMenu` with authentic Warthog in-game `CFrontEndDaemon` menus, page flow, and `PC_Generic_*.bnk` chrome/fonts inside `rbr-viewer` (keeping RSF stages/cars/plugins accessible). | **Phase 1 `/swarm`** (`2–3` read-only Ghidra investigators over `CFrontEndDaemon` / menu widgets / `PC_Generic` menu sprites) → **Sequential** implementation → **`checkpoint` audit**. |
+| **2 (Tier 4B)** | **Pure-Rust/WGPU Stencil Shadow Volumes (`HedgeHog3D.dll`)** | Implement retail `s_*` car silhouette edge extrusion (`0x10040df0`/`0x10041810`), stencil pass, and shadow-quad composite on classic `.lbs` stages in pure Rust/WGPU. | **Sequential** (or `2`-worker Ghidra read-only prep + sequential implementation) → **`checkpoint` audit**. |
+| **3 (Tier 4C)** | **1:1 `DirectorsCut.dll` Replay Director Port** | Ghidra RE of shipped `DirectorsCut.dll` (`1.1 MB`) and pure-Rust 1:1 replacement of clean-room [director.rs](crates/rbr-gameplay/src/director.rs). | **Phase 1 `/swarm`** (`2` read-only Ghidra investigators on `DirectorsCut.dll`) → **Sequential** implementation → **`checkpoint` audit**. |
+| **4 (Final Parity Freeze)** | **Full Multi-Round Convergence Parity Audit (`broad` / `tiered` to `o_O == 0`)** | Run full fresh-axis / sub-sliced convergence audit across the completed 1:1 engine once Tier 4 lands. | **`/swarm`** (`7`-axis `broad` or freshly conceived `tiered` slices) → main-session verification & fixes. |
+| **Deferred / Optional** | **Tier 4D macOS Raw HID FFB · Slint RSF Launcher · Live OpenXR Backend · Full Lua 4.0 VM / `RBR.wmv`** | macOS DD-wheel HID PID FFB (optional macOS hardware parity); standalone Rust + Slint RSF Launcher; `#[cfg(feature = "openxr")]` VR backend; non-shipped Lua 4.0 / `RBR.wmv` (deferred to keep pure-Rust zero-external-dep builds). | Sequential when explicitly requested. |
 
 ---
 
