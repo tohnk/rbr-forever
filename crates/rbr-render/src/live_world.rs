@@ -1640,6 +1640,7 @@ impl LiveWorldRenderer {
         sampler: &wgpu::Sampler,
         white_view: &wgpu::TextureView,
         color_format: wgpu::TextureFormat,
+        depth_stencil_format: wgpu::TextureFormat,
         sample_count: u32,
         draw_uniform_bytes: &[u8],
         clock_draw_uniform_bytes: &[u8],
@@ -1877,7 +1878,7 @@ impl LiveWorldRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
+                format: depth_stencil_format,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: wgpu::StencilState::default(),
@@ -1979,7 +1980,7 @@ impl LiveWorldRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
+                format: depth_stencil_format,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),

@@ -634,6 +634,10 @@ pub fn load_car_into_scene_with_cache(
         }
     }
 
+    // Track `(17, 0)` `CHH_ShadowGeometry` attachments so each shadow volume binds at most once
+    // to its first matching `'e'`-prefixed mesh (`HedgeHog3D.dll!0x1001fac0 -> 0x1001fb30`).
+    let mut attached_shadow_volumes = vec![false; car_scene.shadow_volumes.len()];
+
     // Emit GPU draws for every visible exterior (`e_*`) & interior (`i_*`) mesh & face block.
     for (mesh_idx, ((mesh, node_arr), world_arr)) in car_scene
         .meshes
@@ -1159,6 +1163,93 @@ pub fn load_car_into_scene_with_cache(
             });
         }
 
+        // Attach matching `(17, 0)` `CHH_ShadowGeometry` stencil shadow volumes (`HedgeHog3D.dll!0x1001fac0`,
+        // `0x1001fb30`, `0x1003ff50`). Ghost cars never load or cast stencil shadows (`0x1001f3f1`, `0x1006b090`).
+        if !opts.as_ghost && mesh_view_scope != CarViewScope::InteriorOnly {
+            for (sv_idx, sv) in car_scene.shadow_volumes.iter().enumerate() {
+                if attached_shadow_volumes[sv_idx]
+                    || sv.vertices.is_empty()
+                    || sv.faces.is_empty()
+                    || !sv.matches_exterior_geom_name(&mesh.name)
+                {
+                    continue;
+                }
+                attached_shadow_volumes[sv_idx] = true;
+                let sv_local_rel = Mat4::from_cols_array_2d(&sv.node_matrix_col_major())
+                    * Mat4::from_cols_array_2d(&sv.object_offset.to_col_major_mat4());
+                let inv_transpose_3 = |m: Mat4| -> Mat3 {
+                    let d = m.determinant();
+                    if d.abs() > 1e-8 {
+                        Mat3::from_mat4(m).inverse().transpose()
+                    } else {
+                        Mat3::from_mat4(m)
+                    }
+                };
+                let mut baked_verts = Vec::with_capacity(sv.vertices.len());
+                let mut baked_faces = Vec::with_capacity(sv.faces.len());
+                if let Some((orig_c, target_hub, turn_180)) = wheel_recenter {
+                    let s_car_local =
+                        local_shift * Mat4::from_cols_array_2d(node_arr) * sv_local_rel;
+                    let s_nmat = inv_transpose_3(s_car_local);
+                    let static_nmat = Mat3::from_mat4(static_car_frame);
+                    for &v in &sv.vertices {
+                        let mut lp = s_car_local.transform_point3(Vec3::from(v)) - orig_c;
+                        if turn_180 {
+                            lp = Vec3::new(-lp.x, lp.y, -lp.z);
+                        }
+                        let pos = if is_dynamic {
+                            lp
+                        } else {
+                            static_car_frame.transform_point3(lp + target_hub)
+                        };
+                        baked_verts.push(pos.to_array());
+                    }
+                    for f in &sv.faces {
+                        let mut ln = s_nmat.mul_vec3(Vec3::from(f.normal));
+                        if turn_180 {
+                            ln = Vec3::new(-ln.x, ln.y, -ln.z);
+                        }
+                        let n = if is_dynamic {
+                            ln
+                        } else {
+                            static_nmat.mul_vec3(ln)
+                        };
+                        baked_faces.push(crate::scene::CarShadowFace {
+                            vertices: f.vertices,
+                            normal: n.normalize_or(Vec3::Y).to_array(),
+                        });
+                    }
+                } else {
+                    // Retail `0x100029d0 -> 0x1003ff50`: `M_shadow = M_e_node * sv.node_matrix * sv.object_offset`
+                    // (never double-applying the parent `e_*` mesh's `object_offset`).
+                    let s_mat = if is_dynamic && runtime_node_mat.is_some() {
+                        sv_local_rel
+                    } else {
+                        base_transform * Mat4::from_cols_array_2d(node_arr) * sv_local_rel
+                    };
+                    let s_nmat = inv_transpose_3(s_mat);
+                    for &v in &sv.vertices {
+                        baked_verts.push(s_mat.transform_point3(Vec3::from(v)).to_array());
+                    }
+                    for f in &sv.faces {
+                        let n = s_nmat.mul_vec3(Vec3::from(f.normal)).normalize_or(Vec3::Y);
+                        baked_faces.push(crate::scene::CarShadowFace {
+                            vertices: f.vertices,
+                            normal: n.to_array(),
+                        });
+                    }
+                }
+                scene
+                    .car_shadow_volumes
+                    .push(crate::scene::CarShadowVolumeMesh {
+                        name: sv.name.clone(),
+                        transform_slot,
+                        vertices: baked_verts,
+                        faces: baked_faces,
+                    });
+            }
+        }
+
         // Retain CPU deformation data for deformable non-ghost dynamic car meshes
         // (`HedgeHog3D.dll!0x1000acf0` + `0x10003b80`).
         if opts.dynamic_car
@@ -1271,6 +1362,9 @@ pub fn load_car_into_scene_with_cache(
                 detachable_panel,
                 crew_role: embedded_crew_role,
                 is_player_car: !opts.as_ghost,
+                is_car_wheel_shadow_receiver: !opts.as_ghost
+                    && mesh_view_scope != CarViewScope::InteriorOnly
+                    && wheel_slot.is_some(),
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
@@ -1690,6 +1784,11 @@ pub fn load_car_into_scene_with_cache(
                 detachable_panel,
                 crew_role: embedded_crew_role,
                 is_player_car: !opts.as_ghost,
+                is_car_wheel_shadow_receiver: !opts.as_ghost
+                    && mesh_view_scope != CarViewScope::InteriorOnly
+                    && (ini_shader == "carrim"
+                        || ini_shader == "cartire"
+                        || (ini_shader.is_empty() && wheel_slot.is_some())),
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,

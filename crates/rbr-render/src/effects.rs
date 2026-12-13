@@ -662,11 +662,13 @@ pub(crate) struct EffectsRenderer {
 }
 
 impl EffectsRenderer {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_bgl: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
+        depth_stencil_format: wgpu::TextureFormat,
         sample_count: u32,
         atlases: &ShippedSpriteAtlases,
     ) -> Self {
@@ -758,7 +760,7 @@ impl EffectsRenderer {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
+                    format: depth_stencil_format,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: wgpu::StencilState::default(),
@@ -3177,6 +3179,7 @@ mod tests {
             &queue,
             &frame_bgl,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            crate::renderer::preferred_depth_stencil_format(device.features()),
             1,
             &atlases,
         );
@@ -3295,6 +3298,7 @@ mod tests {
             &queue,
             &frame_bgl,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            crate::renderer::preferred_depth_stencil_format(device.features()),
             1,
             &atlases,
         );
@@ -3448,6 +3452,7 @@ mod tests {
             &queue,
             &frame_bgl,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            crate::renderer::preferred_depth_stencil_format(device.features()),
             1,
             &atlases,
         );

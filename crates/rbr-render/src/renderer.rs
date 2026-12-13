@@ -1,7 +1,7 @@
 //! Native `wgpu` Metal/Vulkan/DX12 renderer with hardware BC1/BC2/BC3 texture compression
 //! (plus automatic CPU RGBA8 fallback) and both headless offscreen & interactive surface output.
 //!
-//! Provenance: hedgehog3d_dll:0x10029bf0, hedgehog3d_dll:0x1002f0c0, hedgehog3d_dll:0x10030da0, hedgehog3d_dll:0x1002f600, hedgehog3d_dll:0x1002db00, hedgehog3d_dll:0x10069cf0, hedgehog3d_dll:0x1006a2b0, hedgehog3d_dll:0x10066f00, hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x100152d0, hedgehog3d_dll:0x10015530, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x10019000, hedgehog3d_dll:0x10019280, hedgehog3d_dll:0x10003b80, hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x10007620, hedgehog3d_dll:0x1001fde0, hedgehog3d_dll:0x10066260, hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x10073720, hedgehog3d_dll:0x100740e0, ngp_dll:0x100f1e90, rbr_rx_dll:0x10016700, rbr_rx_dll:0x100205b0, rbr_sse_non4gb:0x0047e1e0, rbr_sse_non4gb:0x004f20c0, rbr_sse_non4gb:0x004f2150, rbr_sse_non4gb:0x0043d550, rbr_sse_non4gb:0x0049bc90, rbr_sse_non4gb:0x0049bf90, rbr_sse_non4gb:0x0049c170, rbr_sse_non4gb:0x004525d0, rbr_sse_non4gb:0x00452610, rbr_sse_non4gb:0x005f71e0, rbr_sse_non4gb:0x005f7670, rbr_sse_non4gb:0x00602240, rbr_sse_non4gb:0x00605100, rbr_sse_non4gb:0x00603fe0, rbr_sse_non4gb:0x00605670
+//! Provenance: hedgehog3d_dll:0x10029bf0, hedgehog3d_dll:0x1002f0c0, hedgehog3d_dll:0x10030da0, hedgehog3d_dll:0x1002f600, hedgehog3d_dll:0x1002db00, hedgehog3d_dll:0x10069cf0, hedgehog3d_dll:0x1006a2b0, hedgehog3d_dll:0x10066f00, hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x100152d0, hedgehog3d_dll:0x10015530, hedgehog3d_dll:0x10015820, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x10019000, hedgehog3d_dll:0x10019280, hedgehog3d_dll:0x10003b80, hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x10007620, hedgehog3d_dll:0x1001fde0, hedgehog3d_dll:0x1003f690, hedgehog3d_dll:0x1003ff50, hedgehog3d_dll:0x10040df0, hedgehog3d_dll:0x10041810, hedgehog3d_dll:0x10066260, hedgehog3d_dll:0x100682b0, hedgehog3d_dll:0x10068a40, hedgehog3d_dll:0x1006ada0, hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x10073720, hedgehog3d_dll:0x100740e0, ngp_dll:0x100f1e90, rbr_rx_dll:0x10016700, rbr_rx_dll:0x100205b0, rbr_sse_non4gb:0x0047e1e0, rbr_sse_non4gb:0x004f20c0, rbr_sse_non4gb:0x004f2150, rbr_sse_non4gb:0x0043d550, rbr_sse_non4gb:0x0049bc90, rbr_sse_non4gb:0x0049bf90, rbr_sse_non4gb:0x0049c170, rbr_sse_non4gb:0x004525d0, rbr_sse_non4gb:0x00452610, rbr_sse_non4gb:0x005f71e0, rbr_sse_non4gb:0x005f7670, rbr_sse_non4gb:0x00602240, rbr_sse_non4gb:0x00605100, rbr_sse_non4gb:0x00603fe0, rbr_sse_non4gb:0x00605670
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -43,8 +43,8 @@ use crate::rbrhud::{
 };
 use crate::scene::{
     AnimatedCharacterInstance, ArticulatedWheelLink, Atmosphere, BRAKEDISC_SLOT_BASE,
-    BtbShaderMode, CAMERA_FOLLOW_SLOT, CarLampRole, CarLightDamageState, CarViewScope,
-    CharacterBehaviorKind, CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh,
+    BtbShaderMode, CAMERA_FOLLOW_SLOT, CarLampRole, CarLightDamageState, CarShadowVolumeMesh,
+    CarViewScope, CharacterBehaviorKind, CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh,
     DetachedPanelPose, DynamicPropRenderItem, FrameRenderStats, GRUNK_SLOT_BASE, GpuInstance,
     GpuVertex, INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT,
     LodClass, MAX_MODEL_SLOTS, RenderLayer, Rgba8MipLevel, STEERING_WHEEL_SLOT,
@@ -52,6 +52,7 @@ use crate::scene::{
     VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, WindscreenShaderParams,
     downsample_rgba8_box, eval_articulated_link_local_matrix, transform_aabb,
 };
+use crate::stencil_shadow::{MIN_VISIBLE_CAR_SHADOW_ALPHA, StencilShadowRenderer};
 use crate::sun_flares::SunFlareRenderer;
 use crate::triples::{
     TriplesHalfHzCache, TriplesRenderState, TriplesScreenSlot, build_triples_frame_plan,
@@ -62,14 +63,17 @@ use crate::vr::{
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
 
-/// Resolution of the retail car-only directional shadow map (`2048 × 2048` `Depth32Float`).
-const SHADOW_MAP_SIZE: u32 = 2048;
-/// Orthographic half-extent (meters) for the retail car-only directional shadow pass.
-const SHADOW_HALF_EXTENT: f32 = 20.0;
-/// Forward offset (meters) ahead of focus along flat camera view direction when no car is near.
-const SHADOW_FWD_OFFSET: f32 = 5.0;
-/// Light-space depth range `(pullback_toward_sun, push_past_focus)` (meters).
-const SHADOW_DEPTH_SPAN: (f32, f32) = (180.0, 110.0);
+/// Selects the highest-precision depth-stencil format supported by `features`:
+/// `Depth32FloatStencil8` when `Features::DEPTH32FLOAT_STENCIL8` is enabled (preferred for
+/// reversed-Z precision at `near = 0.01 m`), otherwise WebGPU-universal `Depth24PlusStencil8`.
+#[must_use]
+pub const fn preferred_depth_stencil_format(features: wgpu::Features) -> wgpu::TextureFormat {
+    if features.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) {
+        wgpu::TextureFormat::Depth32FloatStencil8
+    } else {
+        wgpu::TextureFormat::Depth24PlusStencil8
+    }
+}
 
 /// Sanitizes requested MSAA sample count to a core-WebGPU-valid value (`4` or `1`).
 #[must_use]
@@ -78,14 +82,15 @@ pub const fn sanitize_msaa_samples(samples: u32) -> u32 {
 }
 
 /// Checks whether `adapter` supports 4× hardware MSAA rendering and resolve on `color_format` +
-/// `Depth32Float` (faithful to retail D3D9 MSAA anti-aliasing without HDR/post-process passes).
+/// the adapter's preferred depth-stencil format (faithful to retail D3D9 MSAA + stencil shadows).
 #[must_use]
 pub fn adapter_supports_msaa_4x(
     adapter: &wgpu::Adapter,
     color_format: wgpu::TextureFormat,
 ) -> bool {
     let col_caps = adapter.get_texture_format_features(color_format);
-    let depth_caps = adapter.get_texture_format_features(wgpu::TextureFormat::Depth32Float);
+    let depth_fmt = preferred_depth_stencil_format(adapter.features());
+    let depth_caps = adapter.get_texture_format_features(depth_fmt);
     let col_ok = col_caps
         .allowed_usages
         .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
@@ -129,7 +134,7 @@ struct FrameTargets {
     width: u32,
     height: u32,
     msaa_view: Option<wgpu::TextureView>,
-    depth_view: wgpu::TextureView,
+    depth_stencil_view: wgpu::TextureView,
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -290,13 +295,6 @@ pub fn eval_retail_cook_torrance_specular(
     let g_half = 0.5f32.min(nh * nv / vh).min(nh * nl / vh);
     let g = if is_car_glass { g_half } else { g_half * 2.0 };
     (d * g / (nl * nv)) * (ct_ks * shadow_s * shadow_s)
-}
-
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct ShadowCascadeUniform {
-    light_view_proj: [[f32; 4]; 4],
-    meta: [u32; 4],
 }
 
 struct HeadlightUniforms {
@@ -485,7 +483,6 @@ struct GpuDraw {
     start_clock_lamp: Option<bool>,
     source_prop_id: Option<u32>,
     hidden: bool,
-    is_foliage_sway: bool,
     cull_backface: bool,
 }
 
@@ -551,8 +548,6 @@ struct SceneGpuResources {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     draw_uniform_bind_group: wgpu::BindGroup,
-    static_shadow_uniform_offset: u32,
-    static_sway_shadow_uniform_offset: u32,
     tex_set_bind_groups: Vec<wgpu::BindGroup>,
     white_tex_set_idx: usize,
     unique_tex_sets: usize,
@@ -573,6 +568,12 @@ struct SceneGpuResources {
     clip_planes_none_range: Range<usize>,
     clip_planes_ccw_range: Range<usize>,
     particle_occlusion_range: Range<usize>,
+    /// Player car non-wheel opaque/double-sided/cutout slices rendered AFTER the retail stencil
+    /// shadow quad so the car body never self-shadows (`HedgeHog3D.dll!0x1006ada0`, `0x10015530`,
+    /// `0x1001e430`). Exterior `CarRim`/`CarTire` wheels stay in the pre-shadow buckets!
+    car_opaque_range: Range<usize>,
+    car_cutout_solid_range: Range<usize>,
+    car_cutout_alpha_range: Range<usize>,
     instanced_groups: Vec<GpuInstancedGroup>,
     inst_opaque_range: Range<usize>,
     inst_cutout_solid_range: Range<usize>,
@@ -590,6 +591,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     color_format: wgpu::TextureFormat,
+    depth_stencil_format: wgpu::TextureFormat,
     msaa_samples: u32,
     supports_bc: bool,
     adapter_name: String,
@@ -608,8 +610,6 @@ pub struct Renderer {
     scene_reloads: u64,
     game_root_atlas_uploads: u64,
 
-    shadow_opaque_pipeline: wgpu::RenderPipeline,
-    shadow_cutout_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     /// Camera-following `Maps/Clouds.lbs` alpha-blended dome pipeline (`CHH_KClouds`, `depth_write = false`, `Always`).
     cloud_pipeline: wgpu::RenderPipeline,
@@ -655,9 +655,8 @@ pub struct Renderer {
     extra_frame_buffers: [wgpu::Buffer; 2],
     extra_frame_bind_groups: [wgpu::BindGroup; 2],
     extra_shadow_frame_bind_groups: [wgpu::BindGroup; 2],
-    shadow_pass_buffer: wgpu::Buffer,
-    shadow_pass_bind_group: wgpu::BindGroup,
-    shadow_map_view: wgpu::TextureView,
+    stencil_shadow_renderer: StencilShadowRenderer,
+    car_shadow_volumes: Vec<CarShadowVolumeMesh>,
     shadows_enabled: bool,
     render_quality_config: RenderQualityConfig,
     windscreen_params_override: Option<WindscreenShaderParams>,
@@ -828,12 +827,14 @@ impl Renderer {
         config: RendererConfig,
         scene: &SceneData,
     ) -> Result<Self> {
+        let depth_stencil_format = preferred_depth_stencil_format(device.features());
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rbr_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
 
-        // Basic `@binding(0) frame` layout shared by effects & car light flares.
+        // Basic `@binding(0) frame` layout shared by stencil shadow volumes, effects, and live world.
         let shadow_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow_frame_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -846,35 +847,6 @@ impl Renderer {
                 },
                 count: None,
             }],
-        });
-
-        // Shadow depth-pass layout: `@binding(0) frame` + `@binding(3) shadow_cascade` (per-cascade matrix).
-        let shadow_pass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shadow_pass_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<ShadowCascadeUniform>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-            ],
         });
 
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -894,22 +866,6 @@ impl Renderer {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::Cube,
                         multisampled: false,
@@ -917,7 +873,7 @@ impl Renderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 5,
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -998,77 +954,11 @@ impl Renderer {
             bind_group_layouts: &[Some(&frame_bgl)],
             immediate_size: 0,
         });
-        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("shadow_layout"),
-            bind_group_layouts: &[Some(&shadow_pass_bgl), Some(&tex_bgl), Some(&draw_bgl)],
-            immediate_size: 0,
-        });
         let geom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("geom_layout"),
             bind_group_layouts: &[Some(&frame_bgl), Some(&tex_bgl), Some(&draw_bgl)],
             immediate_size: 0,
         });
-
-        let shadow_depth_state = Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 2.0,
-                clamp: 0.0,
-            },
-        });
-        let shadow_opaque_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("shadow_opaque_pipeline"),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow"),
-                    buffers: &[Some(GpuVertex::LAYOUT), Some(GpuInstance::LAYOUT)],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Cw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: shadow_depth_state.clone(),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-        let shadow_cutout_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("shadow_cutout_pipeline"),
-                layout: Some(&shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow_cutout"),
-                    buffers: &[Some(GpuVertex::LAYOUT), Some(GpuInstance::LAYOUT)],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_shadow_cutout"),
-                    targets: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Cw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: shadow_depth_state,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
 
         let msaa_samples = sanitize_msaa_samples(config.msaa_samples);
 
@@ -1098,7 +988,7 @@ impl Renderer {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
+                    format: depth_stencil_format,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::Always),
                     stencil: wgpu::StencilState::default(),
@@ -1147,7 +1037,7 @@ impl Renderer {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
+                    format: depth_stencil_format,
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(depth_compare),
                     stencil: wgpu::StencilState::default(),
@@ -1377,39 +1267,6 @@ impl Renderer {
             None
         };
 
-        // Single retail car-only directional shadow map (`2048 × 2048` `Depth32Float`).
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow_car_tex"),
-            size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
-                height: SHADOW_MAP_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let shadow_map_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("shadow_car_view"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            ..Default::default()
-        });
-        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("shadow_cmp_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
-
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame_uniform_buf"),
             size: std::mem::size_of::<FrameUniform>() as u64,
@@ -1424,33 +1281,19 @@ impl Renderer {
                 resource: frame_buffer.as_entire_binding(),
             }],
         });
-        let shadow_pass_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow_pass_uniform_buf"),
-            size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shadow_pass_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shadow_pass_bg"),
-            layout: &shadow_pass_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: shadow_pass_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let stencil_shadow_renderer = StencilShadowRenderer::new(
+            &device,
+            &shadow_frame_bgl,
+            config.color_format,
+            depth_stencil_format,
+            msaa_samples,
+        );
         let env_cubemap = EnvCubemapRenderer::new(
             &device,
             &queue,
             &frame_bgl,
-            &shadow_map_view,
-            &shadow_sampler,
             config.color_format,
+            depth_stencil_format,
             std::mem::size_of::<FrameUniform>() as u64,
         );
         let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1463,18 +1306,10 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_map_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
                     resource: wgpu::BindingResource::TextureView(&env_cubemap.env_cube_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 5,
+                    binding: 2,
                     resource: wgpu::BindingResource::Sampler(&env_cubemap.env_sampler),
                 },
             ],
@@ -1502,18 +1337,10 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&shadow_map_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
                         resource: wgpu::BindingResource::TextureView(&env_cubemap.env_cube_view),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 5,
+                        binding: 2,
                         resource: wgpu::BindingResource::Sampler(&env_cubemap.env_sampler),
                     },
                 ],
@@ -1624,6 +1451,7 @@ impl Renderer {
             &samplers[0],
             &default_white_view,
             config.color_format,
+            depth_stencil_format,
             msaa_samples,
             bytemuck::bytes_of(&prop_draw_uniform),
             bytemuck::bytes_of(&clock_draw_uniform),
@@ -1792,6 +1620,7 @@ impl Renderer {
             &queue,
             &shadow_frame_bgl,
             config.color_format,
+            depth_stencil_format,
             msaa_samples,
             &atlases,
         );
@@ -1822,9 +1651,10 @@ impl Renderer {
             HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`39` at MSAA 1×, `47` at MSAA 4× with 1× env-cube variants).
-        let core_pipelines = if env_cube_pipelines_1x.is_some() { 24u64 } else { 16u64 };
-        let sub_pipelines = 2 + 1 + 1 + 2 + 1 + 3 + 6 + 2 + PostProcessRenderer::PIPELINE_COUNT as u64;
+        // all persistent sub-renderers (`40` at MSAA 1×, `48` at MSAA 4× with 1× env-cube variants).
+        let core_pipelines = if env_cube_pipelines_1x.is_some() { 22u64 } else { 14u64 };
+        let sub_pipelines =
+            3 + 2 + 1 + 1 + 2 + 1 + 3 + 6 + 2 + PostProcessRenderer::PIPELINE_COUNT as u64;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1834,6 +1664,7 @@ impl Renderer {
             device,
             queue,
             color_format: config.color_format,
+            depth_stencil_format,
             msaa_samples,
             supports_bc,
             adapter_name,
@@ -1848,8 +1679,6 @@ impl Renderer {
             pipelines_reused: 0,
             scene_reloads: 0,
             game_root_atlas_uploads,
-            shadow_opaque_pipeline,
-            shadow_cutout_pipeline,
             sky_pipeline,
             cloud_pipeline,
             superbowl_solid_pipeline,
@@ -1872,9 +1701,8 @@ impl Renderer {
             extra_frame_buffers,
             extra_frame_bind_groups,
             extra_shadow_frame_bind_groups,
-            shadow_pass_buffer,
-            shadow_pass_bind_group,
-            shadow_map_view,
+            stencil_shadow_renderer,
+            car_shadow_volumes: scene.car_shadow_volumes.clone(),
             shadows_enabled: true,
             render_quality_config: RenderQualityConfig::default(),
             windscreen_params_override: None,
@@ -2112,6 +1940,8 @@ impl Renderer {
         self.last_frame_stats = FrameRenderStats::default();
 
         self.atmosphere = scene.atmosphere;
+        self.car_shadow_volumes = scene.car_shadow_volumes.clone();
+        self.stencil_shadow_renderer.clear();
         self.models = initial_models_for_scene(scene);
         self.car_static_body_matrix = scene.car_initial_body_matrix;
         self.car_is_dynamic = scene.car_is_dynamic;
@@ -2250,7 +2080,7 @@ impl Renderer {
         stats
     }
 
-    /// Enables or disables real-time 3-cascade directional sunlight shadow maps.
+    /// Enables or disables retail car stencil shadow volumes (`HedgeHog3D.dll!0x1006ada0`).
     pub fn set_shadows_enabled(&mut self, enabled: bool) {
         self.shadows_enabled = enabled;
     }
@@ -2302,7 +2132,7 @@ impl Renderer {
             None
         };
         let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rbr_depth"),
+            label: Some("rbr_depth_stencil"),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -2311,19 +2141,28 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: self.msaa_samples,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
+            format: self.depth_stencil_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_stencil_view = depth_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("rbr_depth_stencil_view"),
+            aspect: wgpu::TextureAspect::All,
+            ..Default::default()
+        });
+        let depth_only_view = depth_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("rbr_depth_only_view"),
+            aspect: wgpu::TextureAspect::DepthOnly,
+            ..Default::default()
+        });
         self.sun_flare_renderer
-            .update_depth_view(&self.device, &depth_view);
+            .update_depth_view(&self.device, &depth_only_view);
         self.frame_targets = Some(FrameTargets {
             width: w,
             height: h,
             msaa_view,
-            depth_view,
+            depth_stencil_view,
         });
     }
 
@@ -2517,6 +2356,7 @@ impl Renderer {
         self.post_process_renderer.reset_for_scene();
         self.triples_half_hz_cache.invalidate();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.stencil_shadow_renderer.clear();
         self.car_shadow_ring = CarShadowRingBuffer::new();
     }
 
@@ -2934,6 +2774,7 @@ impl Renderer {
         self.post_process_renderer.reset_for_scene();
         self.triples_half_hz_cache.invalidate();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.stencil_shadow_renderer.clear();
         self.car_shadow_ring = CarShadowRingBuffer::new();
     }
 
@@ -4933,25 +4774,7 @@ impl Renderer {
         let sun_dir = atmo
             .sun_to_dir
             .normalize_or(glam::Vec3::new(0.55, 0.72, -0.42).normalize());
-        // Ensure sun has reasonable elevation so shadows project cleanly onto roads & terrain.
-        let shadow_sun_dir = if sun_dir.y < 0.25 {
-            glam::Vec3::new(sun_dir.x, 0.45, sun_dir.z).normalize_or(glam::Vec3::Y)
-        } else {
-            sun_dir
-        };
 
-        // 0. Build 3 world-anchored, texel-snapped directional CSM shadow cascades (skip uniform
-        //    uploads when shadows are disabled).
-        let car_pos = self.models[1].w_axis.truncate();
-        let has_car = self.models[1].w_axis.w > 0.5
-            && (self.models[1] != glam::Mat4::IDENTITY || car_pos.length_squared() > 1e-4);
-        let cam_fwd = camera.forward();
-        let cam_fwd_flat = glam::Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or(glam::Vec3::Z);
-        let base_focus = if has_car && car_pos.distance(camera.eye) < 110.0 {
-            car_pos
-        } else {
-            camera.eye
-        };
         let quality_cutoffs = self.render_quality_config.lod_cutoffs();
         let geom_near_sq = quality_cutoffs.geom_high_lod_m * quality_cutoffs.geom_high_lod_m;
         let geom_far_dist = (quality_cutoffs.geom_high_lod_m - 50.0).max(50.0);
@@ -4963,37 +4786,6 @@ impl Renderer {
         let objblock_detail_sq =
             quality_cutoffs.objblock_detail_m * quality_cutoffs.objblock_detail_m;
         let skip_detail_objblocks = quality_cutoffs.skip_detail_objblocks;
-        let shadows_active = self.shadows_enabled
-            && self.render_quality_config.render_car_shadow
-            && atmo.car_shadow_alpha > 0.005;
-        let mut shadow_vp = glam::Mat4::IDENTITY;
-        let mut shadow_frustum = FrustumPlanes::from_standard_ortho_view_proj(glam::Mat4::IDENTITY);
-        if shadows_active {
-            let fwd_off = if !(has_car && car_pos.distance(camera.eye) < 110.0) {
-                10.0
-            } else {
-                SHADOW_FWD_OFFSET
-            };
-            let focus = base_focus + cam_fwd_flat * fwd_off;
-            let (depth_back, depth_front) = SHADOW_DEPTH_SPAN;
-            shadow_vp = compute_shadow_view_proj(
-                focus,
-                shadow_sun_dir,
-                SHADOW_HALF_EXTENT,
-                depth_back,
-                depth_front,
-            );
-            shadow_frustum = FrustumPlanes::from_standard_ortho_view_proj(shadow_vp);
-            let shadow_u = ShadowCascadeUniform {
-                light_view_proj: shadow_vp.to_cols_array_2d(),
-                meta: [0, 0, 0, 0],
-            };
-            self.queue.write_buffer(
-                &self.shadow_pass_buffer,
-                0,
-                bytemuck::bytes_of(&shadow_u),
-            );
-        }
 
         let overlay_active = self.menu_state.is_some() || self.loading_state.is_some();
         let hl = self.compute_headlight_uniforms();
@@ -5011,13 +4803,33 @@ impl Renderer {
         let eff_cockpit_interior_mode = self.cockpit_interior_mode && !bonnet_mirror_ext;
         let eff_hide_driver_in_cockpit = self.hide_driver_in_cockpit && !bonnet_mirror_ext;
         let is_internal_cam = eff_cockpit_interior_mode || eff_hide_driver_in_cockpit;
+        // Exact retail car stencil shadow gate (`HedgeHog3D.dll!0x1006ada0`, `0x10068a40`):
+        // disabled by `RenderCarShadow=false`, invisible `Car_Shadow_Alpha`, cockpit/bumper cams,
+        // or scenes with no `(17, 0)` `CHH_ShadowGeometry` meshes.
+        let shadows_active = self.shadows_enabled
+            && self.render_quality_config.render_car_shadow
+            && atmo.car_shadow_alpha > MIN_VISIBLE_CAR_SHADOW_ALPHA
+            && !eff_cockpit_interior_mode
+            && !self.bumper_camera_mode
+            && !self.car_shadow_volumes.is_empty();
+        if shadows_active {
+            self.stencil_shadow_renderer.upload_frame(
+                &self.device,
+                &self.queue,
+                &self.car_shadow_volumes,
+                &self.models,
+                sun_dir,
+            );
+        } else {
+            self.stencil_shadow_renderer.clear();
+        }
         let mut frame_models = self.models.map(|m| m.to_cols_array_2d());
         frame_models[CAMERA_FOLLOW_SLOT as usize] =
             glam::Mat4::from_translation(v0_cam.eye).to_cols_array_2d();
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
-            shadow_view_proj: shadow_vp.to_cols_array_2d(),
+            shadow_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             eye_pos: v0_cam.eye.extend(1.0).to_array(),
             // `sun_dir.w = 1.0` enables software sRGB encoding on non-sRGB targets (`Audit C M9b`).
             sun_dir: sun_dir
@@ -5060,7 +4872,7 @@ impl Renderer {
             ],
             shadow_params: [
                 if shadows_active { 1.0 } else { 0.0 },
-                1.0 / SHADOW_MAP_SIZE as f32,
+                0.0,
                 atmo.car_shadow_alpha,
                 0.042,
             ],
@@ -5617,219 +5429,6 @@ impl Renderer {
                 .map(|(_, d)| d)
         };
 
-        // 0. Retail car-only directional sunlight shadow map depth pass (`2048×2048`) when
-        //    `Car_Shadow_Alpha > 0.005` (leaves baked `.lbs` lightmaps and BTB world geometry untouched).
-        if shadows_active {
-            let opaque_shadow_slice =
-                scene_gpu.opaque_range.start..scene_gpu.cutout_solid_range.end;
-            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rbr_car_shadow_pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_map_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            spass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
-            spass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
-            spass.set_index_buffer(scene_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            spass.set_bind_group(0, &self.shadow_pass_bind_group, &[]);
-            stats.bind_group_switches += 1;
-            stats.shadow_bind_group_switches += 1;
-
-            // 0.1 Car opaque shadow subpass (`opaque` + `cutout_solid`):
-            let mut opaque_pipe_bound = false;
-            let mut cur_tex_set: Option<usize> = None;
-            let mut cur_uniform_offset: Option<u32> = None;
-            for d in &scene_gpu.draws[opaque_shadow_slice] {
-                if d.lod == LodClass::Far
-                    || (6..=10).contains(&d.transform_slot)
-                    || d.transform_slot == CAMERA_FOLLOW_SLOT
-                    || d.car_view_scope == CarViewScope::InteriorOnly
-                {
-                    continue;
-                }
-                if !d.is_player_car && d.transform_slot == 0 {
-                    continue;
-                }
-                if let Some(want_green) = d.start_clock_lamp
-                    && (!self.start_clock_state.active
-                        || self.start_clock_state.green_light != want_green)
-                {
-                    continue;
-                }
-                if has_knocked
-                    && let Some(pid) = d.source_prop_id
-                    && self.knocked_props.contains(&pid)
-                {
-                    continue;
-                }
-                if !is_draw_light_switch_visible(
-                    car_lights,
-                    car_light_damage,
-                    headlight_damage,
-                    night_dusk,
-                    self.brake_disc_temps_k,
-                    d,
-                ) {
-                    continue;
-                }
-                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
-                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
-                {
-                    continue;
-                }
-                if d.transform_slot == 0 {
-                    if lod_culling_enabled
-                        && d.min_draw_dist_sq > 0.0
-                        && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
-                            < d.min_draw_dist_sq
-                    {
-                        stats.shadow_draws_culled += 1;
-                        continue;
-                    }
-                    if frustum_culling_enabled
-                        && !shadow_frustum
-                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
-                    {
-                        stats.shadow_draws_culled += 1;
-                        continue;
-                    }
-                }
-                if !opaque_pipe_bound {
-                    spass.set_pipeline(&self.shadow_opaque_pipeline);
-                    stats.pipeline_switches += 1;
-                    spass.set_bind_group(
-                        1,
-                        &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
-                        &[],
-                    );
-                    stats.bind_group_switches += 1;
-                    stats.shadow_bind_group_switches += 1;
-                    cur_tex_set = Some(scene_gpu.white_tex_set_idx);
-                    opaque_pipe_bound = true;
-                }
-                let u_off = if d.transform_slot == 0 {
-                    if d.is_foliage_sway {
-                        scene_gpu.static_sway_shadow_uniform_offset
-                    } else {
-                        scene_gpu.static_shadow_uniform_offset
-                    }
-                } else {
-                    d.uniform_offset
-                };
-                if cur_uniform_offset != Some(u_off) {
-                    spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
-                    stats.bind_group_switches += 1;
-                    stats.shadow_bind_group_switches += 1;
-                    cur_uniform_offset = Some(u_off);
-                }
-                spass.draw_indexed(
-                    d.first_index..d.first_index + d.index_count,
-                    d.vertex_offset,
-                    0..1,
-                );
-                stats.shadow_draws_submitted += 1;
-            }
-
-            // 0.2 Car alpha-cutout shadow subpass:
-            let mut cutout_pipe_bound = false;
-            for d in &scene_gpu.draws[scene_gpu.cutout_alpha_range.clone()] {
-                if d.lod == LodClass::Far
-                    || (6..=10).contains(&d.transform_slot)
-                    || d.transform_slot == CAMERA_FOLLOW_SLOT
-                    || d.car_view_scope == CarViewScope::InteriorOnly
-                {
-                    continue;
-                }
-                if !d.is_player_car && d.transform_slot == 0 {
-                    continue;
-                }
-                if let Some(want_green) = d.start_clock_lamp
-                    && (!self.start_clock_state.active
-                        || self.start_clock_state.green_light != want_green)
-                {
-                    continue;
-                }
-                if has_knocked
-                    && let Some(pid) = d.source_prop_id
-                    && self.knocked_props.contains(&pid)
-                {
-                    continue;
-                }
-                if !is_draw_light_switch_visible(
-                    car_lights,
-                    car_light_damage,
-                    headlight_damage,
-                    night_dusk,
-                    self.brake_disc_temps_k,
-                    d,
-                ) {
-                    continue;
-                }
-                if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
-                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
-                {
-                    continue;
-                }
-                if d.transform_slot == 0 {
-                    if lod_culling_enabled
-                        && d.min_draw_dist_sq > 0.0
-                        && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
-                            < d.min_draw_dist_sq
-                    {
-                        stats.shadow_draws_culled += 1;
-                        continue;
-                    }
-                    if frustum_culling_enabled
-                        && !shadow_frustum
-                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
-                    {
-                        stats.shadow_draws_culled += 1;
-                        continue;
-                    }
-                }
-                if !cutout_pipe_bound {
-                    spass.set_pipeline(&self.shadow_cutout_pipeline);
-                    stats.pipeline_switches += 1;
-                    cutout_pipe_bound = true;
-                }
-                if cur_tex_set != Some(d.tex_set_idx) {
-                    spass.set_bind_group(
-                        1,
-                        &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
-                        &[],
-                    );
-                    stats.bind_group_switches += 1;
-                    stats.shadow_bind_group_switches += 1;
-                    cur_tex_set = Some(d.tex_set_idx);
-                }
-                if cur_uniform_offset != Some(d.uniform_offset) {
-                    spass.set_bind_group(
-                        2,
-                        &scene_gpu.draw_uniform_bind_group,
-                        &[d.uniform_offset],
-                    );
-                    stats.bind_group_switches += 1;
-                    stats.shadow_bind_group_switches += 1;
-                    cur_uniform_offset = Some(d.uniform_offset);
-                }
-                spass.draw_indexed(
-                    d.first_index..d.first_index + d.index_count,
-                    d.vertex_offset,
-                    0..1,
-                );
-                stats.shadow_draws_submitted += 1;
-            }
-        }
-
         // 0b. Dynamic time-sliced `128 × 128` LDR car environment cubemap RTT passes
         // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`) + 5-level 4-tap bilinear mip chain generation.
         if use_env_cube {
@@ -5873,7 +5472,10 @@ impl Renderer {
                                 load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
                                 store: wgpu::StoreOp::Discard,
                             }),
-                            stencil_ops: None,
+                            stencil_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
                         }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
@@ -6148,12 +5750,15 @@ impl Renderer {
                             },
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &ft.depth_view,
+                            view: &ft.depth_stencil_view,
                             depth_ops: Some(wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
                                 store: wgpu::StoreOp::Store,
                             }),
-                            stencil_ops: None,
+                            stencil_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
                         }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
@@ -6925,6 +6530,181 @@ impl Renderer {
                 cur_tex_set = None;
                 cur_uniform_offset = None;
                 need_geom_frame_bg = true;
+            }
+
+            // 2d-shadow. Retail car 2-pass Z-pass stencil shadow volumes + fullscreen multiplicative
+            //            shadow quad (`HedgeHog3D.dll!0x1006ada0`, `0x10040df0`, `0x10068a40`).
+            //            Drawn strictly AFTER terrain, stage props, exterior wheels (`CarRim`/`CarTire`),
+            //            skidmarks, and `car_dpshad2.tga`, and strictly BEFORE the player car body (`2d-car`)
+            //            so the car casts shadows onto road/props/wheels without self-shadowing!
+            if shadows_active
+                && self
+                    .stencil_shadow_renderer
+                    .draw(&mut pass, cur_shadow_frame_bg)
+            {
+                stats.pipeline_switches += 3;
+                stats.bind_group_switches += 1;
+                stats.main_bind_group_switches += 1;
+                stats.shadow_bind_group_switches += 1;
+                stats.shadow_draws_submitted += 3;
+                scene_vb_bound = false;
+                cur_tex_set = None;
+                cur_uniform_offset = None;
+                need_geom_frame_bg = true;
+            }
+
+            // 2d-car. Player car body opaque, double-sided, and alpha-cutout passes
+            //         (`HedgeHog3D.dll!0x10015530`, drawn after `2d-shadow` to prevent self-shadowing).
+            if !scene_gpu.car_opaque_range.is_empty()
+                || !scene_gpu.car_cutout_solid_range.is_empty()
+                || !scene_gpu.car_cutout_alpha_range.is_empty()
+            {
+                if need_geom_frame_bg {
+                    pass.set_bind_group(0, cur_frame_bg, &[]);
+                    stats.bind_group_switches += 1;
+                    stats.main_bind_group_switches += 1;
+                    need_geom_frame_bg = false;
+                }
+                if !scene_gpu.car_opaque_range.is_empty() {
+                    let mut car_opq_bound = false;
+                    submit_static_main(
+                        &mut pass,
+                        &mut stats,
+                        &self.opaque_pipeline,
+                        &mut car_opq_bound,
+                        &mut scene_vb_bound,
+                        &mut cur_tex_set,
+                        &mut cur_uniform_offset,
+                        scene_gpu.car_opaque_range.clone(),
+                    );
+                }
+                if !scene_gpu.car_cutout_solid_range.is_empty() {
+                    let mut car_ds_bound = false;
+                    submit_static_main(
+                        &mut pass,
+                        &mut stats,
+                        &self.double_sided_opaque_pipeline,
+                        &mut car_ds_bound,
+                        &mut scene_vb_bound,
+                        &mut cur_tex_set,
+                        &mut cur_uniform_offset,
+                        scene_gpu.car_cutout_solid_range.clone(),
+                    );
+                }
+                if !scene_gpu.car_cutout_alpha_range.is_empty() {
+                    self.cutout_vis_scratch.clear();
+                    for draw_idx in scene_gpu.car_cutout_alpha_range.clone() {
+                        let d = &scene_gpu.draws[draw_idx];
+                        if eff_hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                            continue;
+                        }
+                        if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                            || (!cockpit_interior
+                                && d.car_view_scope == CarViewScope::InteriorOnly)
+                        {
+                            continue;
+                        }
+                        if d.default_hidden_in_cockpit {
+                            if !(eff_cockpit_interior_mode
+                                && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
+                            {
+                                continue;
+                            }
+                        } else if eff_cockpit_interior_mode
+                            && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
+                        {
+                            continue;
+                        }
+                        if !is_draw_light_switch_visible(
+                            car_lights,
+                            car_light_damage,
+                            headlight_damage,
+                            night_dusk,
+                            self.brake_disc_temps_k,
+                            d,
+                        ) {
+                            continue;
+                        }
+                        if d.transform_slot != 0
+                            && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                        {
+                            continue;
+                        }
+                        self.cutout_vis_scratch.push(draw_idx);
+                    }
+                    if !self.cutout_vis_scratch.is_empty() {
+                        if !scene_vb_bound {
+                            pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                            pass.set_index_buffer(
+                                scene_gpu.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            scene_vb_bound = true;
+                        }
+                        pass.set_pipeline(&self.cutout_depth_pipeline);
+                        stats.pipeline_switches += 1;
+                        for &draw_idx in &self.cutout_vis_scratch {
+                            let d = &scene_gpu.draws[draw_idx];
+                            if cur_tex_set != Some(d.tex_set_idx) {
+                                pass.set_bind_group(
+                                    1,
+                                    &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                                    &[],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_tex_set = Some(d.tex_set_idx);
+                            }
+                            if cur_uniform_offset != Some(d.uniform_offset) {
+                                pass.set_bind_group(
+                                    2,
+                                    &scene_gpu.draw_uniform_bind_group,
+                                    &[d.uniform_offset],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_uniform_offset = Some(d.uniform_offset);
+                            }
+                            pass.draw_indexed(
+                                d.first_index..d.first_index + d.index_count,
+                                d.vertex_offset,
+                                0..1,
+                            );
+                        }
+                        pass.set_pipeline(&self.cutout_pipeline);
+                        stats.pipeline_switches += 1;
+                        for &draw_idx in &self.cutout_vis_scratch {
+                            let d = &scene_gpu.draws[draw_idx];
+                            if cur_tex_set != Some(d.tex_set_idx) {
+                                pass.set_bind_group(
+                                    1,
+                                    &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                                    &[],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_tex_set = Some(d.tex_set_idx);
+                            }
+                            if cur_uniform_offset != Some(d.uniform_offset) {
+                                pass.set_bind_group(
+                                    2,
+                                    &scene_gpu.draw_uniform_bind_group,
+                                    &[d.uniform_offset],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_uniform_offset = Some(d.uniform_offset);
+                            }
+                            pass.draw_indexed(
+                                d.first_index..d.first_index + d.index_count,
+                                d.vertex_offset,
+                                0..1,
+                            );
+                            stats.main_draws_submitted += 1;
+                            stats.main_tris_submitted += u64::from(d.index_count / 3);
+                        }
+                    }
+                }
             }
 
             // 2d-ii. Opacity-mapped `CarPlastic` (`ZWrite=TRUE, AlphaBlend, Cull=NONE`; `RR-12`).
@@ -7824,9 +7604,23 @@ const fn draw_bucket_index(
     alpha_cutout: bool,
     car_plastic_opacity: bool,
     cull_backface: bool,
+    is_post_shadow_car: bool,
 ) -> u8 {
     if car_plastic_opacity {
         return 6; // car_plastic_blend -> car_plastic_blend_pipeline (ZWrite=true, AlphaBlend, Cull=None)
+    }
+    if is_post_shadow_car {
+        return match (layer, alpha_cutout) {
+            (RenderLayer::Opaque, false) => 11, // car_opaque -> opaque_pipeline (after stencil shadow)
+            (RenderLayer::Cutout, false) => 12, // car_cutout_solid -> double_sided_opaque_pipeline (after stencil shadow)
+            (RenderLayer::Cutout | RenderLayer::Opaque, true) => 13, // car_cutout_alpha -> cutout_pipeline (after stencil shadow)
+            (RenderLayer::Sky, false) => 0,
+            (RenderLayer::Sky, true) => 3,
+            (RenderLayer::Transparent, _) => 5,
+            (RenderLayer::Reflection, _) => 7,
+            (RenderLayer::ClipPlanes, _) => if cull_backface { 9 } else { 8 },
+            (RenderLayer::ParticleOcclusion, _) => 10,
+        };
     }
     match (layer, alpha_cutout) {
         (RenderLayer::Sky, false) => 0,     // sky_solid -> superbowl_solid_pipeline
@@ -7952,28 +7746,6 @@ fn build_scene_gpu_resources(
             off as u32
         })
     };
-
-    // Reserve shared opaque shadow-pass uniforms (slot 0 static & slot 0 swaying foliage).
-    let static_shadow_uniform_offset = intern_uniform(&DrawUniform {
-        base_color: [1.0; 4],
-        flags: [0.0; 4],
-        extra: [0.0; 4],
-        spec_color: [0.0; 4],
-        inst_flags: [0.0; 4],
-        uv_scroll_01: [0.0; 4],
-        uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
-        car_shader_params: [0.0, 1.0, 3.0, 0.55],
-    });
-    let static_sway_shadow_uniform_offset = intern_uniform(&DrawUniform {
-        base_color: [1.0; 4],
-        flags: [0.0; 4],
-        extra: [0.0, 0.0, 0.0, BtbShaderMode::LbsFoliageSway as u32 as f32],
-        spec_color: [0.0; 4],
-        inst_flags: [0.0; 4],
-        uv_scroll_01: [0.0; 4],
-        uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
-        car_shader_params: [0.0, 1.0, 3.0, 0.55],
-    });
 
     let mut tex_set_cache: BTreeMap<(usize, usize, usize, usize, usize), usize> = BTreeMap::new();
     let mut tex_set_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
@@ -8113,11 +7885,13 @@ fn build_scene_gpu_resources(
         } else {
             0.0
         };
+        let is_post_shadow_car = d.is_player_car && !d.is_car_wheel_shadow_receiver;
         let bucket = draw_bucket_index(
             d.layer,
             d.alpha_cutout,
             d.car_plastic_opacity,
             d.cull_backface,
+            is_post_shadow_car,
         );
         let hidden = d
             .animated_char_idx
@@ -8148,7 +7922,6 @@ fn build_scene_gpu_resources(
             start_clock_lamp: d.start_clock_lamp,
             source_prop_id: d.source_prop_id,
             hidden,
-            is_foliage_sway: d.btb_shader_mode == BtbShaderMode::LbsFoliageSway,
             cull_backface: d.cull_backface,
         };
         if let Some(ref cloud_stem) = d.cloud_name {
@@ -8178,7 +7951,7 @@ fn build_scene_gpu_resources(
         }
     });
 
-    let mut bucket_counts = [0usize; 11];
+    let mut bucket_counts = [0usize; 14];
     for p in &pending_draws {
         bucket_counts[p.bucket as usize] += 1;
     }
@@ -8193,6 +7966,9 @@ fn build_scene_gpu_resources(
     let b8 = b7.end..b7.end + bucket_counts[8];
     let b9 = b8.end..b8.end + bucket_counts[9];
     let b10 = b9.end..b9.end + bucket_counts[10];
+    let b11 = b10.end..b10.end + bucket_counts[11];
+    let b12 = b11.end..b11.end + bucket_counts[12];
+    let b13 = b12.end..b12.end + bucket_counts[13];
 
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut orig_draw_to_sorted: Vec<Option<usize>> = vec![None; scene.draws.len()];
@@ -8417,13 +8193,16 @@ fn build_scene_gpu_resources(
     let instanced_groups: Vec<GpuInstancedGroup> = pending_inst.into_iter().map(|p| p.gpu).collect();
 
     // Ensure a pure white `(white, white, default_normal, white)` texture set exists for dynamic
-    // prop boxes and `shadow_opaque_pipeline`.
+    // prop boxes.
     let white_slot = clamp_scene_tex(0);
     let white_tex_set_idx =
         intern_tex_set(white_slot, white_slot, default_normal_slot, white_slot, 0);
     let unique_tex_sets = tex_set_bind_groups.len();
     let unique_draw_uniforms = uniform_dedup.len();
 
+    if uniform_blob.is_empty() {
+        uniform_blob.resize(draw_stride, 0u8);
+    }
     let draw_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("draw_uniform_buf"),
         contents: &uniform_blob,
@@ -8450,8 +8229,6 @@ fn build_scene_gpu_resources(
         vertex_buffer,
         index_buffer,
         draw_uniform_bind_group,
-        static_shadow_uniform_offset,
-        static_sway_shadow_uniform_offset,
         tex_set_bind_groups,
         white_tex_set_idx,
         unique_tex_sets,
@@ -8470,6 +8247,9 @@ fn build_scene_gpu_resources(
         clip_planes_none_range: b8,
         clip_planes_ccw_range: b9,
         particle_occlusion_range: b10,
+        car_opaque_range: b11,
+        car_cutout_solid_range: b12,
+        car_cutout_alpha_range: b13,
         instanced_groups,
         inst_opaque_range: ib0,
         inst_cutout_solid_range: ib1,
@@ -8503,52 +8283,18 @@ fn build_remapped_fence_sim(
     FenceClothSim::new(remapped)
 }
 
-/// Builds a world-anchored, texel-snapped directional sunlight orthographic view-projection matrix
-/// in LH Y-up space centered near `focus` with half-extent `half_ext` (meters).
-///
-/// Using a fixed world-origin light view matrix ensures snapping `focus` in light space locks
-/// shadow texels to a world-space grid, eliminating shadow-edge shimmering while driving.
-fn compute_shadow_view_proj(
-    focus: glam::Vec3,
-    sun_to_dir: glam::Vec3,
-    half_ext: f32,
-    depth_back: f32,
-    depth_front: f32,
-) -> glam::Mat4 {
-    let sun_dir = sun_to_dir.normalize_or(glam::Vec3::Y);
-    let up = if sun_dir.y.abs() > 0.96 {
-        glam::Vec3::Z
-    } else {
-        glam::Vec3::Y
-    };
-    let view = glam::Mat4::look_to_lh(glam::Vec3::ZERO, -sun_dir, up);
-    let focus_ls = view.transform_point3(focus);
-    let texel_world = (2.0 * half_ext) / SHADOW_MAP_SIZE as f32;
-    let snapped_x = (focus_ls.x / texel_world).floor() * texel_world;
-    let snapped_y = (focus_ls.y / texel_world).floor() * texel_world;
-    let z_near = focus_ls.z - depth_back;
-    let z_far = focus_ls.z + depth_front;
-    let proj = glam::Mat4::orthographic_lh(
-        snapped_x - half_ext,
-        snapped_x + half_ext,
-        snapped_y - half_ext,
-        snapped_y + half_ext,
-        z_near,
-        z_far,
-    );
-    proj * view
-}
-
-/// Requests a `wgpu::Device` enabling `TEXTURE_COMPRESSION_BC` whenever the adapter supports it.
+/// Requests a `wgpu::Device` enabling `TEXTURE_COMPRESSION_BC` and `DEPTH32FLOAT_STENCIL8`
+/// whenever the adapter supports them.
 pub fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue, bool)> {
-    let supports_bc = adapter
-        .features()
-        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-    let required_features = if supports_bc {
-        wgpu::Features::TEXTURE_COMPRESSION_BC
-    } else {
-        wgpu::Features::empty()
-    };
+    let adapter_features = adapter.features();
+    let supports_bc = adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    let mut required_features = wgpu::Features::empty();
+    if supports_bc {
+        required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+    }
+    if adapter_features.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) {
+        required_features |= wgpu::Features::DEPTH32FLOAT_STENCIL8;
+    }
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rbr_device"),
@@ -8945,28 +8691,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn csm_texel_snapping_eliminates_subtexel_shadow_swim() {
-        let sun_dir = glam::Vec3::new(0.42, 0.78, -0.46).normalize();
-        let world_pt = glam::Vec3::new(12.3, 1.5, -7.8);
-        let half_ext = SHADOW_HALF_EXTENT;
-        let vp_a = compute_shadow_view_proj(glam::Vec3::new(10.0, 0.0, -5.0), sun_dir, half_ext, 180.0, 110.0);
-        let vp_b = compute_shadow_view_proj(glam::Vec3::new(11.37, 0.25, -4.19), sun_dir, half_ext, 180.0, 110.0);
-
-        let ndc_a = vp_a.project_point3(world_pt);
-        let ndc_b = vp_b.project_point3(world_pt);
-        assert!(ndc_a.z > 0.1 && ndc_a.z < 0.9, "depth in range: {}", ndc_a.z);
-        assert!(ndc_b.z > 0.1 && ndc_b.z < 0.9, "depth in range: {}", ndc_b.z);
-
-        // Convert NDC [-1..1] to shadow-map texel coordinates [0..2048]; the shift between frames
-        // must be an EXACT integer number of texels (fractional part difference < 1e-3).
-        let tex_a_x = (ndc_a.x * 0.5 + 0.5) * SHADOW_MAP_SIZE as f32;
-        let tex_b_x = (ndc_b.x * 0.5 + 0.5) * SHADOW_MAP_SIZE as f32;
-        let tex_a_y = (0.5 - ndc_a.y * 0.5) * SHADOW_MAP_SIZE as f32;
-        let tex_b_y = (0.5 - ndc_b.y * 0.5) * SHADOW_MAP_SIZE as f32;
-        let dx = (tex_b_x - tex_a_x) - (tex_b_x - tex_a_x).round();
-        let dy = (tex_b_y - tex_a_y) - (tex_b_y - tex_a_y).round();
-        assert!(dx.abs() < 1e-3, "non-integer texel drift dx={dx}");
-        assert!(dy.abs() < 1e-3, "non-integer texel drift dy={dy}");
+    fn preferred_depth_stencil_format_selects_d32s8_or_d24s8() {
+        assert_eq!(
+            preferred_depth_stencil_format(wgpu::Features::DEPTH32FLOAT_STENCIL8),
+            wgpu::TextureFormat::Depth32FloatStencil8
+        );
+        assert_eq!(
+            preferred_depth_stencil_format(wgpu::Features::empty()),
+            wgpu::TextureFormat::Depth24PlusStencil8
+        );
     }
 
     #[test]

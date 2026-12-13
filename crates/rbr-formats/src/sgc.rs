@@ -3,6 +3,7 @@
 //! Independently derived from `HedgeHog3D.dll`:
 //! - `0x1001f2a0` (`CHH_CarLoader::LoadCarFromBuf`)
 //! - `0x100072a0` (`CHH_3dsMaxCharacterLoader::LoadCharacterFromBuf`)
+//! - `0x1000a7c0` (`CHH_CarLoader::LoadShadowGeometry`), `0x1001fac0` / `0x1001fb30` (`s_*` -> `e_*` attachment)
 //! - `0x1000acf0` (car mesh loader) & `0x1000b490` (`HH_3DSMAXLoaderUTILS::LoadGeomObject`)
 //! - `0x1000c310` (transform node loader), `0x1000c7a0` (56-byte PRS), `0x1000c6c0` (48-byte 3×4 matrix)
 //! - `0x100029d0` (node hierarchy transform composition) & `0x1007b0b0` (FaceBlock draw call)
@@ -803,6 +804,194 @@ impl SgcCollisionMesh {
     }
 }
 
+/// Triangle face entry inside an `.sgc` chunk `(17, 0)` shadow volume mesh
+/// (`HedgeHog3D.dll!0x1000a7c0` / `0x10042130`, 24 bytes on disk).
+///
+/// Provenance: hedgehog3d_dll:0x1000a7c0, hedgehog3d_dll:0x10042130
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SgcShadowFace {
+    pub vertices: [u32; 3],
+    pub normal: [f32; 3],
+}
+
+/// Optional stored edge entry inside an `.sgc` chunk `(17, 0)` shadow volume mesh
+/// (`HedgeHog3D.dll!0x1000a7c0`, 16 bytes on disk; `f1 == u32::MAX` denotes an open boundary edge).
+/// Live retail `0x10040df0` ignores this table and extrudes per-lit-triangle 7-tri open prisms.
+///
+/// Provenance: hedgehog3d_dll:0x1000a7c0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SgcShadowEdge {
+    pub v0: u32,
+    pub v1: u32,
+    pub f0: u32,
+    pub f1: u32,
+}
+
+/// Fully decoded `(17, 0)` car stencil shadow volume mesh (`CHH_ShadowGeometry`,
+/// `HedgeHog3D.dll!0x1000a7c0`, `0x1003f690`, `0x1003ff50`, `0x10040df0`, `0x10041810`).
+///
+/// Provenance: hedgehog3d_dll:0x1000a7c0, hedgehog3d_dll:0x1003f690, hedgehog3d_dll:0x1003ff50, hedgehog3d_dll:0x10040df0, hedgehog3d_dll:0x10041810
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgcShadowVolume {
+    pub name: String,
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub object_offset: SgcPrs,
+    pub node_matrix_rows: [[f32; 4]; 3],
+    pub vertices: Vec<[f32; 3]>,
+    pub faces: Vec<SgcShadowFace>,
+    pub edges: Vec<SgcShadowEdge>,
+}
+
+impl SgcShadowVolume {
+    /// Converts the 3×4 `node_matrix_rows` from `FUN_1000c6c0` into a column-major 4×4 matrix
+    /// (`cols[col][row]`, compatible with `glam::Mat4::from_cols_array_2d`).
+    #[must_use]
+    pub const fn node_matrix_col_major(&self) -> [[f32; 4]; 4] {
+        let [r0, r1, r2] = self.node_matrix_rows;
+        [
+            [r0[0], r1[0], r2[0], 0.0],
+            [r0[1], r1[1], r2[1], 0.0],
+            [r0[2], r1[2], r2[2], 0.0],
+            [r0[3], r1[3], r2[3], 1.0],
+        ]
+    }
+
+    /// Parses a chunk `(17, 0)` `ShadowVolume` payload matching `HedgeHog3D.dll!0x1000a7c0`.
+    ///
+    /// Provenance: hedgehog3d_dll:0x1000a7c0
+    pub fn parse(payload: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(payload);
+        let name = r.read_cstr()?;
+        let node_id = r.read_u32()?;
+        let parent_id = r.read_u32()?;
+        let object_offset = read_prs(&mut r)?;
+        let mut node_matrix_rows = [[0.0f32; 4]; 3];
+        for row in &mut node_matrix_rows {
+            for cell in row.iter_mut() {
+                *cell = r.read_f32()?;
+            }
+        }
+
+        let vertex_count = r.read_u32()? as usize;
+        let v_bytes = vertex_count
+            .checked_mul(12)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgc.shadow_volume",
+                detail: format!("overflowing vertex count {vertex_count} in '{name}'"),
+            })?;
+        if v_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: v_bytes,
+                available: r.remaining(),
+            });
+        }
+        let mut vertices = Vec::with_capacity(vertex_count);
+        for _ in 0..vertex_count {
+            vertices.push(r.read_vec3()?);
+        }
+
+        let face_count = r.read_u32()? as usize;
+        let face_bytes = face_count
+            .checked_mul(24)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgc.shadow_volume",
+                detail: format!("overflowing face count {face_count} in '{name}'"),
+            })?;
+        if face_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: face_bytes,
+                available: r.remaining(),
+            });
+        }
+        let mut faces = Vec::with_capacity(face_count);
+        for _ in 0..face_count {
+            let v0 = r.read_u32()?;
+            let v1 = r.read_u32()?;
+            let v2 = r.read_u32()?;
+            let normal = r.read_vec3()?;
+            if v0 as usize >= vertex_count
+                || v1 as usize >= vertex_count
+                || v2 as usize >= vertex_count
+            {
+                return Err(FormatError::InvalidData {
+                    context: "sgc.shadow_volume",
+                    detail: format!(
+                        "shadow volume '{name}' face vertex indices ({v0}, {v1}, {v2}) out of bounds for {vertex_count} vertices"
+                    ),
+                });
+            }
+            faces.push(SgcShadowFace {
+                vertices: [v0, v1, v2],
+                normal,
+            });
+        }
+
+        let mut edges = Vec::new();
+        if r.remaining() >= 4 {
+            let edge_count = r.read_u32()? as usize;
+            let edge_bytes =
+                edge_count
+                    .checked_mul(16)
+                    .ok_or_else(|| FormatError::InvalidData {
+                        context: "sgc.shadow_volume",
+                        detail: format!("overflowing edge count {edge_count} in '{name}'"),
+                    })?;
+            if edge_bytes > r.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: r.pos(),
+                    needed: edge_bytes,
+                    available: r.remaining(),
+                });
+            }
+            edges.reserve(edge_count);
+            for _ in 0..edge_count {
+                let v0 = r.read_u32()?;
+                let v1 = r.read_u32()?;
+                let f0 = r.read_u32()?;
+                let f1 = r.read_u32()?;
+                edges.push(SgcShadowEdge { v0, v1, f0, f1 });
+            }
+        }
+
+        Ok(Self {
+            name,
+            node_id,
+            parent_id,
+            object_offset,
+            node_matrix_rows,
+            vertices,
+            faces,
+            edges,
+        })
+    }
+
+    /// Exact retail `HedgeHog3D.dll!0x1001fb30` (`CHH_CarLoader::AttachShadowGeometryToGeomObject`)
+    /// case-sensitive attachment match between an exterior visual mesh `geom_name` (`e_*`) and a
+    /// shadow volume name (`s_*`).
+    ///
+    /// Matches iff `geom_name` starts with lowercase `'e'` (`0x65`), `self.name.len() >= 2`, and
+    /// either:
+    /// 1. `geom_name.len() >= 2 && geom_name.as_bytes()[2..] == self.name.as_bytes()[2..]`
+    ///    (e.g. `e_bonnet` <-> `s_bonnet`, `e_wheel_tarmac_lf` <-> `s_wheel_tarmac_lf`), OR
+    /// 2. `geom_name.as_bytes() == self.name.as_bytes()[2..]`
+    ///    (e.g. `e_body` <-> `s_e_body`, `e_wing` <-> `s_e_wing`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x1001fac0, hedgehog3d_dll:0x1001fb30
+    #[must_use]
+    pub fn matches_exterior_geom_name(&self, geom_name: &str) -> bool {
+        let gb = geom_name.as_bytes();
+        let sb = self.name.as_bytes();
+        if gb.first() != Some(&b'e') || sb.len() < 2 {
+            return false;
+        }
+        let s_suffix = &sb[2..];
+        (gb.len() >= 2 && &gb[2..] == s_suffix) || gb == s_suffix
+    }
+}
+
 /// Fully decoded `.sgc` car/object scene ready for rendering.
 #[derive(Debug, Clone)]
 pub struct SgcScene {
@@ -813,6 +1002,8 @@ pub struct SgcScene {
     pub point_helpers: Vec<SgcTransformNode>,
     /// Decoded `(16, 0)` collision hull meshes (`c_e_body`, `c_e_bonnet`, `c_e_bumper_f`, etc.).
     pub collision_meshes: Vec<SgcCollisionMesh>,
+    /// Decoded `(17, 0)` stencil shadow volume meshes (`s_e_body`, `s_bonnet`, `s_wheel_*`, etc.).
+    pub shadow_volumes: Vec<SgcShadowVolume>,
 }
 
 impl SgcScene {
@@ -832,6 +1023,7 @@ impl SgcScene {
         let mut transform_nodes = Vec::new();
         let mut point_helpers = Vec::new();
         let mut collision_meshes = Vec::new();
+        let mut shadow_volumes = Vec::new();
 
         while !r.is_eof() {
             let hdr_size = r.read_u32()? as usize;
@@ -875,6 +1067,9 @@ impl SgcScene {
                 SgcChunkKind::CollisionMesh => {
                     collision_meshes.push(SgcCollisionMesh::parse(payload)?);
                 }
+                SgcChunkKind::ShadowVolume => {
+                    shadow_volumes.push(SgcShadowVolume::parse(payload)?);
+                }
                 _ => {}
             }
         }
@@ -885,6 +1080,7 @@ impl SgcScene {
             transform_nodes,
             point_helpers,
             collision_meshes,
+            shadow_volumes,
         })
     }
 
@@ -1925,5 +2121,100 @@ mod tests {
         assert!((phys[0][0] - 1.1).abs() < 1e-5);
         assert!((phys[0][1] - 3.3).abs() < 1e-5);
         assert!((phys[0][2] - 2.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_shadow_volume_chunk_attachment_rules_and_shipped_corpus() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"s_e_body\0");
+        payload.extend_from_slice(&7u32.to_le_bytes()); // node_id
+        payload.extend_from_slice(&3u32.to_le_bytes()); // parent_id
+        for f in [0.0f32, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0] {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+        // 3 vertices
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        for v in [[0.0f32, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 0.0]] {
+            for c in v {
+                payload.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        // 1 face with +Y normal
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        for idx in [0u32, 1, 2] {
+            payload.extend_from_slice(&idx.to_le_bytes());
+        }
+        for c in [0.0f32, 1.0, 0.0] {
+            payload.extend_from_slice(&c.to_le_bytes());
+        }
+        // 1 boundary edge
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        for w in [0u32, 1, 0, u32::MAX] {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let mut buf = Vec::from(SGC_MAGIC.as_slice());
+        push_chunk(&mut buf, 17, 0, &payload);
+        let scene = SgcScene::parse(&buf).unwrap();
+        assert_eq!(scene.shadow_volumes.len(), 1);
+        let sv = &scene.shadow_volumes[0];
+        assert_eq!(sv.name, "s_e_body");
+        assert_eq!(sv.vertices.len(), 3);
+        assert_eq!(sv.faces.len(), 1);
+        assert_eq!(sv.faces[0].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(sv.edges.len(), 1);
+        assert_eq!(sv.edges[0].f1, u32::MAX);
+        // Retail `0x1001fb30` matching rules:
+        assert!(sv.matches_exterior_geom_name("e_body"));
+        assert!(!sv.matches_exterior_geom_name("i_body"));
+        assert!(!sv.matches_exterior_geom_name("E_body"));
+        let mut sv2 = sv.clone();
+        sv2.name = "s_bonnet".to_string();
+        assert!(sv2.matches_exterior_geom_name("e_bonnet"));
+        assert!(!sv2.matches_exterior_geom_name("e_bumper_f"));
+
+        // Reject out-of-bounds face vertex index.
+        let mut bad = payload.clone();
+        let face_v0_off = bad.len() - 4 - 16 - 24;
+        bad[face_v0_off..face_v0_off + 4].copy_from_slice(&99u32.to_le_bytes());
+        assert!(SgcShadowVolume::parse(&bad).is_err());
+
+        // Corpus check across all shipped `.sgc` car files when `out/rbr_game/Cars` exists.
+        let cars_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Cars");
+        if cars_dir.is_dir() {
+            let mut sgc_files = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&cars_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir()
+                        && let Ok(sub) = std::fs::read_dir(&p)
+                    {
+                        for fe in sub.flatten() {
+                            let fp = fe.path();
+                            if fp.extension().is_some_and(|e| e.eq_ignore_ascii_case("sgc")) {
+                                sgc_files.push(fp);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(sgc_files.len() >= 100, "expected >= 100 shipped car .sgc files");
+            let mut total_chunks = 0usize;
+            for fp in &sgc_files {
+                let bytes = std::fs::read(fp).expect("read shipped .sgc");
+                let parsed = SgcScene::parse(&bytes)
+                    .unwrap_or_else(|e| panic!("failed parsing {}: {e}", fp.display()));
+                assert!(
+                    !parsed.shadow_volumes.is_empty(),
+                    "shipped car {} must contain >= 1 (17, 0) ShadowVolume chunk",
+                    fp.display()
+                );
+                total_chunks += parsed.shadow_volumes.len();
+            }
+            assert!(total_chunks >= 2000, "expected >= 2000 shadow volume chunks, got {total_chunks}");
+        }
     }
 }

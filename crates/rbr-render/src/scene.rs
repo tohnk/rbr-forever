@@ -969,9 +969,13 @@ pub struct DrawSurface {
     pub detachable_panel: Option<SgcDetachablePanelKind>,
     /// Optional interior crew role (`Driver` hidden in driver-eye `Cockpit` camera).
     pub crew_role: Option<CrewRole>,
-    /// When `true`, this draw belongs to the player's own vehicle (static or dynamic) and casts
-    /// the retail directional car shadow.
+    /// When `true`, this draw belongs to the player's own vehicle (static or dynamic).
     pub is_player_car: bool,
+    /// When `true`, this exterior player-car draw (`CarRim` / `CarTire`, `[car+0xf4]` in
+    /// `HedgeHog3D.dll!0x1001e430` / `0x1006ada0`) renders BEFORE the car stencil shadow pass so
+    /// the car body casts shadows onto its own exterior wheels while the body itself renders AFTER
+    /// the shadow quad and never self-shadows.
+    pub is_car_wheel_shadow_receiver: bool,
     /// Optional `START_CLOCK` static launch lamp state (`Some(false)` = red lamp, `Some(true)` =
     /// green lamp), gated dynamically by `StartClockDisplayState`.
     pub start_clock_lamp: Option<bool>,
@@ -1052,6 +1056,7 @@ impl Default for DrawSurface {
             detachable_panel: None,
             crew_role: None,
             is_player_car: false,
+            is_car_wheel_shadow_receiver: false,
             start_clock_lamp: None,
             animated_char_idx: None,
             source_prop_id: None,
@@ -1783,6 +1788,32 @@ pub(crate) fn transform_aabb(mat: Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
     (wc - wx, wc + wx)
 }
 
+/// Single triangle face of a baked car stencil shadow volume mesh (`HedgeHog3D.dll!0x10040df0`).
+///
+/// Provenance: hedgehog3d_dll:0x1000a7c0, hedgehog3d_dll:0x10040df0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarShadowFace {
+    pub vertices: [u32; 3],
+    pub normal: [f32; 3],
+}
+
+/// CPU-side car stencil shadow volume mesh attached to an exterior `e_*` car geometry node
+/// (`CHH_ShadowGeometry`, `HedgeHog3D.dll!0x1000a7c0`, `0x1001fac0`, `0x1001fb30`, `0x1003ff50`).
+///
+/// Vertices and face normals are pre-baked into the space of `transform_slot` (`0` = static world,
+/// `1` = car body, `2..=5` = wheels, `12..=18` = detachable panels). Each frame,
+/// `StencilShadowRenderer` extrudes every lit triangle (`dot(normal, L_local) <= 0.0`) along
+/// `L_local * 20.0` into a 6-vertex, 7-triangle open-bottom prism (`0x10040df0`).
+///
+/// Provenance: hedgehog3d_dll:0x1003f690, hedgehog3d_dll:0x10040df0, hedgehog3d_dll:0x10041810
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarShadowVolumeMesh {
+    pub name: String,
+    pub transform_slot: u32,
+    pub vertices: Vec<[f32; 3]>,
+    pub faces: Vec<CarShadowFace>,
+}
+
 /// Complete CPU-side renderable scene (stage + optional car) ready for GPU upload.
 #[derive(Debug, Clone)]
 pub struct SceneData {
@@ -1853,6 +1884,8 @@ pub struct SceneData {
     pub car_bonnet_hinge_sign: f32,
     /// Deformable `.sgc` car meshes retaining CPU base vertices & 64-zone weights for live crumple updates.
     pub deformable_car_meshes: Vec<DeformableCarMesh>,
+    /// Retail `(17, 0)` car stencil shadow volume meshes (`CHH_ShadowGeometry`, `HedgeHog3D.dll!0x10040df0`).
+    pub car_shadow_volumes: Vec<CarShadowVolumeMesh>,
     /// Live `.sgs` skinned characters animated by `.sga` clips (marshals, spectators, driver).
     pub animated_characters: Vec<AnimatedCharacterInstance>,
     /// Dynamic tearing `.fnc` stage fence chains (`NStickSystem`, `RBR!0x00602240`).
@@ -1932,6 +1965,7 @@ impl SceneData {
             car_panel_hinge_pivots: [Vec3::ZERO; 7],
             car_bonnet_hinge_sign: 1.0,
             deformable_car_meshes: Vec::new(),
+            car_shadow_volumes: Vec::new(),
             animated_characters: Vec::new(),
             fence_chains: Vec::new(),
             rbrhud_gauges: Vec::new(),

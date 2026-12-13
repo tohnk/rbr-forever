@@ -23,6 +23,7 @@ pub mod renderer;
 pub mod retail_menu;
 pub mod scene;
 pub mod stage_loader;
+pub mod stencil_shadow;
 mod sun_flares;
 pub mod triples;
 pub mod vr;
@@ -107,7 +108,7 @@ pub use particle_atlas::ShippedSpriteAtlases;
 pub use renderer::{
     CarShadowRingBuffer, DriverAnimInput, RenderQualityConfig, Renderer, RendererConfig,
     RescueHeliPose, adapter_supports_msaa_4x, condition_car_shadow_factor,
-    eval_retail_cook_torrance_specular, sanitize_msaa_samples,
+    eval_retail_cook_torrance_specular, preferred_depth_stencil_format, sanitize_msaa_samples,
 };
 pub use scene::{
     AnimatedCharacterInstance, ArticulatedWheelLink, Atmosphere, BRAKEDISC_SLOT_BASE,
@@ -115,18 +116,22 @@ pub use scene::{
     CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_MASK, CAR_SHADER_CLASS_PAINT,
     CAR_SHADER_CLASS_PAINT_INT, CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT,
     CAR_SHADER_CLASS_SHIFT, CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_GLOSS,
-    CAR_WEAR_FLAG_HEMI_AMBIENT, CarCrewAnchors, CarLampRole, CarLightDamageState, CarViewScope,
-    CharacterBehaviorKind, CockpitPartKind, CockpitPartVisibility, CockpitVisibilityOverrides,
-    CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats,
-    GRUNK_SLOT_BASE, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS,
-    RenderLayer, RetailScatteringConstants, Rgba8MipLevel, SUSP_LINK_SLOT_BASE, SceneData,
-    StageStartPose, StartClockDisplayState, StaticInstance, VehicleLightState,
-    WindscreenShaderParams, build_rgba8_mip_chain, compute_linkage_aim_basis,
-    eval_articulated_link_local_matrix,
+    CAR_WEAR_FLAG_HEMI_AMBIENT, CarCrewAnchors, CarLampRole, CarLightDamageState, CarShadowFace,
+    CarShadowVolumeMesh, CarViewScope, CharacterBehaviorKind, CockpitPartKind,
+    CockpitPartVisibility, CockpitVisibilityOverrides, CrewRole, DetachedPanelPose, DrawSurface,
+    DynamicPropRenderItem, FrameRenderStats, GRUNK_SLOT_BASE, GpuInstance, GpuVertex,
+    InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS, RenderLayer, RetailScatteringConstants,
+    Rgba8MipLevel, SUSP_LINK_SLOT_BASE, SceneData, StageStartPose, StartClockDisplayState,
+    StaticInstance, VehicleLightState, WindscreenShaderParams, build_rgba8_mip_chain,
+    compute_linkage_aim_basis, eval_articulated_link_local_matrix,
 };
 pub use stage_loader::{
     StageLoadOptions, StageWear, arp_pose_to_backdrop_body_matrix, load_stage,
     load_stage_with_cache, load_stage_with_progress, sample_backdrop_col_floor_z,
+};
+pub use stencil_shadow::{
+    MIN_VISIBLE_CAR_SHADOW_ALPHA, PRISM_INDEX_TEMPLATE, PRISM_INDICES_PER_LIT_FACE,
+    PRISM_VERTS_PER_LIT_FACE, RETAIL_SHADOW_EXTRUSION_LENGTH_M, build_stencil_shadow_prisms,
 };
 pub use triples::{
     TriplesFramePlan, TriplesRenderState, TriplesScreenSlot, TriplesTuningOverlay,
