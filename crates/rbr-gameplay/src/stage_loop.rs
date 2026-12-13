@@ -2765,6 +2765,57 @@ mod tests {
             ev_act.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::GearboxBroke))),
             "A4-R3-1: !gear_actuator_intact (`0x004ef666`) must emit GearboxBroke, got {ev_act:?}"
         );
+
+        // `A4-R3-2`: End-to-end 60 Hz `VehicleSim::update` (`auto_shift: true`, Realistic
+        // torque-overload pop-out with `gear_health[2] = 0.02 > 0.0`) -> `StageSession::update`
+        // must emit `DamageSpeechKind::GearboxBroke` cleanly across substeps.
+        sess.reset();
+        let empty_pop = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg_pop = rbr_physics::CarPhysicsConfig::from_documents(
+            "stage_loop_popout".to_string(),
+            rbr_physics::StageSurface::Tarmac,
+            &empty_pop,
+            &empty_pop,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg_pop.drive.gear_torque_limits = vec![(-500.0, 500.0); 8];
+        let stage_pop =
+            rbr_physics::flat_test_stage_with_surfaces(0, rbr_physics::SurfaceDatabase::default());
+        let mut sim_pop = rbr_physics::VehicleSim::new(
+            cfg_pop,
+            rbr_physics::TyreCompound::default_for(rbr_physics::StageSurface::Tarmac),
+            &stage_pop,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::NEG_Y,
+        );
+        let mut gh_pop = [1.0f32; 10];
+        gh_pop[2] = 0.02;
+        let dmg_pop = rbr_physics::VehicleDamageState {
+            damage_difficulty: rbr_physics::DamageDifficulty::Realistic as u8,
+            gear_health: gh_pop,
+            ..rbr_physics::VehicleDamageState::default()
+        };
+        sim_pop.set_damage(dmg_pop);
+        for _ in 0..6 {
+            let _ = sess.update(&VehicleState::default(), &CarInputs::default(), 0.05);
+        }
+        sim_pop.powertrain.current_gear = 2;
+        sim_pop.powertrain.target_gear = 2;
+        sim_pop.powertrain.gear_engaged = true;
+        sim_pop.powertrain.engine_omega = 400.0;
+        let pop_in = CarInputs {
+            throttle: 1.0,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        sim_pop.update(&stage_pop, pop_in, 1.0 / 60.0);
+        let ev_e2e = sess.update(&sim_pop.state, &pop_in, 1.0 / 60.0);
+        assert!(
+            ev_e2e.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::GearboxBroke))),
+            "A4-R3-2: end-to-end 60 Hz auto_shift Realistic pop-out must emit GearboxBroke, got {ev_e2e:?}"
+        );
     }
 
     #[test]

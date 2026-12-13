@@ -2852,6 +2852,7 @@ impl PowertrainState {
             self.shift_crunch_charged = false;
             if self.gear_popped_out {
                 self.gear_popped_out = false;
+                self.gear_popout_rattle_rads = 0.0;
                 self.shift_timer_s = 0.0;
                 self.torque_cut_timer_s = 0.05;
             } else if self.gear_engaged {
@@ -2861,6 +2862,7 @@ impl PowertrainState {
             return;
         }
         self.gear_popped_out = false;
+        self.gear_popout_rattle_rads = 0.0;
         self.target_gear = target_gear;
         self.shift_timer_s = 0.0;
         self.shift_crunch_charged = false;
@@ -2892,6 +2894,8 @@ impl PowertrainState {
             self.target_gear = 1;
             self.current_gear = 1;
             self.gear_engaged = false;
+            self.gear_popped_out = false;
+            self.gear_popout_rattle_rads = 0.0;
             self.shift_timer_s = 0.0;
             self.shift_crunch_charged = false;
             self.last_committed_gear = None;
@@ -5187,17 +5191,28 @@ pub fn step_powertrain(
             rev_limit * 1.08,
         );
     }
-    // Exact retail `RBR!0x00508686..0x00508750` (`[CDrive+0x1b4]`, `A4-R3-1`): when popped out of
-    // an active gear (`!gear_engaged && current_gear == target_gear && current_gear != 1`),
-    // publish `|engine_omega - shaft_omega|` for `CCarSound::OnDrivetrainStateSignal` (`0x004ae510`).
+    // Exact retail `RBR!0x00508686..0x00508750 -> 0x00505a10` (`[CDrive+0x1b4]`, `A4-R3-1` /
+    // `A2-R3-3`): when popped out of an active gear (`!gear_engaged && current_gear == target_gear
+    // && current_gear != 1`), compute propshaft mismatch `|engine_omega / raw_gear_ratio - fd_dg * omega_driven|`
+    // (guarding `raw_gear_ratio != 0.0`) for `CCarSound::OnDrivetrainStateSignal` (`0x004ae510`).
     state.gear_popout_rattle_rads = if state.gear_popped_out
         && !state.gear_engaged
         && state.current_gear == state.target_gear
         && state.current_gear != 1
     {
-        let shaft_omega = omega_driven * cfg.drive.total_ratio(state.current_gear);
-        let diff = (state.engine_omega - shaft_omega).abs();
-        if diff.is_finite() { diff } else { 0.0 }
+        let fd_dg = cfg.drive.final_drive_ratio * cfg.drive.drop_gear_ratio;
+        let total_ratio = cfg.drive.total_ratio(state.current_gear);
+        let raw_gear_ratio = if fd_dg.is_finite() && fd_dg.abs() > 1e-4 {
+            total_ratio / fd_dg
+        } else {
+            0.0
+        };
+        if raw_gear_ratio.is_finite() && raw_gear_ratio.abs() > 1e-4 {
+            let diff = (state.engine_omega / raw_gear_ratio - fd_dg * omega_driven).abs();
+            if diff.is_finite() { diff } else { 0.0 }
+        } else {
+            0.0
+        }
     } else {
         0.0
     };

@@ -1641,7 +1641,9 @@ fn evaluate_redbull_cam(dls: &DlsFile, car_pos_phys: Vec3, anim_t: f32) -> Optio
                 }
             }
         };
-        let up_render = Vec3::new(-up_phys.x, up_phys.z, -up_phys.y).normalize_or(Vec3::Y);
+        // `A6-R3-3`: `phys_to_render` maps `(x, y, z) -> (x, z, y)`; use the same basis for `up`
+        // so `up_render` stays orthogonal to `fwd` and preserves roll for pitched/rolled nodes.
+        let up_render = phys_to_render(up_phys).normalize_or(Vec3::Y);
         return Some(
             Camera::look_at_with_up(
                 phys_to_render(eye_phys),
@@ -35375,12 +35377,16 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             app.rig.as_ref().unwrap().has_redbull_cam,
             "A6-R3-1: shipped Rally School track-73_M.dls must auto-detect Section-9 redbull_cam"
         );
-        let expected_rb_eye = {
+        let (expected_rb_eye, expected_rb_up) = {
             let dls = app.rig.as_ref().unwrap().stage_dls.as_ref().unwrap();
             let node = dls
                 .resolve_named_node("redbull_cam")
                 .expect("track-73_M.dls Section 9 redbull_cam");
-            super::phys_to_render(glam::Vec3::from(node.pos_phys))
+            let (_, up_p) = rbr_gameplay::tv_camera::fixed_basis_from_euler(node.euler_rad);
+            (
+                super::phys_to_render(glam::Vec3::from(node.pos_phys)),
+                super::phys_to_render(up_p).normalize_or(glam::Vec3::Y),
+            )
         };
 
         // 1. A6-O3-1 & A6-R3-2: Activating Rally School `"redbull_cam"` classifies as an external
@@ -35490,6 +35496,34 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "A6-R3-1: redbull_cam must place camera at authored Section-2 node {expected_rb_eye:?}, got {:?}",
             app.camera.eye
         );
+        assert!(
+            app.camera.up.distance(expected_rb_up) < 1e-4
+                && app.camera.forward().dot(app.camera.up).abs() < 1e-4,
+            "A6-R3-3: redbull_cam up_render must use phys_to_render(up_phys) ({expected_rb_up:?}) orthogonal to forward, got up={:?} dot={}",
+            app.camera.up,
+            app.camera.forward().dot(app.camera.up)
+        );
+        // Also verify rolled & steeply pitched Section-9 node preserves exact `phys_to_render(up_phys)`.
+        let mut rolled_dls = app.rig.as_ref().unwrap().stage_dls.as_ref().unwrap().clone();
+        if let Some(rb_node_id) = rolled_dls
+            .named_nodes
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case("redbull_cam"))
+            .map(|n| n.node_id)
+            && let Some(cn) = rolled_dls.camera_nodes.iter_mut().find(|c| c.id == rb_node_id)
+        {
+            cn.euler_rad = [1.0, 0.35, 0.4]; // >45° pitch + non-zero roll
+            let (_, up_rolled) = rbr_gameplay::tv_camera::fixed_basis_from_euler(cn.euler_rad);
+            let exp_up_rolled = super::phys_to_render(up_rolled).normalize_or(glam::Vec3::Y);
+            let cam_rolled =
+                super::evaluate_redbull_cam(&rolled_dls, glam::Vec3::ZERO, 0.0).expect("rolled redbull_cam");
+            assert!(
+                cam_rolled.up.distance(exp_up_rolled) < 1e-4
+                    && cam_rolled.forward().dot(cam_rolled.up).abs() < 1e-4,
+                "A6-R3-3: pitched+rolled redbull_cam must preserve exact phys_to_render(up_phys) ({exp_up_rolled:?}), got {:?}",
+                cam_rolled.up
+            );
+        }
 
         // 2. A6-O3-2: Gamepad/wheel `cycle_cam` (shared `cycle_drive_camera_mode`) clears
         //    `active_custom_camera` and advances `cam_mode` identically to keyboard `KeyC`.

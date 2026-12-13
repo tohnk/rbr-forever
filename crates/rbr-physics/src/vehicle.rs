@@ -1113,6 +1113,8 @@ impl VehicleSim {
             self.powertrain.target_gear = clamped_tgt;
             if clamped_cur == clamped_tgt {
                 self.powertrain.gear_engaged = true;
+                self.powertrain.gear_popped_out = false;
+                self.powertrain.gear_popout_rattle_rads = 0.0;
                 self.powertrain.shift_timer_s = 0.0;
                 self.powertrain.torque_cut_timer_s = 0.0;
             }
@@ -1878,6 +1880,7 @@ impl VehicleSim {
         if base < max_gear {
             self.powertrain.request_shift(base + 1);
             self.state.target_gear = self.powertrain.target_gear;
+            self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
                     .max(self.config.drive.shift_latency_s);
@@ -2099,6 +2102,7 @@ impl VehicleSim {
         let mut frame_gear_grinding = false;
         let mut frame_grind_intensity = 0.0f32;
         let mut frame_grind_pitch = 0.0f32;
+        let mut frame_popout_rattle_rads = 0.0f32;
         while self.accum_dt >= FIXED_DT && steps < 20 {
             self.step_fixed(stage, inputs, FIXED_DT);
             frame_peak_impulse = frame_peak_impulse.max(self.state.last_impact_impulse_ns);
@@ -2117,6 +2121,8 @@ impl VehicleSim {
             if self.state.gear_grind_pitch > 0.0 {
                 frame_grind_pitch = self.state.gear_grind_pitch;
             }
+            frame_popout_rattle_rads =
+                frame_popout_rattle_rads.max(self.state.gear_popout_rattle_rads);
             self.accum_dt -= FIXED_DT;
             steps += 1;
         }
@@ -2134,12 +2140,14 @@ impl VehicleSim {
             self.state.gear_grinding = frame_gear_grinding;
             self.state.gear_grind_intensity = frame_grind_intensity;
             self.state.gear_grind_pitch = frame_grind_pitch;
+            self.state.gear_popout_rattle_rads = frame_popout_rattle_rads;
         } else {
             self.state.last_impact_impulse_ns = 0.0;
             self.state.last_shift_crunched = false;
             self.state.last_crunch_amplitude = 0.0;
             self.state.als_backfire_active = false;
             self.state.als_backfire_intensity = 0.0;
+            self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         }
     }
 
@@ -6051,6 +6059,126 @@ mod snapshot_tests {
         assert!(
             sim.powertrain.stalled && (sim.powertrain.engine_omega - 20.0).abs() < 1e-5,
             "A2-R3-2: set_damage on an already-live rolling stall must not silently auto-restart"
+        );
+    }
+
+    #[test]
+    fn outer_r3_a2_r3_3_and_4_gear_popout_rattle_formula_lifecycle_and_60hz_autoshift() {
+        let empty = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let stage = flat_test_stage(37);
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "outer_r3_popout".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.gear_torque_limits = vec![(-500.0, 500.0); 8];
+        let mut sim = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::NEG_Y,
+        );
+        // 1. Engaged normal driving -> `gear_popout_rattle_rads == 0.0`.
+        sim.step_fixed_once(&stage, CarInputs { throttle: 0.5, ..CarInputs::default() });
+        assert_eq!(sim.state.gear_popout_rattle_rads, 0.0);
+
+        // 2. Realistic torque-overload pop-out in 1st (`gear_health[2] = 0.02 > 0.0`): verify exact
+        //    `RBR!0x00505a10` formula `|engine_omega / raw_gear_ratio - fd_dg * omega_driven|`.
+        let mut gh = [1.0f32; 10];
+        gh[2] = 0.02; // max_torque ~ 10 N·m -> pops out under throttle
+        let dmg = VehicleDamageState {
+            damage_difficulty: crate::damage_graph::DamageDifficulty::Realistic as u8,
+            gear_health: gh,
+            ..VehicleDamageState::default()
+        };
+        sim.set_damage(dmg);
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
+        sim.powertrain.gear_engaged = true;
+        sim.powertrain.engine_omega = 400.0;
+        for w in &mut sim.state.wheels {
+            w.angular_velocity = 5.0;
+        }
+        sim.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                auto_shift: false,
+                ..CarInputs::default()
+            },
+        );
+        assert!(sim.powertrain.gear_popped_out && !sim.state.gear_engaged);
+        let fd_dg = sim.config.drive.final_drive_ratio * sim.config.drive.drop_gear_ratio;
+        let raw_gear = sim.config.drive.total_ratio(2) / fd_dg;
+        assert!(raw_gear.abs() > 1.5, "test requires non-unit raw 1st gear ratio");
+        let expected_rattle = (sim.powertrain.engine_omega / raw_gear - fd_dg * 5.0).abs();
+        assert!(
+            (sim.state.gear_popout_rattle_rads - expected_rattle).abs() < 2.0,
+            "A2-R3-3: gear_popout_rattle_rads must match 0x00505a10 propshaft formula ~{expected_rattle:.2}, got {:.2}",
+            sim.state.gear_popout_rattle_rads
+        );
+        assert!(
+            (sim.state.gear_popout_rattle_rads - (sim.powertrain.engine_omega - 5.0 * sim.config.drive.total_ratio(2)).abs()).abs() > 20.0,
+            "A2-R3-3: must be propshaft mismatch (/ |raw_gear_ratio|), not unscaled engine-shaft mismatch"
+        );
+
+        // 3. Immediate zeroing on `shift_up`, `select_gear` re-engage, and CFH `reset_to_pose`.
+        sim.shift_up();
+        assert_eq!(sim.state.gear_popout_rattle_rads, 0.0, "A2-R3-4: shift_up must clear rattle immediately");
+
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
+        sim.powertrain.gear_engaged = false;
+        sim.powertrain.gear_popped_out = true;
+        sim.powertrain.gear_popout_rattle_rads = 80.0;
+        sim.select_gear(2);
+        assert_eq!(sim.state.gear_popout_rattle_rads, 0.0, "A2-R3-4: re-engage select_gear must clear rattle");
+
+        sim.powertrain.gear_engaged = false;
+        sim.powertrain.gear_popped_out = true;
+        sim.powertrain.gear_popout_rattle_rads = 80.0;
+        sim.state.forward_speed_mps = 10.0;
+        sim.select_gear(0);
+        assert_eq!(sim.state.gear_popout_rattle_rads, 0.0, "A2-R3-4: rejected reverse must clear rattle");
+
+        sim.powertrain.gear_engaged = false;
+        sim.powertrain.gear_popped_out = true;
+        sim.powertrain.gear_popout_rattle_rads = 80.0;
+        sim.reset_to_pose(&stage, Vec3::new(0.0, 0.0, 1.0), Vec3::NEG_Y, false);
+        assert_eq!(sim.state.gear_popout_rattle_rads, 0.0, "A2-R3-4: CFH reset_to_pose must clear rattle");
+
+        // 4. 60 Hz `VehicleSim::update` with `auto_shift: true`: even when `update_auto_shift`
+        //    re-engages on substep k+1 inside the same 16.6 ms frame, `frame_popout_rattle_rads`
+        //    must remain latched > 0.0 for `StageSession::update`.
+        let mut sim_auto = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::NEG_Y,
+        );
+        sim_auto.set_damage(dmg);
+        sim_auto.powertrain.current_gear = 2;
+        sim_auto.powertrain.target_gear = 2;
+        sim_auto.powertrain.gear_engaged = true;
+        sim_auto.powertrain.engine_omega = 400.0;
+        sim_auto.update(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+            1.0 / 60.0,
+        );
+        assert!(
+            sim_auto.state.gear_popout_rattle_rads > 0.0,
+            "A2-R3-4 / A4-R3-2: 60 Hz VehicleSim::update with auto_shift must latch pop-out rattle across substeps"
         );
     }
 }
