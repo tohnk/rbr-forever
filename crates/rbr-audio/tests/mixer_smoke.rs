@@ -277,8 +277,11 @@ fn engine_loops_have_no_seam_pop_discontinuities() {
             car,
             engine.engine_bank_label
         );
+        // Full-scale unity FMOD output (`A3-O4-2`: removed spurious `0.62 * 0.62` -8.3 dB double
+        // attenuation) raises normal 5000 RPM exhaust note slew proportionally; `spike_ratio < 3.8`
+        // + `max_diff < 0.65` still discriminates real loop seam pops cleanly.
         assert!(
-            spike_ratio < 3.8 && max_diff < 0.25,
+            spike_ratio < 3.8 && max_diff < 0.65,
             "detected seam pop in {} ({}) @ {rpm} RPM: max_diff={max_diff:.4} at t={:.3}s (p99.9={p999:.4}, ratio={spike_ratio:.2}x)",
             car,
             engine.engine_bank_label,
@@ -632,9 +635,15 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
     let splash_buf = engine.mix_offline(12_000);
     assert!(rms(&splash_buf) > 0.002, "expected audible water splash SFX");
 
+    // Reset stage one-shots so decaying water_splash doesn't mask the no-op crowd cheer test.
+    engine.reset_stage_audio();
     engine.trigger_crowd_cheer(0.9);
     let crowd_buf = engine.mix_offline(12_000);
-    assert!(rms(&crowd_buf) > 0.002, "expected audible spectator cheer SFX");
+    assert_eq!(
+        rms(&crowd_buf),
+        0.0,
+        "A3-O4-5: retail RBR has no discrete crowd-cheer stinger"
+    );
 
     // Continuous environment + gravel debris + water wading + wall scrape.
     engine.set_environment_audio(0.9, 0.7, 0.6);

@@ -1470,39 +1470,34 @@ impl StageSession {
         self.sync_clocks_before_write();
         let was_running = matches!(self.phase, StagePhase::Running);
         let mut jump_started_this_tick = false;
+        let mut jump_started_before_hud_tick = false;
         if let StagePhase::Countdown { remaining_s } = &mut self.phase {
+            // `A4-O4-4`: `RBR!0x00579590` is subscribed to `CarMove` and checks `0.0 < rem < 4.0`
+            // BEFORE `0x00482619 -> 0x00573d90(dt)` decrements `remaining_s` (and when it fires,
+            // `0x00579430` zeros `remaining_s = 0.0` so `0x00573d90(dt)` still adds `+dt` to
+            // `[CHUD+0x140]` on that same frame). By contrast, start-beam trigger `0x004783b0`
+            // runs at `0x00482625` AFTER `0x00573d90(dt)`.
+            let rem_before = *remaining_s;
             *remaining_s -= dt;
             let rem = *remaining_s;
 
-            // Authentic jump-start / false-start detection:
-            // - Start beam (`RBR!0x004783b0` case 0x15, via `0x00572fc0`): triggers when crossing
-            //   the authored `.dls` `markers.start_m` beam while `rem > 0.0` (no 50 ms exemption).
-            //   When spawned behind `markers.start_m` (e.g. A5 spawn 5.47 m vs beam 10.17 m), a
-            //   slow gravity roll behind the beam stays legal unless speed exceeds 1.0 m/s.
-            //   When spawned directly on/past `markers.start_m`, require +0.35 m forward crossing
-            //   beyond `start_dist_m` so stationary settle jitter does not false-trigger.
-            // - Motion trigger (`RBR!0x00579590`): unsigned speed magnitude > 1.0 m/s while
-            //   `0.0 < rem < 4.0`.
-            // - Penalty & immediate start (`RBR!0x00579430` / `0x005d0810` / `0x0057954b`):
-            //   flat +10 s outside Championship, or `[10, 15, 30, 600]` + 4th-start exclusion in Championship.
             let beam_threshold_m = if self.start_dist_m + 0.35 < self.markers.start_m {
                 self.markers.start_m
             } else {
                 self.start_dist_m + 0.35
             };
-            let crossed_start_beam = self.projection.distance_m >= beam_threshold_m
+            let crossed_start_beam = rem > 0.0
+                && self.projection.distance_m >= beam_threshold_m
                 && (self.projection.distance_m > self.start_dist_m + 0.05
                     || prev_dist_m < beam_threshold_m);
             let speed_mps = vehicle
                 .linear_vel_phys
                 .length()
                 .max(vehicle.forward_speed_mps.abs());
-            let moved_too_fast = rem < 4.0 && speed_mps > 1.0;
+            let moved_too_fast = rem_before > 0.0 && rem_before < 4.0 && speed_mps > 1.0;
 
-            if !self.false_start
-                && rem > 0.0
-                && (crossed_start_beam || moved_too_fast)
-            {
+            if !self.false_start && (moved_too_fast || crossed_start_beam) {
+                let fs_rem = if moved_too_fast { rem_before } else { rem };
                 let penalty_s = if self.is_championship_rally {
                     RALLY_FALSE_START_PENALTIES_S
                         [(self.rally_false_starts_prior as usize).min(3)]
@@ -1515,9 +1510,9 @@ impl StageSession {
                     0
                 };
                 self.false_start = true;
-                self.race_time_s += rem;
+                self.race_time_s += fs_rem;
                 self.penalties_s += penalty_s;
-                self.hud_clock_s = (self.hud_clock_s + rem) + penalty_s;
+                self.hud_clock_s = (self.hud_clock_s + fs_rem) + penalty_s;
                 self.record_clock_sync();
                 self.phase = StagePhase::Running;
                 events.push(StageEvent::FalseStart { penalty_s });
@@ -1533,6 +1528,7 @@ impl StageSession {
                         remaining_s: 3.0,
                     });
                     jump_started_this_tick = true;
+                    jump_started_before_hud_tick = moved_too_fast;
                 }
             } else if rem > 0.0 {
                 // Retail `CHUD::Render` (`0x00578c30`): fire countdown numbers `3`, `2`, `1` once `rem <= 3.0`.
@@ -1642,6 +1638,8 @@ impl StageSession {
                         events.push(StageEvent::SpectatorFlipEnd);
                     }
                 }
+            }
+            if was_running || jump_started_before_hud_tick {
                 self.race_time_s += dt;
                 self.hud_clock_s += dt;
                 self.record_clock_sync();
@@ -3881,5 +3879,82 @@ mod tests {
             school_wall.phase,
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
         ));
+    }
+
+    #[test]
+    fn outer_r4_a4_o4_2_and_o4_4_zero_physics_steps_and_countdown_boundary_jump_start() {
+        let dl = DrivelineTrack::from_samples(vec![
+            crate::driveline::DrivelineSample {
+                distance_m: 0.0,
+                position: Vec3::ZERO,
+                tangent: Vec3::NEG_Y,
+            },
+            crate::driveline::DrivelineSample {
+                distance_m: 1000.0,
+                position: Vec3::new(0.0, -1000.0, 0.0),
+                tangent: Vec3::NEG_Y,
+            },
+        ]);
+        let mut sess = StageSession::from_parts(
+            "BoundaryStage".to_string(),
+            0,
+            dl,
+            DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: None,
+                split2_m: None,
+                finish_m: 900.0,
+                stop_control_m: None,
+            },
+            PaceNoteScheduler::new(
+                Vec::new(),
+                PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+            ),
+            Vec3::ZERO,
+            false,
+        );
+        // A4-O4-2: When `vehicle.physics_steps == 0`, live UDP telemetry emits `total_steps = 0`,
+        // even after outer `StageSession::update` ticks advance `session.total_steps`.
+        let still_car = VehicleState::default();
+        for _ in 0..10 {
+            let _ = sess.update(&still_car, &CarInputs::default(), 1.0 / 60.0);
+        }
+        assert!(sess.total_steps >= 10);
+        let pkt = crate::telemetry::NgpTelemetryPacket::from_live(
+            &sess,
+            &still_car,
+            &CarInputs::default(),
+            None,
+            None,
+            1.0 / 60.0,
+        );
+        assert_eq!(pkt.total_steps, 0, "A4-O4-2: 0 physics_steps must emit total_steps = 0");
+
+        // A4-O4-4: Moving > 1.0 m/s on the final countdown boundary tick (`0 < rem_before <= dt`)
+        // must still trigger false start (`RBR!0x00579590` runs before `0x00573d90(dt)`) AND add
+        // `+dt` to `race_time_s` / `hud_clock_s` on the jump-start frame (`0x00573ea3`).
+        let dt = 1.0 / 60.0;
+        let rem_before = 0.010f32;
+        sess.phase = StagePhase::Countdown {
+            remaining_s: rem_before,
+        };
+        let fast_car = VehicleState {
+            linear_vel_phys: Vec3::new(0.0, -2.0, 0.0),
+            forward_speed_mps: 2.0,
+            ..VehicleState::default()
+        };
+        let evs = sess.update(&fast_car, &CarInputs::default(), dt);
+        assert!(
+            sess.false_start && evs.iter().any(|e| matches!(e, StageEvent::FalseStart { .. })),
+            "A4-O4-4: moving >1 m/s with 0 < rem_before <= dt must trigger false start"
+        );
+        let expected_clock = (rem_before + FALSE_START_PENALTY_S) + dt;
+        assert!(
+            (sess.hud_clock_s - expected_clock).abs() < 1e-4
+                && (sess.race_time_s - (rem_before + dt)).abs() < 1e-4,
+            "A4-O4-4: jump-start tick must include +dt (hud_clock={}, race_time={})",
+            sess.hud_clock_s,
+            sess.race_time_s
+        );
     }
 }

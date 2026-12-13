@@ -76,7 +76,9 @@ impl FmodEvalParams {
             "fluctuation" => self.fluctuation,
             "boost" => self.boost,
             "wheel_speed" => self.wheel_speed_kmh,
-            "car_speed" | "speed" => self.car_speed_kmh,
+            // `NgpFmodDaemon.exe!0x140011e10..0x140011ec0` (`A3-O4-3`): daemon updates strictly
+            // `"car_speed"` (never `"speed"`, leaving `"Speed"` dead at 0.0 in retail banks).
+            "car_speed" => self.car_speed_kmh,
             "gear" => self.gear,
             "distance" => self.distance_m,
             "event cone angle" => self.cone_angle_deg,
@@ -1628,7 +1630,7 @@ struct CompiledExtraProp {
     curve: CompiledBoundCurve,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct EventModulatorRuntime {
     ahdsrs: Vec<CompiledAhdsrMod>,
     lfos: Vec<CompiledLfoMod>,
@@ -1637,7 +1639,23 @@ struct EventModulatorRuntime {
     rng: u32,
     cont_rand_vol_db: f32,
     cont_rand_pitch_st: f32,
-    extra_vol_db: f32,
+    /// `fmodstudio.dll!0x180071611` (`A3-O4-9`): `EVNT PROP pid=10` `DopplerScale` (`val * 0.01`, default `1.0`).
+    doppler_scale: f32,
+}
+
+impl Default for EventModulatorRuntime {
+    fn default() -> Self {
+        Self {
+            ahdsrs: Vec::new(),
+            lfos: Vec::new(),
+            randomizers: Vec::new(),
+            extra_curves: Vec::new(),
+            rng: 0,
+            cont_rand_vol_db: 0.0,
+            cont_rand_pitch_st: 0.0,
+            doppler_scale: 1.0,
+        }
+    }
 }
 
 impl EventModulatorRuntime {
@@ -1778,6 +1796,7 @@ impl EventModulatorRuntime {
         for l in &mut self.lfos {
             l.phase = l.initial_phase;
         }
+        self.doppler_scale = 1.0;
         self.draw_continuous_randomizers();
     }
 
@@ -1804,30 +1823,35 @@ impl EventModulatorRuntime {
                 l.live_rate_hz = sum.clamp(0.0, 40.0);
             }
         }
-        let mut extra_db = 0.0f32;
+        let mut doppler_scale = 1.0f32;
+        let mut has_doppler_curve = false;
         for ec in &self.extra_curves {
             if ec.instrument_index.is_none() && ec.property_id == 10 {
-                let v = sanitize_f32(ec.curve.eval(p.get(ec.curve.param_name())), 0.0);
-                if (-80.0..=0.0).contains(&v) {
-                    extra_db += v;
-                }
+                // `fmodstudio.dll!0x180071611..0x180074fd4` (`A3-O4-9`): `EVNT PROP pid=10` is
+                // `DopplerScale` (`xmm2 * 0.01 -> [rcx+0x318]`), NOT volume attenuation in dB.
+                let v = sanitize_f32(ec.curve.eval(p.get(ec.curve.param_name())), 100.0);
+                doppler_scale = if has_doppler_curve {
+                    doppler_scale + v * 0.01
+                } else {
+                    v * 0.01
+                };
+                has_doppler_curve = true;
             }
         }
-        self.extra_vol_db = extra_db.clamp(-80.0, 0.0);
+        self.doppler_scale = doppler_scale.clamp(0.0, 5.0);
     }
 
     #[inline]
-    fn step_continuous(&mut self, sr: f32) -> (f32, f32) {
+    fn step_continuous(&mut self, sr: f32) -> (f32, f32, f32) {
         if self.ahdsrs.is_empty()
             && self.lfos.is_empty()
             && self.cont_rand_vol_db == 0.0
             && self.cont_rand_pitch_st == 0.0
-            && self.extra_vol_db == 0.0
         {
-            return (1.0, 1.0);
+            return (1.0, 1.0, self.doppler_scale);
         }
         let dt = 1.0 / sr.max(1.0);
-        let mut vol_db = self.cont_rand_vol_db + self.extra_vol_db;
+        let mut vol_db = self.cont_rand_vol_db;
         let mut pitch_st = self.cont_rand_pitch_st;
         for a in &mut self.ahdsrs {
             if a.instrument_index.is_none() {
@@ -1858,7 +1882,7 @@ impl EventModulatorRuntime {
         } else {
             1.0
         };
-        (gain, pitch)
+        (gain, pitch, self.doppler_scale)
     }
 
     fn reset_layer_ahdsrs(&mut self, inst_idx: usize) {
@@ -2417,8 +2441,9 @@ impl FmodContinuousEvent {
         doppler_pitch: f32,
     ) -> (f32, f32) {
         let sr = normalize_sample_rate(out_sample_rate);
-        let (mod_gain, mod_pitch) = self.modulators.step_continuous(sr);
-        let eff_pitch = doppler_pitch * mod_pitch;
+        let (mod_gain, mod_pitch, doppler_scale) = self.modulators.step_continuous(sr);
+        let scaled_doppler = (1.0 + (doppler_pitch - 1.0) * doppler_scale).clamp(0.5, 2.0);
+        let eff_pitch = scaled_doppler * mod_pitch;
         self.track_acc.fill([0.0; 2]);
         self.return_acc.fill([0.0; 2]);
         let mut master = [0.0f32; 2];
@@ -5467,6 +5492,9 @@ pub struct FmodBankSynth {
     last_eval: FmodEvalParams,
     smooth_int_mix: f64,
     control_countdown: usize,
+    /// Latched FMOD `"battery"` parameter (`NgpFmodDaemon.exe!0x14000b1eb..0x14000b269`, `A3-O4-3`):
+    /// defaults to `1.0` and updates ONLY while engine is stopped and cranking (`startup = 1.0`).
+    latched_battery: f32,
 }
 
 impl FmodBankSynth {
@@ -5659,6 +5687,7 @@ impl FmodBankSynth {
             },
             smooth_int_mix: 0.0,
             control_countdown: 0,
+            latched_battery: 1.0,
         };
 
         Some((synth, summary, oneshots))
@@ -5690,6 +5719,7 @@ impl FmodBankSynth {
             last_eval: FmodEvalParams::default(),
             smooth_int_mix: 1.0,
             control_countdown: 0,
+            latched_battery: 1.0,
         }
     }
 
@@ -5738,6 +5768,7 @@ impl FmodBankSynth {
         self.last_gear_idx = initial_gear_idx;
         self.pending_accepted_shift = None;
         self.discrete_rng = 0x5A17_39C1;
+        self.latched_battery = 1.0;
         self.last_eval = FmodEvalParams {
             distance_m: 4.5,
             cone_angle_deg: 15.0,
@@ -6071,18 +6102,17 @@ impl FmodBankSynth {
         // Pause continuous engine/turbo whenever engine is not running (`0x14000a4f0`: stalled or cranking).
         let engine_paused = !params.engine_running;
 
+        // `NGP.dll!0x100b37b1..0x100b385a` (`A3-O4-2`): feeds `abs(omega*r*3.6)` with `< 1.0 -> 0.0`
+        // deadband and zero `wheel_grounded` mute gate.
         let wheel_speeds: [f32; 4] = if params.has_per_wheel_state {
-            params
-                .wheel_speeds_kmh
-                .map(|w| sanitize_f32(w, 0.0).clamp(0.0, 350.0))
+            params.wheel_speeds_kmh.map(|w| {
+                let s = sanitize_f32(w, 0.0).abs().clamp(0.0, 350.0);
+                if s < 1.0 { 0.0 } else { s }
+            })
         } else {
-            let s = sanitize_f32(params.wheel_speed_kmh, 0.0).clamp(0.0, 350.0);
+            let s = sanitize_f32(params.wheel_speed_kmh, 0.0).abs().clamp(0.0, 350.0);
+            let s = if s < 1.0 { 0.0 } else { s };
             [s; 4]
-        };
-        let wheel_grounded: [bool; 4] = if params.has_per_wheel_state {
-            params.wheel_grounded
-        } else {
-            [params.grounded_ratio > 0.05; 4]
         };
 
         if self.control_countdown == 0 {
@@ -6099,6 +6129,15 @@ impl FmodBankSynth {
             } else {
                 sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0)
             };
+            // `NgpFmodDaemon.exe!0x14000b1eb..0x14000b269` (`A3-O4-3`): update `"battery"` and set
+            // `"startup" = 1.0` ONLY when engine is stopped and cranking; otherwise set ONLY
+            // `"startup" = 0.0`, keeping `"battery"` latched (default `1.0`).
+            let cranking = params.starter_active && !params.engine_running;
+            let crank_bat = sanitize_f32(params.battery_health, 1.0).clamp(0.0, 1.0);
+            if cranking && crank_bat > 0.0 {
+                self.latched_battery = crank_bat;
+            }
+            let startup_val = if cranking && crank_bat > 0.0 { 1.0 } else { 0.0 };
             let mut eval = FmodEvalParams {
                 rpms: sanitize_f32(params.engine_rpm, 0.0).clamp(0.0, 20_000.0),
                 throttle: sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0),
@@ -6110,8 +6149,8 @@ impl FmodBankSynth {
                 gear: (self.last_gear_idx - 1) as f32,
                 distance_m: sanitize_f32(params.camera_distance_m, 4.5).clamp(0.0, 1500.0),
                 cone_angle_deg: sanitize_f32(params.camera_cone_deg, 0.0).clamp(0.0, 180.0),
-                startup: if params.starter_active { 1.0 } else { 0.0 },
-                battery: if params.starter_active { 1.0 } else { 0.0 },
+                startup: startup_val,
+                battery: self.latched_battery,
                 ..Default::default()
             };
             self.last_eval = eval;
@@ -6272,28 +6311,24 @@ impl FmodBankSynth {
         }
 
         // 4 independent `event:/wheel` voices with listener-relative 3D pan localization (`0x1400094b0`).
+        // `NGP.dll!0x100b37b1..0x100b385a` + `NgpFmodDaemon.exe!0x14000a647..0x14000a747` (`A3-O4-2`):
+        // wheel voices run continuously (zero airborne mute, zero synthetic `0.14` attenuation).
         // Wheel indices: 0 = FL, 1 = FR, 2 = RL, 3 = RR.
         const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
         for (wi, w_ev) in self.wheels.iter_mut().enumerate() {
             if let Some(ev) = w_ev {
-                let g_scale = if params.has_per_wheel_state {
-                    if wheel_grounded[wi] { 1.0 } else { 0.0 }
-                } else {
-                    sanitize_f32(params.grounded_ratio, 1.0).clamp(0.0, 1.0)
-                };
-                if g_scale > 1e-4 {
-                    let (wl, wr) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-                    let wm = 0.5 * (wl + wr) * 0.14 * g_scale;
-                    let pan = sanitize_f32(params.wheel_pans[wi], DEFAULT_WHEEL_PAN[wi]).clamp(-1.0, 1.0);
-                    let pl = ((1.0 - pan) * 0.5).sqrt();
-                    let pr = ((1.0 + pan) * 0.5).sqrt();
-                    mix_l += wm * pl;
-                    mix_r += wm * pr;
-                }
+                let (wl, wr) = ev.next_stereo_sample(sr, alpha_voice, doppler);
+                let wm = 0.5 * (wl + wr);
+                let pan = sanitize_f32(params.wheel_pans[wi], DEFAULT_WHEEL_PAN[wi]).clamp(-1.0, 1.0);
+                let pl = ((1.0 - pan) * 0.5).sqrt();
+                let pr = ((1.0 + pan) * 0.5).sqrt();
+                mix_l += wm * pl;
+                mix_r += wm * pr;
             }
         }
 
-        let scale = 0.62 * self.master_volume;
+        // `NgpFmodDaemon.exe!0x14000b5b2` (`A3-O4-2`): scale directly by `master_volume` (no duplicate `0.62`).
+        let scale = self.master_volume;
         let out_l = mix_l * scale;
         let out_r = mix_r * scale;
         (
@@ -6731,6 +6766,7 @@ mod unsorted_lookup_tests {
             last_eval: FmodEvalParams::default(),
             smooth_int_mix: 1.0,
             control_countdown: 0,
+            latched_battery: 1.0,
         };
         let p_run = AudioVehicleParams {
             engine_rpm: 4500.0,

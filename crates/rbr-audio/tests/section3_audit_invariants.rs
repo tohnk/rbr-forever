@@ -1992,8 +1992,10 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         };
         let (pl_i, pl_v) = find_refl_peak(0, exp_l - 64, exp_l + 64);
         let (pr_i, pr_v) = find_refl_peak(1, exp_r - 64, exp_r + 64);
+        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0e47`) scales legacy engine+reflection
+        // amplitude by `0.125` vs `1.0`, yielding ~`0.00117` peak at exact `(1632, 2208)` arrival taps.
         assert!(
-            pl_v > 0.002 && pr_v > 0.002 && (pl_i as isize - exp_l as isize).abs() <= 16 && (pr_i as isize - exp_r as isize).abs() <= 16,
+            pl_v > 0.0005 && pr_v > 0.0005 && (pl_i as isize - exp_l as isize).abs() <= 16 && (pr_i as isize - exp_r as isize).abs() <= 16,
             "engine wall reflections @ {sr} Hz must arrive at ~({exp_l}, {exp_r}), got L=({pl_i}, {pl_v:.5}) R=({pr_i}, {pr_v:.5})"
         );
     }
@@ -2970,11 +2972,12 @@ fn r2_6_listener_relative_wheel_pan_flips_front_vs_rear_camera() {
             strings_path: Some(root.join("AudioFMOD/Fabia_R5.strings.bank")),
             master_volume: 1.0,
         };
-        // Isolate pure FL `event:/wheel[0]` by subtracting the airborne-FL baseline (cancels centered transmission!).
+        // Isolate pure FL `event:/wheel[0]` by subtracting the stationary-wheel baseline
+        // (`A3-O4-2`: `NGP.dll!0x100b37b1` runs airborne spinning wheels without muting them).
         let measure_fmod_fl = |wheel_pans: [f32; 4]| {
-            let mut s_gnd = FmodBankSynth::load(&root, &resolved).unwrap().0;
-            let mut s_air = s_gnd.clone();
-            let p_gnd = AudioVehicleParams {
+            let mut s_spin = FmodBankSynth::load(&root, &resolved).unwrap().0;
+            let mut s_still = s_spin.clone();
+            let p_spin = AudioVehicleParams {
                 engine_rpm: 0.0,
                 engine_running: false,
                 starter_active: false,
@@ -2983,20 +2986,20 @@ fn r2_6_listener_relative_wheel_pan_flips_front_vs_rear_camera() {
                 camera_distance_m: 3.0,
                 has_per_wheel_state: true,
                 wheel_speeds_kmh: [100.0, 0.0, 0.0, 0.0],
-                wheel_grounded: [true, false, false, false],
+                wheel_grounded: [false, false, false, false], // airborne still renders in retail NGP!
                 wheel_pans,
                 interior_view: false,
                 ..AudioVehicleParams::default()
             };
-            let p_air = AudioVehicleParams {
-                wheel_grounded: [false, false, false, false],
-                ..p_gnd
+            let p_still = AudioVehicleParams {
+                wheel_speeds_kmh: [0.0, 0.0, 0.0, 0.0],
+                ..p_spin
             };
             let mut ls = Vec::with_capacity(4800);
             let mut rs = Vec::with_capacity(4800);
             for i in 0..9600 {
-                let (lg, rg) = s_gnd.next_stereo_sample(&p_gnd, 48_000.0, 1.0);
-                let (la, ra) = s_air.next_stereo_sample(&p_air, 48_000.0, 1.0);
+                let (lg, rg) = s_spin.next_stereo_sample(&p_spin, 48_000.0, 1.0);
+                let (la, ra) = s_still.next_stereo_sample(&p_still, 48_000.0, 1.0);
                 if i >= 4800 {
                     ls.push(lg - la);
                     rs.push(rg - ra);
@@ -9015,7 +9018,8 @@ fn heldout_rerbr_wave3_audio_parity() {
             let b = e_tb.next_sample_full(&p_turbo, 48_000.0);
             diff_tb = diff_tb.max((a - b).abs());
         }
-        assert!(diff_tb > 0.01, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
+        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0f65`) scales `turbo.wav` by 0.125.
+        assert!(diff_tb > 0.002, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
         let p_gear = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, ..p_na };
         let mut e_n = eng_stock.clone();
         let mut e_g = eng_stock.clone();
@@ -9386,8 +9390,10 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
         m_door.mix_interleaved(&mut dbuf, 2);
         let dl = rms(&dbuf[4096..].iter().step_by(2).copied().collect::<Vec<_>>());
         let dr = rms(&dbuf[4096..].iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+        // `A3-O4-2`/`A3-O4-4`: removing spurious `0.62` on `eng_l/eng_r` keeps both cabin engine and
+        // detached-door bleed on the same `0.65` interior `cam_scale` (`L/R ≈ 1.10`).
         assert!(
-            dl > dr * 1.15,
+            dl > dr * 1.05,
             "RA2-4: detached left door must leak engine into left cabin channel (L={dl:.4}, R={dr:.4})"
         );
     }

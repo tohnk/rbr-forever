@@ -259,6 +259,8 @@ struct AtomicVehicleParams {
     door_detached_l: AtomicBool,
     door_detached_r: AtomicBool,
     all_wheels_offroad: AtomicBool,
+    battery_health: AtomicU32,
+    engine_cam_scale: AtomicU32,
     mixer_engine: AtomicU32,
     mixer_codriver: AtomicU32,
     mixer_effects: AtomicU32,
@@ -334,6 +336,8 @@ impl AtomicVehicleParams {
             door_detached_l: AtomicBool::new(init.door_detached_l),
             door_detached_r: AtomicBool::new(init.door_detached_r),
             all_wheels_offroad: AtomicBool::new(init.all_wheels_offroad),
+            battery_health: AtomicU32::new(init.battery_health.to_bits()),
+            engine_cam_scale: AtomicU32::new(init.engine_cam_scale.to_bits()),
             mixer_engine: AtomicU32::new(1.0f32.to_bits()),
             mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
             mixer_effects: AtomicU32::new(1.0f32.to_bits()),
@@ -521,6 +525,14 @@ impl AtomicVehicleParams {
             .store(p.door_detached_r, Ordering::Relaxed);
         self.all_wheels_offroad
             .store(p.all_wheels_offroad, Ordering::Relaxed);
+        self.battery_health.store(
+            sanitize_f32(p.battery_health, 1.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.engine_cam_scale.store(
+            sanitize_f32(p.engine_cam_scale, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
     }
 
     fn set_master_volume(&self, vol: f32) {
@@ -697,6 +709,8 @@ impl AtomicVehicleParams {
                 door_detached_l: self.door_detached_l.load(Ordering::Relaxed),
                 door_detached_r: self.door_detached_r.load(Ordering::Relaxed),
                 all_wheels_offroad: self.all_wheels_offroad.load(Ordering::Relaxed),
+                battery_health: f32::from_bits(self.battery_health.load(Ordering::Relaxed)),
+                engine_cam_scale: f32::from_bits(self.engine_cam_scale.load(Ordering::Relaxed)),
             },
             param_gen,
         )
@@ -1241,7 +1255,6 @@ struct SoundEffectBank {
     wiper_down: Option<Arc<AudioClip>>,
     wiper_eng: Option<Arc<AudioClip>>,
     water_splash: Option<Arc<AudioClip>>,
-    crowd_cheer: Option<Arc<AudioClip>>,
     ui_cursor_up: Option<Arc<AudioClip>>,
     ui_cursor_down: Option<Arc<AudioClip>>,
     ui_confirm: Option<Arc<AudioClip>>,
@@ -1253,9 +1266,6 @@ struct SoundEffectBank {
     /// Retail `CMenuSounds::PlaySfx` case 9 Polish branch (`0x004ba730`): `[SFX::INGAME] POLISHGO`,
     /// falling back safely to `codriver_preview_go` when absent (matching NGP's 5 NULL guards).
     codriver_preview_polish_go: Option<Arc<AudioClip>>,
-    split_chime: Arc<AudioClip>,
-    finish_chime: Arc<AudioClip>,
-    warning_chime: Arc<AudioClip>,
 }
 
 /// Retail Rally School intro briefing `Audio/RS/<Lang>/<id>.ogg` LUT (`rbr_sse_non4gb:0x004b8160`,
@@ -1372,6 +1382,7 @@ pub struct AudioEngine {
     tarmac_skid_threshold: f32,
     loose_skid_threshold: f32,
     engine_min_rpm: f32,
+    engine_cam_scale: f32,
     speech_locale: &'static str,
     music_mode: MusicMode,
     vehicle_paused: bool,
@@ -1558,6 +1569,7 @@ impl AudioEngine {
             tarmac_skid_threshold,
             loose_skid_threshold,
             engine_min_rpm: 500.0,
+            engine_cam_scale: 0.0,
             speech_locale,
             music_mode: MusicMode::Off,
             vehicle_paused: false,
@@ -1593,6 +1605,15 @@ impl AudioEngine {
     #[must_use]
     pub const fn engine_min_rpm(&self) -> f32 {
         self.engine_min_rpm
+    }
+
+    /// Sets retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `A3-O4-4`:
+    /// `0.65` Interior `3..=6`, `0.125` Chase/TV `0/7/8`, `0.05` Bumper/Bonnet `1/2`).
+    pub fn set_engine_cam_scale(&mut self, scale: f32) {
+        self.engine_cam_scale = sanitize_f32(scale, 0.0).clamp(0.0, 2.0);
+        self.shared_params
+            .engine_cam_scale
+            .store(self.engine_cam_scale.to_bits(), Ordering::Relaxed);
     }
 
     /// Returns the loaded `[NGP]` `(tarmacSkidSoundThreshold, skidSoundThreshold)` thresholds.
@@ -2185,12 +2206,7 @@ impl AudioEngine {
             }
         };
         if fallback_len == 0 {
-            self.play_one_shot_panned(
-                Arc::clone(&self.sfx.warning_chime),
-                0.35 + intensity * 0.40,
-                0.70,
-                pan,
-            );
+            // Retail `RBR!0x004b2460` (`A3-O4-5`): silent when no authored impact clips are loaded.
             return;
         }
         let idx = self.next_idx(fallback_len);
@@ -2252,20 +2268,9 @@ impl AudioEngine {
         }
     }
 
-    /// Triggers a celebratory crowd cheer at stage start/finish.
-    pub fn trigger_crowd_cheer(&self, intensity: f32) {
-        if self.muted {
-            return;
-        }
-        let intensity = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
-        if let Some(clip) = &self.sfx.crowd_cheer {
-            self.play_one_shot(
-                Arc::clone(clip),
-                (0.24 + intensity * 0.36).clamp(0.0, 0.65),
-                1.0,
-            );
-        }
-    }
+    /// Retail RBR (`A3-O4-5`) has no discrete celebratory crowd-cheer stinger (`Audio/Ambient/crowd.wav`
+    /// is exclusively the continuous trackside crowd loop); kept as a no-op for API compatibility.
+    pub fn trigger_crowd_cheer(&self, _intensity: f32) {}
 
     /// Triggers authentic wiper motor + up/down swish (`RBR!0x004ad490`: `CAR::WIPER`) using the
     /// last known view. Prefer `trigger_wiper_stroke_for_view` when a camera switch may coincide.
@@ -2285,7 +2290,8 @@ impl AudioEngine {
             return;
         }
         if let Some(eng) = &self.sfx.wiper_eng {
-            let g = 0.85 * self.audio_ini.amp.wiper_engine;
+            // Retail `RBR!0x004ad534..0x004ad55c` (`A3-O4-8`): `AMP::WiperEngine * SFX_VOL` directly.
+            let g = self.audio_ini.amp.wiper_engine;
             if g > 1e-4 {
                 self.play_one_shot(Arc::clone(eng), g, 1.0);
             }
@@ -2530,11 +2536,13 @@ impl AudioEngine {
         self.prev_heavy_shatter_impulse = heavy_shatter;
 
         // Lock-free continuous mechanical-damage RT parameters (`cooler.wav`, broken driveshaft
-        // clicks `RBR!0x004d7590`, and damaged gearbox interior dogring rattle `RBR!0x004d3510`).
+        // clicks `RBR!0x004d7590`, and torque-overload pop-out dogring rattle `RBR!0x004ae510 ->
+        // 0x004b1086 -> 0x004d3510`, `A3-O4-1`).
+        let popout_rads = sanitize_f32(vehicle.gear_popout_rattle_rads, 0.0).max(0.0);
         let gbx_health = sanitize_f32(vehicle.gearbox_health, 1.0).clamp(0.0, 1.0);
-        let (dogring_rattle_freq_hz, dogring_rattle_vol) = if gbx_health < 0.75 && speed_mps > 1.0 {
-            let severity = ((0.75 - gbx_health) / 0.75).clamp(0.0, 1.0);
-            ((speed_mps * 0.45).clamp(2.0, 28.0), severity)
+        let (dogring_rattle_freq_hz, dogring_rattle_vol) = if popout_rads > 0.0 {
+            // `0x004ae542`: `propshaft_omega * (1/(2*pi)) * 0.5`; `0x004ae565`: `[edi+0x560]` = `gbx_health`.
+            (popout_rads * std::f32::consts::FRAC_1_PI * 0.25, gbx_health)
         } else {
             (0.0, 0.0)
         };
@@ -2663,6 +2671,8 @@ impl AudioEngine {
                 all_wheels_offroad: vehicle.wheels.iter().all(|w| {
                     w.grounded && is_offroad_material_id(u32::from(w.surface_id), w.surface_type)
                 }),
+                battery_health: sanitize_f32(vehicle.damage.battery_health, 1.0).clamp(0.0, 1.0),
+                engine_cam_scale: self.engine_cam_scale,
             },
             cur_gen,
         );
@@ -2788,6 +2798,8 @@ impl AudioEngine {
                 door_detached_l: frame.door_open_l,
                 door_detached_r: frame.door_open_r,
                 all_wheels_offroad: frame.all_wheels_offroad,
+                battery_health: 1.0,
+                engine_cam_scale: self.engine_cam_scale,
             },
             cur_gen,
         );
@@ -2848,21 +2860,14 @@ impl AudioEngine {
                             1.0,
                         );
                     }
-                    if *digit == 0 {
-                        self.trigger_crowd_cheer(0.65);
-                    }
                 }
                 StageEvent::FalseStart { .. }
                 | StageEvent::CallForHelpReset { .. }
-                | StageEvent::SpareTyreChanged { .. } => {
-                    self.play_one_shot(Arc::clone(&self.sfx.warning_chime), 0.75, 1.0);
-                }
-                StageEvent::SplitCrossed { .. } => {
-                    self.play_one_shot(Arc::clone(&self.sfx.split_chime), 0.75, 1.0);
-                }
-                StageEvent::StageFinished { .. } => {
-                    self.play_one_shot(Arc::clone(&self.sfx.finish_chime), 0.85, 1.0);
-                    self.trigger_crowd_cheer(1.0);
+                | StageEvent::SpareTyreChanged { .. }
+                | StageEvent::SplitCrossed { .. }
+                | StageEvent::StageFinished { .. } => {
+                    // Retail `RichardBurnsRally_SSE.exe` (`A3-O4-5`) plays no arcade chimes or
+                    // crowd-cheer stingers on false starts, resets, splits, or stage finish.
                 }
                 StageEvent::PaceNoteAudio { clips, .. } => {
                     // Push bounded individual clips (no Vec allocation dropped on RT thread).
@@ -4340,8 +4345,6 @@ fn load_sound_effect_bank(
         .or_else(|| load_dat_clip(dat, "cars/effects/wipereng.wav"));
     let water_splash = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
         .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
-    let crowd_cheer = load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav"))
-        .or_else(|| load_dat_clip(dat, "ambient/crowd.wav"));
 
     // Retail frontend UI navigation SFX (`Audio/Frontend/*.wav`).
     let ui_cursor_up = load_clip_opt(&game_root.join("Audio/Frontend/CrsrUp.wav"))
@@ -4389,7 +4392,6 @@ fn load_sound_effect_bank(
         wiper_down,
         wiper_eng,
         water_splash,
-        crowd_cheer,
         ui_cursor_up,
         ui_cursor_down,
         ui_confirm,
@@ -4397,13 +4399,6 @@ fn load_sound_effect_bank(
         ui_error,
         codriver_preview_go,
         codriver_preview_polish_go,
-        split_chime: Arc::new(AudioClip::synth_chime(sample_rate, &[660.0, 990.0], 0.28)),
-        finish_chime: Arc::new(AudioClip::synth_chime(
-            sample_rate,
-            &[523.25, 659.25, 783.99, 1046.5],
-            0.55,
-        )),
-        warning_chime: Arc::new(AudioClip::synth_chime(sample_rate, &[220.0, 311.1], 0.35)),
     }
 }
 
@@ -5301,18 +5296,36 @@ mod tests {
         m_near.mix_interleaved(&mut buf_near, 2);
         assert!(rms_buf(&buf_near) < 1e-5, "birds must stay silent at dist <= 50m");
 
-        // Birds audible at 80m on external TV cam, and silent when Bird=0.0 or paused:
+        // Birds silent outside Replay even on external TV cam at 80m (`RBR!0x004aaf75` `A3-O4-7`):
+        let mut m_live_tv = make_amb_mixer(1.0, 0.0);
+        m_live_tv.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            tv_cam_active: true,
+            music_mode: MusicMode::Off,
+            camera_distance_m: 80.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut buf_live_tv = vec![0.0f32; 110_000 * 2];
+        m_live_tv.mix_interleaved(&mut buf_live_tv, 2);
+        assert!(
+            rms_buf(&buf_live_tv) < 1e-5,
+            "A3-O4-7: birds must stay silent outside Replay mode"
+        );
+
+        // Birds audible at 80m in Replay mode, and silent when Bird=0.0 or paused:
         let mut m_far = make_amb_mixer(1.0, 0.0);
         m_far.set_params(AudioVehicleParams {
             engine_rpm: 0.0,
             engine_running: false,
             tv_cam_active: true,
+            music_mode: MusicMode::Replay,
             camera_distance_m: 80.0,
             ..AudioVehicleParams::default()
         });
         let mut buf_far = vec![0.0f32; 110_000 * 2];
         m_far.mix_interleaved(&mut buf_far, 2);
-        assert!(rms_buf(&buf_far) > 0.01, "birds must chirp at dist > 50m on external TV cam");
+        assert!(rms_buf(&buf_far) > 0.01, "birds must chirp at dist > 50m in Replay mode");
 
         let mut m_zero_bird = make_amb_mixer(0.0, 0.0);
         m_zero_bird.set_params(m_far.params);
@@ -5465,7 +5478,11 @@ mod tests {
         }
         assert_eq!(bog_peak, 0.0, "engine audio must mute below 0.75*idle_rpm floor");
 
-        let p_above = AudioVehicleParams { engine_rpm: 750.0, ..p_bog };
+        let p_above = AudioVehicleParams {
+            engine_rpm: 750.0,
+            interior_view: true,
+            ..p_bog
+        };
         let mut above_peak = 0.0f32;
         for _ in 0..256 {
             above_peak = above_peak.max(synth.next_sample_full(&p_above, 48_000.0).abs());
@@ -6477,5 +6494,92 @@ OutsideVolume = 0.0
         eng.update_replay_frame(&rf_na);
         let rp_na = eng.shared_params.load_with_gen().0;
         assert!(rp_na.has_fmod_boost && rp_na.fmod_boost_norm.abs() < 1e-6);
+    }
+
+    #[test]
+    fn outer_r4_a3_dogring_popout_cam_scale_no_chimes_fmod_battery_speed_doppler_and_nan_gains() {
+        // A3-O4-1: dogring rattle fires ONLY when `gear_popout_rattle_rads > 0.0` (never merely
+        // from damaged gearbox while in gear), with volume = `gearbox_health` (not `1 - health`).
+        let mut eng = AudioEngine::new(Path::new("/nonexistent_rbr"), "synthetic", true);
+        let mut st = VehicleState {
+            gearbox_health: 0.4,
+            speed_kmh: 90.0,
+            gear_popout_rattle_rads: 0.0,
+            ..Default::default()
+        };
+        let inp = CarInputs::default();
+        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], true, 0.0, 0.0, 0.0, [0.0; 4]);
+        let ex_in_gear = eng.shared_params.load_car_extras();
+        assert_eq!(ex_in_gear.dogring_rattle_freq_hz, 0.0);
+        assert_eq!(ex_in_gear.dogring_rattle_vol, 0.0);
+        st.gear_popout_rattle_rads = 120.0;
+        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], true, 0.0, 0.0, 0.0, [0.0; 4]);
+        let ex_pop = eng.shared_params.load_car_extras();
+        assert!((ex_pop.dogring_rattle_freq_hz - (120.0 * std::f32::consts::FRAC_1_PI * 0.25)).abs() < 1e-4);
+        assert!((ex_pop.dogring_rattle_vol - 0.4).abs() < 1e-5);
+
+        // A3-O4-3: FMOD `"speed"` alias removed; `"car_speed"` intact.
+        let evp = fmod_synth::FmodEvalParams {
+            car_speed_kmh: 95.0,
+            ..Default::default()
+        };
+        assert_eq!(evp.get("car_speed"), 95.0);
+        assert_eq!(evp.get("speed"), 0.0);
+
+        // A3-O4-4: retail `cam_scale` ratios Interior (0.65) > Chase/TV (0.125) > Bumper/Bonnet (0.05).
+        let p_int = AudioVehicleParams {
+            interior_view: true,
+            ..Default::default()
+        };
+        let p_chase = AudioVehicleParams {
+            interior_view: false,
+            engine_cam_scale: 0.125,
+            ..Default::default()
+        };
+        let p_bumper = AudioVehicleParams {
+            interior_view: false,
+            engine_cam_scale: 0.05,
+            ..Default::default()
+        };
+        assert!((mixer::retail_engine_cam_scale(&p_int) - 0.65).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_chase) - 0.125).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_bumper) - 0.05).abs() < 1e-6);
+
+        // A3-O4-5: Stage events (`FalseStart`, `SplitCrossed`, `StageFinished`, empty impact) emit ZERO chimes/cheers.
+        eng.reset_stage_audio();
+        eng.handle_stage_events(&[
+            StageEvent::FalseStart { penalty_s: 10.0 },
+            StageEvent::SplitCrossed { split_index: 1, time_s: 32.0 },
+            StageEvent::StageFinished { total_time_s: 120.0 },
+        ]);
+        eng.trigger_impact(1.0, ImpactAudioKind::HardWall, 0.0);
+        let silent_buf = eng.mix_offline(4800);
+        assert!(
+            silent_buf.iter().all(|&s| s.abs() < 1e-6),
+            "A3-O4-5: non-retail chimes and empty-impact fallback must stay silent"
+        );
+
+        // A3-O4-8: WiperEngine uses exact `1.0 * amp.wiper_engine` (not `0.85 *`).
+        let mut eng_w = AudioEngine::new(Path::new("/nonexistent_rbr"), "synthetic", true);
+        eng_w.sfx.wiper_eng = Some(Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![1.0; 256],
+        }));
+        eng_w.sfx.wiper_up = None;
+        eng_w.audio_ini.amp.wiper_engine = 0.8;
+        eng_w.trigger_wiper_stroke_for_view(true, true);
+        let q = eng_w.mailbox.inner.lock().unwrap();
+        let wiper_gain = q.queue.iter().find_map(|(_, cmd)| match cmd {
+            AudioCommand::PlayOneShot { gain, .. } => Some(*gain),
+            _ => None,
+        });
+        assert!((wiper_gain.unwrap_or(0.0) - 0.8).abs() < 1e-5, "A3-O4-8: wiper_engine gain must be 1.0 * amp");
+
+        // Sibling (`A6-O4-11`): `AudioMixerGains::from_ini_section` ignores NaN/Inf without zeroing valid base.
+        let nan_doc = rbr_formats::ini::IniDoc::parse_str("[AUDIO]\nengine_vol = NaN\ntry = inf\ncodriver_vol = inf\n");
+        let base = AudioMixerGains::default();
+        let parsed = AudioMixerGains::from_ini_section(nan_doc.section("AUDIO").unwrap(), base);
+        assert!((parsed.engine - base.engine).abs() < 1e-6);
+        assert!((parsed.codriver - base.codriver).abs() < 1e-6);
     }
 }

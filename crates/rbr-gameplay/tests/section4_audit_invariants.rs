@@ -2000,13 +2000,33 @@ fn g1_8_tv_camera_same_zone_restart_snap_and_fixed_angle_plus_node_target_dls() 
                 let f1 = ctrl.evaluate(sample_d, Vec3::ZERO, Vec3::ZERO, 0.016);
                 let f2 = ctrl.evaluate(sample_d, Vec3::new(25.0, -25.0, 0.0), Vec3::ZERO, 0.016);
                 if f1.active_cam_id == z.cam_id && f2.active_cam_id == z.cam_id {
-                    let expected_target = phys_to_render(Vec3::from(tpos));
+                    // `A4-O4-3`: node-target cuts remain invariant to `car_pos_phys` (never track
+                    // the car), and match static `tpos` whenever the target node has no authored
+                    // `"Driveline"` `prop_kind 1..=4` animation channels.
                     assert!(
-                        (f1.target_render - expected_target).length() < 1e-3
-                            && (f2.target_render - expected_target).length() < 1e-3,
-                        "node-target cut cam {} must aim statically at resolved target node",
+                        (f1.target_render - f2.target_render).length() < 1e-3,
+                        "node-target cut cam {} must not track car_pos_phys",
                         z.cam_id
                     );
+                    let target_id = dls
+                        .camera_descriptors
+                        .iter()
+                        .find(|d| d.cam_id == z.cam_id)
+                        .map_or(0, |d| d.target_id);
+                    let target_animated = dls.driveline_set().is_some_and(|dl_set| {
+                        dl_set
+                            .property_channels
+                            .iter()
+                            .any(|c| c.target_id == target_id && matches!(c.prop_kind, 1..=4))
+                    });
+                    if !target_animated {
+                        let expected_target = phys_to_render(Vec3::from(tpos));
+                        assert!(
+                            (f1.target_render - expected_target).length() < 1e-3,
+                            "static node-target cut cam {} must aim at resolved target node",
+                            z.cam_id
+                        );
+                    }
                     node_target_checked += 1;
                 }
             }

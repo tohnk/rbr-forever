@@ -789,9 +789,13 @@ impl EngineSynth {
         //    `MixScale` applies `[1.0, 2.5]` Q8 load+RPM pre-gain and 4:1 peak compression above `±0.5`.
         let eqed = self.car_eq.process(raw, load);
         let compressed = mix_scale_compress(eqed, load, rpm_clamped);
+        // Retail `RBR!0x004b0e47` `[0x4b1534]` -> `0x004ac903..0x004ac928` (`[esi+0x1d8]`, `A3-O4-4`):
+        // camera loudness scale (`0.65` Interior, `0.125` Chase/TV, `0.05` Bumper/Bonnet) scales
+        // legacy `.eng` engine, `Turbo`, `EnviormentalReflections`, and detached-door bleed.
+        let cam_scale = crate::mixer::retail_engine_cam_scale(params);
         // Retail `RBR!0x004ced33..0x004ced49`: capture pre-cabin-LP engine PCM (`CDXEngine+0x20df8`)
         // for open/detached door reflection bleed (`RBR!0x004b13a1..0x004b1509`).
-        self.last_unfiltered_eng = compressed * amp_engine;
+        self.last_unfiltered_eng = compressed * amp_engine * cam_scale;
 
         // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
         //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
@@ -803,7 +807,7 @@ impl EngineSynth {
         //
         // Provenance: rbr_sse_non4gb:0x004cebc0, rbr_sse_non4gb:0x004ddf30
         let eng_out = if interior_view {
-            (self.cabin_lp.process(compressed) * 2.0).clamp(-1.5, 1.5) * amp_engine
+            (self.cabin_lp.process(compressed) * 2.0).clamp(-1.5, 1.5) * amp_engine * cam_scale
         } else if params.tv_cam_active || params.music_mode == MusicMode::Replay {
             let cone_rad = sanitize_f32(params.camera_cone_deg, 15.0)
                 .clamp(0.0, 180.0)
@@ -818,18 +822,18 @@ impl EngineSynth {
                 let lp450 = self.tv_dir_lp.process(compressed);
                 (compressed + lp450 * 2.0).clamp(-4.0, 4.0)
             };
-            filtered * exhaust_atten * amp_engine
+            filtered * exhaust_atten * amp_engine * cam_scale
         } else {
             let lp_low = self.low_shelf_lp.process(compressed);
             let shelf_gain = (rpm_clamped - 2500.0).max(0.0) * 0.0004 * 2.0;
             let shelved = (compressed + lp_low * shelf_gain).clamp(-6.0, 6.0);
-            shelved * exhaust_atten * amp_engine
+            shelved * exhaust_atten * amp_engine * cam_scale
         };
 
         // 3. Authentic `Audio/Cars/Effects/turbo.wav` loop (strictly gated by `boost_norm > 0`
         //    so naturally-aspirated cars emit zero turbo whistle!).
-        //    Retail `RBR!0x004b0f71..0x004b0f87` (`RA2-3`): scales by `amp.turbo` (`0.2`) and
-        //    multiplies by `0x730804` (`1/3`) outside the cabin (`1.0` inside).
+        //    Retail `RBR!0x004b0f65..0x004b0f87` (`RA2-3`, `A3-O4-4`): scales by `[esi+0x1d8]`
+        //    (`cam_scale`), `amp.turbo` (`0.2`), and `0x730804` (`1/3`) outside the cabin (`1.0` inside).
         let boost = sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0);
         let turbo_out = if boost > 1e-4
             && turbo_atten > 1e-4
@@ -840,6 +844,7 @@ impl EngineSynth {
             let gain = boost
                 * (0.12 + 0.14 * load)
                 * if interior_view { 1.0 } else { 1.0 / 3.0 }
+                * cam_scale
                 * turbo_atten
                 * amp_turbo;
             tloop.next_sample(pitch, sr) * gain
@@ -1024,10 +1029,11 @@ mod tests {
                 .next_eng_or_fallback(&p_dc, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
                 .0;
         }
-        // Expected: `0.59375 * 2.0 = 1.1875` (pre-fix without `[1.0, 2.5]` pre-gain: `0.35 * 2.0 = 0.70`).
+        // Expected: `0.59375 * 2.0 * 0.65 (interior cam_scale) = 0.771875`
+        // (pre-fix without `[1.0, 2.5]` pre-gain: `0.35 * 2.0 * 0.65 = 0.455`).
         assert!(
-            (y_dc - 1.1875).abs() < 0.05,
-            "M2: MixScale [1.0, 2.5] load+RPM pre-gain at 8000 RPM full load must drive 0.35 -> 0.59375 (*2 = 1.1875), got {y_dc:.4}"
+            (y_dc - 0.771_875).abs() < 0.04,
+            "M2: MixScale [1.0, 2.5] load+RPM pre-gain at 8000 RPM full load must drive 0.35 -> 0.59375 (*2 * 0.65 cam_scale = 0.7719), got {y_dc:.4}"
         );
     }
 }

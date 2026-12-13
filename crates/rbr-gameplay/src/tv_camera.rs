@@ -1,8 +1,12 @@
 //! Trackside broadcast TV camera controller driven by `.dls` authored camera zones
 //! (`RBR!0x00479020`, `0x00475d40`, `0x00489f70`) with automatic driveline fallback for BTB/RX stages.
 
+use std::collections::HashMap;
+
 use glam::Vec3;
-use rbr_formats::dls::{DlsFile, DlsTvCameraMode, DlsTvCameraZone};
+use rbr_formats::dls::{
+    DlsCameraNode, DlsCameraSpline, DlsFile, DlsPropertyChannel, DlsTvCameraMode, DlsTvCameraZone,
+};
 use rbr_physics::phys_to_render;
 
 use crate::driveline::DrivelineTrack;
@@ -148,10 +152,127 @@ struct KnockbackZoneState {
     shake_offset: Vec3,
 }
 
+/// Retained `.dls` `"Driveline"` animation channels, camera splines, and node lookup tables
+/// (`RBR!0x0047a570 -> 0x004783b0 -> 0x00478140` + `0x00474a30` cubic Hermite, `A4-O4-3`).
+#[derive(Debug, Clone)]
+struct DlsDrivelineAnim {
+    property_channels: Vec<DlsPropertyChannel>,
+    camera_splines: Vec<DlsCameraSpline>,
+    camera_nodes: HashMap<u32, DlsCameraNode>,
+    target_ids: HashMap<u32, u32>,
+}
+
+impl DlsDrivelineAnim {
+    fn from_dls(dls: &DlsFile) -> Option<Self> {
+        let dl = dls.driveline_set()?;
+        if dl.property_channels.is_empty() {
+            return None;
+        }
+        Some(Self {
+            property_channels: dl.property_channels.clone(),
+            camera_splines: dls.camera_splines.clone(),
+            camera_nodes: dls.camera_nodes.iter().copied().map(|n| (n.id, n)).collect(),
+            target_ids: dls
+                .camera_descriptors
+                .iter()
+                .map(|d| (d.cam_id, d.target_id))
+                .collect(),
+        })
+    }
+
+    fn eval_node_pos_phys(&self, node_id: u32, fallback_pos: [f32; 3], dist_m: f32) -> Option<Vec3> {
+        let node = self.camera_nodes.get(&node_id);
+        // 1. `prop_kind == 4`: spline arc-length distance (`RBR!0x00476c70`, `DlsCameraSpline::eval_at_distance`).
+        if let Some(n) = node
+            && (n.path_group != 0 || n.path_spline != 0)
+            && let Some(spline_ch) = self
+                .property_channels
+                .iter()
+                .find(|c| c.target_id == node_id && c.prop_kind == 4)
+            && let Some(arc_m) = spline_ch.sample(dist_m)
+            && let Some(spline) = self
+                .camera_splines
+                .iter()
+                .find(|s| s.group_id == n.path_group && s.spline_id == n.path_spline)
+            && let Some(pos) = spline.eval_at_distance(arc_m)
+        {
+            return Some(Vec3::from(pos));
+        }
+        // 2. `prop_kind 1..=3`: animated X / Y / Z coordinates (`RBR!0x00478140`).
+        let mut pos = node.map_or(fallback_pos, |n| n.pos_phys);
+        let mut any_xyz = false;
+        for ch in &self.property_channels {
+            if ch.target_id != node_id {
+                continue;
+            }
+            match ch.prop_kind {
+                1 => {
+                    if let Some(v) = ch.sample(dist_m) {
+                        pos[0] = v;
+                        any_xyz = true;
+                    }
+                }
+                2 => {
+                    if let Some(v) = ch.sample(dist_m) {
+                        pos[1] = v;
+                        any_xyz = true;
+                    }
+                }
+                3 => {
+                    if let Some(v) = ch.sample(dist_m) {
+                        pos[2] = v;
+                        any_xyz = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        any_xyz.then(|| Vec3::from(pos))
+    }
+
+    fn eval_fov_deg(&self, cam_id: u32, dist_m: f32) -> Option<f32> {
+        let ch = self
+            .property_channels
+            .iter()
+            .find(|c| c.target_id == cam_id && c.prop_kind == 12)?;
+        let v = ch.sample(dist_m)?;
+        (v.is_finite() && v > 0.0 && v < 180.0).then_some(v)
+    }
+
+    fn eval_euler_rad(&self, cam_id: u32, base_euler: [f32; 3], dist_m: f32) -> [f32; 3] {
+        let mut euler = base_euler;
+        for ch in &self.property_channels {
+            if ch.target_id != cam_id {
+                continue;
+            }
+            match ch.prop_kind {
+                5 => {
+                    if let Some(deg) = ch.sample(dist_m) {
+                        euler[0] = deg.to_radians();
+                    }
+                }
+                6 => {
+                    if let Some(deg) = ch.sample(dist_m) {
+                        euler[1] = deg.to_radians();
+                    }
+                }
+                7 => {
+                    if let Some(deg) = ch.sample(dist_m) {
+                        euler[2] = deg.to_radians();
+                    }
+                }
+                _ => {}
+            }
+        }
+        euler
+    }
+}
+
 /// Evaluates trackside TV replay cameras along the stage driveline.
 #[derive(Debug, Clone)]
 pub struct TracksideTvCameraController {
     zones: Vec<DlsTvCameraZone>,
+    dls_anim: Option<DlsDrivelineAnim>,
     authored_dls: bool,
     shake: HandheldShakeOscillator,
     knockback: Vec<KnockbackZoneState>,
@@ -166,7 +287,9 @@ impl TracksideTvCameraController {
         if let Some(dls) = dls {
             let zones = dls.tv_camera_zones();
             if !zones.is_empty() {
-                return Self::from_zones(zones, true);
+                let mut ctrl = Self::from_zones(zones, true);
+                ctrl.dls_anim = DlsDrivelineAnim::from_dls(dls);
+                return ctrl;
             }
         }
         let zones = synthesize_driveline_tv_cameras(driveline);
@@ -179,6 +302,7 @@ impl TracksideTvCameraController {
         let n = zones.len();
         Self {
             zones,
+            dls_anim: None,
             authored_dls,
             shake: HandheldShakeOscillator::new(),
             knockback: vec![KnockbackZoneState::default(); n],
@@ -256,11 +380,13 @@ impl TracksideTvCameraController {
             0.0
         };
 
-        // Select the authored zone containing `driveline_dist_m`; if outside intervals, pick nearest.
+        // Select the latest-entered authored zone containing `driveline_dist_m` (matching retail's
+        // sequential cut stream `RBR!0x004783b0` when an inner zone overlaps an outer zone); if
+        // outside intervals, pick nearest.
         let zone_idx = self
             .zones
             .iter()
-            .position(|z| driveline_dist_m >= z.enter_m && driveline_dist_m <= z.exit_m)
+            .rposition(|z| driveline_dist_m >= z.enter_m && driveline_dist_m <= z.exit_m)
             .unwrap_or_else(|| {
                 self.zones
                     .iter()
@@ -275,20 +401,37 @@ impl TracksideTvCameraController {
 
         let z = &self.zones[zone_idx];
 
-        // Crane/dolly/helicopter spline interpolation when the `.dls` node references a camera path
-        // spline; static authored `pos_phys` otherwise (`RBR!0x00474f00`).
-        let base_eye_phys =
-            if z.path_points_phys.len() >= 2 && z.exit_m.is_finite() && z.exit_m > z.enter_m {
-                let u = ((driveline_dist_m - z.enter_m) / (z.exit_m - z.enter_m)).clamp(0.0, 1.0);
-                sample_polyline(&z.path_points_phys, u)
-            } else {
-                Vec3::from(z.pos_phys)
-            };
+        // Evaluate authored `"Driveline"` `DlsPropertyChannel` curves (`RBR!0x0047a570 -> 0x004783b0
+        // -> 0x00478140` + `0x00474a30` cubic Hermite, `A4-O4-3`):
+        // - `prop_kind 4` (spline arc-length distance) & `prop_kind 1..=3` (camera XYZ)
+        // - `prop_kind 12` (FOV zoom) & `prop_kind 5..=7` (animated Euler angles)
+        // - `TracksideLookAtNode` target node `prop_kind 1..=4`
+        // Fall back to static/linear polyline only when no authored channel drives the camera node.
+        let base_eye_phys = self
+            .dls_anim
+            .as_ref()
+            .and_then(|anim| anim.eval_node_pos_phys(z.cam_id, z.pos_phys, driveline_dist_m))
+            .unwrap_or_else(|| {
+                if z.path_points_phys.len() >= 2 && z.exit_m.is_finite() && z.exit_m > z.enter_m {
+                    let u = ((driveline_dist_m - z.enter_m) / (z.exit_m - z.enter_m)).clamp(0.0, 1.0);
+                    sample_polyline(&z.path_points_phys, u)
+                } else {
+                    Vec3::from(z.pos_phys)
+                }
+            });
 
         let mut eye_phys = base_eye_phys;
         let mut up_phys = Vec3::Z;
         let mut knocked_down = false;
-        let fov_deg = z.fov_deg;
+        let fov_deg = self
+            .dls_anim
+            .as_ref()
+            .and_then(|anim| anim.eval_fov_deg(z.cam_id, driveline_dist_m))
+            .unwrap_or(z.fov_deg);
+        let eff_euler_rad = self
+            .dls_anim
+            .as_ref()
+            .map_or(z.euler_rad, |anim| anim.eval_euler_rad(z.cam_id, z.euler_rad, driveline_dist_m));
 
         let target_phys = match z.mode {
             DlsTvCameraMode::TracksideFollowCar | DlsTvCameraMode::Helicopter => {
@@ -323,11 +466,19 @@ impl TracksideTvCameraController {
             }
             DlsTvCameraMode::TracksideLookAtNode => {
                 // `RBR!0x0048a11d` -> `0x00486970` + `0x00474f20` (non-null target node takes
-                // look-at branch at `0x00474f32`).
-                z.target_pos_phys.map_or_else(
-                    || eye_phys + fixed_basis_from_euler(z.euler_rad).0 * 40.0,
-                    Vec3::from,
-                )
+                // look-at branch at `0x00474f32`; evaluate animated target node `prop_kind 1..=4`
+                // from `"Driveline"` when present per `A4-O4-3`).
+                let anim_target = self.dls_anim.as_ref().and_then(|anim| {
+                    let tid = *anim.target_ids.get(&z.cam_id)?;
+                    if tid == 0 || tid == u32::MAX {
+                        return None;
+                    }
+                    let base = z.target_pos_phys.unwrap_or([0.0; 3]);
+                    anim.eval_node_pos_phys(tid, base, driveline_dist_m)
+                });
+                anim_target.or_else(|| z.target_pos_phys.map(Vec3::from)).unwrap_or_else(|| {
+                    eye_phys + fixed_basis_from_euler(eff_euler_rad).0 * 40.0
+                })
             }
             DlsTvCameraMode::TracksideFixed => {
                 // `RBR!0x0048a11d` -> `0x00486970` (knockable cameraman check) + `0x00474f20`.
@@ -342,7 +493,7 @@ impl TracksideTvCameraController {
                             if dot < -0.7 {
                                 // Trigger `RBR!0x00475150`: `flags |= 2`, `timer = 2.0`,
                                 // `var_hz = timer^3`, capture tumble basis scaled by `dist / speed`.
-                                let (fwd, up) = fixed_basis_from_euler(z.euler_rad);
+                                let (fwd, up) = fixed_basis_from_euler(eff_euler_rad);
                                 let scale = dist / speed;
                                 kb.knocked_down = true;
                                 kb.timer = 2.0;
@@ -372,7 +523,7 @@ impl TracksideTvCameraController {
                     up_phys = self.last_up_phys;
                     eye_phys + kb.look_vec.normalize_or(Vec3::Y)
                 } else {
-                    let (fwd_phys, basis_up) = fixed_basis_from_euler(z.euler_rad);
+                    let (fwd_phys, basis_up) = fixed_basis_from_euler(eff_euler_rad);
                     up_phys = basis_up;
                     eye_phys + fwd_phys * 40.0
                 }
@@ -380,7 +531,9 @@ impl TracksideTvCameraController {
         };
 
         self.last_up_phys = up_phys;
-        let up_render = phys_dir_to_render(up_phys).normalize_or(Vec3::Y);
+        // `A4-O4-1`: `phys_to_render` `(x, z, y)` is the exact linear basis shared with
+        // `eye_render`/`target_render`, preserving orthogonality and preventing 180-deg flips.
+        let up_render = phys_to_render(up_phys).normalize_or(Vec3::Y);
 
         TvCameraFrame {
             eye_render: phys_to_render(eye_phys),
@@ -399,13 +552,6 @@ impl TracksideTvCameraController {
             knocked_down,
         }
     }
-}
-
-/// Converts a direction vector from RBR Physics RH Z-up `(x, y, z)` to `rbr-render` LH Y-up
-/// `(-x, z, -y)` (same linear basis as `phys_to_render`).
-#[inline]
-fn phys_dir_to_render(v: Vec3) -> Vec3 {
-    Vec3::new(-v.x, v.z, -v.y)
 }
 
 /// Converts a `.dls` `DlsCameraNode::euler_rad` orientation to `(forward, up)` unit vectors in
@@ -632,5 +778,78 @@ mod tests {
         let bf = backseat_tv.evaluate(50.0, Vec3::new(0.0, -50.0, 0.0), Vec3::ZERO, 0.016);
         assert_eq!(bf.mode, DlsTvCameraMode::CutToBackseatMode6);
         assert!(bf.is_car_cut(), "CutToBackseatMode6 must report is_car_cut() == true");
+
+        // A4-O4-1: TracksideFixed with |ex| > 45 deg (`track-69` cam 2263: [85.9, 0, 90] deg) must
+        // map `up_render = phys_to_render(up_phys)` orthogonally without a 180-deg flip.
+        let mut pitched_tv = TracksideTvCameraController::from_zones(
+            vec![DlsTvCameraZone {
+                cam_id: 2263,
+                enter_m: 0.0,
+                exit_m: 100.0,
+                pos_phys: [10.0, 20.0, 5.0],
+                euler_rad: [85.9_f32.to_radians(), 0.0, 90.0_f32.to_radians()],
+                fov_deg: 50.0,
+                zoom_or_lead: 0.0,
+                near_clip: 0.5,
+                mode: DlsTvCameraMode::TracksideFixed,
+                track_player_car: false,
+                is_helicopter: false,
+                is_knockable: false,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            }],
+            true,
+        );
+        let pf = pitched_tv.evaluate(10.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+        let fwd_r = (pf.target_render - pf.eye_render).normalize();
+        assert!(
+            fwd_r.dot(pf.up_render).abs() < 1e-4,
+            "A4-O4-1: fwd_render and up_render must be orthogonal (dot={})",
+            fwd_r.dot(pf.up_render)
+        );
+
+        // A4-O4-3: Real shipped `track-10_O.dls` evaluates authored `"Driveline"` `prop_kind == 12`
+        // FOV zoom (`cam_id = 32024`: ~10.39 deg -> 40.0 deg across 6157.88..6269.68 m).
+        let dls_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps/track-10_O.dls");
+        if dls_path.is_file() {
+            let dls = DlsFile::parse(&std::fs::read(&dls_path).unwrap()).unwrap();
+            let dl = DrivelineTrack::from_samples(vec![
+                crate::driveline::DrivelineSample {
+                    distance_m: 0.0,
+                    position: Vec3::ZERO,
+                    tangent: Vec3::NEG_Y,
+                },
+                crate::driveline::DrivelineSample {
+                    distance_m: 8000.0,
+                    position: Vec3::new(0.0, -8000.0, 0.0),
+                    tangent: Vec3::NEG_Y,
+                },
+            ]);
+            let mut ctrl = TracksideTvCameraController::from_dls_or_driveline(Some(&dls), &dl);
+            // Find any authored zone in `track-10_O.dls` that has a non-constant `prop_kind == 12` FOV channel.
+            let zones = dls.tv_camera_zones();
+            let fov_zone = zones
+                .iter()
+                .find(|z| {
+                    ctrl.dls_anim.as_ref().is_some_and(|a| {
+                        let lo = a.eval_fov_deg(z.cam_id, z.enter_m + 1.0);
+                        let hi = a.eval_fov_deg(z.cam_id, (z.exit_m - 1.0).max(z.enter_m + 2.0));
+                        matches!((lo, hi), (Some(a), Some(b)) if (a - b).abs() > 5.0)
+                    })
+                })
+                .expect("track-10_O.dls must contain a prop_kind=12 FOV zoom zone");
+            let d_start = fov_zone.enter_m + 1.0;
+            let d_end = (fov_zone.exit_m - 1.0).max(d_start + 1.0);
+            let f_start = ctrl.evaluate(d_start, Vec3::ZERO, Vec3::ZERO, 0.016);
+            let f_end = ctrl.evaluate(d_end, Vec3::ZERO, Vec3::ZERO, 0.016);
+            assert!(
+                (f_start.fov_deg - f_end.fov_deg).abs() > 5.0,
+                "A4-O4-3: authored prop_kind=12 FOV zoom must animate across zone {} (start={}, end={})",
+                fov_zone.cam_id,
+                f_start.fov_deg,
+                f_end.fov_deg
+            );
+        }
     }
 }

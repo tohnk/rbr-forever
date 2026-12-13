@@ -534,13 +534,13 @@ impl NgpTelemetryPacket {
         });
 
         let cog = san_vec3(vehicle.cog_pos_phys);
-        // Exact `NGP.dll!0x1002af99..0x1002b008`, `0x100ccfec` (`A4-O3-4`): `totalSteps` counts
-        // 720 Hz NGP physics sub-steps (our physics loop runs at 300 Hz, so scale `300 -> 720`
-        // via `(steps * 720 + 150) / 300`).
+        // Exact `NGP.dll!0x1002af99..0x1002b008`, `0x100ccfec` (`A4-O3-4`, `A4-O4-2`): `totalSteps`
+        // counts strictly 720 Hz NGP physics sub-steps (`0` when `vehicle.physics_steps == 0`,
+        // never outer 60 Hz `StageSession.total_steps`).
         let total_steps = if vehicle.physics_steps > 0 {
             ((u64::from(vehicle.physics_steps) * 720 + 150) / 300).min(u64::from(u32::MAX)) as u32
         } else {
-            session.total_steps
+            0
         };
         Self {
             total_steps,

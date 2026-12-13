@@ -408,6 +408,27 @@ pub struct AudioVehicleParams {
     /// True when all 4 wheels are grounded on off-road foliage/grass/rough surfaces (`RBR!0x004ace10`,
     /// `0x004d5fa0`): enables the periodic `Audio/Impact/Offroad/01..07.wav` brush-scrape scheduler.
     pub all_wheels_offroad: bool,
+    /// Battery health scalar `[0.0, 1.0]` (`RBR!0x00506c90..0x00506d59` -> `NgpFmodDaemon.exe!0x14000b1eb`
+    /// `A3-O4-3`): latched into FMOD `"battery"` only while engine is stopped & cranking.
+    pub battery_health: f32,
+    /// Explicit retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `A3-O4-4`:
+    /// `0.65` Interior `3..=6`, `0.125` Chase/TV `0/7/8`, `0.05` Bumper/Bonnet `1/2`;
+    /// `<= 0.0` auto-derives `0.65` for `interior_view` and `0.125` for exterior).
+    pub engine_cam_scale: f32,
+}
+
+/// Resolves retail legacy `.eng` camera scale (`RBR!0x004b0e47` `[0x4b1534]`):
+/// `0.65` (`[0x731d14]`) Interior, `0.05` (`[0x72dd78]`) Bumper/Bonnet, `0.125` (`[0x72ccc0]`) Chase/TV.
+#[inline]
+#[must_use]
+pub fn retail_engine_cam_scale(p: &AudioVehicleParams) -> f32 {
+    if p.interior_view {
+        0.65
+    } else if p.engine_cam_scale.is_finite() && p.engine_cam_scale > 0.0 {
+        p.engine_cam_scale
+    } else {
+        0.125
+    }
 }
 
 impl Default for AudioVehicleParams {
@@ -468,6 +489,8 @@ impl Default for AudioVehicleParams {
             door_detached_l: false,
             door_detached_r: false,
             all_wheels_offroad: false,
+            battery_health: 1.0,
+            engine_cam_scale: 0.0,
         }
     }
 }
@@ -1128,22 +1151,22 @@ impl AudioMixerGains {
     #[must_use]
     pub fn from_ini_section(sec: &rbr_formats::ini::IniSection, base: Self) -> Self {
         let mut out = base;
-        if let Some(v) = sec.get_f32("engine_vol") {
+        if let Some(v) = sec.get_f32("engine_vol").filter(|v| v.is_finite()) {
             out.engine = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = sec.get_f32("codriver_vol") {
+        if let Some(v) = sec.get_f32("codriver_vol").filter(|v| v.is_finite()) {
             out.codriver = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = sec.get_f32("effects_vol") {
+        if let Some(v) = sec.get_f32("effects_vol").filter(|v| v.is_finite()) {
             out.effects = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = sec.get_f32("music_vol") {
+        if let Some(v) = sec.get_f32("music_vol").filter(|v| v.is_finite()) {
             out.music = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = sec.get_f32("tyres_vol") {
+        if let Some(v) = sec.get_f32("tyres_vol").filter(|v| v.is_finite()) {
             out.tyres = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = sec.get_f32("replay_music_vol") {
+        if let Some(v) = sec.get_f32("replay_music_vol").filter(|v| v.is_finite()) {
             out.replay_music = v.clamp(0.0, 1.0);
         }
         if let Some(v) = sec.get_bool("force_in_car_sound") {
@@ -1265,7 +1288,7 @@ impl CarAudioExtras {
             wheel_broken_omega: self
                 .wheel_broken_omega
                 .map(|w| sanitize_f32(w, 0.0).abs().clamp(0.0, 500.0)),
-            dogring_rattle_freq_hz: sanitize_f32(self.dogring_rattle_freq_hz, 0.0).clamp(0.0, 80.0),
+            dogring_rattle_freq_hz: sanitize_f32(self.dogring_rattle_freq_hz, 0.0).clamp(0.0, 1000.0),
             dogring_rattle_vol: sanitize_f32(self.dogring_rattle_vol, 0.0).clamp(0.0, 1.0),
         }
     }
@@ -2158,10 +2181,11 @@ impl MixerState {
         // Sanitize all telemetry inputs up front so non-finite inputs can never enter recursive state.
         let mut p = sanitize_params(self.params);
         let gains = self.mixer_gains.sanitized();
-        // Exact retail `OSND_INCAR` (`RBR!0x004b0de9`): forces interior acoustics in live driving,
-        // ignored during Replay (`game_mode == 8`).
+        // Exact retail `OSND_INCAR` (`RBR!0x004b0de9`, `0x004b0e35`): forces interior acoustics
+        // (`edi = 3`, `cam_scale = 0.65`) in live driving, ignored during Replay (`game_mode == 8`).
         if gains.force_in_car_sound && p.music_mode != MusicMode::Replay {
             p.interior_view = true;
+            p.engine_cam_scale = 0.65;
         }
         let g_engine = rbr_slider_to_linear_gain(gains.engine);
         let g_codriver = rbr_slider_to_linear_gain(gains.codriver);
@@ -2305,9 +2329,10 @@ impl MixerState {
         self.exhaust_seq_prev_rpm = cur_clamped_rpm;
         let inv_sr = 1.0 / sr;
         let step_44k = 44_100.0 / sr;
-        // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`): reflection gain ramps `128..256` (`0.5..1.0`)
-        // over `0..4500 RPM` for ALL non-Replay driving (both interior & exterior; bypassed only in Replay).
-        let refl_rpm_ramp = if p.music_mode == MusicMode::Replay || p.tv_cam_active {
+        // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`, `A3-O4-4`): reflection gain ramps `128..256`
+        // (`0.5..1.0`) over `0..4500 RPM` for ALL non-Replay driving (`[edx+0x728] != 8`; bypassed
+        // strictly in Replay mode, NOT on live non-Replay TV cameras).
+        let refl_rpm_ramp = if p.music_mode == MusicMode::Replay {
             1.0
         } else {
             0.5 + 0.5 * (p.engine_rpm / 4500.0).clamp(0.0, 1.0)
@@ -2537,10 +2562,12 @@ impl MixerState {
                     trans_amp,
                 );
                 let (pl, pr) = pan_gains(self.smooth_source_pan);
-                // Blend native stereo image with constant-power listener lateral pan (unity at center).
-                let center_norm = std::f32::consts::SQRT_2 * 0.62;
-                let l_out = (el * 0.72 + 0.5 * (el + er) * 0.28) * pl * center_norm;
-                let r_out = (er * 0.72 + 0.5 * (el + er) * 0.28) * pr * center_norm;
+                // `A3-O4-2` & `A3-O4-4`: preserve unity stereo image (unity at center `pl = pr = 1/sqrt(2)`)
+                // with zero duplicate `0.62` attenuation or `28%` mid collapse; legacy `.eng` applies
+                // exact retail `cam_scale` (`0.65`/`0.125`/`0.05`) inside `EngineSynth`.
+                let center_norm = std::f32::consts::SQRT_2;
+                let l_out = el * pl * center_norm;
+                let r_out = er * pr * center_norm;
                 let tl_out = turbo_m * pl * center_norm;
                 let tr_out = turbo_m * pr * center_norm;
                 (l_out, r_out, tl_out, tr_out)
@@ -2731,8 +2758,8 @@ impl MixerState {
                     }
                 }
                 if !self.dogring_rattle_clips.is_empty() {
-                    if p.interior_view && extras.dogring_rattle_freq_hz > 0.1 && extras.dogring_rattle_vol > 1e-4 {
-                        let period = (1.0 / extras.dogring_rattle_freq_hz).clamp(0.015, 2.0);
+                    if p.interior_view && extras.dogring_rattle_freq_hz > 1e-4 && extras.dogring_rattle_vol > 1e-4 {
+                        let period = (1.0 / extras.dogring_rattle_freq_hz).clamp(0.005, 5.0);
                         self.dogring_rattle_accum += inv_sr;
                         if self.dogring_rattle_accum >= period {
                             self.dogring_rattle_accum -= period;
@@ -2898,13 +2925,11 @@ impl MixerState {
                         self.offroad_brush_rng = x;
                         let idx = (x as usize) % self.offroad_brush_clips.len();
                         let u0 = ((x >> 8) & 0xFF) as f32 / 255.0;
-                        let u1 = ((x >> 16) & 0xFF) as f32 / 255.0;
                         let pan = (u0 * 2.0 - 1.0) * 0.78;
-                        let pitch = 0.92 + u1 * 0.18;
-                        let gain = (0.28 + 0.20 * ((offroad_speed_kmh - 5.0) / 60.0).clamp(0.0, 1.0))
-                            * if p.interior_view { 0.80 } else { 0.95 }
-                            * amp.offtrack
-                            * brush_atten;
+                        // Retail `RBR!0x004ace10..0x004ad087` -> `0x004d4940` (`A3-O4-6`): unity pitch
+                        // (`0` `SetFrequency` calls) and `1.0 * AMP::Offtrack * SFX_VOL * atten` gain.
+                        let pitch: f32 = 1.0;
+                        let gain = amp.offtrack * brush_atten;
                         let slot = self
                             .offroad_brush_voices
                             .iter()
@@ -2931,12 +2956,13 @@ impl MixerState {
                 }
             }
 
-            // 2c-ii. Exterior TV-camera forest birds (`Audio/Ambient/europe.ini`, `RBR!0x004ab1b0`):
-            //        active ONLY when `!vehicle_paused && !interior_view && tv_cam_active && dist > 50 m`,
-            //        deterministic 2..5 s cadence, round-robin 7 clips, zero-Arc scalar slots!
+            // 2c-ii. Exterior Replay forest birds (`Audio/Ambient/europe.ini`, `RBR!0x004aaf50..0x004ab301`,
+            //        `A3-O4-7`): gated strictly on Replay (`[eax+0x728] == 8`) & `dist > 50 m`,
+            //        deterministic 2..5 s cadence, round-robin clips, unity pitch (`0` `SetFrequency`),
+            //        and `atten * amp.bird` volume!
             if !p.vehicle_paused
                 && !p.interior_view
-                && p.tv_cam_active
+                && p.music_mode == MusicMode::Replay
                 && p.camera_distance_m > 50.0
                 && !self.bird_clips.is_empty()
                 && amp.bird > 1e-4
@@ -2951,10 +2977,9 @@ impl MixerState {
                     let clip_idx = self.bird_next_idx % self.bird_clips.len();
                     self.bird_next_idx = self.bird_next_idx.wrapping_add(1);
                     let u0 = ((x >> 8) & 0xFF) as f32 / 255.0;
-                    let u1 = ((x >> 16) & 0xFF) as f32 / 255.0;
                     let pan = (u0 * 2.0 - 1.0) * 0.85;
                     let atten = (p.camera_distance_m * 0.01).clamp(0.0, 1.0);
-                    let gain = (0.55 + 0.25 * u1) * atten * amp.bird;
+                    let gain = atten * amp.bird;
                     let slot = self
                         .bird_voices
                         .iter()
@@ -2964,7 +2989,7 @@ impl MixerState {
                         clip_idx,
                         phase: 0.0,
                         gain: gain.clamp(0.0, 2.0),
-                        pitch: 0.96 + u1 * 0.08,
+                        pitch: 1.0,
                         pan,
                     });
                     // Retail `RBR!0x004ab1b0`: `2.0 + (rand() % 4)` seconds (`2..=5 s`).
@@ -3456,6 +3481,8 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     )
     .clamp(0.10, 2.0);
     p.engine_min_rpm = sanitize_f32(p.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
+    p.battery_health = sanitize_f32(p.battery_health, 1.0).clamp(0.0, 1.0);
+    p.engine_cam_scale = sanitize_f32(p.engine_cam_scale, 0.0).clamp(0.0, 2.0);
     const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
     for (wi, &def_pan) in DEFAULT_WHEEL_PAN.iter().enumerate() {
         p.wheel_speeds_kmh[wi] = sanitize_f32(p.wheel_speeds_kmh[wi], 0.0).clamp(0.0, 350.0);
