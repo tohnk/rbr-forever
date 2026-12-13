@@ -9258,7 +9258,7 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         quick_rally_dmg,
         season_diff,
     ));
-    // Forward exact fixed Richard Burns Challenge stage weather (`rbr_sse_non4gb:0x005a7850`, `0x007d2898`, `T4A-V-2`).
+    // Forward exact fixed Richard Burns Challenge stage weather (`rbr_sse_non4gb:0x005a7850`, `0x007d2898`, `T4A-V-2`, `R1-A6-5`).
     if let ActiveRunMode::RichardBurnsChallenge { stage_id } = menu.active_run_mode
         && let Some(rbc_wx) = menu::rbc_stage_weather_spec(stage_id)
     {
@@ -9266,14 +9266,18 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         rig.weather_daemon.cloud = rbc_wx.cloud as u8;
         rig.weather_daemon.weather = rbc_wx.weather as u8;
         rig.weather_daemon.surface_cond = (rbc_wx.wetness.min(2)) as u8;
+        rig.weather_daemon.surface_age = (rbc_wx.surface_age.min(2)) as u8;
         rig.weather_daemon.temperature_c = rbc_wx.temperature_c;
         rig.weather_daemon
             .set_precip_ramp(rbc_wx.rain_intensity_pct, rbc_wx.rain_intensity_pct, 300.0);
         rig.initial_weather_daemon = rig.weather_daemon.clone();
     }
-    // Apply explicit Service Park tyre compound selection (`FE[86..88]`, `T4A-V-3`) on Season stages.
+    // Apply explicit Service Park tyre compound selection (`FE[86..88]`, `T4A-V-3`, `R1-A6-7`)
+    // strictly when it belongs to the active Season rally.
     if menu.active_run_mode == ActiveRunMode::RallyCampaign
-        && let Some(tyre_idx) = menu.retail_fe.selected_tyre_compound
+        && let Some(tyre_idx) = menu.retail_fe.active_tyre_compound_for_rally(
+            menu.active_campaign.as_ref().map(|c| c.rally_index),
+        )
     {
         let cur_setup = rig.sim.config.extract_setup();
         rig.sim
@@ -11505,14 +11509,17 @@ impl ViewerApp {
             }
             PauseAction::ChangeReplayCamera => {
                 self.cycle_replay_camera();
+                // `R1-A6-3`: Re-evaluate frozen replay camera immediately so `CH_CAM` updates live while paused!
+                self.evaluate_active_camera_snapshot();
             }
             PauseAction::RestartReplay => {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
                 self.pause_options_hovered = None;
+                // `R1-A6-4`: Full replay reset (TV cam, gauger, audio, skids, characters) via `seek_replay_to(0.0)`.
+                self.seek_replay_to(0.0);
                 if let Some(rrig) = self.replay_rig.as_mut() {
-                    rrig.player.time_s = 0.0;
                     rrig.player.paused = false;
                 }
                 self.keys_down.clear();
@@ -11531,43 +11538,46 @@ impl ViewerApp {
                 if self.menu.retail_fe.enabled {
                     // Retail `0x00570f50` (`EXIT2MM` / `GM[25/26]` exit): tear down active stage
                     // or replay rig cleanly so returning to Main Menu does not leave a stale car
-                    // resumable via `Tab`/`Esc` (`T4A-F-1`, `T4A-V-1`).
+                    // resumable via `Tab`/`Esc` (`T4A-F-1`, `T4A-V-1`, `T4A-R1-F1-FINISHED-AND-RETIRE-PAUSE`).
                     self.rig = None;
                     self.replay_rig = None;
                     self.school_tracker = None;
                     self.stage_results_dismissed = true;
+                    self.impact_fade_alpha = 0.0;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_impact_fade_alpha(0.0);
+                    }
+                    self.gauger_trip.reset();
                     self.restore_menu_audio_if_idle();
-                    match self.menu.active_run_mode {
-                        ActiveRunMode::RallySchool { lesson_idx } => {
-                            self.menu
-                                .retail_fe
-                                .set_root(crate::retail_frontend::RetailPageId::MainMenu);
-                            self.menu
-                                .retail_fe
-                                .push_page(crate::retail_frontend::RetailPageId::RallySchoolHub);
-                            let target = crate::retail_frontend::RetailPageId::RallySchoolLessons {
-                                advanced: lesson_idx >= 6,
-                            };
-                            self.menu.retail_fe.push_page(target);
-                            crate::retail_frontend::sync_page_cursor(&mut self.menu, target);
-                        }
-                        ActiveRunMode::Hotseat if self.menu.active_hotseat.is_some() => {
-                            self.menu
-                                .retail_fe
-                                .set_root(crate::retail_frontend::RetailPageId::MainMenu);
-                            let target = crate::retail_frontend::RetailPageId::MultiplayerHub;
-                            self.menu.retail_fe.push_page(target);
-                            crate::retail_frontend::sync_page_cursor(&mut self.menu, target);
-                        }
-                        _ => {
-                            self.menu
-                                .retail_fe
-                                .set_root(crate::retail_frontend::RetailPageId::MainMenu);
-                            crate::retail_frontend::sync_page_cursor(
-                                &mut self.menu,
-                                crate::retail_frontend::RetailPageId::MainMenu,
-                            );
-                        }
+                    if self.menu.active_hotseat.is_some() {
+                        // `T4A-R1-F1-HOTSEAT-REPLAY-EXIT`: Match `active_pause_actions` (`GM[26]` `CONTRALLY`)
+                        // even when replay launch overwrote `active_run_mode` to `SingleStage`.
+                        self.menu
+                            .retail_fe
+                            .set_root(crate::retail_frontend::RetailPageId::MainMenu);
+                        let target = crate::retail_frontend::RetailPageId::MultiplayerHub;
+                        self.menu.retail_fe.push_page(target);
+                        crate::retail_frontend::sync_page_cursor(&mut self.menu, target);
+                    } else if let ActiveRunMode::RallySchool { lesson_idx } = self.menu.active_run_mode {
+                        self.menu
+                            .retail_fe
+                            .set_root(crate::retail_frontend::RetailPageId::MainMenu);
+                        self.menu
+                            .retail_fe
+                            .push_page(crate::retail_frontend::RetailPageId::RallySchoolHub);
+                        let target = crate::retail_frontend::RetailPageId::RallySchoolLessons {
+                            advanced: lesson_idx >= 6,
+                        };
+                        self.menu.retail_fe.push_page(target);
+                        crate::retail_frontend::sync_page_cursor(&mut self.menu, target);
+                    } else {
+                        self.menu
+                            .retail_fe
+                            .set_root(crate::retail_frontend::RetailPageId::MainMenu);
+                        crate::retail_frontend::sync_page_cursor(
+                            &mut self.menu,
+                            crate::retail_frontend::RetailPageId::MainMenu,
+                        );
                     }
                 }
                 self.menu.open = true;
@@ -11576,15 +11586,8 @@ impl ViewerApp {
             PauseAction::RetireFromStage => {
                 // Retail `GM[2]` Rally Season / Hotseat retirement (`0x00570f50`, `T4A-F-1`, `T4A-F-2`):
                 // only record DNF/wear and tear down `self.rig` when `retire_now` actually transitioned
-                // from `StagePhase::Running` (preventing both spurious DNF and free stage escape during
-                // `Countdown`, or losing a finished stage during `StopControl`).
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
-                self.close_pacenote_editor();
-                self.input_mgr.stop_ffb();
-                self.reset_mouse_drag();
+                // from `StagePhase::Running` (preventing spurious DNF, free Countdown escape, and
+                // StopControl finish-loss; when `!Running`, stay paused instead of silently resuming!).
                 let retired = self.rig.as_mut().is_some_and(|rig| {
                     if rig
                         .session
@@ -11606,15 +11609,28 @@ impl ViewerApp {
                     }
                 });
                 if retired {
+                    self.pause_menu_open = false;
+                    self.pause_menu_hovered = None;
+                    self.pause_options_page = None;
+                    self.pause_options_hovered = None;
+                    self.close_pacenote_editor();
+                    self.input_mgr.stop_ffb();
+                    self.reset_mouse_drag();
                     self.flush_active_telemetry_recorder("Retired (Player)");
                     self.rig = None;
                     self.school_tracker = None;
                     self.stage_results_dismissed = true;
+                    self.impact_fade_alpha = 0.0;
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_impact_fade_alpha(0.0);
+                    }
+                    self.gauger_trip.reset();
                     self.restore_menu_audio_if_idle();
                     self.menu.sync_retail_page_on_return_from_stage();
                     self.menu.open = true;
                 } else {
-                    self.last_frame = Instant::now();
+                    // Stay in Pause Menu with Back SFX when `RETIRE` is invoked during Countdown/StopControl.
+                    self.play_ui_sfx(UiSfxKind::Back);
                 }
                 self.keys_down.clear();
             }
@@ -12506,10 +12522,47 @@ impl ViewerApp {
                 rrig.smooth_cam_eye = eye;
                 rrig.smooth_cam_target = target;
                 self.camera = cam;
-            } else if rrig.cam_mode != DriveCameraMode::FreeFly
-                && rrig.cam_mode != DriveCameraMode::TracksideTv
-            {
-                self.camera = compute_chase_camera_from_pose(
+            } else if rrig.cam_mode == DriveCameraMode::TracksideTv {
+                // `R1-A6-3`: Evaluate TV camera live during Replay Pause `CH_CAM` too!
+                let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
+                let proj = rrig
+                    .tv_driveline_proj
+                    .unwrap_or_else(|| rrig.driveline.project(car_pos_phys, None));
+                rrig.tv_driveline_proj = Some(proj);
+                let tv = rrig.tv_cam.evaluate(proj.distance_m, car_pos_phys, Vec3::ZERO, 0.0);
+                rrig.last_tv_frame = Some(tv);
+                if let Some(override_mode) = dls_tv_cut_override_mode(tv.mode) {
+                    let mut cam = compute_chase_camera_from_pose(
+                        pose.body_render_mat,
+                        pose.render_cog_pos,
+                        pose.render_forward,
+                        eff_ini.as_ref(),
+                        ground_offset_y,
+                        aspect,
+                        override_mode,
+                        &mut rrig.smooth_cam_eye,
+                        &mut rrig.smooth_cam_target,
+                        0.0,
+                    );
+                    if override_mode == DriveCameraMode::Bumper
+                        && let Some(stage) = rrig.stage_collision.as_ref()
+                    {
+                        cam = apply_bumper_ground_clip_lift(cam, stage);
+                    }
+                    self.camera = cam;
+                } else {
+                    rrig.smooth_cam_eye = tv.eye_render;
+                    rrig.smooth_cam_target = tv.target_render;
+                    self.camera = Camera::look_at_with_up(
+                        tv.eye_render,
+                        tv.target_render,
+                        tv.up_render,
+                        tv.fov_deg,
+                    )
+                    .with_near_plane(tv.near_clip);
+                }
+            } else if rrig.cam_mode != DriveCameraMode::FreeFly {
+                let mut cam = compute_chase_camera_from_pose(
                     pose.body_render_mat,
                     pose.render_cog_pos,
                     pose.render_forward,
@@ -12521,6 +12574,12 @@ impl ViewerApp {
                     &mut rrig.smooth_cam_target,
                     0.0,
                 );
+                if rrig.cam_mode == DriveCameraMode::Bumper
+                    && let Some(stage) = rrig.stage_collision.as_ref()
+                {
+                    cam = apply_bumper_ground_clip_lift(cam, stage);
+                }
+                self.camera = cam;
             }
         }
     }
@@ -13996,7 +14055,20 @@ impl ViewerApp {
                     countdown,
                     ghost_replay,
                 );
-                next_cli.wear = self.menu.current_wear();
+                next_cli.wear = if let ActiveRunMode::RichardBurnsChallenge { stage_id } =
+                    *self.menu.pending_or_active_run_mode()
+                    && let Some(rbc_wx) = menu::rbc_stage_weather_spec(stage_id)
+                {
+                    // Retail `0x005a7907..0x005a7911` (`CWeather::SetSurfaceAge`, `R1-A6-5`):
+                    // track `22` = `2` (Worn), others = `0` (New), never leftover Quick Rally wear.
+                    match rbc_wx.surface_age {
+                        0 => StageWear::New,
+                        2 => StageWear::Worn,
+                        _ => StageWear::Normal,
+                    }
+                } else {
+                    self.menu.current_wear()
+                };
                 let voice_pack = self.menu.active_voice_pack_id();
                 let pn_style = self.menu.active_pacenote_style();
                 let pn_lead = self.menu.pacenote_lead_s;
@@ -15100,8 +15172,8 @@ impl ViewerApp {
                     self.pause_menu_hovered = None;
                     self.pause_options_page = None;
                     self.pause_options_hovered = None;
+                    self.seek_replay_to(0.0);
                     if let Some(rrig) = self.replay_rig.as_mut() {
-                        rrig.player.time_s = 0.0;
                         rrig.player.paused = false;
                     }
                     return;
@@ -15373,6 +15445,20 @@ impl ViewerApp {
             if joy.pause {
                 if self.attract_daemon.active {
                     self.abort_attract_demo_to_menu();
+                    return;
+                }
+                if self.menu.retail_fe.enabled {
+                    // `R1-A6-1`: Gamepad/wheel pause button opens retail `GM[25/26]` Replay Pause overlay!
+                    self.play_ui_sfx(UiSfxKind::Back);
+                    self.reset_mouse_drag();
+                    self.reset_replay_scrub_drag();
+                    self.pause_menu_open = true;
+                    self.pause_menu_force_overlay = false;
+                    self.pause_menu_selected = 0;
+                    self.pause_menu_hovered = None;
+                    self.pause_options_page = None;
+                    self.pause_options_hovered = None;
+                    self.keys_down.clear();
                     return;
                 }
                 if let Some(rrig) = self.replay_rig.as_mut() {
@@ -16021,11 +16107,18 @@ impl ViewerApp {
         pad_actions: crate::input::PadActions,
         pad_used: bool,
     ) {
-        if pad_actions.pause && self.rig.is_some() {
+        if pad_actions.pause
+            && self
+                .rig
+                .as_ref()
+                .is_some_and(|r| !matches!(r.session.phase, StagePhase::Finished(_)))
+        {
             self.pause_menu_open = true;
             self.pause_menu_force_overlay = false;
             self.pause_menu_selected = 0;
             self.pause_menu_hovered = None;
+            self.pause_options_page = None;
+            self.pause_options_hovered = None;
             self.keys_down.clear();
             self.input_mgr.stop_ffb();
             self.input_mgr.reset_steering_state();
@@ -16034,7 +16127,12 @@ impl ViewerApp {
         if pad_actions.call_for_help {
             self.trigger_call_for_help();
         }
-        let restarted_this_frame = pad_actions.restart;
+        // `R1-A6-2`: Enforce retail `GM[2]` Season/Hotseat restart ban on unpaused gamepad restart too!
+        let can_restart = self
+            .active_pause_actions()
+            .iter()
+            .any(|(a, _)| *a == PauseAction::RestartStage);
+        let restarted_this_frame = pad_actions.restart && can_restart;
         if restarted_this_frame {
             self.trigger_full_restart();
             inputs = CarInputs {
@@ -16328,7 +16426,14 @@ impl ViewerApp {
                     );
                     let _ = rig.live_ghost.record_samples(&gho.samples);
                     let is_dnf = res.retired_reason.is_some();
-                    if rig.live_ghost.commit_end_race(res.total_time_s, is_dnf)
+                    // `R1-A6-6`: Never overwrite Richard Burns's benchmark ghost (`Ghosts/rb_{stage_id}.gho`)
+                    // with the player's own run in standalone Richard Burns Challenge mode!
+                    let preserve_rbc_ghost = matches!(
+                        self.menu.active_run_mode,
+                        ActiveRunMode::RichardBurnsChallenge { .. }
+                    );
+                    if !preserve_rbc_ghost
+                        && rig.live_ghost.commit_end_race(res.total_time_s, is_dnf)
                         && let Some(best_gho) = rig.live_ghost.decode_active_ghost()
                     {
                         let best_rec =
@@ -18181,18 +18286,37 @@ impl ViewerApp {
                 {
                     match code {
                         KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
+                            // `T4A-R1-F1-RESULTS-LEAK`: Tear down finished rig cleanly on Results
+                            // confirm so audio/backdrops restore and `Esc`/`joy.pause` cannot resume
+                            // back into the finished car (`0x0047e0f0`, `0x0047fb40`).
                             self.play_ui_sfx(UiSfxKind::Confirm);
                             self.stage_results_dismissed = true;
                             self.input_mgr.stop_ffb();
                             self.reset_mouse_drag();
+                            self.flush_active_telemetry_recorder("Stage Finished");
+                            self.rig = None;
+                            self.school_tracker = None;
+                            self.impact_fade_alpha = 0.0;
+                            if let Some(renderer) = self.renderer.as_mut() {
+                                renderer.set_impact_fade_alpha(0.0);
+                            }
+                            self.gauger_trip.reset();
+                            self.restore_menu_audio_if_idle();
                             self.menu.sync_retail_page_on_return_from_stage();
                             self.menu.open = true;
                             self.keys_down.clear();
                             return false;
                         }
                         KeyCode::KeyR => {
-                            self.play_ui_sfx(UiSfxKind::Confirm);
-                            self.trigger_full_restart();
+                            // `T4A-R1-F1-CAMPAIGN-ESCAPE`: Never allow `KeyR` restart in Season/Hotseat (`GM[2]`)!
+                            if self
+                                .active_pause_actions()
+                                .iter()
+                                .any(|(a, _)| *a == PauseAction::RestartStage)
+                            {
+                                self.play_ui_sfx(UiSfxKind::Confirm);
+                                self.trigger_full_restart();
+                            }
                             return false;
                         }
                         _ => {}
@@ -18200,7 +18324,11 @@ impl ViewerApp {
                 }
 
                 if !repeat && code == KeyCode::Escape {
-                    if self.rig.is_some() {
+                    if let Some(rig) = self.rig.as_ref() {
+                        // `T4A-R1-F1-FINISHED-AND-RETIRE-PAUSE`: Do not open Pause Menu on Post-Stage Results!
+                        if matches!(rig.session.phase, StagePhase::Finished(_)) {
+                            return false;
+                        }
                         self.play_ui_sfx(UiSfxKind::Back);
                         self.input_mgr.stop_ffb();
                         self.reset_mouse_drag();
@@ -18235,6 +18363,17 @@ impl ViewerApp {
                     return true;
                 }
                 if !repeat && code == KeyCode::Tab {
+                    // `T4A-R1-F1-CAMPAIGN-ESCAPE`: Block direct `Tab` menu escape during an active
+                    // stage in retail frontend or Season/Hotseat (use `Esc` Pause Menu instead).
+                    if self.rig.is_some()
+                        && (self.menu.retail_fe.enabled
+                            || matches!(
+                                self.menu.active_run_mode,
+                                ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat
+                            ))
+                    {
+                        return false;
+                    }
                     self.play_ui_sfx(UiSfxKind::Confirm);
                     self.input_mgr.stop_ffb();
                     self.reset_mouse_drag();
@@ -18684,7 +18823,14 @@ impl ViewerApp {
 
                         match code {
                             KeyCode::KeyR => {
-                                self.trigger_full_restart();
+                                // `T4A-R1-F1-CAMPAIGN-ESCAPE` / `R1-A6-2`: Enforce retail `GM[2]` Season/Hotseat restart ban!
+                                if self
+                                    .active_pause_actions()
+                                    .iter()
+                                    .any(|(a, _)| *a == PauseAction::RestartStage)
+                                {
+                                    self.trigger_full_restart();
+                                }
                                 return false;
                             }
                             KeyCode::KeyM => {
@@ -19266,11 +19412,13 @@ impl ApplicationHandler for ViewerApp {
                     let (ui_vp, (mx, my)) = self.ui_hit_viewport_and_cursor(raw_mx, raw_my);
                     if self.menu.open {
                         let can_resume = self.rig.is_some() || self.replay_rig.is_some();
-                        let (cmd, hit) = self.menu.handle_mouse_click(
+                        let generic = self.renderer.as_ref().and_then(|r| r.generic_hud_atlas());
+                        let (cmd, hit) = self.menu.handle_mouse_click_with_atlas(
                             ui_vp,
                             mx,
                             my,
                             can_resume,
+                            generic,
                         );
                         if self.menu.retail_fe.enabled {
                             for sfx in self.menu.drain_retail_ui_sfx() {
@@ -19366,7 +19514,9 @@ impl ApplicationHandler for ViewerApp {
                 }
                 if self.menu.open {
                     let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
-                    self.menu.handle_mouse_move(ui_vp, umx, umy);
+                    let generic = self.renderer.as_ref().and_then(|r| r.generic_hud_atlas());
+                    self.menu
+                        .handle_mouse_move_with_atlas(ui_vp, umx, umy, generic);
                     return;
                 }
                 if self.pause_menu_open {
@@ -37186,7 +37336,8 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             rcli.no_countdown = false;
             if let Ok((_scene, Some(rig))) = super::build_scene_and_rig(&rcli, None) {
                 // (a) During Countdown (`!Running`), `retire_now` returns `None`, so Retire must NOT
-                //     record a spurious DNF/attempt penalty and must NOT tear down the active stage.
+                //     record a spurious DNF/attempt penalty, must NOT tear down the active stage,
+                //     AND must stay paused (`T4A-R1-F1-FINISHED-AND-RETIRE-PAUSE`)!
                 let mut app_ret = make_headless_viewer_app(&root, tmp_saves.clone(), rcli.clone(), Some(rig), None);
                 app_ret.menu.enable_retail_frontend(false, None);
                 app_ret.menu.open = false;
@@ -37200,27 +37351,68 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                     .expect("RetireFromStage action");
                 assert!(!app_ret.activate_pause_menu_choice_headless(ret_idx));
                 assert!(
-                    app_ret.rig.is_some() && !app_ret.menu.open,
-                    "RetireFromStage during Countdown must not escape or tear down a non-Running stage"
+                    app_ret.rig.is_some() && !app_ret.menu.open && app_ret.pause_menu_open,
+                    "RetireFromStage during Countdown must stay paused and not tear down stage"
                 );
                 assert!(
                     app_ret.menu.last_finish_note.is_none(),
                     "RetireFromStage during Countdown must not record a spurious DNF outcome"
                 );
+                // (a1) `T4A-R1-F1-CAMPAIGN-ESCAPE` + `R1-A6-2`: `Tab` & `KeyR` are blocked in Season!
+                app_ret.pause_menu_open = false;
+                app_ret.rig.as_mut().unwrap().session.phase = rbr_gameplay::StagePhase::Running;
+                app_ret.rig.as_mut().unwrap().session.race_time_s = 12.5;
+                assert!(!app_ret.handle_key_input_headless(KeyCode::Tab, winit::event::ElementState::Pressed, false));
+                assert!(!app_ret.menu.open, "Tab must not escape active Season stage");
+                assert!(!app_ret.handle_key_input_headless(KeyCode::KeyR, winit::event::ElementState::Pressed, false));
+                assert!(
+                    app_ret.rig.as_ref().unwrap().session.race_time_s > 10.0,
+                    "KeyR must not restart active Season stage"
+                );
                 // (a2) Once `Running`, `RetireFromStage` records DNF and tears down `app.rig` cleanly
                 //      so `Tab`/`Esc` cannot resume back into the retired stage!
-                app_ret.rig.as_mut().unwrap().session.phase = rbr_gameplay::StagePhase::Running;
                 app_ret.pause_menu_open = true;
+                app_ret.impact_fade_alpha = 0.7;
                 assert!(!app_ret.activate_pause_menu_choice_headless(ret_idx));
                 assert!(
-                    app_ret.rig.is_none(),
-                    "RetireFromStage during Running must tear down self.rig so retired stage cannot be resumed"
+                    app_ret.rig.is_none() && app_ret.impact_fade_alpha == 0.0,
+                    "RetireFromStage during Running must tear down self.rig and clear impact fade"
                 );
                 assert!(app_ret.menu.open);
                 assert!(
                     app_ret.menu.last_finish_note.is_some(),
                     "RetireFromStage during Running must record retirement outcome"
                 );
+
+                // (a3) `T4A-R1-F1-RESULTS-LEAK` + `T4A-R1-F1-FINISHED-AND-RETIRE-PAUSE`:
+                //      On `StagePhase::Finished`, `Esc` cannot open Pause Menu and `Enter` tears down `rig`!
+                if let Ok((_scene2, Some(mut rig2))) = super::build_scene_and_rig(&rcli, None) {
+                    rig2.session.phase = rbr_gameplay::StagePhase::Finished(rbr_gameplay::StageResult {
+                        raw_time_s: 95.0,
+                        penalties_s: 0.0,
+                        total_time_s: 95.0,
+                        split1_s: Some(30.0),
+                        split2_s: Some(60.0),
+                        false_start: false,
+                        resets_count: 0,
+                        impact_count: 0,
+                        tyres_changed: 0,
+                        max_speed_kmh: 120.0,
+                        retired_reason: None,
+                    });
+                    let mut app_fin = make_headless_viewer_app(&root, tmp_saves.clone(), rcli.clone(), Some(rig2), None);
+                    app_fin.menu.enable_retail_frontend(false, None);
+                    app_fin.menu.open = false;
+                    app_fin.stage_results_dismissed = false;
+                    app_fin.impact_fade_alpha = 0.5;
+                    assert!(!app_fin.handle_key_input_headless(KeyCode::Escape, winit::event::ElementState::Pressed, false));
+                    assert!(!app_fin.pause_menu_open, "Esc on StagePhase::Finished must not open Pause Menu");
+                    assert!(!app_fin.handle_key_input_headless(KeyCode::Enter, winit::event::ElementState::Pressed, false));
+                    assert!(
+                        app_fin.rig.is_none() && app_fin.menu.open && app_fin.impact_fade_alpha == 0.0,
+                        "Enter on Finished Results must tear down self.rig cleanly so Esc cannot resume into finished car"
+                    );
+                }
             }
             // (b) `T4A-V-1`: Replay Pause (`GM[25]` Free Replay vs `GM[26]` Hotseat Replay) renders
             //     `pause_menu: Some(...)` in `build_replay_hud_state_localized_with_pause` and never exposes QuitDesktop!
@@ -37262,16 +37454,36 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                         hud.pause_menu.is_some(),
                         "Replay Pause must thread pause_menu into Replay HudState"
                     );
-                    // `GM[26]` Hotseat Replay Pause uses `CONTRALLY` label for ExitToMainMenu!
-                    app_rpl.menu.active_run_mode = super::ActiveRunMode::Hotseat;
+                    // `GM[26]` Hotseat Replay Pause (`T4A-R1-F1-HOTSEAT-REPLAY-EXIT`): even when replay
+                    // launch sets `active_run_mode = SingleStage`, `active_hotseat.is_some()` routes
+                    // `CONTRALLY` (`ExitToMainMenu`) cleanly back to `MultiplayerHub`!
+                    app_rpl.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+                    app_rpl.menu.active_hotseat = Some(rbr_gameplay::HotseatSession::new_hotseat(
+                        "TRACK 41".to_string(),
+                        "Maps/track-41_M".to_string(),
+                        "dry".to_string(),
+                        vec!["P1".to_string(), "P2".to_string()],
+                    ));
                     let gm26 = app_rpl.active_pause_actions();
                     assert_eq!(gm26.len(), 5);
-                    assert!(gm26.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu));
-                    // Activating ExitToMainMenu tears down replay_rig cleanly!
+                    // `R1-A6-3`: `ChangeReplayCamera` updates `app_rpl.camera` immediately while paused!
+                    let cam_before = app_rpl.camera.eye;
+                    let ch_cam_idx = gm26.iter().position(|(a, _)| *a == super::PauseAction::ChangeReplayCamera).unwrap();
+                    assert!(!app_rpl.activate_pause_menu_choice_headless(ch_cam_idx));
+                    assert!(
+                        (app_rpl.camera.eye - cam_before).length() > 1e-3,
+                        "ChangeReplayCamera during replay pause must update self.camera immediately"
+                    );
+                    // Activating ExitToMainMenu tears down replay_rig and lands on MultiplayerHub!
                     let exit_idx = gm26.iter().position(|(a, _)| *a == super::PauseAction::ExitToMainMenu).unwrap();
                     assert!(!app_rpl.activate_pause_menu_choice_headless(exit_idx));
                     assert!(app_rpl.replay_rig.is_none());
                     assert!(app_rpl.menu.open);
+                    assert_eq!(
+                        app_rpl.menu.retail_fe.current_page(),
+                        crate::retail_frontend::RetailPageId::MultiplayerHub,
+                        "GM[26] Hotseat Replay CONTRALLY must return to MultiplayerHub"
+                    );
                 }
             }
         }

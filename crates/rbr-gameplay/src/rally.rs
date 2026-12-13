@@ -3676,11 +3676,25 @@ impl HotseatSetupDraft {
         raw.trim().chars().take(HOTSEAT_NAME_MAX_CHARS).collect()
     }
 
-    /// Sets player count clamped to `2..=4` and keeps `active_slot` in range.
+    /// Sets player count clamped to `2..=4`, keeps `active_slot` in range, and re-validates
+    /// `car_indices[0..player_count]` so increasing player count never leaves `>= 3` drivers
+    /// assigned to the same car (`rbr_sse_non4gb:0x0058eed0`, `R1-A6-8`).
     pub fn set_player_count(&mut self, count: usize) {
         self.player_count = count.clamp(2, 4);
         if self.active_slot >= self.player_count {
             self.active_slot = self.player_count - 1;
+        }
+        for slot in 1..self.player_count {
+            let mut cur = self.car_indices[slot];
+            if !self.can_assign_car(slot, cur) {
+                for cand in 0..8 {
+                    if self.can_assign_car(slot, cand) {
+                        cur = cand;
+                        break;
+                    }
+                }
+                self.car_indices[slot] = cur;
+            }
         }
     }
 
@@ -5426,6 +5440,18 @@ mod tests {
         assert!(!draft.can_assign_car(2, 5));
         assert!(!draft.assign_car(2, 5));
         assert!(draft.assign_car(2, 6));
+
+        // `R1-A6-8`: Increasing player_count from 2 -> 4 re-validates default car slots so no car
+        // ever exceeds 2 drivers!
+        let mut grow = HotseatSetupDraft::new("P1");
+        grow.set_player_count(2);
+        assert!(grow.assign_car(0, 1));
+        assert!(grow.assign_car(1, 1));
+        grow.set_player_count(4);
+        for c in 0..8 {
+            let cnt = grow.car_indices[..4].iter().filter(|&&x| x == c).count();
+            assert!(cnt <= 2, "car {c} assigned to {cnt} drivers after set_player_count(4)");
+        }
 
         // 2. `CAINewsBulletin::SortByStandingsProximity` (`0x005446c0`).
         let make_standing = |rank_1: usize, is_player: bool| StandingEntry {

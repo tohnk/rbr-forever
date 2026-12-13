@@ -4044,6 +4044,13 @@ impl Renderer {
         self.hud_renderer.generic_hud_available()
     }
 
+    /// Returns the loaded shipped `Generic/PC_Generic_*.bnk` atlas when available (used for 1:1
+    /// bitmap-font hit-test parity in `retail_menu_hit_test`, `T4A-R1-1`).
+    #[must_use]
+    pub fn generic_hud_atlas(&self) -> Option<&crate::hud_generic::GenericHudAtlas> {
+        self.hud_renderer.generic_hud_atlas()
+    }
+
     /// Returns the active NGP `[NGP] gearChangeIndicatorDeltaRPM` loaded from `RichardBurnsRally.ini`.
     #[must_use]
     pub const fn ngp_shift_delta_rpm(&self) -> f32 {

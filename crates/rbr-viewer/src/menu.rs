@@ -1870,6 +1870,14 @@ impl LauncherMenu {
     /// Aligns the active retail `CFrontEndDaemon` page when returning from a driven stage
     /// (e.g. landing on `ServiceParkRepair` when Service Park opens, or `RallySeasonHub` / `MultiplayerHub`).
     pub fn sync_retail_page_on_return_from_stage(&mut self) {
+        if let Some(camp) = self.active_campaign.as_ref()
+            && self
+                .retail_fe
+                .selected_tyre_rally_idx
+                .is_some_and(|r| r != camp.rally_index)
+        {
+            self.retail_fe.clear_selected_tyre_compound();
+        }
         if !self.retail_fe.enabled {
             return;
         }
@@ -3516,6 +3524,17 @@ impl LauncherMenu {
         if finished {
             let pen = camp.commit_service_park();
             let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+            if self.retail_fe.enabled {
+                while matches!(
+                    self.retail_fe.current_page(),
+                    crate::retail_frontend::RetailPageId::ServiceParkRepair
+                        | crate::retail_frontend::RetailPageId::ServiceParkTyres
+                ) {
+                    if !self.retail_fe.pop_page() {
+                        break;
+                    }
+                }
+            }
             self.status_message = Some(if timed_out_idle {
                 "SERVICE TIME EXPIRED — DEPARTING SERVICE PARK".to_string()
             } else if pen > 0.0 {
@@ -3601,6 +3620,14 @@ impl LauncherMenu {
         self.pending_launch_mode = Some(mode);
     }
 
+    /// Returns the staged pending launch mode when present, or the currently active run mode.
+    #[must_use]
+    pub fn pending_or_active_run_mode(&self) -> &ActiveRunMode {
+        self.pending_launch_mode
+            .as_ref()
+            .unwrap_or(&self.active_run_mode)
+    }
+
     /// Commits a staged `MenuCommand::LaunchDrive` after the new `DrivingRig` has loaded cleanly,
     /// updating `active_run_mode`, committing any staged Championship campaign transition, and
     /// returning a fresh one-shot attempt token for Campaign/Hotseat.
@@ -3614,6 +3641,7 @@ impl LauncherMenu {
         self.pending_launch_fresh_season = false;
         if self.active_run_mode == ActiveRunMode::RallyCampaign {
             if let Some((rally_idx, camp)) = self.pending_launch_campaign.take() {
+                self.retail_fe.clear_selected_tyre_compound();
                 self.selected_rally_idx = rally_idx;
                 self.active_campaign = Some(camp);
             }
@@ -4874,6 +4902,12 @@ impl LauncherMenu {
                         sp.fast_forward();
                         let pen = camp.commit_service_park();
                         let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        if self.retail_fe.enabled
+                            && self.retail_fe.current_page()
+                                == crate::retail_frontend::RetailPageId::ServiceParkRepair
+                        {
+                            self.retail_fe.pop_page();
+                        }
                         self.status_message = Some(if pen > 0.0 {
                             format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
                         } else {
@@ -4898,6 +4932,12 @@ impl LauncherMenu {
                         // Zero-order confirm (`0x005c5a59` -> `0x005c5530`): commit immediately.
                         let pen = camp.commit_service_park();
                         let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        if self.retail_fe.enabled
+                            && self.retail_fe.current_page()
+                                == crate::retail_frontend::RetailPageId::ServiceParkRepair
+                        {
+                            self.retail_fe.pop_page();
+                        }
                         self.status_message = Some(if pen > 0.0 {
                             format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
                         } else {
@@ -5004,6 +5044,7 @@ impl LauncherMenu {
             KeyCode::KeyN | KeyCode::Backspace => {
                 self.active_campaign = None;
                 self.pending_launch_campaign = None;
+                self.retail_fe.clear_selected_tyre_compound();
                 self.active_run_mode = ActiveRunMode::SingleStage;
                 self.clear_active_run_attempt();
                 self.status_message = Some("SELECT A CHAMPIONSHIP RALLY TO BEGIN".to_string());
@@ -8047,11 +8088,17 @@ impl LauncherMenu {
         )
     }
 
-    /// Updates live mouse hover state for all 6 tabs and visible list rows.
-    /// Returns `true` when the hovered target changed.
-    pub fn handle_mouse_move(&mut self, viewport: (u32, u32), mx: f32, my: f32) -> bool {
+    /// Updates live mouse hover state using the active `GenericHudAtlas` for 1:1 retail bitmap
+    /// font footer hit-test parity (`T4A-R1-1`).
+    pub fn handle_mouse_move_with_atlas(
+        &mut self,
+        viewport: (u32, u32),
+        mx: f32,
+        my: f32,
+        generic: Option<&rbr_render::GenericHudAtlas>,
+    ) -> bool {
         if self.retail_fe.enabled {
-            return crate::retail_frontend::handle_retail_mouse_move(self, viewport, mx, my);
+            return crate::retail_frontend::handle_retail_mouse_move(self, viewport, mx, my, generic);
         }
         let overlay = self.to_overlay_state();
         let hit = menu_hit_test(viewport, (mx, my), &overlay);
@@ -8182,8 +8229,8 @@ impl LauncherMenu {
         }
     }
 
-    /// Handles a left mouse click inside the 6-tab launcher menu.
-    /// Returns `(MenuCommand, interacted)` where `interacted` is true when a UI element was hit.
+    /// Handles a left mouse click inside the launcher/retail menu (headless/test convenience).
+    #[cfg(test)]
     pub fn handle_mouse_click(
         &mut self,
         viewport: (u32, u32),
@@ -8191,12 +8238,25 @@ impl LauncherMenu {
         my: f32,
         can_resume: bool,
     ) -> (MenuCommand, bool) {
+        self.handle_mouse_click_with_atlas(viewport, mx, my, can_resume, None)
+    }
+
+    /// Handles a left mouse click using the active `GenericHudAtlas` for 1:1 retail bitmap font
+    /// footer hit-test parity (`T4A-R1-1`).
+    pub fn handle_mouse_click_with_atlas(
+        &mut self,
+        viewport: (u32, u32),
+        mx: f32,
+        my: f32,
+        can_resume: bool,
+        generic: Option<&rbr_render::GenericHudAtlas>,
+    ) -> (MenuCommand, bool) {
         if self.cancel_active_capture() {
             return (MenuCommand::None, true);
         }
         if self.retail_fe.enabled {
             return crate::retail_frontend::handle_retail_mouse_click(
-                self, viewport, mx, my, can_resume,
+                self, viewport, mx, my, can_resume, generic,
             );
         }
         let overlay = self.to_overlay_state();

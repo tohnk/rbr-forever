@@ -191,6 +191,9 @@ pub struct RetailFrontendState {
     pub garage_dirty: bool,
     /// Optional explicit Service Park tyre compound override (`0..=6`, `FE[86..88]`).
     pub selected_tyre_compound: Option<usize>,
+    /// Campaign `current_rally_idx` for which `selected_tyre_compound` was fitted (`R1-A6-7`),
+    /// ensuring tyres fitted in one rally's Service Park never leak into subsequent rallies.
+    pub selected_tyre_rally_idx: Option<usize>,
     pub pending_sfx: Vec<UiSfxKind>,
 }
 
@@ -214,7 +217,24 @@ impl RetailFrontendState {
             rbc_stage_idx: 0,
             garage_dirty: false,
             selected_tyre_compound: None,
+            selected_tyre_rally_idx: None,
             pending_sfx: Vec::new(),
+        }
+    }
+
+    /// Clears any Service Park tyre compound override (`R1-A6-7`).
+    pub fn clear_selected_tyre_compound(&mut self) {
+        self.selected_tyre_compound = None;
+        self.selected_tyre_rally_idx = None;
+    }
+
+    /// Returns the fitted Service Park tyre override only when it belongs to `current_rally_idx`.
+    #[must_use]
+    pub fn active_tyre_compound_for_rally(&self, current_rally_idx: Option<usize>) -> Option<usize> {
+        let compound = self.selected_tyre_compound?;
+        match (self.selected_tyre_rally_idx, current_rally_idx) {
+            (Some(fitted_rally), Some(cur_rally)) if fitted_rally != cur_rally => None,
+            _ => Some(compound),
         }
     }
 
@@ -612,6 +632,9 @@ pub fn build_retail_frontend_view(
             backdrop_preset = 0;
             page_icon = Some(menu_sprites::ICON_PROFILE);
             heading = menu.tr_ui("SEL_PROF", "SELECT PROFILE");
+            // `T4A-R1-2`: Cap ProfileSelect at 12 visible rows (`list_y=148, pitch=21 -> bottom=398.5`)
+            // so `ScrollDown` (`401..409`) never overlaps slot 12!
+            max_visible_rows = 12;
             for (i, p) in menu.profiles.iter().enumerate() {
                 let mut it = RetailMenuItem::button(p.name.to_uppercase());
                 it.icon_sprite = Some(menu_sprites::ICON_PROFILE);
@@ -1153,8 +1176,9 @@ pub fn build_retail_frontend_view(
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_TYRES);
             heading = menu.tr_ui("SELECTTYRES", "SELECT TYRES");
+            let cur_rally = menu.active_campaign.as_ref().map(|c| c.rally_index);
             let fitted = fe
-                .selected_tyre_compound
+                .active_tyre_compound_for_rally(cur_rally)
                 .unwrap_or(menu.setup_doc.tyre_compound_idx as usize)
                 .min(6);
             for (ci, (name, _desc)) in RETAIL_TYRE_COMPOUND_LABELS.iter().enumerate() {
@@ -1222,9 +1246,19 @@ pub fn build_retail_frontend_view(
             if menu.active_hotseat.is_some() {
                 layout_kind = RetailPageLayoutKind::ResultsPage;
                 let panel = menu.build_rally_panel();
-                let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::ICON_PLAYER));
+                let (mut it, rp) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::ICON_PLAYER));
+                let active_row = panel.selected_row.min(it.len().saturating_sub(1));
+                // `R1-A6-8`: Only the active Hotseat turn row is selectable/actionable; other
+                // drivers' rows are read-only standings so mouse clicks stay consistent with Enter.
+                for (i, item) in it.iter_mut().enumerate() {
+                    item.kind = if i == active_row {
+                        RetailMenuItemKind::Button
+                    } else {
+                        RetailMenuItemKind::Disabled
+                    };
+                }
                 items = it;
-                selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
+                selected_idx = active_row;
                 right_panel = Some(rp);
             } else {
                 layout_kind = RetailPageLayoutKind::StandardList;
@@ -1832,7 +1866,7 @@ pub fn build_retail_frontend_view(
             selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
             sub_tabs = panel.sub_tabs;
             active_sub_tab = panel.active_sub_tab;
-            max_visible_rows = 17;
+            max_visible_rows = 16;
             right_panel = Some(rp);
         }
         RetailPageId::Credits => {
@@ -2371,8 +2405,8 @@ fn handle_osk_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
                 }
             }
             RetailOskTarget::HotseatPlayerName(slot) => {
-                if slot < menu.hotseat_draft.player_names.len() && !txt.trim().is_empty() {
-                    menu.hotseat_draft.player_names[slot] = txt.trim().to_string();
+                if !txt.trim().is_empty() {
+                    menu.hotseat_draft.set_player_name(slot, &txt);
                 }
             }
         }
@@ -2441,6 +2475,7 @@ fn execute_modal_button(
         RetailModalAction::ConfirmAbandonSeason => {
             if btn_idx == 0 {
                 menu.active_campaign = None;
+                menu.retail_fe.clear_selected_tyre_compound();
                 menu.retail_fe.set_root(RetailPageId::MainMenu);
                 menu.status_message = Some("SEASON ABANDONED".to_string());
             }
@@ -3252,6 +3287,8 @@ fn handle_service_park_tyres_key(menu: &mut LauncherMenu, code: KeyCode) -> Menu
         KeyCode::Enter | KeyCode::Space => {
             menu.setup_doc.tyre_compound_idx = cur as u8;
             menu.retail_fe.selected_tyre_compound = Some(cur);
+            menu.retail_fe.selected_tyre_rally_idx =
+                menu.active_campaign.as_ref().map(|c| c.rally_index);
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             menu.status_message = Some(format!(
                 "FITTED TYRES: {}",
@@ -3352,7 +3389,7 @@ fn handle_multiplayer_setup_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuC
                     target: RetailOskTarget::HotseatPlayerName(slot),
                     title: format!("HOTSEAT PLAYER {} NAME", slot + 1),
                     input_text: current_name,
-                    max_len: 16,
+                    max_len: rbr_gameplay::HOTSEAT_NAME_MAX_CHARS,
                     selected_key: 0,
                     hovered_key: None,
                     lowercase: false,
@@ -3809,8 +3846,11 @@ fn handle_delegated_domain_key(
         menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
         return MenuCommand::None;
     }
-    // Block legacy 6-tab hotkeys (`Digit1..6`, `BracketLeft/Right`, `Tab`) from leaking on retail pages (`T4A-V-10`).
-    if is_blocked_legacy_tab_key(code) {
+    // Block legacy 6-tab hotkeys (`Digit1..6`, `BracketLeft/Right`, `Tab`) from leaking on retail pages (`T4A-V-10`),
+    // and block legacy `Q`/`E` Trophy Room sub-page flip on `RallySeasonHub` (`R1-A6-9`).
+    if is_blocked_legacy_tab_key(code)
+        || (page == RetailPageId::RallySeasonHub && matches!(code, KeyCode::KeyQ | KeyCode::KeyE))
+    {
         return MenuCommand::None;
     }
     if page == RetailPageId::RallySeasonHub
@@ -3830,8 +3870,14 @@ fn handle_delegated_domain_key(
         return MenuCommand::None;
     }
     if page == RetailPageId::ServiceParkRepair && code == KeyCode::KeyT {
+        let cur_rally = menu.active_campaign.as_ref().map(|c| c.rally_index);
+        let init_tyre = menu
+            .retail_fe
+            .active_tyre_compound_for_rally(cur_rally)
+            .unwrap_or(menu.setup_doc.tyre_compound_idx as usize)
+            .min(6);
         menu.retail_fe
-            .set_selected(RetailPageId::ServiceParkTyres, (menu.setup_doc.tyre_compound_idx as usize).min(6));
+            .set_selected(RetailPageId::ServiceParkTyres, init_tyre);
         menu.retail_fe.push_page(RetailPageId::ServiceParkTyres);
         menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
         return MenuCommand::None;
@@ -3849,9 +3895,10 @@ pub fn handle_retail_mouse_move(
     viewport: (u32, u32),
     mx: f32,
     my: f32,
+    generic: Option<&rbr_render::GenericHudAtlas>,
 ) -> bool {
     let view = build_retail_frontend_view(menu, None);
-    let hit = retail_menu_hit_test(viewport, (mx, my), &view);
+    let hit = retail_menu_hit_test(viewport, (mx, my), &view, generic);
     let mut changed = false;
     let mut next_item = None;
     let mut next_sub = None;
@@ -3895,9 +3942,10 @@ pub fn handle_retail_mouse_click(
     mx: f32,
     my: f32,
     can_resume: bool,
+    generic: Option<&rbr_render::GenericHudAtlas>,
 ) -> (MenuCommand, bool) {
     let view = build_retail_frontend_view(menu, None);
-    let hit = retail_menu_hit_test(viewport, (mx, my), &view);
+    let hit = retail_menu_hit_test(viewport, (mx, my), &view, generic);
     match hit {
         RetailMenuHit::None => (MenuCommand::None, false),
         RetailMenuHit::OskKey(ki) => {
@@ -4596,6 +4644,53 @@ mod tests {
         );
         assert!(hit_qr, "click on Quick Rally button must hit");
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallyCountry);
+
+        // `T4A-R1-2` + `R1-A6-7` + `R1-A6-8` + `R1-A6-9` R1 regression invariants:
+        // (a) SelectProfile caps `max_visible_rows = 12` so `ScrollDown` never steals slot 12!
+        menu.retail_fe.set_root(RetailPageId::SelectProfile);
+        let prof_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(prof_view.max_visible_rows, 12);
+
+        // (b) `R1-A6-7`: ServiceParkTyres scopes fitted tyre to `current_rally_idx`, clears on
+        //     `ConfirmAbandonSeason`, and never leaks onto a later rally!
+        menu.retail_fe.selected_tyre_compound = Some(5);
+        menu.retail_fe.selected_tyre_rally_idx = Some(0);
+        assert_eq!(menu.retail_fe.active_tyre_compound_for_rally(Some(0)), Some(5));
+        assert_eq!(menu.retail_fe.active_tyre_compound_for_rally(Some(1)), None);
+        menu.retail_fe.modal = Some(RetailModalState {
+            action: RetailModalAction::ConfirmAbandonSeason,
+            title: "ABANDON".to_string(),
+            body_lines: vec![],
+            buttons: vec!["YES".to_string(), "NO".to_string()],
+            selected_btn: 0,
+            hovered_btn: None,
+            icon_sprite: None,
+        });
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.retail_fe.selected_tyre_compound, None);
+
+        // (c) `R1-A6-8`: Hotseat OSK uses `HOTSEAT_NAME_MAX_CHARS = 13`, and active Hotseat
+        //     marks non-active driver rows as ReadOnly so clicking them cannot desync state.
+        menu.retail_fe.set_root(RetailPageId::MultiplayerHub);
+        menu.retail_fe.set_selected(RetailPageId::MultiplayerHub, 2);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(
+            menu.retail_fe.osk.as_ref().map(|o| o.max_len),
+            Some(rbr_gameplay::HOTSEAT_NAME_MAX_CHARS)
+        );
+        menu.retail_fe.osk = None;
+        assert!(menu.launch_retail_hotseat_session());
+        let hs_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(hs_view.items[0].kind, RetailMenuItemKind::Button);
+        assert_eq!(hs_view.items[1].kind, RetailMenuItemKind::Disabled);
+
+        // (d) `R1-A6-9`: `KeyQ`/`KeyE` on `RallySeasonHub` must not flip `rally_sub_page` to TrophyRoom!
+        menu.active_hotseat = None;
+        menu.retail_fe.set_root(RetailPageId::RallySeasonHub);
+        menu.rally_sub_page = crate::menu::RallySubPage::CampaignAndHotseat;
+        let _ = handle_retail_key(&mut menu, KeyCode::KeyE, false, false);
+        assert_eq!(menu.rally_sub_page, crate::menu::RallySubPage::CampaignAndHotseat);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

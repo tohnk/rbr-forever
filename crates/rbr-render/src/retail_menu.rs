@@ -186,12 +186,12 @@ pub fn osk_navigate(selected_key: usize, dir_col: i8, dir_row: i8) -> usize {
         return osk_key_covering_cell(min_col, k.row).unwrap_or(cur_idx);
     }
     if dir_col < 0 {
-        if k.col > 0
-            && let Some(hit) = osk_key_covering_cell(k.col - 1, k.row)
-        {
-            return hit;
+        // Retail `0x0057d360` + `0x0057d611` (`T4A-R1-3`): wrap to rightmost key ONLY when
+        // `k.col == 0` (`col - 1 < 0`); when `k.col > 0` and `(k.col - 1, k.row)` is empty
+        // (e.g. `SPACE` at `col = 3, row = 4`), `0x0057cd00 == NULL` restores `cur_idx`.
+        if k.col > 0 {
+            return osk_key_covering_cell(k.col - 1, k.row).unwrap_or(cur_idx);
         }
-        // Wrap to rightmost key on the current row (covers `ENTER` on rows 1 & 2, `SHIFT` on row 4).
         return osk_key_covering_cell((OSK_COLS - 1) as u8, k.row).unwrap_or(cur_idx);
     }
     if dir_row > 0 {
@@ -283,10 +283,29 @@ impl RetailMenuViewport {
         (h * self.sy).max(0.0)
     }
 
+    /// Computes an edge-aligned screen-pixel rect `[x0, y0, x1 - x0, y1 - y0]` using shared
+    /// `vx(x + w)` / `vy(y + h)` endpoints so adjacent panels and drop shadows never leave a
+    /// fractional-scale seam at resolutions like `1024×768` (`sx = 1.6`, `T4A-R1-4`).
     #[inline]
     #[must_use]
     pub fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
-        [self.vx(x), self.vy(y), self.vw(w), self.vh(h)]
+        let w = w.max(0.0);
+        let h = h.max(0.0);
+        let x0 = self.vx(x);
+        let y0 = self.vy(y);
+        let x1 = self.vx(x + w);
+        let y1 = self.vy(y + h);
+        let rw = if w > 0.0 {
+            (x1 - x0).max(self.vw(w).min(1.0))
+        } else {
+            0.0
+        };
+        let rh = if h > 0.0 {
+            (y1 - y0).max(self.vh(h).min(1.0))
+        } else {
+            0.0
+        };
+        [x0, y0, rw, rh]
     }
 
     /// Converts screen pixel coordinates into `640×480` virtual coordinates.
@@ -580,8 +599,10 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
         },
         RetailPageLayoutKind::GaragePage => {
             // Compact `CCarSetupPageBase` (`0x00547cb0`): 15.0 row h + 1.5 gap = 16.5 pitch.
+            // Keep `>= 15` vpx between `subtab_rect` bottom (`97.0`) and `list_y` (`112.0`) so
+            // `ScrollUp` (`98.0..110.5`) never overlaps `SubTab` (`T4A-R1-2`).
             let has_tabs = !view.sub_tabs.is_empty();
-            let list_y = if has_tabs { 108.0 } else { 88.0 };
+            let list_y = if has_tabs { 112.0 } else { 88.0 };
             let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 42.0,
@@ -591,7 +612,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 row_h: 16.0,
                 cursor_x: 38.0,
                 cursor_w: 324.0,
-                subtab_rect: has_tabs.then_some([42.0, 82.0, 556.0, 20.0]),
+                subtab_rect: has_tabs.then_some([42.0, 79.0, 556.0, 18.0]),
                 right_rect: view.right_panel.as_ref().map(|_| [372.0, list_y, 226.0, right_h]),
                 divider_x: Some(365.0),
             }
@@ -599,7 +620,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
         RetailPageLayoutKind::StageSelect => {
             // `0x00541850` + `CMenuMap3DUI` / `CScreenshotUI`: left stage list + right preview & 3D map.
             let has_tabs = !view.sub_tabs.is_empty();
-            let list_y = if has_tabs { 112.0 } else { 90.0 };
+            let list_y = if has_tabs { 113.0 } else { 90.0 };
             let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 46.0,
@@ -609,7 +630,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 row_h: 20.0,
                 cursor_x: 42.0,
                 cursor_w: 234.0,
-                subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
+                subtab_rect: has_tabs.then_some([46.0, 80.0, 548.0, 18.0]),
                 right_rect: Some([286.0, list_y, 310.0, right_h]),
                 divider_x: Some(279.0),
             }
@@ -617,7 +638,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
         RetailPageLayoutKind::CarSelect => {
             // `0x005a79a0` + `CCarInfoUI` (`0x00545670`): left car list + right specs/logo.
             let has_tabs = !view.sub_tabs.is_empty();
-            let list_y = if has_tabs { 112.0 } else { 90.0 };
+            let list_y = if has_tabs { 113.0 } else { 90.0 };
             let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 46.0,
@@ -627,14 +648,14 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 row_h: 20.0,
                 cursor_x: 42.0,
                 cursor_w: 250.0,
-                subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
+                subtab_rect: has_tabs.then_some([46.0, 80.0, 548.0, 18.0]),
                 right_rect: Some([302.0, list_y, 294.0, right_h]),
                 divider_x: Some(295.0),
             }
         }
         RetailPageLayoutKind::OptionsPage => {
             let has_tabs = !view.sub_tabs.is_empty();
-            let list_y = if has_tabs { 112.0 } else { 90.0 };
+            let list_y = if has_tabs { 113.0 } else { 90.0 };
             let has_right = view.right_panel.is_some();
             let list_w = if has_right { 318.0 } else { 548.0 };
             let right_h = (420.0_f32 - list_y).max(200.0);
@@ -646,14 +667,14 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 row_h: 19.5,
                 cursor_x: 42.0,
                 cursor_w: list_w + 6.0,
-                subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
+                subtab_rect: has_tabs.then_some([46.0, 80.0, 548.0, 18.0]),
                 right_rect: has_right.then_some([376.0, list_y, 220.0, right_h]),
                 divider_x: has_right.then_some(369.0),
             }
         }
         RetailPageLayoutKind::ResultsPage => {
             let has_tabs = !view.sub_tabs.is_empty();
-            let list_y = if has_tabs { 112.0 } else { 90.0 };
+            let list_y = if has_tabs { 113.0 } else { 90.0 };
             let has_right = view.right_panel.is_some();
             let list_w = if has_right { 236.0 } else { 548.0 };
             let right_h = (420.0_f32 - list_y).max(200.0);
@@ -665,7 +686,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 row_h: 20.0,
                 cursor_x: 42.0,
                 cursor_w: list_w + 6.0,
-                subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
+                subtab_rect: has_tabs.then_some([46.0, 80.0, 548.0, 18.0]),
                 right_rect: has_right.then_some([294.0, list_y, 302.0, right_h]),
                 divider_x: has_right.then_some(287.0),
             }
@@ -674,7 +695,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
             let has_tabs = !view.sub_tabs.is_empty();
             let has_right = view.right_panel.is_some();
             let list_y = if has_tabs {
-                112.0
+                113.0
             } else if view.layout_kind == RetailPageLayoutKind::ProfileSelect {
                 148.0
             } else {
@@ -690,7 +711,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 row_h: 20.0,
                 cursor_x: 48.0,
                 cursor_w: list_w + 6.0,
-                subtab_rect: has_tabs.then_some([52.0, 84.0, 542.0, 20.0]),
+                subtab_rect: has_tabs.then_some([52.0, 80.0, 542.0, 18.0]),
                 right_rect: has_right.then_some([310.0, list_y, 286.0, right_h]),
                 divider_x: has_right.then_some(303.0),
             }
@@ -932,24 +953,80 @@ fn srgb_f(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
     srgb_rgba_to_linear([r, g, b, a])
 }
 
-/// Computes the exact virtual X span `[x0, x1]` for each footer prompt, matching `draw_retail_frontend`.
+fn bitmap_text_width_with_atlas(
+    generic: Option<&crate::hud_generic::GenericHudAtlas>,
+    font: RetailBitmapFont,
+    text: &str,
+    px_scale: f32,
+) -> f32 {
+    if let Some(atlas) = generic
+        && atlas.font_metrics(font).available
+    {
+        return atlas.measure_bitmap_text(font, text, px_scale);
+    }
+    hud_font_atlas().measure_width(text, px_scale)
+}
+
+fn truncate_bitmap_text_with_atlas(
+    generic: Option<&crate::hud_generic::GenericHudAtlas>,
+    font: RetailBitmapFont,
+    text: &str,
+    px_scale: f32,
+    max_w: f32,
+) -> String {
+    if max_w <= 0.0 || !max_w.is_finite() {
+        return String::new();
+    }
+    if bitmap_text_width_with_atlas(generic, font, text, px_scale) <= max_w + 1e-4 {
+        return text.to_string();
+    }
+    let ell = "...";
+    let ell_w = bitmap_text_width_with_atlas(generic, font, ell, px_scale);
+    let budget = if ell_w <= max_w { max_w - ell_w } else { max_w };
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if bitmap_text_width_with_atlas(generic, font, &out, px_scale) > budget + 1e-4 {
+            out.pop();
+            break;
+        }
+    }
+    if ell_w <= max_w && !out.is_empty() {
+        out.push_str(ell);
+    }
+    out
+}
+
+/// Computes the exact virtual X span `[x0, x1]` for the footer `KEYCAP_BACK` prompt, mirroring
+/// `draw_retail_frontend:1504-1518` 1:1 (including `GenericHudAtlas` bitmap font metrics and
+/// sprite availability gating, `T4A-R1-1`).
 fn footer_prompt_back_bounds(
     vp: &RetailMenuViewport,
     prompts: &[(Option<usize>, String)],
+    generic: Option<&crate::hud_generic::GenericHudAtlas>,
 ) -> Option<[f32; 2]> {
     let f0_sm = vp.font0_small_scale();
-    let sdf = hud_font_atlas();
     let mut cx = 55.0f32;
     for (keycap_opt, label) in prompts {
         if cx > 575.0 {
             break;
         }
         let x0 = cx;
-        if keycap_opt.is_some() {
+        if let Some(kid) = *keycap_opt
+            && generic.is_some_and(|g| g.sprite(kid).is_some())
+        {
             cx += 20.0;
         }
-        let max_w_v = (590.0 - cx).max(20.0);
-        let w_v = (sdf.measure_width(label, f0_sm) / vp.sx.max(1e-6)).min(max_w_v);
+        let max_w_px = vp.vw((590.0 - cx).max(20.0));
+        let trunc = truncate_bitmap_text_with_atlas(
+            generic,
+            RetailBitmapFont::SmallFont0,
+            label,
+            f0_sm,
+            max_w_px,
+        );
+        let w_v = bitmap_text_width_with_atlas(generic, RetailBitmapFont::SmallFont0, &trunc, f0_sm)
+            / vp.sx.max(1e-6);
         let x1 = cx + w_v;
         if *keycap_opt == Some(menu_sprites::KEYCAP_BACK) {
             return Some([x0 - 4.0, x1 + 6.0]);
@@ -969,6 +1046,7 @@ pub(crate) fn draw_retail_frontend(
     let vp = RetailMenuViewport::compute(sw, sh, view.center_menu_4_3);
     let crimson = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_selection));
     let heading_blue = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_heading));
+    let heading_blue_rect = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_heading));
     let text_white = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_text));
     let icon_gray = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_icon));
     let cell_lit_srgb = RetailMenuColors::to_rect_srgb(view.palette.menu_cell_lit);
@@ -1208,7 +1286,7 @@ pub(crate) fn draw_retail_frontend(
             );
         }
         let hline = vp.rect(42.0, 77.0, 556.0, 1.5);
-        b.rect(hline[0], hline[1], hline[2], hline[3], [heading_blue[0], heading_blue[1], heading_blue[2], 0.45]);
+        b.rect(hline[0], hline[1], hline[2], hline[3], [heading_blue_rect[0], heading_blue_rect[1], heading_blue_rect[2], 0.65]);
     }
 
     let geom = compute_list_geometry(view);
@@ -1338,7 +1416,7 @@ pub(crate) fn draw_retail_frontend(
                     b.rect(hr[0], hr[1], hr[2], hr[3], srgb_f(0.28, 0.30, 0.38, 0.72));
                 } else if item.kind == RetailMenuItemKind::SubHeading {
                     let hr = vp.rect(geom.cursor_x, ry - 1.0, geom.cursor_w, geom.row_h);
-                    b.rect(hr[0], hr[1], hr[2], hr[3], [heading_blue[0] * 0.35, heading_blue[1] * 0.35, heading_blue[2] * 0.45, 0.55]);
+                    b.rect(hr[0], hr[1], hr[2], hr[3], [heading_blue_rect[0], heading_blue_rect[1], heading_blue_rect[2], 0.55]);
                 } else if slot % 2 == 1 {
                     let hr = vp.rect(geom.cursor_x, ry - 1.0, geom.cursor_w, geom.row_h);
                     b.rect(hr[0], hr[1], hr[2], hr[3], [cell_lit[0], cell_lit[1], cell_lit[2], 0.38]);
@@ -2012,6 +2090,7 @@ pub fn retail_menu_hit_test(
     viewport: (u32, u32),
     cursor_px: (f32, f32),
     view: &RetailFrontendView,
+    generic: Option<&crate::hud_generic::GenericHudAtlas>,
 ) -> RetailMenuHit {
     let vp = RetailMenuViewport::compute(
         viewport.0.max(1) as f32,
@@ -2118,9 +2197,9 @@ pub fn retail_menu_hit_test(
     }
 
     // 5. Footer back prompt area — gated strictly on `KEYCAP_BACK` being present in `footer_prompts`
-    //    and matched against its exact flowed bounds (`T4A-R-7`).
+    //    and matched against its exact flowed bounds (`T4A-R-7`, `T4A-R1-1`).
     if (446.0..=480.0).contains(&vy)
-        && let Some([bx0, bx1]) = footer_prompt_back_bounds(&vp, &view.footer_prompts)
+        && let Some([bx0, bx1]) = footer_prompt_back_bounds(&vp, &view.footer_prompts, generic)
         && vx >= bx0
         && vx <= bx1
     {
@@ -2144,6 +2223,7 @@ pub(crate) fn draw_retail_pause_overlay(
     let palette = RetailMenuColors::retail_default();
     let crimson = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_selection));
     let heading_blue = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(palette.menu_heading));
+    let heading_blue_rect = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_heading));
     let text_white = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(palette.menu_text));
     let scrim = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_ingame));
     let cell_lit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_cell_lit));
@@ -2182,7 +2262,7 @@ pub(crate) fn draw_retail_pause_overlay(
     draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 55.0, 86.0, &sub_trunc, f0_sm, srgb_f(0.92, 0.88, 0.70, 0.96), true);
 
     let div_h = vp.rect(55.0, 104.0, panel_w - 34.0, 1.5);
-    b.rect(div_h[0], div_h[1], div_h[2], div_h[3], [heading_blue[0], heading_blue[1], heading_blue[2], 0.45]);
+    b.rect(div_h[0], div_h[1], div_h[2], div_h[3], [heading_blue_rect[0], heading_blue_rect[1], heading_blue_rect[2], 0.65]);
 
     if let Some(opt) = &pause.options_panel {
         // Active in-game Pause Options subpage (`GM[5..12, 55, 56]`).
@@ -2542,12 +2622,12 @@ mod tests {
         let mut view = sample_main_menu();
         let vp = RetailMenuViewport::compute(1920.0, 1080.0, true);
         // Click outside the centered 4:3 frame returns None.
-        assert_eq!(retail_menu_hit_test((1920, 1080), (50.0, 500.0), &view), RetailMenuHit::None);
+        assert_eq!(retail_menu_hit_test((1920, 1080), (50.0, 500.0), &view, None), RetailMenuHit::None);
         // Click on item 0 ("RALLY SCHOOL") and item 8 ("EXIT").
         let pitch = 230.0 / 9.0;
-        let hit0 = retail_menu_hit_test((1920, 1080), (vp.vx(180.0), vp.vy(189.0 + 8.0)), &view);
+        let hit0 = retail_menu_hit_test((1920, 1080), (vp.vx(180.0), vp.vy(189.0 + 8.0)), &view, None);
         assert_eq!(hit0, RetailMenuHit::Item(0));
-        let hit8 = retail_menu_hit_test((1920, 1080), (vp.vx(180.0), vp.vy(189.0 + 8.0 * pitch + 8.0)), &view);
+        let hit8 = retail_menu_hit_test((1920, 1080), (vp.vx(180.0), vp.vy(189.0 + 8.0 * pitch + 8.0)), &view, None);
         assert_eq!(hit8, RetailMenuHit::Item(8));
 
         // Modal dialog captures clicks and hits button 1 ("NO").
@@ -2560,12 +2640,12 @@ mod tests {
             icon_sprite: Some(menu_sprites::ICON_WARNING),
         });
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(180.0), vp.vy(189.0 + 8.0 * pitch + 8.0)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(180.0), vp.vy(189.0 + 8.0 * pitch + 8.0)), &view, None),
             RetailMenuHit::None,
             "modal must block background item clicks"
         );
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(110.0), vp.vy(192.0 + 20.0 + 6.0)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(110.0), vp.vy(192.0 + 20.0 + 6.0)), &view, None),
             RetailMenuHit::ModalButton(1)
         );
 
@@ -2580,38 +2660,40 @@ mod tests {
         });
         let [k0x, k0y, k0w, k0h] = osk_key_rect_virtual(0);
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(k0x + k0w * 0.5), vp.vy(k0y + k0h * 0.5)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(k0x + k0w * 0.5), vp.vy(k0y + k0h * 0.5)), &view, None),
             RetailMenuHit::OskKey(0) // '0'
         );
         // Key 21 = ENTER (`col=10, row=1, w=4, h=2`): clicking bottom half (row 2) also hits ENTER!
         let [k21x, k21y, k21w, k21h] = osk_key_rect_virtual(21);
         assert_eq!(OSK_KEY_SPECS[21].label, "ENTER");
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(k21x + k21w * 0.5), vp.vy(k21y + k21h * 0.75)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(k21x + k21w * 0.5), vp.vy(k21y + k21h * 0.75)), &view, None),
             RetailMenuHit::OskKey(21)
         );
         // Key 42 = CANCEL, Key 43 = SPACE (`col=3..10, row=4`), Key 44 = SHIFT (`col=10..14, row=4`).
         let [k43x, k43y, k43w, k43h] = osk_key_rect_virtual(43);
         assert_eq!(OSK_KEY_SPECS[43].label, "SPACE");
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(k43x + k43w * 0.5), vp.vy(k43y + k43h * 0.5)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(k43x + k43w * 0.5), vp.vy(k43y + k43h * 0.5)), &view, None),
             RetailMenuHit::OskKey(43)
         );
         // Empty row 4 cols 0..=2 returns None.
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(80.0), vp.vy(k43y + k43h * 0.5)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(80.0), vp.vy(k43y + k43h * 0.5)), &view, None),
             RetailMenuHit::None
         );
 
-        // `T4A-R-4` ragged directional navigation matches `0x57d400`/`0x57d505`/`0x57d550`.
+        // `T4A-R-4` + `T4A-R1-3` ragged directional navigation matches `0x57d360`/`0x57d400`/`0x57d505`/`0x57d550` 180/180!
         assert_eq!(osk_navigate(31, 1, 0), 21, "Right from 'T' (row 2, col 9) enters 2-row ENTER");
         assert_eq!(osk_navigate(21, 0, 1), 42, "Down from 2-row ENTER skips row 2 and lands on CANCEL");
         assert_eq!(osk_navigate(32, 0, 1), 0, "Down from 'U' (row 3, col 0) skips empty row 4 and wraps to '0'");
         assert_eq!(osk_navigate(0, 0, -1), 32, "Up from '0' wraps to 'U' (row 3, col 0)");
         assert_eq!(osk_navigate(10, 0, -1), 44, "Up from BACKSPACE wraps to SHIFT");
         assert_eq!(osk_navigate(5, 0, -1), 43, "Up from '5' wraps to SPACE");
+        assert_eq!(osk_navigate(43, -1, 0), 43, "Left from SPACE (col 3) probes empty (2,4) and stays on SPACE (`0x0057d360`)");
+        assert_eq!(osk_navigate(0, -1, 0), 10, "Left from '0' (col 0) wraps to BACKSPACE");
 
-        // `T4A-R-7`: BackPrompt hit-test is gated on `KEYCAP_BACK` presence and exact flowed bounds.
+        // `T4A-R-7` + `T4A-R1-1`: BackPrompt hit-test is gated on `KEYCAP_BACK` and mirrors bitmap/SDF width 1:1.
         view.osk = None;
         view.modal = None;
         view.footer_prompts = vec![
@@ -2619,21 +2701,46 @@ mod tests {
             (Some(menu_sprites::KEYCAP_SELECT), "SELECT".to_string()),
         ];
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(500.0), vp.vy(460.0)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(500.0), vp.vy(460.0)), &view, None),
             RetailMenuHit::None,
             "footer without KEYCAP_BACK must never trigger BackPrompt"
         );
         view.footer_prompts
             .push((Some(menu_sprites::KEYCAP_BACK), "BACK".to_string()));
-        let [bx0, bx1] = footer_prompt_back_bounds(&vp, &view.footer_prompts).expect("back bounds");
+        let [bx0, bx1] = footer_prompt_back_bounds(&vp, &view.footer_prompts, None).expect("back bounds");
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx((bx0 + bx1) * 0.5), vp.vy(460.0)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx((bx0 + bx1) * 0.5), vp.vy(460.0)), &view, None),
             RetailMenuHit::BackPrompt
         );
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(590.0), vp.vy(460.0)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(590.0), vp.vy(460.0)), &view, None),
             RetailMenuHit::None,
             "far-right footer outside flowed BACK prompt must return None"
+        );
+
+        // `T4A-R1-4`: Fractional scale `1024x768` (`sx = 1.6`) edge-aligned rects share exact `x1 == vx(612.0)`!
+        let vp_1024 = RetailMenuViewport::compute(1024.0, 768.0, true);
+        let slate = vp_1024.rect(28.0, 34.0, 584.0, 408.0);
+        let right_shadow_x = vp_1024.vx(28.0 + 584.0);
+        assert!(
+            ((slate[0] + slate[2]) - right_shadow_x).abs() < 1e-4,
+            "slate right edge ({}) must exactly meet shadow left edge ({right_shadow_x}) at 1024x768",
+            slate[0] + slate[2]
+        );
+
+        // `T4A-R1-2`: Scrollable tabbed GaragePage `ScrollUp` never overlaps `subtab_rect`.
+        let mut gview = sample_main_menu();
+        gview.layout_kind = RetailPageLayoutKind::GaragePage;
+        gview.sub_tabs = vec!["SPRINGS".to_string(), "DAMPERS".to_string()];
+        gview.scroll_offset = 1;
+        gview.max_visible_rows = 16;
+        let ggeom = compute_list_geometry(&gview);
+        let [_, ty, _, th] = ggeom.subtab_rect.expect("garage subtab_rect");
+        assert!(
+            ty + th < ggeom.list_y - 14.0,
+            "subtab bottom ({}) must be strictly above ScrollUp top ({})",
+            ty + th,
+            ggeom.list_y - 14.0
         );
 
         // `T4A-R-6`: Modal button hit-test matches dynamic `modal_divider_x` (never clipped at 280 for wide labels).
@@ -2649,7 +2756,7 @@ mod tests {
         assert!(div_x > 290.0);
         view.modal = Some(wide_modal);
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(div_x - 10.0), vp.vy(198.0)), &view),
+            retail_menu_hit_test((1920, 1080), (vp.vx(div_x - 10.0), vp.vy(198.0)), &view, None),
             RetailMenuHit::ModalButton(0),
             "wide modal button must stay clickable up to its rendered right edge"
         );
@@ -2789,6 +2896,26 @@ mod tests {
                     && (v.uv[1] - shot.uv0[1]).abs() < 1e-4
             });
             assert!(has_shot, "Stage Select must emit track 41 classic screenshot sprite 0x52c");
+
+            // `T4A-R1-1`: Drawn `KEYCAP_BACK` sprite center must hit `BackPrompt` with real `PC_Generic_1280` atlas!
+            let back_spr = atlas.sprite(menu_sprites::KEYCAP_BACK).expect("KEYCAP_BACK sprite");
+            let back_quad = verts
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .find(|q| {
+                    (q[0].params[0] - 6.0).abs() < 0.01
+                        && (q[0].uv[0] - back_spr.uv0[0]).abs() < 1e-4
+                        && (q[0].uv[1] - back_spr.uv0[1]).abs() < 1e-4
+                })
+                .expect("Stage Select must draw KEYCAP_BACK footer icon");
+            let qx_mid = ((back_quad[0].pos[0] + back_quad[2].pos[0]) * 0.5 + 1.0) * 0.5 * 1280.0;
+            let qy_mid = (1.0 - (back_quad[0].pos[1] + back_quad[2].pos[1]) * 0.5) * 0.5 * 720.0;
+            assert_eq!(
+                retail_menu_hit_test((1280, 720), (qx_mid, qy_mid), &stage_view, Some(&atlas)),
+                RetailMenuHit::BackPrompt,
+                "clicking center of drawn KEYCAP_BACK icon must hit RetailMenuHit::BackPrompt"
+            );
         }
     }
 }

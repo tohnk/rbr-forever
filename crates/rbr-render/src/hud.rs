@@ -2392,6 +2392,10 @@ impl HudRenderer {
         self.generic_atlas.available
     }
 
+    pub(crate) fn generic_hud_atlas(&self) -> Option<&GenericHudAtlas> {
+        self.generic_atlas.available.then_some(&self.generic_atlas)
+    }
+
     /// Refreshes the packed `Generic/PC_Generic_*.bnk` driving HUD & bitmap font atlas when
     /// `game_root` transitions (`0` render pipeline rebuilds).
     pub(crate) fn reload_generic_atlas(
@@ -2551,6 +2555,14 @@ impl HudRenderer {
             if clean_video {
                 if let Some(rt) = &hud.replay_theater {
                     draw_replay_theater_bar(&mut b, rt, sw, sh, s);
+                }
+                // `R1-A6-4`: Still draw Pause Menu overlay when paused inside Clean Video replay (`[U]`)!
+                if let Some(pause) = &hud.pause_menu {
+                    if pause.retail_style {
+                        crate::retail_menu::draw_retail_pause_overlay(&mut b, pause, ui_locale, sw, sh);
+                    } else {
+                        draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, s);
+                    }
                 }
             } else if let Some(editor) = &hud.pacenote_editor
                 && hud.pause_menu.is_none()
