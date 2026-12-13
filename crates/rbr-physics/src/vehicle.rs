@@ -6144,7 +6144,28 @@ mod snapshot_tests {
         sim.powertrain.gear_popout_rattle_rads = 80.0;
         sim.state.forward_speed_mps = 10.0;
         sim.select_gear(0);
-        assert_eq!(sim.state.gear_popout_rattle_rads, 0.0, "A2-R3-4: rejected reverse must clear rattle");
+        assert!(
+            !sim.powertrain.gear_popped_out && sim.state.gear_popout_rattle_rads == 0.0,
+            "A2-R3-4: rejected reverse must clear gear_popped_out and rattle"
+        );
+
+        // `apply_setup` gear-count shrink while popped out in top gear must clear both flags.
+        let top_gear = sim.config.drive.gear_ratios.len().saturating_sub(1);
+        sim.powertrain.current_gear = top_gear;
+        sim.powertrain.target_gear = top_gear;
+        sim.powertrain.gear_engaged = false;
+        sim.powertrain.gear_popped_out = true;
+        sim.powertrain.gear_popout_rattle_rads = 80.0;
+        let mut shorter = sim.config.extract_setup();
+        shorter.number_of_gears = Some(5);
+        sim.apply_setup(&shorter, None);
+        assert!(
+            sim.powertrain.gear_engaged
+                && !sim.powertrain.gear_popped_out
+                && sim.powertrain.gear_popout_rattle_rads == 0.0
+                && sim.state.gear_popout_rattle_rads == 0.0,
+            "A2-R3-4: apply_setup gear clamp must clear gear_popped_out and rattle"
+        );
 
         sim.powertrain.gear_engaged = false;
         sim.powertrain.gear_popped_out = true;
@@ -6154,9 +6175,10 @@ mod snapshot_tests {
 
         // 4. 60 Hz `VehicleSim::update` with `auto_shift: true`: even when `update_auto_shift`
         //    re-engages on substep k+1 inside the same 16.6 ms frame, `frame_popout_rattle_rads`
-        //    must remain latched > 0.0 for `StageSession::update`.
+        //    must remain latched > 0.0 for `StageSession::update`, and a subsequent sub-`FIXED_DT`
+        //    (`steps == 0`) `update` must sync back to `powertrain.gear_popout_rattle_rads == 0.0`.
         let mut sim_auto = VehicleSim::new(
-            cfg,
+            cfg.clone(),
             TyreCompound::default_for(StageSurface::Tarmac),
             &stage,
             Vec3::new(0.0, 0.0, 1.0),
@@ -6179,6 +6201,47 @@ mod snapshot_tests {
         assert!(
             sim_auto.state.gear_popout_rattle_rads > 0.0,
             "A2-R3-4 / A4-R3-2: 60 Hz VehicleSim::update with auto_shift must latch pop-out rattle across substeps"
+        );
+        assert_eq!(sim_auto.powertrain.gear_popout_rattle_rads, 0.0);
+        sim_auto.update(&stage, CarInputs { auto_shift: true, ..CarInputs::default() }, 0.001);
+        assert_eq!(
+            sim_auto.state.gear_popout_rattle_rads, 0.0,
+            "A2-R3-4: sub-FIXED_DT steps==0 update must clear prior frame latch once powertrain rattle is 0"
+        );
+        // Conversely, while manually popped out, a sub-`FIXED_DT` (`steps == 0`) update preserves > 0.0.
+        sim_auto.powertrain.gear_engaged = false;
+        sim_auto.powertrain.gear_popped_out = true;
+        sim_auto.powertrain.gear_popout_rattle_rads = 64.0;
+        sim_auto.state.gear_popout_rattle_rads = 0.0;
+        sim_auto.update(&stage, CarInputs::default(), 0.001);
+        assert!(
+            (sim_auto.state.gear_popout_rattle_rads - 64.0).abs() < 1e-5,
+            "A2-R3-4: sub-FIXED_DT steps==0 update must preserve active manual pop-out rattle"
+        );
+
+        // 5. `raw_gear_ratio == 0.0` guard (`RBR!0x00505a3c`): popped-out gear with zero ratio
+        //    must return `0.0` (never `Inf`/`NaN`).
+        let mut cfg_zero = cfg;
+        cfg_zero.drive.gear_ratios[2] = 0.0;
+        let mut pt_zero = crate::drivetrain::PowertrainState::new(&cfg_zero);
+        let mut dmg_zero = dmg;
+        pt_zero.current_gear = 2;
+        pt_zero.target_gear = 2;
+        pt_zero.gear_engaged = false;
+        pt_zero.gear_popped_out = true;
+        pt_zero.engine_omega = 400.0;
+        let _ = crate::drivetrain::step_powertrain(
+            &cfg_zero,
+            &mut pt_zero,
+            &mut dmg_zero,
+            crate::drivetrain::PowertrainStepInput {
+                dt: FIXED_DT,
+                ..crate::drivetrain::PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            pt_zero.gear_popout_rattle_rads, 0.0,
+            "A2-R3-3: zero raw_gear_ratio must guard division and return 0.0 (`RBR!0x00505a3c`)"
         );
     }
 }
