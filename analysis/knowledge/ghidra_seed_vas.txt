@@ -214,3 +214,8 @@ rbr_sse_non4gb 0x0049ea80 func     post_b4 # CProfile::Deserialize (standalone b
 # ==============================================================================
 rbr_sse_non4gb     0x00476010 func completeness # Unindexed driveline helper containing NGP call_patch sites 0x004760eb & 0x00476101
 ngpfmod_daemon_x64 0x140002368 func completeness # Virtual-base this-adjuster thunk referenced from .rdata 0x140011bd8
+
+# ==============================================================================
+# Tier 4A Checkpoint Audit — Unindexed Font Spacing Vtable Slot (1 VA)
+# ==============================================================================
+rbr_sse_non4gb     0x00470090 func tier4a # CPC_View::GetFontSpacing (returns 1.0f Font 0 / 2.0f Fonts 1 & 3 in 640x480 virtual px; split from bogus FUN_004481b0 range)
