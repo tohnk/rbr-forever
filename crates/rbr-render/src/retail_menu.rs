@@ -697,6 +697,16 @@ fn draw_crimson_divider(
 /// Renders the authentic retail Warthog `CFrontEndDaemon` screen (`640×480` virtual canvas,
 /// `[NGP] centerMenu`, `PC_Generic_*.bnk` icons/logos/screenshots/fonts, sliding crimson cursor,
 /// modals, and On-Screen Keyboard).
+#[inline]
+fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
+    [
+        c[0].clamp(0.0, 1.0).powf(2.2),
+        c[1].clamp(0.0, 1.0).powf(2.2),
+        c[2].clamp(0.0, 1.0).powf(2.2),
+        c[3].clamp(0.0, 1.0),
+    ]
+}
+
 pub(crate) fn draw_retail_frontend(
     b: &mut HudBatch<'_>,
     view: &RetailFrontendView,
@@ -705,14 +715,14 @@ pub(crate) fn draw_retail_frontend(
     sh: f32,
 ) {
     let vp = RetailMenuViewport::compute(sw, sh, view.center_menu_4_3);
-    let crimson = RetailMenuColors::to_rect_srgb(view.palette.menu_selection);
-    let heading_blue = RetailMenuColors::to_sprite_srgb(view.palette.menu_heading);
-    let text_white = RetailMenuColors::to_sprite_srgb(view.palette.menu_text);
-    let icon_gray = RetailMenuColors::to_sprite_srgb(view.palette.menu_icon);
-    let cell_lit = RetailMenuColors::to_rect_srgb(view.palette.menu_cell_lit);
-    let cell_unlit = RetailMenuColors::to_rect_srgb(view.palette.menu_cell_unlit);
-    let scrim_col = RetailMenuColors::to_rect_srgb(view.palette.menu_ingame);
-    let disabled_text = [0.5, 0.5, 0.5, 1.0];
+    let crimson = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_selection));
+    let heading_blue = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_heading));
+    let text_white = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_text));
+    let icon_gray = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_icon));
+    let cell_lit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_cell_lit));
+    let cell_unlit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_cell_unlit));
+    let scrim_col = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_ingame));
+    let disabled_text = srgb(127, 127, 127, 1.0);
 
     // 1. Subtle outer screen scrim when no 3D `.arp` scene is loaded, or very light framing over 3D.
     if !view.has_3d_backdrop {
@@ -743,7 +753,7 @@ pub(crate) fn draw_retail_frontend(
             by,
             bw,
             cur_h,
-            [0.05, 0.055, 0.068, bg_alpha],
+            srgb(24, 26, 32, bg_alpha),
             0.42,
         );
     }
@@ -751,7 +761,7 @@ pub(crate) fn draw_retail_frontend(
     // For non-MainMenu pages, draw the authentic Warthog full-content dark slate panel so text
     // stays razor-sharp against bright 3D `.arp` backdrops while leaving left/top/bottom margins.
     if view.layout_kind != RetailPageLayoutKind::MainMenu {
-        let panel_alpha = if view.has_3d_backdrop { 0.76 } else { 0.92 };
+        let panel_alpha = if view.has_3d_backdrop { 0.80 } else { 0.94 };
         let panel_h = 408.0 * wipe;
         draw_feathered_panel(
             b,
@@ -760,7 +770,7 @@ pub(crate) fn draw_retail_frontend(
             34.0,
             584.0,
             panel_h,
-            [0.04, 0.045, 0.056, panel_alpha],
+            srgb(22, 24, 30, panel_alpha),
             0.48,
         );
         // Subtle top crimson rule framing the page header.
@@ -768,9 +778,9 @@ pub(crate) fn draw_retail_frontend(
         b.rect(rule[0], rule[1], rule[2], rule[3], crimson);
     } else {
         // Main Menu left translucent backdrop column behind the 9 retail items + RBR logo.
-        let left_alpha = if view.has_3d_backdrop { 0.62 } else { 0.88 };
+        let left_alpha = if view.has_3d_backdrop { 0.66 } else { 0.90 };
         let r = vp.rect(0.0, 0.0, 325.0, 480.0 * wipe);
-        b.rect(r[0], r[1], r[2], r[3], [0.03, 0.035, 0.045, left_alpha]);
+        b.rect(r[0], r[1], r[2], r[3], srgb(16, 18, 22, left_alpha));
     }
 
     // 3. Page Header / RBR Title Logo.
@@ -994,19 +1004,6 @@ pub(crate) fn draw_retail_frontend(
                 crimson
             };
             b.rect(cur_r[0], cur_r[1], cur_r[2], cur_r[3], cur_fill);
-            // Subtle orange-amber pointer marker (`0x518`) on Main Menu selected bar.
-            if view.layout_kind == RetailPageLayoutKind::MainMenu {
-                let _ = draw_sprite_fit(
-                    b,
-                    &vp,
-                    menu_sprites::POINTER_TRIANGLE,
-                    geom.cursor_x + geom.cursor_w - 16.0,
-                    cur_y + 4.0,
-                    12.0,
-                    12.0,
-                    [1.0, 0.9, 0.7, 0.95],
-                );
-            }
         }
 
         // Scroll up / down arrow indicators (`0x00d` ▲, `rbr_sse_non4gb:0x004a5250`).
@@ -1389,11 +1386,11 @@ fn draw_retail_right_panel(
     view: &RetailFrontendView,
     map3d_yaw_rad: f32,
 ) {
-    let heading_blue = RetailMenuColors::to_sprite_srgb(view.palette.menu_heading);
-    let text_white = RetailMenuColors::to_sprite_srgb(view.palette.menu_text);
-    let cell_lit = RetailMenuColors::to_rect_srgb(view.palette.menu_cell_lit);
-    let cell_unlit = RetailMenuColors::to_rect_srgb(view.palette.menu_cell_unlit);
-    let crimson = RetailMenuColors::to_rect_srgb(view.palette.menu_selection);
+    let heading_blue = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_heading));
+    let text_white = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_text));
+    let cell_lit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_cell_lit));
+    let cell_unlit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_cell_unlit));
+    let crimson = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_selection));
     let f0 = vp.font0_scale();
     let f0_sm = vp.font0_small_scale();
     let f1 = vp.font1_item_scale();
@@ -1841,12 +1838,12 @@ pub(crate) fn draw_retail_pause_overlay(
 ) {
     let vp = RetailMenuViewport::compute(sw, sh, pause.center_menu_4_3);
     let palette = RetailMenuColors::retail_default();
-    let crimson = RetailMenuColors::to_rect_srgb(palette.menu_selection);
-    let heading_blue = RetailMenuColors::to_sprite_srgb(palette.menu_heading);
-    let text_white = RetailMenuColors::to_sprite_srgb(palette.menu_text);
-    let scrim = RetailMenuColors::to_rect_srgb(palette.menu_ingame);
-    let cell_lit = RetailMenuColors::to_rect_srgb(palette.menu_cell_lit);
-    let cell_unlit = RetailMenuColors::to_rect_srgb(palette.menu_cell_unlit);
+    let crimson = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_selection));
+    let heading_blue = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(palette.menu_heading));
+    let text_white = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(palette.menu_text));
+    let scrim = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_ingame));
+    let cell_lit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_cell_lit));
+    let cell_unlit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_cell_unlit));
     let f1_hdr = vp.font1_heading_scale();
     let f0 = vp.font0_scale();
     let f0_sm = vp.font0_small_scale();
@@ -1856,13 +1853,18 @@ pub(crate) fn draw_retail_pause_overlay(
 
     // Left pause column panel (`Preset 18` / `CGameMenuDaemon` style).
     let panel_w = if pause.options_panel.is_some() { 564.0 } else { 310.0 };
-    draw_feathered_panel(b, &vp, 38.0, 36.0, panel_w, 398.0, [0.04, 0.045, 0.058, 0.88], 0.52);
+    draw_feathered_panel(b, &vp, 38.0, 36.0, panel_w, 398.0, srgb(22, 24, 30, 0.90), 0.52);
     let top_rule = vp.rect(38.0, 36.0, panel_w, 3.0);
     b.rect(top_rule[0], top_rule[1], top_rule[2], top_rule[3], crimson);
 
-    // Heading at `(55, 49)` + icon `0x4d1` (`CGameMenuDaemon` `0x0056eb40`).
+    // Heading at `(55, 49)` + active subpage icon or `0x4d1` (`CGameMenuDaemon` `0x0056eb40`).
     let mut hx = 55.0;
-    if draw_sprite_fit(b, &vp, menu_sprites::ICON_OPTIONS, 52.0, 46.0, 30.0, 30.0, text_white) {
+    let icon_id = pause
+        .options_panel
+        .as_ref()
+        .and_then(|p| p.icon_sprite)
+        .unwrap_or(menu_sprites::ICON_OPTIONS);
+    if draw_sprite_fit(b, &vp, icon_id, 52.0, 46.0, 30.0, 30.0, text_white) {
         hx = 90.0;
     }
     let header_txt = pause
@@ -2000,18 +2002,18 @@ pub(crate) fn draw_retail_stage_results_overlay(
 ) {
     let vp = RetailMenuViewport::compute(sw, sh, center_menu_4_3);
     let palette = RetailMenuColors::retail_default();
-    let crimson = RetailMenuColors::to_rect_srgb(palette.menu_selection);
-    let heading_blue = RetailMenuColors::to_sprite_srgb(palette.menu_heading);
-    let text_white = RetailMenuColors::to_sprite_srgb(palette.menu_text);
-    let scrim = RetailMenuColors::to_rect_srgb(palette.menu_ingame);
-    let cell_lit = RetailMenuColors::to_rect_srgb(palette.menu_cell_lit);
-    let cell_unlit = RetailMenuColors::to_rect_srgb(palette.menu_cell_unlit);
+    let crimson = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_selection));
+    let heading_blue = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(palette.menu_heading));
+    let text_white = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(palette.menu_text));
+    let scrim = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_ingame));
+    let cell_lit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_cell_lit));
+    let cell_unlit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(palette.menu_cell_unlit));
     let f1_hdr = vp.font1_heading_scale();
     let f0 = vp.font0_scale();
     let f0_sm = vp.font0_small_scale();
 
     b.rect(0.0, 0.0, sw, sh, scrim);
-    draw_feathered_panel(b, &vp, 28.0, 34.0, 584.0, 404.0, [0.04, 0.045, 0.058, 0.92], 0.56);
+    draw_feathered_panel(b, &vp, 28.0, 34.0, 584.0, 404.0, srgb(22, 24, 30, 0.92), 0.56);
     let top_rule = vp.rect(28.0, 34.0, 584.0, 3.0);
     b.rect(top_rule[0], top_rule[1], top_rule[2], top_rule[3], crimson);
 

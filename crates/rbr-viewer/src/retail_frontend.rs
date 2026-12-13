@@ -3602,3 +3602,338 @@ pub fn handle_retail_mouse_wheel(menu: &mut LauncherMenu, delta_rows: isize) -> 
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn make_retail_menu(tag: &str) -> (LauncherMenu, PathBuf) {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_tier4a_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut menu = LauncherMenu::new(&root, tmp.clone(), None, None, "dry", true, true);
+        menu.enable_retail_frontend(true, None);
+        (menu, tmp)
+    }
+
+    #[test]
+    fn tier4a_select_profile_to_main_menu_9_items_and_007s_repeat_debounce() {
+        let (mut menu, tmp) = make_retail_menu("main_menu");
+        if !menu.profiles.is_empty() {
+            assert_eq!(menu.retail_fe.current_page(), RetailPageId::SelectProfile);
+            let _ = menu.handle_key(KeyCode::Enter, false);
+        }
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::MainMenu);
+        let view = build_retail_frontend_view(&menu, None);
+        assert_eq!(view.layout_kind, RetailPageLayoutKind::MainMenu);
+        assert_eq!(view.items.len(), 9, "FE[0] Main Menu must have exact 9 retail items");
+        let labels: Vec<&str> = view.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "RALLY SCHOOL",
+                "QUICK RALLY",
+                "RALLY SEASON",
+                "MULTIPLAYER",
+                "RICHARD BURNS CHALLENGE",
+                "DRIVER PROFILE",
+                "OPTIONS",
+                "CREDITS",
+                "EXIT",
+            ]
+        );
+
+        // `0.07 s` auto-repeat debounce (`0x0072c07c`): first repeat fires & sets cooldown,
+        // immediate second repeat is ignored, and repeat after `0.08 s` tick fires again.
+        let _ = menu.handle_key_with_repeat(KeyCode::ArrowDown, false, true);
+        assert_eq!(menu.retail_fe.selected_for(RetailPageId::MainMenu), 1);
+        let _ = menu.handle_key_with_repeat(KeyCode::ArrowDown, false, true);
+        assert_eq!(
+            menu.retail_fe.selected_for(RetailPageId::MainMenu),
+            1,
+            "second repeat within 0.07s cooldown must be suppressed"
+        );
+        menu.tick_menu_animations(0.08);
+        assert!(
+            (menu.retail_fe.cursor_slot_anim - 1.0).abs() < 0.01,
+            "0.06s cursor slide must converge within 0.08s"
+        );
+        let _ = menu.handle_key_with_repeat(KeyCode::ArrowDown, false, true);
+        assert_eq!(menu.retail_fe.selected_for(RetailPageId::MainMenu), 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tier4a_quick_rally_flow_rbc_par_grading_and_stage_screenshots() {
+        let (mut menu, tmp) = make_retail_menu("qr_rbc");
+        if menu.catalog.stages.is_empty() || menu.catalog.cars.is_empty() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        // Navigate: Main Menu -> [1] Quick Rally -> Country -> Stage -> Weather -> Car -> Setup -> Launch
+        let _ = menu.handle_key(KeyCode::ArrowDown, false);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallyCountry);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert!(matches!(
+            menu.retail_fe.current_page(),
+            RetailPageId::QuickRallyStage { category_idx: 0 }
+        ));
+        let st_view = build_retail_frontend_view(&menu, None);
+        if let Some(RetailRightPanel::StagePreview { screenshot_sprite, .. }) = st_view.right_panel {
+            assert!(
+                screenshot_sprite.is_some(),
+                "classic England stage must resolve a 0x520..=0x538 screenshot sprite"
+            );
+        } else {
+            panic!("QuickRallyStage must build StagePreview right panel");
+        }
+        // Switch category with ArrowRight -> RSF/BTB -> Weather -> Car -> class filter -> Setup -> Drive
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallyWeather);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallyCar);
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert_eq!(menu.retail_fe.car_class_filter, 1);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallySetup);
+        let launch_cmd = menu.handle_key(KeyCode::Enter, false);
+        assert!(matches!(launch_cmd, MenuCommand::LaunchDrive { .. }));
+        assert_eq!(*menu.effective_launch_mode(), ActiveRunMode::SingleStage);
+
+        // Standalone Richard Burns Challenge flow (`FE[13] -> FE[15] -> FE[14] -> FE[17]`):
+        menu.open = true;
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.set_selected(RetailPageId::MainMenu, 4);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::RbcWelcome);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::RbcStageSelect);
+        let rbc_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(rbc_view.items.len(), 7, "RBC must list all 7 official rbctimes.ini stages");
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::RbcCarSelect);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::RbcSetup);
+        let rbc_cmd = menu.handle_key(KeyCode::Enter, false);
+        assert!(matches!(rbc_cmd, MenuCommand::LaunchDrive { .. }));
+        let _ = menu.commit_launched_drive();
+        assert_eq!(
+            menu.active_run_mode,
+            ActiveRunMode::RichardBurnsChallenge { stage_id: 13 }
+        );
+
+        // Verify RBC win vs try-again grading and `retail_style == true` Post-Stage Results!
+        if let Some(par) = menu.rbc_times.get(13) {
+            let win_time = (par.finish_s - 2.5).max(10.0);
+            let _ = menu.submit_finish_for_context_with_meta(
+                "Maps/track-13_M",
+                win_time,
+                0.0,
+                Some(par.cp1_s - 0.5),
+                Some(par.cp2_s - 1.0),
+                "Test Car",
+                None,
+                None,
+                None,
+                rbr_physics::VehicleDamageState::default(),
+                None,
+                None,
+                None,
+                None,
+            );
+            assert!(
+                menu.last_finish_note.as_deref().unwrap_or("").contains("WON"),
+                "beating RB par must record WIN note"
+            );
+            let res = rbr_gameplay::StageResult {
+                raw_time_s: win_time,
+                penalties_s: 0.0,
+                total_time_s: win_time,
+                split1_s: Some(par.cp1_s - 0.5),
+                split2_s: Some(par.cp2_s - 1.0),
+                false_start: false,
+                resets_count: 0,
+                impact_count: 0,
+                tyres_changed: 0,
+                max_speed_kmh: 160.0,
+                retired_reason: None,
+            };
+            let overlay = menu.build_post_stage_results_for_car(
+                &res,
+                "Maps/track-13_M",
+                "HARWOOD FOREST",
+                None,
+                None,
+            );
+            assert!(overlay.retail_style, "retail mode must render retail Post-Stage Results");
+            assert!(overlay.title.contains("WIN"));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tier4a_options_plugins_modals_unsaved_garage_and_osk_dollar_rejection() {
+        let (mut menu, tmp) = make_retail_menu("modals_osk");
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+
+        // 1. Confirm Exit modal (`Esc` on Main Menu when `!can_resume`, default btn = NO; ArrowLeft -> YES -> Quit)
+        let cmd_esc = menu.handle_key(KeyCode::Escape, false);
+        assert!(matches!(cmd_esc, MenuCommand::None));
+        assert_eq!(
+            menu.retail_fe.modal.as_ref().map(|m| &m.action),
+            Some(&RetailModalAction::ConfirmExit)
+        );
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        let cmd_quit = menu.handle_key(KeyCode::Enter, false);
+        assert!(matches!(cmd_quit, MenuCommand::Quit));
+
+        // 2. Options -> Plugins (`FE[132] -> FE[131]`), Audio (`7` rows), Gears (`4` rows), Change Folder
+        menu.retail_fe.push_page(RetailPageId::OptionsMain);
+        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 1); // Audio
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::OptionsAudio);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 7);
+        let _ = menu.handle_key(KeyCode::Escape, false);
+
+        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 4); // Gears
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::OptionsGears);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 4);
+        let _ = menu.handle_key(KeyCode::Escape, false);
+
+        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 5); // Plugins
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::PluginsList);
+        let _ = menu.handle_key(KeyCode::ArrowDown, false); // NGP 7.5
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(
+            menu.retail_fe.current_page(),
+            RetailPageId::PluginHost { plugin_idx: 1 }
+        );
+        let _ = menu.handle_key(KeyCode::Escape, false);
+        let _ = menu.handle_key(KeyCode::Escape, false);
+
+        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 7); // Change Game Folder
+        let folder_cmd = menu.handle_key(KeyCode::Enter, false);
+        assert!(matches!(folder_cmd, MenuCommand::OpenGameFolderSetup));
+
+        // 3. Unsaved Garage modal (`0x39`)
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::GarageHub);
+        menu.retail_fe.garage_dirty = true;
+        let _ = menu.handle_key(KeyCode::Escape, false);
+        assert_eq!(
+            menu.retail_fe.modal.as_ref().map(|m| &m.action),
+            Some(&RetailModalAction::ConfirmUnsavedGarage)
+        );
+        // Select button 1 ("DISCARD") and confirm -> pops GarageHub back to MainMenu!
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert!(menu.retail_fe.modal.is_none());
+        assert!(!menu.retail_fe.garage_dirty);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::MainMenu);
+
+        // 4. `COnScreenKeyboard`: rejects `'$'` (`0x24`), accepts ASCII, creates `MULLIGATAWNY` profile!
+        menu.retail_fe.push_page(RetailPageId::ProfileBrowser);
+        let create_row = menu.profiles.len();
+        menu.retail_fe.set_selected(RetailPageId::ProfileBrowser, create_row);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert!(menu.retail_fe.osk.is_some());
+        assert!(
+            !menu.handle_text_char('$'),
+            "retail COnScreenKeyboard must reject '$' (0x24)"
+        );
+        for ch in "mulligatawny".chars() {
+            assert!(menu.handle_text_char(ch));
+        }
+        assert_eq!(
+            menu.retail_fe.osk.as_ref().unwrap().input_text,
+            "MULLIGATAWNY"
+        );
+        // Move to `OK` key (`42`) and press Enter!
+        menu.retail_fe.osk.as_mut().unwrap().selected_key = 42;
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert!(menu.retail_fe.osk.is_none());
+        assert!(menu.active_profile_name().eq_ignore_ascii_case("MULLIGATAWNY"));
+        assert!(
+            menu.active_profile().is_some_and(|p| p.mulligatawny_unlocked),
+            "creating MULLIGATAWNY profile via OSK must unlock all stock content"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tier4a_all_retail_dls_camera_cuts_and_centered_mouse_hit_test() {
+        let (mut menu, tmp) = make_retail_menu("dls_mouse");
+        let mut seen_main_events = std::collections::HashSet::new();
+        let all_frontend_pages = [
+            RetailPageId::SelectProfile,
+            RetailPageId::MainMenu,
+            RetailPageId::Credits,
+            RetailPageId::RallySchoolHub,
+            RetailPageId::QuickRallyCountry,
+            RetailPageId::QuickRallyStage { category_idx: 0 },
+            RetailPageId::QuickRallyCar,
+            RetailPageId::RallySeasonHub,
+            RetailPageId::MultiplayerHub,
+            RetailPageId::RbcWelcome,
+            RetailPageId::DriverProfileHub,
+            RetailPageId::ProfileBrowser,
+            RetailPageId::GarageHub,
+            RetailPageId::OptionsMain,
+        ];
+        for p in all_frontend_pages {
+            menu.retail_fe.set_root(p);
+            let (set, ev) = menu.retail_fe.desired_dls_camera(false);
+            assert_eq!(set, "MainMenu");
+            seen_main_events.insert(ev);
+        }
+        assert_eq!(
+            seen_main_events.len(),
+            14,
+            "all 14 retail track-4_M.dls camera cuts must be uniquely mapped: {seen_main_events:?}"
+        );
+
+        let mut seen_sp_events = std::collections::HashSet::new();
+        for p in [
+            RetailPageId::RallySeasonHub,
+            RetailPageId::ServiceParkRepair,
+            RetailPageId::ServiceParkTyres,
+            RetailPageId::GarageHub,
+        ] {
+            menu.retail_fe.set_root(p);
+            let (set, ev) = menu.retail_fe.desired_dls_camera(true);
+            assert_eq!(set, "Driveline");
+            seen_sp_events.insert(ev);
+        }
+        assert_eq!(seen_sp_events.len(), 4, "all 4 Service Park DLS cuts must be mapped");
+
+        // Mouse hit-test with `center_menu_4_3 = true` at 1920x1080 (offset_x = 240, view_w = 1440):
+        menu.center_menu_4_3 = true;
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        // Click in left pillarbox (x=60) -> miss!
+        let (_, hit_pillar) = menu.handle_mouse_click((1920, 1080), 60.0, 500.0, false);
+        assert!(!hit_pillar, "click in 4:3 pillarbox wing must return miss");
+        // Click inside item 1 ("QUICK RALLY") at virtual (180, 189 + 25.55 + 8) -> pushes QuickRallyCountry!
+        let vp = rbr_render::RetailMenuViewport::compute(1920.0, 1080.0, true);
+        let pitch = 230.0 / 9.0;
+        let (_, hit_qr) = menu.handle_mouse_click(
+            (1920, 1080),
+            vp.vx(180.0),
+            vp.vy(189.0 + pitch + 8.0),
+            false,
+        );
+        assert!(hit_qr, "click on Quick Rally button must hit");
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallyCountry);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

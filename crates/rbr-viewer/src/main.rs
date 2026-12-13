@@ -116,13 +116,14 @@ use rbr_render::{
     REPLAY_SPEED_STEPS, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot, RenderError,
     RenderQualityConfig, Renderer, RendererConfig, ReplayCameraPill,
     ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
-    ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
+    ReplayTheaterOverlay, RetailMenuItem, RetailMenuItemKind, RetailPauseOptionsPanel, SceneData,
+    SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
     SkidmarkTable, StageLoadOptions, StageWear, StartClockDisplayState, TyreKind, VehicleLightState,
     WheelEffectInput, WindscreenOverlayInput, adapter_supports_msaa_4x,
     arp_pose_to_backdrop_body_matrix, eval_camera_lens_dirt_rate, global_asset_cache,
     load_car_into_scene_with_cache, load_stage_with_cache, pacenote_editor_hit_test,
     pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction,
-    sample_backdrop_col_floor_z, save_png, setup_hit_test,
+    retail_pause_hit_test, sample_backdrop_col_floor_z, save_png, setup_hit_test,
     spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
@@ -149,23 +150,40 @@ use crate::menu::{
     CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
 };
 
-const PAUSE_IDX_RESUME: usize = 0;
-const PAUSE_IDX_RESTART: usize = 1;
-const PAUSE_IDX_CFH: usize = 2;
+#[cfg(test)]
 const PAUSE_IDX_PACENOTE_EDITOR: usize = 3;
+#[cfg(test)]
 const PAUSE_IDX_CONTROLS: usize = 4;
+#[cfg(test)]
 const PAUSE_IDX_LAUNCHER: usize = 5;
-const PAUSE_IDX_EXIT: usize = 6;
 
-const PAUSE_MENU_ITEMS: [&str; 7] = [
-    "RESUME STAGE",
-    "RESTART STAGE",
-    "CALL FOR HELP (+10S)",
-    "PACENOTE EDITOR [O]",
-    "CONTROLS & KEYBINDINGS",
-    "STAGE & CAR LAUNCHER",
-    "RETIRE / EXIT",
-];
+/// Mode-specific retail `CGameMenuDaemon` Pause actions (`rbr_sse_non4gb:0x0056c360`, `0x0056f390`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseAction {
+    Resume,
+    CallForHelp,
+    Options,
+    RestartStage,
+    PacenoteEditor,
+    ChangeReplayCamera,
+    RestartReplay,
+    ExitToMainMenu,
+    RetireFromStage,
+    QuitDesktop,
+    // Legacy-only direct-to-tab shortcuts kept when `!menu.retail_fe.enabled`.
+    LegacyControlsTab,
+    LegacyLauncherTab,
+}
+
+/// Active retail `CGameMenuDaemon` Pause Options subpage (`GM[5..12,55,56]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseOptionsPage {
+    Hub,
+    Screen,
+    Audio,
+    Pacenotes,
+    Controls,
+}
 
 #[derive(Clone)]
 struct CliArgs {
@@ -7737,6 +7755,9 @@ fn run_window_app(
         pause_menu_force_overlay: false,
         pause_menu_selected: 0,
         pause_menu_hovered: None,
+        pause_options_page: None,
+        pause_options_selected: 0,
+        pause_options_hovered: None,
         pacenote_editor: None,
         car_camera_overrides: CarCameraOverrides::default(),
         effective_car_ini: None,
@@ -9046,6 +9067,10 @@ struct ViewerApp {
     pause_menu_force_overlay: bool,
     pause_menu_selected: usize,
     pause_menu_hovered: Option<usize>,
+    /// Active retail `CGameMenuDaemon` in-game Pause Options subpage (`GM[5..12,55,56]`).
+    pause_options_page: Option<PauseOptionsPage>,
+    pause_options_selected: usize,
+    pause_options_hovered: Option<usize>,
     pacenote_editor: Option<PaceNoteEditorSession>,
     car_camera_overrides: CarCameraOverrides,
     effective_car_ini: Option<CarIniData>,
@@ -9348,16 +9373,276 @@ impl ViewerApp {
             && !self.pause_menu_force_overlay
     }
 
+    /// Resolves the ordered list of `(PauseAction, label)` rows for the active driving/replay mode.
+    /// In retail mode (`self.menu.retail_fe.enabled`), matches `CGameMenuDaemon::OpenPauseMenu`
+    /// (`rbr_sse_non4gb:0x0056c360`): `GM[2]` Season/Hotseat hides `Restart Stage` and `Exit To Main Menu`;
+    /// `GM[43/46]` Rally School hides `Call For Help`; `GM[25/26]` Replay shows Change Camera & Restart Replay.
+    fn active_pause_actions(&self) -> Vec<(PauseAction, String)> {
+        let cfh_penalty_s = self.rig.as_ref().map_or_else(
+            || outside_assistance_rule_for_menu(&self.menu).penalty_s(),
+            |r| r.session.outside_assistance_penalty_s(),
+        );
+        if !self.menu.retail_fe.enabled {
+            let labels = self.menu.build_pause_menu_items(cfh_penalty_s);
+            let acts = [
+                PauseAction::Resume,
+                PauseAction::RestartStage,
+                PauseAction::CallForHelp,
+                PauseAction::PacenoteEditor,
+                PauseAction::LegacyControlsTab,
+                PauseAction::LegacyLauncherTab,
+                PauseAction::QuitDesktop,
+            ];
+            return acts
+                .into_iter()
+                .zip(labels)
+                .collect();
+        }
+        if self.replay_rig.is_some() {
+            return vec![
+                (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME REPLAY")),
+                (PauseAction::ChangeReplayCamera, "CHANGE CAMERA".to_string()),
+                (PauseAction::RestartReplay, self.menu.tr_ui("RESTART", "RESTART REPLAY")),
+                (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
+                (PauseAction::ExitToMainMenu, self.menu.tr_ui("EXIT2MM", "EXIT TO MAIN MENU")),
+                (PauseAction::QuitDesktop, self.menu.tr_ui("EXIT", "QUIT TO DESKTOP")),
+            ];
+        }
+        match self.menu.active_run_mode {
+            ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => vec![
+                // `GM[2]` Rally Season / Hotseat (`0x0056c360`): NO Restart Stage, NO Exit To Main Menu!
+                (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME STAGE")),
+                (
+                    PauseAction::CallForHelp,
+                    format!("{} (+{cfh_penalty_s:.0}S)", self.menu.tr_ui("HELPCALL", "CALL FOR HELP")),
+                ),
+                (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
+                (
+                    PauseAction::PacenoteEditor,
+                    format!("{} [O]", self.menu.tr_ui("PACENOTES", "PACENOTE EDITOR")),
+                ),
+                (PauseAction::RetireFromStage, self.menu.tr_ui("RETIRE", "RETIRE FROM STAGE")),
+            ],
+            ActiveRunMode::RallySchool { .. } => vec![
+                // `GM[43/46]` Rally School (`0x0056c360`): NO Call For Help!
+                (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME LESSON")),
+                (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
+                (PauseAction::RestartStage, self.menu.tr_ui("RESTART", "RESTART LESSON")),
+                (PauseAction::ExitToMainMenu, "EXIT TO RALLY SCHOOL".to_string()),
+            ],
+            ActiveRunMode::SingleStage | ActiveRunMode::RichardBurnsChallenge { .. } => vec![
+                // `GM[1]` Quick Rally / RBC (`0x0056c360`): full action list.
+                (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME STAGE")),
+                (
+                    PauseAction::CallForHelp,
+                    format!("{} (+{cfh_penalty_s:.0}S)", self.menu.tr_ui("HELPCALL", "CALL FOR HELP")),
+                ),
+                (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
+                (PauseAction::RestartStage, self.menu.tr_ui("RESTART", "RESTART STAGE")),
+                (
+                    PauseAction::PacenoteEditor,
+                    format!("{} [O]", self.menu.tr_ui("PACENOTES", "PACENOTE EDITOR")),
+                ),
+                (PauseAction::ExitToMainMenu, self.menu.tr_ui("EXIT2MM", "EXIT TO MAIN MENU")),
+                (PauseAction::QuitDesktop, self.menu.tr_ui("RETIRE", "RETIRE / QUIT")),
+            ],
+        }
+    }
+
+    /// Builds the live in-game Pause Options subpage panel (`GM[5]` Hub -> `GM[6..9,56]`).
+    fn build_pause_options_panel(&self, page: PauseOptionsPage) -> RetailPauseOptionsPanel {
+        use rbr_formats::generic_bnk::menu_sprites;
+        let to_item = |r: &rbr_render::MenuPanelRow| -> RetailMenuItem {
+            let kind = if let Some(fill) = r.bar_01 {
+                RetailMenuItemKind::Slider { fill_01: fill }
+            } else if let Some(chk) = r.checked {
+                RetailMenuItemKind::Toggle { on: chk }
+            } else if !r.value_text.is_empty() {
+                RetailMenuItemKind::ListCycle
+            } else {
+                RetailMenuItemKind::Button
+            };
+            RetailMenuItem {
+                label: r.label.clone(),
+                value_text: r.value_text.clone(),
+                kind,
+                icon_sprite: None,
+                checked: r.checked,
+                badge: r.badge.clone().map(|b| (b, r.badge_tone)),
+                help_text: None,
+            }
+        };
+        let (title, icon_sprite, items) = match page {
+            PauseOptionsPage::Hub => (
+                self.menu.tr_ui("OPTIONS", "OPTIONS"),
+                Some(menu_sprites::ICON_OPTIONS),
+                vec![
+                    RetailMenuItem::button(self.menu.tr_ui("SCREEN", "SCREEN & HUD")),
+                    RetailMenuItem::button(self.menu.tr_ui("AUDIO", "AUDIO MIXER")),
+                    RetailMenuItem::button(self.menu.tr_ui("PACENOTES", "PACENOTES")),
+                    RetailMenuItem::button(self.menu.tr_ui("INPUT", "CONTROLS & FFB")),
+                    RetailMenuItem::button(self.menu.tr_ui("BACK", "BACK")),
+                ],
+            ),
+            PauseOptionsPage::Screen => {
+                let p = self.menu.build_controls_audio_hud_panel();
+                (
+                    self.menu.tr_ui("SCREEN", "SCREEN & HUD"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    p.left_rows.iter().skip(13).map(to_item).collect(),
+                )
+            }
+            PauseOptionsPage::Audio => {
+                let p = self.menu.build_controls_audio_hud_panel();
+                (
+                    self.menu.tr_ui("AUDIO", "AUDIO MIXER"),
+                    Some(menu_sprites::ICON_MUSIC),
+                    p.left_rows.iter().take(7).map(to_item).collect(),
+                )
+            }
+            PauseOptionsPage::Pacenotes => {
+                let gen_p = self.menu.build_controls_general_panel();
+                let aud_p = self.menu.build_controls_audio_hud_panel();
+                let mut rows: Vec<RetailMenuItem> =
+                    gen_p.left_rows.iter().skip(10).take(2).map(to_item).collect();
+                rows.extend(aud_p.left_rows.iter().skip(7).take(6).map(to_item));
+                (
+                    self.menu.tr_ui("PACENOTES", "PACENOTES"),
+                    Some(menu_sprites::ICON_MUSIC),
+                    rows,
+                )
+            }
+            PauseOptionsPage::Controls => {
+                let p = self.menu.build_controls_camera_ffb_panel();
+                let mut rows: Vec<RetailMenuItem> =
+                    p.left_rows.iter().skip(5).take(4).map(to_item).collect();
+                rows.extend(p.left_rows.iter().skip(17).take(4).map(to_item));
+                (
+                    self.menu.tr_ui("INPUT", "CONTROLS & FFB"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    rows,
+                )
+            }
+        };
+        let sel = self
+            .pause_options_selected
+            .min(items.len().saturating_sub(1));
+        RetailPauseOptionsPanel {
+            title,
+            icon_sprite,
+            items,
+            selected_idx: sel,
+            hovered_idx: self.pause_options_hovered,
+        }
+    }
+
+    /// Handles navigation & live in-stage setting edits inside `GM[5..12,55,56]` Pause Options.
+    fn handle_pause_options_key_headless(&mut self, code: KeyCode) -> bool {
+        let Some(page) = self.pause_options_page else {
+            return false;
+        };
+        let panel = self.build_pause_options_panel(page);
+        let len = panel.items.len().max(1);
+        let cur = self.pause_options_selected.min(len - 1);
+        match code {
+            KeyCode::Escape | KeyCode::Backspace => {
+                self.play_ui_sfx(UiSfxKind::Back);
+                self.pause_options_page = match page {
+                    PauseOptionsPage::Hub => None,
+                    _ => Some(PauseOptionsPage::Hub),
+                };
+                self.pause_options_selected = 0;
+                self.pause_options_hovered = None;
+                return false;
+            }
+            KeyCode::ArrowUp | KeyCode::KeyW => {
+                self.play_ui_sfx(UiSfxKind::CursorUp);
+                self.pause_options_selected = if cur == 0 { len - 1 } else { cur - 1 };
+                return false;
+            }
+            KeyCode::ArrowDown | KeyCode::KeyS => {
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+                self.pause_options_selected = (cur + 1) % len;
+                return false;
+            }
+            _ => {}
+        }
+        if page == PauseOptionsPage::Hub {
+            if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                match cur {
+                    0 => self.pause_options_page = Some(PauseOptionsPage::Screen),
+                    1 => self.pause_options_page = Some(PauseOptionsPage::Audio),
+                    2 => self.pause_options_page = Some(PauseOptionsPage::Pacenotes),
+                    3 => self.pause_options_page = Some(PauseOptionsPage::Controls),
+                    _ => self.pause_options_page = None,
+                }
+                self.pause_options_selected = 0;
+                self.pause_options_hovered = None;
+            }
+            return false;
+        }
+        if matches!(
+            code,
+            KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space
+        ) {
+            let prev_tab = self.menu.active_tab;
+            let prev_sub = self.menu.controls_sub_page;
+            self.menu.active_tab = MenuTab::Controls;
+            match page {
+                PauseOptionsPage::Screen => {
+                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
+                    self.menu.selected_audio_hud_row = 13 + cur;
+                }
+                PauseOptionsPage::Audio => {
+                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
+                    self.menu.selected_audio_hud_row = cur;
+                }
+                PauseOptionsPage::Pacenotes => {
+                    if cur < 2 {
+                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::GeneralAndKeys;
+                        self.menu.selected_control_row = 10 + cur;
+                    } else {
+                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
+                        self.menu.selected_audio_hud_row = 7 + (cur - 2);
+                    }
+                }
+                PauseOptionsPage::Controls => {
+                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
+                    self.menu.selected_camera_ffb_row = if cur < 4 { 5 + cur } else { 17 + (cur - 4) };
+                }
+                PauseOptionsPage::Hub => {}
+            }
+            let cmd = self.menu.handle_key_legacy_direct(code, true);
+            self.menu.active_tab = prev_tab;
+            self.menu.controls_sub_page = prev_sub;
+            self.play_ui_sfx(UiSfxKind::CursorDown);
+            return self.execute_menu_command_headless(cmd);
+        }
+        false
+    }
+
     fn build_pause_overlay(&self) -> Option<PauseMenuOverlay> {
         if !self.pause_menu_open || self.is_pause_clean_freeze() {
             return None;
         }
-        let stage_name = self
-            .rig
-            .as_ref()
-            .map_or_else(|| "STAGE".to_string(), |r| r.session.stage_name.to_uppercase());
+        let stage_name = self.rig.as_ref().map_or_else(
+            || {
+                self.replay_rig.as_ref().map_or_else(
+                    || "STAGE".to_string(),
+                    |rr| rr.player.recording.header.stage_spec.to_uppercase(),
+                )
+            },
+            |r| r.session.stage_name.to_uppercase(),
+        );
         let subtitle = self.rig.as_ref().map_or_else(
-            || self.menu.tr_ui("PAUSED", "PAUSED"),
+            || {
+                if self.replay_rig.is_some() {
+                    self.menu.tr_ui("REPLAY", "REPLAY PAUSED")
+                } else {
+                    self.menu.tr_ui("PAUSED", "PAUSED")
+                }
+            },
             |r| {
                 format!(
                     "{}  |  {} {}  |  DMG {:.0}%",
@@ -9368,20 +9653,23 @@ impl ViewerApp {
                 )
             },
         );
-        let cfh_penalty_s = self.rig.as_ref().map_or_else(
-            || outside_assistance_rule_for_menu(&self.menu).penalty_s(),
-            |r| r.session.outside_assistance_penalty_s(),
-        );
-        let items = self.menu.build_pause_menu_items(cfh_penalty_s);
+        let actions = self.active_pause_actions();
+        let items: Vec<String> = actions.into_iter().map(|(_, lbl)| lbl).collect();
+        let selected = self
+            .pause_menu_selected
+            .min(items.len().saturating_sub(1));
+        let options_panel = self
+            .pause_options_page
+            .map(|p| self.build_pause_options_panel(p));
         Some(PauseMenuOverlay {
             stage_name,
             subtitle,
             items,
-            selected: self.pause_menu_selected,
+            selected,
             hovered: self.pause_menu_hovered,
-            center_menu_4_3: false,
-            retail_style: false,
-            options_panel: None,
+            center_menu_4_3: self.menu.center_menu_4_3,
+            retail_style: self.menu.retail_fe.enabled,
+            options_panel,
         })
     }
 
@@ -11068,41 +11356,129 @@ impl ViewerApp {
 
     fn activate_pause_menu_choice_headless(&mut self, idx: usize) -> bool {
         self.pause_menu_force_overlay = false;
-        match idx {
-            PAUSE_IDX_RESUME => {
-                // Resume Stage
+        let actions = self.active_pause_actions();
+        let Some(action) = actions.get(idx).map(|(a, _)| *a) else {
+            return false;
+        };
+        match action {
+            PauseAction::Resume => {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
                 self.close_pacenote_editor();
                 self.keys_down.clear();
                 self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
-            PAUSE_IDX_RESTART => {
-                // Restart Stage
+            PauseAction::RestartStage => {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
                 self.trigger_full_restart();
                 self.keys_down.clear();
                 self.last_frame = Instant::now();
             }
-            PAUSE_IDX_CFH => {
-                // Call for Help (dynamic retail +10s/+20s/+35s)
+            PauseAction::CallForHelp => {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
                 self.close_pacenote_editor();
                 self.trigger_call_for_help();
                 self.keys_down.clear();
                 self.last_frame = Instant::now();
             }
-            PAUSE_IDX_PACENOTE_EDITOR => {
-                // In-Game Pacenote Editor (`[O]`)
+            PauseAction::Options => {
+                // Retail `GM[5]` in-game Pause Options Hub!
+                self.pause_options_page = Some(PauseOptionsPage::Hub);
+                self.pause_options_selected = 0;
+                self.pause_options_hovered = None;
+            }
+            PauseAction::PacenoteEditor => {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
                 self.open_pacenote_editor();
             }
-            PAUSE_IDX_CONTROLS => {
-                // Controls & Keybindings
+            PauseAction::ChangeReplayCamera => {
+                self.cycle_replay_camera();
+            }
+            PauseAction::RestartReplay => {
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
+                if let Some(rrig) = self.replay_rig.as_mut() {
+                    rrig.player.time_s = 0.0;
+                    rrig.player.paused = false;
+                }
+                self.keys_down.clear();
+                self.last_frame = Instant::now();
+            }
+            PauseAction::ExitToMainMenu => {
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
+                self.close_pacenote_editor();
+                self.input_mgr.stop_ffb();
+                self.reset_mouse_drag();
+                self.reset_replay_scrub_drag();
+                if self.menu.retail_fe.enabled {
+                    match self.menu.active_run_mode {
+                        ActiveRunMode::RallySchool { lesson_idx } => {
+                            self.menu
+                                .retail_fe
+                                .set_root(crate::retail_frontend::RetailPageId::MainMenu);
+                            self.menu
+                                .retail_fe
+                                .push_page(crate::retail_frontend::RetailPageId::RallySchoolHub);
+                            self.menu.retail_fe.push_page(
+                                crate::retail_frontend::RetailPageId::RallySchoolLessons {
+                                    advanced: lesson_idx >= 6,
+                                },
+                            );
+                        }
+                        _ => {
+                            self.menu
+                                .retail_fe
+                                .set_root(crate::retail_frontend::RetailPageId::MainMenu);
+                        }
+                    }
+                }
+                self.menu.open = true;
+                self.keys_down.clear();
+            }
+            PauseAction::RetireFromStage => {
+                // Retail `GM[2]` Rally Season / Hotseat retirement: records DNF & opens Season/Hotseat menu!
+                self.pause_menu_open = false;
+                self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
+                self.close_pacenote_editor();
+                self.input_mgr.stop_ffb();
+                self.reset_mouse_drag();
+                self.flush_active_telemetry_recorder("Retired (Player)");
+                if let Some(rig) = self.rig.as_mut() {
+                    let _ = rig.session.retire_now(rbr_gameplay::StageRetireReason::PlayerRetired);
+                    let attempt_token = rig.run_attempt_token.take();
+                    let _ = self.menu.record_retirement_for_context_with_wear(
+                        rbr_gameplay::StageRetireReason::PlayerRetired,
+                        Some(&rig.car_sgc),
+                        rig.sim.state.damage,
+                        Some(rig.sim.stage_wear()),
+                        attempt_token,
+                    );
+                }
+                self.stage_results_dismissed = true;
+                self.menu.sync_retail_page_on_return_from_stage();
+                self.menu.open = true;
+                self.keys_down.clear();
+            }
+            PauseAction::LegacyControlsTab => {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.close_pacenote_editor();
@@ -11113,8 +11489,7 @@ impl ViewerApp {
                 self.menu.open = true;
                 self.keys_down.clear();
             }
-            PAUSE_IDX_LAUNCHER => {
-                // Stage & Car Launcher
+            PauseAction::LegacyLauncherTab => {
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.close_pacenote_editor();
@@ -11125,14 +11500,12 @@ impl ViewerApp {
                 self.menu.open = true;
                 self.keys_down.clear();
             }
-            PAUSE_IDX_EXIT => {
-                // Retire / Exit
+            PauseAction::QuitDesktop => {
                 self.flush_active_telemetry_recorder("Exited");
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 return true;
             }
-            _ => {}
         }
         false
     }
@@ -17549,32 +17922,39 @@ impl ViewerApp {
                         }
                         return false;
                     }
+                    if self.pause_options_page.is_some() {
+                        return self.handle_pause_options_key_headless(code);
+                    }
+                    let item_count = self.active_pause_actions().len().max(1);
                     match code {
                         KeyCode::Escape => {
                             self.play_ui_sfx(UiSfxKind::Back);
                             self.pause_menu_open = false;
                             self.pause_menu_force_overlay = false;
                             self.pause_menu_hovered = None;
+                            self.pause_options_page = None;
+                            self.pause_options_hovered = None;
                             self.keys_down.clear();
                             self.input_mgr.reset_steering_state();
                             self.last_frame = Instant::now();
                         }
                         KeyCode::ArrowUp | KeyCode::KeyW => {
                             self.play_ui_sfx(UiSfxKind::CursorUp);
-                            self.pause_menu_selected = if self.pause_menu_selected == 0 {
-                                PAUSE_MENU_ITEMS.len() - 1
+                            let cur = self.pause_menu_selected.min(item_count - 1);
+                            self.pause_menu_selected = if cur == 0 {
+                                item_count - 1
                             } else {
-                                self.pause_menu_selected - 1
+                                cur - 1
                             };
                         }
                         KeyCode::ArrowDown | KeyCode::KeyS => {
                             self.play_ui_sfx(UiSfxKind::CursorDown);
                             self.pause_menu_selected =
-                                (self.pause_menu_selected + 1) % PAUSE_MENU_ITEMS.len();
+                                (self.pause_menu_selected + 1) % item_count;
                         }
                         KeyCode::Enter | KeyCode::Space => {
                             self.play_ui_sfx(UiSfxKind::Confirm);
-                            let choice = self.pause_menu_selected;
+                            let choice = self.pause_menu_selected.min(item_count - 1);
                             return self.activate_pause_menu_choice_headless(choice);
                         }
                         _ => {}
@@ -17631,6 +18011,8 @@ impl ViewerApp {
                         self.pause_menu_force_overlay = false;
                         self.pause_menu_selected = 0;
                         self.pause_menu_hovered = None;
+                        self.pause_options_page = None;
+                        self.pause_options_hovered = None;
                         self.keys_down.clear();
                         return false;
                     }
@@ -17639,7 +18021,17 @@ impl ViewerApp {
                         self.input_mgr.stop_ffb();
                         self.reset_mouse_drag();
                         self.reset_replay_scrub_drag();
-                        self.menu.open = true;
+                        if self.menu.retail_fe.enabled {
+                            // Retail `GM[25/26]` Replay Pause overlay!
+                            self.pause_menu_open = true;
+                            self.pause_menu_force_overlay = false;
+                            self.pause_menu_selected = 0;
+                            self.pause_menu_hovered = None;
+                            self.pause_options_page = None;
+                            self.pause_options_hovered = None;
+                        } else {
+                            self.menu.open = true;
+                        }
                         self.keys_down.clear();
                         return false;
                     }
@@ -18695,15 +19087,30 @@ impl ApplicationHandler for ViewerApp {
                     }
                     if self.pause_menu_open {
                         if !self.is_pause_clean_freeze()
-                            && let Some(idx) = pause_menu_hit_test(
-                                ui_vp,
-                                (mx, my),
-                                PAUSE_MENU_ITEMS.len(),
-                            )
+                            && let Some(overlay) = self.build_pause_overlay()
                         {
-                            self.play_ui_sfx(UiSfxKind::Confirm);
-                            self.pause_menu_selected = idx;
-                            self.activate_pause_menu_choice(idx, event_loop);
+                            let hit_idx = if overlay.retail_style {
+                                retail_pause_hit_test(ui_vp, (mx, my), &overlay)
+                            } else {
+                                pause_menu_hit_test(ui_vp, (mx, my), overlay.items.len())
+                            };
+                            if let Some(idx) = hit_idx {
+                                if self.pause_options_page.is_some() {
+                                    self.pause_options_selected = idx;
+                                    let key = if self.pause_options_page == Some(PauseOptionsPage::Hub) {
+                                        KeyCode::Enter
+                                    } else {
+                                        KeyCode::ArrowRight
+                                    };
+                                    if self.handle_pause_options_key_headless(key) {
+                                        event_loop.exit();
+                                    }
+                                } else {
+                                    self.play_ui_sfx(UiSfxKind::Confirm);
+                                    self.pause_menu_selected = idx;
+                                    self.activate_pause_menu_choice(idx, event_loop);
+                                }
+                            }
                         }
                         return;
                     }
@@ -18760,15 +19167,24 @@ impl ApplicationHandler for ViewerApp {
                 if self.pause_menu_open {
                     if self.is_pause_clean_freeze() {
                         self.pause_menu_hovered = None;
-                    } else {
+                        self.pause_options_hovered = None;
+                    } else if let Some(overlay) = self.build_pause_overlay() {
                         let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
-                        self.pause_menu_hovered = pause_menu_hit_test(
-                            ui_vp,
-                            (umx, umy),
-                            PAUSE_MENU_ITEMS.len(),
-                        );
-                        if let Some(idx) = self.pause_menu_hovered {
-                            self.pause_menu_selected = idx;
+                        let hit_idx = if overlay.retail_style {
+                            retail_pause_hit_test(ui_vp, (umx, umy), &overlay)
+                        } else {
+                            pause_menu_hit_test(ui_vp, (umx, umy), overlay.items.len())
+                        };
+                        if self.pause_options_page.is_some() {
+                            self.pause_options_hovered = hit_idx;
+                            if let Some(idx) = hit_idx {
+                                self.pause_options_selected = idx;
+                            }
+                        } else {
+                            self.pause_menu_hovered = hit_idx;
+                            if let Some(idx) = hit_idx {
+                                self.pause_menu_selected = idx;
+                            }
                         }
                     }
                     return;
@@ -23554,6 +23970,9 @@ mod tests {
             pause_menu_force_overlay: false,
             pause_menu_selected: 0,
             pause_menu_hovered: None,
+            pause_options_page: None,
+            pause_options_selected: 0,
+            pause_options_hovered: None,
             pacenote_editor: None,
             car_camera_overrides: rbr_formats::ini::CarCameraOverrides::default(),
             effective_car_ini: None,
@@ -30865,6 +31284,9 @@ mod tests {
             pause_menu_force_overlay: false,
             pause_menu_selected: 0,
             pause_menu_hovered: None,
+            pause_options_page: None,
+            pause_options_selected: 0,
+            pause_options_hovered: None,
             pacenote_editor: None,
             car_camera_overrides: rbr_formats::ini::CarCameraOverrides::default(),
             effective_car_ini: None,
@@ -36400,6 +36822,101 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             0.0,
             "A6-R4-BLK-4: commit_game_root_hot_swap must clear renderer.impact_fade_alpha()"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn tier4a_cgame_menu_daemon_mode_specific_pause_and_live_pause_options() {
+        use winit::keyboard::KeyCode;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_tier4a_pause_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut cli = super::CliArgs::desktop_defaults();
+        cli.game_root = root.clone();
+        cli.saves_dir = tmp_saves.clone();
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+        app.menu.enable_retail_frontend(false, None);
+        app.menu.open = false;
+        app.pause_menu_open = true;
+
+        // 1. `GM[1]` Quick Rally Pause: 7 items including Restart Stage, Call For Help, Options, Exit To Main Menu.
+        app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+        let qr_actions = app.active_pause_actions();
+        assert_eq!(qr_actions.len(), 7);
+        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage));
+        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::CallForHelp));
+        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::Options));
+        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu));
+
+        let ov = app.build_pause_overlay().expect("retail pause overlay");
+        assert!(ov.retail_style, "retail mode must enable retail_style pause overlay");
+        // Verify mouse hit-test hits row 2 ("OPTIONS") at 1280x720 with center_menu_4_3.
+        let vp = rbr_render::RetailMenuViewport::compute(1280.0, 720.0, ov.center_menu_4_3);
+        let hit_opt = rbr_render::retail_pause_hit_test(
+            (1280, 720),
+            (vp.vx(120.0), vp.vy(236.0 + 2.0 * 21.0 + 6.0)),
+            &ov,
+        );
+        assert_eq!(hit_opt, Some(2));
+
+        // 2. `GM[2]` Rally Season Pause (`0x0056c360`): MUST hide Restart Stage and Exit To Main Menu!
+        app.menu.active_run_mode = super::ActiveRunMode::RallyCampaign;
+        let camp_actions = app.active_pause_actions();
+        assert_eq!(camp_actions.len(), 5);
+        assert!(
+            !camp_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage),
+            "GM[2] Rally Season Pause must hide Restart Stage"
+        );
+        assert!(
+            !camp_actions.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu),
+            "GM[2] Rally Season Pause must hide Exit To Main Menu"
+        );
+        assert!(camp_actions.iter().any(|(a, _)| *a == super::PauseAction::RetireFromStage));
+
+        // 3. `GM[43/46]` Rally School Pause: MUST hide Call For Help!
+        app.menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
+        let school_actions = app.active_pause_actions();
+        assert_eq!(school_actions.len(), 4);
+        assert!(
+            !school_actions.iter().any(|(a, _)| *a == super::PauseAction::CallForHelp),
+            "GM[43/46] Rally School Pause must hide Call For Help"
+        );
+        assert!(school_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage));
+
+        // 4. In-game Pause Options (`GM[5]` Hub -> `GM[7]` Audio): mutates live `audio_mixer.engine` while staying paused!
+        app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+        let opt_idx = app
+            .active_pause_actions()
+            .iter()
+            .position(|(a, _)| *a == super::PauseAction::Options)
+            .expect("Options action");
+        assert!(!app.activate_pause_menu_choice_headless(opt_idx));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
+        // Select row 1 ("AUDIO MIXER") -> Enter -> pushes Audio subpage (`7` rows).
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowDown));
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Audio));
+        let ov_aud = app.build_pause_overlay().expect("pause options audio overlay");
+        assert_eq!(ov_aud.options_panel.as_ref().unwrap().items.len(), 7);
+        let eng_before = app.menu.audio_mixer.engine;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowLeft));
+        assert!(
+            app.menu.audio_mixer.engine < eng_before,
+            "ArrowLeft on Pause Audio Engine Volume must reduce gain live while paused"
+        );
+        assert!(app.pause_menu_open, "editing Pause Options must remain paused");
+        // Esc pops Audio -> Hub -> None (back to root Pause).
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Escape));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Escape));
+        assert_eq!(app.pause_options_page, None);
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

@@ -935,3 +935,249 @@ fn tier3_hh3d_quantized_dirt_stepping_and_ngp_center_menu_4_3_retail_skin_gpu() 
         "centered 4:3 menu must visibly expose the left wing vs full-width menu (diff={wing_diff:.2})"
     );
 }
+
+#[test]
+fn tier4a_retail_frontend_pause_and_results_headless_gpu_renders() {
+    use rbr_formats::generic_bnk::{RetailMenuColors, menu_sprites};
+    use rbr_render::{
+        MenuDetailLine, MenuTone, PauseMenuOverlay, PostStageResultsOverlay, RetailFrontendView,
+        RetailMenuItem, RetailMenuItemKind, RetailPageLayoutKind, RetailPauseOptionsPanel,
+        RetailRightPanel,
+    };
+
+    let root = game_root_dir();
+    if !root.join("Generic/PC_Generic_1280.bnk").is_file() {
+        return;
+    }
+    let mut scene = SceneData::new();
+    scene.game_root = Some(root.clone());
+    let mut renderer = Renderer::new_headless_with_config(&scene, RendererConfig::default())
+        .expect("headless Metal/Vulkan renderer");
+    let cam = Camera::look_at(
+        glam::Vec3::new(0.0, 2.0, 5.0),
+        glam::Vec3::new(0.0, 1.5, 0.0),
+        75.0,
+    );
+
+    // 1. Authentic `FE[0]` Main Menu (centered 4:3 vs full widescreen) with RBR logo + 9 crimson-cursor items.
+    let make_fe_main = |centered: bool| MenuOverlayState {
+        active_tab: MenuTab::SingleStage,
+        stages: Vec::new(),
+        cars: Vec::new(),
+        selected_stage: 0,
+        selected_car: 0,
+        focus: MenuFocusPane::Stages,
+        condition_label: "DRY".to_string(),
+        countdown_enabled: true,
+        ghost_enabled: true,
+        has_pb_replay: false,
+        status_message: None,
+        hovered_tab: None,
+        hovered_row: None,
+        panel: None,
+        stage_minimap: None,
+        has_3d_backdrop: false,
+        center_menu_4_3: centered,
+        retail_frontend: Some(RetailFrontendView {
+            layout_kind: RetailPageLayoutKind::MainMenu,
+            backdrop_preset: 0,
+            backdrop_wipe_01: 1.0,
+            heading: "MAIN MENU".to_string(),
+            subheading: Some("PROFILE: MULLIGATAWNY".to_string()),
+            breadcrumb: String::new(),
+            page_icon: None,
+            items: [
+                "RALLY SCHOOL",
+                "QUICK RALLY",
+                "RALLY SEASON",
+                "MULTIPLAYER",
+                "RICHARD BURNS CHALLENGE",
+                "DRIVER PROFILE",
+                "OPTIONS",
+                "CREDITS",
+                "EXIT",
+            ]
+            .into_iter()
+            .map(RetailMenuItem::button)
+            .collect(),
+            selected_idx: 1,
+            hovered_idx: None,
+            cursor_slot_anim: 1.0,
+            scroll_offset: 0,
+            max_visible_rows: 9,
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
+            hovered_sub_tab: None,
+            right_panel: None,
+            modal: None,
+            osk: None,
+            footer_prompts: vec![
+                (Some(menu_sprites::KEYCAP_ARROWS), "NAVIGATE".to_string()),
+                (Some(menu_sprites::KEYCAP_SELECT), "SELECT".to_string()),
+            ],
+            status_message: None,
+            palette: RetailMenuColors::retail_default(),
+            has_3d_backdrop: false,
+            center_menu_4_3: centered,
+        }),
+    };
+
+    renderer.set_hud(None);
+    renderer.set_menu(Some(make_fe_main(true)));
+    let img_main_43 = renderer.render_to_rgba8(1280, 720, &cam).expect("render retail MainMenu 4:3");
+    let _ = save_png(renders_dir().join("tier4a_main_menu_4_3_1280.png"), 1280, 720, &img_main_43);
+
+    renderer.set_menu(Some(make_fe_main(false)));
+    let img_main_wide = renderer.render_to_rgba8(1280, 720, &cam).expect("render retail MainMenu wide");
+    assert!(
+        crop_abs_diff(&img_main_43, &img_main_wide, 1280, 30, 80, 120, 620) > 3.0,
+        "4:3 centerMenu=1 retail MainMenu must visually differ from centerMenu=0 in left wing"
+    );
+
+    // Verify crimson selection bar pixels exist in the centered Main Menu (`R > 120, G < 70, B < 70`).
+    let crimson_px = img_main_43
+        .chunks_exact(4)
+        .filter(|p| p[0] > 120 && p[1] < 70 && p[2] < 70)
+        .count();
+    assert!(
+        crimson_px > 400,
+        "retail MainMenu must draw visible crimson CSelectionCursorUI bar (crimson_px={crimson_px})"
+    );
+
+    // 2. `FE[4]` Quick Rally Stage Select with shipped classic stage screenshot (`0x52c` Diamond Creek)
+    let mut stage_menu = make_fe_main(true);
+    let shot_id = menu_sprites::stage_screenshot_sprite_for_track_id(41).expect("track 41 shot");
+    stage_menu.retail_frontend = Some(RetailFrontendView {
+        layout_kind: RetailPageLayoutKind::StageSelect,
+        backdrop_preset: 2,
+        backdrop_wipe_01: 1.0,
+        heading: "SELECT STAGE".to_string(),
+        subheading: Some("PROFILE: MULLIGATAWNY".to_string()),
+        breadcrumb: "MAIN MENU > QUICK RALLY > USA".to_string(),
+        page_icon: Some(menu_sprites::ICON_MAP3D),
+        items: vec![
+            RetailMenuItem::button("DIAMOND CREEK"),
+            RetailMenuItem::button("DIAMOND CREEK II"),
+            RetailMenuItem::button("FRAZIER WELLS"),
+            RetailMenuItem::button("PROSPECT RIDGE"),
+        ],
+        selected_idx: 0,
+        hovered_idx: None,
+        cursor_slot_anim: 0.0,
+        scroll_offset: 0,
+        max_visible_rows: 13,
+        sub_tabs: vec!["ENGLAND".into(), "JAPAN".into(), "USA".into(), "RSF/BTB".into()],
+        active_sub_tab: 2,
+        hovered_sub_tab: None,
+        right_panel: Some(RetailRightPanel::StagePreview {
+            title: "DIAMOND CREEK".to_string(),
+            icon_sprite: Some(menu_sprites::ICON_MAP3D),
+            screenshot_sprite: Some(shot_id),
+            map_preview: None,
+            stats: vec![
+                MenuDetailLine { left: "SURFACE".into(), right: "GRAVEL".into(), tone: MenuTone::Accent },
+                MenuDetailLine { left: "LENGTH".into(), right: "7.10 KM".into(), tone: MenuTone::Normal },
+            ],
+            description: None,
+        }),
+        modal: None,
+        osk: None,
+        footer_prompts: vec![
+            (Some(menu_sprites::KEYCAP_ARROWS), "NAVIGATE".into()),
+            (Some(menu_sprites::KEYCAP_SELECT), "SELECT".into()),
+            (Some(menu_sprites::KEYCAP_BACK), "BACK".into()),
+        ],
+        status_message: None,
+        palette: RetailMenuColors::retail_default(),
+        has_3d_backdrop: false,
+        center_menu_4_3: true,
+    });
+    renderer.set_menu(Some(stage_menu));
+    let img_stage = renderer.render_to_rgba8(1280, 720, &cam).expect("render retail StageSelect");
+    let _ = save_png(renders_dir().join("tier4a_stage_select_shot_1280.png"), 1280, 720, &img_stage);
+    // Verify non-uniform shipped stage screenshot rendered in the right preview region (`x=680..1040, y=140..320`).
+    let stage_diff = crop_abs_diff(&img_main_43, &img_stage, 1280, 680, 140, 1040, 320);
+    assert!(
+        stage_diff > 10.0,
+        "retail StageSelect must render shipped stage screenshot in right preview card (diff={stage_diff:.2})"
+    );
+
+    // 3. Retail `CGameMenuDaemon` Pause + Pause Options (`GM[7]` Audio) & Retail Post-Stage Results!
+    renderer.set_menu(None);
+    renderer.set_hud(Some(HudState {
+        pause_menu: Some(PauseMenuOverlay {
+            stage_name: "DIAMOND CREEK".to_string(),
+            subtitle: "IMPREZA WRC  |  TIME 01:42.50  |  DMG 12%".to_string(),
+            items: vec!["RESUME STAGE".into(), "CALL FOR HELP (+10S)".into(), "OPTIONS".into()],
+            selected: 2,
+            hovered: None,
+            center_menu_4_3: true,
+            retail_style: true,
+            options_panel: Some(RetailPauseOptionsPanel {
+                title: "AUDIO MIXER".to_string(),
+                icon_sprite: Some(menu_sprites::ICON_MUSIC),
+                items: vec![
+                    RetailMenuItem {
+                        label: "ENGINE VOLUME".to_string(),
+                        value_text: "80%".to_string(),
+                        kind: RetailMenuItemKind::Slider { fill_01: 0.8 },
+                        icon_sprite: None,
+                        checked: None,
+                        badge: None,
+                        help_text: None,
+                    },
+                    RetailMenuItem {
+                        label: "CO-DRIVER VOLUME".to_string(),
+                        value_text: "100%".to_string(),
+                        kind: RetailMenuItemKind::Slider { fill_01: 1.0 },
+                        icon_sprite: None,
+                        checked: None,
+                        badge: None,
+                        help_text: None,
+                    },
+                ],
+                selected_idx: 0,
+                hovered_idx: None,
+            }),
+        }),
+        ..base_hud(None)
+    }));
+    let img_pause = renderer.render_to_rgba8(1280, 720, &cam).expect("render retail Pause Options");
+    let _ = save_png(renders_dir().join("tier4a_pause_options_1280.png"), 1280, 720, &img_pause);
+    let pause_crimson = img_pause
+        .chunks_exact(4)
+        .filter(|p| p[0] > 120 && p[1] < 70 && p[2] < 70)
+        .count();
+    assert!(pause_crimson > 300, "retail Pause Options must draw crimson cursor & header bar");
+
+    renderer.set_hud(Some(HudState {
+        stage_results: Some(PostStageResultsOverlay {
+            title: "RICHARD BURNS CHALLENGE // WIN!".to_string(),
+            stage_name: "HARWOOD FOREST".to_string(),
+            mode_badges: vec![("RBC".into(), MenuTone::Good)],
+            raw_time: "03:45.12".to_string(),
+            penalties: "0.0S".to_string(),
+            total_time: "03:45.12".to_string(),
+            split1: "01:12.40".to_string(),
+            split2: "02:28.90".to_string(),
+            max_speed: "172 KM/H".to_string(),
+            standings_title: "RICHARD BURNS BENCHMARK".to_string(),
+            standings_rows: vec![
+                ("MULLIGATAWNY".into(), "03:45.12".into(), MenuTone::Good),
+                ("RICHARD BURNS FINISH".into(), "03:48.50".into(), MenuTone::Heading),
+            ],
+            bulletins: vec!["RICHARD BURNS CHALLENGE WON! (-3.38S VS RB 03:48.50)".into()],
+            footer_hint: "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE   [ESC] PAUSE".to_string(),
+            center_menu_4_3: true,
+            retail_style: true,
+        }),
+        ..base_hud(None)
+    }));
+    let img_res = renderer.render_to_rgba8(1280, 720, &cam).expect("render retail Results");
+    let _ = save_png(renders_dir().join("tier4a_stage_results_1280.png"), 1280, 720, &img_res);
+    let res_crimson = img_res
+        .chunks_exact(4)
+        .filter(|p| p[0] > 120 && p[1] < 70 && p[2] < 70)
+        .count();
+    assert!(res_crimson > 400, "retail Post-Stage Results must draw crimson total highlight & divider");
+}
