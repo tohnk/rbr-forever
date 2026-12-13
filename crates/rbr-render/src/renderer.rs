@@ -2492,9 +2492,11 @@ impl Renderer {
         self.impact_fade_alpha = 0.0;
         self.brake_disc_temps_k = [293.15; 4];
         self.env_cubemap.reset_for_scene();
-        // `A5-O3-1` & `A5-O3-2`: reset FakeMotionBlur trail RT/timer, sun-flare occlusion slew,
-        // and 5-sample car canopy shadow ring across stage restarts.
+        // `A5-O3-1`, `A5-O3-2`, & `A5-R3-2`: reset FakeMotionBlur trail RT/timer, Triples half-Hz
+        // retention cache, sun-flare occlusion slew, and 5-sample car canopy shadow ring across
+        // stage restarts (mirroring `reload_scene_inner`).
         self.post_process_renderer.reset_for_scene();
+        self.triples_half_hz_cache.invalidate();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
         self.car_shadow_ring = CarShadowRingBuffer::new();
     }
@@ -3945,6 +3947,12 @@ impl Renderer {
     /// active so `pc_e_premove` cabin particle occlusion is skipped per `0x10076965`.
     pub fn set_bumper_camera_mode(&mut self, bumper: bool) {
         self.bumper_camera_mode = bumper;
+    }
+
+    /// Returns whether bumper camera mode is active (suppresses `pc_e_premove` cabin occlusion).
+    #[must_use]
+    pub const fn bumper_camera_mode(&self) -> bool {
+        self.bumper_camera_mode
     }
 
     /// Sets `NGPCarMenu` per-part cockpit visibility overrides (`CockpitSteeringWheel`,
@@ -8976,13 +8984,33 @@ mod tests {
             "near-normal CarGlass/Plastic/Rim must cap G at 0.5 (0.5x CarPaint): paint={paint_normal} glass={glass_normal}"
         );
 
-        // 4. `A5-O3-1` & `A5-O3-2`: `clear_effects` and `reload_scene` reset `car_shadow_ring`
-        //    (no dark canopy leak) alongside post-process / sun-flare transient state.
+        // 4. `A5-O3-1`, `A5-O3-2`, & `A5-R3-1`: `clear_effects` and `reload_scene` reset
+        //    `car_shadow_ring`, `post_process_renderer` (FakeMotionBlur crash timer & trail RT
+        //    primed flag while preserving `active_filter`), and `sun_flare_renderer` (occlusion
+        //    slew reset while preserving `sun_flares_enabled`).
         let mut r_reset = Renderer::new_headless_with_config(
             &SceneData::new(),
             RendererConfig::default(),
         )
         .expect("headless renderer");
+        let cam_reset = Camera::look_at(glam::Vec3::new(0.0, 2.0, -5.0), glam::Vec3::ZERO, 60.0);
+        r_reset.set_image_filter(crate::post_process::RetailImageFilter::FakeMotionBlur);
+        r_reset.set_image_filter_speed_mps(35.0);
+        r_reset.notify_image_filter_crash_impulse(50_000.0);
+        r_reset.set_sun_flares_enabled(true);
+        let _ = r_reset.render_to_rgba8(128, 72, &cam_reset).expect("prime pp + sun");
+        assert!(
+            r_reset.image_filter_crash_trail_timer_s() > 0.0,
+            "A5-R3-1 setup: crash impulse must arm FakeMotionBlur crash_trail_timer_s"
+        );
+        assert!(
+            r_reset.post_process_renderer.is_trail_primed(),
+            "A5-R3-1 setup: rendering FakeMotionBlur must prime trail RT history"
+        );
+        assert!(
+            !r_reset.sun_flare_renderer.all_slots_need_slew_reset(),
+            "A5-R3-1 setup: rendering with sun flares enabled must clear slot 0 needs_slew_reset"
+        );
         r_reset.prime_car_shadow_sample(0.2);
         assert_eq!(r_reset.car_shadow_factor(), 0.0);
         r_reset.clear_effects();
@@ -8990,6 +9018,28 @@ mod tests {
             (r_reset.car_shadow_factor() - 1.0).abs() < 1e-6,
             "A5-O3-2: clear_effects must reset car_shadow_ring to 1.0, got {}",
             r_reset.car_shadow_factor()
+        );
+        assert_eq!(
+            r_reset.image_filter_crash_trail_timer_s(),
+            0.0,
+            "A5-O3-1 / A5-R3-1: clear_effects must zero FakeMotionBlur crash_trail_timer_s"
+        );
+        assert!(
+            !r_reset.post_process_renderer.is_trail_primed(),
+            "A5-O3-1 / A5-R3-1: clear_effects must invalidate FakeMotionBlur trail RT history"
+        );
+        assert_eq!(
+            r_reset.image_filter(),
+            crate::post_process::RetailImageFilter::FakeMotionBlur,
+            "A5-O3-1 / A5-R3-1: clear_effects must preserve active image filter selection"
+        );
+        assert!(
+            r_reset.sun_flare_renderer.all_slots_need_slew_reset(),
+            "A5-O3-1 / A5-R3-1: clear_effects must reset sun-flare occlusion slew on all slots"
+        );
+        assert!(
+            r_reset.sun_flares_enabled,
+            "A5-O3-1 / A5-R3-1: clear_effects must preserve sun_flares_enabled flag"
         );
         r_reset.prime_car_shadow_sample(0.2);
         assert_eq!(r_reset.car_shadow_factor(), 0.0);
@@ -9454,6 +9504,29 @@ mod tests {
             renderer.set_sun_flares_enabled(true);
             let pp_img = renderer.render_to_rgba8(w, h, &cam).expect("triples half_hz + warpspeed + sun");
             assert_eq!(pp_img.len(), (w * h * 4) as usize);
+
+            // `A5-R3-2`: `clear_effects()` must invalidate the Triples half-Hz retention cache so
+            // frame 0 after a stage restart renders ALL 3 views fresh instead of compositing stale
+            // pre-restart side monitor pixels.
+            assert_eq!(
+                renderer.triples_half_hz_cache.primed_for(w, h),
+                [true, true],
+                "msaa={msaa} A5-R3-2 setup: half_hz side monitors must be primed before clear_effects"
+            );
+            renderer.clear_effects();
+            assert_eq!(
+                renderer.triples_half_hz_cache.primed_for(w, h),
+                [false, false],
+                "msaa={msaa} A5-R3-2: clear_effects must invalidate triples_half_hz_cache"
+            );
+            let _ = renderer
+                .render_to_rgba8(w, h, &cam)
+                .expect("triples half_hz post-clear_effects frame 0");
+            assert_eq!(
+                renderer.last_frame_stats().main_draws_submitted,
+                full_draws,
+                "msaa={msaa} A5-R3-2: frame 0 after clear_effects must render all 3 views fresh (not skip side)"
+            );
 
             // Disabling Triples releases the lazy half-Hz cache.
             renderer.set_triples_state(TriplesRenderState::default());

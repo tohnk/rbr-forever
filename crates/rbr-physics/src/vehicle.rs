@@ -437,6 +437,9 @@ pub struct VehicleState {
     /// Target gear during an in-progress sequential dog-box actuator transition.
     pub target_gear: usize,
     pub gear_engaged: bool,
+    /// Retail `[CDrive+0x1b4]` dog-ring rattle speed (`|engine_omega - shaft_omega|`, rad/s) when
+    /// torque-overload pop-out (`RBR!0x00509120`) disengages an active gear (`RBR!0x00508686..0x00508750`).
+    pub gear_popout_rattle_rads: f32,
     pub torque_cut_active: bool,
     pub shift_cooldown_s: f32,
     /// Live engine block, engine-jacket coolant, and radiator coolant temperatures (Kelvin).
@@ -574,6 +577,7 @@ impl Default for VehicleState {
             gear_idx: 2,
             target_gear: 2,
             gear_engaged: true,
+            gear_popout_rattle_rads: 0.0,
             torque_cut_active: false,
             shift_cooldown_s: 0.0,
             engine_temp_k: 363.15,
@@ -1117,6 +1121,7 @@ impl VehicleSim {
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         if let Some(tyre) = tyre_override {
             self.tyre = tyre;
             self.wheel_tyres = std::array::from_fn(|i| {
@@ -1163,6 +1168,7 @@ impl VehicleSim {
         }
         // Retail RBR 1.02 + NGP 7.5 (`A2-O2-6`, `A2-R2-2`): no engine hydrolock mechanic.
         damage.hydrolocked = false;
+        let prev_engine_alive = self.state.damage.is_engine_alive();
         self.state.damage = damage;
         self.state.panel_loose_angle_rad = [0.0; 7];
         self.state.panel_loose_vel_rads = [0.0; 7];
@@ -1183,9 +1189,12 @@ impl VehicleSim {
             self.powertrain.low_rpm_steps_f = self.powertrain.low_rpm_steps_f.max(120.0);
             self.powertrain.starter_active = false;
             self.powertrain.starter_hold_s = 0.0;
-        } else if self.powertrain.stalled && self.powertrain.engine_omega <= 0.0 {
-            // `A2-O3-5`: restoring a live engine via `set_damage` (e.g. Service Park repair)
-            // clears prior dead-engine stall latch and restores idle speed.
+        } else if self.powertrain.stalled
+            && (!prev_engine_alive || self.powertrain.engine_omega <= 0.0)
+        {
+            // `A2-O3-5` / `A2-R3-2`: restoring a live engine via `set_damage` (e.g. Service Park
+            // repair) clears prior dead-engine stall latch even when rolling with residual
+            // `engine_omega > 0.0`, while leaving live-engine rolling stalls untouched.
             self.powertrain.engine_omega =
                 self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
             self.powertrain.stalled = false;
@@ -1711,6 +1720,7 @@ impl VehicleSim {
             self.powertrain.shift_timer_s = 0.0;
             self.powertrain.gear_engaged = true;
             self.powertrain.gear_popped_out = false;
+            self.powertrain.gear_popout_rattle_rads = 0.0;
             self.powertrain.torque_cut_timer_s = 0.0;
             self.passenger_gforce = PassengerGForceState::default();
             self.powertrain.auto_clutch_pedal = 1.0;
@@ -1790,6 +1800,7 @@ impl VehicleSim {
             gear_idx: self.powertrain.current_gear,
             target_gear: self.powertrain.target_gear,
             gear_engaged: self.powertrain.gear_engaged,
+            gear_popout_rattle_rads: 0.0,
             engine_temp_k: self.powertrain.engine_temp_k,
             engine_coolant_temp_k: self.powertrain.engine_coolant_temp_k,
             radiator_coolant_temp_k: self.powertrain.radiator_coolant_temp_k,
@@ -1880,6 +1891,33 @@ impl VehicleSim {
         if !self.state.damage.gear_actuator_intact {
             return;
         }
+        // Exact retail `SGearSettings::gear_protection` (`RBR!0x00537ab7 -> 0x00536fe0..0x0053709e`,
+        // `A2-O3-4` / `A2-R3-1`): applies ONLY to sequential `ShiftDown` (never `DirectGear`),
+        // checking `current_gear > 2` and `engine_omega * 9.549296 * (ratio[cur - 1] / ratio[cur]) > rpm_limit`.
+        if self.powertrain.gear_protection && self.powertrain.current_gear > 2 {
+            let cur_ratio = self
+                .config
+                .drive
+                .gear_ratios
+                .get(self.powertrain.current_gear)
+                .copied()
+                .unwrap_or(0.0);
+            let prev_ratio = self
+                .config
+                .drive
+                .gear_ratios
+                .get(self.powertrain.current_gear - 1)
+                .copied()
+                .unwrap_or(0.0);
+            if cur_ratio.abs() > 1e-6 {
+                let predicted_rpm = self.powertrain.engine_omega
+                    * crate::drivetrain::RPM_PER_RAD_PER_SEC
+                    * (prev_ratio / cur_ratio);
+                if predicted_rpm > self.config.engine.rpm_limit {
+                    return;
+                }
+            }
+        }
         // Exact retail `RBR!0x005370a0..0x00537108` (`CS_NEUTRALLOCK`, `A2-O3-4`): blocks downshift
         // out of 1st gear (`current_gear == 2`) whenever `|speed| > 2.7777779 m/s` (`10.0 km/h`).
         if self.powertrain.neutral_lock
@@ -1932,6 +1970,7 @@ impl VehicleSim {
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
         self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
@@ -2013,6 +2052,7 @@ impl VehicleSim {
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
         self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
@@ -3309,6 +3349,7 @@ impl VehicleSim {
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         self.state.torque_cut_active = self.powertrain.torque_cut_timer_s > 0.0;
         self.state.engine_temp_k = self.powertrain.engine_temp_k;
         self.state.engine_coolant_temp_k = self.powertrain.engine_coolant_temp_k;
@@ -5936,14 +5977,64 @@ mod snapshot_tests {
             "A2-O3-5: CFH reset_to_pose must zero starter_hold_s"
         );
 
-        // `A2-O3-5` (2): `set_damage` killing engine stalls at 0 RPM; applying a repaired live
-        // engine via `set_damage` must clear `stalled`, zero `low_rpm_steps*`, and restore idle.
+        // `A2-O3-4` / `A2-R3-1` (`RBR!0x00537ab7 -> 0x00536fe0..0x0053709e`): `gear_protection`
+        // runs ONLY on sequential `shift_down()` (never direct `select_gear`), checking
+        // `current_gear > 2` and `engine_omega * 9.549296 * (ratio[cur - 1] / ratio[cur]) > rpm_limit`.
+        sim.powertrain.gear_protection = true;
+        let r2 = sim.config.drive.gear_ratios[2];
+        let r3 = sim.config.drive.gear_ratios[3];
+        let r4 = sim.config.drive.gear_ratios[4];
+        let r5 = sim.config.drive.gear_ratios[5];
+        let rpm_lim = sim.config.engine.rpm_limit;
+        // (a) Single downshift from 5th rejected at 1.02*rpm_limit, allowed at 0.98*rpm_limit.
+        sim.powertrain.current_gear = 5;
+        sim.powertrain.target_gear = 5;
+        sim.powertrain.engine_omega =
+            (rpm_lim * 1.02 * (r5 / r4)) * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        sim.shift_down();
+        assert_eq!(sim.powertrain.target_gear, 5, "A2-R3-1: shift_down must block > 1.00*rpm_limit");
+        // (b) Direct H-shifter `select_gear(4)` bypasses `gear_protection` (`RBR!0x00537add`).
+        sim.select_gear(4);
+        assert_eq!(sim.powertrain.target_gear, 4, "A2-R3-1: select_gear must bypass gear_protection");
+        // (c) Mid-shift double-tap from 5th (`cur=5, target=4`): checks `ratio[4]/ratio[5]`, NOT
+        //     `ratio[3]/ratio[5]`, so `0.98 * rpm_limit` in 4th (> rpm_limit in 3rd) is allowed.
+        sim.powertrain.current_gear = 5;
+        sim.powertrain.target_gear = 4;
+        sim.powertrain.engine_omega =
+            (rpm_lim * 0.98 * (r5 / r4)) * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        assert!(
+            sim.powertrain.engine_omega * crate::drivetrain::RPM_PER_RAD_PER_SEC * (r3 / r5)
+                > rpm_lim
+        );
+        sim.shift_down();
+        assert_eq!(
+            sim.powertrain.target_gear, 3,
+            "A2-R3-1: mid-shift shift_down must test ratio[cur-1]/ratio[cur] (not ratio[req]/ratio[cur])"
+        );
+        // (d) Mid-shift double-tap out of 2nd (`cur=3, target=2`): must NOT bypass into Neutral!
+        sim.powertrain.current_gear = 3;
+        sim.powertrain.target_gear = 2;
+        sim.powertrain.engine_omega =
+            (rpm_lim * 1.05 * (r3 / r2)) * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        sim.shift_down();
+        assert_eq!(
+            sim.powertrain.target_gear, 2,
+            "A2-R3-1: mid-shift double-tap from 2nd (cur=3, target=2) must not bypass gear_protection into N"
+        );
+        sim.powertrain.gear_protection = false;
+
+        // `A2-O3-5` / `A2-R3-2` (2): `set_damage` killing engine stalls at 0 RPM; applying a
+        // repaired live engine via `set_damage` must clear `stalled`, zero `low_rpm_steps*`, and
+        // restore idle EVEN when the dead engine had residual `engine_omega > 0.0` (rolling in gear),
+        // while leaving a live-engine rolling stall untouched.
         let dead = VehicleDamageState {
             engine_alive: false,
             ..VehicleDamageState::default()
         };
         sim.set_damage(dead);
         assert!(sim.state.stalled && sim.powertrain.engine_omega == 0.0);
+        // Simulate dead engine rolling in gear with residual non-zero `engine_omega` (`A2-R3-2`).
+        sim.powertrain.engine_omega = 20.0;
         sim.set_damage(VehicleDamageState::default());
         assert!(
             !sim.state.stalled
@@ -5951,7 +6042,15 @@ mod snapshot_tests {
                 && sim.powertrain.low_rpm_steps == 0
                 && sim.powertrain.low_rpm_steps_f == 0.0
                 && sim.powertrain.engine_omega > 50.0,
-            "A2-O3-5: repairing dead engine via set_damage must clear stall and restore idle RPM"
+            "A2-R3-2: repairing dead engine with residual omega > 0 must clear stall and restore idle RPM"
+        );
+        // Conversely, a live-engine stall with residual `engine_omega > 0.0` stays stalled.
+        sim.powertrain.stalled = true;
+        sim.powertrain.engine_omega = 20.0;
+        sim.set_damage(VehicleDamageState::default());
+        assert!(
+            sim.powertrain.stalled && (sim.powertrain.engine_omega - 20.0).abs() < 1e-5,
+            "A2-R3-2: set_damage on an already-live rolling stall must not silently auto-restart"
         );
     }
 }

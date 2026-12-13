@@ -410,7 +410,8 @@ fn phys_dir_to_render(v: Vec3) -> Vec3 {
 
 /// Converts a `.dls` `DlsCameraNode::euler_rad` orientation to `(forward, up)` unit vectors in
 /// RBR Physics RH Z-up coordinates (`RBR!0x00474420` / `0x004745a0` `Rx(-ex)*Ry(-ey)*Rz(-ez)`).
-fn fixed_basis_from_euler(euler_rad: [f32; 3]) -> (Vec3, Vec3) {
+#[must_use]
+pub fn fixed_basis_from_euler(euler_rad: [f32; 3]) -> (Vec3, Vec3) {
     let ex = if euler_rad[0].is_finite() {
         euler_rad[0]
     } else {

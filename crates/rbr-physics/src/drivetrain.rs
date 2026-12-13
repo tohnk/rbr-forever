@@ -2568,6 +2568,9 @@ pub struct PowertrainState {
     /// Latched when gearbox torque overload popped the car to Neutral (`[state+0x578]`,
     /// `RBR!0x00509120`, live under `NGP!0x100473b0 -> 0x10047900 -> 0x00509120`).
     pub gear_popped_out: bool,
+    /// Retail `[CDrive+0x1b4]` dog-ring rattle angular-velocity mismatch (`|engine_omega - shaft_omega|`,
+    /// rad/s) emitted during torque-overload gear pop-out (`RBR!0x00508686..0x00508750` -> `0x004ae510`).
+    pub gear_popout_rattle_rads: f32,
     /// Remaining ignition torque-cut duration (s; set to `0.05 s` on shift in `0x00537160`).
     pub torque_cut_timer_s: f32,
     /// Per-wheel brake rotor friction-surface temperature (Kelvin).
@@ -2725,6 +2728,7 @@ impl PowertrainState {
             shift_timer_s: 0.0,
             gear_engaged: true,
             gear_popped_out: false,
+            gear_popout_rattle_rads: 0.0,
             torque_cut_timer_s: 0.0,
             brake_surf_temp_k: [init_brake_k; 4],
             brake_core_temp_k: [init_brake_k; 4],
@@ -2927,30 +2931,9 @@ impl PowertrainState {
         if !damage.gear_actuator_intact {
             return false;
         }
-        // Exact retail `SGearSettings::gear_protection` (`RBR!0x00536fe0..0x0053709e`, `A2-O3-4`):
-        // when `current_gear > 2`, reject sequential downshift if
-        // `engine_omega * 9.549296 * (ratio[req] / ratio[cur]) > 1.00 * rpm_limit`.
-        if self.gear_protection
-            && !held_gate
-            && self.current_gear > 2
-            && req_gear >= 2
-            && req_gear < self.current_gear
-        {
-            let cur_ratio = cfg
-                .drive
-                .gear_ratios
-                .get(self.current_gear)
-                .copied()
-                .unwrap_or(0.0);
-            let target_ratio = cfg.drive.gear_ratios.get(req_gear).copied().unwrap_or(0.0);
-            if cur_ratio.abs() > 1e-6 {
-                let target_rpm =
-                    self.engine_omega * RPM_PER_RAD_PER_SEC * (target_ratio / cur_ratio);
-                if target_rpm > cfg.engine.rpm_limit {
-                    return false;
-                }
-            }
-        }
+        // Note (`A2-R3-1`): `SGearSettings::gear_protection` (`RBR!0x00536fe0..0x0053709e`) is
+        // checked ONLY on sequential `ShiftDown` (`VehicleSim::shift_down`, `RBR!0x00537ab7`),
+        // never on direct H-shifter `DirectGear` (`RBR!0x00537add -> 0x00506840`).
         let prev_held = self.held_direct_gear;
         if held_gate {
             self.held_direct_gear = Some(req_gear);
@@ -5204,6 +5187,20 @@ pub fn step_powertrain(
             rev_limit * 1.08,
         );
     }
+    // Exact retail `RBR!0x00508686..0x00508750` (`[CDrive+0x1b4]`, `A4-R3-1`): when popped out of
+    // an active gear (`!gear_engaged && current_gear == target_gear && current_gear != 1`),
+    // publish `|engine_omega - shaft_omega|` for `CCarSound::OnDrivetrainStateSignal` (`0x004ae510`).
+    state.gear_popout_rattle_rads = if state.gear_popped_out
+        && !state.gear_engaged
+        && state.current_gear == state.target_gear
+        && state.current_gear != 1
+    {
+        let shaft_omega = omega_driven * cfg.drive.total_ratio(state.current_gear);
+        let diff = (state.engine_omega - shaft_omega).abs();
+        if diff.is_finite() { diff } else { 0.0 }
+    } else {
+        0.0
+    };
 
     // 7b. Retail `NGP.dll!0x100473b0..0x100476fc` (`A2-O2-7`): no clutch thermal fade or
     //     slip-power clutch wear (`clutch_health` changes only via impact `RBR!0x004eceb0`).
@@ -7332,8 +7329,8 @@ mod rpl_damage_snapshot_tests {
             "stochastic misfire at cylinder_damage=0.55 must dump unburned fuel into exhaust"
         );
 
-        // P-3 + A2-O3-4: exact `RBR!0x00536fe0..0x0053709e` `gear_protection`:
-        // checks `current_gear > 2` and `engine_omega * 9.549296 * (ratio[req] / ratio[cur]) > 1.00 * rpm_limit`.
+        // P-3 + A2-O3-4 + A2-R3-1 (`RBR!0x00537add`): `admit_gear_request` (DirectGear) must NOT
+        // enforce sequential `gear_protection` (which lives exclusively in `VehicleSim::shift_down`).
         let mut pt_gp = PowertrainState::new(&cfg);
         pt_gp.current_gear = 5;
         pt_gp.target_gear = 5;
@@ -7341,17 +7338,10 @@ mod rpl_damage_snapshot_tests {
         let r5 = cfg.drive.gear_ratios[5];
         let r4 = cfg.drive.gear_ratios[4];
         let mut dmg_gp = VehicleDamageState::default();
-        // Predicted 3rd-gear RPM = 1.02 * rpm_limit (> 1.00 * rpm_limit -> rejected even though < 1.05!).
         pt_gp.engine_omega = (cfg.engine.rpm_limit * 1.02 * (r5 / r4)) * RAD_PER_SEC_PER_RPM;
         assert!(
-            !pt_gp.admit_gear_request(&cfg, &mut dmg_gp, 4, 45.0, 10.0, 0.0, true, false),
-            "A2-O3-4: gear_protection must reject downshift whose engine_omega*(r_req/r_cur) exceeds 1.00*rpm_limit"
-        );
-        // Predicted 3rd-gear RPM = 0.98 * rpm_limit (<= 1.00 * rpm_limit -> allowed).
-        pt_gp.engine_omega = (cfg.engine.rpm_limit * 0.98 * (r5 / r4)) * RAD_PER_SEC_PER_RPM;
-        assert!(
             pt_gp.admit_gear_request(&cfg, &mut dmg_gp, 4, 45.0, 10.0, 0.0, true, false),
-            "A2-O3-4: gear_protection must allow downshift at 0.98*rpm_limit"
+            "A2-R3-1: DirectGear admit_gear_request must bypass sequential gear_protection (RBR!0x00537add)"
         );
 
         // A2-O3-1: NGP `0x10045770..0x1004591a` never auto-cranks stalled auto-clutch cars with
@@ -7378,8 +7368,12 @@ mod rpl_damage_snapshot_tests {
             !pt_ac.starter_active && pt_ac.starter_hold_s == 0.0 && pt_ac.stalled,
             "A2-O3-1: auto_clutch + throttle without ignition_starter must never crank"
         );
-        // Holding ignition_starter continuously past 2.5 s must stop cranking and NOT loop-restart.
-        for _ in 0..900 {
+        // Holding ignition_starter continuously past 2.5 s on an impeded stalled engine must stop
+        // cranking at 2.5 s and NOT loop-reset `starter_hold_s` back into `(0.5, 2.5]`.
+        let mut cranked_inside_window = false;
+        for tick in 0..900 {
+            pt_ac.engine_omega = 0.0;
+            pt_ac.stalled = true;
             let _ = step_powertrain(
                 &cfg,
                 &mut pt_ac,
@@ -7391,10 +7385,19 @@ mod rpl_damage_snapshot_tests {
                     ..PowertrainStepInput::default()
                 },
             );
+            if tick == 300 {
+                cranked_inside_window = pt_ac.starter_active;
+            }
+            if tick >= 760 {
+                assert!(
+                    !pt_ac.starter_active,
+                    "A2-O3-1: starter must stay off past 2.5 s while ignition_starter stays held (tick {tick})"
+                );
+            }
         }
         assert!(
-            !pt_ac.starter_active && pt_ac.starter_hold_s > 2.5,
-            "A2-O3-1: continuous ignition_starter hold past 2.5 s must not loop-reset starter_hold_s"
+            cranked_inside_window && !pt_ac.starter_active && pt_ac.starter_hold_s > 2.5,
+            "A2-O3-1: continuous ignition_starter hold must crank inside (0.5, 2.5] and never loop-reset past 2.5 s"
         );
 
         // A2-O3-2: RBRControls has no clutchless Reverse standstill bypass and no >= 300 RPM floor.

@@ -1524,10 +1524,15 @@ fn load_stage_bundle4_resources(
                 dls_end_anim_node_ids.push(nn.node_id);
             }
         }
-        has_redbull_cam = dls
-            .animation_sets
-            .iter()
-            .any(|s| s.name.eq_ignore_ascii_case("redbull_cam"));
+        // Exact retail `RBR!0x0059fc70 -> 0x0047a7f0("redbull_cam") -> 0x004765c0` (`A6-R3-1`):
+        // shipped Rally School `.dls` files author `"redbull_cam"` / `"Redbull_cam"` in Section 9
+        // `named_nodes` -> Section 2 `camera_nodes` + Section 3 `camera_descriptors` (also support
+        // custom stages authoring a `"redbull_cam"` animation set).
+        has_redbull_cam = dls.resolve_named_node("redbull_cam").is_some()
+            || dls
+                .animation_sets
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case("redbull_cam"));
         for em in &dls.particle_emitters {
             if let Some(node) = dls.camera_nodes.iter().find(|n| n.id == em.dummy_id) {
                 let ps_def = ps_ini.as_ref().and_then(|ini| {
@@ -1578,8 +1583,8 @@ fn load_stage_bundle4_resources(
     }
 }
 
-/// Primes the 5-sample car ground-shadow ring buffer at the car's current physics pose
-/// (`HedgeHog3D.dll!0x100692dd..0x100693b8`, `A5-O3-2`).
+/// Cycles the active driving camera mode (shared by gamepad/wheel `pad_actions.cycle_cam` and
+/// keyboard `BindAction::CycleCamera`), clearing any active custom camera preset (`A6-O3-2`).
 fn cycle_drive_camera_mode(
     rig: &mut DrivingRig,
     active_custom_camera: &mut Option<String>,
@@ -1601,6 +1606,74 @@ fn cycle_drive_camera_mode(
     menu.save_player_camera_mode(slot, rig.cam_mode.retail_mode_id());
 }
 
+/// Evaluates Rally School's post-finish Mode-7 `"redbull_cam"` (`RBR!0x0059fc70 -> 0x0047a7f0` ->
+/// `0x004765c0` Section 9 `named_nodes` -> `0x00486760 -> 0x00476e90` Section 3 `camera_descriptors`
+/// -> `0x00489f70..0x0048a158` Section 2 `camera_nodes`; `A6-R3-1`), falling back to a custom
+/// `"redbull_cam"` animation set if authored.
+fn evaluate_redbull_cam(dls: &DlsFile, car_pos_phys: Vec3, anim_t: f32) -> Option<Camera> {
+    if let Some(node) = dls.resolve_named_node("redbull_cam") {
+        let desc = dls
+            .camera_descriptors
+            .iter()
+            .find(|d| d.cam_id == node.id);
+        let fov_deg = desc
+            .map(|d| d.fov_deg)
+            .filter(|f| f.is_finite() && *f > 5.0)
+            .unwrap_or(64.0);
+        // Exact `NGP.dll!0x100089cb..0x100089ee` & `RBR!0x0048a149` near clip (`A1-O3-4`).
+        let near_clip = desc
+            .map(|d| d.param5)
+            .filter(|n| n.is_finite() && *n > 0.01)
+            .unwrap_or(0.5);
+        let eye_phys = Vec3::from(node.pos_phys);
+        let (target_phys, up_phys) = match desc.map_or(0, |d| d.target_id) {
+            u32::MAX => (car_pos_phys + Vec3::new(0.0, 0.0, 0.85), Vec3::Z),
+            0 => {
+                let (fwd, up) = rbr_gameplay::tv_camera::fixed_basis_from_euler(node.euler_rad);
+                (eye_phys + fwd * 40.0, up)
+            }
+            tid => {
+                if let Some(tn) = dls.camera_nodes.iter().find(|n| n.id == tid) {
+                    (Vec3::from(tn.pos_phys), Vec3::Z)
+                } else {
+                    let (fwd, up) = rbr_gameplay::tv_camera::fixed_basis_from_euler(node.euler_rad);
+                    (eye_phys + fwd * 40.0, up)
+                }
+            }
+        };
+        let up_render = Vec3::new(-up_phys.x, up_phys.z, -up_phys.y).normalize_or(Vec3::Y);
+        return Some(
+            Camera::look_at_with_up(
+                phys_to_render(eye_phys),
+                phys_to_render(target_phys),
+                up_render,
+                fov_deg,
+            )
+            .with_near_plane(near_clip),
+        );
+    }
+    let ev_name = dls
+        .animation_sets
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case("redbull_cam"))
+        .and_then(|s| s.named_events.first())
+        .map(|e| e.name.as_str())
+        .unwrap_or("");
+    let mut player = DlsCameraTimelinePlayer::from_dls(dls, "redbull_cam", ev_name)?;
+    player.advance(anim_t);
+    let dp = player.evaluate(dls, Some(car_pos_phys.to_array()))?;
+    Some(
+        Camera::look_at(
+            Vec3::from(dp.eye_render),
+            Vec3::from(dp.target_render),
+            dp.fov_h_deg,
+        )
+        .with_near_plane(dp.near_clip),
+    )
+}
+
+/// Primes the 5-sample car ground-shadow ring buffer at the car's current physics pose
+/// (`HedgeHog3D.dll!0x100692dd..0x100693b8`, `A5-O3-2`).
 fn prime_car_shadow_for_rig<A>(renderer: &mut Renderer, rig: &DrivingRig<A>) {
     let car_p = rig.sim.state.cog_pos_phys;
     let spawn_shading = rig
@@ -4972,7 +5045,11 @@ fn sync_renderer_to_sim_with_cam(
     });
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
-    renderer.set_bumper_camera_mode(matches!(eff_cam_mode, DriveCameraMode::Bumper));
+    // `A6-R3-2`: external scripted/cinematic cameras (Rescue Helicopter, Car-Flip, Rally School
+    // `"redbull_cam"`) must clear `bumper_camera_mode` so `pc_e_premove` cabin occlusion stays active.
+    renderer.set_bumper_camera_mode(
+        !external_cinematic_cam && matches!(eff_cam_mode, DriveCameraMode::Bumper),
+    );
     renderer.set_image_filter_speed_mps(st.linear_vel_phys.length());
     renderer.notify_image_filter_crash_impulse(st.last_impact_impulse_ns);
     if let Some(m) = menu {
@@ -5613,7 +5690,10 @@ fn sync_renderer_to_replay_pose_with_cam(
     );
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
-    renderer.set_bumper_camera_mode(matches!(eff_cam_mode, DriveCameraMode::Bumper));
+    // `A6-R3-2` sibling: Replay Director clears `bumper_camera_mode` even if `cam_mode == Bumper`.
+    renderer.set_bumper_camera_mode(
+        !rrig.director_active && matches!(eff_cam_mode, DriveCameraMode::Bumper),
+    );
     renderer.set_image_filter_speed_mps(pose.frame.speed_kmh.abs() / 3.6);
     if let Some(m) = menu {
         renderer.set_cockpit_visibility(m.cockpit_config.visibility);
@@ -16309,30 +16389,17 @@ impl ViewerApp {
             } else if redbull_cam_active
                 && let Some(delay_s) = redbull_cam_delay_s
             {
-                // Retail `RBR!0x0059fc70..0x0059fe00` (`A6-O3-1`): Rally School post-finish
-                // `"redbull_cam"` Mode-7 exterior animation active across all camera modes.
+                // Retail `RBR!0x0059fc70..0x0059fe00` (`A6-O3-1` / `A6-R3-1`): Rally School
+                // post-finish `"redbull_cam"` Mode-7 camera resolved from DLS Section 9
+                // `named_nodes` -> Section 2 `camera_nodes` + Section 3 `camera_descriptors`.
                 let anim_t = (rig.finish_elapsed_s - delay_s).max(0.0);
-                let car_pos_p = rig.sim.state.cog_pos_phys.to_array();
-                let dls_redbull = rig.stage_dls.as_ref().and_then(|dls| {
-                    let ev_name = dls
-                        .animation_sets
-                        .iter()
-                        .find(|s| s.name.eq_ignore_ascii_case("redbull_cam"))
-                        .and_then(|s| s.named_events.first())
-                        .map(|e| e.name.as_str())
-                        .unwrap_or("");
-                    let mut player =
-                        DlsCameraTimelinePlayer::from_dls(dls, "redbull_cam", ev_name)?;
-                    player.advance(anim_t);
-                    player.evaluate(dls, Some(car_pos_p))
-                });
-                self.camera = if let Some(dp) = dls_redbull {
-                    Camera::look_at(
-                        Vec3::from(dp.eye_render),
-                        Vec3::from(dp.target_render),
-                        dp.fov_h_deg,
-                    )
-                    .with_near_plane(dp.near_clip.clamp(0.15, 1.0))
+                let car_pos_p = rig.sim.state.cog_pos_phys;
+                let dls_redbull = rig
+                    .stage_dls
+                    .as_ref()
+                    .and_then(|dls| evaluate_redbull_cam(dls, car_pos_p, anim_t));
+                self.camera = if let Some(cam) = dls_redbull {
+                    cam
                 } else {
                     let car_pos_r = rig.sim.state.render_cog_pos();
                     let orbit = (rig.finish_elapsed_s * 0.45).rem_euclid(std::f32::consts::TAU);
@@ -35289,10 +35356,11 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         let cli = test_cli_args(root.clone());
         let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
 
-        // Launch a quick Single Stage to obtain a live `DrivingRig`.
+        // Launch real Rally School Basic 1 (`Maps/track-73_M.dls`, which authors `"redbull_cam"`
+        // in DLS Section 9 `named_nodes` -> Section 2 `camera_nodes` + Section 3 `camera_descriptors`).
         app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
-            stage_spec: "Maps/track-41_O".to_string(),
-            car_sgc: "Cars/XSARA/XSARA.sgc".to_string(),
+            stage_spec: "Maps/track-73_M".to_string(),
+            car_sgc: "Cars/IMPREZA03/IMPREZA03.sgc".to_string(),
             condition: "dry".to_string(),
             wet_water_override: None,
             countdown: false,
@@ -35303,10 +35371,22 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             initial_wear: None,
         });
         assert!(app.rig.is_some());
+        assert!(
+            app.rig.as_ref().unwrap().has_redbull_cam,
+            "A6-R3-1: shipped Rally School track-73_M.dls must auto-detect Section-9 redbull_cam"
+        );
+        let expected_rb_eye = {
+            let dls = app.rig.as_ref().unwrap().stage_dls.as_ref().unwrap();
+            let node = dls
+                .resolve_named_node("redbull_cam")
+                .expect("track-73_M.dls Section 9 redbull_cam");
+            super::phys_to_render(glam::Vec3::from(node.pos_phys))
+        };
 
-        // 1. A6-O3-1: In `Cockpit` mode, activating Rally School `"redbull_cam"` classifies as
-        //    an external cinematic camera: exterior shell, no windscreen, exterior audio, no VR
-        //    horizon lock, and `update_frame` arms it even while in `TracksideTv` mode.
+        // 1. A6-O3-1 & A6-R3-2: Activating Rally School `"redbull_cam"` classifies as an external
+        //    cinematic camera: exterior shell, no windscreen, exterior audio, no VR horizon lock,
+        //    clears `bumper_camera_mode` in `Bumper` view, and arms cleanly from `TracksideTv`
+        //    using the real Section 2/3 pose.
         {
             let rig = app.rig.as_mut().unwrap();
             rig.cam_mode = super::DriveCameraMode::Cockpit;
@@ -35334,14 +35414,53 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "A6-O3-1: redbull_cam_active must suppress VR horizon lock"
             );
         }
+        // `A6-R3-2`: `sync_renderer_to_sim_with_cam` in `Bumper` mode must clear `bumper_camera_mode`
+        // while `external_cinematic_cam` (`redbull_cam_active`) is true.
+        let mut r_bmp = rbr_render::Renderer::new_headless_with_config(
+            &rbr_render::SceneData::new(),
+            rbr_render::RendererConfig::default(),
+        )
+        .expect("headless renderer");
+        {
+            let rig = app.rig.as_mut().unwrap();
+            rig.cam_mode = super::DriveCameraMode::Bumper;
+            rig.redbull_cam_active = false;
+            super::sync_renderer_to_sim_with_cam(
+                &mut r_bmp,
+                rig,
+                None,
+                None,
+                None,
+                &super::ControlBindings::default(),
+                None,
+                None,
+                None,
+            );
+            assert!(r_bmp.bumper_camera_mode(), "Bumper view without cinematic must set bumper_camera_mode");
+            rig.redbull_cam_active = true;
+            super::sync_renderer_to_sim_with_cam(
+                &mut r_bmp,
+                rig,
+                None,
+                None,
+                None,
+                &super::ControlBindings::default(),
+                None,
+                None,
+                None,
+            );
+            assert!(
+                !r_bmp.bumper_camera_mode(),
+                "A6-R3-2: external cinematic camera must clear bumper_camera_mode even in Bumper view"
+            );
+        }
 
-        // Verify `update_frame` advances `finish_elapsed_s` and activates `redbull_cam_active`
-        // even when `cam_mode == TracksideTv`.
+        // Verify `update_frame` advances `finish_elapsed_s`, activates `redbull_cam_active` in
+        // `TracksideTv` mode, and places `self.camera.eye` at the real Section-2 `redbull_cam` node.
         let lesson = app.menu.school.lessons[0].clone();
         app.school_tracker = Some(rbr_gameplay::school::SchoolTriggerSession::for_lesson(&lesson));
         {
             let rig = app.rig.as_mut().unwrap();
-            rig.has_redbull_cam = true;
             rig.cam_mode = super::DriveCameraMode::TracksideTv;
             rig.finish_elapsed_s = 0.0;
             rig.redbull_cam_active = false;
@@ -35365,6 +35484,11 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             app.rig.as_ref().unwrap().redbull_cam_active,
             "A6-O3-1: finished Rally School stage in TracksideTv must arm redbull_cam_active after 0.1 s"
+        );
+        assert!(
+            app.camera.eye.distance(expected_rb_eye) < 1e-3,
+            "A6-R3-1: redbull_cam must place camera at authored Section-2 node {expected_rb_eye:?}, got {:?}",
+            app.camera.eye
         );
 
         // 2. A6-O3-2: Gamepad/wheel `cycle_cam` (shared `cycle_drive_camera_mode`) clears

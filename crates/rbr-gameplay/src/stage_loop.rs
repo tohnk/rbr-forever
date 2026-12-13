@@ -1720,17 +1720,14 @@ impl StageSession {
                     vehicle.engine_coolant_temp_k.is_finite()
                         && vehicle.engine_coolant_temp_k > 393.15,
                 );
-                // Retail `RBR!0x004ae510` (broken gear / dog-ring rattle) & `0x004ef5f0` (gearbox
-                // shift actuator failure `[+0x3a90] -> 0`) -> id 8 (`gearbox_broke`, `A4-O3-3`).
+                // Retail `RBR!0x004ae510` (`[CDrive+0x1b4] != 0.0` torque-overload pop-out dog-ring
+                // rattle from `0x00508686..0x00508750`) & `0x004ef5f0` (gearbox shift actuator
+                // failure `[+0x3a90] -> 0`) -> id 8 (`gearbox_broke`, `A4-O3-3` / `A4-R3-1`).
                 maybe_emit_damage(
                     DamageSpeechKind::GearboxBroke,
                     !vehicle.damage.gear_actuator_intact
-                        || vehicle
-                            .damage
-                            .gear_health
-                            .iter()
-                            .take(8)
-                            .any(|&h| h.is_finite() && h <= 0.0),
+                        || (vehicle.gear_popout_rattle_rads.is_finite()
+                            && vehicle.gear_popout_rattle_rads > 0.0),
                 );
                 // Retail `RBR!0x004ae260` (`OnDamper`: `[edi+0x10] == 0` damper destroyed, i.e.
                 // `damper_fade >= 1.0`) patched unconditionally by `NGP.dll!0x100ff07b`
@@ -2709,6 +2706,8 @@ mod tests {
         st_ra10.damage.damper_fade[0] = 0.90; // < 1.0 -> must NOT emit SuspensionBroke
         st_ra10.damage.top_mount_damage_side[0] = 0.95; // must NOT emit SteeringBroke
         st_ra10.wheels[0].brake_cof_live = 0.05; // brake_circuit_intact = true -> must NOT emit LostBrakes
+        st_ra10.damage.gearbox_health = 0.15; // static low gearbox_health -> must NOT emit GearboxBroke
+        st_ra10.damage.gear_health[0] = 0.0; // static broken Reverse while engaged -> must NOT emit GearboxBroke
         let ev_no_heur = sess.update(
             &st_ra10,
             &CarInputs {
@@ -2723,13 +2722,15 @@ mod tests {
         );
         assert!(
             !ev_no_heur.iter().any(|e| matches!(e, StageEvent::DamageSpeech(_))),
-            "A4-O3-3: non-retail heuristics must not emit DamageSpeech, got {ev_no_heur:?}"
+            "A4-O3-3 / A4-R3-1: non-retail heuristics and static gear_health<=0 must not emit DamageSpeech, got {ev_no_heur:?}"
         );
 
         st_ra10.damage.battery_health = 0.50; // 0.50 * 12.0 == 6.0 <= 6.0 -> BatteryFlat
         st_ra10.damage.engine_fire_triggered = true; // CSigEngineFire -> EngineFire
         st_ra10.damage.damper_fade[0] = 1.0; // blown damper -> SuspensionBroke
         st_ra10.damage.brake_circuit_intact = false; // circuit failure -> LostBrakes
+        st_ra10.damage.gear_health = [0.25; 10]; // > 0.0, yet pop-out rattle triggers GearboxBroke (`0x004ae510`)
+        st_ra10.gear_popout_rattle_rads = 42.0;
         let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
         assert!(
             ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::BatteryFlat))),
@@ -2746,6 +2747,23 @@ mod tests {
         assert!(
             ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::LostBrakes))),
             "A4-O3-3: !brake_circuit_intact must emit LostBrakes, got {ev_ra10:?}"
+        );
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::GearboxBroke))),
+            "A4-R3-1: torque-overload pop-out rattle (`0x004ae510`) must emit GearboxBroke even with gear_health > 0, got {ev_ra10:?}"
+        );
+
+        // Also verify `!gear_actuator_intact` (`0x004ef666`) emits `GearboxBroke` independently.
+        sess.reset();
+        let mut st_act = VehicleState::default();
+        for _ in 0..6 {
+            let _ = sess.update(&st_act, &CarInputs::default(), 0.05);
+        }
+        st_act.damage.gear_actuator_intact = false;
+        let ev_act = sess.update(&st_act, &CarInputs::default(), 0.05);
+        assert!(
+            ev_act.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::GearboxBroke))),
+            "A4-R3-1: !gear_actuator_intact (`0x004ef666`) must emit GearboxBroke, got {ev_act:?}"
         );
     }
 
