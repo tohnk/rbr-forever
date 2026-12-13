@@ -6638,11 +6638,54 @@ OutsideVolume = 0.0
             eng.mailbox.inner.lock().unwrap().queue.is_empty(),
             "handle_stage_events must suppress Damage/Incident/Impact speech while in_replay=true even with MusicMode::Off"
         );
-        // `reset_stage_audio()` clears `in_replay` directly from `true -> false`:
+        // `reset_stage_audio()` clears BOTH `shared_params.in_replay` AND `last_in_replay` directly
+        // from `true -> false`, immediately re-enabling `handle_stage_events` speech!
         eng.reset_stage_audio();
         assert!(
-            !eng.shared_params.load_with_gen().0.in_replay,
-            "reset_stage_audio must clear in_replay=false"
+            !eng.shared_params.load_with_gen().0.in_replay && !eng.last_in_replay,
+            "reset_stage_audio must clear both shared_params.in_replay and last_in_replay"
+        );
+        {
+            let mut q = eng.mailbox.inner.lock().unwrap();
+            q.queue.clear();
+        }
+        eng.handle_stage_events(&[
+            StageEvent::DamageSpeech(rbr_gameplay::DamageSpeechKind::BatteryFlat),
+            StageEvent::IncidentSpeech(rbr_gameplay::IncidentSpeechKind::SendHeli),
+            StageEvent::ImpactReaction { intensity: 1.0 },
+        ]);
+        assert_eq!(
+            eng.mailbox.inner.lock().unwrap().queue.len(),
+            3,
+            "reset_stage_audio must clear last_in_replay so Damage/Incident/Impact speech resume immediately"
+        );
+        // `reset_stage_audio_for_state(&st)` must likewise clear BOTH `shared_params.in_replay`
+        // AND `last_in_replay` directly from `true -> false`:
+        eng.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 2000.0,
+            interior_view: true,
+            paused: false,
+            ..Default::default()
+        });
+        assert!(eng.shared_params.load_with_gen().0.in_replay && eng.last_in_replay);
+        eng.reset_stage_audio_for_state(&st);
+        assert!(
+            !eng.shared_params.load_with_gen().0.in_replay && !eng.last_in_replay,
+            "reset_stage_audio_for_state must clear both shared_params.in_replay and last_in_replay"
+        );
+        {
+            let mut q = eng.mailbox.inner.lock().unwrap();
+            q.queue.clear();
+        }
+        eng.handle_stage_events(&[
+            StageEvent::DamageSpeech(rbr_gameplay::DamageSpeechKind::BatteryFlat),
+            StageEvent::IncidentSpeech(rbr_gameplay::IncidentSpeechKind::SendHeli),
+            StageEvent::ImpactReaction { intensity: 1.0 },
+        ]);
+        assert_eq!(
+            eng.mailbox.inner.lock().unwrap().queue.len(),
+            3,
+            "reset_stage_audio_for_state must clear last_in_replay so Damage/Incident/Impact speech resume immediately"
         );
         // Re-enter replay, then verify `update_vehicle_spatial` clears `in_replay` and restores live speech:
         eng.update_replay_frame(&ReplayAudioFrame {
@@ -6651,10 +6694,10 @@ OutsideVolume = 0.0
             paused: false,
             ..Default::default()
         });
-        assert!(eng.shared_params.load_with_gen().0.in_replay);
+        assert!(eng.shared_params.load_with_gen().0.in_replay && eng.last_in_replay);
         eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], true, 80.0, 0.0, 0.0, [0.0; 4]);
         assert!(
-            !eng.shared_params.load_with_gen().0.in_replay,
+            !eng.shared_params.load_with_gen().0.in_replay && !eng.last_in_replay,
             "A3-R4-BLK-1: update_vehicle_spatial must clear in_replay=false"
         );
         {

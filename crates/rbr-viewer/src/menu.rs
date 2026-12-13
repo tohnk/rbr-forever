@@ -16633,6 +16633,41 @@ telemetryTics = 3
             "Rally School results must omit misleading BRONZE MEDAL TARGET time row: {:?}",
             b2_results.standings_rows
         );
+        // `A6-R4b-1` & `A6-R4b-2`: untimed lesson (`B1`, `gold = 0, silver = 0`) failed with
+        // `SchoolMedal::None` omits `(TARGET ...)` from `fail_banner` AND omits GOLD/SILVER time
+        // target rows from `build_post_stage_results`.
+        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
+        let _ = school_menu.submit_finish_for_context_with_meta(
+            "Maps/track-41_O",
+            35.0,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            Some(Ok(rbr_gameplay::SchoolMedal::None)),
+            None,
+            None,
+        );
+        assert_eq!(
+            school_menu.last_finish_note.as_deref(),
+            Some("SCHOOL B1: TRY AGAIN"),
+            "A6-R4b-1: untimed B1 fail_banner must omit (TARGET 00:00.00)"
+        );
+        let b1_results =
+            school_menu.build_post_stage_results(&b2_res, "Maps/track-41_O", "School B1", None);
+        assert!(
+            b1_results.standings_rows.iter().all(|(k, _, _)| {
+                let u = k.to_ascii_uppercase();
+                !u.contains("GOLD") && !u.contains("SILVER") && !u.contains("BRONZE")
+            }),
+            "A6-R4b-2: untimed B1 post-stage results must omit GOLD/SILVER/BRONZE target time rows: {:?}",
+            b1_results.standings_rows
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
