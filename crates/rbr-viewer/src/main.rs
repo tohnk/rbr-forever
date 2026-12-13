@@ -44,6 +44,7 @@ mod folder_picker;
 mod head_tracking;
 mod input;
 mod menu;
+mod retail_frontend;
 
 use std::collections::HashSet;
 use std::fs;
@@ -6868,7 +6869,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Saved setup screen screenshot {}", out_path.display());
                 return Ok(());
             }
-            let menu = LauncherMenu::empty_unconfigured(cli.saves_dir.clone());
+            let mut menu = LauncherMenu::empty_unconfigured(cli.saves_dir.clone());
+            menu.enable_retail_frontend(true, None);
             let initial_scene = SceneData::new();
             let initial_cam = Camera::from_preset(cli.camera, initial_scene.start_pose);
             return run_window_app(
@@ -6910,6 +6912,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 false,
             );
             menu.set_wear(cli.wear);
+            menu.enable_retail_frontend(false, cli.menu_tab);
             if let Some(tab) = cli.menu_tab {
                 menu.active_tab = tab;
             }
@@ -6958,6 +6961,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 !cli.no_countdown,
                 cli.open_menu,
             );
+            menu.enable_retail_frontend(false, cli.menu_tab);
             if let Some(tab) = cli.menu_tab {
                 menu.active_tab = tab;
             }
@@ -7084,6 +7088,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cli.open_menu,
         );
         menu.set_wear(cli.wear);
+        menu.enable_retail_frontend(false, cli.menu_tab);
         if let Some(tab) = cli.menu_tab {
             menu.active_tab = tab;
         }
@@ -7115,6 +7120,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.open_menu,
     );
     menu.set_wear(cli.wear);
+    menu.enable_retail_frontend(
+        cli.menu_tab.is_none() && cli.stage.is_none() && cli.replay_path.is_none(),
+        cli.menu_tab,
+    );
     if let Some(tab) = cli.menu_tab {
         menu.active_tab = tab;
     }
@@ -8136,7 +8145,9 @@ fn desired_backdrop_for_menu(
             "Maps/track-69_M"
         };
         let car_sgc = fallback_car;
-        let event_name = if camp
+        let event_name = if menu.retail_fe.enabled {
+            menu.retail_fe.desired_dls_camera(true).1
+        } else if camp
             .active_service_park
             .as_ref()
             .is_some_and(|sp| sp.repair_in_progress || sp.items.iter().any(|it| it.selected))
@@ -8162,7 +8173,10 @@ fn desired_backdrop_for_menu(
         ));
     }
 
-    if menu.active_tab == MenuTab::Rally && menu.rally_sub_page == RallySubPage::TrophyRoom {
+    if (menu.retail_fe.enabled
+        && menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::TrophyRoom)
+        || (menu.active_tab == MenuTab::Rally && menu.rally_sub_page == RallySubPage::TrophyRoom)
+    {
         // Retail Trophy Room 3D showcase (`RBR!0x005b4e60`, `0x005b4260`): use `Maps/track-5`
         // when present on disk, otherwise reuse retail Podium `Maps/track-68_M` + `prize.arp`
         // switching camera showcase angle per selected trophy wall (`0..8`).
@@ -8229,13 +8243,17 @@ fn desired_backdrop_for_menu(
                 menu.catalog.stage_surface_hint(s)
             })
     };
-    let frontend_event = match menu.active_tab {
-        MenuTab::SingleStage => "main_menu",
-        MenuTab::Rally => "season_main",
-        MenuTab::School => "RALLYSCHOOL",
-        MenuTab::Garage => "car_tune",
-        MenuTab::Controls => "options",
-        MenuTab::Replays => "new_main",
+    let frontend_event = if menu.retail_fe.enabled {
+        menu.retail_fe.desired_dls_camera(false).1
+    } else {
+        match menu.active_tab {
+            MenuTab::SingleStage => "main_menu",
+            MenuTab::Rally => "season_main",
+            MenuTab::School => "RALLYSCHOOL",
+            MenuTab::Garage => "car_tune",
+            MenuTab::Controls => "options",
+            MenuTab::Replays => "new_main",
+        }
     };
     Some((
         BackdropSceneKey {
@@ -9155,6 +9173,13 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
             }
         }
         ActiveRunMode::RallySchool { .. } => 6u32,
+        ActiveRunMode::RichardBurnsChallenge { .. } => 7u32,
+    };
+    let quick_rally_dmg = match menu.quick_rally_damage {
+        0 => rbr_physics::DamageDifficulty::Off,
+        1 => rbr_physics::DamageDifficulty::Safe,
+        2 => rbr_physics::DamageDifficulty::Reduced,
+        _ => rbr_physics::DamageDifficulty::Realistic,
     };
     let season_diff = match menu
         .active_campaign
@@ -9167,7 +9192,7 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
     };
     rig.sim.set_damage_difficulty(rbr_gameplay::stage_damage_difficulty_for_mode(
         retail_mode,
-        rbr_physics::DamageDifficulty::Realistic,
+        quick_rally_dmg,
         season_diff,
     ));
     // Forward generated Season weather row, temperature & flat precipitation ramp (`RBR!0x005cea80`, `STAGE-B-S4-7`).
@@ -9899,6 +9924,7 @@ impl ViewerApp {
             ActiveRunMode::RallyCampaign => "Rally Campaign",
             ActiveRunMode::RallySchool { .. } => "Rally School",
             ActiveRunMode::Hotseat => "Hotseat",
+            ActiveRunMode::RichardBurnsChallenge { .. } => "Richard Burns Challenge",
         };
         TelemetryRunMetadata {
             stage_name: rig.session.stage_name.clone(),
@@ -11402,6 +11428,9 @@ impl ViewerApp {
             !self.cli.no_countdown,
             true,
         );
+        if self.menu.retail_fe.enabled {
+            new_menu.enable_retail_frontend(true, None);
+        }
         if new_menu.saves_dir.join("controls.ini").is_file() {
             self.input_mgr.set_filter_config(new_menu.input_filter);
         } else {
@@ -17485,10 +17514,15 @@ impl ViewerApp {
                         return false;
                     }
                     let can_resume = self.rig.is_some() || self.replay_rig.is_some();
-                    if let Some(kind) = menu_key_ui_sfx(code, self.menu.is_capturing_input()) {
+                    if !self.menu.retail_fe.enabled
+                        && let Some(kind) = menu_key_ui_sfx(code, self.menu.is_capturing_input())
+                    {
                         self.play_ui_sfx(kind);
                     }
-                    let cmd = self.menu.handle_key(code, can_resume);
+                    let cmd = self.menu.handle_key_with_repeat(code, can_resume, repeat);
+                    for sfx in self.menu.drain_retail_ui_sfx() {
+                        self.play_ui_sfx(sfx);
+                    }
                     return self.execute_menu_command_headless(cmd);
                 }
 
@@ -17574,6 +17608,7 @@ impl ViewerApp {
                             self.stage_results_dismissed = true;
                             self.input_mgr.stop_ffb();
                             self.reset_mouse_drag();
+                            self.menu.sync_retail_page_on_return_from_stage();
                             self.menu.open = true;
                             self.keys_down.clear();
                             return false;
@@ -18572,11 +18607,43 @@ impl ApplicationHandler for ViewerApp {
                     }
                     return;
                 }
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && self.handle_key_input_headless(code, event.state, event.repeat)
-                {
-                    self.input_mgr.stop_ffb();
-                    event_loop.exit();
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    // Forward direct 7-bit ASCII keyboard typing into `COnScreenKeyboard` (`0x004508d0`).
+                    if self.menu.open
+                        && self.menu.retail_fe.enabled
+                        && self.menu.retail_fe.osk.is_some()
+                        && event.state == ElementState::Pressed
+                        && !matches!(
+                            code,
+                            KeyCode::Enter
+                                | KeyCode::NumpadEnter
+                                | KeyCode::Escape
+                                | KeyCode::Backspace
+                                | KeyCode::ArrowUp
+                                | KeyCode::ArrowDown
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::Tab
+                        )
+                        && let Some(txt) = event.text.as_deref()
+                    {
+                        let mut consumed = false;
+                        for ch in txt.chars() {
+                            if self.menu.handle_text_char(ch) {
+                                consumed = true;
+                            }
+                        }
+                        if consumed {
+                            for sfx in self.menu.drain_retail_ui_sfx() {
+                                self.play_ui_sfx(sfx);
+                            }
+                            return;
+                        }
+                    }
+                    if self.handle_key_input_headless(code, event.state, event.repeat) {
+                        self.input_mgr.stop_ffb();
+                        event_loop.exit();
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -18616,7 +18683,11 @@ impl ApplicationHandler for ViewerApp {
                             my,
                             can_resume,
                         );
-                        if hit {
+                        if self.menu.retail_fe.enabled {
+                            for sfx in self.menu.drain_retail_ui_sfx() {
+                                self.play_ui_sfx(sfx);
+                            }
+                        } else if hit {
                             self.play_ui_sfx(UiSfxKind::Confirm);
                         }
                         self.execute_menu_command(cmd, event_loop);
