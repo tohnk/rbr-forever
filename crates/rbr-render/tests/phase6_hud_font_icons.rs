@@ -1036,7 +1036,9 @@ fn tier4a_retail_frontend_pause_and_results_headless_gpu_renders() {
 
     // Verify crimson selection bar pixels exist in the centered Main Menu (`R > 120, G < 70, B < 70`).
     let crimson_px = img_main_43
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 120 && p[1] < 70 && p[2] < 70)
         .count();
     assert!(
@@ -1145,7 +1147,9 @@ fn tier4a_retail_frontend_pause_and_results_headless_gpu_renders() {
     let img_pause = renderer.render_to_rgba8(1280, 720, &cam).expect("render retail Pause Options");
     let _ = save_png(renders_dir().join("tier4a_pause_options_1280.png"), 1280, 720, &img_pause);
     let pause_crimson = img_pause
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 120 && p[1] < 70 && p[2] < 70)
         .count();
     assert!(pause_crimson > 300, "retail Pause Options must draw crimson cursor & header bar");
@@ -1176,7 +1180,9 @@ fn tier4a_retail_frontend_pause_and_results_headless_gpu_renders() {
     let img_res = renderer.render_to_rgba8(1280, 720, &cam).expect("render retail Results");
     let _ = save_png(renders_dir().join("tier4a_stage_results_1280.png"), 1280, 720, &img_res);
     let res_crimson = img_res
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > 120 && p[1] < 70 && p[2] < 70)
         .count();
     assert!(res_crimson > 400, "retail Post-Stage Results must draw crimson total highlight & divider");

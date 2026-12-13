@@ -547,6 +547,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
 
 /// Draws text in `640×480` virtual coordinates with Warthog's exact `(+1.5, +1.5)` virtual-px
 /// drop shadow (`rbr_sse_non4gb:0x004729c3..0x00472ae4`, black alpha `a * 0.5`).
+#[allow(clippy::too_many_arguments)]
 fn draw_vtext(
     b: &mut HudBatch<'_>,
     vp: &RetailMenuViewport,
@@ -579,6 +580,7 @@ fn draw_vtext(
 }
 
 /// Draws right-aligned text ending at virtual `vx_right`.
+#[allow(clippy::too_many_arguments)]
 fn draw_vtext_right(
     b: &mut HudBatch<'_>,
     vp: &RetailMenuViewport,
@@ -611,6 +613,7 @@ fn draw_vtext_right(
 
 /// Draws a Warthog panel with feathered `PC_Generic` drop-shadow masks (`0x513..=0x515`,
 /// `CView::DrawFilledPanelWithShadow` `rbr_sse_non4gb:0x004a2fd0`).
+#[allow(clippy::too_many_arguments)]
 fn draw_feathered_panel(
     b: &mut HudBatch<'_>,
     vp: &RetailMenuViewport,
@@ -656,6 +659,7 @@ fn draw_feathered_panel(
 
 /// Draws a `PC_Generic` sprite fit cleanly inside virtual rect `(vx, vy, vw, vh)` preserving
 /// aspect ratio (`centered`), falling back silently if sprite is unloaded.
+#[allow(clippy::too_many_arguments)]
 fn draw_sprite_fit(
     b: &mut HudBatch<'_>,
     vp: &RetailMenuViewport,
@@ -860,21 +864,21 @@ pub(crate) fn draw_retail_frontend(
         // Retail Page Heading (`CNewHeadingUI` `0x00540f60`: Font 1 palette `[4]` blue at `(73, 49)`
         // + category icon `0x4c3..0x4e1`).
         let mut head_x = 46.0;
-        if let Some(icon_id) = view.page_icon {
-            if draw_sprite_fit(b, &vp, icon_id, 42.0, 42.0, 32.0, 32.0, icon_gray) {
-                // Draw subtle crisp white pass over dark gray watermark for legibility.
-                let _ = draw_sprite_fit(
-                    b,
-                    &vp,
-                    icon_id,
-                    41.0,
-                    41.0,
-                    32.0,
-                    32.0,
-                    [0.92, 0.94, 1.0, 0.95],
-                );
-                head_x = 82.0;
-            }
+        if let Some(icon_id) = view.page_icon
+            && draw_sprite_fit(b, &vp, icon_id, 42.0, 42.0, 32.0, 32.0, icon_gray)
+        {
+            // Draw subtle crisp white pass over dark gray watermark for legibility.
+            let _ = draw_sprite_fit(
+                b,
+                &vp,
+                icon_id,
+                41.0,
+                41.0,
+                32.0,
+                32.0,
+                [0.92, 0.94, 1.0, 0.95],
+            );
+            head_x = 82.0;
         }
         if !view.breadcrumb.is_empty() {
             let bc = b.truncate_bitmap_text(
@@ -1348,7 +1352,7 @@ pub(crate) fn draw_retail_frontend(
                 crimson
             } else if hov {
                 [0.30, 0.32, 0.40, 0.95]
-            } else if (row + col) % 2 == 0 {
+            } else if (row + col).is_multiple_of(2) {
                 cell_lit
             } else {
                 cell_unlit
@@ -1741,7 +1745,7 @@ pub fn retail_menu_hit_test(
         let btn_y0 = 192.0;
         for bi in 0..modal.buttons.len() {
             let by = btn_y0 + bi as f32 * 20.0;
-            if vx >= 69.0 && vx <= 280.0 && vy >= by - 2.0 && vy <= by + 17.0 {
+            if (69.0..=280.0).contains(&vx) && vy >= by - 2.0 && vy <= by + 17.0 {
                 return RetailMenuHit::ModalButton(bi);
             }
         }
@@ -1819,7 +1823,7 @@ pub fn retail_menu_hit_test(
     }
 
     // 5. Footer back prompt area (clickable Escape/Back convenience on right half of footer).
-    if vy >= 446.0 && vy <= 480.0 && vx >= 420.0 && vx <= 620.0 {
+    if (446.0..=480.0).contains(&vy) && (420.0..=620.0).contains(&vx) {
         return RetailMenuHit::BackPrompt;
     }
 
@@ -1982,7 +1986,7 @@ pub fn retail_pause_hit_test(
     let pitch = 21.0;
     for idx in 0..pause.items.len() {
         let ry = list_y + idx as f32 * pitch;
-        if vx >= 52.0 && vx <= 334.0 && vy >= ry - 2.0 && vy <= ry + 18.5 {
+        if (52.0..=334.0).contains(&vx) && vy >= ry - 2.0 && vy <= ry + 18.5 {
             return Some(idx);
         }
     }

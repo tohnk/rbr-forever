@@ -132,6 +132,7 @@ pub enum RetailPageId {
 }
 
 /// Active modal confirmation action (`CMessageBoxDaemon` `0x0058dc60`).
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetailModalAction {
     ConfirmExit,
@@ -2683,10 +2684,9 @@ fn handle_stage_setup_key(menu: &mut LauncherMenu, code: KeyCode, is_rbc: bool) 
                         {
                             menu.selected_stage = pos;
                         }
-                        let cmd = menu.launch_current_stage_with_mode(
+                        menu.launch_current_stage_with_mode(
                             ActiveRunMode::RichardBurnsChallenge { stage_id: sid },
-                        );
-                        cmd
+                        )
                     } else {
                         menu.launch_current_stage_with_mode(ActiveRunMode::SingleStage)
                     }
