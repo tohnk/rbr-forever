@@ -9354,6 +9354,9 @@ impl ViewerApp {
             items,
             selected: self.pause_menu_selected,
             hovered: self.pause_menu_hovered,
+            center_menu_4_3: false,
+            retail_style: false,
+            options_panel: None,
         })
     }
 

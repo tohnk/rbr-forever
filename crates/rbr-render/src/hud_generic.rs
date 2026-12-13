@@ -16,7 +16,7 @@ use std::path::Path;
 
 use rbr_formats::dds::DdsImage;
 use rbr_formats::generic_bnk::{
-    GenericBnk, RETAIL_GENERIC_SPRITE_COUNT, RetailBitmapFont, hud_sprites,
+    GenericBnk, RETAIL_GENERIC_SPRITE_COUNT, RetailBitmapFont, hud_sprites, menu_sprites,
 };
 use rbr_formats::vfs::resolve_path_ci;
 
@@ -129,7 +129,10 @@ impl GenericHudAtlas {
     fn build_from_bank(generic_dir: &Path, bank_name: String, bank: &GenericBnk) -> Self {
         // 1. Collect every sprite index needed for Digidash, Minidash, Stage Timer stopwatch,
         //    stage progress / MenuMap3D markers (`0x022`, `0x4df`, `0x4e9`, `0x4eb`, `A5-O1-4`),
-        //    and all 3 retail bitmap fonts (`Font 0`, `Font 1`, `Font 3`).
+        //    all 3 retail bitmap fonts (`Font 0`, `Font 1`, `Font 3`), and the complete Tier 4A
+        //    retail menu set (chrome, icons, logos, flags, weather, tyres, keycaps, and all 25
+        //    classic stage screenshots `0x520..=0x538`, packing into `2560×2560` on `1280` with
+        //    `0` extra GPU pipelines).
         let mut needed_sprites: BTreeSet<usize> = BTreeSet::new();
         for idx in 216..=280 {
             needed_sprites.insert(idx);
@@ -139,6 +142,9 @@ impl GenericHudAtlas {
         needed_sprites.insert(hud_sprites::MENU_MAP_START);
         needed_sprites.insert(hud_sprites::MENU_MAP_FINISH);
         needed_sprites.insert(hud_sprites::TIMER_STOPWATCH);
+        for idx in menu_sprites::all_menu_sprite_ids() {
+            needed_sprites.insert(idx);
+        }
         for font in RetailBitmapFont::ALL {
             for (_, idx) in font.mapped_glyphs() {
                 needed_sprites.insert(idx);
@@ -505,10 +511,12 @@ mod tests {
         let atlas = GenericHudAtlas::load(Some(&root));
         assert!(atlas.available, "shipped PC_Generic_1280 atlas must load");
         assert_eq!(atlas.bank_name, "PC_Generic_1280.bnk");
-        assert_eq!((atlas.width, atlas.height), (1536, 1024));
-        assert!(atlas.loaded_sprite_count >= 500, "loaded_sprite_count={}", atlas.loaded_sprite_count);
+        // All 22 `512×512` sheets (HUD + Fonts 0/1/3 + Tier 4A menu chrome/icons/flags/25 stage screenshots)
+        // pack cleanly into a `5×5` grid (`2560×2560`), well below the `4096×4096` cap (`0` extra pipelines).
+        assert_eq!((atlas.width, atlas.height), (2560, 2560));
+        assert!(atlas.loaded_sprite_count >= 650, "loaded_sprite_count={}", atlas.loaded_sprite_count);
 
-        // Verify Digidash/Minidash/Timer/MenuMap3D core sprites exist with non-empty alpha ink.
+        // Verify Digidash/Minidash/Timer/MenuMap3D + Tier 4A menu sprites exist with non-empty alpha ink.
         for idx in [
             hud_sprites::CORNER_ARCH_D8,
             hud_sprites::CORNER_SMALL_D9,
@@ -528,6 +536,15 @@ mod tests {
             hud_sprites::MENU_MAP_START,
             hud_sprites::MENU_MAP_FINISH,
             hud_sprites::TIMER_STOPWATCH,
+            menu_sprites::RBR_LOGO_TOP,
+            menu_sprites::RBR_LOGO_BOTTOM,
+            menu_sprites::SHADOW_CORNER,
+            menu_sprites::ICON_OPTIONS,
+            menu_sprites::ICON_MAP3D,
+            menu_sprites::ICON_CAR_SETUP,
+            menu_sprites::WORLD_MAP,
+            menu_sprites::STAGE_SCREENSHOT_FIRST,
+            menu_sprites::STAGE_SCREENSHOT_LAST,
         ] {
             let spr = atlas.sprite(idx).unwrap_or_else(|| panic!("missing packed sprite {idx}"));
             assert!(spr.uv0[0] < spr.uv1[0] && spr.uv0[1] < spr.uv1[1]);
@@ -535,6 +552,10 @@ mod tests {
                 scan_ink_y_bounds(&atlas.rgba, atlas.width, atlas.height, spr).is_some(),
                 "sprite {idx} has no visible pixels"
             );
+        }
+        for idx in menu_sprites::STAGE_SCREENSHOT_FIRST..=menu_sprites::STAGE_SCREENSHOT_LAST {
+            let spr = atlas.sprite(idx).unwrap_or_else(|| panic!("missing stage screenshot 0x{idx:03x}"));
+            assert!(spr.size_px[0] > 200.0 && spr.size_px[1] > 100.0, "screenshot 0x{idx:03x} size={:?}", spr.size_px);
         }
 
         // Verify all 3 retail bitmap fonts have valid ink cap metrics and measure non-zero widths.
@@ -546,9 +567,9 @@ mod tests {
             assert!(w > 40.0, "{font:?} measured width too small: {w}");
         }
 
-        // Also verify smaller resolution bank (`PC_Generic_640.bnk`) packs cleanly into 3 sheets (`1024x1024`).
+        // Also verify smaller resolution bank (`PC_Generic_640.bnk`) packs all 8 sheets cleanly into `1536×1536`.
         let atlas_640 = GenericHudAtlas::load_from_bnk(&root.join("Generic"), "PC_Generic_640.bnk");
         assert!(atlas_640.available);
-        assert_eq!((atlas_640.width, atlas_640.height), (1024, 1024));
+        assert_eq!((atlas_640.width, atlas_640.height), (1536, 1536));
     }
 }

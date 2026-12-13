@@ -309,7 +309,7 @@ pub struct MenuPanelRow {
 }
 
 /// One formatted line in the right-pane detail / telemetry / standings panel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuDetailLine {
     pub left: String,
     pub right: String,
@@ -435,6 +435,10 @@ pub struct MenuOverlayState {
     /// frames the frontend menu inside an authentic centered 4:3 viewport box (shared with
     /// [`menu_hit_test`] and [`stage_minimap_rect`]).
     pub center_menu_4_3: bool,
+    /// Authentic retail Warthog `CFrontEndDaemon` `640×480` view snapshot (Tier 4A).
+    /// When `Some`, [`HudRenderer`] renders the retail menu hierarchy, sprites, palette,
+    /// modals, and On-Screen Keyboard directly instead of the legacy 6-tab layout.
+    pub retail_frontend: Option<crate::retail_menu::RetailFrontendView>,
 }
 
 /// Interactive in-stage Pause Menu modal overlay (`Esc` while driving).
@@ -445,6 +449,13 @@ pub struct PauseMenuOverlay {
     pub items: Vec<String>,
     pub selected: usize,
     pub hovered: Option<usize>,
+    /// `[NGP] centerMenu` 4:3 framing flag for retail `CGameMenuDaemon` Pause layout.
+    pub center_menu_4_3: bool,
+    /// When `true`, renders using the authentic retail `CGameMenuDaemon` `640×480` layout
+    /// (`0x0056ae00`: `(55, 49)` blue heading + `0x4d1` icon, `(55, 236)` items, crimson cursor).
+    pub retail_style: bool,
+    /// Optional active Pause Options subpage (`GM[5..12, 55, 56]`).
+    pub options_panel: Option<crate::retail_menu::RetailPauseOptionsPanel>,
 }
 
 /// Retail-style Post-Stage Sector Split, Rally Leaderboard & AI Incident Bulletin summary overlay.
@@ -465,6 +476,10 @@ pub struct PostStageResultsOverlay {
     pub standings_rows: Vec<(String, String, MenuTone)>,
     pub bulletins: Vec<String>,
     pub footer_hint: String,
+    /// `[NGP] centerMenu` 4:3 framing flag for retail `CQRResultBaseUI` / `CResultsUI` layout.
+    pub center_menu_4_3: bool,
+    /// When `true`, renders using the authentic retail `CQRResultBaseUI` `640×480` layout.
+    pub retail_style: bool,
 }
 
 /// Exact mouse hit-test target inside [`draw_launcher_menu`].
@@ -2520,7 +2535,17 @@ impl HudRenderer {
         } else if let Some(setup) = setup {
             draw_setup_overlay(&mut b, setup, sw, sh, s);
         } else if let Some(menu) = menu {
-            draw_launcher_menu_localized(&mut b, menu, ui_locale, self.menu_map3d_yaw_rad, sw, sh, s);
+            if let Some(rf) = &menu.retail_frontend {
+                crate::retail_menu::draw_retail_frontend(
+                    &mut b,
+                    rf,
+                    self.menu_map3d_yaw_rad,
+                    sw,
+                    sh,
+                );
+            } else {
+                draw_launcher_menu_localized(&mut b, menu, ui_locale, self.menu_map3d_yaw_rad, sw, sh, s);
+            }
         } else if let Some(hud) = hud {
             let clean_video = hud.replay_theater.as_ref().is_some_and(|rt| rt.clean_video);
             if clean_video {
@@ -2669,10 +2694,25 @@ impl HudRenderer {
                 if let Some(results) = &hud.stage_results
                     && hud.pause_menu.is_none()
                 {
-                    draw_stage_results_overlay_localized(&mut b, results, ui_locale, sw, sh, base_s);
+                    if results.retail_style {
+                        crate::retail_menu::draw_retail_stage_results_overlay(
+                            &mut b,
+                            results,
+                            ui_locale,
+                            sw,
+                            sh,
+                            results.center_menu_4_3,
+                        );
+                    } else {
+                        draw_stage_results_overlay_localized(&mut b, results, ui_locale, sw, sh, base_s);
+                    }
                 }
                 if let Some(pause) = &hud.pause_menu {
-                    draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, base_s);
+                    if pause.retail_style {
+                        crate::retail_menu::draw_retail_pause_overlay(&mut b, pause, ui_locale, sw, sh);
+                    } else {
+                        draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, base_s);
+                    }
                 } else if let Some(cam_ed) = camera_editor
                     && hud.stage_results.is_none()
                 {
@@ -2862,7 +2902,7 @@ fn finite_clamp(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
     }
 }
 
-fn srgb(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
+pub(crate) fn srgb(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
     let to_lin = |c: u8| (f32::from(c) / 255.0).powf(2.2);
     [to_lin(r), to_lin(g), to_lin(b), a]
 }
@@ -2910,11 +2950,16 @@ impl<'a> HudBatch<'a> {
     }
 
     #[inline]
-    fn has_generic_dash(&self) -> bool {
+    pub(crate) fn has_generic_dash(&self) -> bool {
         self.generic.is_some_and(|g| g.available)
     }
 
-    fn generic_sprite(
+    #[inline]
+    pub(crate) fn generic_sprite_size_px(&self, sprite_id: usize) -> Option<[f32; 2]> {
+        self.generic.and_then(|g| g.sprite(sprite_id)).map(|s| s.size_px)
+    }
+
+    pub(crate) fn generic_sprite(
         &mut self,
         sprite_id: usize,
         rect: [f32; 4],
@@ -2998,7 +3043,7 @@ impl<'a> HudBatch<'a> {
         drew_any
     }
 
-    fn bitmap_text_width(&self, font: RetailBitmapFont, text: &str, px_scale: f32) -> f32 {
+    pub(crate) fn bitmap_text_width(&self, font: RetailBitmapFont, text: &str, px_scale: f32) -> f32 {
         if let Some(generic) = self.generic
             && generic.font_metrics(font).available
         {
@@ -3007,7 +3052,7 @@ impl<'a> HudBatch<'a> {
         self.text_width(text, px_scale)
     }
 
-    fn truncate_bitmap_text(
+    pub(crate) fn truncate_bitmap_text(
         &self,
         font: RetailBitmapFont,
         text: &str,
@@ -3042,7 +3087,7 @@ impl<'a> HudBatch<'a> {
     /// unmapped Unicode character or when shipped `Generic/` assets are absent.
     ///
     /// Provenance: rbr_sse_non4gb:0x004bed90, rbr_sse_non4gb:0x004bedb0, rbr_sse_non4gb:0x004728f0
-    fn bitmap_text(
+    pub(crate) fn bitmap_text(
         &mut self,
         font: RetailBitmapFont,
         x: f32,
@@ -3262,7 +3307,7 @@ impl<'a> HudBatch<'a> {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    fn line_aa(&mut self, p0: [f32; 2], p1: [f32; 2], thickness: f32, color: [f32; 4]) {
+    pub(crate) fn line_aa(&mut self, p0: [f32; 2], p1: [f32; 2], thickness: f32, color: [f32; 4]) {
         if !(p0[0].is_finite()
             && p0[1].is_finite()
             && p1[0].is_finite()
@@ -6695,7 +6740,7 @@ fn compute_panel_row_layout(
     }
 }
 
-fn tone_color(tone: MenuTone) -> [f32; 4] {
+pub(crate) fn tone_color(tone: MenuTone) -> [f32; 4] {
     match tone {
         MenuTone::Normal => srgb(232, 238, 248, 0.96),
         MenuTone::Heading => srgb(255, 224, 108, 1.0),
@@ -7050,7 +7095,7 @@ fn draw_menu_column_box(
 /// emitted vertex inside `map_rect` (`0` pixel leakage, `0` extra GPU pipelines).
 ///
 /// Provenance: rbr_sse_non4gb:0x00583cb0, rbr_sse_non4gb:0x005834c0, rbr_sse_non4gb:0x00596b50, rbr_sse_non4gb:0x00596e40
-fn draw_menumap3d_ribbon(
+pub(crate) fn draw_menumap3d_ribbon(
     b: &mut HudBatch<'_>,
     m3d: &MenuMap3DPreview,
     map_rect: [f32; 4],
@@ -11295,6 +11340,7 @@ mod tests {
                 })),
                 has_3d_backdrop: false,
                 center_menu_4_3: false,
+                retail_frontend: None,
             };
             draw_launcher_menu(&mut batch, &menu, 1280.0, 720.0, 1.0);
 
@@ -11639,6 +11685,9 @@ mod tests {
             items: vec!["RESUME STAGE".to_string(), "RESTART STAGE".to_string()],
             selected: 0,
             hovered: None,
+            center_menu_4_3: false,
+            retail_style: false,
+            options_panel: None,
         };
         for (sw, sh) in [(640.0f32, 360.0), (1280.0, 720.0)] {
             let s = hud_ui_scale(sw, sh);
@@ -11920,6 +11969,7 @@ mod tests {
                 stage_minimap: None,
                 has_3d_backdrop: false,
                 center_menu_4_3: false,
+                retail_frontend: None,
             };
 
             // Footer click always yields FooterLaunch (even on ultra-short 640x180).
@@ -12257,6 +12307,7 @@ mod tests {
                 stage_minimap: Some(Arc::clone(&dense_preview)),
                 has_3d_backdrop: false,
                 center_menu_4_3: false,
+                retail_frontend: None,
             };
 
             let rect_opt = stage_minimap_rect((vw, vh), &ss_menu);

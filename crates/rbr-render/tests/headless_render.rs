@@ -1653,6 +1653,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     };
     // Tab 5 (`Controls`, index 4 of 6) sits around x = 860, y = 85 in 1280x720.
     assert_eq!(menu_hit_test((w, h), (860.0, 85.0), &menu_state), MenuHit::Tab(MenuTab::Controls));
@@ -1731,6 +1732,9 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         ],
         selected: 0,
         hovered: Some(1),
+        center_menu_4_3: false,
+        retail_style: false,
+        options_panel: None,
     });
     renderer.set_hud(Some(pause_hud));
     let frame_pause = renderer.render_to_rgba8(640, 360, &cam).expect("render pause modal");
@@ -1756,6 +1760,8 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
             "BULL_ACCIDENT: A. RIVAL RETIRED AFTER OFF IN MIDDLE SECTION".to_string(),
         ],
         footer_hint: "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE".to_string(),
+        center_menu_4_3: false,
+        retail_style: false,
     });
     renderer.set_hud(Some(results_hud));
     let frame_results = renderer.render_to_rgba8(640, 360, &cam).expect("render stage results");
@@ -1836,6 +1842,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     };
 
     let heavy_results_hud = HudState {
@@ -1916,6 +1923,8 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
                 "SERVICE PARK AVAILABLE NEXT LEG".to_string(),
             ],
             footer_hint: "[ENTER] CONTINUE TO MENU   [R] RESTART STAGE".to_string(),
+            center_menu_4_3: false,
+            retail_style: false,
         }),
     };
 
@@ -2199,6 +2208,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     };
 
     renderer.set_hud(None);
@@ -2270,6 +2280,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     };
 
     renderer.set_hud(None);
@@ -2329,6 +2340,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     };
     renderer.set_hud(None);
     renderer.set_menu(Some(clean_menu.clone()));
@@ -2386,6 +2398,9 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
             items: vec!["RESUME".to_string(), "QUIT".to_string()],
             selected: 0,
             hovered: None,
+            center_menu_4_3: false,
+            retail_style: false,
+            options_panel: None,
         }),
         stage_results: Some(PostStageResultsOverlay {
             title: "FINISHED".to_string(),
@@ -2401,6 +2416,8 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
             standings_rows: vec![("1. DRIVER".to_string(), "01:02.34".to_string(), MenuTone::Good)],
             bulletins: Vec::new(),
             footer_hint: "[ENTER]".to_string(),
+            center_menu_4_3: false,
+            retail_style: false,
         }),
     };
     renderer.set_hud(Some(noisy_hud));
@@ -2622,6 +2639,8 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         standings_rows: vec![("1. DRIVER".to_string(), "02:14.20".to_string(), MenuTone::Heading)],
         bulletins: Vec::new(),
         footer_hint: "[ENTER] CONTINUE".to_string(),
+        center_menu_4_3: false,
+        retail_style: false,
     });
     renderer.set_hud(Some(res_clean.clone()));
     let frame_res_clean = renderer.render_to_rgba8(1280, 720, &cam).expect("results clean");
@@ -2908,6 +2927,9 @@ fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
             selected: 0,
             hovered: None,
             items: vec!["RESUME".to_string()],
+            center_menu_4_3: false,
+            retail_style: false,
+            options_panel: None,
         }),
         stage_results: None,
         pacenote: None,
@@ -6013,6 +6035,7 @@ fn sescenes_3d_backdrop_spawns_actors_and_renders_all_three_scenes() {
                 stage_minimap: None,
                 has_3d_backdrop: false,
                 center_menu_4_3: false,
+                retail_frontend: None,
             };
             renderer.set_menu(Some(menu.clone()));
             let opaque_scrim = renderer.render_to_rgba8(w, h, &cam).expect("opaque scrim");

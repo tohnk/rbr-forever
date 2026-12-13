@@ -691,6 +691,7 @@ fn p6_hud_sdf_typography_and_pacenote_icons_gpu() {
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     }));
     let img_menu = renderer.render_to_rgba8(1280, 720, &cam).expect("render menu");
     let _ = save_png(
@@ -887,6 +888,7 @@ fn tier3_hh3d_quantized_dirt_stepping_and_ngp_center_menu_4_3_retail_skin_gpu() 
         stage_minimap: None,
         has_3d_backdrop: true,
         center_menu_4_3,
+        retail_frontend: None,
     };
 
     let wide_menu = make_menu(false);

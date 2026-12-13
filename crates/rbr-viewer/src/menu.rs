@@ -7521,6 +7521,7 @@ impl LauncherMenu {
             stage_minimap,
             has_3d_backdrop: self.backdrop_active,
             center_menu_4_3: self.center_menu_4_3,
+            retail_frontend: None,
         }
     }
 
@@ -8532,6 +8533,8 @@ impl LauncherMenu {
                     self.tr_ui("PAUSED", "PAUSE")
                 )
             },
+            center_menu_4_3: self.center_menu_4_3,
+            retail_style: false,
         }
     }
 
