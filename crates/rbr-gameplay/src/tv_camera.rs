@@ -62,7 +62,7 @@ impl TvCameraFrame {
 ///
 /// Provenance: rbr_sse_non4gb:0x0049f6e0, rbr_sse_non4gb:0x0049fbc0, rbr_sse_non4gb:0x0049fad0
 #[derive(Debug, Clone)]
-struct HandheldShakeOscillator {
+pub struct HandheldShakeOscillator {
     rng_state: u32,
     pool: [Vec3; 7],
     band_idx: [[usize; 4]; 3],
@@ -70,8 +70,15 @@ struct HandheldShakeOscillator {
     var_hz: f32,
 }
 
+impl Default for HandheldShakeOscillator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandheldShakeOscillator {
-    fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         let mut osc = Self {
             rng_state: 0x51a7_c0de,
             pool: [Vec3::ZERO; 7],
@@ -92,7 +99,7 @@ impl HandheldShakeOscillator {
         (self.rng_state >> 16) & 0x7fff
     }
 
-    fn reseed(&mut self) {
+    pub fn reseed(&mut self) {
         self.rng_state = 0x51a7_c0de;
         for i in 0..self.pool.len() {
             let x = (self.next_rand_u15() as f32) * (2.0 / 32_767.0) - 1.0;
@@ -106,7 +113,8 @@ impl HandheldShakeOscillator {
     }
 
     /// Advances the 3 Catmull-Rom shake bands (`0.6 Hz`, `3.0 Hz`, `var_hz`; `RBR!0x0049f6e0`).
-    fn update(&mut self, dt: f32) {
+    pub fn update(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let freqs = [0.6_f32, 3.0_f32, self.var_hz.max(0.0)];
         for (b, &hz) in freqs.iter().enumerate() {
             self.phase[b] += dt * hz;
@@ -121,6 +129,18 @@ impl HandheldShakeOscillator {
                 w[3] = pick;
             }
         }
+    }
+
+    /// Evaluates the retail handheld camera shake offset (`RBR!0x0049fbc0`):
+    /// `eval_band(0) * (0.1 * intensity) + eval_band(1) * (0.04 * intensity)`.
+    #[must_use]
+    pub fn eval_handheld_offset(&self, shake_intensity: f32) -> Vec3 {
+        let s = if shake_intensity.is_finite() {
+            shake_intensity
+        } else {
+            0.0
+        };
+        self.eval_band(0) * (0.1 * s) + self.eval_band(1) * (0.04 * s)
     }
 
     /// Evaluates Catmull-Rom cubic Hermite over band `b`'s 4 control points (`RBR!0x0049f870`).
@@ -445,9 +465,7 @@ impl TracksideTvCameraController {
                     // `RBR!0x0049f6e0` + `0x0049fbc0`: 3-band Catmull-Rom handheld shake.
                     self.shake.update(dt);
                     let dir = (car_pos_phys - base_eye_phys).normalize_or(Vec3::Y);
-                    let s0 = self.shake.eval_band(0) * (0.1 * shake_intensity);
-                    let s1 = self.shake.eval_band(1) * (0.04 * shake_intensity);
-                    let s_sum = s0 + s1;
+                    let s_sum = self.shake.eval_handheld_offset(shake_intensity);
                     eye_phys = base_eye_phys + s_sum;
                     up_phys = (Vec3::Z + s_sum * 0.5).normalize_or(Vec3::Z);
                     eye_phys + dir + s_sum

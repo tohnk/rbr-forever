@@ -1187,6 +1187,14 @@ impl EffectsRenderer {
     /// (Call-for-Help / Quick Rewind / spectator recovery) without erasing previously laid skidmarks.
     pub(crate) fn break_skid_anchors(&mut self) {
         self.wheel_anchors = [None; 4];
+        self.emit_accum = [0.0; 4];
+        self.wheel_signal_rates = [0.0; 4];
+        // `A5-O4-2` / `A6-O4-2`: clear airborne particles on discontinuous pose cuts/seeks so
+        // pre-teleport dust/smoke/flames do not ghost across the discontinuity.
+        self.particles.clear();
+        self.active_particle_indices = 0;
+        self.active_additive_particle_start = 0;
+        self.active_additive_particle_count = 0;
         for s in &mut self.splash_sheets {
             s.clear();
         }
@@ -3413,5 +3421,73 @@ mod tests {
                 .expect("emitter must resolve to its authored Particle Class");
             assert!(pc.life_time > 0.0);
         }
+    }
+
+    #[test]
+    fn outer_r4_a5_o4_2_break_skid_anchors_clears_airborne_particles_and_accumulators() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("o4_a5_2_fx_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let atlases = ShippedSpriteAtlases::load(None);
+        let mut fx = EffectsRenderer::new(
+            &device,
+            &queue,
+            &frame_bgl,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+            &atlases,
+        );
+        // Emit skidmark segments + airborne dust particles + non-zero accumulators.
+        let w = WheelEffectInput {
+            grounded: true,
+            contact_pos: Vec3::new(0.0, 0.0, -1.0),
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::new(0.0, 0.15, -1.0),
+            velocity: Vec3::new(0.0, 0.0, -18.0),
+            slip_ratio: 0.75,
+            slip_angle: 0.25,
+            normal_load: 4200.0,
+            tyre_width: 0.22,
+            surface: EffectSurfaceKind::Gravel,
+            water_depth_m: 0.0,
+            ..Default::default()
+        };
+        let mut w2 = w;
+        w2.contact_pos.z = -1.6;
+        w2.spray_origin.z = -1.6;
+        fx.update(&[w, w, w, w], 0.05);
+        fx.update(&[w2, w2, w2, w2], 0.05);
+        fx.emit_helicopter_downwash(Vec3::ZERO, 1.0, false, 0.05);
+        assert!(!fx.skid_ring.is_empty(), "precondition: skid strip recorded");
+        assert!(!fx.particles.is_empty(), "precondition: airborne particles active");
+
+        // `A5-O4-2`: break_skid_anchors() clears airborne particles & accumulators while keeping
+        // existing ground skidmarks intact.
+        fx.break_skid_anchors();
+        assert_eq!(
+            fx.particles.len(),
+            0,
+            "A5-O4-2: break_skid_anchors must purge airborne particles across teleport/seek"
+        );
+        assert!(
+            !fx.skid_ring.is_empty(),
+            "A5-O4-2: break_skid_anchors must preserve previously laid ground skidmarks"
+        );
+        assert_eq!(fx.emit_accum, [0.0; 4]);
+        assert_eq!(fx.wheel_signal_rates, [0.0; 4]);
     }
 }

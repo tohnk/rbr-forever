@@ -2245,3 +2245,158 @@ fn heldout_rerbr_round2_render_rr2_2_to_rr2_4() {
         );
     }
 }
+
+#[test]
+fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() {
+    // 1. `A5-O4-2`: `Renderer::break_skid_anchors()` purges airborne particles while preserving
+    //    ground skidmarks and cleanly resetting temporal post-process/sun-flare/shadow caches.
+    let mut fx_scene = SceneData::new();
+    fx_scene.atmosphere = Atmosphere::default();
+    let mut r_fx = Renderer::new_headless(&fx_scene).expect("fx renderer");
+    let w0 = WheelEffectInput {
+        grounded: true,
+        contact_pos: Vec3::new(0.0, 0.0, -2.0),
+        contact_normal: Vec3::Y,
+        spray_origin: Vec3::new(0.0, 0.2, -2.0),
+        velocity: Vec3::new(0.0, 0.0, -15.0),
+        slip_ratio: 0.8,
+        slip_angle: 0.2,
+        normal_load: 4000.0,
+        tyre_width: 0.22,
+        surface: EffectSurfaceKind::Gravel,
+        water_depth_m: 0.0,
+        ..Default::default()
+    };
+    let mut w1 = w0;
+    w1.contact_pos.z = -2.6;
+    w1.spray_origin.z = -2.6;
+    r_fx.update_effects(&[w0, w0, w0, w0], 0.05);
+    r_fx.update_effects(&[w1, w1, w1, w1], 0.05);
+    let (skids_before, parts_before) = r_fx.effect_counts();
+    assert!(skids_before > 0 && parts_before > 0);
+    r_fx.break_skid_anchors();
+    let (skids_after, parts_after) = r_fx.effect_counts();
+    assert_eq!(parts_after, 0, "A5-O4-2: break_skid_anchors must purge airborne particles");
+    assert_eq!(skids_after, skids_before, "A5-O4-2: break_skid_anchors must keep ground skidmarks");
+
+    // 2. `A5-O4-4`: `effects.wgsl` particle scattering applies retail `UseFog` (`scatter_mode = 1`
+    //    Hoffman-Preetham & `scatter_mode = 2` BTB) along camera view-Z. Render a bright dust puff
+    //    at `z = -80 m` under `UseFog = true` (black-free bright magenta fog) vs `UseFog = false`.
+    let make_fog_img = |use_fog: bool, btb_mode: bool| -> Vec<u8> {
+        let mut s = SceneData::new();
+        s.atmosphere = Atmosphere::default();
+        s.atmosphere.sky_zenith = [0.0, 0.0, 0.0];
+        s.atmosphere.sky_horizon = [0.0, 0.0, 0.0];
+        s.atmosphere.ambient_color = [0.1, 0.1, 0.1];
+        s.atmosphere.diffuse_color = [0.1, 0.1, 0.1];
+        s.atmosphere.fog_color = [0.95, 0.1, 0.95];
+        s.atmosphere.fog_start = 1.0;
+        s.atmosphere.fog_end = 25.0;
+        s.atmosphere.use_fog = use_fog;
+        s.atmosphere.scatter_mode = if btb_mode { 2 } else { 1 };
+        s.atmosphere.scattering = rbr_render::RetailScatteringConstants {
+            sun_dir_c41: [0.0, 1.0, 0.0],
+            sun_trans_c55: [1.0, 1.0, 1.0, 1.0],
+            terr_refl_c56: [1.0, 1.0, 1.0],
+            extinction: 1.0,
+            raw_fog_start: 1.0,
+            raw_fog_end: 25.0,
+            raw_fog_rgb: [0.95, 0.1, 0.95],
+            raw_use_fog: use_fog,
+            ..rbr_render::RetailScatteringConstants::default()
+        };
+        let mut r = Renderer::new_headless(&s).expect("fog renderer");
+        let w = WheelEffectInput {
+            grounded: true,
+            contact_pos: Vec3::new(0.0, 0.0, -40.0),
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::new(0.0, 0.5, -40.0),
+            velocity: Vec3::new(0.0, 0.0, -25.0),
+            slip_ratio: 0.9,
+            slip_angle: 0.3,
+            normal_load: 4500.0,
+            tyre_width: 0.25,
+            surface: EffectSurfaceKind::Gravel,
+            water_depth_m: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            r.update_effects(&[w, w, w, w], 0.04);
+        }
+        let cam = Camera::look_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, -40.0), 30.0);
+        r.render_to_rgba8(64, 64, &cam).expect("render fogged particle")
+    };
+    let img_hp_nofog = make_fog_img(false, false);
+    let img_hp_fog = make_fog_img(true, false);
+    assert!(
+        count_diff_pixels(&img_hp_nofog, &img_hp_fog, 5) > 10,
+        "A5-O4-4: scatter_mode=1 UseFog=true must visibly fog distant particles in effects.wgsl"
+    );
+    let img_btb_nofog = make_fog_img(false, true);
+    let img_btb_fog = make_fog_img(true, true);
+    assert!(
+        count_diff_pixels(&img_btb_nofog, &img_btb_fog, 5) > 10,
+        "A5-O4-4: scatter_mode=2 BTB UseFog=true must visibly fog distant particles in effects.wgsl"
+    );
+
+    // 3. `A5-O4-5`: Car light flares honor dual facing gate (`dot(n, to_cam) > 0 && dot(-cam_fwd, n) > 0`),
+    //    per-light `fade_in_time_s` ramp when `dt > 0` (snapping when `dt == 0`), and distinct per-car
+    //    flare texture batching.
+    let mut fl_scene = SceneData::new();
+    fl_scene.car_is_dynamic = true;
+    fl_scene.car_initial_body_matrix = Mat4::IDENTITY;
+    fl_scene.car_light_flares = vec![CarLightFlareDef {
+        id: 1,
+        car_part: "light_lf".to_string(),
+        kind: CarLightKind::Headlight,
+        pos: [0.0, 0.6, -2.0],
+        normal: [0.0, 0.0, -1.0],
+        color_rgb: [1.0, 1.0, 1.0],
+        size: 0.40,
+        texture: "Light.tga".to_string(),
+        fade_in_time_s: 1.0,
+        fade_out_time_s: 1.0,
+    }];
+    let mut r_fl = Renderer::new_headless(&fl_scene).expect("flare gate renderer");
+    r_fl.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    r_fl.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    // Camera BEHIND the light (`z = +2`, looking toward `-Z`, so `dot(n=-Z, to_cam=+Z) < 0`): 0 flares!
+    let rear_cam = Camera::look_at(Vec3::new(0.0, 0.6, 2.0), Vec3::new(0.0, 0.6, -2.0), 60.0);
+    let _ = r_fl.render_to_rgba8(64, 64, &rear_cam).expect("rear render");
+    assert_eq!(
+        r_fl.last_flare_quad_count(),
+        0,
+        "A5-O4-5: camera behind headlight normal must emit 0 flare quads"
+    );
+
+    // Camera IN FRONT of the light (`z = -6`, looking toward `+Z`, facing `n = -Z`): 1 flare!
+    // Also test fade-in ramp: start OFF, step 0.25 s ON (`fade = 0.25`) vs full ON (`fade = 1.0`).
+    let front_cam = Camera::look_at(Vec3::new(0.0, 0.6, -6.0), Vec3::new(0.0, 0.6, -2.0), 60.0);
+    r_fl.set_vehicle_lights(VehicleLightState::default());
+    r_fl.set_light_flare_dt(0.0);
+    let _ = r_fl.render_to_rgba8(64, 64, &front_cam).expect("off snap");
+    assert_eq!(r_fl.last_flare_quad_count(), 0);
+
+    r_fl.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    r_fl.set_light_flare_dt(0.25);
+    let img_partial = r_fl.render_to_rgba8(64, 64, &front_cam).expect("partial fade-in");
+    assert_eq!(r_fl.last_flare_quad_count(), 1);
+
+    r_fl.set_light_flare_dt(1.0);
+    let img_full = r_fl.render_to_rgba8(64, 64, &front_cam).expect("full fade-in");
+    assert_eq!(r_fl.last_flare_quad_count(), 1);
+    let sum_partial: u64 = img_partial.iter().map(|&b| u64::from(b)).sum();
+    let sum_full: u64 = img_full.iter().map(|&b| u64::from(b)).sum();
+    assert!(
+        sum_full > sum_partial + 500,
+        "A5-O4-5: per-light Fade In Time=1.0s must ramp flare intensity smoothly across dt (partial={sum_partial}, full={sum_full})"
+    );
+}

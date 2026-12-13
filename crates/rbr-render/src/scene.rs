@@ -1809,6 +1809,8 @@ pub struct SceneData {
     pub car_ini: Option<CarIniData>,
     /// Resolved car light flares (`<car>_settings.ini` + `[Point_light_*]`) shifted into car-local space.
     pub car_light_flares: Vec<CarLightFlareDef>,
+    /// Optional per-car texture folder (`Cars/<car>/Textures`) for per-light flare sprites (`A5-O4-5`).
+    pub car_light_flare_dir: Option<std::path::PathBuf>,
     /// Wheel hub pivot centers `[LF, RF, LB, RB]` in car-local `.sgc` Y-up space (after ground-flush shift).
     pub car_wheel_pivots: [Vec3; 4],
     /// Brake disc / upright pivot centers `[LF, RF, LB, RB]` in car-local `.sgc` Y-up space (`RR-2`).
@@ -1911,6 +1913,7 @@ impl SceneData {
             car_ground_offset_y: 0.0,
             car_ini: None,
             car_light_flares: Vec::new(),
+            car_light_flare_dir: None,
             car_wheel_pivots: [Vec3::ZERO; 4],
             car_brakedisc_pivots: [Vec3::ZERO; 4],
             car_grunk_pivots: [Vec3::ZERO; 4],

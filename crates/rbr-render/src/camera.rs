@@ -154,22 +154,23 @@ impl Camera {
         out
     }
 
-    /// Returns this camera with a custom near clip plane (clamped safely to `[0.02, 2.0]` metres).
+    /// Returns this camera with a custom near clip plane (`HedgeHog3D.dll!0x10066dc8` `A5-O4-1`:
+    /// `max(near, 0.1)` with zero upper cap; NaN/Inf falls back to `NEAR_PLANE`).
     #[must_use]
     pub fn with_near_plane(mut self, near_plane: f32) -> Self {
         self.near_plane = if near_plane.is_finite() {
-            near_plane.clamp(0.02, 2.0)
+            near_plane.max(0.1)
         } else {
             NEAR_PLANE
         };
         self
     }
 
-    /// Effective sanitized near clip plane in metres (`[0.02, 2.0]`).
+    /// Effective sanitized near clip plane in metres (`>= 0.1`, unclamped above per `HedgeHog3D.dll!0x10066dc8`).
     #[must_use]
     pub fn effective_near_plane(&self) -> f32 {
         if self.near_plane.is_finite() {
-            self.near_plane.clamp(0.02, 2.0)
+            self.near_plane.max(0.1)
         } else {
             NEAR_PLANE
         }
@@ -561,26 +562,29 @@ mod tests {
             assert!(c.view_projection(16.0 / 9.0).is_finite());
         }
 
-        // 4. Custom `<car>.ini` `Near` (e.g. `0.0831` vs default `NEAR_PLANE = 0.15`):
+        // 4. Custom `<car>.ini` / `.dls` `Near` (`HedgeHog3D.dll!0x10066dc8` `A5-O4-1`:
+        //    floored at `0.1 m` with zero upper cap; e.g. `0.0831 -> 0.1`, `0.105` vs default `0.15`, `5.0 -> 5.0`):
         let cam_default = Camera::look_at(Vec3::ZERO, Vec3::Z, 60.0);
-        let cam_near = cam_default.with_near_plane(0.0831);
-        assert!((cam_near.effective_near_plane() - 0.0831).abs() < 1e-6);
+        let cam_near = cam_default.with_near_plane(0.105);
+        assert!((cam_near.effective_near_plane() - 0.105).abs() < 1e-6);
         let vp_near = cam_near.view_projection(16.0 / 9.0);
-        let p_at_custom_near = vp_near.project_point3(Vec3::new(0.0, 0.0, 0.0831));
+        let p_at_custom_near = vp_near.project_point3(Vec3::new(0.0, 0.0, 0.105));
         assert!(
             (p_at_custom_near.z - 1.0).abs() < 1e-4,
             "custom near plane must map to reversed-Z 1.0, got {}",
             p_at_custom_near.z
         );
-        // Box at z in [0.09, 0.12] is clipped by default 0.15 near plane, but visible at 0.0831.
+        // Box at z in [0.11, 0.13] is clipped by default 0.15 near plane, but visible at 0.105.
         let fr_default = FrustumPlanes::from_reversed_z_view_proj(cam_default.view_projection(16.0 / 9.0));
         let fr_custom = FrustumPlanes::from_reversed_z_view_proj(vp_near);
-        assert!(!fr_default.intersects_aabb(Vec3::new(-0.01, -0.01, 0.09), Vec3::new(0.01, 0.01, 0.12)));
-        assert!(fr_custom.intersects_aabb(Vec3::new(-0.01, -0.01, 0.09), Vec3::new(0.01, 0.01, 0.12)));
+        assert!(!fr_default.intersects_aabb(Vec3::new(-0.01, -0.01, 0.11), Vec3::new(0.01, 0.01, 0.13)));
+        assert!(fr_custom.intersects_aabb(Vec3::new(-0.01, -0.01, 0.11), Vec3::new(0.01, 0.01, 0.13)));
 
-        // Near plane clamping and NaN safety.
-        assert!((cam_default.with_near_plane(0.001).effective_near_plane() - 0.02).abs() < 1e-6);
-        assert!((cam_default.with_near_plane(5.0).effective_near_plane() - 2.0).abs() < 1e-6);
+        // Retail `HedgeHog3D.dll!0x10066dc8` floor at 0.1 m, unclamped above, and NaN safety.
+        assert!((cam_default.with_near_plane(0.0831).effective_near_plane() - 0.1).abs() < 1e-6);
+        assert!((cam_default.with_near_plane(0.001).effective_near_plane() - 0.1).abs() < 1e-6);
+        assert!((cam_default.with_near_plane(5.0).effective_near_plane() - 5.0).abs() < 1e-6);
+        assert!((cam_default.with_near_plane(60.0).effective_near_plane() - 60.0).abs() < 1e-6);
         assert!((cam_default.with_near_plane(f32::NAN).effective_near_plane() - NEAR_PLANE).abs() < 1e-6);
     }
 

@@ -1552,10 +1552,14 @@ pub(crate) struct LiveWorldRenderer {
     last_clock_key: Option<([u32; 16], StartClockDisplayState)>,
     clock_shipped_dds_loaded: bool,
 
-    // Textured emissive car, start-clock & wet-road reflection flares (`sunflare02.dds` + `reflection_flare.tga`)
+    // Textured emissive car, start-clock & wet-road reflection flares (`sunflare02.dds` + per-car
+    // `Light*.{tga,dds}` `HedgeHog3D.dll!0x10015f9b` + `reflection_flare.tga`).
     flare_tex_bgl: wgpu::BindGroupLayout,
     flare_sampler: wgpu::Sampler,
     flare_tex_bg: wgpu::BindGroup,
+    car_flare_tex_bgs: Vec<(String, wgpu::BindGroup)>,
+    flare_batches: Vec<(usize, std::ops::Range<u32>)>,
+    car_flare_fades: Vec<f32>,
     flare_pipeline: wgpu::RenderPipeline,
     flare_vb: wgpu::Buffer,
     flare_ib: wgpu::Buffer,
@@ -2037,6 +2041,9 @@ impl LiveWorldRenderer {
             flare_tex_bgl,
             flare_sampler,
             flare_tex_bg,
+            car_flare_tex_bgs: Vec::new(),
+            flare_batches: Vec::new(),
+            car_flare_fades: Vec::new(),
             flare_pipeline,
             flare_vb,
             flare_ib,
@@ -2222,6 +2229,56 @@ impl LiveWorldRenderer {
         self.drop_shadow_tga_loaded = drop_shadow_tga_loaded;
     }
 
+    /// Loads per-car `[LightN] Texture = ...` flare bind groups from `car_tex_dir` / `game_root`
+    /// (`HedgeHog3D.dll!0x10017150`, `0x10015f9b`, `A5-O4-5`).
+    pub(crate) fn reload_car_light_flare_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        game_root: Option<&Path>,
+        car_tex_dir: Option<&Path>,
+        flares: &[CarLightFlareDef],
+    ) {
+        self.car_flare_tex_bgs.clear();
+        self.car_flare_fades.clear();
+        let (ref_rgba, rw, rh, _) = load_reflection_flare_rgba(game_root);
+        let ref_view = upload_live_rgba8(device, queue, "car_light_refl_tex", rw, rh, &ref_rgba, true);
+        let mut seen = std::collections::HashSet::new();
+        for f in flares {
+            let key = f.texture.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some((rgba, w, h)) = load_car_light_sprite_rgba(game_root, car_tex_dir, &f.texture) {
+                let view = upload_live_rgba8(device, queue, &f.texture, w, h, &rgba, true);
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("car_light_per_tex_bg"),
+                    layout: &self.flare_tex_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&ref_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.flare_sampler),
+                        },
+                    ],
+                });
+                self.car_flare_tex_bgs.push((key, bg));
+            }
+        }
+    }
+
+    /// Resets per-light flare fade state across stage restart, replay seek/wrap, or CFH reset (`A5-O4-2`/`A5-O4-5`).
+    pub(crate) fn reset_car_flare_fades(&mut self) {
+        self.car_flare_fades.clear();
+    }
+
     /// Clears transient per-scene geometry/state when swapping stages via `Renderer::reload_scene`.
     pub(crate) fn clear_transient_scene_state(&mut self) {
         self.clear_dynamic_props();
@@ -2229,6 +2286,8 @@ impl LiveWorldRenderer {
         self.clock_active = false;
         self.last_clock_key = None;
         self.flare_verts_cpu.clear();
+        self.flare_batches.clear();
+        self.car_flare_fades.clear();
         self.active_flare_indices = 0;
         self.drop_shadow_verts_cpu.clear();
         self.drop_shadow_active = false;
@@ -2384,12 +2443,32 @@ impl LiveWorldRenderer {
         ground_grid: Option<&[[f32; 5]; 9]>,
         start_clock_matrix: Option<Mat4>,
         start_clock_state: StartClockDisplayState,
+        dt_s: f32,
     ) {
         self.flare_verts_cpu.clear();
+        self.flare_batches.clear();
         let cam_right = camera.right();
         let cam_up = camera.up_vector();
+        let cam_fwd = camera.forward();
         let fallback_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
+        let dt = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s.min(0.25)
+        } else {
+            0.0
+        };
+        let push_batch = |batches: &mut Vec<(usize, std::ops::Range<u32>)>, bg_idx: usize, quad_idx: usize| {
+            let start = (quad_idx * 6) as u32;
+            let end = start + 6;
+            if let Some(last) = batches.last_mut()
+                && last.0 == bg_idx
+                && last.1.end == start
+            {
+                last.1.end = end;
+            } else {
+                batches.push((bg_idx, start..end));
+            }
+        };
 
         // Emit start-clock red/green launch traffic light additive flare FIRST (`HedgeHog3D.dll!0x10070b20`)
         // so high-flare custom cars can never starve the start-line traffic light at `MAX_LIGHT_FLARES`.
@@ -2429,16 +2508,21 @@ impl LiveWorldRenderer {
                         tex_kind: 0.0,
                     });
                 }
+                push_batch(&mut self.flare_batches, 0, count);
                 count += 1;
             }
         }
 
+        if self.car_flare_fades.len() != flares.len() {
+            self.car_flare_fades.resize(flares.len(), 0.0);
+        }
         let body_rot = Mat3::from_mat4(car_body_mat);
-        for flare in flares {
+        for (fi, flare) in flares.iter().enumerate() {
             if count >= MAX_LIGHT_FLARES {
                 break;
             }
-            if !lights.is_kind_on(flare.kind) {
+            if flare.kind == CarLightKind::LightGlass || !flare.size.is_finite() || flare.size <= 0.0 {
+                self.car_flare_fades[fi] = 0.0;
                 continue;
             }
             let part_b = flare.car_part.as_bytes();
@@ -2480,46 +2564,53 @@ impl LiveWorldRenderer {
                 }
                 CarLightKind::LightGlass => false,
             };
-            if !lamp_works {
-                continue;
-            }
             let dmg_scale = headlight_flare_damage_scale(flare, headlight_damage);
-            if dmg_scale <= 0.01 {
+            let want_on = lights.is_kind_on(flare.kind) && lamp_works && dmg_scale > 0.01;
+            // Exact `HedgeHog3D.dll!0x10015aa2..0x10015ad8` (`A5-O4-5`): per-light `Fade In Time` /
+            // `Fade Out Time` linear ramp when `dt > 0`, snapping directly on static headless renders (`dt == 0`).
+            let fade = if dt <= 0.0 {
+                if want_on { 1.0 } else { 0.0 }
+            } else if want_on {
+                if flare.fade_in_time_s > 1e-4 {
+                    (self.car_flare_fades[fi] + dt / flare.fade_in_time_s).min(1.0)
+                } else {
+                    1.0
+                }
+            } else if flare.fade_out_time_s > 1e-4 {
+                (self.car_flare_fades[fi] - dt / flare.fade_out_time_s).max(0.0)
+            } else {
+                0.0
+            };
+            self.car_flare_fades[fi] = fade;
+            if fade <= 1e-4 {
                 continue;
             }
             let world_pos = car_body_mat.transform_point3(Vec3::from(flare.pos));
             let to_cam = (camera.eye - world_pos).normalize_or(Vec3::Y);
-            // Hemisphere normal culling (`HedgeHog3D.dll!0x10016fd0` / `0x10070b20`): headlights
-            // (`normal.z < 0`) must not shine backward through the chassis into Chase/Cockpit
-            // views, and brake/tail/reverse lamps (`normal.z > 0`) must not shine forward.
+            // Exact `HedgeHog3D.dll!0x10015bde..0x10015c4d` (`A5-O4-5`): gate on BOTH
+            // `dot(to_cam, world_n) > 0` AND `dot(-cam_fwd, world_n) > 0`.
             let local_n = Vec3::from(flare.normal);
             let facing = if local_n.is_finite() && local_n.length_squared() > 1e-4 {
                 let world_n = body_rot.mul_vec3(local_n).normalize_or(Vec3::Y);
                 let f = world_n.dot(to_cam);
-                if f <= 0.05 {
+                let cam_facing = (-cam_fwd).dot(world_n);
+                if f <= 0.0 || cam_facing <= 0.0 {
                     continue;
                 }
                 f.clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            let center = world_pos + to_cam * 0.06;
-            let size_scale = (0.55 + 0.45 * facing)
-                * if flare.kind == CarLightKind::Headlight {
-                    0.45 + 0.55 * dmg_scale
-                } else {
-                    1.0
-                };
-            let half = flare.size.clamp(0.08, 0.55) * size_scale;
+            // Exact `HedgeHog3D.dll!0x10015c53..0x10015d25` (`[0x101b41e8] = 0.2f`, `[0x101b4398] = 114.75`):
+            // pull 0.20 m toward eye, half-size = `Size * facing`, alpha = `facing * fade * (114.75 / 255.0)`.
+            let center = world_pos + to_cam * 0.20;
+            let half = flare.size * facing;
+            if half <= 1e-4 {
+                continue;
+            }
             let r_vec = cam_right * half;
             let u_vec = cam_up * half;
-            let alpha = match flare.kind {
-                CarLightKind::Brake => 1.35 * facing,
-                CarLightKind::Headlight => 1.45 * dmg_scale * facing,
-                CarLightKind::Reverse => 1.15 * facing,
-                CarLightKind::Taillight => 0.85 * facing,
-                CarLightKind::LightGlass => continue,
-            };
+            let alpha = facing * fade * (114.75 / 255.0) * dmg_scale;
             let col = [
                 flare.color_rgb[0],
                 flare.color_rgb[1],
@@ -2532,6 +2623,12 @@ impl LiveWorldRenderer {
                 (center + r_vec + u_vec, [1.0, 0.0]),
                 (center - r_vec + u_vec, [0.0, 0.0]),
             ];
+            let tex_key = flare.texture.trim().to_ascii_lowercase();
+            let bg_idx = self
+                .car_flare_tex_bgs
+                .iter()
+                .position(|(k, _)| k == &tex_key)
+                .map_or(0, |i| i + 1);
             for (p, uv) in corners {
                 self.flare_verts_cpu.push(FlareVertex {
                     position: p.to_array(),
@@ -2540,6 +2637,7 @@ impl LiveWorldRenderer {
                     tex_kind: 0.0,
                 });
             }
+            push_batch(&mut self.flare_batches, bg_idx, count);
             count += 1;
 
             if wetness > 0.25 && count < MAX_LIGHT_FLARES {
@@ -2555,9 +2653,6 @@ impl LiveWorldRenderer {
                 if air_fade > 0.02 {
                     let cam_dist = (camera.eye - world_pos).length();
                     let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
-                    // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
-                    // under 90° camera roll, and offset horizontally toward camera so `base_pt.y`
-                    // stays strictly above `probed_ground_y` even for low-slung bumper cameras.
                     let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
                     let horiz_to_cam = Vec3::new(to_cam.x, 0.0, to_cam.z).normalize_or_zero();
                     let rx = horiz_right * (half * 0.85);
@@ -2587,6 +2682,7 @@ impl LiveWorldRenderer {
                             tex_kind: 1.0,
                         });
                     }
+                    push_batch(&mut self.flare_batches, 0, count);
                     count += 1;
                 }
             }
@@ -2637,10 +2733,17 @@ impl LiveWorldRenderer {
         }
         pass.set_pipeline(&self.flare_pipeline);
         pass.set_bind_group(0, shadow_frame_bg, &[]);
-        pass.set_bind_group(1, &self.flare_tex_bg, &[]);
         pass.set_vertex_buffer(0, self.flare_vb.slice(..));
         pass.set_index_buffer(self.flare_ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.active_flare_indices, 0, 0..1);
+        for (bg_idx, range) in &self.flare_batches {
+            let bg = if *bg_idx == 0 {
+                &self.flare_tex_bg
+            } else {
+                &self.car_flare_tex_bgs[*bg_idx - 1].1
+            };
+            pass.set_bind_group(1, bg, &[]);
+            pass.draw_indexed(range.clone(), 0, 0..1);
+        }
     }
 
     #[must_use]
@@ -2833,6 +2936,45 @@ fn upload_live_rgba8(
         },
     );
     tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn load_car_light_sprite_rgba(
+    game_root: Option<&Path>,
+    car_tex_dir: Option<&Path>,
+    texture_name: &str,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let clean = texture_name.trim().replace('\\', "/");
+    let fname = Path::new(&clean).file_name()?.to_str()?;
+    let stem = Path::new(fname).file_stem()?.to_str()?;
+    let candidates = [fname.to_string(), format!("{stem}.dds"), format!("{stem}.tga")];
+    let decode = |path: &Path| -> Option<(Vec<u8>, u32, u32)> {
+        let bytes = std::fs::read(path).ok()?;
+        if let Ok(dds) = DdsImage::parse(&bytes)
+            && let Ok(rgba) = dds.decode_rgba8(0)
+        {
+            return Some((rgba, dds.width, dds.height));
+        }
+        crate::particle_atlas::decode_tga_rgba8(&bytes).map(|(w, h, rgba)| (rgba, w, h))
+    };
+    for search_dir in [car_tex_dir, game_root] {
+        let Some(dir) = search_dir else {
+            continue;
+        };
+        for cand in &candidates {
+            if let Some(p) = rbr_formats::vfs::resolve_path_ci(dir, cand)
+                && let Some(dec) = decode(&p)
+            {
+                return Some(dec);
+            }
+            let sub = format!("Textures/{cand}");
+            if let Some(p) = rbr_formats::vfs::resolve_path_ci(dir, &sub)
+                && let Some(dec) = decode(&p)
+            {
+                return Some(dec);
+            }
+        }
+    }
+    None
 }
 
 fn load_sunflare02_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {

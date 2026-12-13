@@ -24,6 +24,17 @@ struct FrameUniform {
     car_window_cracks: vec4<f32>,
     env_params: vec4<f32>,
     models: array<mat4x4<f32>, 64>,
+    // Extended retail scattering & fog registers (prefix-ABI-identical to `shader.wgsl`, `A5-O4-4`):
+    cam_fwd: vec4<f32>,
+    scatter_sun_c41: vec4<f32>,
+    scatter_sun_c55: vec4<f32>,
+    scatter_terr_c56: vec4<f32>,
+    scatter_beta_dr_c59: vec4<f32>,
+    scatter_beta_dm_c60: vec4<f32>,
+    scatter_brm_c61: vec4<f32>,
+    scatter_hg_c63: vec4<f32>,
+    retail_fog_color: vec4<f32>,
+    retail_fog_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -270,24 +281,122 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Match main scene atmospheric distance fog (including night fog darkening) with direct LDR saturate.
-    let dist = length(in.world_pos - frame.eye_pos.xyz);
-    let fog_start = frame.fog_color.w;
-    let fog_end = frame.fog_params.x;
-    let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
-    let fog_factor = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0) * fog_max;
-    let fog_lin = mix(
-        pow(frame.fog_color.rgb, vec3<f32>(2.2)),
-        vec3<f32>(0.008, 0.012, 0.022),
-        smoothstep(0.15, 1.0, night),
-    );
+    // Retail `Particle.vso` + `Particle.pso` atmospheric scattering & linear `UseFog` (`A5-O4-4`):
+    // - `scatter_mode == 1u` (classic `.lbs`): Hoffman-Preetham `oD0` extinction + `oD1` inscatter +
+    //   view-space `view_z` linear fog gated strictly on `retail_fog_params.w > 0.5` (`UseFog`).
+    // - `scatter_mode == 2u` (BTB/RX): `rbr_rx.dll` `scattering.h` extinction + inscatter + linear fog
+    //   gated on `retail_fog_params.w > 0.5`.
+    // - `scatter_mode == 0u` (synthetic/legacy): fallback fog only when `fog_params.y > 0.001`.
+    let scatter_mode = u32(round(frame.cam_fwd.w));
+    let is_additive_flame = mode >= 9.5 && mode < 11.5;
+    let to_eye_vec = frame.eye_pos.xyz - in.world_pos;
+    let dist = length(to_eye_vec);
+    let view_v = select(vec3<f32>(0.0, 1.0, 0.0), to_eye_vec / dist, dist > 1e-5);
+    let cf_len2 = dot(frame.cam_fwd.xyz, frame.cam_fwd.xyz);
+    let cf = select(vec3<f32>(0.0, 0.0, 1.0), frame.cam_fwd.xyz * inverseSqrt(cf_len2), cf_len2 > 1e-8);
+    let view_z = max(dot(in.world_pos - frame.eye_pos.xyz, cf), 0.0);
+
     var out_rgb: vec3<f32>;
-    if (mode >= 9.5 && mode < 11.5) {
-        // Additive flames (`BLEND_ADD` in `PS_British.ini` for `g_pop`/`g_fire_64`): attenuate
-        // brightness by distance fog instead of mixing toward daytime fog color.
-        out_rgb = clamp(rgb * (1.0 - fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (scatter_mode == 1u) {
+        let cos_theta = clamp(dot(frame.scatter_sun_c41.xyz, view_v), -1.0, 1.0);
+        let phase1 = cos_theta * cos_theta + 1.0;
+        let denom = frame.scatter_hg_c63.z * cos_theta + frame.scatter_hg_c63.y;
+        let phase2 = select(
+            frame.scatter_hg_c63.x * pow(max(denom, 1e-5), -1.5),
+            0.0,
+            abs(frame.scatter_hg_c63.x) < 1e-6 || denom <= 1e-5,
+        );
+        let brm = frame.scatter_brm_c61.xyz;
+        let ex = clamp(brm * view_z, vec3<f32>(-4.0), vec3<f32>(40.0));
+        let fex = exp(-ex);
+        let safe_brm = select(brm, vec3<f32>(1.0), abs(brm) < vec3<f32>(1e-10));
+        let one_minus_fex_over_brm = select(
+            (vec3<f32>(1.0) - fex) / safe_brm,
+            vec3<f32>(view_z),
+            abs(brm) < vec3<f32>(1e-10),
+        );
+        let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
+        let o_d0 = clamp(fex * frame.scatter_terr_c56.rgb * (frame.scatter_sun_c41.w * sun_term), vec3<f32>(0.0), vec3<f32>(1.0));
+        let o_d1 = clamp(
+            (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
+                * one_minus_fex_over_brm
+                * (frame.scatter_terr_c56.w * sun_term),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        let use_fog = frame.retail_fog_params.w > 0.5;
+        var o_fog = 1.0;
+        if (use_fog) {
+            let f_start = frame.retail_fog_color.w;
+            let f_end = frame.retail_fog_params.x;
+            let f_span = f_end - f_start;
+            let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+            o_fog = clamp((f_end - view_z) / safe_span, 0.0, 1.0);
+        }
+        if (is_additive_flame) {
+            out_rgb = clamp(rgb * pow(o_d0, vec3<f32>(2.2)) * o_fog, vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            var srgb_out = pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+            srgb_out = clamp(srgb_out * o_d0 + o_d1, vec3<f32>(0.0), vec3<f32>(1.0));
+            if (use_fog) {
+                srgb_out = mix(frame.retail_fog_color.rgb, srgb_out, o_fog);
+            }
+            out_rgb = clamp(pow(clamp(srgb_out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    } else if (scatter_mode == 2u) {
+        let cos_theta = max(0.0, dot(frame.scatter_sun_c41.xyz, view_v));
+        let phase1 = cos_theta * cos_theta + 1.0;
+        let brm = frame.scatter_brm_c61.xyz;
+        let ex_arg = clamp(brm * dist * 1.44269504, vec3<f32>(0.0), vec3<f32>(20.0));
+        let ext_exp = exp(ex_arg);
+        let denom = frame.scatter_hg_c63.z * cos_theta + frame.scatter_hg_c63.y;
+        let phase2 = select(
+            frame.scatter_hg_c63.x * pow(max(denom, 1e-5), -1.5),
+            0.0,
+            abs(frame.scatter_hg_c63.x) < 1e-6 || denom <= 1e-5,
+        );
+        let beta_r = frame.scatter_beta_dr_c59.rgb / 0.059683104;
+        let safe_br = select(beta_r, vec3<f32>(1.0), abs(beta_r) < vec3<f32>(1e-10));
+        let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
+        let neg_inscatter = select(
+            (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
+                * ((ext_exp - vec3<f32>(1.0)) / safe_br)
+                * (frame.scatter_terr_c56.w * sun_term),
+            vec3<f32>(0.0),
+            abs(beta_r) < vec3<f32>(1e-10),
+        );
+        let ext_sat = clamp(ext_exp * sun_term, vec3<f32>(0.0), vec3<f32>(1.0));
+        let use_fog = frame.retail_fog_params.w > 0.5;
+        var fog_vis = 1.0;
+        if (use_fog) {
+            let fog_start = frame.retail_fog_color.w;
+            let fog_end2 = frame.retail_fog_params.x * 2.0;
+            fog_vis = clamp((fog_end2 - dist) / max(fog_end2 - fog_start, 1.0), 0.0, 1.0);
+        }
+        if (is_additive_flame) {
+            out_rgb = clamp(rgb * fog_vis, vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            var res_srgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+            if (use_fog) {
+                let fog_day_srgb = frame.retail_fog_color.rgb * pow(day_scale, 1.0 / 2.2);
+                let fog_col_srgb = mix(fog_day_srgb, vec3<f32>(0.06, 0.07, 0.11), smoothstep(0.0, 1.0, night));
+                res_srgb = mix(fog_col_srgb, res_srgb, fog_vis);
+            }
+            res_srgb *= ext_sat;
+            res_srgb += clamp(neg_inscatter * pow(day_scale, 1.0 / 2.2), vec3<f32>(0.0), vec3<f32>(0.25));
+            out_rgb = pow(clamp(res_srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        }
     } else {
-        out_rgb = clamp(mix(rgb, fog_lin, fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+        let fog_start = frame.fog_color.w;
+        let fog_end = frame.fog_params.x;
+        let fog_max = clamp(frame.fog_params.y, 0.0, 1.0);
+        let fog_factor = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0) * fog_max;
+        let fog_lin = pow(frame.fog_color.rgb, vec3<f32>(2.2));
+        if (is_additive_flame) {
+            out_rgb = clamp(rgb * (1.0 - fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            out_rgb = clamp(mix(rgb, fog_lin, fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
     }
     if (frame.sun_dir.w > 0.5) {
         out_rgb = vec3<f32>(

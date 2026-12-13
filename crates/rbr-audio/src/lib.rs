@@ -1607,8 +1607,9 @@ impl AudioEngine {
         self.engine_min_rpm
     }
 
-    /// Sets retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `A3-O4-4`:
-    /// `0.65` Interior `3..=6`, `0.125` Chase/TV `0/7/8`, `0.05` Bumper/Bonnet `1/2`).
+    /// Sets retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `[0x4b1534]` `A3-O4-4`:
+    /// `0.65` modes `3..=6` Bumper/Bonnet/Cockpit/Backseat, `0.05` modes `1/2` Chase/ChaseFar,
+    /// `0.125` modes `0/7/8/9+` FreeFly/TracksideTV/Heli/TopDown).
     pub fn set_engine_cam_scale(&mut self, scale: f32) {
         self.engine_cam_scale = sanitize_f32(scale, 0.0).clamp(0.0, 2.0);
         self.shared_params

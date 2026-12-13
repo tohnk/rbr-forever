@@ -414,26 +414,32 @@ impl DisplayPluginsConfig {
                 self.triples_config.side_monitors_half_hz_btb_only = v;
             }
             if let Some(v) = sec.get_f32("left_angle")
+                && v.is_finite()
                 && let Some(l) = self.triples_config.left.as_mut()
             {
                 l.angle = f64::from(v.clamp(-45.0, 45.0));
             }
             if let Some(v) = sec.get_f32("right_angle")
+                && v.is_finite()
                 && let Some(r) = self.triples_config.right.as_mut()
             {
                 r.angle = f64::from(v.clamp(-45.0, 45.0));
             }
             if let Some(v) = sec.get_f32("left_fov")
+                && v.is_finite()
                 && let Some(l) = self.triples_config.left.as_mut()
             {
                 l.fov = f64::from(v.clamp(-0.5, 0.5));
             }
             if let Some(v) = sec.get_f32("right_fov")
+                && v.is_finite()
                 && let Some(r) = self.triples_config.right.as_mut()
             {
                 r.fov = f64::from(v.clamp(-0.5, 0.5));
             }
-            if let Some(v) = sec.get_f32("horizon_adj") {
+            if let Some(v) = sec.get_f32("horizon_adj")
+                && v.is_finite()
+            {
                 self.triples_horizon_adj = v.clamp(-0.5, 0.5);
             }
         }
@@ -458,7 +464,9 @@ impl DisplayPluginsConfig {
             if let Some(v) = sec.get_bool("use_mph") {
                 self.gauger_config.use_mile_per_hour = v;
             }
-            if let Some(v) = sec.get_f32("scale") {
+            if let Some(v) = sec.get_f32("scale")
+                && v.is_finite()
+            {
                 self.gauger_config.gauger_scale = v.clamp(0.1, 4.0);
             }
         }
@@ -468,10 +476,14 @@ impl DisplayPluginsConfig {
             {
                 self.vr_output_mode = parsed;
             }
-            if let Some(v) = sec.get_f32("ipd_mm") {
+            if let Some(v) = sec.get_f32("ipd_mm")
+                && v.is_finite()
+            {
                 self.vr_ipd_mm = v.clamp(0.0, 120.0);
             }
-            if let Some(v) = sec.get_f32("fov_deg") {
+            if let Some(v) = sec.get_f32("fov_deg")
+                && v.is_finite()
+            {
                 self.vr_fov_deg = v.clamp(45.0, 140.0);
             }
             if let Some(v) = sec.get("world_scale").and_then(|s| s.trim().parse::<i32>().ok()) {
@@ -1168,7 +1180,16 @@ impl LauncherMenu {
             saved_extras,
         ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter, Some(game_root));
         let profiles = DriverProfile::discover_profiles(game_root, &saves_dir);
-        let active_prof = profiles.first().cloned().unwrap_or_default();
+        let selected_profile = saved_extras
+            .active_profile_name
+            .as_deref()
+            .and_then(|saved| {
+                profiles
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(saved))
+            })
+            .unwrap_or(0);
+        let active_prof = profiles.get(selected_profile).cloned().unwrap_or_default();
         let binary_prof = active_prof
             .source_path
             .as_deref()
@@ -1394,7 +1415,9 @@ impl LauncherMenu {
             active_campaign: None,
             active_hotseat: None,
             hotseat_draft: rbr_gameplay::HotseatSetupDraft::new(
-                profiles.first().map_or("PLAYER 1", |p| p.name.as_str()),
+                profiles
+                    .get(selected_profile)
+                    .map_or("PLAYER 1", |p| p.name.as_str()),
             ),
             selected_service_item: 0,
             school,
@@ -1442,7 +1465,7 @@ impl LauncherMenu {
             selected_style,
             pacenote_lead_s,
             profiles,
-            selected_profile: 0,
+            selected_profile,
             selected_control_row: 0,
             selected_simrig_row: 0,
             selected_telemetry_row: 0,
@@ -1901,6 +1924,7 @@ impl LauncherMenu {
             &self.gear_settings,
             &self.rbr_ini_settings,
             &self.display_plugins,
+            self.active_profile().map(|p| p.name.as_str()),
         )
     }
 
@@ -6074,12 +6098,18 @@ impl LauncherMenu {
                 };
                 match self.selected_control_row {
                     0 => {
+                        // Retail `RBR!0x0055f43a` (`A6-O4-3`): UI stepper steps by `0.2` over `[2.0, 10.0]`
+                        // matching Filter Page 5 (`CAM_FFB_ROW_RISERATE`).
                         self.input_filter.steer_digital.rise_rate =
-                            (self.input_filter.steer_digital.rise_rate + dir * 0.25).clamp(0.5, 10.0);
+                            ((self.input_filter.steer_digital.rise_rate * 5.0).round() + dir)
+                                .clamp(10.0, 50.0)
+                                / 5.0;
                     }
                     1 => {
                         self.input_filter.steer_digital.fall_rate =
-                            (self.input_filter.steer_digital.fall_rate + dir * 0.25).clamp(0.5, 12.0);
+                            ((self.input_filter.steer_digital.fall_rate * 5.0).round() + dir)
+                                .clamp(10.0, 50.0)
+                                / 5.0;
                     }
                     2 => {
                         self.input_filter.steer_digital.max_speed_fade =
@@ -6154,7 +6184,7 @@ impl LauncherMenu {
                         }
                     }
                     12 => {
-                        self.pacenote_lead_s = (self.pacenote_lead_s + dir * 0.5).clamp(0.5, 8.0);
+                        self.pacenote_lead_s = (self.pacenote_lead_s + dir * 0.5).clamp(0.05, 8.0);
                         self.save_active_profile();
                     }
                     13 => {
@@ -6184,6 +6214,7 @@ impl LauncherMenu {
                                         4
                                     };
                                 self.refresh_trophy_cabinet();
+                                let _ = self.persist_controls_ini();
                                 self.status_message = Some(format!(
                                     "ACTIVE PROFILE: {}{}",
                                     p.name.to_uppercase(),
@@ -6744,6 +6775,7 @@ impl LauncherMenu {
                 self.hud_config.pacenote_stack_count = 0;
                 self.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
                 let _ = self.persist_controls_ini();
+                self.save_active_profile();
                 self.status_message = Some("RESET AUDIO, PACENOTES & VIDEO OPTIONS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
@@ -6797,6 +6829,7 @@ impl LauncherMenu {
                     }
                     AUDIO_HUD_ROW_CALLOUTD => {
                         self.pacenote_lead_s = (self.pacenote_lead_s + dir as f32 * 0.5).clamp(0.05, 8.0);
+                        self.save_active_profile();
                     }
                     AUDIO_HUD_ROW_IG_CLOCK => {
                         self.hud_config.show_timer = !self.hud_config.show_timer;
@@ -10874,7 +10907,7 @@ impl LauncherMenu {
                 value_text: format!("{:.2}/S", f.steer_digital.rise_rate),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some((f.steer_digital.rise_rate / 10.0).clamp(0.0, 1.0)),
+                bar_01: Some(((f.steer_digital.rise_rate - 2.0) / 8.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -10882,7 +10915,7 @@ impl LauncherMenu {
                 value_text: format!("{:.2}/S", f.steer_digital.fall_rate),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some((f.steer_digital.fall_rate / 12.0).clamp(0.0, 1.0)),
+                bar_01: Some(((f.steer_digital.fall_rate - 2.0) / 8.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -11002,7 +11035,7 @@ impl LauncherMenu {
                 value_text: format!("{:.1}S", self.pacenote_lead_s),
                 badge: None,
                 badge_tone: MenuTone::Warning,
-                bar_01: Some(((self.pacenote_lead_s - 0.5) / 7.5).clamp(0.0, 1.0)),
+                bar_01: Some(((self.pacenote_lead_s - 0.05) / 7.95).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -12776,6 +12809,7 @@ struct SavedControlsExtras {
     has_hud_section: bool,
     has_gauger_scale: bool,
     display_plugins: DisplayPluginsConfig,
+    active_profile_name: Option<String>,
 }
 
 impl Default for SavedControlsExtras {
@@ -12795,6 +12829,7 @@ impl Default for SavedControlsExtras {
             has_hud_section: false,
             has_gauger_scale: false,
             display_plugins: DisplayPluginsConfig::default(),
+            active_profile_name: None,
         }
     }
 }
@@ -12844,6 +12879,14 @@ fn load_saved_controls(
     {
         locale = parsed;
     }
+    if let Some(sec) = doc.section("PROFILE")
+        && let Some(raw_prof) = sec.get_unquoted("active_profile")
+    {
+        let trimmed = raw_prof.trim();
+        if !trimmed.is_empty() {
+            extras.active_profile_name = Some(trimmed.to_string());
+        }
+    }
     if let Some(sec) = doc.section("AI") {
         if let Some(raw_theme) = sec.get_unquoted("theme") {
             let trimmed = raw_theme.trim();
@@ -12863,15 +12906,17 @@ fn load_saved_controls(
         extras.has_hud_section = true;
     }
     if let Some(sec) = doc.section("Filter") {
+        // `A6-O4-3`: preserve retail `PC_InputFilter.ini` rates (`0.3` RiseRate / `0.5` FallRate)
+        // without fabricating a `0.5` lower floor; cap at retail `10.0` ceiling (`0x0055f43a`).
         if let Some(v) = sec.get_f32("kb_rise_rate")
             && v.is_finite()
         {
-            filter.steer_digital.rise_rate = v.clamp(0.5, 10.0);
+            filter.steer_digital.rise_rate = v.clamp(0.0, 10.0);
         }
         if let Some(v) = sec.get_f32("kb_fall_rate")
             && v.is_finite()
         {
-            filter.steer_digital.fall_rate = v.clamp(0.5, 12.0);
+            filter.steer_digital.fall_rate = v.clamp(0.0, 10.0);
         }
         if let Some(v) = sec.get_f32("kb_speed_fade")
             && v.is_finite()
@@ -12983,16 +13028,24 @@ fn load_saved_controls(
         extras.has_audio_section = true;
     }
     if let Some(sec) = doc.section("CAMERA") {
-        if let Some(v) = sec.get_f32("chase_radius_m") {
+        if let Some(v) = sec.get_f32("chase_radius_m")
+            && v.is_finite()
+        {
             extras.camera_settings.radius_m = v.clamp(3.0, 7.0);
         }
-        if let Some(v) = sec.get_f32("chase_angle_deg") {
+        if let Some(v) = sec.get_f32("chase_angle_deg")
+            && v.is_finite()
+        {
             extras.camera_settings.angle_deg = v.clamp(10.0, 16.0);
         }
-        if let Some(v) = sec.get_f32("chase_view_angle_deg") {
+        if let Some(v) = sec.get_f32("chase_view_angle_deg")
+            && v.is_finite()
+        {
             extras.camera_settings.view_angle_deg = v.clamp(9.0, 12.0);
         }
-        if let Some(v) = sec.get_f32("chase_fov_deg") {
+        if let Some(v) = sec.get_f32("chase_fov_deg")
+            && v.is_finite()
+        {
             extras.camera_settings.fov_deg = v.clamp(45.0, 105.0);
         }
         if let Some(v) = sec.get_bool("chase_rigid_follow") {
@@ -13033,7 +13086,7 @@ fn load_saved_controls(
     extras.has_gauger_scale = doc
         .section("GAUGER")
         .and_then(|s| s.get_f32("scale"))
-        .is_some();
+        .is_some_and(f32::is_finite);
     extras.display_plugins.apply_from_ini(&doc);
     (
         filter, ffb, locale, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,
@@ -13067,6 +13120,7 @@ fn save_controls(
     gear_settings: &RbrGearSettings,
     rbr_ini_settings: &RbrIniSettings,
     display_plugins: &DisplayPluginsConfig,
+    active_profile_name: Option<&str>,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -13078,9 +13132,14 @@ fn save_controls(
     } else {
         ai_theme_id.trim()
     };
+    let profile_section = active_profile_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |name| format!("[PROFILE]\nactive_profile = {name}\n\n"));
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n{}[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
         locale.ext(),
+        profile_section,
         safe_theme,
         ai_difficulty_level.min(33),
         hud.format_ini_section(),
@@ -16245,6 +16304,141 @@ telemetryTics = 3
                 .iter()
                 .any(|j| j.action == JoyAction::Wipers),
             "A6-10: overlapping Driving-context conflict on same button must be cleared"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r4_a6_o4_3_4_11_12_controls_profile_calloutd_and_nan_guards() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_o4_a6_menu_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("profiles")).unwrap();
+
+        // Seed two `.pro` profiles so profile switching & `[PROFILE] active_profile` persistence are exercised.
+        let p_alpha = super::DriverProfile {
+            name: "Alpha".to_string(),
+            pacenote_lead_s: 2.0,
+            preferred_camera_mode: 4,
+            ..super::DriverProfile::default()
+        };
+        p_alpha.save_pro(&tmp.join("profiles/Alpha.pro")).unwrap();
+        let p_bravo = super::DriverProfile {
+            name: "Bravo".to_string(),
+            pacenote_lead_s: 3.5,
+            preferred_camera_mode: 5,
+            ..super::DriverProfile::default()
+        };
+        p_bravo.save_pro(&tmp.join("profiles/Bravo.pro")).unwrap();
+
+        // 1. `A6-O4-3` & `A6-O4-11`: `load_saved_controls` preserves retail `0.3` RiseRate / `0.5` FallRate
+        //    (no 0.5 floor, 10.0 ceiling) AND rejects NaN/Inf in `[CAMERA]`, `[TRIPLES]`, `[GAUGER]`, `[VR]`.
+        let ctrl_path = tmp.join("controls.ini");
+        std::fs::write(
+            &ctrl_path,
+            "[Filter]\nkb_rise_rate = 0.300\nkb_fall_rate = 12.500\n\n\
+             [CAMERA]\nchase_radius_m = NaN\nchase_angle_deg = inf\nchase_view_angle_deg = -inf\nchase_fov_deg = NaN\n\n\
+             [TRIPLES]\nleft_angle = NaN\nright_angle = inf\nleft_fov = NaN\nright_fov = -inf\nhorizon_adj = NaN\n\n\
+             [GAUGER]\nscale = NaN\n\n\
+             [VR]\nipd_mm = NaN\nfov_deg = inf\n",
+        )
+        .unwrap();
+        let (flt, _, _, _, _, _, _, _, _, extras) =
+            super::load_saved_controls(&ctrl_path, super::InputFilterConfig::default(), None);
+        assert!(
+            (flt.steer_digital.rise_rate - 0.3).abs() < 1e-5,
+            "A6-O4-3: kb_rise_rate=0.3 must survive without 0.5 clamp, got {}",
+            flt.steer_digital.rise_rate
+        );
+        assert!(
+            (flt.steer_digital.fall_rate - 10.0).abs() < 1e-5,
+            "A6-O4-3: kb_fall_rate must clamp to retail 10.0 ceiling, got {}",
+            flt.steer_digital.fall_rate
+        );
+        assert!(extras.camera_settings.radius_m.is_finite());
+        assert!(extras.camera_settings.angle_deg.is_finite());
+        assert!(extras.camera_settings.view_angle_deg.is_finite());
+        assert!(extras.camera_settings.fov_deg.is_finite());
+        assert!(extras.display_plugins.triples_horizon_adj.is_finite());
+        assert!(extras.display_plugins.gauger_config.gauger_scale.is_finite());
+        assert!(!extras.has_gauger_scale, "A6-O4-11: NaN gauger scale must not set has_gauger_scale");
+        assert!(extras.display_plugins.vr_ipd_mm.is_finite());
+        assert!(extras.display_plugins.vr_fov_deg.is_finite());
+
+        // 2. `A6-O4-3` Page 1 stepper: steps by 0.2 over [2.0, 10.0] matching Page 5 (`0x0055f43a`).
+        let mut menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        menu.active_tab = MenuTab::Controls;
+        menu.controls_sub_page = super::ControlsSubPage::GeneralAndKeys;
+        menu.input_filter.steer_digital.rise_rate = 2.0;
+        menu.selected_control_row = 0;
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(
+            (menu.input_filter.steer_digital.rise_rate - 2.2).abs() < 1e-5,
+            "A6-O4-3: Page 1 rise_rate must step by 0.2 (2.0 -> 2.2), got {}",
+            menu.input_filter.steer_digital.rise_rate
+        );
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        assert!(
+            (menu.input_filter.steer_digital.rise_rate - 2.0).abs() < 1e-5,
+            "A6-O4-3: Page 1 rise_rate floor must be 2.0, got {}",
+            menu.input_filter.steer_digital.rise_rate
+        );
+
+        // 3. `A6-O4-4`: Row 12 & Audio/HUD `CALLOUTD` clamp down to `0.05` and persist to active profile!
+        menu.pacenote_lead_s = 0.2;
+        menu.selected_control_row = 12;
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        assert!(
+            (menu.pacenote_lead_s - 0.05).abs() < 1e-5,
+            "A6-O4-4: Controls Row 12 must clamp pacenote_lead_s down to 0.05, got {}",
+            menu.pacenote_lead_s
+        );
+        menu.controls_sub_page = super::ControlsSubPage::AudioAndHud;
+        menu.selected_audio_hud_row = super::AUDIO_HUD_ROW_CALLOUTD;
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!((menu.pacenote_lead_s - 0.55).abs() < 1e-5);
+        // Reload profiles from disk and verify Audio/HUD CALLOUTD persisted `0.55`!
+        let active_name = menu.active_profile().unwrap().name.clone();
+        let reloaded_profs = super::DriverProfile::discover_profiles(&tmp, &tmp);
+        let saved_lead = reloaded_profs
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&active_name))
+            .unwrap()
+            .pacenote_lead_s;
+        assert!(
+            (saved_lead - 0.55).abs() < 1e-4,
+            "A6-O4-4: Audio/HUD CALLOUTD must persist pacenote_lead_s to active profile (got {saved_lead})"
+        );
+        // Reset Defaults on Audio/HUD must also persist DEFAULT_CALLOUT_LEAD_S to active profile!
+        let _ = menu.handle_key(KeyCode::KeyR, false);
+        let reloaded_after_reset = super::DriverProfile::discover_profiles(&tmp, &tmp);
+        let reset_lead = reloaded_after_reset
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&active_name))
+            .unwrap()
+            .pacenote_lead_s;
+        assert!(
+            (reset_lead - rbr_gameplay::DEFAULT_CALLOUT_LEAD_S).abs() < 1e-4,
+            "A6-O4-4: Audio/HUD Reset Defaults must persist DEFAULT_CALLOUT_LEAD_S to active profile"
+        );
+
+        // 4. `A6-O4-12`: Switching profile on Row 13 persists `[PROFILE] active_profile` to
+        //    `controls.ini` and restores that profile on restart!
+        menu.controls_sub_page = super::ControlsSubPage::GeneralAndKeys;
+        menu.selected_control_row = 13;
+        let before_name = menu.active_profile().unwrap().name.clone();
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        let after_name = menu.active_profile().unwrap().name.clone();
+        assert_ne!(before_name, after_name, "precondition: switched to second profile");
+        let fresh_menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        assert_eq!(
+            fresh_menu.active_profile().unwrap().name,
+            after_name,
+            "A6-O4-12: active career profile must survive restart via controls.ini [PROFILE]"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

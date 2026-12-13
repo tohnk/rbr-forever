@@ -273,9 +273,9 @@ impl RallySchoolLesson {
         if !time_s.is_finite() || time_s <= 0.0 {
             return SchoolMedal::None;
         }
-        let earned = if self.gold_time_s <= 0.0 && self.silver_time_s <= 0.0 {
-            SchoolMedal::Gold
-        } else if time_s <= self.gold_time_s {
+        let earned = if (self.gold_time_s <= 0.0 && self.silver_time_s <= 0.0)
+            || time_s <= self.gold_time_s
+        {
             SchoolMedal::Gold
         } else if time_s <= self.silver_time_s {
             SchoolMedal::Silver
@@ -1331,9 +1331,9 @@ impl SchoolTriggerSession {
             } else {
                 4u8
             }
-        } else if lesson.gold_time_s <= 0.0 && lesson.silver_time_s <= 0.0 {
-            4u8
-        } else if elapsed_time_s <= lesson.gold_time_s {
+        } else if (lesson.gold_time_s <= 0.0 && lesson.silver_time_s <= 0.0)
+            || elapsed_time_s <= lesson.gold_time_s
+        {
             4u8
         } else if elapsed_time_s <= lesson.silver_time_s {
             3u8

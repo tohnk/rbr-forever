@@ -411,14 +411,16 @@ pub struct AudioVehicleParams {
     /// Battery health scalar `[0.0, 1.0]` (`RBR!0x00506c90..0x00506d59` -> `NgpFmodDaemon.exe!0x14000b1eb`
     /// `A3-O4-3`): latched into FMOD `"battery"` only while engine is stopped & cranking.
     pub battery_health: f32,
-    /// Explicit retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `A3-O4-4`:
-    /// `0.65` Interior `3..=6`, `0.125` Chase/TV `0/7/8`, `0.05` Bumper/Bonnet `1/2`;
+    /// Explicit retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `[0x4b1534]`, `A3-O4-4`:
+    /// `0.65` modes `3..=6` Bumper/Bonnet/Cockpit/Backseat, `0.05` modes `1/2` Chase/ChaseFar,
+    /// `0.125` modes `0/7/8/9+` FreeFly/TracksideTV/Heli/TopDown;
     /// `<= 0.0` auto-derives `0.65` for `interior_view` and `0.125` for exterior).
     pub engine_cam_scale: f32,
 }
 
 /// Resolves retail legacy `.eng` camera scale (`RBR!0x004b0e47` `[0x4b1534]`):
-/// `0.65` (`[0x731d14]`) Interior, `0.05` (`[0x72dd78]`) Bumper/Bonnet, `0.125` (`[0x72ccc0]`) Chase/TV.
+/// `0.65` (`[0x731d14]`) modes `3..=6` Bumper/Bonnet/Cockpit/Backseat, `0.05` (`[0x72dd78]`)
+/// modes `1/2` Chase/ChaseFar, `0.125` (`[0x72ccc0]`) modes `0/7/8/9+` FreeFly/TV/Heli/TopDown.
 #[inline]
 #[must_use]
 pub fn retail_engine_cam_scale(p: &AudioVehicleParams) -> f32 {

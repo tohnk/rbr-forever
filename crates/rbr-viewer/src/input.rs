@@ -1883,6 +1883,53 @@ pub(crate) fn resolve_pedal_input(btn: Option<f32>, axis: Option<f32>, invert: b
     }
 }
 
+/// Evaluates a single calibrated `SimRig` axis for the Controls Monitor, honoring `input.ini`
+/// `InvertSteeringAxis` on steering (`A6-O4-7`).
+#[inline]
+fn monitor_axis_calibrated(
+    kind: SimRigAxisKind,
+    binding: &rbr_formats::sim_rig::AxisBinding,
+    raw: f32,
+    is_01: bool,
+    invert_steering: bool,
+) -> f32 {
+    let mut cal = if kind.is_bipolar() {
+        binding.cal.calibrate_bipolar(raw)
+    } else {
+        binding.cal.calibrate_unipolar(raw, is_01)
+    };
+    if kind == SimRigAxisKind::Steer && invert_steering {
+        cal = -cal;
+    }
+    cal
+}
+
+/// Converts a calibrated bound steering axis into RBR steering polarity (`+1 = left, -1 = right`),
+/// honoring `input.ini` `InvertSteeringAxis` (`A6-O4-7`).
+#[inline]
+fn bound_steer_raw(
+    binding: &rbr_formats::sim_rig::AxisBinding,
+    raw: f32,
+    invert_steering: bool,
+) -> (f32, f32) {
+    let cal_x = binding.cal.calibrate_bipolar(raw);
+    let steer_raw = if invert_steering { cal_x } else { -cal_x };
+    (cal_x, steer_raw)
+}
+
+/// Converts an unbound primary `LeftStickX` reading directly into `(dz_x, steer_raw)` with zero
+/// fabricated deadzone (`RBR!0x0044b040` / `PC_InputFilter.ini`, `A6-O4-8`).
+#[inline]
+fn unbound_stick_steer_raw(raw_x: f32, invert_steering: bool) -> (f32, f32) {
+    let dz_x = if raw_x.is_finite() {
+        raw_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let steer_raw = if invert_steering { dz_x } else { -dz_x };
+    (dz_x, steer_raw)
+}
+
 /// Resolves a combined throttle/brake wheel axis (`-1.0..=+1.0`, `input.ini` `InvertCombinedAxis`)
 /// into `(throttle, brake)` when no separate trigger/pedal axes are reported.
 #[must_use]
@@ -2836,19 +2883,16 @@ impl InputManager {
         for (wi, &bump) in front_wheel_bumps.iter().enumerate() {
             self.impact_ffb.on_tyre_bump(wi, bump);
         }
-        let (heavy_jolt, rumble_hold_gain) = self.impact_ffb.step(dt_s);
+        let (_heavy_jolt, rumble_hold_gain) = self.impact_ffb.step(dt_s);
 
-        // 1. Directional signed constant-force wheel path: honor authoritative signed DI magnitude
-        //    directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`) plus `0x00491480`
-        //    heavy impact jolt along the active torque polarity. Guard against non-finite atomic
-        //    steer snapshots from `NGP.dll!0x1008e9c0`.
+        // 1. Directional signed constant-force wheel path (`A6-O4-10`): honor authoritative
+        //    signed DI magnitude directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`).
+        //    Retail `0x00491480` never injects an impact-jolt offset into steering `ConstantForce`;
+        //    `self.impact_ffb` stays solely for the unsigned gamepad rumble fallback below.
+        //    Guard against non-finite atomic steer snapshots from `NGP.dll!0x1008e9c0`.
         let live_steer_ok = self.async_poller.latest_steer().is_finite();
-        let jolt_sign = if ffb_di_magnitude < 0 { -1 } else { 1 };
-        let jolt_di = (heavy_jolt * DI_FF_NOMINALMAX as f32).round() as i32 * jolt_sign;
         let di_mag = if live_steer_ok {
-            ffb_di_magnitude
-                .saturating_add(jolt_di)
-                .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX)
+            ffb_di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX)
         } else {
             0
         };
@@ -3245,11 +3289,13 @@ impl InputManager {
         for (i, kind) in SimRigAxisKind::ALL.iter().enumerate() {
             let binding = self.sim_rig.axis(*kind);
             if let Some((raw, is_01)) = read_bound_axis(&devices, binding) {
-                let cal = if kind.is_bipolar() {
-                    binding.cal.calibrate_bipolar(raw)
-                } else {
-                    binding.cal.calibrate_unipolar(raw, is_01)
-                };
+                let cal = monitor_axis_calibrated(
+                    *kind,
+                    binding,
+                    raw,
+                    is_01,
+                    self.settings.invert_steering,
+                );
                 axes_raw_cal[i] = (Some(raw), cal);
             }
         }
@@ -3596,9 +3642,8 @@ impl InputManager {
             if self.sim_rig.steer.is_bound() {
                 steer_handled = true;
                 if let Some((raw, _)) = read_bound_axis(&live_devices, &self.sim_rig.steer) {
-                    let cal_x = self.sim_rig.steer.cal.calibrate_bipolar(raw);
-                    // RBR convention: +1 = left, -1 = right (`gilrs` raw -1 = left, +1 = right).
-                    let steer_raw = -cal_x;
+                    let (cal_x, steer_raw) =
+                        bound_steer_raw(&self.sim_rig.steer, raw, self.settings.invert_steering);
                     // Route explicit wheel axis through `PC_InputFilter.ini` `[STEER::AXIS]`
                     // (exact 1:1 linear passthrough when `Active=false`).
                     self.pad_steer_state = self.filter.steer_axis.step(
@@ -3680,12 +3725,8 @@ impl InputManager {
                             .get(&HidAxisId::Mapped(MappedAxis::LeftStickX))
                             .copied()
                             .unwrap_or(0.0);
-                        let dz_x = apply_deadzone(raw_x, 0.05);
-                        let steer_raw = if self.settings.invert_steering {
-                            dz_x
-                        } else {
-                            -dz_x
-                        };
+                        let (dz_x, steer_raw) =
+                            unbound_stick_steer_raw(raw_x, self.settings.invert_steering);
                         self.pad_steer_state = self.filter.steer_stick.step(
                             steer_raw,
                             self.pad_steer_state,
@@ -3815,12 +3856,8 @@ impl InputManager {
                     }
                     if !steer_handled {
                         let raw_x = gp.value(Axis::LeftStickX);
-                        let dz_x = apply_deadzone(raw_x, 0.05);
-                        let steer_raw = if self.settings.invert_steering {
-                            dz_x
-                        } else {
-                            -dz_x
-                        };
+                        let (dz_x, steer_raw) =
+                            unbound_stick_steer_raw(raw_x, self.settings.invert_steering);
                         self.pad_steer_state = self.filter.steer_stick.step(
                             steer_raw,
                             self.pad_steer_state,
@@ -4081,6 +4118,12 @@ impl InputManager {
     /// (`RBR!0x005452b0..0x00545483`). Returns `true` when any connected controller presses a
     /// button or deflects an axis significantly (`|v| > 0.45`).
     pub fn poll_any_gamepad_activity(&mut self) -> bool {
+        // `A6-O4-9`: ignore global HID activity while window lacks OS focus (matching `poll` &
+        // `update_ffb_with_impact_state`), and clear any stale edge flag.
+        if !self.window_focused {
+            self.pending_gamepad_activity = false;
+            return false;
+        }
         let mut active = std::mem::take(&mut self.pending_gamepad_activity);
         #[cfg(target_os = "linux")]
         {
@@ -5637,6 +5680,70 @@ mod tests {
         assert!(
             !mgr.poll_any_gamepad_activity(),
             "A6-8: focus loss / drain_events must discard stale latched gamepad activity"
+        );
+    }
+
+    #[test]
+    fn outer_r4_a6_o4_7_8_9_10_input_polarity_deadzone_focus_and_constant_force() {
+        use std::sync::{Arc, Mutex};
+        use crate::ffb::{ConstantForceBackend, ConstantForceController};
+
+        // 1. `A6-O4-7`: Bound `sim_rig.steer` honors `input.ini` `InvertSteeringAxis` in both
+        //    live driving (`bound_steer_raw`) and Controls Monitor (`monitor_axis_calibrated`).
+        let steer_bind = rbr_formats::sim_rig::AxisBinding::default();
+        let (_, norm_steer) = bound_steer_raw(&steer_bind, 0.5, false);
+        let (_, inv_steer) = bound_steer_raw(&steer_bind, 0.5, true);
+        assert!((norm_steer - (-0.5)).abs() < 1e-5 && (inv_steer - 0.5).abs() < 1e-5);
+        let mon_norm = monitor_axis_calibrated(SimRigAxisKind::Steer, &steer_bind, 0.5, false, false);
+        let mon_inv = monitor_axis_calibrated(SimRigAxisKind::Steer, &steer_bind, 0.5, false, true);
+        assert!((mon_norm - 0.5).abs() < 1e-5 && (mon_inv - (-0.5)).abs() < 1e-5);
+
+        // 2. `A6-O4-8`: Unbound `LeftStickX` passes sub-5% deflections through without a
+        //    fabricated `0.05` deadzone.
+        let (dz_small, steer_small) = unbound_stick_steer_raw(0.03, false);
+        assert!(
+            (dz_small - 0.03).abs() < 1e-6 && (steer_small - (-0.03)).abs() < 1e-6,
+            "A6-O4-8: 3% stick deflection must not be zeroed by a fabricated 0.05 deadzone"
+        );
+
+        // 3. `A6-O4-9`: `poll_any_gamepad_activity` stays silent and discards pending activity
+        //    when `window_focused == false` (directly bypassing `set_window_focused`).
+        let mut mgr = InputManager::new(false);
+        mgr.window_focused = false;
+        mgr.pending_gamepad_activity = true;
+        assert!(
+            !mgr.poll_any_gamepad_activity(),
+            "A6-O4-9: unfocused poll_any_gamepad_activity must return false"
+        );
+        assert!(
+            !mgr.pending_gamepad_activity,
+            "A6-O4-9: unfocused poll_any_gamepad_activity must clear stale pending flag"
+        );
+
+        // 4. `A6-O4-10`: Directional `ConstantForce` receives exact `ffb_di_magnitude` with zero
+        //    synthetic impact-jolt injection even under a 30,000 N·s crash + heavy bumps.
+        struct RecordingBackend(Arc<Mutex<Vec<i32>>>);
+        impl ConstantForceBackend for RecordingBackend {
+            fn device_name(&self) -> &str {
+                "MockWheel"
+            }
+            fn set_constant_force(&mut self, di_magnitude: i32) -> bool {
+                self.0.lock().unwrap().push(di_magnitude);
+                true
+            }
+            fn stop(&mut self) {}
+        }
+        let log = Arc::new(Mutex::new(Vec::<i32>::new()));
+        mgr.window_focused = true;
+        mgr.constant_force =
+            ConstantForceController::with_backend(Box::new(RecordingBackend(Arc::clone(&log))), 0);
+        mgr.update_ffb_with_impact_state(0.25, 2500, 30_000.0, 1230.0, [5.0, 5.0], 0.016);
+        mgr.update_ffb_with_impact_state(0.0, 0, 30_000.0, 1230.0, [5.0, 5.0], 0.016);
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![2500, 0],
+            "A6-O4-10: ConstantForce must send exact ffb_di_magnitude without synthetic impact jolt"
         );
     }
 }

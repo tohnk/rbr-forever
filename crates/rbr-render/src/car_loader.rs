@@ -572,6 +572,7 @@ pub fn load_car_into_scene_with_cache(
     if !opts.as_ghost {
         scene.car_ground_offset_y = ground_offset_y;
         scene.car_is_dynamic = opts.dynamic_car;
+        scene.car_light_flare_dir = Some(car_dir.join("Textures"));
         if let Some(ref cini) = parsed_car_ini {
             let mut flares = cini.resolve_light_flares(settings_ini.as_deref());
             for f in &mut flares {
@@ -1348,24 +1349,24 @@ pub fn load_car_into_scene_with_cache(
 
             let is_diffuse_shader = !opts.as_ghost && ini_shader == "diffuse";
 
-            let is_glass = is_window_mesh
-                || ini_shader.contains("glass")
-                || mat_name_low.contains("glass")
-                || resolved.transparent;
+            // `A5-O4-3` (`HedgeHog3D.dll!0x1007d050..0x1007e9b3`): when `<car>.ini` authors an
+            // explicit `FaceBlock*_Shader`, honor it authoritatively (so e.g. `e_lightglass_*`
+            // with `FaceBlock0_Shader = CarPlastic` or `pc_e_window_*` with `CarTextureNoDirt`
+            // are NOT forced into `is_glass`); fall back to mesh/material heuristics only when
+            // `ini_shader` is empty, and never treat `resolved.transparent` alone as glass.
+            let is_glass = if !ini_shader.is_empty() {
+                ini_shader.contains("glass")
+            } else {
+                is_window_mesh || mat_name_low.contains("glass")
+            };
             // `RR-12`: `CShaderCarPlastic::Load` (`HedgeHog3D.dll!0x1007dc09`) uses
             // `ZWrite=TRUE, AlphaTest>0 (AlphaRef=0), AlphaBlend=SRCALPHA/INVSRCALPHA, Cull=NONE`
             // for opacity-mapped plastic rather than hard-clipping at `alpha_ref = 0.35`.
             let is_car_plastic_opacity = !opts.as_ghost
                 && resolved.transparent
-                && !is_window_mesh
-                && !ini_shader.contains("glass")
-                && !mat_name_low.contains("glass")
+                && !is_glass
                 && (ini_shader.contains("plastic") || mat_name_low.contains("plastic"));
-            let is_cutout = !is_car_plastic_opacity
-                && resolved.transparent
-                && !is_window_mesh
-                && !ini_shader.contains("glass")
-                && !mat_name_low.contains("glass");
+            let is_cutout = !is_car_plastic_opacity && resolved.transparent && !is_glass;
 
             let layer = if is_diffuse_shader {
                 // Retail `CHH_ShaderDiffuse` (`HedgeHog3D.dll!0x10036200` / `0x10036310`):
@@ -3147,7 +3148,7 @@ fn classify_car_wear_binding(
     }
     let is_ext_paint = matches!(
         ini_shader,
-        "carpaint" | "carpaint1" | "carpaint transparent"
+        "carpaint" | "carpaint1" | "carpaint transparent" | "carplastic"
     ) || (ini_shader.is_empty()
             && !is_wheel
             && mesh_low.starts_with("e_")
@@ -4274,6 +4275,69 @@ ShineStrength = 0.5
         assert!(
             main_wgsl.contains("fpow <= 1e-4"),
             "shader.wgsl must guard pow(0.0, 0.0) when FresnelPower == 0.0"
+        );
+    }
+
+    #[test]
+    fn outer_r4_a5_o4_3_and_5_carplastic_dirt_non_glass_transparent_and_flare_dir() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        let impreza = "Cars/IMPREZA03/IMPREZA03.sgc";
+        if !root.join(impreza).is_file() {
+            return;
+        }
+        let mut scene = SceneData::new();
+        let mut opts = CarLoadOptions::new(impreza);
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut scene).expect("load IMPREZA03");
+
+        // `A5-O4-5`: car loader records per-car `Textures/` directory for `CarLightFlareDef::texture`.
+        assert!(
+            scene.car_light_flare_dir.as_ref().is_some_and(|p| p.is_dir()),
+            "A5-O4-5: load_car_into_scene must record car_light_flare_dir for per-car flare textures"
+        );
+
+        // `A5-O4-3`: `CarPlastic` exterior shader receives dirt/scrape wear (`CAR_WEAR_FLAG_MUD |
+        // CAR_WEAR_FLAG_SCRAPE`) matching `HedgeHog3D.dll!0x1007dab0`, and non-glass transparent
+        // `CarPaint Transparent` / `CarTexture` materials never get mis-tagged as cracked glass.
+        let wt = CarWearTextures {
+            dirt: Some(10),
+            tire_dirt: Some(12),
+            scrape: Some(11),
+            internal_scrape: Some(14),
+            gloss: Some(15),
+            ws_broken: Some(13),
+        };
+        let (t1, t2, flags) = classify_car_wear_binding(
+            &wt,
+            "carplastic",
+            "e_bumper_f",
+            "plastic_trim",
+            false,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(t1, Some(10), "A5-O4-3: CarPlastic must bind dirt texture");
+        assert_eq!(t2, Some(11), "A5-O4-3: CarPlastic must bind scrape texture");
+        assert_ne!(flags & CAR_WEAR_FLAG_MUD, 0);
+        assert_ne!(flags & CAR_WEAR_FLAG_SCRAPE, 0);
+
+        // On shipped `IMPREZA03`, `[e_lightglass_*]` uses `FaceBlock0_Material = external transparent::carpaint`
+        // (`resolved.transparent == true`) with `FaceBlock0_Shader = CarPlastic` (`CAR_SHADER_CLASS_PLASTIC`):
+        // it must NOT be misclassified as `is_glass`, and must retain `CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE`!
+        let transparent_carplastic_with_mud_and_scrape = scene.draws.iter().any(|d| {
+            let cls =
+                (d.car_wear_flags >> CAR_SHADER_CLASS_SHIFT) & crate::scene::CAR_SHADER_CLASS_MASK;
+            d.layer == RenderLayer::Transparent
+                && cls == CAR_SHADER_CLASS_PLASTIC
+                && (d.car_wear_flags & CAR_WEAR_FLAG_MUD) != 0
+                && (d.car_wear_flags & CAR_WEAR_FLAG_SCRAPE) != 0
+                && (d.car_wear_flags & CAR_WEAR_FLAG_GLASS) == 0
+        });
+        assert!(
+            transparent_carplastic_with_mud_and_scrape,
+            "A5-O4-3: IMPREZA03 transparent CarPlastic draws (e_lightglass_*) must retain CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE without is_glass override"
         );
     }
 }

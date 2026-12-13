@@ -910,6 +910,9 @@ struct DrivingRig<A = Option<AudioEngine>> {
     finish_elapsed_s: f32,
     /// `true` once post-finish Rally School `"redbull_cam"` Mode-7 exterior animation is active (`A6-O3-1`).
     redbull_cam_active: bool,
+    /// Stateful retail 3-band Catmull-Rom handheld shake oscillator (`RBR!0x0049f6e0`/`0x0049fbc0`, `A6-O4-6`)
+    /// for Mode-7 `"redbull_cam"` descriptors with non-zero `zoom_or_lead`.
+    redbull_shake: rbr_gameplay::tv_camera::HandheldShakeOscillator,
     /// Retail `CGhostCar` ping-pong live ghost double buffer (`RBR!0x004925f0`/`2b10`/`2ca0`).
     live_ghost: rbr_formats::replay::LiveGhostDoubleBuffer,
     /// Live `NMrReplay::CMrReplayManager` signal recorder (`RBR!0x00615fb0`/`e1b0`/`f4d0`).
@@ -985,6 +988,7 @@ impl<A> DrivingRig<A> {
             has_redbull_cam: self.has_redbull_cam,
             finish_elapsed_s: self.finish_elapsed_s,
             redbull_cam_active: self.redbull_cam_active,
+            redbull_shake: self.redbull_shake,
             live_ghost: self.live_ghost,
             mr_replay_recorder: self.mr_replay_recorder,
             last_mr_replay_trailer: self.last_mr_replay_trailer,
@@ -1606,11 +1610,44 @@ fn cycle_drive_camera_mode(
     menu.save_player_camera_mode(slot, rig.cam_mode.retail_mode_id());
 }
 
+/// Retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `[0x4b1534]`, `A3-O4-4`):
+/// - `0.65` (`[0x731d14]`) for modes `3..=6` (`Bumper`, `Bonnet`, `Cockpit`, `Backseat`)
+/// - `0.05` (`[0x72dd78]`) for modes `1/2` (`Chase`, `ChaseFar`)
+/// - `0.125` (`[0x72ccc0]`) for modes `0/7/8/9+` (`FreeFly`, `TracksideTv`, `Heli`, `TopDown`, `DrivelineFlyIn`)
+///   and external scripted/cinematic cameras.
+const fn retail_engine_cam_scale_for_mode(
+    eff_cam_mode: DriveCameraMode,
+    external_cinematic_cam: bool,
+    custom_cam_interior: Option<bool>,
+) -> f32 {
+    if external_cinematic_cam {
+        return 0.125;
+    }
+    if let Some(is_int) = custom_cam_interior {
+        return if is_int { 0.65 } else { 0.05 };
+    }
+    match eff_cam_mode.retail_mode_id() {
+        3..=6 => 0.65,
+        1 | 2 => 0.05,
+        _ => 0.125,
+    }
+}
+
 /// Evaluates Rally School's post-finish Mode-7 `"redbull_cam"` (`RBR!0x0059fc70 -> 0x0047a7f0` ->
 /// `0x004765c0` Section 9 `named_nodes` -> `0x00486760 -> 0x00476e90` Section 3 `camera_descriptors`
-/// -> `0x00489f70..0x0048a158` Section 2 `camera_nodes`; `A6-R3-1`), falling back to a custom
-/// `"redbull_cam"` animation set if authored.
+/// -> `0x00489f70..0x0048a158` Section 2 `camera_nodes`; `A6-R3-1` & `A6-O4-6`), falling back to
+/// a custom `"redbull_cam"` animation set if authored.
+#[cfg(test)]
 fn evaluate_redbull_cam(dls: &DlsFile, car_pos_phys: Vec3, anim_t: f32) -> Option<Camera> {
+    evaluate_redbull_cam_with_shake(dls, car_pos_phys, anim_t, None)
+}
+
+fn evaluate_redbull_cam_with_shake(
+    dls: &DlsFile,
+    car_pos_phys: Vec3,
+    anim_t: f32,
+    shake_opt: Option<(&mut rbr_gameplay::tv_camera::HandheldShakeOscillator, f32)>,
+) -> Option<Camera> {
     if let Some(node) = dls.resolve_named_node("redbull_cam") {
         let desc = dls
             .camera_descriptors
@@ -1625,9 +1662,39 @@ fn evaluate_redbull_cam(dls: &DlsFile, car_pos_phys: Vec3, anim_t: f32) -> Optio
             .map(|d| d.param5)
             .filter(|n| n.is_finite() && *n > 0.01)
             .unwrap_or(0.5);
-        let eye_phys = Vec3::from(node.pos_phys);
+        let base_eye_phys = Vec3::from(node.pos_phys);
+        let mut eye_phys = base_eye_phys;
         let (target_phys, up_phys) = match desc.map_or(0, |d| d.target_id) {
-            u32::MAX => (car_pos_phys + Vec3::new(0.0, 0.0, 0.85), Vec3::Z),
+            u32::MAX => {
+                // Retail `RBR!0x0048a08c..0x0048a11b` (`A6-O4-6`): exact look-at `car_pos_phys`
+                // with zero fabricated `+0.85 m` Z offset, plus `0x0049f6e0`/`0x0049fbc0`
+                // handheld Catmull-Rom shake whenever `desc.zoom_or_lead != 0.0`.
+                let shake_intensity = desc
+                    .map(|d| d.zoom_or_lead)
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(0.0);
+                if shake_intensity != 0.0 {
+                    let s_sum = if let Some((osc, dt)) = shake_opt {
+                        osc.update(dt.clamp(0.0, 0.1));
+                        osc.eval_handheld_offset(shake_intensity)
+                    } else {
+                        let mut osc = rbr_gameplay::tv_camera::HandheldShakeOscillator::new();
+                        let mut rem = if anim_t.is_finite() { anim_t.max(0.0) } else { 0.0 };
+                        while rem > 1e-6 {
+                            let step = rem.min(1.0 / 60.0);
+                            osc.update(step);
+                            rem -= step;
+                        }
+                        osc.eval_handheld_offset(shake_intensity)
+                    };
+                    let dir = (car_pos_phys - base_eye_phys).normalize_or(Vec3::Y);
+                    eye_phys = base_eye_phys + s_sum;
+                    let up = (Vec3::Z + s_sum * 0.5).normalize_or(Vec3::Z);
+                    (eye_phys + dir + s_sum, up)
+                } else {
+                    (car_pos_phys, Vec3::Z)
+                }
+            }
             0 => {
                 let (fwd, up) = rbr_gameplay::tv_camera::fixed_basis_from_euler(node.euler_rad);
                 (eye_phys + fwd * 40.0, up)
@@ -1684,6 +1751,25 @@ fn prime_car_shadow_for_rig<A>(renderer: &mut Renderer, rig: &DrivingRig<A>) {
             Vec3::new(car_p.x, car_p.y, car_p.z + 10.0),
             Vec3::new(car_p.x, car_p.y, car_p.z - 10.0),
         )
+        .map_or(1.0, |hit| hit.shading_depth);
+    renderer.prime_car_shadow_sample(spawn_shading);
+}
+
+/// Primes the 5-sample car ground-shadow ring buffer at a replay physics pose (`A6-O4-2`).
+fn prime_car_shadow_for_replay_pos<A>(
+    renderer: &mut Renderer,
+    rrig: &ReplayRig<A>,
+    car_p: Vec3,
+) {
+    let spawn_shading = rrig
+        .stage_collision
+        .as_ref()
+        .and_then(|col| {
+            col.raycast_segment(
+                Vec3::new(car_p.x, car_p.y, car_p.z + 10.0),
+                Vec3::new(car_p.x, car_p.y, car_p.z - 10.0),
+            )
+        })
         .map_or(1.0, |hit| hit.shading_depth);
     renderer.prime_car_shadow_sample(spawn_shading);
 }
@@ -2801,6 +2887,7 @@ fn build_driving_rig_prepared(
             has_redbull_cam: b4_res.has_redbull_cam,
             finish_elapsed_s: 0.0,
             redbull_cam_active: false,
+            redbull_shake: rbr_gameplay::tv_camera::HandheldShakeOscillator::new(),
             live_ghost: {
                 let mut g = rbr_formats::replay::LiveGhostDoubleBuffer::new();
                 g.begin_run(live_ghost_stage_id, live_ghost_car_slot);
@@ -5047,10 +5134,13 @@ fn sync_renderer_to_sim_with_cam(
     });
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
-    // `A6-R3-2`: external scripted/cinematic cameras (Rescue Helicopter, Car-Flip, Rally School
-    // `"redbull_cam"`) must clear `bumper_camera_mode` so `pc_e_premove` cabin occlusion stays active.
+    // `A6-R3-2` & `A6-O4-5`: external scripted/cinematic cameras (Rescue Helicopter, Car-Flip,
+    // Rally School `"redbull_cam"`) and active custom PaceNote camera presets must clear
+    // `bumper_camera_mode` so `pc_e_premove` cabin occlusion stays active.
     renderer.set_bumper_camera_mode(
-        !external_cinematic_cam && matches!(eff_cam_mode, DriveCameraMode::Bumper),
+        !external_cinematic_cam
+            && active_custom_camera.is_none()
+            && matches!(eff_cam_mode, DriveCameraMode::Bumper),
     );
     renderer.set_image_filter_speed_mps(st.linear_vel_phys.length());
     renderer.notify_image_filter_crash_impulse(st.last_impact_impulse_ns);
@@ -5692,9 +5782,12 @@ fn sync_renderer_to_replay_pose_with_cam(
     );
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
-    // `A6-R3-2` sibling: Replay Director clears `bumper_camera_mode` even if `cam_mode == Bumper`.
+    // `A6-R3-2` & `A6-O4-5` sibling: Replay Director and custom PaceNote camera presets clear
+    // `bumper_camera_mode` even if `cam_mode == Bumper`.
     renderer.set_bumper_camera_mode(
-        !rrig.director_active && matches!(eff_cam_mode, DriveCameraMode::Bumper),
+        !rrig.director_active
+            && active_custom_camera.is_none()
+            && matches!(eff_cam_mode, DriveCameraMode::Bumper),
     );
     renderer.set_image_filter_speed_mps(pose.frame.speed_kmh.abs() / 3.6);
     if let Some(m) = menu {
@@ -9305,16 +9398,20 @@ impl ViewerApp {
         rrig.tv_driveline_cursor = ReplayDrivelineCursor::default();
         rrig.tv_cam.reset();
         rrig.last_tv_frame = None;
-        let dest_gear = rrig
-            .player
-            .recording
-            .sample_at(t)
-            .map_or(2, |f| f.gear_idx);
+        let dest_sample = rrig.player.recording.sample_at(t);
+        let dest_gear = dest_sample.as_ref().map_or(2, |f| f.gear_idx);
         if let Some(audio) = rrig.audio.as_mut() {
             audio.reset_stage_audio_with_gear(i32::from(dest_gear));
         }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.break_skid_anchors();
+            if let Some(sample) = dest_sample.as_ref() {
+                prime_car_shadow_for_replay_pos(
+                    renderer,
+                    rrig,
+                    Vec3::from(sample.car_origin_phys),
+                );
+            }
             renderer.reset_triggered_characters();
             renderer.reset_fence_cloth();
             renderer.clear_windscreen();
@@ -10049,12 +10146,12 @@ impl ViewerApp {
         if let (Some(dls), Some(cam_player)) = (rt.dls.as_ref(), rt.cam_player.as_mut()) {
             cam_player.advance(step_dt);
             if let Some(dls_pose) = cam_player.evaluate(dls, car_pos_phys) {
-                let mut cam = Camera::look_at(
+                let cam = Camera::look_at(
                     Vec3::from(dls_pose.eye_render),
                     Vec3::from(dls_pose.target_render),
                     dls_pose.fov_h_deg,
-                );
-                cam.near_plane = dls_pose.near_clip.clamp(0.15, 1.0);
+                )
+                .with_near_plane(dls_pose.near_clip);
                 self.camera = cam;
                 cam_updated = true;
             }
@@ -12855,7 +12952,9 @@ impl ViewerApp {
         self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
         self.prev_cam_eye = None;
+        self.impact_fade_alpha = 0.0;
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_impact_fade_alpha(0.0);
             renderer.set_loading_splash(None);
         }
 
@@ -14195,6 +14294,7 @@ impl ViewerApp {
             rig.last_mr_replay_trailer = None;
             rig.finish_elapsed_s = 0.0;
             rig.redbull_cam_active = false;
+            rig.redbull_shake.reseed();
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
                 rec.reset_for_new_run();
             }
@@ -14218,7 +14318,9 @@ impl ViewerApp {
             if let Some(audio) = rig.audio.as_mut() {
                 audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
             }
+            self.impact_fade_alpha = 0.0;
             if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_impact_fade_alpha(0.0);
                 renderer.clear_effects();
                 renderer.invalidate_car_deformation();
                 // `A5-O3-2` (`HedgeHog3D.dll!0x1006939d..0x100693b6`): re-prime 5-sample car
@@ -14650,7 +14752,8 @@ impl ViewerApp {
             }
             if joy.pacenote_earlier || joy.pacenote_later {
                 let delta = if joy.pacenote_earlier { 0.5 } else { -0.5 };
-                self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.5, 8.0);
+                self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.05, 8.0);
+                self.menu.save_active_profile();
                 if let Some(rrig) = self.replay_rig.as_mut()
                     && let Some(pn) = rrig.pacenotes.as_mut()
                 {
@@ -14699,6 +14802,11 @@ impl ViewerApp {
                     rrig.siren_state.reset();
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.break_skid_anchors();
+                        prime_car_shadow_for_replay_pos(
+                            renderer,
+                            rrig,
+                            Vec3::from(pose.frame.car_origin_phys),
+                        );
                         renderer.reset_triggered_characters();
                         renderer.reset_fence_cloth();
                         renderer.clear_windscreen();
@@ -15090,6 +15198,12 @@ impl ViewerApp {
                             u32::from(pose.frame.surface_id),
                             rrig.surface_db.material(pose.frame.surface_id).surface_type,
                         );
+                    let replay_engine_cam_scale = retail_engine_cam_scale_for_mode(
+                        eff_replay_cam_mode,
+                        rrig.director_active,
+                        replay_custom_cam.as_ref().map(|c| !c.show_exterior),
+                    );
+                    audio.set_engine_cam_scale(replay_engine_cam_scale);
                     audio.update_replay_frame(&ReplayAudioFrame {
                         engine_rpm: pose.frame.engine_rpm,
                         throttle: pose.frame.throttle,
@@ -15311,7 +15425,8 @@ impl ViewerApp {
             } else {
                 -0.5
             };
-            self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.5, 8.0);
+            self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.05, 8.0);
+            self.menu.save_active_profile();
             if let Some(rig) = self.rig.as_mut() {
                 rig.session
                     .pacenotes
@@ -15832,6 +15947,7 @@ impl ViewerApp {
             } else {
                 rig.finish_elapsed_s = 0.0;
                 rig.redbull_cam_active = false;
+                rig.redbull_shake.reseed();
             }
             let redbull_cam_delay_s = if rig.has_redbull_cam
                 && self.school_tracker.is_some()
@@ -15918,6 +16034,7 @@ impl ViewerApp {
             if let Some(renderer) = self.renderer.as_mut() {
                 if outside_assist_car_reset {
                     renderer.break_skid_anchors();
+                    prime_car_shadow_for_rig(renderer, rig);
                 }
                 // Dispatch retail `CSigInitSpectatorFlipAnimation` start/end events (`0x00575ce0`).
                 for ev in &events {
@@ -16396,10 +16513,14 @@ impl ViewerApp {
                 // `named_nodes` -> Section 2 `camera_nodes` + Section 3 `camera_descriptors`.
                 let anim_t = (rig.finish_elapsed_s - delay_s).max(0.0);
                 let car_pos_p = rig.sim.state.cog_pos_phys;
-                let dls_redbull = rig
-                    .stage_dls
-                    .as_ref()
-                    .and_then(|dls| evaluate_redbull_cam(dls, car_pos_p, anim_t));
+                let dls_redbull = rig.stage_dls.as_ref().and_then(|dls| {
+                    evaluate_redbull_cam_with_shake(
+                        dls,
+                        car_pos_p,
+                        anim_t,
+                        Some((&mut rig.redbull_shake, drive_dt)),
+                    )
+                });
                 self.camera = if let Some(cam) = dls_redbull {
                     cam
                 } else {
@@ -16723,6 +16844,12 @@ impl ViewerApp {
                 };
                 let wind_lvl = 0.22 + 0.50 * live_rain.max(rig.weather_preset.precipitation_intensity * 0.5);
                 audio.set_environment_audio(rain_lvl, wind_lvl, crowd_lvl);
+                let live_engine_cam_scale = retail_engine_cam_scale_for_mode(
+                    eff_live_cam_mode,
+                    external_cinematic_cam,
+                    drive_custom_cam.map(|c| !c.show_exterior),
+                );
+                audio.set_engine_cam_scale(live_engine_cam_scale);
                 audio.update_vehicle_spatial(
                     &rig.sim.state,
                     &inputs,
@@ -35470,6 +35597,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             rig.cam_mode = super::DriveCameraMode::TracksideTv;
             rig.finish_elapsed_s = 0.0;
             rig.redbull_cam_active = false;
+            rig.redbull_shake.reseed();
             rig.session.phase = rbr_gameplay::StagePhase::Finished(rbr_gameplay::StageResult {
                 raw_time_s: 12.0,
                 penalties_s: 0.0,
@@ -35541,6 +35669,140 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "A6-O3-2: gamepad/wheel cycle_cam must clear active_custom_camera"
         );
         assert_ne!(app.rig.as_ref().unwrap().cam_mode, mode_before);
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn outer_r4_a6_o4_1_5_6_and_a3_o4_4_viewer_invariants() {
+        // 1. `A3-O4-4`: retail `RBR!0x004b0e47` `[0x4b1534]` camera engine loudness scale mapping.
+        for (mode, ext_cin, custom_int, expected) in [
+            (super::DriveCameraMode::Bumper, false, None, 0.65),
+            (super::DriveCameraMode::Bonnet, false, None, 0.65),
+            (super::DriveCameraMode::Cockpit, false, None, 0.65),
+            (super::DriveCameraMode::Backseat, false, None, 0.65),
+            (super::DriveCameraMode::Chase, false, None, 0.05),
+            (super::DriveCameraMode::ChaseFar, false, None, 0.05),
+            (super::DriveCameraMode::TracksideTv, false, None, 0.125),
+            (super::DriveCameraMode::TracksideHero, false, None, 0.125),
+            (super::DriveCameraMode::FreeFly, false, None, 0.125),
+            (super::DriveCameraMode::TopDown, false, None, 0.125),
+            (super::DriveCameraMode::DrivelineFlyIn, false, None, 0.125),
+            (super::DriveCameraMode::Cockpit, true, None, 0.125),
+            (super::DriveCameraMode::Chase, false, Some(true), 0.65),
+            (super::DriveCameraMode::Cockpit, false, Some(false), 0.05),
+        ] {
+            assert!(
+                (super::retail_engine_cam_scale_for_mode(mode, ext_cin, custom_int) - expected).abs()
+                    < 1e-6,
+                "A3-O4-4: unexpected engine_cam_scale for ({mode:?}, ext={ext_cin}, custom={custom_int:?})"
+            );
+        }
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        if !root.join("Maps/track-73_M.lbs").is_file() || !root.join("Cars/IMPREZA03/IMPREZA03.sgc").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_o4_a6_viewer_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+        let cli = test_cli_args(root.clone());
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+        app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-73_M".to_string(),
+            car_sgc: "Cars/IMPREZA03/IMPREZA03.sgc".to_string(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+            initial_wear: None,
+        });
+
+        // 2. `A6-O4-6`: `evaluate_redbull_cam` aims directly at `car_pos_phys` (zero `+0.85 m` Z
+        //    lift) when `zoom_or_lead == 0.0`, applies handheld shake when `zoom_or_lead > 0.0`,
+        //    and preserves `near_clip > 1.0` without clamping to `1.0`.
+        {
+            let base_dls = app.rig.as_ref().unwrap().stage_dls.as_ref().unwrap().clone();
+            let rb_node_id = base_dls
+                .named_nodes
+                .iter()
+                .find(|n| n.name.eq_ignore_ascii_case("redbull_cam"))
+                .expect("track-73_M redbull_cam")
+                .node_id;
+            let make_rb_dls = |zoom_or_lead: f32, near_clip: f32| {
+                let mut dls = base_dls.clone();
+                if let Some(n) = dls.camera_nodes.iter_mut().find(|n| n.id == rb_node_id) {
+                    n.pos_phys = [0.0, 10.0, 2.0];
+                }
+                if let Some(d) = dls.camera_descriptors.iter_mut().find(|d| d.cam_id == rb_node_id) {
+                    d.target_id = u32::MAX;
+                    d.fov_deg = 55.0;
+                    d.zoom_or_lead = zoom_or_lead;
+                    d.param5 = near_clip;
+                }
+                dls
+            };
+            let car_p = glam::Vec3::new(0.0, 0.0, 2.0);
+            let cam_still =
+                super::evaluate_redbull_cam(&make_rb_dls(0.0, 1.75), car_p, 0.5).expect("still rb cam");
+            assert!(
+                (cam_still.near_plane - 1.75).abs() < 1e-5,
+                "A5-O4-1 / A6-O4-6: redbull_cam near_plane > 1.0 must not clamp to 1.0 (got {})",
+                cam_still.near_plane
+            );
+            assert!(
+                cam_still.forward().y.abs() < 1e-4,
+                "A6-O4-6: redbull_cam target_id=u32::MAX must aim directly at car_pos_phys without +0.85 m Z lift (fwd={:?})",
+                cam_still.forward()
+            );
+            let cam_shake =
+                super::evaluate_redbull_cam(&make_rb_dls(2.5, 0.5), car_p, 0.4).expect("shaken rb cam");
+            assert!(
+                cam_shake.eye.distance(cam_still.eye) > 1e-3,
+                "A6-O4-6: redbull_cam with non-zero zoom_or_lead must apply retail handheld shake"
+            );
+        }
+
+        // 3. `A6-O4-1`: `trigger_full_restart` clears stale `impact_fade_alpha`.
+        app.impact_fade_alpha = 0.62;
+        app.trigger_full_restart();
+        assert_eq!(
+            app.impact_fade_alpha, 0.0,
+            "A6-O4-1: trigger_full_restart must clear impact_fade_alpha"
+        );
+
+        // 4. `A6-O4-5`: `sync_renderer_to_sim_with_cam` clears `bumper_camera_mode` when an active
+        //    PaceNote custom camera preset overrides `DriveCameraMode::Bumper`.
+        let mut r_bmp = rbr_render::Renderer::new_headless_with_config(
+            &rbr_render::SceneData::new(),
+            rbr_render::RendererConfig::default(),
+        )
+        .expect("headless renderer");
+        let rig = app.rig.as_mut().unwrap();
+        rig.cam_mode = super::DriveCameraMode::Bumper;
+        rig.redbull_cam_active = false;
+        super::sync_renderer_to_sim_with_cam(
+            &mut r_bmp,
+            rig,
+            None,
+            None,
+            None,
+            &super::ControlBindings::default(),
+            None,
+            None,
+            Some("MyCustomCam"),
+        );
+        assert!(
+            !r_bmp.bumper_camera_mode(),
+            "A6-O4-5: active custom PaceNote camera preset must clear bumper_camera_mode"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

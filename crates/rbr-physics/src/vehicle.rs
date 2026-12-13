@@ -6346,9 +6346,11 @@ mod snapshot_tests {
         // and CFH / `set_damage` sync `omega_smooth` with `engine_omega`.
         assert!((crate::drivetrain::engine_alive_omega_thresh(&cfg) - (0.375 * 300.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM)).abs() < 1e-4);
         let mut sim = VehicleSim::new(cfg.clone(), TyreCompound::default_for(StageSurface::Tarmac), &stage, Vec3::ZERO, Vec3::NEG_Y);
-        let mut bad_oil = crate::drivetrain::VehicleDamageState::default();
-        bad_oil.oil_level = 0.05;
-        bad_oil.engine_alive = true;
+        let bad_oil = crate::drivetrain::VehicleDamageState {
+            oil_level: 0.05,
+            engine_alive: true,
+            ..Default::default()
+        };
         sim.state.damage = bad_oil;
         sim.powertrain.engine_omega = 0.0;
         sim.powertrain.omega_smooth = 15.0; // > 11.78 rad/s (< old 20 clamp)

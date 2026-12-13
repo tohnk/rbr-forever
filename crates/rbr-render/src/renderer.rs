@@ -716,6 +716,7 @@ pub struct Renderer {
     car_bonnet_hinge_sign: f32,
     detached_panels: [DetachedPanelPose; 7],
     car_light_flares: Vec<CarLightFlareDef>,
+    pending_flare_dt_s: f32,
     car_lights: VehicleLightState,
     car_light_damage: CarLightDamageState,
     headlight_damage: [f32; 2],
@@ -1614,7 +1615,7 @@ impl Renderer {
             uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
-        let live_world_renderer = LiveWorldRenderer::new(
+        let mut live_world_renderer = LiveWorldRenderer::new(
             &device,
             &queue,
             &shadow_frame_bgl,
@@ -1627,6 +1628,13 @@ impl Renderer {
             bytemuck::bytes_of(&prop_draw_uniform),
             bytemuck::bytes_of(&clock_draw_uniform),
             scene.game_root.as_deref(),
+        );
+        live_world_renderer.reload_car_light_flare_textures(
+            &device,
+            &queue,
+            scene.game_root.as_deref(),
+            scene.car_light_flare_dir.as_deref(),
+            &scene.car_light_flares,
         );
         let lm_driver_config = scene
             .game_root
@@ -1922,6 +1930,7 @@ impl Renderer {
             car_bonnet_hinge_sign: scene.car_bonnet_hinge_sign,
             detached_panels: [DetachedPanelPose::default(); 7],
             car_light_flares: scene.car_light_flares.clone(),
+            pending_flare_dt_s: 0.0,
             car_lights: VehicleLightState::default(),
             car_light_damage: CarLightDamageState::default(),
             headlight_damage: [0.0; 2],
@@ -2130,6 +2139,14 @@ impl Renderer {
         self.car_bonnet_hinge_sign = scene.car_bonnet_hinge_sign;
         self.detached_panels = [DetachedPanelPose::default(); 7];
         self.car_light_flares = scene.car_light_flares.clone();
+        self.pending_flare_dt_s = 0.0;
+        self.live_world_renderer.reload_car_light_flare_textures(
+            &self.device,
+            &self.queue,
+            scene.game_root.as_deref(),
+            scene.car_light_flare_dir.as_deref(),
+            &self.car_light_flares,
+        );
         self.car_lights = VehicleLightState::default();
         self.car_light_damage = CarLightDamageState::default();
         self.headlight_damage = [0.0; 2];
@@ -2480,6 +2497,8 @@ impl Renderer {
         self.effects_renderer.clear();
         self.windscreen_renderer.clear();
         self.live_world_renderer.clear_dynamic_props();
+        self.live_world_renderer.reset_car_flare_fades();
+        self.pending_flare_dt_s = 0.0;
         self.knocked_props.clear();
         self.knocked_prop_deltas.clear();
         self.reset_triggered_characters();
@@ -2898,11 +2917,18 @@ impl Renderer {
         );
     }
 
-    /// Breaks continuous skidmark ribbon anchors across vehicle teleports (Call-for-Help /
-    /// spectator recovery) so grounded wheels never bridge a stretched skidmark across the jump.
+    /// Breaks continuous skidmark ribbon anchors & resets temporal/spatial render caches across
+    /// vehicle teleports / replay discontinuities (Call-for-Help, spectator recovery, replay seek/wrap)
+    /// matching `clear_effects()` (`A5-O4-2` / `A6-O4-2`).
     pub fn break_skid_anchors(&mut self) {
         self.effects_renderer.break_skid_anchors();
+        self.live_world_renderer.reset_car_flare_fades();
+        self.pending_flare_dt_s = 0.0;
         self.env_cubemap.reset_for_scene();
+        self.post_process_renderer.reset_for_scene();
+        self.triples_half_hz_cache.invalidate();
+        self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.car_shadow_ring = CarShadowRingBuffer::new();
     }
 
     /// Resets proximity-triggered trackside character/wildlife timestamps (e.g. on stage restart
@@ -3026,7 +3052,17 @@ impl Renderer {
     /// Advances 2D interior windscreen raindrop accumulation, airflow streaking, wiper clearing,
     /// and cracked-glass overlay (`RBR!0x00451770`, `0x005f23f0`, `0x005f3960`, `0x005f5960`).
     pub fn update_windscreen(&mut self, dt: f32, input: WindscreenOverlayInput) {
+        if dt.is_finite() && dt > 0.0 {
+            self.pending_flare_dt_s = (self.pending_flare_dt_s + dt).min(0.25);
+        }
         self.windscreen_renderer.step(dt, input);
+    }
+
+    /// Sets explicit delta time (seconds) for the next car light flare fade ramp (`HedgeHog3D.dll!0x10015aa2`).
+    pub fn set_light_flare_dt(&mut self, dt_s: f32) {
+        if dt_s.is_finite() && dt_s >= 0.0 {
+            self.pending_flare_dt_s = dt_s.min(10.0);
+        }
     }
 
     /// Clears all active 2D windscreen droplets and fading wiper trails.
@@ -5151,6 +5187,7 @@ impl Renderer {
             self.start_clock_matrix,
             self.start_clock_state,
         );
+        let flare_dt = std::mem::take(&mut self.pending_flare_dt_s);
         self.live_world_renderer.update_light_flares(
             &self.queue,
             fx_cam,
@@ -5163,6 +5200,7 @@ impl Renderer {
             self.car_drop_shadow_ground_grid.as_ref(),
             self.start_clock_matrix,
             self.start_clock_state,
+            flare_dt,
         );
         let has_real_car_chassis = self.car_is_dynamic
             || self.car_static_body_matrix != glam::Mat4::IDENTITY
