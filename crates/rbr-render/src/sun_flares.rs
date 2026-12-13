@@ -636,6 +636,12 @@ impl SunFlareRenderer {
         }
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn all_slots_need_slew_reset(&self) -> bool {
+        self.slots.iter().all(|s| s.needs_slew_reset)
+    }
+
     #[must_use]
     pub(crate) const fn shipped_dds_loaded(&self) -> usize {
         self.shipped_dds_loaded

@@ -128,12 +128,16 @@ impl GenericHudAtlas {
 
     fn build_from_bank(generic_dir: &Path, bank_name: String, bank: &GenericBnk) -> Self {
         // 1. Collect every sprite index needed for Digidash, Minidash, Stage Timer stopwatch,
-        //    and all 3 retail bitmap fonts (`Font 0`, `Font 1`, `Font 3`). Keeping to these 4
-        //    sheets packs `PC_Generic_1280.bnk` & `1024.bnk` into a tight `1024×1024` 2×2 atlas.
+        //    stage progress / MenuMap3D markers (`0x022`, `0x4df`, `0x4e9`, `0x4eb`, `A5-O1-4`),
+        //    and all 3 retail bitmap fonts (`Font 0`, `Font 1`, `Font 3`).
         let mut needed_sprites: BTreeSet<usize> = BTreeSet::new();
         for idx in 216..=280 {
             needed_sprites.insert(idx);
         }
+        needed_sprites.insert(hud_sprites::MENU_MAP_SPLIT);
+        needed_sprites.insert(hud_sprites::STAGE_PROGRESS_MARKER);
+        needed_sprites.insert(hud_sprites::MENU_MAP_START);
+        needed_sprites.insert(hud_sprites::MENU_MAP_FINISH);
         needed_sprites.insert(hud_sprites::TIMER_STOPWATCH);
         for font in RetailBitmapFont::ALL {
             for (_, idx) in font.mapped_glyphs() {
@@ -501,10 +505,10 @@ mod tests {
         let atlas = GenericHudAtlas::load(Some(&root));
         assert!(atlas.available, "shipped PC_Generic_1280 atlas must load");
         assert_eq!(atlas.bank_name, "PC_Generic_1280.bnk");
-        assert_eq!((atlas.width, atlas.height), (1024, 1024));
+        assert_eq!((atlas.width, atlas.height), (1536, 1024));
         assert!(atlas.loaded_sprite_count >= 500, "loaded_sprite_count={}", atlas.loaded_sprite_count);
 
-        // Verify Digidash/Minidash/Timer core sprites exist with non-empty alpha ink.
+        // Verify Digidash/Minidash/Timer/MenuMap3D core sprites exist with non-empty alpha ink.
         for idx in [
             hud_sprites::CORNER_ARCH_D8,
             hud_sprites::CORNER_SMALL_D9,
@@ -519,6 +523,10 @@ mod tests {
             hud_sprites::TURBO_BAR,
             hud_sprites::WARNING_LAMPS[0],
             hud_sprites::SHIFT_LED,
+            hud_sprites::MENU_MAP_SPLIT,
+            hud_sprites::STAGE_PROGRESS_MARKER,
+            hud_sprites::MENU_MAP_START,
+            hud_sprites::MENU_MAP_FINISH,
             hud_sprites::TIMER_STOPWATCH,
         ] {
             let spr = atlas.sprite(idx).unwrap_or_else(|| panic!("missing packed sprite {idx}"));
@@ -538,9 +546,9 @@ mod tests {
             assert!(w > 40.0, "{font:?} measured width too small: {w}");
         }
 
-        // Also verify smaller resolution bank (`PC_Generic_640.bnk`) packs cleanly into 2 sheets (`1024x512`).
+        // Also verify smaller resolution bank (`PC_Generic_640.bnk`) packs cleanly into 3 sheets (`1024x1024`).
         let atlas_640 = GenericHudAtlas::load_from_bnk(&root.join("Generic"), "PC_Generic_640.bnk");
         assert!(atlas_640.available);
-        assert_eq!((atlas_640.width, atlas_640.height), (1024, 512));
+        assert_eq!((atlas_640.width, atlas_640.height), (1024, 1024));
     }
 }

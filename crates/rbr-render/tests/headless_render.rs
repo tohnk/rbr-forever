@@ -2080,6 +2080,9 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
             color_rgb: [1.0, 0.96, 0.86],
             size: 0.35,
             car_part: "light_lf".to_string(),
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         },
         CarLightFlareDef {
             id: 1,
@@ -2089,6 +2092,9 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
             color_rgb: [1.0, 0.96, 0.86],
             size: 0.35,
             car_part: "light_rf".to_string(),
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         },
     ];
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -5579,6 +5585,9 @@ fn stage1d_b3_hh3d_clip_planes_premove_flare_fog_and_post_process_filters() {
             color_rgb: [1.0, 1.0, 1.0],
             size: 2.5,
             car_part: "light_lf".to_string(),
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         });
         s
     };

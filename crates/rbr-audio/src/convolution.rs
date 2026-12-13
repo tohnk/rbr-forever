@@ -340,16 +340,24 @@ impl CompiledIrChannel {
 /// Returns `(left, right_opt)` where `right_opt` is `None` for 1-channel IRs (enabling shared mono
 /// stereo UPOLS when `linked == true`).
 fn fold_fmod_ir_to_stereo(ir: &FmodConvolutionIr) -> (Vec<f32>, Option<Vec<f32>>) {
+    fold_fmod_ir_to_stereo_with_gains(ir, None)
+}
+
+fn fold_fmod_ir_to_stereo_with_gains(
+    ir: &FmodConvolutionIr,
+    ch_gains: Option<&[f32; 8]>,
+) -> (Vec<f32>, Option<Vec<f32>>) {
     let ch = usize::from(ir.channels);
     let frames = ir.frame_count();
     if ch == 0 || frames == 0 {
         return (Vec::new(), None);
     }
+    let g = ch_gains.copied().unwrap_or([1.0; 8]);
     const SCALE_I16: f32 = 1.0 / 32_768.0; // exact `fmod.dll!0x180063085` constant `0x38000000`
     if ch == 1 {
         let mut mono = Vec::with_capacity(frames);
         for &s in &ir.pcm_i16[..frames] {
-            mono.push(f32::from(s) * SCALE_I16 * FRAC_1_SQRT_2);
+            mono.push(f32::from(s) * SCALE_I16 * g[0] * FRAC_1_SQRT_2);
         }
         return (mono, None);
     }
@@ -357,18 +365,21 @@ fn fold_fmod_ir_to_stereo(ir: &FmodConvolutionIr) -> (Vec<f32>, Option<Vec<f32>>
     let mut right = Vec::with_capacity(frames);
     for frame in ir.pcm_i16.chunks_exact(ch) {
         let (l, r) = match ch {
-            2 => (f32::from(frame[0]) * SCALE_I16, f32::from(frame[1]) * SCALE_I16),
+            2 => (
+                f32::from(frame[0]) * SCALE_I16 * g[0],
+                f32::from(frame[1]) * SCALE_I16 * g[1],
+            ),
             8 => {
                 // FMOD 7.1 -> Stereo matrix (`fmod.dll!0x1800f5e50` / `0x1801b3fc0`):
                 // L = c0 + 0.7071*c2 + 0.7071*c4 + 0.596*c6
                 // R = c1 + 0.7071*c2 + 0.7071*c5 + 0.596*c7
-                let c0 = f32::from(frame[0]) * SCALE_I16;
-                let c1 = f32::from(frame[1]) * SCALE_I16;
-                let c2 = f32::from(frame[2]) * SCALE_I16;
-                let c4 = f32::from(frame[4]) * SCALE_I16;
-                let c5 = f32::from(frame[5]) * SCALE_I16;
-                let c6 = f32::from(frame[6]) * SCALE_I16;
-                let c7 = f32::from(frame[7]) * SCALE_I16;
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c4 = f32::from(frame[4]) * SCALE_I16 * g[4];
+                let c5 = f32::from(frame[5]) * SCALE_I16 * g[5];
+                let c6 = f32::from(frame[6]) * SCALE_I16 * g[6];
+                let c7 = f32::from(frame[7]) * SCALE_I16 * g[7];
                 (
                     c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4 + 0.596 * c6,
                     c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c5 + 0.596 * c7,
@@ -377,10 +388,10 @@ fn fold_fmod_ir_to_stereo(ir: &FmodConvolutionIr) -> (Vec<f32>, Option<Vec<f32>>
             4 => {
                 // FMOD Quad -> Stereo (`fmod.dll!0x1800f5e50`, `edx=2, r8d=4`):
                 // `L = FL + 0.7071*RL`, `R = FR + 0.7071*RR`.
-                let c0 = f32::from(frame[0]) * SCALE_I16;
-                let c1 = f32::from(frame[1]) * SCALE_I16;
-                let c2 = f32::from(frame[2]) * SCALE_I16;
-                let c3 = f32::from(frame[3]) * SCALE_I16;
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c3 = f32::from(frame[3]) * SCALE_I16 * g[3];
                 (c0 + FRAC_1_SQRT_2 * c2, c1 + FRAC_1_SQRT_2 * c3)
             }
             5 => {
@@ -877,6 +888,7 @@ pub(crate) struct StereoPartitionedConvolver {
 }
 
 impl StereoPartitionedConvolver {
+    #[cfg(test)]
     pub(crate) fn new(
         ir_raw: &FmodConvolutionIr,
         sample_rate: f32,
@@ -885,7 +897,7 @@ impl StereoPartitionedConvolver {
         linked: bool,
         wet_curves: &[FmodBoundCurve],
     ) -> Option<Self> {
-        Self::new_with_block_size(
+        Self::new_with_block_size_and_channel_gains(
             ir_raw,
             sample_rate,
             partition_block_size_for_sr(sample_rate),
@@ -893,9 +905,32 @@ impl StereoPartitionedConvolver {
             dry_db,
             linked,
             wet_curves,
+            None,
         )
     }
 
+    pub(crate) fn new_with_channel_gains(
+        ir_raw: &FmodConvolutionIr,
+        sample_rate: f32,
+        wet_db: f32,
+        dry_db: f32,
+        linked: bool,
+        wet_curves: &[FmodBoundCurve],
+        ch_gains: Option<&[f32; 8]>,
+    ) -> Option<Self> {
+        Self::new_with_block_size_and_channel_gains(
+            ir_raw,
+            sample_rate,
+            partition_block_size_for_sr(sample_rate),
+            wet_db,
+            dry_db,
+            linked,
+            wet_curves,
+            ch_gains,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn new_with_block_size(
         ir_raw: &FmodConvolutionIr,
         sample_rate: f32,
@@ -905,7 +940,30 @@ impl StereoPartitionedConvolver {
         linked: bool,
         wet_curves: &[FmodBoundCurve],
     ) -> Option<Self> {
-        let (l_folded, r_folded_opt) = fold_fmod_ir_to_stereo(ir_raw);
+        Self::new_with_block_size_and_channel_gains(
+            ir_raw,
+            sample_rate,
+            block_size,
+            wet_db,
+            dry_db,
+            linked,
+            wet_curves,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_block_size_and_channel_gains(
+        ir_raw: &FmodConvolutionIr,
+        sample_rate: f32,
+        block_size: usize,
+        wet_db: f32,
+        dry_db: f32,
+        linked: bool,
+        wet_curves: &[FmodBoundCurve],
+        ch_gains: Option<&[f32; 8]>,
+    ) -> Option<Self> {
+        let (l_folded, r_folded_opt) = fold_fmod_ir_to_stereo_with_gains(ir_raw, ch_gains);
         if l_folded.is_empty() {
             return None;
         }

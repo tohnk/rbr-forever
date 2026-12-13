@@ -614,8 +614,8 @@ pub(crate) struct EffectsRenderer {
     precip_is_snow: bool,
     precip_intensity: f32,
     precip_time: f32,
-    /// Integrated horizontal wind displacement in XZ (`∫ wind_render.{x,z} dt`, wrapped mod `440.0`
-    /// = `20 * 22` so both rain `span_xz=20` and snow `span_xz=22` wrap smoothly without strobing).
+    /// Integrated horizontal wind displacement in XZ (`∫ wind_render.{x,z} dt`, wrapped mod `300.0`
+    /// = common multiple of retail `15.0 m` rain and `10.0 m` snow spans, `A5-O2-4`).
     precip_wind_offset_xz: Vec2,
     precip_vehicle_vel: Vec3,
     /// Stage `Misc/track_w.ini` precipitation emitter configs (`RBR!0x004a0910`).
@@ -954,9 +954,9 @@ impl EffectsRenderer {
             // Integrate gusting wind per frame (`RBR!0x005e2850`) instead of `t * wind(t)` so
             // time-varying wind gusts never cause runaway horizontal precipitation strobing.
             self.precip_wind_offset_xz.x =
-                (self.precip_wind_offset_xz.x + self.wind_render.x * dt_c).rem_euclid(440.0);
+                (self.precip_wind_offset_xz.x + self.wind_render.x * dt_c).rem_euclid(300.0);
             self.precip_wind_offset_xz.y =
-                (self.precip_wind_offset_xz.y + self.wind_render.z * dt_c).rem_euclid(440.0);
+                (self.precip_wind_offset_xz.y + self.wind_render.z * dt_c).rem_euclid(300.0);
         }
         if vehicle_vel_render.is_finite() {
             self.precip_vehicle_vel = vehicle_vel_render;
@@ -1187,6 +1187,14 @@ impl EffectsRenderer {
     /// (Call-for-Help / Quick Rewind / spectator recovery) without erasing previously laid skidmarks.
     pub(crate) fn break_skid_anchors(&mut self) {
         self.wheel_anchors = [None; 4];
+        self.emit_accum = [0.0; 4];
+        self.wheel_signal_rates = [0.0; 4];
+        // `A5-O4-2` / `A6-O4-2`: clear airborne particles on discontinuous pose cuts/seeks so
+        // pre-teleport dust/smoke/flames do not ghost across the discontinuity.
+        self.particles.clear();
+        self.active_particle_indices = 0;
+        self.active_additive_particle_start = 0;
+        self.active_additive_particle_count = 0;
         for s in &mut self.splash_sheets {
             s.clear();
         }
@@ -3360,11 +3368,27 @@ mod tests {
         fx.set_wind_render(Vec3::new(-5.0, 0.0, -2.0));
         fx.step_precipitation(1.0 / 60.0, Vec3::ZERO);
         let off_b = fx.precip_wind_offset_xz;
-        let step_dx = (off_b.x - off_a.x).abs().min(440.0 - (off_b.x - off_a.x).abs());
+        let step_dx = (off_b.x - off_a.x).abs().min(300.0 - (off_b.x - off_a.x).abs());
         assert!(
             step_dx < 0.25,
             "wind gust reversal at t=250s must shift precip smoothly (<0.25m), got {step_dx}"
         );
+        // A5-O2-4: wrapping `precip_wind_offset_xz` across `300.0` must be continuous mod BOTH
+        // retail `15.0 m` rain and `10.0 m` snow spans (pre-fix `440 % 15 == 5 m` jump).
+        fx.precip_wind_offset_xz = Vec2::new(299.9, 0.0);
+        fx.set_wind_render(Vec3::new(12.0, 0.0, 0.0));
+        fx.step_precipitation(1.0 / 60.0, Vec3::ZERO);
+        let wrapped_x = fx.precip_wind_offset_xz.x;
+        assert!(wrapped_x < 1.0, "expected wrap past 300.0, got {wrapped_x}");
+        for span in [15.0_f32, 10.0_f32] {
+            let a = 299.9_f32.rem_euclid(span);
+            let b = wrapped_x.rem_euclid(span);
+            let diff = (b - a).abs().min(span - (b - a).abs());
+            assert!(
+                (diff - 0.2).abs() < 1e-3,
+                "A5-O2-4: wrap across 300.0 must be continuous mod {span} m (got diff={diff})"
+            );
+        }
 
         // Regression A-M2: `clear()` resets DLS emitter gain & headlights; `reset_for_scene` clears skidmark_table.
         fx.set_skidmark_table(Some(SkidmarkTable::from_particle_system_ini(
@@ -3397,5 +3421,73 @@ mod tests {
                 .expect("emitter must resolve to its authored Particle Class");
             assert!(pc.life_time > 0.0);
         }
+    }
+
+    #[test]
+    fn outer_r4_a5_o4_2_break_skid_anchors_clears_airborne_particles_and_accumulators() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("o4_a5_2_fx_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let atlases = ShippedSpriteAtlases::load(None);
+        let mut fx = EffectsRenderer::new(
+            &device,
+            &queue,
+            &frame_bgl,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+            &atlases,
+        );
+        // Emit skidmark segments + airborne dust particles + non-zero accumulators.
+        let w = WheelEffectInput {
+            grounded: true,
+            contact_pos: Vec3::new(0.0, 0.0, -1.0),
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::new(0.0, 0.15, -1.0),
+            velocity: Vec3::new(0.0, 0.0, -18.0),
+            slip_ratio: 0.75,
+            slip_angle: 0.25,
+            normal_load: 4200.0,
+            tyre_width: 0.22,
+            surface: EffectSurfaceKind::Gravel,
+            water_depth_m: 0.0,
+            ..Default::default()
+        };
+        let mut w2 = w;
+        w2.contact_pos.z = -1.6;
+        w2.spray_origin.z = -1.6;
+        fx.update(&[w, w, w, w], 0.05);
+        fx.update(&[w2, w2, w2, w2], 0.05);
+        fx.emit_helicopter_downwash(Vec3::ZERO, 1.0, false, 0.05);
+        assert!(!fx.skid_ring.is_empty(), "precondition: skid strip recorded");
+        assert!(!fx.particles.is_empty(), "precondition: airborne particles active");
+
+        // `A5-O4-2`: break_skid_anchors() clears airborne particles & accumulators while keeping
+        // existing ground skidmarks intact.
+        fx.break_skid_anchors();
+        assert_eq!(
+            fx.particles.len(),
+            0,
+            "A5-O4-2: break_skid_anchors must purge airborne particles across teleport/seek"
+        );
+        assert!(
+            !fx.skid_ring.is_empty(),
+            "A5-O4-2: break_skid_anchors must preserve previously laid ground skidmarks"
+        );
+        assert_eq!(fx.emit_accum, [0.0; 4]);
+        assert_eq!(fx.wheel_signal_rates, [0.0; 4]);
     }
 }

@@ -1185,7 +1185,14 @@ impl JoyAction {
     #[must_use]
     pub const fn default_context(self) -> JoyContext {
         match self {
-            Self::Pause => JoyContext::All,
+            // `A6-R2-3`: Pause/Replay/Menu-active actions default to `All` so UI bindings fire in
+            // Pause (`RestartStage`, `Pause`) and Replay (`Pause`, `CycleCamera`, `RestartStage`,
+            // `PacenoteEarlier`, `PacenoteLater`) as well as Driving.
+            Self::Pause
+            | Self::CycleCamera
+            | Self::RestartStage
+            | Self::PacenoteEarlier
+            | Self::PacenoteLater => JoyContext::All,
             _ => JoyContext::Driving,
         }
     }
@@ -1420,23 +1427,36 @@ impl SimRigConfig {
         self.joy_to_key.iter().find(|b| b.action == action)
     }
 
+    /// Sets a full [`JoyToKeyBinding`] (preserving explicit trigger & context), replacing any
+    /// prior binding for `binding.action` and clearing only same-button, same-trigger conflicts
+    /// whose context overlaps `binding.context` (`All` overlaps both `Driving` and `Menu`;
+    /// disjoint `Driving` vs `Menu` coexist).
+    pub fn set_joy_binding_full(&mut self, binding: JoyToKeyBinding) {
+        self.joy_to_key.retain(|b| {
+            let contexts_overlap = b.context == JoyContext::All
+                || binding.context == JoyContext::All
+                || b.context == binding.context;
+            b.action != binding.action
+                && !(b.button.same_target(&binding.button)
+                    && b.trigger == binding.trigger
+                    && contexts_overlap)
+        });
+        self.joy_to_key.push(binding);
+    }
+
     /// Sets or clears the primary joy-to-key binding for `action`, clearing conflicting Instant
-    /// bindings on the exact same `(device, button, trigger, context)`.
+    /// bindings on the same `(device, button)` whose context overlaps `action.default_context()`
+    /// (`All` overlaps both `Driving` and `Menu`; only disjoint `Driving` vs `Menu` coexist).
     pub fn set_joy_binding(&mut self, action: JoyAction, binding: Option<ButtonBinding>) {
-        self.joy_to_key.retain(|b| b.action != action);
         if let Some(btn) = binding {
-            let ctx = action.default_context();
-            self.joy_to_key.retain(|b| {
-                !(b.button.same_target(&btn)
-                    && b.trigger == JoyTriggerType::Instant
-                    && b.context == ctx)
-            });
-            self.joy_to_key.push(JoyToKeyBinding {
+            self.set_joy_binding_full(JoyToKeyBinding {
                 action,
                 button: btn,
                 trigger: JoyTriggerType::Instant,
-                context: ctx,
+                context: action.default_context(),
             });
+        } else {
+            self.joy_to_key.retain(|b| b.action != action);
         }
     }
 
@@ -1493,11 +1513,15 @@ pub enum RbrControlsEngagement {
     Dogbox,
 }
 
-/// Single car entry from `Plugins/RBRControls/CarInfo.ini(.sample)`.
+/// Single car entry from `Plugins/RBRControls/CarInfo.ini(.sample)` (`RBRControls.dll!0x1001a048`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RbrControlsCarEntry {
-    pub car_name: String,
-    pub h_pattern: bool,
+    /// Optional numeric `[Car<N>]` RSF/RBR car slot ID.
+    pub car_slot: Option<u32>,
+    /// Optional `car_name` comment/reference string (unused by `RBRControls.dll` itself).
+    pub car_name: Option<String>,
+    /// `Some(true)` = H-pattern (`1`), `Some(false)` = Sequential (`0`), `None` = omitted / `-1` (`AutoDetect`).
+    pub h_pattern: Option<bool>,
     pub engagement: RbrControlsEngagement,
     pub dogleg: bool,
 }
@@ -1514,27 +1538,41 @@ impl RbrControlsCarInfo {
     pub fn from_ini(doc: &IniDoc) -> Self {
         let mut entries = Vec::new();
         for sec in doc.sections() {
-            if !sec.name.to_ascii_lowercase().starts_with("car") {
-                continue;
-            }
-            let Some(raw_name) = sec.get_unescaped("car_name") else {
+            let sec_lower = sec.name.trim().to_ascii_lowercase();
+            let Some(slot_str) = sec_lower.strip_prefix("car") else {
                 continue;
             };
-            let car_name = raw_name.trim().to_string();
-            if car_name.is_empty() {
+            let car_slot = slot_str.trim().parse::<u32>().ok();
+            let car_name = sec
+                .get_unescaped("car_name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if car_slot.is_none() && car_name.is_none() {
                 continue;
             }
-            let h_pattern = sec.get_bool("h_pattern").unwrap_or(false);
+            // `RBRControls.dll!0x1001a0d1`: `GetPrivateProfileIntA(..., "h_pattern", -1, ...)`
+            // maps omitted or `-1` to `AutoDetect` (`None`), `0` -> `Some(false)`, `1` -> `Some(true)`.
+            let h_pattern = sec.get_unescaped("h_pattern").and_then(|raw| {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => None,
+                }
+            });
             // `CarInfo.ini.sample:4`: `engagement: 0=synchro, 1=dog (default if missing)`.
             let engagement = match sec.get_u32("engagement") {
                 Some(0) => RbrControlsEngagement::Synchro,
                 _ => RbrControlsEngagement::Dogbox,
             };
             let dogleg = sec.get_bool("dogleg").unwrap_or(false);
-            let norm = normalize_car_lookup_key(&car_name);
+            let norm = car_name
+                .as_deref()
+                .map(normalize_car_lookup_key)
+                .unwrap_or_default();
             entries.push((
                 norm,
                 RbrControlsCarEntry {
+                    car_slot,
                     car_name,
                     h_pattern,
                     engagement,
@@ -1571,6 +1609,32 @@ impl RbrControlsCarInfo {
         self.entries.is_empty()
     }
 
+    /// Looks up a car's gearbox metadata strictly by numeric `[Car<N>]` RSF/RBR slot ID
+    /// (`RBRControls.dll!0x1001a048..0x1001a5cb`).
+    #[must_use]
+    pub fn lookup_by_slot(&self, car_slot: u32) -> Option<&RbrControlsCarEntry> {
+        self.entries
+            .iter()
+            .find(|(_, entry)| entry.car_slot == Some(car_slot))
+            .map(|(_, entry)| entry)
+    }
+
+    /// Looks up a car's gearbox metadata preferring integer `[Car<N>]` slot ID when available,
+    /// falling back to normalized name / chassis-token matching.
+    #[must_use]
+    pub fn lookup_slot_or_name(
+        &self,
+        car_slot: Option<u32>,
+        car_name_or_pack: &str,
+    ) -> Option<&RbrControlsCarEntry> {
+        if let Some(slot) = car_slot
+            && let Some(entry) = self.lookup_by_slot(slot)
+        {
+            return Some(entry);
+        }
+        self.lookup(car_name_or_pack)
+    }
+
     /// Looks up a car's gearbox metadata by exact or normalized physics pack / display name.
     #[must_use]
     pub fn lookup(&self, car_name_or_pack: &str) -> Option<&RbrControlsCarEntry> {
@@ -1579,16 +1643,67 @@ impl RbrControlsCarInfo {
             return None;
         }
         // 1. Exact normalized match.
-        if let Some((_, entry)) = self.entries.iter().find(|(k, _)| k == &needle) {
+        if let Some((_, entry)) = self
+            .entries
+            .iter()
+            .find(|(k, _)| !k.is_empty() && k == &needle)
+        {
             return Some(entry);
         }
         // 2. Prefix / containment fuzzy match (handles e.g. `Fiat 126p Grp2` vs `Fiat 126 Grp2`).
+        if let Some((_, entry)) = self
+            .entries
+            .iter()
+            .filter(|(k, _)| !k.is_empty() && (k.contains(&needle) || needle.contains(k.as_str())))
+            .max_by_key(|(k, _)| k.len().min(needle.len()))
+        {
+            return Some(entry);
+        }
+        // 3. Token-subset match (handles e.g. `[Car53]` `"Toyota Celica 2000GT(ST185) GrpA"`
+        //    vs shipped physics folder `"Toyota Celica 2000GT-FOUR RC (ST185) GrpA"`).
+        let needle_tokens = tokenize_car_lookup(car_name_or_pack);
+        if needle_tokens.len() < 2 {
+            return None;
+        }
         self.entries
             .iter()
-            .filter(|(k, _)| k.contains(&needle) || needle.contains(k.as_str()))
-            .max_by_key(|(k, _)| k.len().min(needle.len()))
-            .map(|(_, entry)| entry)
+            .filter_map(|(_, entry)| {
+                let raw = entry.car_name.as_deref()?;
+                let cand_tokens = tokenize_car_lookup(raw);
+                if cand_tokens.len() < 2 {
+                    return None;
+                }
+                let (smaller, larger) = if cand_tokens.len() <= needle_tokens.len() {
+                    (&cand_tokens, &needle_tokens)
+                } else {
+                    (&needle_tokens, &cand_tokens)
+                };
+                if smaller.iter().all(|t| larger.iter().any(|u| u == t)) {
+                    let score: usize = smaller.iter().map(String::len).sum();
+                    Some((smaller.len(), score, entry))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(cnt, score, _)| (*cnt, *score))
+            .map(|(_, _, entry)| entry)
     }
+}
+
+fn tokenize_car_lookup(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 fn sanitize_device_name(raw: &str) -> String {
@@ -1769,24 +1884,104 @@ seq_debounce_ms = 99999
         assert!(info.len() >= 90, "expected >= 90 cars, got {}", info.len());
 
         let fiat = info.lookup("Fiat 126 Grp2").expect("Fiat 126 Grp2");
-        assert!(fiat.h_pattern);
+        assert_eq!(fiat.h_pattern, Some(true));
         assert_eq!(fiat.engagement, RbrControlsEngagement::Synchro);
         assert!(!fiat.dogleg);
 
         let gc8 = info
             .lookup("Subaru Impreza GC8 555 GrpA")
             .expect("Impreza GC8 555");
-        assert!(gc8.h_pattern);
+        assert_eq!(gc8.h_pattern, Some(true));
         assert_eq!(gc8.engagement, RbrControlsEngagement::Dogbox);
         assert!(!gc8.dogleg);
 
         let ascona = info.lookup("Opel Ascona 400 Grp4").expect("Opel Ascona 400");
-        assert!(ascona.h_pattern);
+        assert_eq!(ascona.h_pattern, Some(true));
         assert_eq!(ascona.engagement, RbrControlsEngagement::Synchro);
         assert!(ascona.dogleg);
 
         let fiesta = info.lookup("Ford Fiesta R5").expect("Ford Fiesta R5");
-        assert!(!fiesta.h_pattern);
+        assert_eq!(fiesta.h_pattern, Some(false));
+
+        // A1-O2-2: token-subset match finds `[Car53]` `"Toyota Celica 2000GT(ST185) GrpA"` from
+        // shipped physics folder `"Toyota Celica 2000GT-FOUR RC (ST185) GrpA"`, and slot lookup works.
+        let celica = info
+            .lookup("Toyota Celica 2000GT-FOUR RC (ST185) GrpA")
+            .expect("A1-O2-2: Celica ST185 token match");
+        assert_eq!(celica.car_slot, Some(53));
+        assert_eq!(celica.h_pattern, Some(true));
+        assert_eq!(info.lookup_by_slot(53), Some(celica));
+
+        // A1-O2-2: `[Car77]` without `car_name` & omitted `h_pattern` must be retained as `None` (AutoDetect).
+        let partial_doc = IniDoc::parse_str("[Car77]\nengagement = 0\ndogleg = 1\n[Car78]\nh_pattern = -1\n");
+        let partial = RbrControlsCarInfo::from_ini(&partial_doc);
+        let c77 = partial.lookup_by_slot(77).expect("nameless [Car77] retained");
+        assert_eq!(c77.car_name, None);
+        assert_eq!(c77.h_pattern, None);
+        assert_eq!(c77.engagement, RbrControlsEngagement::Synchro);
+        assert!(c77.dogleg);
+        let c78 = partial.lookup_by_slot(78).expect("[Car78] with h_pattern=-1 retained");
+        assert_eq!(c78.h_pattern, None);
+
+        // TOS-2: `lookup_slot_or_name` prioritizes exact `car_slot` over name fallback and falls
+        // back to name when `car_slot` is `None` or unmatched.
+        assert_eq!(partial.lookup_slot_or_name(Some(77), "Ford Fiesta R5"), Some(c77));
+        assert_eq!(info.lookup_slot_or_name(Some(53), "Ford Fiesta R5"), Some(celica));
+        assert_eq!(info.lookup_slot_or_name(Some(9999), "Ford Fiesta R5"), Some(fiesta));
+        assert_eq!(info.lookup_slot_or_name(None, "Ford Fiesta R5"), Some(fiesta));
+
+        // A6-R2-3: UI-bound Pause/Replay actions default to `JoyContext::All`.
+        for act in [
+            JoyAction::Pause,
+            JoyAction::CycleCamera,
+            JoyAction::RestartStage,
+            JoyAction::PacenoteEarlier,
+            JoyAction::PacenoteLater,
+        ] {
+            assert_eq!(act.default_context(), JoyContext::All, "{act:?} default_context");
+        }
+        assert_eq!(JoyAction::Wipers.default_context(), JoyContext::Driving);
+
+        // Batch (2, 2) A1 fix: `set_joy_binding` must clear overlapping `Driving` <-> `All`
+        // Instant conflicts in both directions while keeping disjoint `Driving` vs `Menu` intact.
+        let btn = ButtonBinding {
+            device: Some(HidDeviceKey::new("WheelBox", None, 0)),
+            button: HidButtonId::RawCode(9),
+        };
+        let mut cfg_j = SimRigConfig::default();
+        cfg_j.set_joy_binding(JoyAction::Wipers, Some(btn.clone()));
+        assert!(cfg_j.joy_binding(JoyAction::Wipers).is_some());
+        cfg_j.set_joy_binding(JoyAction::CycleCamera, Some(btn.clone()));
+        assert!(
+            cfg_j.joy_binding(JoyAction::Wipers).is_none()
+                && cfg_j.joy_binding(JoyAction::CycleCamera).is_some(),
+            "All action CycleCamera must clear overlapping Driving action Wipers on the same button"
+        );
+        cfg_j.set_joy_binding(JoyAction::Wipers, Some(btn.clone()));
+        assert!(
+            cfg_j.joy_binding(JoyAction::CycleCamera).is_none()
+                && cfg_j.joy_binding(JoyAction::Wipers).is_some(),
+            "Driving action Wipers must clear overlapping All action CycleCamera on the same button"
+        );
+        // Disjoint Menu-only binding coexists with Driving Wipers, but is cleared by All Pause.
+        cfg_j.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Headlights,
+            button: btn.clone(),
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Menu,
+        });
+        cfg_j.set_joy_binding(JoyAction::Wipers, Some(btn.clone()));
+        assert!(
+            cfg_j.joy_binding(JoyAction::Headlights).is_some(),
+            "Driving binding must preserve disjoint Menu-only binding on same button"
+        );
+        cfg_j.set_joy_binding(JoyAction::Pause, Some(btn));
+        assert!(
+            cfg_j.joy_binding(JoyAction::Headlights).is_none()
+                && cfg_j.joy_binding(JoyAction::Wipers).is_none()
+                && cfg_j.joy_binding(JoyAction::Pause).is_some(),
+            "All binding Pause must clear both Driving and Menu bindings on the same button"
+        );
     }
 
     #[test]

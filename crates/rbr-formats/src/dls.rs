@@ -299,7 +299,10 @@ impl DlsCameraDescriptor {
     #[must_use]
     pub const fn tv_mode(&self) -> DlsTvCameraMode {
         match self.target_id {
-            0xffff_fff0 | 0xffff_fff1 => DlsTvCameraMode::CutToOnboardMode4,
+            // Exact `RBR!0x00489f8c..0x0048a010` (`A6-O2-1`): `-16` (`0xffff_fff0`) = Mode 4
+            // (`Bonnet`, `0x00485120`), `-15` (`0xffff_fff1`) = Mode 6 (`Backseat`, `0x00486290`).
+            0xffff_fff0 => DlsTvCameraMode::CutToOnboardMode4,
+            0xffff_fff1 => DlsTvCameraMode::CutToBackseatMode6,
             0xffff_fff2 => DlsTvCameraMode::CutToChaseMode1,
             u32::MAX if self.is_helicopter_cam() => DlsTvCameraMode::Helicopter,
             u32::MAX => DlsTvCameraMode::TracksideFollowCar,
@@ -338,10 +341,15 @@ impl DlsAcousticReflections {
 
     /// Evaluates `(dist_l_m, dist_r_m, gain_l, gain_r)` at `distance_m` along the stage driveline
     /// via piecewise-linear interpolation over the authored `.dls` keyframes.
+    ///
+    /// Exact `RBR!0x00477e46..0x00477e68`, `0x004acc2d..0x004accec` (`A1-O4-5`): preserves sub-meter
+    /// distances (`>= 0.0`, no `1.0 m` floor) and caps upper delay distance at `0x60c0` samples
+    /// (`24768 * 340 / 44100 ≈ 190.955 m`).
     #[must_use]
     pub fn sample(&self, distance_m: f32) -> (f32, f32, f32, f32) {
-        let dl = eval_reflection_curve(&self.dist_l, distance_m, 25.0).clamp(1.0, 250.0);
-        let dr = eval_reflection_curve(&self.dist_r, distance_m, 25.0).clamp(1.0, 250.0);
+        const MAX_REFL_DIST_M: f32 = 24_768.0 * 340.0 / 44_100.0;
+        let dl = eval_reflection_curve(&self.dist_l, distance_m, 25.0).clamp(0.0, MAX_REFL_DIST_M);
+        let dr = eval_reflection_curve(&self.dist_r, distance_m, 25.0).clamp(0.0, MAX_REFL_DIST_M);
         let gl = eval_reflection_curve(&self.gain_l, distance_m, 0.0).clamp(0.0, 1.0);
         let gr = eval_reflection_curve(&self.gain_r, distance_m, 0.0).clamp(0.0, 1.0);
         (dl, dr, gl, gr)
@@ -392,19 +400,24 @@ pub enum DlsTvCameraMode {
     TracksideFollowCar,
     /// Helicopter chase camera (`target_id == 0xffff_ffff` with `flags & 0x2 != 0`).
     Helicopter,
-    /// Broadcast cut to onboard/bumper Mode 4 (`target_id == 0xffff_fff0 (-16)` or `0xffff_fff1 (-15)`).
+    /// Broadcast cut to onboard/bonnet Mode 4 (`target_id == 0xffff_fff0 (-16)`, `RBR!0x00485120`).
     CutToOnboardMode4,
+    /// Broadcast cut to interior backseat Mode 6 (`target_id == 0xffff_fff1 (-15)`, `RBR!0x00486290`).
+    CutToBackseatMode6,
     /// Broadcast cut to chase Mode 1 (`target_id == 0xffff_fff2 (-14)`).
     CutToChaseMode1,
 }
 
 impl DlsTvCameraMode {
-    /// Returns `true` when this zone cuts away from trackside TV to an onboard/chase car camera
-    /// (`RBR!0x00474ee0` returns `-16` or `-14`, rejecting roadside spectator sirens in `0x004d5d6f`).
+    /// Returns `true` when this zone cuts away from trackside TV to an onboard/backseat/chase car
+    /// camera (`RBR!0x00474ee0` returns `-16`/`-15`/`-14`, rejecting roadside spectator sirens).
     #[inline]
     #[must_use]
     pub const fn is_car_cut(self) -> bool {
-        matches!(self, Self::CutToOnboardMode4 | Self::CutToChaseMode1)
+        matches!(
+            self,
+            Self::CutToOnboardMode4 | Self::CutToBackseatMode6 | Self::CutToChaseMode1
+        )
     }
 }
 
@@ -530,8 +543,8 @@ pub struct DlsSchoolExercise {
 /// - `field0`: note / marker type ID (`21` = Start, `23` = Split, `22` = Finish, `24` = Stop Control,
 ///   `0..=11` / `25..=26` / `102` / `112` = corners, `13` = distance call, `14..=20` / `27..=32` = hazards/line)
 /// - `field1`: modifier bitflags (see [`crate::pacenote::flags`]: `0x0001` Narrows, `0x0002` Wide Out,
-///   `0x0004` Tightens, `0x0008` Don't Cut, `0x0010` Cut, `0x0020` Crest, `0x0040` Plus,
-///   `0x0080` Minus, `0x0100` Maybe, `0x0200` Long)
+///   `0x0004` Tightens, `0x0008` HasTake, `0x0020` Don't Cut, `0x0040` Cut, `0x0080` Tightens Bad,
+///   `0x0100` Sticky/NoLink, `0x0400` Long, `0x0800` Plus, `0x1000` Minus, `0x2000` Maybe)
 /// - `field2`: raw IEEE-754 `f32` bits of the driveline distance in meters (`distance_m()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DlsTriggerEntry {
@@ -880,14 +893,14 @@ pub struct DlsCameraTimelinePlayer {
 impl DlsCameraTimelinePlayer {
     /// Starts playing named event `event_name` inside animation set `set_name` of `dls`
     /// (`RBR!0x004789b0` + `0x0047af90` + `0x00478a40`). Falls back to the first named event in
-    /// `set_name` (or the first set with named events) if `event_name` is absent.
+    /// `set_name` if `event_name` is absent, returning `None` when `set_name` itself is missing or
+    /// has no named events (`A6-O4-6`: never silently substitutes an unrelated animation set).
     #[must_use]
     pub fn from_dls(dls: &DlsFile, set_name: &str, event_name: &str) -> Option<Self> {
         let set = dls
             .animation_sets
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(set_name))
-            .or_else(|| dls.animation_sets.iter().find(|s| !s.named_events.is_empty()))?;
+            .find(|s| s.name.eq_ignore_ascii_case(set_name))?;
         let ev = set
             .named_events
             .iter()
@@ -1120,19 +1133,18 @@ impl DlsCameraTimelinePlayer {
         {
             fov_h_deg = v;
         }
-        // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook): substitute `0.5 m`
-        // (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m` (or non-finite).
+        // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook) & `RBR!0x0048a149`
+        // (`A1-O3-4`): substitute `0.5 m` (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m`
+        // (or non-finite), otherwise copy `desc.param5` verbatim without synthetic floor/cap.
         let near_clip = desc
             .map(|d| {
                 if !d.param5.is_finite() || d.param5 <= 0.01 {
                     0.5
-                } else if d.param5 <= 2.0 {
-                    d.param5.max(0.05)
                 } else {
-                    0.25
+                    d.param5
                 }
             })
-            .unwrap_or(0.25);
+            .unwrap_or(0.5);
 
         let target_id = desc.map_or(0, |d| d.target_id);
         let target_phys = if target_id == u32::MAX {
@@ -2286,14 +2298,13 @@ impl DlsFile {
             } else {
                 None
             };
-            // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook): substitute `0.5 m`
-            // (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m` (or non-finite).
+            // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook) & `RBR!0x0048a149`
+            // (`A1-O3-4`): substitute `0.5 m` (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m`
+            // (or non-finite), otherwise copy `desc.param5` verbatim without synthetic floor/cap.
             let near_clip = if !desc.param5.is_finite() || desc.param5 <= 0.01 {
                 0.5
-            } else if desc.param5 <= 50.0 {
-                desc.param5.max(0.05)
             } else {
-                0.15
+                desc.param5
             };
             zones.push(DlsTvCameraZone {
                 cam_id,
@@ -2399,7 +2410,7 @@ impl DlsFile {
                 let id = t.note_id();
                 if !d.is_finite()
                     || matches!(id, 13 | 21 | 23 | 24)
-                    || (0x0fea..=0x0fff).contains(&id)
+                    || crate::pacenote::is_non_callout_metadata_id(id)
                 {
                     return None;
                 }
@@ -2454,7 +2465,7 @@ impl DlsFile {
                 let id = t.note_id();
                 if !d.is_finite()
                     || matches!(id, 21 | 23 | 24)
-                    || (0x0fea..=0x0fff).contains(&id)
+                    || crate::pacenote::is_non_callout_metadata_id(id)
                 {
                     return None;
                 }
@@ -2671,7 +2682,7 @@ impl DlsFile {
                 field2: u32::from_le_bytes(original_bytes[o + 8..o + 12].try_into().unwrap()),
             };
             let id = entry.note_id();
-            if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+            if matches!(id, 13 | 21 | 23 | 24) || crate::pacenote::is_non_callout_metadata_id(id) {
                 preserved.push(entry);
             }
         }
@@ -2681,7 +2692,7 @@ impl DlsFile {
         for &note in callout_notes {
             if !note.distance_m.is_finite()
                 || matches!(note.note_id, 13 | 21 | 23 | 24)
-                || (0x0fea..=0x0fff).contains(&note.note_id)
+                || crate::pacenote::is_non_callout_metadata_id(note.note_id)
             {
                 continue;
             }
@@ -2964,7 +2975,7 @@ mod tests {
             assert!(
                 orig_notes
                     .iter()
-                    .all(|n| !(0x0fea..=0x0fff).contains(&n.note_id)
+                    .all(|n| !crate::pacenote::is_non_callout_metadata_id(n.note_id)
                         && n.flags == flags::sanitize_callout_flags(n.flags)),
                 "callout_notes leaked metadata or unsanitized flags in {}",
                 p.display()
@@ -3665,6 +3676,62 @@ mod tests {
             assert!((idle_pl.current_t - idle_pl.end_t).abs() < 1e-5);
             assert!(idle_pl.take_reset_driveline_triggers(), "flags & 0x8 must set reset flag");
             assert!(!idle_pl.take_reset_driveline_triggers());
+        }
+    }
+
+    #[test]
+    fn outer_r3_a1_o3_4_dls_near_clip_verbatim_above_001() {
+        // Exact `NGP.dll!0x100089cb..0x100089ee` & `RBR!0x0048a149` (`A1-O3-4`):
+        // substitute `0.5` iff `param5 <= 0.01` (or non-finite); preserve all `> 0.01` verbatim
+        // (including `0.011..0.027` shipped cams and `> 2.0`/`> 50.0` without artificial clamps).
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps.is_dir() {
+            return;
+        }
+        let t36_path = maps.join("track-36_M.dls");
+        if t36_path.is_file() {
+            let mut d36 = DlsFile::parse(&std::fs::read(&t36_path).unwrap()).unwrap();
+            let zones = d36.tv_camera_zones();
+            let cam_tiny = zones
+                .iter()
+                .find(|z| z.cam_id == 78119)
+                .expect("track-36_M.dls cam 78119");
+            assert!(
+                cam_tiny.near_clip > 0.01 && cam_tiny.near_clip < 0.02,
+                "A1-O3-4: cam 78119 param5=0.011 must not be clamped up to 0.05, got {}",
+                cam_tiny.near_clip
+            );
+            // Verify boundary values `0.01 -> 0.5`, `0.011 -> 0.011`, `60.0 -> 60.0` directly.
+            if let Some(d) = d36.camera_descriptors.iter_mut().find(|d| d.cam_id == 78119) {
+                d.param5 = 0.01;
+            }
+            let z = d36.tv_camera_zones().into_iter().find(|z| z.cam_id == 78119).unwrap();
+            assert!((z.near_clip - 0.5).abs() < 1e-6, "param5=0.01 must map to 0.5, got {}", z.near_clip);
+            if let Some(d) = d36.camera_descriptors.iter_mut().find(|d| d.cam_id == 78119) {
+                d.param5 = 60.0;
+            }
+            let z2 = d36.tv_camera_zones().into_iter().find(|z| z.cam_id == 78119).unwrap();
+            assert!((z2.near_clip - 60.0).abs() < 1e-5, "param5=60.0 must stay verbatim, got {}", z2.near_clip);
+        }
+        let d4_path = maps.join("track-4_M.dls");
+        if d4_path.is_file() {
+            let mut d4 = DlsFile::parse(&std::fs::read(&d4_path).unwrap()).unwrap();
+            let pl = DlsCameraTimelinePlayer::from_dls(&d4, "MainMenu", "main_menu").unwrap();
+            for d in &mut d4.camera_descriptors {
+                d.param5 = 0.015;
+            }
+            let p1 = pl.evaluate(&d4, None).unwrap();
+            assert!((p1.near_clip - 0.015).abs() < 1e-6, "timeline param5=0.015 got {}", p1.near_clip);
+            for d in &mut d4.camera_descriptors {
+                d.param5 = 0.01;
+            }
+            let p2 = pl.evaluate(&d4, None).unwrap();
+            assert!((p2.near_clip - 0.5).abs() < 1e-6, "timeline param5=0.01 got {}", p2.near_clip);
+            for d in &mut d4.camera_descriptors {
+                d.param5 = 3.5;
+            }
+            let p3 = pl.evaluate(&d4, None).unwrap();
+            assert!((p3.near_clip - 3.5).abs() < 1e-5, "timeline param5=3.5 got {}", p3.near_clip);
         }
     }
 }

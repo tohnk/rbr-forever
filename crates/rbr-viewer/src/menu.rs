@@ -115,8 +115,9 @@ pub const CONTROL_KEYBIND_ROW_START: usize = 22;
 /// Total interactive rows in `[5] CONTROLS` Page 0 (`GeneralAndKeys`).
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
-/// High-value Joy-to-Key wheel/button-box actions exposed on `[5] CONTROLS` Page 1 (`SimRigAndAxes`).
-pub const SIMRIG_JOY_ACTIONS: [JoyAction; 9] = [
+/// All 13 Joy-to-Key wheel/button-box actions exposed on `[5] CONTROLS` Page 1 (`SimRigAndAxes`),
+/// matching `RBRControls.dll!0x10150d20` (`A6-O2-4`).
+pub const SIMRIG_JOY_ACTIONS: [JoyAction; 13] = [
     JoyAction::ShiftUp,
     JoyAction::ShiftDown,
     JoyAction::Neutral,
@@ -126,6 +127,10 @@ pub const SIMRIG_JOY_ACTIONS: [JoyAction; 9] = [
     JoyAction::Headlights,
     JoyAction::CallForHelp,
     JoyAction::Pause,
+    JoyAction::PacenoteEarlier,
+    JoyAction::PacenoteLater,
+    JoyAction::IgnitionStarter,
+    JoyAction::RestartStage,
 ];
 
 /// Row offsets on `[5] CONTROLS` Page 1 (`SimRigAndAxes`).
@@ -140,7 +145,7 @@ pub const SIMRIG_ROW_GRIND_VOLUME: usize = 27;
 pub const SIMRIG_ROW_SEQ_DEBOUNCE: usize = 28;
 pub const SIMRIG_ROW_GATE_START: usize = 29;
 pub const SIMRIG_ROW_JOY_START: usize = SIMRIG_ROW_GATE_START + 7; // 36
-pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 45
+pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 49
 
 /// Row offsets on `[5] CONTROLS` Page 2 (`Telemetry` + `NGPCarMenu` Global Cockpit/QoL).
 pub const TELEM_ROW_UDP_ENABLED: usize = 0;
@@ -409,26 +414,32 @@ impl DisplayPluginsConfig {
                 self.triples_config.side_monitors_half_hz_btb_only = v;
             }
             if let Some(v) = sec.get_f32("left_angle")
+                && v.is_finite()
                 && let Some(l) = self.triples_config.left.as_mut()
             {
                 l.angle = f64::from(v.clamp(-45.0, 45.0));
             }
             if let Some(v) = sec.get_f32("right_angle")
+                && v.is_finite()
                 && let Some(r) = self.triples_config.right.as_mut()
             {
                 r.angle = f64::from(v.clamp(-45.0, 45.0));
             }
             if let Some(v) = sec.get_f32("left_fov")
+                && v.is_finite()
                 && let Some(l) = self.triples_config.left.as_mut()
             {
                 l.fov = f64::from(v.clamp(-0.5, 0.5));
             }
             if let Some(v) = sec.get_f32("right_fov")
+                && v.is_finite()
                 && let Some(r) = self.triples_config.right.as_mut()
             {
                 r.fov = f64::from(v.clamp(-0.5, 0.5));
             }
-            if let Some(v) = sec.get_f32("horizon_adj") {
+            if let Some(v) = sec.get_f32("horizon_adj")
+                && v.is_finite()
+            {
                 self.triples_horizon_adj = v.clamp(-0.5, 0.5);
             }
         }
@@ -453,7 +464,9 @@ impl DisplayPluginsConfig {
             if let Some(v) = sec.get_bool("use_mph") {
                 self.gauger_config.use_mile_per_hour = v;
             }
-            if let Some(v) = sec.get_f32("scale") {
+            if let Some(v) = sec.get_f32("scale")
+                && v.is_finite()
+            {
                 self.gauger_config.gauger_scale = v.clamp(0.1, 4.0);
             }
         }
@@ -463,10 +476,14 @@ impl DisplayPluginsConfig {
             {
                 self.vr_output_mode = parsed;
             }
-            if let Some(v) = sec.get_f32("ipd_mm") {
+            if let Some(v) = sec.get_f32("ipd_mm")
+                && v.is_finite()
+            {
                 self.vr_ipd_mm = v.clamp(0.0, 120.0);
             }
-            if let Some(v) = sec.get_f32("fov_deg") {
+            if let Some(v) = sec.get_f32("fov_deg")
+                && v.is_finite()
+            {
                 self.vr_fov_deg = v.clamp(45.0, 140.0);
             }
             if let Some(v) = sec.get("world_scale").and_then(|s| s.trim().parse::<i32>().ok()) {
@@ -1098,6 +1115,13 @@ pub struct LauncherMenu {
     /// `build_scene_and_rig` succeeds, so a failed launch never overwrites `active_campaign` or
     /// pins a subsequent profile's retry to the previous profile's campaign.
     pending_launch_campaign: Option<(usize, RallyCampaign)>,
+    /// True when the staged `RallyCampaign` launch begins a brand-new season (profile switch,
+    /// tier change, or wrap to rally 0 without carried points), suppressing `LOAD_02` country-switch
+    /// splash on Stage 1 (`A6-R2-1`).
+    pending_launch_fresh_season: bool,
+    /// Track ID of the most recently committed `RallyCampaign` stage for retail `C3DTrackLoaderDecorator`
+    /// (`RBR!0x005b35c0`) country-switch `LOAD_02.dds` detection (`A6-R1-1`, `A6-R2-1`).
+    last_campaign_splash_track_id: Option<u32>,
     /// Monotonic counter issuing one-shot run attempt tokens for launched Campaign / Hotseat slots.
     next_run_attempt_token: u64,
     /// Unconsumed token for the currently loaded Campaign stage slot or Hotseat driver turn.
@@ -1156,7 +1180,16 @@ impl LauncherMenu {
             saved_extras,
         ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter, Some(game_root));
         let profiles = DriverProfile::discover_profiles(game_root, &saves_dir);
-        let active_prof = profiles.first().cloned().unwrap_or_default();
+        let selected_profile = saved_extras
+            .active_profile_name
+            .as_deref()
+            .and_then(|saved| {
+                profiles
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(saved))
+            })
+            .unwrap_or(0);
+        let active_prof = profiles.get(selected_profile).cloned().unwrap_or_default();
         let binary_prof = active_prof
             .source_path
             .as_deref()
@@ -1382,7 +1415,9 @@ impl LauncherMenu {
             active_campaign: None,
             active_hotseat: None,
             hotseat_draft: rbr_gameplay::HotseatSetupDraft::new(
-                profiles.first().map_or("PLAYER 1", |p| p.name.as_str()),
+                profiles
+                    .get(selected_profile)
+                    .map_or("PLAYER 1", |p| p.name.as_str()),
             ),
             selected_service_item: 0,
             school,
@@ -1430,7 +1465,7 @@ impl LauncherMenu {
             selected_style,
             pacenote_lead_s,
             profiles,
-            selected_profile: 0,
+            selected_profile,
             selected_control_row: 0,
             selected_simrig_row: 0,
             selected_telemetry_row: 0,
@@ -1482,6 +1517,8 @@ impl LauncherMenu {
             active_run_mode: ActiveRunMode::SingleStage,
             pending_launch_mode: None,
             pending_launch_campaign: None,
+            pending_launch_fresh_season: false,
+            last_campaign_splash_track_id: None,
             next_run_attempt_token: 1,
             active_run_attempt_token: None,
             last_finish_note: None,
@@ -1652,6 +1689,8 @@ impl LauncherMenu {
             active_run_mode: ActiveRunMode::SingleStage,
             pending_launch_mode: None,
             pending_launch_campaign: None,
+            pending_launch_fresh_season: false,
+            last_campaign_splash_track_id: None,
             next_run_attempt_token: 1,
             active_run_attempt_token: None,
             last_finish_note: None,
@@ -1885,6 +1924,7 @@ impl LauncherMenu {
             &self.gear_settings,
             &self.rbr_ini_settings,
             &self.display_plugins,
+            self.active_profile().map(|p| p.name.as_str()),
         )
     }
 
@@ -2171,13 +2211,9 @@ impl LauncherMenu {
                                 .map_or((JoyTriggerType::Instant, action.default_context()), |j| {
                                     (j.trigger, j.context)
                                 });
-                            // Replace any prior binding for this action and clear same-button same-trigger conflict.
-                            self.sim_rig_config.joy_to_key.retain(|j| {
-                                j.action != action
-                                    && !(j.button.same_target(&new_btn)
-                                        && j.trigger == existing_trigger)
-                            });
-                            self.sim_rig_config.joy_to_key.push(JoyToKeyBinding {
+                            // Replace any prior binding for this action and clear only overlapping-context
+                            // same-button/same-trigger conflicts (`A6-10`, preserving custom trigger/context).
+                            self.sim_rig_config.set_joy_binding_full(JoyToKeyBinding {
                                 action,
                                 button: new_btn,
                                 trigger: existing_trigger,
@@ -3206,6 +3242,7 @@ impl LauncherMenu {
     pub fn prepare_launch_mode(&mut self, mode: ActiveRunMode) {
         if mode != ActiveRunMode::RallyCampaign {
             self.pending_launch_campaign = None;
+            self.pending_launch_fresh_season = false;
         }
         self.pending_launch_mode = Some(mode);
     }
@@ -3220,6 +3257,7 @@ impl LauncherMenu {
             .take()
             .unwrap_or(ActiveRunMode::SingleStage);
         self.active_run_mode = mode;
+        self.pending_launch_fresh_season = false;
         if self.active_run_mode == ActiveRunMode::RallyCampaign {
             if let Some((rally_idx, camp)) = self.pending_launch_campaign.take() {
                 self.selected_rally_idx = rally_idx;
@@ -3227,6 +3265,7 @@ impl LauncherMenu {
             }
         } else {
             self.pending_launch_campaign = None;
+            self.last_campaign_splash_track_id = None;
         }
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => {
@@ -3237,6 +3276,17 @@ impl LauncherMenu {
                 None
             }
         }
+    }
+
+    /// Records the committed stage spec after a successful async or sync `LaunchDrive` so retail
+    /// `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`, `A6-R2-1`) tracks cross-country transitions.
+    pub fn record_committed_launch_stage(&mut self, stage_spec: Option<&str>) {
+        self.last_campaign_splash_track_id =
+            if self.active_run_mode == ActiveRunMode::RallyCampaign {
+                stage_spec.and_then(rbr_formats::splash::track_id_from_stage_spec)
+            } else {
+                None
+            };
     }
 
     /// Clears transient finish banners/outcomes recorded for the previous attempt.
@@ -3283,13 +3333,42 @@ impl LauncherMenu {
     pub fn cancel_pending_launch(&mut self) {
         self.pending_launch_mode = None;
         self.pending_launch_campaign = None;
+        self.pending_launch_fresh_season = false;
+    }
+
+    /// Returns the staged launch mode if a `LaunchDrive` is in flight, else the active run mode.
+    #[must_use]
+    pub fn effective_launch_mode(&self) -> &ActiveRunMode {
+        self.pending_launch_mode
+            .as_ref()
+            .unwrap_or(&self.active_run_mode)
+    }
+
+    /// Resolves retail `C3DTrackLoaderDecorator` (`RBR!0x005b35c0`, `A6-R1-1`, `A6-R2-1`) Rally
+    /// Campaign splash parameters `(country_idx, switched_country)` using the staged launch mode
+    /// (NOT the stale pre-commit `active_run_mode`), `self.last_campaign_splash_track_id`, and
+    /// `track_id / 10` (`10..=69` -> Finland..USA).
+    #[must_use]
+    pub fn resolve_launch_rally_splash(&self, next_track_id: Option<u32>) -> Option<(usize, bool)> {
+        if *self.effective_launch_mode() != ActiveRunMode::RallyCampaign {
+            return None;
+        }
+        let cur_country =
+            next_track_id.and_then(rbr_formats::splash::retail_rally_country_from_track_id)?;
+        let prev_track_id = (!self.pending_launch_fresh_season)
+            .then_some(self.last_campaign_splash_track_id)
+            .flatten();
+        let switched_country = prev_track_id
+            .and_then(rbr_formats::splash::retail_rally_country_from_track_id)
+            .is_some_and(|prev_country| prev_country != cur_country);
+        Some((cur_country, switched_country))
     }
 
     /// Returns a human-readable headline badge for the loading progress overlay based on the
     /// staged launch mode (falling back to the active run mode).
     #[must_use]
     pub fn loading_mode_label(&self) -> &'static str {
-        match self.pending_launch_mode.as_ref().unwrap_or(&self.active_run_mode) {
+        match self.effective_launch_mode() {
             ActiveRunMode::SingleStage => "SINGLE STAGE",
             ActiveRunMode::RallyCampaign => "RALLY CHAMPIONSHIP",
             ActiveRunMode::RallySchool { .. } => "RALLY SCHOOL",
@@ -3307,6 +3386,7 @@ impl LauncherMenu {
     /// Invalidates any unconsumed Campaign / Hotseat run attempt token when exiting the mode.
     pub fn clear_active_run_attempt(&mut self) {
         self.active_run_attempt_token = None;
+        self.last_campaign_splash_track_id = None;
     }
 
     /// Returns whether a finish with `total_time_s`, `school_trigger_result`, and `attempt_token`
@@ -3687,12 +3767,19 @@ impl LauncherMenu {
                 // Retail `EndRace` (`RBR!0x004808d8..0x004808e6`): mode `7` (Rally School) saves
                 // school progress (`school.ini`) only — never Quick Race `records` or stage `.gho`.
                 counts_for_pb_and_stats = false;
-                if let Some((code, bronze, old_medal)) = self
+                if let Some((code, silver, old_medal)) = self
                     .school
                     .lessons
                     .get(lesson_idx)
-                    .map(|l| (l.code.clone(), l.bronze_time_s, l.medal))
+                    .map(|l| (l.code.clone(), l.silver_time_s, l.medal))
                 {
+                    let fail_banner = || {
+                        if silver > 0.0 {
+                            format!("SCHOOL {code}: TRY AGAIN (TARGET {})", format_stage_time(silver))
+                        } else {
+                            format!("SCHOOL {code}: TRY AGAIN")
+                        }
+                    };
                     match school_trigger_result {
                         Some(Err(reason)) => {
                             self.last_school_outcome =
@@ -3729,30 +3816,19 @@ impl LauncherMenu {
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
                             self.last_school_pass_outcome = Some(outcome);
                             banner_note = Some(match outcome.new_medal {
-                                SchoolMedal::None => format!(
-                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
-                                    format_stage_time(bronze)
-                                ),
+                                SchoolMedal::None => fail_banner(),
                                 m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
                             });
                         }
                         None => {
-                            let time_medal = self.school.lessons.get(lesson_idx).map_or(
-                                SchoolMedal::None,
-                                |l| {
-                                    if !total_time_s.is_finite() || total_time_s <= 0.0 {
-                                        SchoolMedal::None
-                                    } else if total_time_s <= l.gold_time_s {
-                                        SchoolMedal::Gold
-                                    } else if total_time_s <= l.silver_time_s {
-                                        SchoolMedal::Silver
-                                    } else if total_time_s <= l.bronze_time_s {
-                                        SchoolMedal::Bronze
-                                    } else {
-                                        SchoolMedal::None
-                                    }
-                                },
-                            );
+                            // `A4-O4-5-REV`: share pure `RallySchoolLesson::grade_for_time` (`RBR!0x00498387`)
+                            // so untimed `B1`/`B6`/`A5` award Gold and timed lessons fail above `silver_time_s`,
+                            // without mutating `lesson.medal` before `record_lesson_pass` inspects `old_medal`.
+                            let time_medal = self
+                                .school
+                                .lessons
+                                .get(lesson_idx)
+                                .map_or(SchoolMedal::None, |l| l.grade_for_time(total_time_s));
                             let outcome = self.school.record_lesson_pass(
                                 lesson_idx,
                                 total_time_s,
@@ -3776,10 +3852,7 @@ impl LauncherMenu {
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
                             self.last_school_pass_outcome = Some(outcome);
                             banner_note = Some(match outcome.new_medal {
-                                SchoolMedal::None => format!(
-                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
-                                    format_stage_time(bronze)
-                                ),
+                                SchoolMedal::None => fail_banner(),
                                 m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
                             });
                         }
@@ -4590,6 +4663,7 @@ impl LauncherMenu {
                     return MenuCommand::None;
                 };
                 let mut staged: Option<(usize, RallyCampaign)> = None;
+                let mut fresh_season_launch = false;
                 let continue_existing = self
                     .active_campaign
                     .as_ref()
@@ -4614,6 +4688,7 @@ impl LauncherMenu {
                     } else {
                         (self.selected_rally_idx, None)
                     };
+                    fresh_season_launch = carried_points.is_none();
                     if let Some(camp) = RallyCampaign::from_season_index(
                         &self.season,
                         target_idx,
@@ -4668,6 +4743,7 @@ impl LauncherMenu {
                     );
                     self.prepare_launch_mode(ActiveRunMode::RallyCampaign);
                     self.pending_launch_campaign = staged;
+                    self.pending_launch_fresh_season = fresh_season_launch;
                     self.open = false;
                     return MenuCommand::LaunchDrive {
                         stage_spec: st.stage_spec,
@@ -6015,12 +6091,18 @@ impl LauncherMenu {
                 };
                 match self.selected_control_row {
                     0 => {
+                        // Retail `RBR!0x0055f43a` (`A6-O4-3`): UI stepper steps by `0.2` over `[2.0, 10.0]`
+                        // matching Filter Page 5 (`CAM_FFB_ROW_RISERATE`).
                         self.input_filter.steer_digital.rise_rate =
-                            (self.input_filter.steer_digital.rise_rate + dir * 0.25).clamp(0.5, 10.0);
+                            ((self.input_filter.steer_digital.rise_rate * 5.0).round() + dir)
+                                .clamp(10.0, 50.0)
+                                / 5.0;
                     }
                     1 => {
                         self.input_filter.steer_digital.fall_rate =
-                            (self.input_filter.steer_digital.fall_rate + dir * 0.25).clamp(0.5, 12.0);
+                            ((self.input_filter.steer_digital.fall_rate * 5.0).round() + dir)
+                                .clamp(10.0, 50.0)
+                                / 5.0;
                     }
                     2 => {
                         self.input_filter.steer_digital.max_speed_fade =
@@ -6095,7 +6177,7 @@ impl LauncherMenu {
                         }
                     }
                     12 => {
-                        self.pacenote_lead_s = (self.pacenote_lead_s + dir * 0.5).clamp(0.5, 8.0);
+                        self.pacenote_lead_s = (self.pacenote_lead_s + dir * 0.5).clamp(0.05, 8.0);
                         self.save_active_profile();
                     }
                     13 => {
@@ -6125,6 +6207,7 @@ impl LauncherMenu {
                                         4
                                     };
                                 self.refresh_trophy_cabinet();
+                                let _ = self.persist_controls_ini();
                                 self.status_message = Some(format!(
                                     "ACTIVE PROFILE: {}{}",
                                     p.name.to_uppercase(),
@@ -6527,7 +6610,7 @@ impl LauncherMenu {
                 };
             }
             KeyCode::KeyR => {
-                self.telemetry_config = TelemetryConfig::default();
+                self.telemetry_config = seed_telemetry_from_ngp_ini(&self.game_root);
                 self.cockpit_config = CockpitConfig::default();
                 let _ = self.persist_controls_ini();
                 self.status_message =
@@ -6685,6 +6768,7 @@ impl LauncherMenu {
                 self.hud_config.pacenote_stack_count = 0;
                 self.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
                 let _ = self.persist_controls_ini();
+                self.save_active_profile();
                 self.status_message = Some("RESET AUDIO, PACENOTES & VIDEO OPTIONS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
@@ -6738,6 +6822,7 @@ impl LauncherMenu {
                     }
                     AUDIO_HUD_ROW_CALLOUTD => {
                         self.pacenote_lead_s = (self.pacenote_lead_s + dir as f32 * 0.5).clamp(0.05, 8.0);
+                        self.save_active_profile();
                     }
                     AUDIO_HUD_ROW_IG_CLOCK => {
                         self.hud_config.show_timer = !self.hud_config.show_timer;
@@ -8129,21 +8214,18 @@ impl LauncherMenu {
                 };
                 standings_title = self.tr_ui("RALLY_SCHOOL", "LESSON TARGETS & MEDALS");
                 if let Some(l) = self.school.lessons.get(lesson_idx) {
-                    standings_rows.push((
-                        self.tr_ui("GOLD", "GOLD MEDAL TARGET"),
-                        format_stage_time(l.gold_time_s),
-                        MenuTone::Heading,
-                    ));
-                    standings_rows.push((
-                        self.tr_ui("SILVER", "SILVER MEDAL TARGET"),
-                        format_stage_time(l.silver_time_s),
-                        MenuTone::Accent,
-                    ));
-                    standings_rows.push((
-                        self.tr_ui("BRONZE", "BRONZE MEDAL TARGET"),
-                        format_stage_time(l.bronze_time_s),
-                        MenuTone::Warning,
-                    ));
+                    if l.gold_time_s > 0.0 || l.silver_time_s > 0.0 {
+                        standings_rows.push((
+                            self.tr_ui("GOLD", "GOLD MEDAL TARGET"),
+                            format_stage_time(l.gold_time_s),
+                            MenuTone::Heading,
+                        ));
+                        standings_rows.push((
+                            self.tr_ui("SILVER", "SILVER MEDAL TARGET"),
+                            format_stage_time(l.silver_time_s),
+                            MenuTone::Accent,
+                        ));
+                    }
                     match &self.last_school_outcome {
                         Some(SchoolAttemptOutcome::Failed(_)) => {
                             standings_rows.push((
@@ -9308,12 +9390,15 @@ impl LauncherMenu {
                 tone: MenuTone::Accent,
             });
             right_lines.push(MenuDetailLine {
-                left: format!(
-                    "G {}  S {}  B {}",
-                    format_stage_time(l.gold_time_s),
-                    format_stage_time(l.silver_time_s),
-                    format_stage_time(l.bronze_time_s)
-                ),
+                left: if l.gold_time_s > 0.0 || l.silver_time_s > 0.0 {
+                    format!(
+                        "G {}  S {}",
+                        format_stage_time(l.gold_time_s),
+                        format_stage_time(l.silver_time_s),
+                    )
+                } else {
+                    "UNTIMED EXERCISE".to_string()
+                },
                 right: self.tr_medal(l.medal),
                 tone: MenuTone::Good,
             });
@@ -10815,7 +10900,7 @@ impl LauncherMenu {
                 value_text: format!("{:.2}/S", f.steer_digital.rise_rate),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some((f.steer_digital.rise_rate / 10.0).clamp(0.0, 1.0)),
+                bar_01: Some(((f.steer_digital.rise_rate - 2.0) / 8.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -10823,7 +10908,7 @@ impl LauncherMenu {
                 value_text: format!("{:.2}/S", f.steer_digital.fall_rate),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some((f.steer_digital.fall_rate / 12.0).clamp(0.0, 1.0)),
+                bar_01: Some(((f.steer_digital.fall_rate - 2.0) / 8.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -10943,7 +11028,7 @@ impl LauncherMenu {
                 value_text: format!("{:.1}S", self.pacenote_lead_s),
                 badge: None,
                 badge_tone: MenuTone::Warning,
-                bar_01: Some(((self.pacenote_lead_s - 0.5) / 7.5).clamp(0.0, 1.0)),
+                bar_01: Some(((self.pacenote_lead_s - 0.05) / 7.95).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -12679,6 +12764,28 @@ fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
     ffb
 }
 
+/// Seeds [`TelemetryConfig`] defaults from `RichardBurnsRally.ini` `[NGP]` keys (`udpTelemetry`,
+/// `udpTelemetryEndpoints`, `telemetryRecording`, `telemetryTics`, `A6-O1-2`), before any
+/// user-saved `controls.ini` `[Telemetry]` overrides are applied.
+pub(crate) fn seed_telemetry_from_ngp_ini(game_root: &Path) -> TelemetryConfig {
+    let mut cfg = TelemetryConfig::default();
+    let ngp = load_ngp_ini_settings(game_root);
+    cfg.udp_enabled = ngp.udp_telemetry;
+    cfg.record_tsv = ngp.telemetry_recording;
+    cfg.record_rate_hz = (300u32 / ngp.telemetry_tics.max(1)).clamp(1, 300) as u16;
+    if let Some(endpoints) = ngp.udp_telemetry_endpoints
+        && let Some((first_host, first_port)) = endpoints.first()
+    {
+        cfg.udp_host = first_host.clone();
+        cfg.udp_port = *first_port;
+        cfg.extra_udp_endpoints = endpoints[1..]
+            .iter()
+            .map(|(h, p)| format!("{h}:{p}"))
+            .collect();
+    }
+    cfg.sanitized()
+}
+
 #[derive(Debug, Clone)]
 struct SavedControlsExtras {
     audio_mixer: AudioMixerGains,
@@ -12695,6 +12802,7 @@ struct SavedControlsExtras {
     has_hud_section: bool,
     has_gauger_scale: bool,
     display_plugins: DisplayPluginsConfig,
+    active_profile_name: Option<String>,
 }
 
 impl Default for SavedControlsExtras {
@@ -12714,6 +12822,7 @@ impl Default for SavedControlsExtras {
             has_hud_section: false,
             has_gauger_scale: false,
             display_plugins: DisplayPluginsConfig::default(),
+            active_profile_name: None,
         }
     }
 }
@@ -12740,7 +12849,7 @@ fn load_saved_controls(
     let mut locale = LocaleCode::Eng;
     let mut hud = HudCustomization::default();
     let mut sim_rig = SimRigConfig::default();
-    let mut telemetry = TelemetryConfig::default();
+    let mut telemetry = game_root.map_or_else(TelemetryConfig::default, seed_telemetry_from_ngp_ini);
     let mut ai_theme = "stock".to_string();
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let mut cockpit = CockpitConfig::default();
@@ -12763,6 +12872,14 @@ fn load_saved_controls(
     {
         locale = parsed;
     }
+    if let Some(sec) = doc.section("PROFILE")
+        && let Some(raw_prof) = sec.get_unquoted("active_profile")
+    {
+        let trimmed = raw_prof.trim();
+        if !trimmed.is_empty() {
+            extras.active_profile_name = Some(trimmed.to_string());
+        }
+    }
     if let Some(sec) = doc.section("AI") {
         if let Some(raw_theme) = sec.get_unquoted("theme") {
             let trimmed = raw_theme.trim();
@@ -12782,15 +12899,17 @@ fn load_saved_controls(
         extras.has_hud_section = true;
     }
     if let Some(sec) = doc.section("Filter") {
+        // `A6-O4-3`: preserve retail `PC_InputFilter.ini` rates (`0.3` RiseRate / `0.5` FallRate)
+        // without fabricating a `0.5` lower floor; cap at retail `10.0` ceiling (`0x0055f43a`).
         if let Some(v) = sec.get_f32("kb_rise_rate")
             && v.is_finite()
         {
-            filter.steer_digital.rise_rate = v.clamp(0.5, 10.0);
+            filter.steer_digital.rise_rate = v.clamp(0.0, 10.0);
         }
         if let Some(v) = sec.get_f32("kb_fall_rate")
             && v.is_finite()
         {
-            filter.steer_digital.fall_rate = v.clamp(0.5, 12.0);
+            filter.steer_digital.fall_rate = v.clamp(0.0, 10.0);
         }
         if let Some(v) = sec.get_f32("kb_speed_fade")
             && v.is_finite()
@@ -12902,16 +13021,24 @@ fn load_saved_controls(
         extras.has_audio_section = true;
     }
     if let Some(sec) = doc.section("CAMERA") {
-        if let Some(v) = sec.get_f32("chase_radius_m") {
+        if let Some(v) = sec.get_f32("chase_radius_m")
+            && v.is_finite()
+        {
             extras.camera_settings.radius_m = v.clamp(3.0, 7.0);
         }
-        if let Some(v) = sec.get_f32("chase_angle_deg") {
+        if let Some(v) = sec.get_f32("chase_angle_deg")
+            && v.is_finite()
+        {
             extras.camera_settings.angle_deg = v.clamp(10.0, 16.0);
         }
-        if let Some(v) = sec.get_f32("chase_view_angle_deg") {
+        if let Some(v) = sec.get_f32("chase_view_angle_deg")
+            && v.is_finite()
+        {
             extras.camera_settings.view_angle_deg = v.clamp(9.0, 12.0);
         }
-        if let Some(v) = sec.get_f32("chase_fov_deg") {
+        if let Some(v) = sec.get_f32("chase_fov_deg")
+            && v.is_finite()
+        {
             extras.camera_settings.fov_deg = v.clamp(45.0, 105.0);
         }
         if let Some(v) = sec.get_bool("chase_rigid_follow") {
@@ -12952,7 +13079,7 @@ fn load_saved_controls(
     extras.has_gauger_scale = doc
         .section("GAUGER")
         .and_then(|s| s.get_f32("scale"))
-        .is_some();
+        .is_some_and(f32::is_finite);
     extras.display_plugins.apply_from_ini(&doc);
     (
         filter, ffb, locale, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,
@@ -12986,6 +13113,7 @@ fn save_controls(
     gear_settings: &RbrGearSettings,
     rbr_ini_settings: &RbrIniSettings,
     display_plugins: &DisplayPluginsConfig,
+    active_profile_name: Option<&str>,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -12997,9 +13125,14 @@ fn save_controls(
     } else {
         ai_theme_id.trim()
     };
+    let profile_section = active_profile_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |name| format!("[PROFILE]\nactive_profile = {name}\n\n"));
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n{}[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
         locale.ext(),
+        profile_section,
         safe_theme,
         ai_difficulty_level.min(33),
         hud.format_ini_section(),
@@ -16030,5 +16163,512 @@ mod stage_minimap_tests {
             assert!(menu.active_hotseat.is_none());
         }
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn outer_r1_a6_seed_telemetry_from_ngp_ini_parses_endpoints_and_tics() {
+        // A6-O1-2: `seed_telemetry_from_ngp_ini` must honor `[NGP]` `udpTelemetry`,
+        // `udpTelemetryEndpoints`, `telemetryRecording`, and `telemetryTics` (`300 / tics` Hz).
+        // Use `telemetryTics = 3` (`100 Hz`, distinct from default `50 Hz`) so the rate assertion
+        // genuinely discriminates `telemetryTics` parsing!
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a6_o1_2_ngp_telem_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("RichardBurnsRally.ini"),
+            "\
+[NGP]
+udpTelemetry = 1
+udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
+telemetryRecording = 1
+telemetryTics = 3
+",
+        )
+        .unwrap();
+
+        let seeded = super::seed_telemetry_from_ngp_ini(&tmp);
+        assert!(seeded.udp_enabled, "udpTelemetry=1 must enable UDP telemetry");
+        assert_eq!(seeded.udp_host, "192.168.1.50");
+        assert_eq!(seeded.udp_port, 7000);
+        assert_eq!(seeded.extra_udp_endpoints, vec!["127.0.0.1:6777".to_string()]);
+        assert!(seeded.record_tsv, "telemetryRecording=1 must enable TSV recording");
+        assert_eq!(seeded.record_rate_hz, 100, "telemetryTics=3 => 300/3 = 100 Hz");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parked_a6_10_hid_capture_preserves_disjoint_context_joy_bindings() {
+        use std::collections::HashMap;
+        use rbr_formats::sim_rig::{
+            ButtonBinding, HidButtonId, HidDeviceKey, JoyAction, JoyContext, JoyToKeyBinding,
+            JoyTriggerType,
+        };
+        use crate::input::{LiveHidDevice, SimRigLiveSnapshot};
+        use super::{HidCaptureSession, HidCaptureTarget};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a6_10_joy_capture_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        let dev_key = HidDeviceKey::new("Test Wheel", None, 0);
+        let btn = HidButtonId::RawCode(12);
+        let shared_btn = ButtonBinding {
+            device: Some(dev_key.clone()),
+            button: btn,
+        };
+
+        // Pre-seed two same-button/same-trigger bindings:
+        // - `Pause` with `JoyContext::Menu` (disjoint from `Driving`) -> MUST be preserved!
+        // - `Wipers` with `JoyContext::Driving` (overlapping with `Driving`) -> MUST be replaced!
+        menu.sim_rig_config.joy_to_key = vec![
+            JoyToKeyBinding {
+                action: JoyAction::Pause,
+                button: shared_btn.clone(),
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Menu,
+            },
+            JoyToKeyBinding {
+                action: JoyAction::Wipers,
+                button: shared_btn,
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving,
+            },
+        ];
+
+        // Arm capture for `Headlights` (default context = `Driving`, trigger = `Instant`).
+        menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::JoyToKey(
+            JoyAction::Headlights,
+        )));
+
+        // Frame 0: button released -> seeds baseline.
+        let mut released_btns = HashMap::new();
+        released_btns.insert(btn, (false, 0.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: HashMap::new(),
+                buttons: released_btns,
+                ff_supported: false,
+            }],
+            axes_raw_cal: [(None, 0.0); 5],
+            active_hshifter_gate: None,
+        });
+
+        // Frame 1: rising edge on `btn` commits `Headlights` via `set_joy_binding`.
+        let mut pressed_btns = HashMap::new();
+        pressed_btns.insert(btn, (true, 1.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key,
+                axes: HashMap::new(),
+                buttons: pressed_btns,
+                ff_supported: false,
+            }],
+            axes_raw_cal: [(None, 0.0); 5],
+            active_hshifter_gate: None,
+        });
+
+        assert!(menu.awaiting_hid_capture.is_none());
+        assert!(
+            menu.sim_rig_config
+                .joy_to_key
+                .iter()
+                .any(|j| j.action == JoyAction::Headlights),
+            "A6-10: captured Headlights binding must be added"
+        );
+        assert!(
+            menu.sim_rig_config
+                .joy_to_key
+                .iter()
+                .any(|j| j.action == JoyAction::Pause && j.context == JoyContext::Menu),
+            "A6-10: disjoint Menu-context binding on same button must be preserved"
+        );
+        assert!(
+            !menu
+                .sim_rig_config
+                .joy_to_key
+                .iter()
+                .any(|j| j.action == JoyAction::Wipers),
+            "A6-10: overlapping Driving-context conflict on same button must be cleared"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r4_a6_o4_3_4_11_12_controls_profile_calloutd_and_nan_guards() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_o4_a6_menu_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("profiles")).unwrap();
+
+        // Seed two `.pro` profiles so profile switching & `[PROFILE] active_profile` persistence are exercised.
+        let p_alpha = super::DriverProfile {
+            name: "Alpha".to_string(),
+            pacenote_lead_s: 2.0,
+            preferred_camera_mode: 4,
+            ..super::DriverProfile::default()
+        };
+        p_alpha.save_pro(&tmp.join("profiles/Alpha.pro")).unwrap();
+        let p_bravo = super::DriverProfile {
+            name: "Bravo".to_string(),
+            pacenote_lead_s: 3.5,
+            preferred_camera_mode: 5,
+            ..super::DriverProfile::default()
+        };
+        p_bravo.save_pro(&tmp.join("profiles/Bravo.pro")).unwrap();
+
+        // 1. `A6-O4-3` & `A6-O4-11`: `load_saved_controls` preserves retail `0.3` RiseRate / `0.5` FallRate
+        //    (no 0.5 floor, 10.0 ceiling) AND rejects NaN/Inf in `[CAMERA]`, `[TRIPLES]`, `[GAUGER]`, `[VR]`.
+        let ctrl_path = tmp.join("controls.ini");
+        std::fs::write(
+            &ctrl_path,
+            "[Filter]\nkb_rise_rate = 0.300\nkb_fall_rate = 12.500\n\n\
+             [CAMERA]\nchase_radius_m = NaN\nchase_angle_deg = inf\nchase_view_angle_deg = -inf\nchase_fov_deg = NaN\n\n\
+             [TRIPLES]\nleft_angle = NaN\nright_angle = inf\nleft_fov = NaN\nright_fov = -inf\nhorizon_adj = NaN\n\n\
+             [GAUGER]\nscale = NaN\n\n\
+             [VR]\nipd_mm = NaN\nfov_deg = inf\n",
+        )
+        .unwrap();
+        let (flt, _, _, _, _, _, _, _, _, extras) =
+            super::load_saved_controls(&ctrl_path, super::InputFilterConfig::default(), None);
+        assert!(
+            (flt.steer_digital.rise_rate - 0.3).abs() < 1e-5,
+            "A6-O4-3: kb_rise_rate=0.3 must survive without 0.5 clamp, got {}",
+            flt.steer_digital.rise_rate
+        );
+        assert!(
+            (flt.steer_digital.fall_rate - 10.0).abs() < 1e-5,
+            "A6-O4-3: kb_fall_rate must clamp to retail 10.0 ceiling, got {}",
+            flt.steer_digital.fall_rate
+        );
+        let def_cam = crate::menu::RbrCameraSettings::default();
+        let def_dp = crate::menu::DisplayPluginsConfig::default();
+        assert_eq!(extras.camera_settings.radius_m, def_cam.radius_m);
+        assert_eq!(extras.camera_settings.angle_deg, def_cam.angle_deg);
+        assert_eq!(extras.camera_settings.view_angle_deg, def_cam.view_angle_deg);
+        assert_eq!(extras.camera_settings.fov_deg, def_cam.fov_deg);
+        assert_eq!(
+            extras.display_plugins.triples_horizon_adj,
+            def_dp.triples_horizon_adj
+        );
+        // `A6-O4-11-TEST` / `A6-R4-BLK-3`: verify `[TRIPLES]` NaN/Inf guards preserve `0.0` defaults
+        // on `left`/`right` angle & fov (not clamped to `+/-45.0` or `+/-0.5` from `inf`/`-inf`).
+        let left_t = extras
+            .display_plugins
+            .triples_config
+            .left
+            .as_ref()
+            .expect("default triples left monitor");
+        let right_t = extras
+            .display_plugins
+            .triples_config
+            .right
+            .as_ref()
+            .expect("default triples right monitor");
+        assert_eq!(left_t.angle, 0.0);
+        assert_eq!(left_t.fov, 0.0);
+        assert_eq!(right_t.angle, 0.0);
+        assert_eq!(right_t.fov, 0.0);
+        assert_eq!(
+            extras.display_plugins.gauger_config.gauger_scale,
+            def_dp.gauger_config.gauger_scale
+        );
+        assert!(!extras.has_gauger_scale, "A6-O4-11: NaN gauger scale must not set has_gauger_scale");
+        assert_eq!(extras.display_plugins.vr_ipd_mm, def_dp.vr_ipd_mm);
+        assert_eq!(extras.display_plugins.vr_fov_deg, def_dp.vr_fov_deg);
+
+        // 2. `A6-O4-3` / `A6-O4-SIBLING-TESTS` Page 1 steppers & `bar_01`: BOTH rise_rate (Row 0)
+        //    and fall_rate (Row 1) step by 0.2 over [2.0, 10.0] matching Page 5 (`0x0055f43a`).
+        let mut menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        menu.active_tab = MenuTab::Controls;
+        menu.controls_sub_page = super::ControlsSubPage::GeneralAndKeys;
+        menu.input_filter.steer_digital.rise_rate = 2.0;
+        menu.input_filter.steer_digital.fall_rate = 2.0;
+        menu.selected_control_row = 0;
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(
+            (menu.input_filter.steer_digital.rise_rate - 2.2).abs() < 1e-5,
+            "A6-O4-3: Page 1 rise_rate must step by 0.2 (2.0 -> 2.2), got {}",
+            menu.input_filter.steer_digital.rise_rate
+        );
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        assert!(
+            (menu.input_filter.steer_digital.rise_rate - 2.0).abs() < 1e-5,
+            "A6-O4-3: Page 1 rise_rate floor must be 2.0, got {}",
+            menu.input_filter.steer_digital.rise_rate
+        );
+        menu.selected_control_row = 1;
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(
+            (menu.input_filter.steer_digital.fall_rate - 2.2).abs() < 1e-5,
+            "A6-O4-SIBLING-TESTS: Page 1 fall_rate must step by 0.2 (2.0 -> 2.2), got {}",
+            menu.input_filter.steer_digital.fall_rate
+        );
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        assert!(
+            (menu.input_filter.steer_digital.fall_rate - 2.0).abs() < 1e-5,
+            "A6-O4-SIBLING-TESTS: Page 1 fall_rate floor must be 2.0, got {}",
+            menu.input_filter.steer_digital.fall_rate
+        );
+        // Verify exact `bar_01` scaling on Rows 0 (`(rise - 2)/8`), 1 (`(fall - 2)/8`), and 12 (`(lead - 0.05)/7.95`).
+        menu.input_filter.steer_digital.rise_rate = 6.0;
+        menu.input_filter.steer_digital.fall_rate = 4.0;
+        menu.pacenote_lead_s = 0.05;
+        let panel = menu.build_controls_general_panel();
+        assert!((panel.left_rows[0].bar_01.unwrap() - 0.5).abs() < 1e-5);
+        assert!((panel.left_rows[1].bar_01.unwrap() - 0.25).abs() < 1e-5);
+        assert!(
+            panel.left_rows[12].bar_01.unwrap().abs() < 1e-5,
+            "A6-O4-SIBLING-TESTS: Row 12 bar_01 at 0.05s must be 0.0, got {:?}",
+            panel.left_rows[12].bar_01
+        );
+        // `A6-R4-BLK-2`: interior point `0.5s` discriminates `(lead - 0.05)/7.95` (~0.05660) vs old `(lead - 0.5)/7.5` (0.0).
+        menu.pacenote_lead_s = 0.5;
+        let panel_mid = menu.build_controls_general_panel();
+        let expected_bar_mid = (0.5_f32 - 0.05) / 7.95;
+        assert!(
+            (panel_mid.left_rows[12].bar_01.unwrap() - expected_bar_mid).abs() < 1e-4,
+            "A6-R4-BLK-2: Row 12 bar_01 at 0.5s must be {expected_bar_mid} (not old 0.0), got {:?}",
+            panel_mid.left_rows[12].bar_01
+        );
+
+        // 3. `A6-O4-4` / `A6-O4-SIBLING-TESTS`: Row 12, Controls `KeyR`, & Audio/HUD `CALLOUTD`
+        //    clamp down to `0.05` and persist to active profile!
+        menu.pacenote_lead_s = 0.2;
+        menu.selected_control_row = 12;
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        assert!(
+            (menu.pacenote_lead_s - 0.05).abs() < 1e-5,
+            "A6-O4-4: Controls Row 12 must clamp pacenote_lead_s down to 0.05, got {}",
+            menu.pacenote_lead_s
+        );
+        // Controls GeneralAndKeys `KeyR` must persist DEFAULT_CALLOUT_LEAD_S to active profile (`menu.rs:6319`)!
+        let active_name = menu.active_profile().unwrap().name.clone();
+        menu.save_active_profile();
+        let _ = menu.handle_key(KeyCode::KeyR, false);
+        let reloaded_ctrl_reset = super::DriverProfile::discover_profiles(&tmp, &tmp);
+        let ctrl_reset_lead = reloaded_ctrl_reset
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&active_name))
+            .unwrap()
+            .pacenote_lead_s;
+        assert!(
+            (ctrl_reset_lead - rbr_gameplay::DEFAULT_CALLOUT_LEAD_S).abs() < 1e-4,
+            "A6-O4-SIBLING-TESTS: Controls Page 1 KeyR must persist DEFAULT_CALLOUT_LEAD_S to active profile (got {ctrl_reset_lead})"
+        );
+        menu.pacenote_lead_s = 0.05;
+        menu.controls_sub_page = super::ControlsSubPage::AudioAndHud;
+        menu.selected_audio_hud_row = super::AUDIO_HUD_ROW_CALLOUTD;
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!((menu.pacenote_lead_s - 0.55).abs() < 1e-5);
+        // Reload profiles from disk and verify Audio/HUD CALLOUTD persisted `0.55`!
+        let reloaded_profs = super::DriverProfile::discover_profiles(&tmp, &tmp);
+        let saved_lead = reloaded_profs
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&active_name))
+            .unwrap()
+            .pacenote_lead_s;
+        assert!(
+            (saved_lead - 0.55).abs() < 1e-4,
+            "A6-O4-4: Audio/HUD CALLOUTD must persist pacenote_lead_s to active profile (got {saved_lead})"
+        );
+        // Reset Defaults on Audio/HUD must also persist DEFAULT_CALLOUT_LEAD_S to active profile!
+        let _ = menu.handle_key(KeyCode::KeyR, false);
+        let reloaded_after_reset = super::DriverProfile::discover_profiles(&tmp, &tmp);
+        let reset_lead = reloaded_after_reset
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&active_name))
+            .unwrap()
+            .pacenote_lead_s;
+        assert!(
+            (reset_lead - rbr_gameplay::DEFAULT_CALLOUT_LEAD_S).abs() < 1e-4,
+            "A6-O4-4: Audio/HUD Reset Defaults must persist DEFAULT_CALLOUT_LEAD_S to active profile"
+        );
+
+        // 4. `A6-O4-12`: Switching profile on Row 13 persists `[PROFILE] active_profile` to
+        //    `controls.ini` and restores that profile on restart!
+        menu.controls_sub_page = super::ControlsSubPage::GeneralAndKeys;
+        menu.selected_control_row = 13;
+        let before_name = menu.active_profile().unwrap().name.clone();
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        let after_name = menu.active_profile().unwrap().name.clone();
+        assert_ne!(before_name, after_name, "precondition: switched to second profile");
+        let fresh_menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        assert_eq!(
+            fresh_menu.active_profile().unwrap().name,
+            after_name,
+            "A6-O4-12: active career profile must survive restart via controls.ini [PROFILE]"
+        );
+
+        // 5. `A4-O4-5-REV`: `submit_finish_for_context_with_meta(..., None, ...)` in `RallySchool`
+        //    mode must award Gold on untimed `B1` (`0.0` thresholds) and Fail (`None`) on timed `B2`
+        //    when `total_time_s` falls in `(silver_time_s, bronze_time_s]` (never awarding Bronze).
+        let mut school_menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 }; // B1 (untimed)
+        let _ = school_menu.submit_finish_for_context_with_meta(
+            "Maps/track-41_O",
+            35.0,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let b1_out = school_menu
+            .last_school_pass_outcome
+            .as_ref()
+            .expect("B1 pass outcome");
+        assert_eq!(
+            b1_out.new_medal,
+            rbr_gameplay::SchoolMedal::Gold,
+            "A4-O4-5-REV: untimed B1 with school_trigger_result=None must award Gold"
+        );
+        assert_eq!(
+            b1_out.unlocked_lesson_idx,
+            Some(1),
+            "A4-O4-5-REV: passing untimed B1 for the first time must unlock lesson 1 (B2)"
+        );
+        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 1 }; // B2 (timed: gold 70, silver 90, bronze 105)
+        let b2_silver = school_menu.school.lessons[1].silver_time_s;
+        let b2_bronze = school_menu.school.lessons[1].bronze_time_s;
+        let b2_mid = 0.5 * (b2_silver + b2_bronze);
+        assert!(b2_mid > b2_silver && b2_mid < b2_bronze);
+        let _ = school_menu.submit_finish_for_context_with_meta(
+            "Maps/track-41_O",
+            b2_mid,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            school_menu
+                .last_school_pass_outcome
+                .as_ref()
+                .expect("B2 outcome")
+                .new_medal,
+            rbr_gameplay::SchoolMedal::None,
+            "A4-O4-5-REV: timed B2 in (t1, t2] with school_trigger_result=None must Fail (None), not award Bronze"
+        );
+        let b2_note = school_menu
+            .last_finish_note
+            .as_deref()
+            .expect("B2 fail banner");
+        assert!(
+            b2_note.contains(&super::format_stage_time(b2_silver))
+                && !b2_note.contains(&super::format_stage_time(b2_bronze)),
+            "Rally School failure banner must cite passing silver_time_s target (not bronze_time_s): {b2_note}"
+        );
+        school_menu.active_tab = MenuTab::School;
+        school_menu.selected_lesson = 0; // B1 untimed
+        let b1_panel = school_menu.build_school_panel();
+        assert!(
+            b1_panel
+                .right_lines
+                .iter()
+                .any(|l| l.left.contains("UNTIMED EXERCISE")),
+            "Untimed B1 school detail card must display UNTIMED EXERCISE: {:?}",
+            b1_panel.right_lines
+        );
+        school_menu.selected_lesson = 1; // B2 timed
+        let b2_panel = school_menu.build_school_panel();
+        let b2_targets_line = b2_panel
+            .right_lines
+            .iter()
+            .find(|l| l.left.starts_with("G "))
+            .expect("B2 timed target detail line");
+        assert!(
+            b2_targets_line.left.contains(&super::format_stage_time(b2_silver))
+                && !b2_targets_line.left.contains("B "),
+            "Timed B2 school detail card must show G/S targets without misleading B time: {:?}",
+            b2_targets_line.left
+        );
+        let b2_res = rbr_gameplay::StageResult {
+            raw_time_s: b2_mid,
+            penalties_s: 0.0,
+            total_time_s: b2_mid,
+            split1_s: None,
+            split2_s: None,
+            false_start: false,
+            resets_count: 0,
+            impact_count: 0,
+            tyres_changed: 0,
+            max_speed_kmh: 95.0,
+            retired_reason: None,
+        };
+        let b2_results =
+            school_menu.build_post_stage_results(&b2_res, "Maps/track-41_O", "School B2", None);
+        assert!(
+            b2_results
+                .standings_rows
+                .iter()
+                .all(|(k, _, _)| !k.to_ascii_uppercase().contains("BRONZE")),
+            "Rally School results must omit misleading BRONZE MEDAL TARGET time row: {:?}",
+            b2_results.standings_rows
+        );
+        // `A6-R4b-1` & `A6-R4b-2`: untimed lesson (`B1`, `gold = 0, silver = 0`) failed with
+        // `SchoolMedal::None` omits `(TARGET ...)` from `fail_banner` AND omits GOLD/SILVER time
+        // target rows from `build_post_stage_results`.
+        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
+        let _ = school_menu.submit_finish_for_context_with_meta(
+            "Maps/track-41_O",
+            35.0,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            Some(Ok(rbr_gameplay::SchoolMedal::None)),
+            None,
+            None,
+        );
+        assert_eq!(
+            school_menu.last_finish_note.as_deref(),
+            Some("SCHOOL B1: TRY AGAIN"),
+            "A6-R4b-1: untimed B1 fail_banner must omit (TARGET 00:00.00)"
+        );
+        let b1_results =
+            school_menu.build_post_stage_results(&b2_res, "Maps/track-41_O", "School B1", None);
+        assert!(
+            b1_results.standings_rows.iter().all(|(k, _, _)| {
+                let u = k.to_ascii_uppercase();
+                !u.contains("GOLD") && !u.contains("SILVER") && !u.contains("BRONZE")
+            }),
+            "A6-R4b-2: untimed B1 post-stage results must omit GOLD/SILVER/BRONZE target time rows: {:?}",
+            b1_results.standings_rows
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

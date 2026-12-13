@@ -1582,7 +1582,7 @@ fn r3_wheel_damage_mass_scaling_unclamped_at_500kg_and_scales_axle_thresholds() 
         sim.state.cog_pos_phys.z -= 0.098;
         sim.state.linear_vel_phys = Vec3::new(20.0, 0.0, 0.0);
         sim.step_fixed_once(&flat, CarInputs::default());
-        (sim.state.damage.wheel_axial_damage[0], sim.state.wheels[0].normal_load)
+        (sim.state.damage.steering_rod_damage[0], sim.state.wheels[0].normal_load)
     };
     let (dmg_1280, fz_1280) = run_single_lateral_tick(1_280.0);
     let (dmg_1400, fz_1400) = run_single_lateral_tick(1_400.0);

@@ -569,7 +569,6 @@ pub fn execute_damage_callback(
                 let next = (damage.turbo_hosing_damage + (imp - threshold) * slope).min(1.0);
                 if next > damage.turbo_hosing_damage {
                     damage.turbo_hosing_damage = next;
-                    damage.turbo_damage = damage.turbo_damage.max(next);
                     damage.push_damage_ring_event(0x03, part_idx);
                 }
             }
@@ -628,10 +627,12 @@ pub fn execute_damage_callback(
         DamageCallbackKind::NoOp9 | DamageCallbackKind::NoOp12 => 0,
         DamageCallbackKind::WheelTopMount => {
             let p = usize::from(part_idx);
+            // Exact `RBR!0x004eca00..0x004eca45` (`Case 10`, `A2-O2-1`): lateral collision top-mount
+            // damage writes `0x3c08` (`top_mount_damage_side[p]`), not vertical `0x3c04` (`top_mount_damage[p]`).
             if p < 4 && imp > threshold {
-                let next = (damage.top_mount_damage[p] + (imp - threshold) * slope).min(1.0);
-                if next > damage.top_mount_damage[p] {
-                    damage.top_mount_damage[p] = next;
+                let next = (damage.top_mount_damage_side[p] + (imp - threshold) * slope).min(1.0);
+                if next > damage.top_mount_damage_side[p] {
+                    damage.top_mount_damage_side[p] = next;
                     damage.push_damage_ring_event(0x0a, part_idx);
                 }
             }
@@ -640,7 +641,6 @@ pub fn execute_damage_callback(
         DamageCallbackKind::Starter => {
             if diff_u8 >= 2 && imp > threshold && damage.starter_intact {
                 damage.starter_intact = false;
-                damage.starter_health = 0.0;
                 damage.push_damage_ring_event(0x0b, part_idx);
             }
             0
@@ -846,7 +846,6 @@ pub fn catastrophic_engine_kill(
     damage.engine_alive = false;
     damage.engine_health = 0.0;
     damage.starter_intact = false;
-    damage.starter_health = 0.0;
     damage.electrical_intact = false;
     let roll = damage_lcg_unit(&mut damage.damage_rng_seed);
     if roll < 0.05 {
@@ -1153,7 +1152,7 @@ mod tests {
             damage_difficulty: 3, // Realistic
             radiator_damage: 0.9, // Already at Realistic cap 0.9
             turbo_hosing_damage: 1.0,
-            top_mount_damage: [1.0, 0.0, 0.0, 0.0],
+            top_mount_damage_side: [1.0, 0.0, 0.0, 0.0],
             oil_pump_health: 0.0,
             oil_cooler_damage: 1.0,
             ..Default::default()
@@ -1171,6 +1170,29 @@ mod tests {
         assert_eq!(
             dmg.damage_event_cursor, 0,
             "L1: saturated Radiator/TurboHosing/WheelTopMount/OilPump/OilCooler must not append duplicate ring events"
+        );
+
+        // A2-O2-1: `Case 10` (`WheelTopMount`) writes `0x3c08` (`top_mount_damage_side[p]`),
+        // leaving vertical `0x3c04` (`top_mount_damage[p]`) untouched.
+        let mut dmg_tm = VehicleDamageState {
+            damage_difficulty: 3,
+            ..Default::default()
+        };
+        let _ = execute_damage_callback(
+            &mut dmg_tm,
+            DamageCallbackKind::WheelTopMount,
+            600.0,
+            100.0,
+            0.001,
+            1,
+            &mut detached,
+        );
+        assert!(
+            (dmg_tm.top_mount_damage_side[1] - 0.5).abs() < 1e-6
+                && dmg_tm.top_mount_damage[1] == 0.0,
+            "A2-O2-1: WheelTopMount must write top_mount_damage_side[1]=0.5, keeping top_mount_damage[1]=0.0 (got side={}, up={})",
+            dmg_tm.top_mount_damage_side[1],
+            dmg_tm.top_mount_damage[1]
         );
     }
 }

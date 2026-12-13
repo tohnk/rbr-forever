@@ -1070,8 +1070,11 @@ impl BinaryRbrProfile {
             write_slice(&mut plain, &mut cur, b"FORP");
         }
 
-        // `TLIF` + 800 B input filter curves + `ELIF` (`0x0048c0a0`).
-        let filt = self.input_filters_raw.unwrap_or([0u8; 800]);
+        // `TLIF` + 800 B input filter curves + `ELIF` (`RBR!0x0048bb70`, `0x0048c0a0`, `A1-O3-5`):
+        // default 20 × 40 B channel slots initialize `curve_c1` (`+0x0c`) to `1.0f32` (`0x3f800000`).
+        let filt = self
+            .input_filters_raw
+            .unwrap_or_else(default_tlif_input_filters_raw);
         write_slice(&mut plain, &mut cur, b"TLIF");
         write_slice(&mut plain, &mut cur, &filt);
         write_slice(&mut plain, &mut cur, b"ELIF");
@@ -1105,6 +1108,20 @@ impl BinaryRbrProfile {
             .get(self.current_index as usize)
             .or_else(|| self.entries.first())
     }
+}
+
+/// Builds the retail default 800-byte `TLIF..ELIF` input filter block (`RBR!0x0048bb70`,
+/// `0x0048c0a0`, `A1-O3-5`): 20 × 40-byte channel slots where `curve_c1` at `+0x0c` is initialized
+/// to `1.0f32` (`0x3f800000`) and all other fields are zero.
+#[must_use]
+pub fn default_tlif_input_filters_raw() -> [u8; 800] {
+    let mut raw = [0u8; 800];
+    let one = 1.0f32.to_le_bytes();
+    for slot in 0..20 {
+        let off = slot * 40 + 12;
+        raw[off..off + 4].copy_from_slice(&one);
+    }
+    raw
 }
 
 /// Retail fixed byte size of `SavedGames/pfresult.rst` (`0x4000` = `16,384` B, `RBR!0x0049dff0`).
@@ -1521,7 +1538,11 @@ impl DriverProfile {
             u8::from(self.mulligatawny_unlocked),
             self.voice_pack,
             self.pacenote_style,
-            self.pacenote_lead_s.clamp(0.5, 8.0),
+            if self.pacenote_lead_s.is_finite() {
+                self.pacenote_lead_s.clamp(0.05, 8.0)
+            } else {
+                2.5
+            },
             self.season_points,
             self.stages_completed,
             self.total_distance_km.max(0.0),
@@ -1581,8 +1602,8 @@ impl DriverProfile {
         {
             prof.pacenote_style = v.trim().to_string();
         }
-        if let Some(v) = sec.get_f32("PacenoteLeadSec") {
-            prof.pacenote_lead_s = v.clamp(0.5, 8.0);
+        if let Some(v) = sec.get_f32("PacenoteLeadSec").filter(|v| v.is_finite()) {
+            prof.pacenote_lead_s = v.clamp(0.05, 8.0);
         }
         if let Some(v) = sec.get_u32("SeasonPoints") {
             prof.season_points = v;
@@ -2291,5 +2312,48 @@ mod tests {
         let new_crc = rbr_save_checksum(&bad_tail[4..]);
         bad_tail[0..4].copy_from_slice(&new_crc.to_le_bytes());
         assert!(BinaryMenuResultFile::parse(&bad_tail).is_err());
+    }
+
+    #[test]
+    fn outer_r3_a1_o3_5_encode_default_tlif_initializes_curve_c1_to_one() {
+        // Retail `RBR!0x0048bb70` + `0x0048c0a0`: all 20 × 40 B `TLIF` channel slots must default
+        // `curve_c1` (`+0x0c`) to `1.0f32` (`0x3f800000`), not zeroed bytes.
+        let prof = BinaryRbrProfile {
+            version: 5,
+            game_mode: 0,
+            current_index: 0,
+            entries: vec![BinaryRbrProfileEntry {
+                name: "TEST".to_string(),
+                school_medals: [0; RALLY_SCHOOL_LESSON_COUNT],
+                unlocked_mask: [0; PROFILE_UNLOCK_SLOT_COUNT],
+                record_count: 0,
+                raw_w468: 0,
+                raw_counters: [0; 15],
+                raw_records: Vec::new(),
+            }],
+            has_season: false,
+            pacenotes: None,
+            display: None,
+            camera: None,
+            sound: None,
+            gears: None,
+            ffb: None,
+            player_camera_modes: [4; 4],
+            header_raw: Vec::new(),
+            input_filters_raw: None,
+            season_tail_raw: Vec::new(),
+        };
+        let encoded = prof.encode();
+        let decoded = BinaryRbrProfile::parse(&encoded).expect("parse encoded default profile");
+        let tlif = decoded.input_filters_raw.expect("TLIF block present");
+        for slot in 0..20 {
+            let off = slot * 40 + 12;
+            let c1 = f32::from_le_bytes(tlif[off..off + 4].try_into().unwrap());
+            assert_eq!(
+                c1.to_bits(),
+                0x3f80_0000,
+                "A1-O3-5: TLIF slot {slot} curve_c1 (+0x0c) must default to 1.0f32, got {c1}"
+            );
+        }
     }
 }

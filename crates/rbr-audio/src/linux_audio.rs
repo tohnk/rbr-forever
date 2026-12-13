@@ -116,26 +116,32 @@ mod platform {
     };
 
     const PULSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+    const PULSE_DROP_TIMEOUT: Duration = Duration::from_millis(500);
 
     /// Active Linux audio output stream (pure-Rust PipeWire-Pulse/PulseAudio socket or runtime
     /// `dlopen("libasound.so.2")` ALSA PCM fallback).
     pub(crate) enum LinuxAudioStream {
-        Pulse(PulseAudioStream),
+        Pulse(#[allow(dead_code)] PulseAudioStream),
         AlsaDlopen { _stream: AlsaDlopenStream },
     }
 
     pub(crate) struct PulseAudioStream {
         // Drop order matters: delete `stream` before dropping `client`'s reactor.
         stream: Option<PlaybackStream>,
+        mixer_slot: super::PulseMixerSlot<MixerState>,
         sync_delete_on_drop: AtomicBool,
         _client: Client,
     }
 
     impl Drop for PulseAudioStream {
         fn drop(&mut self) {
+            self.mixer_slot.cancel();
             if let Some(stream) = self.stream.take() {
                 if self.sync_delete_on_drop.load(Ordering::Acquire) {
-                    let _ = pollster::block_on(stream.delete());
+                    // Never block indefinitely on an unresponsive PulseAudio/PipeWire socket (`A3-O1-2`).
+                    let _ = super::run_bounded_drop("rbr-pulse-drop", PULSE_DROP_TIMEOUT, move || {
+                        let _ = pollster::block_on(stream.delete());
+                    });
                 } else {
                     drop(stream);
                 }
@@ -195,13 +201,34 @@ mod platform {
     }
 
     fn open_pulse_socket_stream(
-        mixer: MixerState,
+        mut mixer: MixerState,
         shared_params: Arc<AtomicVehicleParams>,
         mailbox: Arc<AudioMailbox>,
     ) -> std::result::Result<(LinuxAudioStream, u32), (AudioError, Box<MixerState>)> {
         let (client, sample_rate) = match connect_pulse_with_timeout() {
             Ok(pair) => pair,
             Err(msg) => return Err((AudioError::Device(msg), Box::new(mixer))),
+        };
+
+        // Prepare DSP chains at the negotiated rate BEFORE exposing `mixer` to the audio callback,
+        // and store it inside `Arc<Mutex<Option<MixerState>>>` + `canceled` flag so even if the
+        // detached PulseAudio connect/uncork thread times out while still holding an `Arc` clone,
+        // the caller ALWAYS recovers the exact prepared `MixerState` losslessly for ALSA fallback
+        // (`A3-O1-2`).
+        mixer.prepare(sample_rate as f32);
+        let mixer_slot = super::PulseMixerSlot::new(mixer);
+        let recover_slot = |slot: &super::PulseMixerSlot<MixerState>,
+                            msg: String|
+         -> (AudioError, Box<MixerState>) {
+            let recovered = slot.cancel_and_recover().unwrap_or_else(|| {
+                MixerState::new(
+                    sample_rate as f32,
+                    crate::EngineSynth::load_for_car(std::path::Path::new(""), ""),
+                    [None, None, None],
+                    [None, None, None],
+                )
+            });
+            (AudioError::Device(msg), Box::new(recovered))
         };
 
         let (target_length, minimum_request_length) = pulse_buffer_bytes(sample_rate, 2, 4);
@@ -234,55 +261,81 @@ mod platform {
             ..Default::default()
         };
 
-        open_stream_with(
-            mixer,
-            sample_rate,
-            |cb_mixer| {
-                let callback = move |buf: &mut [u8]| {
-                    if let Ok(mut m) = cb_mixer.try_lock() {
-                        sync_mixer_inputs(&mut m, &shared_params, &mailbox);
-                        mix_into_f32_le_bytes_zero_alloc(&mut m, buf, 2);
-                    } else {
-                        buf.fill(0);
-                    }
-                    buf.len()
-                };
-                let (tx, rx) = mpsc::channel();
-                let client_for_create = client.clone();
-                let _ = thread::Builder::new()
-                    .name("rbr-pulse-open".to_string())
-                    .spawn(move || {
-                        let r = pollster::block_on(client_for_create.create_playback_stream(
-                            params,
-                            callback.as_playback_source(),
-                        ))
-                        .map_err(|e| format!("pulseaudio create_playback_stream failed: {e}"));
-                        let _ = tx.send(r);
-                    });
-                let stream = match rx.recv_timeout(PULSE_CONNECT_TIMEOUT) {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Err("pulseaudio create_playback_stream timed out".to_string()),
-                };
-                Ok(LinuxAudioStream::Pulse(PulseAudioStream {
-                    stream: Some(stream),
-                    sync_delete_on_drop: AtomicBool::new(true),
-                    _client: client,
-                }))
-            },
-            |stream| match stream {
-                LinuxAudioStream::Pulse(ps) => {
-                    let Some(inner) = ps.stream.as_ref() else {
-                        return Err("pulseaudio stream missing".to_string());
-                    };
-                    pollster::block_on(inner.uncork())
-                        .map_err(|e| format!("pulseaudio uncork failed: {e}"))?;
-                    ps.sync_delete_on_drop.store(false, Ordering::Release);
-                    Ok(())
+        let cb_slot = mixer_slot.clone_handle();
+        let callback = move |buf: &mut [u8]| {
+            let mixed = cb_slot.try_with_active(|m| {
+                sync_mixer_inputs(m, &shared_params, &mailbox);
+                mix_into_f32_le_bytes_zero_alloc(m, buf, 2);
+            });
+            if !mixed {
+                buf.fill(0);
+            }
+            buf.len()
+        };
+        let (tx, rx) = mpsc::channel();
+        let client_for_create = client.clone();
+        let create_slot = mixer_slot.clone_handle();
+        let _ = thread::Builder::new()
+            .name("rbr-pulse-open".to_string())
+            .spawn(move || {
+                let r = pollster::block_on(client_for_create.create_playback_stream(
+                    params,
+                    callback.as_playback_source(),
+                ))
+                .map_err(|e| format!("pulseaudio create_playback_stream failed: {e}"));
+                if create_slot.is_canceled() {
+                    drop(r);
+                    return;
                 }
-                LinuxAudioStream::AlsaDlopen { .. } => unreachable!(),
-            },
-        )
+                let _ = tx.send(r);
+            });
+        let stream = match rx.recv_timeout(PULSE_CONNECT_TIMEOUT) {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(recover_slot(&mixer_slot, e)),
+            Err(_) => {
+                return Err(recover_slot(
+                    &mixer_slot,
+                    "pulseaudio create_playback_stream timed out".to_string(),
+                ));
+            }
+        };
+
+        // Timeout-guard `uncork()` as well (`A3-O1-2`): move `stream` into a bounded worker thread
+        // and return it on success so an unresponsive server cannot block fallback to ALSA.
+        let (utx, urx) = mpsc::channel();
+        let uncork_slot = mixer_slot.clone_handle();
+        let _ = thread::Builder::new()
+            .name("rbr-pulse-uncork".to_string())
+            .spawn(move || {
+                let res = pollster::block_on(stream.uncork())
+                    .map(|()| stream)
+                    .map_err(|e| format!("pulseaudio uncork failed: {e}"));
+                if uncork_slot.is_canceled() {
+                    drop(res);
+                    return;
+                }
+                let _ = utx.send(res);
+            });
+        let stream = match urx.recv_timeout(PULSE_CONNECT_TIMEOUT) {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(recover_slot(&mixer_slot, e)),
+            Err(_) => {
+                return Err(recover_slot(
+                    &mixer_slot,
+                    "pulseaudio uncork timed out".to_string(),
+                ));
+            }
+        };
+
+        Ok((
+            LinuxAudioStream::Pulse(PulseAudioStream {
+                stream: Some(stream),
+                mixer_slot,
+                sync_delete_on_drop: AtomicBool::new(true),
+                _client: client,
+            }),
+            sample_rate,
+        ))
     }
 
     // =========================================================================
@@ -581,3 +634,129 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 pub(crate) use platform::{LinuxAudioStream, open_linux_output_stream};
+
+/// Cross-platform timeout-safe mixer ownership slot used by `open_pulse_socket_stream` (`A3-O1-2`,
+/// `A3-R1-4`): even when a detached worker still holds a cloned handle, `cancel_and_recover`
+/// marks the slot canceled so callbacks immediately output silence and extracts the exact state `T`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct PulseMixerSlot<T> {
+    slot: std::sync::Arc<std::sync::Mutex<Option<T>>>,
+    canceled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> PulseMixerSlot<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self {
+            slot: std::sync::Arc::new(std::sync::Mutex::new(Some(value))),
+            canceled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            slot: std::sync::Arc::clone(&self.slot),
+            canceled: std::sync::Arc::clone(&self.canceled),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.canceled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_canceled(&self) -> bool {
+        self.canceled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn try_with_active<F>(&self, f: F) -> bool
+    where
+        F: FnOnce(&mut T),
+    {
+        if !self.is_canceled()
+            && let Ok(mut guard) = self.slot.try_lock()
+            && let Some(val) = guard.as_mut()
+        {
+            f(val);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn cancel_and_recover(&self) -> Option<T> {
+        self.cancel();
+        self.slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+}
+
+/// Runs a potentially blocking cleanup operation (`PlaybackStream::delete()`) on a named thread
+/// bounded by `timeout` (`A3-O1-2`, `A3-R1-4`), returning `true` if cleanup completed in time.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn run_bounded_drop<F>(thread_name: &str, timeout: std::time::Duration, work: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            work();
+            let _ = tx.send(());
+        });
+    spawned.is_ok() && rx.recv_timeout(timeout).is_ok()
+}
+
+#[cfg(test)]
+mod timeout_slot_tests {
+    use super::{PulseMixerSlot, run_bounded_drop};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn outer_r1_a3_pulse_timeout_slot_recovers_state_while_worker_holds_arc() {
+        let slot = PulseMixerSlot::new(vec![42u32, 99u32]);
+        // Simulate a hung PulseAudio open/uncork callback still holding a cloned handle.
+        let worker_handle = slot.clone_handle();
+
+        let mut mutated = false;
+        assert!(worker_handle.try_with_active(|v| {
+            v.push(7);
+            mutated = true;
+        }));
+        assert!(mutated);
+
+        let recovered = slot.cancel_and_recover();
+        assert_eq!(
+            recovered,
+            Some(vec![42u32, 99u32, 7u32]),
+            "PulseMixerSlot::cancel_and_recover must extract exact state even while worker holds clone"
+        );
+        assert!(worker_handle.is_canceled());
+        assert!(
+            !worker_handle.try_with_active(|_| panic!("canceled callback must not run")),
+            "canceled PulseMixerSlot must reject callback access"
+        );
+
+        // A3-R1-4: bounded drop helper returns `true` for prompt cleanup and `false` on hung socket.
+        assert!(run_bounded_drop("rbr-pulse-drop-test-ok", Duration::from_millis(200), || {}));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let finished = run_bounded_drop("rbr-pulse-drop-test-hang", Duration::from_millis(25), move || {
+            let (lock, cv) = &*gate_bg;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+        });
+        assert!(
+            !finished,
+            "run_bounded_drop must return false when stream.delete() hangs past timeout"
+        );
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}

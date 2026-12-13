@@ -803,6 +803,28 @@ fn normalize_mat_key(key: &str) -> String {
 /// Loads BTB track info from `track.ini` (`rbr_rx_dll:0x10007920`).
 ///
 /// Provenance: rbr_rx_dll:0x10007920
+/// Resolves a BTB stage's authored `track.ini` `splashscreen` image path (`A6-O1-5`) inside
+/// `<game_root>/RX_CONTENT/Tracks/<stage>/`, rejecting empty values or path traversal.
+#[must_use]
+pub fn resolve_btb_splashscreen_path(game_root: &Path, stage_spec: &str) -> Option<PathBuf> {
+    let dir = resolve_btb_stage_dir(game_root, stage_spec)?;
+    let info = load_track_info(&dir);
+    let raw = info.splashscreen.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    let rel = Path::new(&norm);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    crate::vfs::resolve_path_ci(&dir, &norm)
+}
+
 fn load_track_info(dir: &Path) -> BtbTrackInfo {
     let fallback_name = dir
         .file_name()
@@ -1045,7 +1067,7 @@ fn load_pacenotes(
             control_notes.push(cn);
             continue;
         }
-        if (0x0fea..=0x0fff).contains(&id) {
+        if crate::pacenote::is_non_callout_metadata_id(id) {
             continue;
         }
         match id {
@@ -1749,5 +1771,70 @@ diffuseTexture=grass.dds
             "rbr_rx.dll!0x100183e0 defaults missing LODOut^2 to 1_000_000.0 (LODOut=1000.0), got {}",
             objs[0].lod_out
         );
+    }
+
+    #[test]
+    fn outer_r1_a1_resolve_btb_splashscreen_path_validates_and_guards_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a1_r1_3_btb_splash_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let stage_dir = tmp.join("RX_CONTENT/Tracks/TestStage");
+        let sub_dir = stage_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(stage_dir.join("objectlist.ini"), "[OBJECTS]\ncount = 0\n").unwrap();
+        fs::write(stage_dir.join("materials.ini"), "[MATERIALS]\n").unwrap();
+        fs::write(sub_dir.join("img.JPG"), b"fakejpg").unwrap();
+        fs::write(tmp.join("RX_CONTENT/Tracks/escape.jpg"), b"outside").unwrap();
+
+        // 1. Valid case-insensitive backslash-separated subdir path resolves inside stage dir.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = sub\\IMG.jpg\n",
+        )
+        .unwrap();
+        let resolved = resolve_btb_splashscreen_path(&tmp, "TestStage")
+            .expect("valid BTB splashscreen must resolve case-insensitively");
+        assert_eq!(fs::read(&resolved).unwrap(), b"fakejpg");
+
+        // 2. Parent-directory traversal (`../escape.jpg`) must be rejected.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = ../escape.jpg\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_btb_splashscreen_path(&tmp, "TestStage").is_none(),
+            "parent traversal in BTB splashscreen must be rejected"
+        );
+
+        // 3. Absolute path must be rejected.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = /etc/passwd\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_btb_splashscreen_path(&tmp, "TestStage").is_none(),
+            "absolute path in BTB splashscreen must be rejected"
+        );
+
+        // 4. Empty splashscreen and missing file must return None.
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen =   \n",
+        )
+        .unwrap();
+        assert!(resolve_btb_splashscreen_path(&tmp, "TestStage").is_none());
+
+        fs::write(
+            stage_dir.join("track.ini"),
+            "[INFO]\nname = TestStage\nsplashscreen = missing.png\n",
+        )
+        .unwrap();
+        assert!(resolve_btb_splashscreen_path(&tmp, "TestStage").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

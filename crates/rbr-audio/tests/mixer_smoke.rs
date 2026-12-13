@@ -277,8 +277,11 @@ fn engine_loops_have_no_seam_pop_discontinuities() {
             car,
             engine.engine_bank_label
         );
+        // Full-scale unity FMOD output (`A3-O4-2`: removed spurious `0.62 * 0.62` -8.3 dB double
+        // attenuation) raises normal 5000 RPM exhaust note slew proportionally; `spike_ratio < 3.8`
+        // + `max_diff < 0.65` still discriminates real loop seam pops cleanly.
         assert!(
-            spike_ratio < 3.8 && max_diff < 0.25,
+            spike_ratio < 3.8 && max_diff < 0.65,
             "detected seam pop in {} ({}) @ {rpm} RPM: max_diff={max_diff:.4} at t={:.3}s (p99.9={p999:.4}, ratio={spike_ratio:.2}x)",
             car,
             engine.engine_bank_label,
@@ -632,9 +635,15 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
     let splash_buf = engine.mix_offline(12_000);
     assert!(rms(&splash_buf) > 0.002, "expected audible water splash SFX");
 
+    // Reset stage one-shots so decaying water_splash doesn't mask the no-op crowd cheer test.
+    engine.reset_stage_audio();
     engine.trigger_crowd_cheer(0.9);
     let crowd_buf = engine.mix_offline(12_000);
-    assert!(rms(&crowd_buf) > 0.002, "expected audible spectator cheer SFX");
+    assert_eq!(
+        rms(&crowd_buf),
+        0.0,
+        "A3-O4-5: retail RBR has no discrete crowd-cheer stinger"
+    );
 
     // Continuous environment + gravel debris + water wading + wall scrape.
     engine.set_environment_audio(0.9, 0.7, 0.6);
@@ -864,7 +873,7 @@ fn audit_b_a1_a2_a3_reflection_pause_gate_heli_smpl_loop_and_tap_crossfade() {
 }
 
 #[test]
-fn audit_b_a4_exterior_non_tv_view_keeps_wind_when_fmod_bank_owns_event_wind() {
+fn outer_r3_a3_o3_1_and_2_fmod_mutes_wind_all_views_and_environmental_reflections() {
     use rbr_audio::mixer::{AmbientAudioClips, AudioVehicleParams, MixerState};
     use rbr_audio::{AudioClip, EngineSynth};
     use std::path::PathBuf;
@@ -888,7 +897,7 @@ fn audit_b_a4_exterior_non_tv_view_keeps_wind_when_fmod_bank_owns_event_wind() {
     let engine_synth = EngineSynth::from_fmod_synth(synth);
     assert!(
         engine_synth.has_fmod_wind(),
-        "A-8: expected Citroen_C2_S1600.bank to own FMOD event:/wind"
+        "expected Citroen_C2_S1600.bank to own FMOD event:/wind"
     );
 
     let wind_clip = Arc::new(AudioClip {
@@ -909,8 +918,10 @@ fn audit_b_a4_exterior_non_tv_view_keeps_wind_when_fmod_bank_owns_event_wind() {
     )
     .with_ambient_clips(ambient);
     mixer.prepare(48_000.0);
-    // Exterior Chase/Bonnet view with stopped engine & strong wind: stock `wind.wav` MUST play
-    // because FMOD `event:/wind` only renders in interior cockpit (`int_mix > 1e-4`).
+
+    // `A3-O3-2` (`NGP.dll!0x100b32f6..0x100b3305`): whenever `event:/wind` is loaded (`56/57` banks),
+    // NGP mutes `CSoundMgr+0x10738` (`wind.wav`) to `0.003f` (`-50.4 dB`) across ALL views,
+    // including exterior Chase/Bonnet!
     mixer.params = AudioVehicleParams {
         engine_rpm: 0.0,
         engine_running: false,
@@ -924,8 +935,59 @@ fn audit_b_a4_exterior_non_tv_view_keeps_wind_when_fmod_bank_owns_event_wind() {
     let mut out = vec![0.0f32; 9_600 * 2];
     mixer.mix_interleaved(&mut out, 2);
     assert!(
-        rms(&out[4_800..]) > 0.02,
-        "A-4: exterior Chase/Bonnet view must not lose wind when FMOD bank owns event:/wind (rms={:.5})",
+        rms(&out[4_800..]) < 0.002,
+        "A3-O3-2: FMOD event:/wind must mute stock wind.wav to 0.003 (-50.4 dB) in exterior view (rms={:.5})",
         rms(&out[4_800..])
+    );
+
+    // `A3-O3-1` (`NGP.dll!0x100b325e..0x100b329d`): whenever FMOD `event:/engine_int` is active,
+    // NGP mutes `CSoundMgr+0x1073c` (`EnviormentalReflections`) to `0.003f` (`-50.4 dB`), muting
+    // both delayed wall reflections and detached-door bleed relative to a dry baseline.
+    let (synth_a, _, _) = FmodBankSynth::load(&game_root, &resolved).unwrap();
+    let (synth_b, _, _) = FmodBankSynth::load(&game_root, &resolved).unwrap();
+    let mut m_dry = MixerState::new(
+        48_000.0,
+        EngineSynth::from_fmod_synth(synth_a),
+        [None, None, None],
+        [None, None, None],
+    );
+    let mut m_wet = MixerState::new(
+        48_000.0,
+        EngineSynth::from_fmod_synth(synth_b),
+        [None, None, None],
+        [None, None, None],
+    );
+    m_dry.prepare(48_000.0);
+    m_wet.prepare(48_000.0);
+    let base_p = AudioVehicleParams {
+        engine_rpm: 4800.0,
+        engine_running: true,
+        throttle: 0.85,
+        speed_mps: 25.0,
+        interior_view: true,
+        master_volume: 1.0,
+        ..AudioVehicleParams::default()
+    };
+    m_dry.params = base_p;
+    m_wet.params = AudioVehicleParams {
+        wall_reflection_l: 1.0,
+        wall_reflection_r: 1.0,
+        door_detached_l: true,
+        door_detached_r: true,
+        ..base_p
+    };
+    let mut buf_dry = vec![0.0f32; 8_192 * 2];
+    let mut buf_wet = vec![0.0f32; 8_192 * 2];
+    m_dry.mix_interleaved(&mut buf_dry, 2);
+    m_wet.mix_interleaved(&mut buf_wet, 2);
+    let diff_sq: f32 = buf_dry[4_096..]
+        .iter()
+        .zip(&buf_wet[4_096..])
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum();
+    let diff_rms = (diff_sq / (buf_dry.len() - 4_096) as f32).sqrt();
+    assert!(
+        diff_rms < 0.002,
+        "A3-O3-1: FMOD active must mute EnviormentalReflections (wall + door bleed) to 0.003 (diff_rms={diff_rms:.5})"
     );
 }

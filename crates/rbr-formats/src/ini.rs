@@ -1962,30 +1962,39 @@ pub struct CarCameraDef {
 }
 
 impl CarCameraDef {
-    /// Returns the raw camera FOV in degrees (4:3 horizontal FOV in stock RBR), clamped to `[25.0, 110.0]`.
+    /// Returns the raw camera FOV in degrees (4:3 horizontal FOV in stock RBR) per
+    /// `HedgeHog3D.dll!0x10066dc0` (`A1-O4-9`: no artificial `[25, 110]` cap, preserving shipped
+    /// optional configs like `Favorit` `1.9999 rad = 114.59 deg`; guarded only to projection-safe `(0, 179)`).
     #[must_use]
     pub fn fov_deg(&self) -> f32 {
-        let deg = if self.fov_rad > 3.5 {
+        let deg = if !self.fov_rad.is_finite() || self.fov_rad <= 0.0 {
+            60.0
+        } else if self.fov_rad > 3.5 {
             // Some community mods accidentally author FOV in degrees rather than radians.
             self.fov_rad
         } else {
             self.fov_rad.to_degrees()
         };
-        deg.clamp(25.0, 110.0)
+        deg.clamp(1.0, 179.0)
     }
 
     /// Converts RBR's authored FOV to Hor+ widescreen horizontal FOV for viewport `aspect`
     /// (`width / height`), matching `HedgeHog3D.dll!0x10066dc0..0x10066e20` (`fovy = FOV * 0.75`).
     #[must_use]
     pub fn widescreen_fov_x_deg(&self, aspect: f32) -> f32 {
-        let fovy_rad = (self.fov_deg() * 0.75).to_radians();
+        let fovy_rad = (self.fov_deg() * 0.75).clamp(1.0, 179.0).to_radians();
         let half_tan_y = (fovy_rad * 0.5).tan();
-        let fov_x = 2.0 * (half_tan_y * aspect.clamp(1.0, 3.5)).atan();
-        fov_x.to_degrees().clamp(45.0, 110.0)
+        let safe_aspect = if aspect.is_finite() && aspect > 0.0 {
+            aspect
+        } else {
+            4.0 / 3.0
+        };
+        let fov_x = 2.0 * (half_tan_y * safe_aspect).atan();
+        fov_x.to_degrees().clamp(1.0, 179.0)
     }
 
-    /// Returns the effective near clip plane clamped to `[0.1, 2.0]` per
-    /// `HedgeHog3D.dll!0x10066dc8..0x10066e04` (`[0x101b42ec] = 0.1f`).
+    /// Returns the effective near clip plane floored at `0.1 m` unclamped above per
+    /// `HedgeHog3D.dll!0x10066dc8..0x10066e04` (`[0x101b42ec] = 0.1f`, `A1-O4-9`).
     ///
     /// Note: `NGP.dll!0x100089db` (`<= 0.01 -> 0.5 m`) applies exclusively to `.dls` stage
     /// cameras inside `rbr_stage_load_dls` (handled in `rbr_formats::dls`), NOT `<car>.ini`
@@ -1993,7 +2002,7 @@ impl CarCameraDef {
     #[must_use]
     pub fn effective_near(&self) -> f32 {
         if self.near.is_finite() {
-            self.near.clamp(0.1, 2.0)
+            self.near.max(0.1)
         } else {
             0.1
         }
@@ -2080,52 +2089,46 @@ pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
             continue;
         }
         let d = CarShaderMaterialParams::default();
+        // Exact `HedgeHog3D.dll!0x1007b5db..0x1007b7ce` (`A1-O4-2`): parsed floats stored unclamped
+        // (preserving `CookTorranceM = 0.0` authored by 28 shipped `[CarPaintInt]` presets so
+        // `shader.wgsl` takes retail `0x1007b7ba` `inv_m2 = 1.0` instead of `1 / 0.001^2`).
         let params = CarShaderMaterialParams {
             ka: sec
                 .get_f32("Ka")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.ka)
-                .clamp(0.0, 32.0),
+                .unwrap_or(d.ka),
             kd: sec
                 .get_f32("Kd")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.kd)
-                .clamp(0.0, 32.0),
+                .unwrap_or(d.kd),
             kf: sec
                 .get_f32("Kf")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.kf)
-                .clamp(0.0, 32.0),
+                .unwrap_or(d.kf),
             cook_torrance_b: sec
                 .get_f32("CookTorranceB")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.cook_torrance_b)
-                .clamp(0.0, 32.0),
+                .unwrap_or(d.cook_torrance_b),
             cook_torrance_ks: sec
                 .get_f32("CookTorranceKs")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.cook_torrance_ks)
-                .clamp(0.0, 32.0),
+                .unwrap_or(d.cook_torrance_ks),
             cook_torrance_m: sec
                 .get_f32("CookTorranceM")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.cook_torrance_m)
-                .clamp(0.001, 128.0),
+                .unwrap_or(d.cook_torrance_m),
             fresnel_min: sec
                 .get_f32("FresnelMin")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.fresnel_min)
-                .clamp(0.0, 32.0),
+                .unwrap_or(d.fresnel_min),
             fresnel_max: sec
                 .get_f32("FresnelMax")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.fresnel_max)
-                .clamp(0.0, 32.0),
+                .unwrap_or(d.fresnel_max),
             fresnel_power: sec
                 .get_f32("FresnelPower")
                 .filter(|v| v.is_finite())
-                .unwrap_or(d.fresnel_power)
-                .clamp(0.0, 16.0),
+                .unwrap_or(d.fresnel_power),
         };
         materials.insert(low, params);
     }
@@ -2235,6 +2238,12 @@ pub struct CarLightFlareDef {
     pub normal: [f32; 3],
     pub color_rgb: [f32; 3],
     pub size: f32,
+    /// Per-light flare sprite filename (`Texture=`, default `"Light.tga"` at `HedgeHog3D.dll!0x100173ec`).
+    pub texture: String,
+    /// Fade-in duration in seconds (`Fade In Time=`, default `1.0` at `HedgeHog3D.dll!0x10017691`).
+    pub fade_in_time_s: f32,
+    /// Fade-out duration in seconds (`Fade Out Time=`, default `1.0` at `HedgeHog3D.dll!0x10017719`).
+    pub fade_out_time_s: f32,
 }
 
 /// Typed camera, lighting, exhaust, and wheel-spray attachment definitions extracted from `<car>.ini`.
@@ -2308,10 +2317,41 @@ impl CarIniData {
                 if is_extra_lightpod && sec.get_bool("Active") == Some(false) {
                     continue;
                 }
-                let r = sec.get_f32("Red").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
-                let g = sec.get_f32("Green").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
-                let b = sec.get_f32("Blue").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
-                let size = sec.get_f32("Size").unwrap_or(0.22).clamp(0.05, 0.8);
+                // Exact `HedgeHog3D.dll!0x100172a5..0x100173ca, 0x10092c70, 0x10017772..0x1001778b`:
+                // `Red`/`Green`/`Blue` parse via `sscanf("%d")` (default `255` = `0xff`) and store
+                // the low byte (`movb %al`, wrapping mod 256) into `D3DCOLOR` `0x00RRGGBB`.
+                let parse_rgb_byte = |key: &str| -> f32 {
+                    let byte = sec
+                        .get_unquoted(key)
+                        .and_then(parse_c_sscanf_i32)
+                        .map_or(255u8, |v| v as u8);
+                    f32::from(byte) / 255.0
+                };
+                let r = parse_rgb_byte("Red");
+                let g = parse_rgb_byte("Green");
+                let b = parse_rgb_byte("Blue");
+                // Exact `HedgeHog3D.dll!0x100173fe..0x100177fa` (`A1-O4-3`, `A5-O4-5`):
+                // `Size` defaults to `1.0f` (`0x3f800000`) unclamped (preserving `Size = 0` on
+                // 170 shipped suppressed flares), `Texture` defaults to `"Light.tga"`, and
+                // `Fade In Time` / `Fade Out Time` default to `1.0f`.
+                let size = sec
+                    .get_f32("Size")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                let texture = sec
+                    .get_unquoted("Texture")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Light.tga")
+                    .replace('\\', "/");
+                let fade_in_time_s = sec
+                    .get_f32("Fade In Time")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                let fade_out_time_s = sec
+                    .get_f32("Fade Out Time")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
                 flares.push(CarLightFlareDef {
                     id,
                     car_part: part.to_string(),
@@ -2320,6 +2360,9 @@ impl CarIniData {
                     normal: pt.normal,
                     color_rgb: [r, g, b],
                     size,
+                    texture,
+                    fade_in_time_s,
+                    fade_out_time_s,
                 });
             }
         }
@@ -2346,6 +2389,9 @@ impl CarIniData {
                     normal: pt.normal,
                     color_rgb,
                     size,
+                    texture: "Light.tga".to_string(),
+                    fade_in_time_s: 1.0,
+                    fade_out_time_s: 1.0,
                 });
                 next_id += 1;
             }
@@ -2406,12 +2452,13 @@ fn parse_car_camera_section_backup(sec: &IniSection, default_show_exterior: bool
         .get_f32("Backup_FOV")
         .or_else(|| sec.get_f32("FOV"))
         .unwrap_or(std::f32::consts::FRAC_PI_3);
-    // `HedgeHog3D.dll!0x10066e14`: near plane is clamped to >= 0.1 m (`[0x101b42ec]`).
+    // `HedgeHog3D.dll!0x10066dc8..0x10066e04` (`A1-O4-9`): near plane floored at `0.1 m`, unclamped above.
     let near = sec
         .get_f32("Backup_Near")
         .or_else(|| sec.get_f32("Near"))
+        .filter(|v| v.is_finite())
         .unwrap_or(0.1)
-        .clamp(0.1, 2.0);
+        .max(0.1);
     let show_exterior = sec
         .get_bool("Backup_showExterior")
         .or_else(|| sec.get_bool("showExterior"))
@@ -2437,8 +2484,12 @@ fn parse_car_camera_section(doc: &IniDoc, section: &str) -> Option<CarCameraDef>
     };
     let up = sec.get_vec3("Up").unwrap_or([0.0, 0.0, 1.0]);
     let fov_rad = sec.get_f32("FOV").unwrap_or(std::f32::consts::FRAC_PI_3);
-    // `HedgeHog3D.dll!0x10066e14`: near plane is clamped to >= 0.1 m (`[0x101b42ec]`).
-    let near = sec.get_f32("Near").unwrap_or(0.1).clamp(0.1, 2.0);
+    // `HedgeHog3D.dll!0x10066dc8..0x10066e04` (`A1-O4-9`): near plane floored at `0.1 m`, unclamped above.
+    let near = sec
+        .get_f32("Near")
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.1)
+        .max(0.1);
     let show_exterior = sec.get_bool("showExterior").unwrap_or(default_ext);
     Some(CarCameraDef {
         fov_rad,
@@ -2881,10 +2932,10 @@ impl CarCameraOverrides {
         let mut out = base.clone();
         if let Some(fov_rad) = global_cockpit_fov_rad
             && fov_rad.is_finite()
-            && fov_rad > 0.1
+            && fov_rad > 0.0
             && let Some(cam) = out.internal.as_mut()
         {
-            cam.fov_rad = fov_rad.clamp(0.436, 1.92);
+            cam.fov_rad = fov_rad;
         }
         if let Some(c) = self.per_car.get("Cam_external") {
             out.external = Some(c);
@@ -3041,7 +3092,7 @@ impl InputFilterChannelConfig {
         {
             return 1.0;
         }
-        let fade = self.max_speed_fade.clamp(0.0, 0.95);
+        let fade = self.max_speed_fade;
         let speed = speed_mps.abs();
         if speed < self.max_speed_fade_speed {
             1.0 - (speed / self.max_speed_fade_speed) * fade
@@ -3137,37 +3188,43 @@ pub struct InputFilterConfig {
 impl Default for InputFilterConfig {
     fn default() -> Self {
         Self {
-            // Shipped `PC_InputFilter.ini.bak` defaults (`RiseRate=3.0`, `FallRate=5.0`,
-            // `maxSpeedFade=0.5`, `MaxSpeedFadeSpeed=27.0`).
+            // Retail `RBR!0x0048bb70` initializes all 20 filter channels to linear
+            // `(c1 = 1.0, c2 = 0.0, c3 = 0.0)`, and `RBR!0x0048b310` defaults
+            // `[STEER::BUTTON_DIGITAL]` to `RiseRate = 0.3` (`0x3e99999a`), `FallRate = 0.5`
+            // (`0x3f000000`), `MaxSpeedFade = 0.5`, `MaxSpeedFadeSpeed = 27.0` (`A1-O3-1`, `A1-O3-2`).
             steer_digital: InputFilterChannelConfig {
                 active: true,
                 parabolic: false,
                 curve_c1: 1.0,
                 curve_c2: 0.0,
                 curve_c3: 0.0,
-                rise_rate: 3.0,
-                fall_rate: 5.0,
+                rise_rate: 0.3,
+                fall_rate: 0.5,
                 max_speed_fade: 0.5,
                 max_speed_fade_speed: 27.0,
             },
+            // Retail `RBR!0x0048b55c..0x0048b6dc`: `[STEER::STICK]` defaults `Active = true`,
+            // `Parabolic = true`, `MaxSpeedFade = 0.5`, `MaxSpeedFadeSpeed = 27.0`, leaving
+            // `(curve_c1, curve_c2, curve_c3) = (1.0, 0.0, 0.0)` from `0x0048bb70` untouched.
             steer_stick: InputFilterChannelConfig {
                 active: true,
                 parabolic: true,
-                curve_c1: 0.0,
-                curve_c2: 1.0,
+                curve_c1: 1.0,
+                curve_c2: 0.0,
                 curve_c3: 0.0,
                 rise_rate: 0.0,
                 fall_rate: 0.0,
                 max_speed_fade: 0.5,
                 max_speed_fade_speed: 27.0,
             },
-            // Native `RBR!0x0048b310`: absent `[STEER::AXIS]` `Active` and `Parabolic` both default
-            // to `true`, `MaxSpeedFade = 0.3`, `MaxSpeedFadeSpeed = 35.0`.
+            // Retail `RBR!0x0048b6e2..0x0048b862`: `[STEER::AXIS]` defaults `Active = true`,
+            // `Parabolic = true`, `MaxSpeedFade = 0.3`, `MaxSpeedFadeSpeed = 35.0`, leaving
+            // `(curve_c1, curve_c2, curve_c3) = (1.0, 0.0, 0.0)` from `0x0048bb70` untouched.
             steer_axis: InputFilterChannelConfig {
                 active: true,
                 parabolic: true,
-                curve_c1: 0.0,
-                curve_c2: 1.0,
+                curve_c1: 1.0,
+                curve_c2: 0.0,
                 curve_c3: 0.0,
                 rise_rate: 0.0,
                 fall_rate: 0.0,
@@ -3180,7 +3237,7 @@ impl Default for InputFilterConfig {
 
 /// Parses `PC_InputFilter.ini` (or `PC_InputFilter.ini.bak`) per `RBR!0x0048b310`.
 ///
-/// Provenance: rbr_sse_non4gb:0x0048b310
+/// Provenance: rbr_sse_non4gb:0x0048b310, rbr_sse_non4gb:0x0048bb70
 #[must_use]
 pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
     let mut cfg = InputFilterConfig::default();
@@ -3189,84 +3246,56 @@ pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
         cfg.steer_digital.active = sec.get_bool("Active").unwrap_or(cfg.steer_digital.active);
         cfg.steer_digital.rise_rate = sec
             .get_f32("RiseRate")
-            .unwrap_or(cfg.steer_digital.rise_rate)
-            .clamp(0.0, 30.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.rise_rate);
         cfg.steer_digital.fall_rate = sec
             .get_f32("FallRate")
-            .unwrap_or(cfg.steer_digital.fall_rate)
-            .clamp(0.0, 30.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.fall_rate);
         cfg.steer_digital.max_speed_fade = sec
             .get_f32("MaxSpeedFade")
-            .unwrap_or(cfg.steer_digital.max_speed_fade)
-            .clamp(0.0, 0.95);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.max_speed_fade);
         cfg.steer_digital.max_speed_fade_speed = sec
             .get_f32("MaxSpeedFadeSpeed")
-            .unwrap_or(cfg.steer_digital.max_speed_fade_speed)
-            .clamp(0.0, 120.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_digital.max_speed_fade_speed);
     }
 
+    // Retail `RBR!0x0048b55c..0x0048b6dc`: `[STEER::STICK]` reads only `Active`, `Parabolic`,
+    // `MaxSpeedFade`, and `MaxSpeedFadeSpeed` — never `RiseRate`/`FallRate`, and never overwrites
+    // the `(c1 = 1.0, c2 = 0.0, c3 = 0.0)` polynomial coefficients initialized by `0x0048bb70`.
     if let Some(sec) = doc.section("STEER::STICK") {
         cfg.steer_stick.active = sec.get_bool("Active").unwrap_or(cfg.steer_stick.active);
         cfg.steer_stick.parabolic = sec
             .get_bool("Parabolic")
             .unwrap_or(cfg.steer_stick.parabolic);
-        if cfg.steer_stick.parabolic {
-            cfg.steer_stick.curve_c1 = 0.0;
-            cfg.steer_stick.curve_c2 = 1.0;
-            cfg.steer_stick.curve_c3 = 0.0;
-        } else {
-            cfg.steer_stick.curve_c1 = 1.0;
-            cfg.steer_stick.curve_c2 = 0.0;
-            cfg.steer_stick.curve_c3 = 0.0;
-        }
-        cfg.steer_stick.rise_rate = sec
-            .get_f32("RiseRate")
-            .unwrap_or(cfg.steer_stick.rise_rate)
-            .clamp(0.0, 30.0);
-        cfg.steer_stick.fall_rate = sec
-            .get_f32("FallRate")
-            .unwrap_or(cfg.steer_stick.fall_rate)
-            .clamp(0.0, 30.0);
         cfg.steer_stick.max_speed_fade = sec
             .get_f32("MaxSpeedFade")
-            .unwrap_or(cfg.steer_stick.max_speed_fade)
-            .clamp(0.0, 0.95);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_stick.max_speed_fade);
         cfg.steer_stick.max_speed_fade_speed = sec
             .get_f32("MaxSpeedFadeSpeed")
-            .unwrap_or(cfg.steer_stick.max_speed_fade_speed)
-            .clamp(0.0, 120.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_stick.max_speed_fade_speed);
     }
 
+    // Retail `RBR!0x0048b6e2..0x0048b862`: `[STEER::AXIS]` reads only `Active`, `Parabolic`,
+    // `MaxSpeedFade`, and `MaxSpeedFadeSpeed` — never `RiseRate`/`FallRate`, and never overwrites
+    // `(c1 = 1.0, c2 = 0.0, c3 = 0.0)` initialized by `0x0048bb70`.
     if let Some(sec) = doc.section("STEER::AXIS") {
         cfg.steer_axis.active = sec.get_bool("Active").unwrap_or(cfg.steer_axis.active);
         cfg.steer_axis.parabolic = sec
             .get_bool("Parabolic")
             .unwrap_or(cfg.steer_axis.parabolic);
-        if cfg.steer_axis.parabolic {
-            cfg.steer_axis.curve_c1 = 0.0;
-            cfg.steer_axis.curve_c2 = 1.0;
-            cfg.steer_axis.curve_c3 = 0.0;
-        } else {
-            cfg.steer_axis.curve_c1 = 1.0;
-            cfg.steer_axis.curve_c2 = 0.0;
-            cfg.steer_axis.curve_c3 = 0.0;
-        }
-        cfg.steer_axis.rise_rate = sec
-            .get_f32("RiseRate")
-            .unwrap_or(cfg.steer_axis.rise_rate)
-            .clamp(0.0, 30.0);
-        cfg.steer_axis.fall_rate = sec
-            .get_f32("FallRate")
-            .unwrap_or(cfg.steer_axis.fall_rate)
-            .clamp(0.0, 30.0);
         cfg.steer_axis.max_speed_fade = sec
             .get_f32("MaxSpeedFade")
-            .unwrap_or(cfg.steer_axis.max_speed_fade)
-            .clamp(0.0, 0.95);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_axis.max_speed_fade);
         cfg.steer_axis.max_speed_fade_speed = sec
             .get_f32("MaxSpeedFadeSpeed")
-            .unwrap_or(cfg.steer_axis.max_speed_fade_speed)
-            .clamp(0.0, 120.0);
+            .filter(|v| v.is_finite())
+            .unwrap_or(cfg.steer_axis.max_speed_fade_speed);
     }
 
     cfg
@@ -3770,6 +3799,52 @@ impl TrackWeatherPreset {
             wetness,
         }
     }
+    /// Compiled fallback values pushed by `HedgeHog3D.dll!0x100526f0..0x10053375` (`A1-O4-4`)
+    /// whenever an active `TrackSettings*.ini` section omits individual keys.
+    ///
+    /// Provenance: hedgehog3d_dll:0x100526f0
+    #[must_use]
+    pub fn hh3d_compiled_defaults(kind: WeatherPresetKind) -> Self {
+        Self {
+            section_name: format!("hh3d_{}", kind.label().to_ascii_lowercase().replace(' ', "_")),
+            kind,
+            sun_dir: [0.0, -1.0, 0.0],
+            sun_intensity: 82.0,
+            sun_offset: 0.0,
+            ambient_rgb: [0.0, 0.0, 0.0],
+            diffuse_rgb: [1.0, 1.0, 1.0],
+            car_ambient_lighting: 1.0,
+            car_diffuse_lighting: 1.0,
+            car_shadow_alpha: 0.3,
+            car_deep_shadow_alpha: 1.0,
+            character_lighting: 1.0,
+            particle_lighting: 1.0,
+            use_fog: false,
+            fog_rgb: [0.0, 0.0, 0.0],
+            fog_start: 0.0,
+            fog_end: 1000.0,
+            superbowl_fog_start: 0.0,
+            superbowl_fog_end: 1000.0,
+            superbowl_scale: 0.8,
+            specular_alpha: 0.3,
+            specular_glossiness: 2.0,
+            terrain_reflectance: 0.5,
+            terrain_reflectance_rgb: [0.5, 0.5, 0.5],
+            skybox_name: String::new(),
+            skybox_saturation: 1.0,
+            skybox_scale: 30.6,
+            cloud_name: String::new(),
+            cloud_scale: 1.2,
+            rayleigh_multiplier: 0.46,
+            mie_multiplier: 0.005,
+            extinction: 0.66,
+            inscattering: 0.17,
+            turbidity: 1.2,
+            greenstein_value: 0.94,
+            precipitation_intensity: kind.default_precipitation(),
+            wetness: kind.default_wetness(),
+        }
+    }
 }
 
 /// Parses all weather preset sections in a `TrackSettings*.ini` document (`HedgeHog3D.dll!0x100526f0`).
@@ -3790,7 +3865,7 @@ pub fn parse_track_settings_ini(doc: &IniDoc) -> Vec<TrackWeatherPreset> {
             continue;
         }
         let kind = WeatherPresetKind::from_track_settings_section(&sec.name);
-        let base = TrackWeatherPreset::default_for(kind, kind.default_wetness());
+        let base = TrackWeatherPreset::hh3d_compiled_defaults(kind);
         let preset = TrackWeatherPreset {
             section_name: sec.name.clone(),
             kind,
@@ -3984,7 +4059,39 @@ pub fn load_track_weather_preset(
         }
     }
 
-    let best = all_presets
+    // Restrict candidate pool strictly to this stage's sections whenever `track_id` matches at
+    // least one section (preventing shared `Maps/TrackSettings.ini` weather matches from another
+    // stage from outscoring this stage's own `SunDir` / lighting / ambient balance, `A1-O1-5`).
+    let matches_track_id = |section_name: &str| -> bool {
+        let Some(ref id) = track_id else {
+            return false;
+        };
+        let low = section_name.to_ascii_lowercase();
+        let matches_id_prefix = |prefix: &str| {
+            low.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        matches_id_prefix(id)
+            || track_id_padded
+                .as_deref()
+                .is_some_and(matches_id_prefix)
+    };
+    let stage_only: Vec<TrackWeatherPreset> = if track_id.is_some() {
+        all_presets
+            .iter()
+            .filter(|p| matches_track_id(&p.section_name))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let candidate_pool = if stage_only.is_empty() {
+        all_presets
+    } else {
+        stage_only
+    };
+
+    let best = candidate_pool
         .into_iter()
         .max_by_key(|p| {
             let low = p.section_name.to_ascii_lowercase();
@@ -4001,23 +4108,20 @@ pub fn load_track_weather_preset(
             {
                 score += 75;
             }
-            if let Some(ref id) = track_id {
-                let matches_id_prefix = |prefix: &str| {
-                    low.strip_prefix(prefix)
-                        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
-                };
-                if matches_id_prefix(id)
-                    || track_id_padded
-                        .as_deref()
-                        .is_some_and(matches_id_prefix)
-                {
-                    score += 30;
-                }
+            if matches_track_id(&p.section_name) {
+                score += 30;
             }
-            if let Some(ref tod) = tod_tag
-                && (low.contains(&format!("{tod}_")) || low.contains(&format!("_{tod}_")))
-            {
-                score += 15;
+            if let Some(ref tod) = tod_tag {
+                // Match `tod` at token boundaries (`<digits><tod>_` or `_<tod>_`, e.g. `72m_` / `04o_m_`)
+                // while rejecting false hits like `10o_n_*` matching `o_` or `m_`.
+                let after_digits = low.trim_start_matches(|c: char| c.is_ascii_digit());
+                let direct_tod = after_digits
+                    .strip_prefix(tod.as_str())
+                    .is_some_and(|r| r.starts_with('_'));
+                let sep_tod = low.contains(&format!("_{tod}_"));
+                if direct_tod || sep_tod {
+                    score += 15;
+                }
             }
             score
         });
@@ -4025,7 +4129,12 @@ pub fn load_track_weather_preset(
     let mut preset = match best {
         Some(p) if p.kind == desired_weather
             || (p.kind.is_rain() && desired_weather.is_rain())
-            || (p.kind.is_snow() && desired_weather.is_snow()) =>
+            || (p.kind.is_snow() && desired_weather.is_snow())
+            || (matches!(p.kind, WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog)
+                && matches!(
+                    desired_weather,
+                    WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog
+                )) =>
         {
             p
         }
@@ -4156,6 +4265,39 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
 /// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`): skips leading
 /// whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits, stops at the first
 /// non-digit suffix, and returns `0` when empty or non-numeric.
+/// Exact C `sscanf(raw, "%d", &out)` decimal integer parse (`HedgeHog3D.dll!0x10092c70`):
+/// trims leading ASCII whitespace, reads optional `+`/`-` and one or more ASCII digits,
+/// returning `None` when no leading integer exists (so callers keep their retail default).
+fn parse_c_sscanf_i32(raw: &str) -> Option<i32> {
+    let s = raw.trim_start();
+    let mut chars = s.chars().peekable();
+    let sign = match chars.peek().copied() {
+        Some('-') => {
+            chars.next();
+            -1i64
+        }
+        Some('+') => {
+            chars.next();
+            1i64
+        }
+        _ => 1i64,
+    };
+    let mut acc: i64 = 0;
+    let mut any_digit = false;
+    for ch in chars {
+        if let Some(d) = ch.to_digit(10) {
+            any_digit = true;
+            acc = acc.saturating_mul(10).saturating_add(i64::from(d));
+        } else {
+            break;
+        }
+    }
+    if !any_digit {
+        return None;
+    }
+    Some((sign.saturating_mul(acc)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
 fn parse_c_atoi(raw: &str) -> i32 {
     let s = raw.trim_start();
     let mut chars = s.chars().peekable();
@@ -4290,6 +4432,15 @@ pub struct NgpIniSettings {
     /// `[NGP] centerMenu` (`NGP.dll!0x10073190`, `0x1009c29f`, default `true` per `ReadMe.NGP.txt`):
     /// centers frontend menus in a 4:3 frame on widescreen displays.
     pub center_menu: bool,
+    /// `[NGP] telemetryRecording` (`ReadMe.NGP.txt:655-659`, default `false`).
+    pub telemetry_recording: bool,
+    /// `[NGP] telemetryTics` (`NGP.dll!0x1006e020`, `ReadMe.NGP.txt:661-665`, default `5` -> `300/5 = 60 Hz`).
+    pub telemetry_tics: u32,
+    /// `[NGP] udpTelemetry` (`NGP.dll!0x1007bc50`, `ReadMe.NGP.txt:667-671`, default `false`).
+    pub udp_telemetry: bool,
+    /// `[NGP] udpTelemetryEndpoints` (`NGP.dll!0x1007bfa0`, `ReadMe.NGP.txt:673-676`,
+    /// comma-separated `host:port` list; `None` when omitted -> default `127.0.0.1:6776`).
+    pub udp_telemetry_endpoints: Option<Vec<(String, u16)>>,
 }
 
 impl Default for NgpIniSettings {
@@ -4312,6 +4463,10 @@ impl Default for NgpIniSettings {
             vsync_active: true,
             ngp_disable_colx: false,
             center_menu: true,
+            telemetry_recording: false,
+            telemetry_tics: 5,
+            udp_telemetry: false,
+            udp_telemetry_endpoints: None,
         }
     }
 }
@@ -4337,7 +4492,22 @@ impl NgpIniSettings {
 #[must_use]
 pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
     let mut s = NgpIniSettings::default();
-    let parse_bool_def = |sec: &str, key: &str, def: bool| -> bool {
+    // `NGP.dll!0x1006dd10..0x1006df38` (`A1-O1-6`): case-insensitive `"true"`/`"false"`,
+    // otherwise `atoi(s) == 1` (`0x1006df30 cmp eax, 0x1; sete bl`).
+    let parse_ngp_bool_def = |sec: &str, key: &str, def: bool| -> bool {
+        let Some(raw) = doc.get_unquoted(sec, key) else {
+            return def;
+        };
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("true") {
+            true
+        } else if t.eq_ignore_ascii_case("false") {
+            false
+        } else {
+            parse_c_atoi(t) == 1
+        }
+    };
+    let parse_vanilla_bool_def = |sec: &str, key: &str, def: bool| -> bool {
         let Some(raw) = doc.get_unquoted(sec, key) else {
             return def;
         };
@@ -4356,31 +4526,35 @@ pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
             .filter(|v| v.is_finite())
     };
 
+    // Exact `NGP.dll!0x100414cd..0x100415dd`, `0x10064727..0x1006485a`, `0x100c551b..0x100c5543`
+    // (`A1-O4-13`): `ForceFeedbackSensitivity*`, `ffbDeadZone`, `ffbDeadZoneThreshold`, and
+    // `telemetryTics` (`> 0`) are stored without synthetic upper caps; only `ffbRate` / `inputRate`
+    // enforce `NGP.dll!0x1008de14` / `0x1008e3d5` `[0, 1000]`.
     if let Some(v) = parse_f32_opt("NGP", "ForceFeedbackSensitivityTarmac") {
-        s.ffb_sensitivity_tarmac = v.clamp(0.0, 1000.0);
+        s.ffb_sensitivity_tarmac = v.max(0.0);
     }
     if let Some(v) = parse_f32_opt("NGP", "ForceFeedbackSensitivityGravel") {
-        s.ffb_sensitivity_gravel = v.clamp(0.0, 1000.0);
+        s.ffb_sensitivity_gravel = v.max(0.0);
     }
     if let Some(v) = parse_f32_opt("NGP", "ForceFeedbackSensitivitySnow") {
-        s.ffb_sensitivity_snow = v.clamp(0.0, 1000.0);
+        s.ffb_sensitivity_snow = v.max(0.0);
     }
     for slot in 0..8usize {
         if let Some(v) = parse_f32_opt("NGP", &format!("ForceFeedbackSensitivityTarmac_Car{slot}")) {
-            s.ffb_sensitivity_tarmac_car[slot] = v.clamp(0.0, 1000.0);
+            s.ffb_sensitivity_tarmac_car[slot] = v.max(0.0);
         }
         if let Some(v) = parse_f32_opt("NGP", &format!("ForceFeedbackSensitivityGravel_Car{slot}")) {
-            s.ffb_sensitivity_gravel_car[slot] = v.clamp(0.0, 1000.0);
+            s.ffb_sensitivity_gravel_car[slot] = v.max(0.0);
         }
         if let Some(v) = parse_f32_opt("NGP", &format!("ForceFeedbackSensitivitySnow_Car{slot}")) {
-            s.ffb_sensitivity_snow_car[slot] = v.clamp(0.0, 1000.0);
+            s.ffb_sensitivity_snow_car[slot] = v.max(0.0);
         }
     }
     if let Some(v) = parse_f32_opt("NGP", "ffbDeadZone") {
-        s.ffb_deadzone = v.clamp(0.0, 0.25);
+        s.ffb_deadzone = v;
     }
     if let Some(v) = parse_f32_opt("NGP", "ffbDeadZoneThreshold") {
-        s.ffb_deadzone_threshold = v.clamp(0.0, 0.50);
+        s.ffb_deadzone_threshold = v;
     }
     if let Some(raw) = doc.get_unquoted("NGP", "ffbRate") {
         s.ffb_rate_hz = parse_c_atoi(raw).clamp(0, 1000) as u32;
@@ -4393,20 +4567,50 @@ pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
         s.constant_force_invert = Some(v > 0.0);
     }
 
-    s.fix_aspect_ratio = parse_bool_def("NGP", "fixAspectRatio", true);
-    s.high_quality_cubic_env_maps = parse_bool_def("NGP", "highQualityCubicEnvironmentMaps", true);
-    s.fix_vsync = parse_bool_def("NGP", "fixVSync", true);
+    s.fix_aspect_ratio = parse_ngp_bool_def("NGP", "fixAspectRatio", true);
+    s.high_quality_cubic_env_maps =
+        parse_ngp_bool_def("NGP", "highQualityCubicEnvironmentMaps", true);
+    s.fix_vsync = parse_ngp_bool_def("NGP", "fixVSync", true);
     // Vanilla `RBR!0x0044cccc` defaults `[Settings] WaitRetrace` to `0` (`false`);
     // `NGP.dll!0x10082520..0x100825be` reads `[NGP] vSyncActive` with hardcoded default `1` (`true`)
     // and never falls back to `[Settings] WaitRetrace` when `fixVSync = 1`.
-    let wait_retrace = parse_bool_def("Settings", "WaitRetrace", false);
+    let wait_retrace = parse_vanilla_bool_def("Settings", "WaitRetrace", false);
     s.vsync_active = if s.fix_vsync {
-        parse_bool_def("NGP", "vSyncActive", true)
+        parse_ngp_bool_def("NGP", "vSyncActive", true)
     } else {
         wait_retrace
     };
-    s.ngp_disable_colx = parse_bool_def("NGP", "XXX", false);
-    s.center_menu = parse_bool_def("NGP", "centerMenu", true);
+    s.ngp_disable_colx = parse_ngp_bool_def("NGP", "XXX", false);
+    s.center_menu = parse_ngp_bool_def("NGP", "centerMenu", true);
+    s.telemetry_recording = parse_ngp_bool_def("NGP", "telemetryRecording", false);
+    if let Some(raw) = doc.get_unquoted("NGP", "telemetryTics") {
+        let tics = parse_c_atoi(raw);
+        if tics > 0 {
+            s.telemetry_tics = tics as u32;
+        }
+    }
+    s.udp_telemetry = parse_ngp_bool_def("NGP", "udpTelemetry", false);
+    if let Some(raw) = doc.get_unquoted("NGP", "udpTelemetryEndpoints") {
+        let mut endpoints = Vec::new();
+        for tok in raw.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some((host, port_str)) = t.rsplit_once(':') {
+                let host = host.trim().trim_matches(|c| c == '[' || c == ']');
+                if !host.is_empty()
+                    && let Ok(port) = port_str.trim().parse::<u16>()
+                    && port > 0
+                {
+                    endpoints.push((host.to_string(), port));
+                }
+            }
+        }
+        if !endpoints.is_empty() {
+            s.udp_telemetry_endpoints = Some(endpoints);
+        }
+    }
     s
 }
 
@@ -5271,50 +5475,84 @@ impl Default for AudioIniConfig {
 }
 
 impl AudioIniConfig {
-    /// Parses a root `audio.ini` document (`RBR!0x004d4a70`).
+    /// Parses a root `audio.ini` document (`RBR!0x004d4a70`, `A1-O4-6`).
+    ///
+    /// Exact retail `0x004d4c5d..0x004d4f04`: omitted `[AMP::SOUNDS]` keys default to `0.0f`
+    /// (`push 0x0`), parsed floats are unclamped (matching `Audio.ini:4` *"using larger numbers
+    /// than 1 is ok"*), and omitted `NumberChannels` defaults to `0` (all hardware channels).
     #[must_use]
     pub fn from_ini(doc: &IniDoc) -> Self {
-        let mut amp = AudioAmpSounds::retail_defaults();
+        let mut amp = AudioAmpSounds {
+            engine: 0.0,
+            engine_transmission: 0.0,
+            transmission_diff: 0.0,
+            turbo: 0.0,
+            blow_off_valve: 0.0,
+            driveshaft_broken: 0.0,
+            gravel_particles: 0.0,
+            squeeks: 0.0,
+            suspension: 0.0,
+            horn: 0.0,
+            helicopter: 0.0,
+            bird: 0.0,
+            wind: 0.0,
+            environmental_reflections: 0.0,
+            offtrack: 0.0,
+            pop: 0.0,
+            exhaust_pop: 0.0,
+            bang: 0.0,
+            ignition: 0.0,
+            engine_fire: 0.0,
+            broken_cooler: 0.0,
+            wiper_engine: 0.0,
+            wiper: 0.0,
+            impacts: 0.0,
+            impact_screams: 0.0,
+            servicepark_bg: 0.0,
+            servicepark_fx: 0.0,
+            rain: 0.0,
+        };
         if let Some(sec) = doc.section("AMP::SOUNDS") {
-            let get = |k: &str, def: f32| {
-                sec.get_f32(k).map_or(def, |v| v.clamp(0.0, 2.0))
+            let get = |k: &str| {
+                sec.get_f32(k).filter(|v| v.is_finite()).unwrap_or(0.0)
             };
-            amp.engine = get("Engine", amp.engine);
-            amp.engine_transmission = get("EngineTransmission", amp.engine_transmission);
-            amp.transmission_diff = get("TransmissionDiff", amp.transmission_diff);
-            amp.turbo = get("Turbo", amp.turbo);
-            amp.blow_off_valve = get("BlowOffValve", amp.blow_off_valve);
-            amp.driveshaft_broken = get("DriveShaftBroken", amp.driveshaft_broken);
-            amp.gravel_particles = get("GravelParticles", amp.gravel_particles);
-            amp.squeeks = get("Squeeks", amp.squeeks);
-            amp.suspension = get("Suspension", amp.suspension);
-            amp.horn = get("Horn", amp.horn);
-            amp.helicopter = get("Helicopter", amp.helicopter);
-            amp.bird = get("Bird", amp.bird);
-            amp.wind = get("Wind", amp.wind);
+            amp.engine = get("Engine");
+            amp.engine_transmission = get("EngineTransmission");
+            amp.transmission_diff = get("TransmissionDiff");
+            amp.turbo = get("Turbo");
+            amp.blow_off_valve = get("BlowOffValve");
+            amp.driveshaft_broken = get("DriveShaftBroken");
+            amp.gravel_particles = get("GravelParticles");
+            amp.squeeks = get("Squeeks");
+            amp.suspension = get("Suspension");
+            amp.horn = get("Horn");
+            amp.helicopter = get("Helicopter");
+            amp.bird = get("Bird");
+            amp.wind = get("Wind");
             // Retail `audio.ini` uses misspelled `EnviormentalReflections` (`RBR!0x004d4a70`);
             // also accept standard spelling as fallback if a user corrected it.
             amp.environmental_reflections = sec
                 .get_f32("EnviormentalReflections")
                 .or_else(|| sec.get_f32("EnvironmentalReflections"))
-                .map_or(amp.environmental_reflections, |v| v.clamp(0.0, 2.0));
-            amp.offtrack = get("Offtrack", amp.offtrack);
-            amp.pop = get("Pop", amp.pop);
-            amp.exhaust_pop = get("ExhaustPop", amp.exhaust_pop);
-            amp.bang = get("Bang", amp.bang);
-            amp.ignition = get("Ignition", amp.ignition);
-            amp.engine_fire = get("Enginefire", amp.engine_fire);
-            amp.broken_cooler = get("BrokenCooler", amp.broken_cooler);
-            amp.wiper_engine = get("WiperEngine", amp.wiper_engine);
-            amp.wiper = get("Wiper", amp.wiper);
-            amp.impacts = get("Impacts", amp.impacts);
-            amp.impact_screams = get("ImpactScreams", amp.impact_screams);
-            amp.servicepark_bg = get("Servicepark_BG", amp.servicepark_bg);
-            amp.servicepark_fx = get("Servicepark_FX", amp.servicepark_fx);
-            amp.rain = get("Rain", amp.rain);
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            amp.offtrack = get("Offtrack");
+            amp.pop = get("Pop");
+            amp.exhaust_pop = get("ExhaustPop");
+            amp.bang = get("Bang");
+            amp.ignition = get("Ignition");
+            amp.engine_fire = get("Enginefire");
+            amp.broken_cooler = get("BrokenCooler");
+            amp.wiper_engine = get("WiperEngine");
+            amp.wiper = get("Wiper");
+            amp.impacts = get("Impacts");
+            amp.impact_screams = get("ImpactScreams");
+            amp.servicepark_bg = get("Servicepark_BG");
+            amp.servicepark_fx = get("Servicepark_FX");
+            amp.rain = get("Rain");
         }
 
-        let mut number_channels = 64u32;
+        let mut number_channels = 0u32;
         let mut enable_eq_on_cars = false;
         if let Some(opt) = doc.section("OPTIONS::SOUNDS") {
             if let Some(n) = opt.get_u32("NumberChannels") {
@@ -5328,22 +5566,28 @@ impl AudioIniConfig {
         const BAND_KEYS: [&str; 10] = [
             "31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1KHz", "2KHz", "4KHz", "8KHz", "16KHz",
         ];
-        let mut eq_noload = [[0.0f32; 10]; 8];
-        let mut eq_fullload = [[0.0f32; 10]; 8];
+        // Retail `RBR!0x004d4f30..0x004d5146` (`A1-O1-7`): missing `[EQ_*::CAR1..8]` keys default
+        // to `1.0f` (`0x3f800000`) and parsed floats are NOT clamped (`0x00495c10 -> atof`).
+        let mut eq_noload = [[1.0f32; 10]; 8];
+        let mut eq_fullload = [[1.0f32; 10]; 8];
         for car_idx in 0..8usize {
             let nl_sec = format!("EQ_NOLOAD::CAR{}", car_idx + 1);
             if let Some(sec) = doc.section(&nl_sec) {
                 for (bi, key) in BAND_KEYS.iter().enumerate() {
-                    if let Some(v) = sec.get_f32(key) {
-                        eq_noload[car_idx][bi] = v.clamp(-2.0, 12.0);
+                    if let Some(v) = sec.get_f32(key)
+                        && v.is_finite()
+                    {
+                        eq_noload[car_idx][bi] = v;
                     }
                 }
             }
             let fl_sec = format!("EQ_FULLLOAD::CAR{}", car_idx + 1);
             if let Some(sec) = doc.section(&fl_sec) {
                 for (bi, key) in BAND_KEYS.iter().enumerate() {
-                    if let Some(v) = sec.get_f32(key) {
-                        eq_fullload[car_idx][bi] = v.clamp(-2.0, 12.0);
+                    if let Some(v) = sec.get_f32(key)
+                        && v.is_finite()
+                    {
+                        eq_fullload[car_idx][bi] = v;
                     }
                 }
             }
@@ -5545,8 +5789,8 @@ impl CarsAudioIni {
         let Some(sec) = doc.section("CARS") else {
             return out;
         };
-        if let Some(v) = sec.get_f32("InsideCutFrequency") {
-            out.inside_cut_frequency = v.clamp(20.0, 20_000.0);
+        if let Some(v) = sec.get_f32("InsideCutFrequency").filter(|v| v.is_finite()) {
+            out.inside_cut_frequency = v;
         }
         for slot in 0..8usize {
             if let Some(stem) = sec.get_unquoted(&format!("Car{slot}")) {
@@ -5555,11 +5799,18 @@ impl CarsAudioIni {
                     out.car_eng_stems[slot] = Some(t.to_string());
                 }
             }
-            if let Some(v) = sec.get_f32(&format!("Car{slot}_LowShelfAmp")) {
+            if let Some(v) = sec
+                .get_f32(&format!("Car{slot}_LowShelfAmp"))
+                .filter(|v| v.is_finite())
+            {
                 out.low_shelf_amp[slot] = v;
             }
-            if let Some(v) = sec.get_f32(&format!("Car{slot}_LowShelfFrequency")) {
-                out.low_shelf_freq_hz[slot] = v.clamp(20.0, 2000.0);
+            // Exact `RBR!0x004b1b31..0x004b1b49` (`A1-O4-10`): default `300.0f` stored unclamped.
+            if let Some(v) = sec
+                .get_f32(&format!("Car{slot}_LowShelfFrequency"))
+                .filter(|v| v.is_finite())
+            {
+                out.low_shelf_freq_hz[slot] = v;
             }
         }
         out
@@ -5768,82 +6019,57 @@ pub struct PcFlaresConfig {
 }
 
 impl Default for PcFlaresConfig {
+    /// Compiled fallback values from `HedgeHog3D.dll!0x10072c8e..0x100735e1` (`A1-O4-8`):
+    /// `Max Angle = 60.0`, `Max Dazzle = 0.0`, `Max Flare Alpha = 0.0`, `Fade Speed = 0.5`,
+    /// empty `flares` when `Misc/PCFlares.ini` is absent.
     fn default() -> Self {
-        let mk = |size, position, texture: &str, mirror_texture, red, green, blue, alpha| {
-            PcFlareEntry {
-                size,
-                position,
-                texture: texture.to_string(),
-                mirror_texture,
-                red,
-                green,
-                blue,
-                alpha,
-            }
-        };
         Self {
-            max_angle_deg: 30.0,
-            max_dazzle: 0.3,
-            max_flare_alpha: 0.7,
-            fade_speed: 2.0,
-            flares: vec![
-                mk(512.0, 0.0, "sunflare02.dds", false, 255, 255, 255, 255),
-                mk(30.0, 0.4, "flare02.dds", true, 221, 138, 117, 255),
-                mk(96.0, 0.48, "flare03.dds", true, 250, 130, 112, 255),
-                mk(64.0, 0.68, "flare02.dds", true, 251, 210, 115, 255),
-                mk(150.0, 0.75, "flare02.dds", true, 233, 235, 131, 200),
-                mk(40.0, 0.82, "flare04.dds", true, 149, 255, 175, 255),
-                mk(350.0, 0.9, "flare03.dds", true, 98, 226, 249, 210),
-                mk(70.0, 1.1, "flare04.dds", true, 114, 173, 255, 255),
-                mk(40.0, -0.2, "flare03.dds", true, 250, 130, 112, 255),
-            ],
+            max_angle_deg: 60.0,
+            max_dazzle: 0.0,
+            max_flare_alpha: 0.0,
+            fade_speed: 0.5,
+            flares: Vec::new(),
         }
     }
 }
 
 impl PcFlaresConfig {
-    /// Parses `Misc/PCFlares.ini`, falling back cleanly to retail defaults on missing or invalid values.
+    /// Parses `Misc/PCFlares.ini` using exact `HedgeHog3D.dll!0x10072c8e..0x100735e1` compiled
+    /// fallbacks (`Max Flares = 10`, `Size = 64.0`, `Position = 0.0`, `Mirror Texture = true`,
+    /// `RGBA = 255`, `Max Angle = 60.0`, `Max Dazzle = 0.0`, `Max Flare Alpha = 0.0`,
+    /// `Fade Speed = 0.5`, unclamped finite floats, `A1-O4-8`).
     #[must_use]
     pub fn from_ini(doc: &IniDoc) -> Self {
         let def = Self::default();
         let settings = doc.section("Settings");
-        let clamp_f = |v: Option<f32>, lo: f32, hi: f32, fallback: f32| {
-            v.filter(|x| x.is_finite())
-                .map_or(fallback, |x| x.clamp(lo, hi))
+        let finite_or = |v: Option<f32>, fallback: f32| {
+            v.filter(|x| x.is_finite()).unwrap_or(fallback)
         };
         let max_flares = settings
             .and_then(|s| s.get_f32("Max Flares"))
             .filter(|x| x.is_finite())
-            .map_or(def.flares.len(), |n| n.round().clamp(0.0, 64.0) as usize);
-        let max_angle_deg = clamp_f(
+            .map_or(10usize, |n| n.max(0.0).trunc() as usize);
+        let max_angle_deg = finite_or(
             settings.and_then(|s| s.get_f32("Max Angle")),
-            0.0,
-            180.0,
             def.max_angle_deg,
         );
-        let max_dazzle = clamp_f(
+        let max_dazzle = finite_or(
             settings.and_then(|s| s.get_f32("Max Dazzle")),
-            0.0,
-            1.0,
             def.max_dazzle,
         );
-        let max_flare_alpha = clamp_f(
+        let max_flare_alpha = finite_or(
             settings.and_then(|s| s.get_f32("Max Flare Alpha")),
-            0.0,
-            2.0,
             def.max_flare_alpha,
         );
-        let fade_speed = clamp_f(
+        let fade_speed = finite_or(
             settings.and_then(|s| s.get_f32("Fade Speed")),
-            0.05,
-            100.0,
             def.fade_speed,
         );
-        let clamp_u8 = |v: Option<f32>, fallback: u8| {
+        let to_u8 = |v: Option<f32>, fallback: u8| {
             v.filter(|x| x.is_finite())
                 .map_or(fallback, |x| x.round().clamp(0.0, 255.0) as u8)
         };
-        let mut flares = Vec::with_capacity(max_flares);
+        let mut flares = Vec::with_capacity(max_flares.min(128));
         for idx in 0..max_flares {
             let sec_name = format!("Flare{idx}");
             let Some(sec) = doc.section(&sec_name) else {
@@ -5853,22 +6079,16 @@ impl PcFlaresConfig {
                 .get_unquoted("Texture")
                 .map(|s| s.trim().replace('\\', "/"))
                 .unwrap_or_default();
-            if tex.is_empty() {
-                continue;
-            }
             flares.push(PcFlareEntry {
-                size: clamp_f(sec.get_f32("Size"), 0.0, 4096.0, 64.0),
-                position: clamp_f(sec.get_f32("Position"), -4.0, 4.0, 0.0),
+                size: finite_or(sec.get_f32("Size"), 64.0),
+                position: finite_or(sec.get_f32("Position"), 0.0),
                 texture: tex,
-                mirror_texture: sec.get_bool("Mirror Texture").unwrap_or(false),
-                red: clamp_u8(sec.get_f32("Red"), 255),
-                green: clamp_u8(sec.get_f32("Green"), 255),
-                blue: clamp_u8(sec.get_f32("Blue"), 255),
-                alpha: clamp_u8(sec.get_f32("Alpha"), 255),
+                mirror_texture: sec.get_bool("Mirror Texture").unwrap_or(true),
+                red: to_u8(sec.get_f32("Red"), 255),
+                green: to_u8(sec.get_f32("Green"), 255),
+                blue: to_u8(sec.get_f32("Blue"), 255),
+                alpha: to_u8(sec.get_f32("Alpha"), 255),
             });
-        }
-        if flares.is_empty() && max_flares > 0 {
-            flares = def.flares;
         }
         Self {
             max_angle_deg,
@@ -6068,14 +6288,50 @@ Active = false
             "holding full lock with raw != prev at 27 m/s should decay via FallRate*0.5 toward 0.5, got {hi_decay}"
         );
 
-        // Parabolic stick (`sign(x) * x^2`) with speed fade: raw=0.5 != prev=0.0 -> 0.25 at 0 m/s,
-        // while raw == prev == 0.5 returns 0.5 immediately per 0x0048af90.
-        let stick_low = cfg.steer_stick.step(0.5, 0.0, 0.0, 0.016);
+        // Retail `RBR!0x0048bb70` + `0x0048b310` (`A1-O3-1`): `Parabolic = true` preserves the
+        // `(c1 = 1.0, c2 = 0.0, c3 = 0.0)` linear coefficients until the player adjusts `CURVE1`/`CURVE2`.
+        assert_eq!(cfg.steer_stick.curve_c1, 1.0);
+        assert_eq!(cfg.steer_stick.curve_c2, 0.0);
+        assert_eq!(cfg.steer_stick.curve_c3, 0.0);
+        let stick_linear = cfg.steer_stick.step(0.5, 0.0, 0.0, 0.016);
+        assert!(
+            (stick_linear - 0.5).abs() < 1e-5,
+            "default parabolic=true with c1=1 must stay linear (0.5), got {stick_linear}"
+        );
+        let stick_linear_hi = cfg.steer_stick.step(-0.5, 0.0, 27.0, 0.016);
+        assert!(
+            (stick_linear_hi + 0.25).abs() < 1e-5,
+            "default parabolic=true at 27 m/s speed_scale=0.5 must give -0.25, got {stick_linear_hi}"
+        );
+        // Explicit `CURVE1` polynomial (`c1=0, c2=1, c3=0`) applies `sign(x) * x^2`:
+        let mut custom_stick = cfg.steer_stick;
+        custom_stick.set_curve_coeff(1, 1.0);
+        let stick_low = custom_stick.step(0.5, 0.0, 0.0, 0.016);
         assert!((stick_low - 0.25).abs() < 1e-5, "expected 0.25, got {stick_low}");
-        let stick_same = cfg.steer_stick.step(0.5, 0.5, 0.0, 0.016);
+        let stick_same = custom_stick.step(0.5, 0.5, 0.0, 0.016);
         assert!((stick_same - 0.5).abs() < 1e-6, "expected 0.5, got {stick_same}");
-        let stick_hi = cfg.steer_stick.step(-0.5, 0.0, 27.0, 0.016);
+        let stick_hi = custom_stick.step(-0.5, 0.0, 27.0, 0.016);
         assert!((stick_hi + 0.125).abs() < 1e-5, "expected -0.125, got {stick_hi}");
+
+        // `A1-O3-2`: retail empty-INI defaults (`0.3` / `0.5`), ignored stick/axis RiseRate/FallRate,
+        // and unclamped `max_speed_fade = 1.0` (`RBR!0x0048b3f3`, `0x0048b456`, `0x0048a4e0`).
+        let empty_cfg = parse_input_filter_ini(&IniDoc::parse_str(""));
+        assert!((empty_cfg.steer_digital.rise_rate - 0.3).abs() < 1e-6);
+        assert!((empty_cfg.steer_digital.fall_rate - 0.5).abs() < 1e-6);
+        let ignored_rates = parse_input_filter_ini(&IniDoc::parse_str(
+            "[STEER::BUTTON_DIGITAL]\nRiseRate = 45.0\nFallRate = 55.0\nMaxSpeedFade = 1.0\nMaxSpeedFadeSpeed = 150.0\n\
+             [STEER::STICK]\nRiseRate = 8.0\nFallRate = 9.0\n\
+             [STEER::AXIS]\nRiseRate = 6.0\nFallRate = 7.0\n",
+        ));
+        assert!((ignored_rates.steer_digital.rise_rate - 45.0).abs() < 1e-5);
+        assert!((ignored_rates.steer_digital.fall_rate - 55.0).abs() < 1e-5);
+        assert!((ignored_rates.steer_digital.max_speed_fade - 1.0).abs() < 1e-6);
+        assert!((ignored_rates.steer_digital.max_speed_fade_speed - 150.0).abs() < 1e-5);
+        assert!(ignored_rates.steer_digital.speed_scale(200.0).abs() < 1e-6);
+        assert_eq!(ignored_rates.steer_stick.rise_rate, 0.0);
+        assert_eq!(ignored_rates.steer_stick.fall_rate, 0.0);
+        assert_eq!(ignored_rates.steer_axis.rise_rate, 0.0);
+        assert_eq!(ignored_rates.steer_axis.fall_rate, 0.0);
 
         // Inactive axis passes through untouched.
         assert!((cfg.steer_axis.step(0.73, 0.0, 40.0, 0.016) - 0.73).abs() < 1e-6);
@@ -6410,19 +6666,26 @@ EnableEQOnCars=true
         assert_eq!(presets.len(), 1);
         assert!((presets[0].superbowl_scale - 12.5).abs() < 1e-6);
 
+        // A1-O4-8: `PcFlaresConfig::default()` matches `HedgeHog3D.dll!0x10072c8e..0x100735e1`
+        // compiled fallbacks (`Max Angle = 60`, `Max Dazzle = 0`, `Max Flare Alpha = 0`,
+        // `Fade Speed = 0.5`, empty `flares` when `Misc/PCFlares.ini` is absent).
         let def_flares = PcFlaresConfig::default();
-        assert_eq!(def_flares.flares.len(), 9);
-        assert!((def_flares.max_dazzle - 0.3).abs() < 1e-6);
-        assert!((def_flares.max_flare_alpha - 0.7).abs() < 1e-6);
-        assert!((def_flares.fade_speed - 2.0).abs() < 1e-6);
-        assert_eq!(def_flares.flares[0].texture, "sunflare02.dds");
-        assert!(!def_flares.flares[0].mirror_texture);
-        assert!(def_flares.flares[1].mirror_texture);
+        assert_eq!(def_flares.flares.len(), 0);
+        assert!((def_flares.max_angle_deg - 60.0).abs() < 1e-6);
+        assert!((def_flares.max_dazzle - 0.0).abs() < 1e-6);
+        assert!((def_flares.max_flare_alpha - 0.0).abs() < 1e-6);
+        assert!((def_flares.fade_speed - 0.5).abs() < 1e-6);
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
         if root.join("misc.rbz").is_file() {
             let loaded = PcFlaresConfig::load_from_game_root(&root);
             assert_eq!(loaded.flares.len(), 9);
+            assert!((loaded.max_dazzle - 0.3).abs() < 1e-6);
+            assert!((loaded.max_flare_alpha - 0.7).abs() < 1e-6);
+            assert!((loaded.fade_speed - 2.0).abs() < 1e-6);
+            assert_eq!(loaded.flares[0].texture, "sunflare02.dds");
+            assert!(!loaded.flares[0].mirror_texture);
+            assert!(loaded.flares[1].mirror_texture);
             assert_eq!(loaded.flares[0].size, 512.0);
             assert_eq!(loaded.flares[8].position, -0.2);
             assert_eq!(loaded.flares[6].alpha, 210);
@@ -6600,8 +6863,8 @@ EnableEQOnCars=true
             (0.10, 0.10)
         );
 
-        // D3-1: `CarCameraDef::effective_near` uses `HedgeHog3D.dll!0x10066dc8` `clamp(0.1, 2.0)`
-        // (NOT NGP's `.dls`-only `<= 0.01 -> 0.5` fix, which belongs in `rbr_formats::dls`).
+        // D3-1 / A1-O4-9: `CarCameraDef::effective_near` uses `HedgeHog3D.dll!0x10066dc8` `max(0.1)`
+        // (no upper cap; NOT NGP's `.dls`-only `<= 0.01 -> 0.5` fix, which belongs in `rbr_formats::dls`).
         let cam_zero = CarCameraDef {
             fov_rad: 1.2,
             near: 0.0,
@@ -7113,5 +7376,286 @@ AmbientRed = 0.6
         assert_eq!(snow_hi.len(), 3);
         assert_eq!(snow_hi[1].particle_class, "g_snow2_particleclass");
         assert_eq!(retail_precip_box_tiers(true, 50.0, true).len(), 2);
+    }
+
+    #[test]
+    fn outer_r1_a1_track_weather_preset_preserves_stage_on_shared_tracksettings() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_a1_o1_5_weather_{}",
+            std::process::id()
+        ));
+        let maps = tmp.join("Maps");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&maps).unwrap();
+        std::fs::write(
+            maps.join("TrackSettings.ini"),
+            r#"
+[04O_M_heavyrain_heavycloud]
+SunDir = 0.1 0.2 0.3
+Ambient = 0.2 0.2 0.2
+
+[72M_crisp_clear]
+SunDir = 0.8 0.5 0.1
+Ambient = 0.7 0.7 0.7
+"#,
+        )
+        .unwrap();
+        let preset = load_track_weather_preset(&tmp, "track-72_M", WeatherPresetKind::HeavyRain, 1.0);
+        assert!(
+            preset.section_name.eq_ignore_ascii_case("72M_crisp_clear"),
+            "stage 72 must preserve its own SunDir/lighting section instead of stealing 04O_M_heavyrain_heavycloud, got {}",
+            preset.section_name
+        );
+        assert!((preset.sun_dir[0] - 0.8).abs() < 1e-4);
+        assert_eq!(preset.kind, WeatherPresetKind::HeavyRain);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_r1_a1_ngp_bool_strict_one_telemetry_keys_and_audio_eq_defaults() {
+        // A1-O1-6: NGP.dll!0x1006df30 uses `atoi == 1` (so `2` and `-1` evaluate to `false`).
+        let ngp_doc = IniDoc::parse_str(
+            r#"
+[NGP]
+fixVSync = 2
+centerMenu = -1
+fixAspectRatio = 1
+telemetryRecording = 1
+telemetryTics = 6
+udpTelemetry = 1
+udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
+"#,
+        );
+        let ngp = parse_ngp_ini_settings(&ngp_doc);
+        assert!(!ngp.fix_vsync, "fixVSync=2 must be false per NGP!0x1006df30");
+        assert!(!ngp.center_menu, "centerMenu=-1 must be false per NGP!0x1006df30");
+        assert!(ngp.fix_aspect_ratio);
+        assert!(ngp.telemetry_recording);
+        assert_eq!(ngp.telemetry_tics, 6);
+        assert!(ngp.udp_telemetry);
+        assert_eq!(
+            ngp.udp_telemetry_endpoints.as_deref(),
+            Some(&[("192.168.1.50".to_string(), 7000), ("127.0.0.1".to_string(), 6777)][..])
+        );
+
+        // A1-O1-7: missing [EQ_*::CAR*] keys default to 1.0f (`0x3f800000`) and parsed floats are unclamped.
+        let eq_doc = IniDoc::parse_str("[EQ_NOLOAD::CAR1]\n31Hz=15.5\n");
+        let audio = AudioIniConfig::from_ini(&eq_doc);
+        assert!((audio.eq_noload[0][0] - 15.5).abs() < 1e-5, "unclamped EQ float");
+        assert!((audio.eq_noload[0][1] - 1.0).abs() < 1e-5, "missing EQ key defaults to 1.0f");
+        assert!((audio.eq_fullload[3][5] - 1.0).abs() < 1e-5, "missing EQ section defaults to 1.0f");
+    }
+
+    #[test]
+    fn outer_r4_a1_parser_clamps_and_compiled_defaults_match_binaries() {
+        // A1-O4-1: RBRHUD Rotating gauge rotationSpeed / springConstant / dampingRatio unclamped.
+        let hud_ini = "[main]\ntexture = base.dds\nremapped = live.dds\natlas = atlas.ini\n\
+            [gearboxtemp]\ntype = rotating\ndata = gearboxtemp\ntexture = needle.dds\n\
+            rotationspeed = 0.02\nspringconstant = 0.005\ndampingratio = -0.1\n";
+        let layout = crate::rbrhud::RbrHudGaugeConfig::parse(hud_ini).expect("parse RBRHUD gauge");
+        let crate::rbrhud::RbrHudDrawableKind::Rotating {
+            rotation_speed,
+            spring_constant,
+            damping_ratio,
+            ..
+        } = &layout.drawables[0].kind
+        else {
+            panic!("expected Rotating drawable");
+        };
+        assert!((rotation_speed - 0.02).abs() < 1e-6);
+        assert!((spring_constant - 0.005).abs() < 1e-6);
+        assert!((damping_ratio - (-0.1)).abs() < 1e-6);
+
+        // A1-O4-2 / A1-R4-2: CookTorranceM = 0 preserved verbatim (not clamped to 0.001) & all
+        // shader settings stored unclamped (> 32.0, < 0.0, > 128.0) per `HedgeHog3D.dll!0x1007b5db..0x1007b7ce`.
+        let sh_doc = IniDoc::parse_str(
+            "[CarPaintInt]\nCookTorranceM = 0\n\
+             [CarPaint]\nCookTorranceM = 200.0\nKa = 41.0\nKd = 42.0\nKf = 43.0\n\
+             CookTorranceB = 44.0\nCookTorranceKs = 45.0\nFresnelMin = -0.5\n\
+             FresnelMax = 46.0\nFresnelPower = 40.0\n",
+        );
+        let sh = parse_car_shader_settings(&sh_doc);
+        assert_eq!(sh.materials.get("carpaintint").unwrap().cook_torrance_m, 0.0);
+        let cp = sh.materials.get("carpaint").unwrap();
+        assert_eq!(cp.cook_torrance_m, 200.0);
+        assert_eq!(cp.ka, 41.0);
+        assert_eq!(cp.kd, 42.0);
+        assert_eq!(cp.kf, 43.0);
+        assert_eq!(cp.cook_torrance_b, 44.0);
+        assert_eq!(cp.cook_torrance_ks, 45.0);
+        assert_eq!(cp.fresnel_min, -0.5);
+        assert_eq!(cp.fresnel_max, 46.0);
+        assert_eq!(cp.fresnel_power, 40.0);
+
+        // A1-O4-3: [LightN] Size = 0 preserved, missing Size -> 1.0, Texture / Fade In/Out Time parsed.
+        let car_doc = IniDoc::parse_str(
+            "[Point_light_lf]\nPos = 0.5 2.0 0.5\nNormal = 0 1 0\n\
+             [Point_light_rf]\nPos = -0.5 2.0 0.5\nNormal = 0 1 0\n",
+        );
+        let car_ini = parse_car_ini(&car_doc);
+        let set_doc = IniDoc::parse_str(
+            "[Light0]\nId = 0\nCar Part = Point_light_lf\nSize = 0\nTexture = Light2.dds\n\
+             Fade In Time = 0.25\nFade Out Time = 0.5\nRed = NaN\nGreen = 128\nBlue = 300\n\
+             [Light1]\nId = 1\nCar Part = Point_light_rf\n",
+        );
+        let flares = car_ini.resolve_light_flares(Some(&set_doc));
+        assert_eq!(flares.len(), 2);
+        assert_eq!(flares[0].size, 0.0);
+        assert_eq!(flares[0].color_rgb[0], 1.0, "NaN Red must fall back to 255 -> 1.0");
+        assert!((flares[0].color_rgb[1] - 128.0 / 255.0).abs() < 1e-6);
+        assert!(
+            (flares[0].color_rgb[2] - 44.0 / 255.0).abs() < 1e-6,
+            "Blue = 300 must wrap low byte (300 & 0xff = 44) per HedgeHog3D!0x100173c6, got {}",
+            flares[0].color_rgb[2]
+        );
+        assert_eq!(flares[0].texture, "Light2.dds");
+        assert!((flares[0].fade_in_time_s - 0.25).abs() < 1e-6);
+        assert!((flares[0].fade_out_time_s - 0.5).abs() < 1e-6);
+        assert_eq!(flares[1].size, 1.0);
+        assert_eq!(flares[1].texture, "Light.tga");
+        assert_eq!(flares[1].fade_in_time_s, 1.0);
+        assert_eq!(flares[1].fade_out_time_s, 1.0);
+
+        // A1-O4-4: Minimal SunDir-only TrackSettings section gets HedgeHog3D compiled defaults.
+        let ts_doc = IniDoc::parse_str("[5O_N_norain_lightcloud]\nSunDir = -0.36 -0.80 0.48\n");
+        let ts = parse_track_settings_ini(&ts_doc);
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].car_ambient_lighting, 1.0);
+        assert_eq!(ts[0].car_diffuse_lighting, 1.0);
+        assert!(!ts[0].use_fog);
+        assert_eq!(ts[0].fog_end, 1000.0);
+        assert!((ts[0].skybox_scale - 30.6).abs() < 1e-5);
+        assert!((ts[0].superbowl_scale - 0.8).abs() < 1e-5);
+        assert!((ts[0].cloud_scale - 1.2).abs() < 1e-5);
+        assert_eq!(ts[0].ambient_rgb, [0.0, 0.0, 0.0]);
+
+        // A1-O4-5: DlsAcousticReflections::sample preserves sub-meter distances & caps at 0x60c0 samples.
+        let refl = crate::dls::DlsAcousticReflections {
+            dist_l: vec![crate::dls::DlsReflectionKey { distance_m: 0.0, value: 0.373 }],
+            dist_r: vec![crate::dls::DlsReflectionKey { distance_m: 0.0, value: 240.0 }],
+            gain_l: vec![],
+            gain_r: vec![],
+        };
+        let (dl, dr, _, _) = refl.sample(10.0);
+        assert!((dl - 0.373).abs() < 1e-6);
+        assert!((dr - (24_768.0 * 340.0 / 44_100.0)).abs() < 1e-4);
+
+        // A1-O4-6: AudioIniConfig::from_ini allows > 2.0 and defaults omitted keys/channels to 0.
+        let aud = AudioIniConfig::from_ini(&IniDoc::parse_str("[AMP::SOUNDS]\nEngine = 3.5\n"));
+        assert!((aud.amp.engine - 3.5).abs() < 1e-6);
+        assert_eq!(aud.amp.turbo, 0.0);
+        assert_eq!(aud.number_channels, 0);
+
+        // A1-O4-7: LmDriverConfig::default() matches LocoMotion.dll compiled fallbacks.
+        let lm = crate::digidash::LmDriverConfig::default();
+        assert_eq!(lm.frame_steeringwheel_gear_start, 55.0);
+        assert_eq!(lm.frame_steeringwheel_gear, 60.0);
+        assert_eq!(lm.len_steer_to_gear, 1.0);
+        assert_eq!(lm.len_gear_to_pushed, 0.1);
+        assert_eq!(lm.len_steer_to_handbrake, 1.0);
+        assert_eq!(lm.len_handbrake_to_pulled, 0.2);
+        assert_eq!(lm.len_gear_to_handbrake, 0.5);
+
+        // A1-O4-8: PcFlaresConfig::from_ini preserves empty flares and unclamped Flare0 fields.
+        let pf = PcFlaresConfig::from_ini(&IniDoc::parse_str(
+            "[Settings]\nMax Flares = 1\nMax Flare Alpha = 3.5\n[Flare0]\nSize = 5000\nPosition = 5.0\n",
+        ));
+        assert!((pf.max_flare_alpha - 3.5).abs() < 1e-5);
+        assert_eq!(pf.flares.len(), 1);
+        assert_eq!(pf.flares[0].size, 5000.0);
+        assert_eq!(pf.flares[0].position, 5.0);
+        assert!(pf.flares[0].mirror_texture);
+        assert!(PcFlaresConfig::from_ini(&IniDoc::parse_str("[Settings]\nMax Flares = 4\n")).flares.is_empty());
+
+        // A1-O4-9 / A1-R4-2: CarCameraDef preserves Favorit FOV = 1.9999 (~114.59 deg), widescreen
+        // Hor+ FOV > 110 deg, Near > 2.0, and Backup_Near > 2.0.
+        let cam_doc = IniDoc::parse_str(
+            "[Cam_internal]\nPos = 0 0 0\nTarget = 0 1 0\nFOV = 1.9999\nNear = 5.0\n\
+             [Cam_bonnet]\nBackup_Pos = 0 0 0\nBackup_Target = 0 1 0\nBackup_Near = 3.5\n",
+        );
+        let c_ini = parse_car_ini(&cam_doc);
+        let int_cam = c_ini.internal.as_ref().unwrap();
+        assert!((int_cam.fov_deg() - 1.9999_f32.to_degrees()).abs() < 1e-3);
+        for aspect in [0.5_f32, 16.0 / 9.0, 4.0] {
+            let expected_wide = 2.0
+                * ((1.9999_f32.to_degrees() * 0.75 * 0.5).to_radians().tan() * aspect)
+                    .atan()
+                    .to_degrees();
+            assert!(
+                (int_cam.widescreen_fov_x_deg(aspect) - expected_wide).abs() < 1e-3,
+                "widescreen_fov_x_deg must not clamp FOV to 110 deg or aspect to [1.0, 3.5] (aspect={aspect}, expected={expected_wide}, got={})",
+                int_cam.widescreen_fov_x_deg(aspect)
+            );
+        }
+        assert_eq!(int_cam.effective_near(), 5.0);
+        assert_eq!(c_ini.bonnet.as_ref().unwrap().effective_near(), 3.5);
+        let ov_ini = CarCameraOverrides::default().apply_to_car_ini(&c_ini, Some(2.1));
+        assert!((ov_ini.internal.as_ref().unwrap().fov_rad - 2.1).abs() < 1e-6);
+
+        // A1-O4-10 / A1-R4-2: CarsAudioIni LowShelfFrequency (> 2000) & InsideCutFrequency (> 20000) unclamped.
+        let ca = CarsAudioIni::from_ini(&IniDoc::parse_str(
+            "[CARS]\nInsideCutFrequency = 25000\nCar0_LowShelfFrequency = 2500\n",
+        ));
+        assert_eq!(ca.inside_cut_frequency, 25000.0);
+        assert_eq!(ca.low_shelf_freq_hz[0], 2500.0);
+
+        // A1-O4-13: NGP settings preserve values above synthetic caps while keeping ffbRate/inputRate [0, 1000].
+        let ngp = parse_ngp_ini_settings(&IniDoc::parse_str(
+            "[NGP]\nForceFeedbackSensitivityTarmac = 1500\nffbDeadZone = 0.4\n\
+             ffbDeadZoneThreshold = 0.8\ntelemetryTics = 600\nffbRate = 1200\n",
+        ));
+        assert_eq!(ngp.ffb_sensitivity_tarmac, 1500.0);
+        assert_eq!(ngp.ffb_deadzone, 0.4);
+        assert_eq!(ngp.ffb_deadzone_threshold, 0.8);
+        assert_eq!(ngp.telemetry_tics, 600);
+        assert_eq!(ngp.ffb_rate_hz, 1000);
+
+        // A6-O4-4 (profile.rs): pacenote_lead_s = 0.05 persists cleanly across save/load.
+        let mut prof = crate::profile::DriverProfile::new("LeadMinTest");
+        prof.pacenote_lead_s = 0.05;
+        let tmp_pro = std::env::temp_dir().join("rbr_outer_r4_lead_min.pro");
+        prof.save_pro(&tmp_pro).expect("save_pro");
+        let reloaded = crate::profile::DriverProfile::load_pro(&tmp_pro).expect("load_pro");
+        let _ = std::fs::remove_file(&tmp_pro);
+        assert!((reloaded.pacenote_lead_s - 0.05).abs() < 1e-4);
+
+        // A6-O4-6 (dls.rs): missing animation set returns None rather than another set.
+        let synth_dls = crate::dls::DlsFile {
+            major_version: 18,
+            minor_version: 0,
+            section_offsets: [-1; 10],
+            strings: Vec::new(),
+            animation_sets: vec![crate::dls::DlsAnimationSet {
+                name: "Driveline".to_string(),
+                anim_id_count: 0,
+                anim_ids: Vec::new(),
+                pacenotes: Vec::new(),
+                camera_cuts: Vec::new(),
+                animation_triggers: Vec::new(),
+                property_channels: Vec::new(),
+                far_clip_channel: None,
+                triggers: Vec::new(),
+                named_events: vec![crate::dls::DlsNamedEvent {
+                    name: "first".to_string(),
+                    field1: 0.0_f32.to_bits(),
+                    field2: 1.0_f32.to_bits(),
+                    field3: 1.0_f32.to_bits(),
+                    flags: 0,
+                }],
+                spline_data_offset: 0,
+            }],
+            camera_splines: Vec::new(),
+            camera_nodes: Vec::new(),
+            camera_descriptors: Vec::new(),
+            particle_emitters: Vec::new(),
+            sound_emitters: Vec::new(),
+            respawn_spheres: Vec::new(),
+            stop_control_sphere: None,
+            named_nodes: Vec::new(),
+            school_exercise: None,
+            acoustic_reflections: Default::default(),
+        };
+        assert!(crate::dls::DlsCameraTimelinePlayer::from_dls(&synth_dls, "redbull_cam", "ev").is_none());
+        assert!(crate::dls::DlsCameraTimelinePlayer::from_dls(&synth_dls, "Driveline", "first").is_some());
     }
 }

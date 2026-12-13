@@ -1786,12 +1786,12 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
         let cross_idx = probe_res
             .recording
             .frames
-            .windows(2)
-            .position(|w| w[0].speed_kmh > 5.45 && w[1].speed_kmh <= 5.40)
+            .windows(4)
+            .position(|w| w[0].speed_kmh > 5.45 && w[3].speed_kmh <= 5.35)
             .expect("braking trace must cross 1.5 m/s (5.4 km/h)");
-        // Start the 4-tick `0x20` window on the tick BEFORE crossing so tick 0 (`rep == 0`) is
+        // Start the 4-tick `0x20` window on `w[0]` (`cross_idx`) so tick 0 (`rep == 0`) is
         // strictly > 1.5 m/s and tick 1..3 drop <= 1.5 m/s.
-        let brake_before_cfh = (cross_idx as u16).saturating_sub(151).max(1);
+        let brake_before_cfh = (cross_idx as u16).saturating_sub(150).max(1);
         let run_rle_split = |cfh_splits: &[u16], use_cfh: bool| {
             let mut pkts = vec![
                 RplInputPacket {
@@ -2000,13 +2000,73 @@ fn g1_8_tv_camera_same_zone_restart_snap_and_fixed_angle_plus_node_target_dls() 
                 let f1 = ctrl.evaluate(sample_d, Vec3::ZERO, Vec3::ZERO, 0.016);
                 let f2 = ctrl.evaluate(sample_d, Vec3::new(25.0, -25.0, 0.0), Vec3::ZERO, 0.016);
                 if f1.active_cam_id == z.cam_id && f2.active_cam_id == z.cam_id {
-                    let expected_target = phys_to_render(Vec3::from(tpos));
+                    // `A4-O4-3`: node-target cuts remain invariant to `car_pos_phys` (never track
+                    // the car), and match static `tpos` whenever the target node has no authored
+                    // `"Driveline"` `prop_kind 1..=4` animation channels.
                     assert!(
-                        (f1.target_render - expected_target).length() < 1e-3
-                            && (f2.target_render - expected_target).length() < 1e-3,
-                        "node-target cut cam {} must aim statically at resolved target node",
+                        (f1.target_render - f2.target_render).length() < 1e-3,
+                        "node-target cut cam {} must not track car_pos_phys",
                         z.cam_id
                     );
+                    let target_id = dls
+                        .camera_descriptors
+                        .iter()
+                        .find(|d| d.cam_id == z.cam_id)
+                        .map_or(0, |d| d.target_id);
+                    let target_animated = dls.driveline_set().is_some_and(|dl_set| {
+                        dl_set
+                            .property_channels
+                            .iter()
+                            .any(|c| c.target_id == target_id && matches!(c.prop_kind, 1..=4))
+                    });
+                    if !target_animated {
+                        let expected_target = phys_to_render(Vec3::from(tpos));
+                        assert!(
+                            (f1.target_render - expected_target).length() < 1e-3,
+                            "static node-target cut cam {} must aim at resolved target node",
+                            z.cam_id
+                        );
+                    } else if let Some(dl_set) = dls.driveline_set() {
+                        // `A4-O4-3-TEST`: verify animated `TracksideLookAtNode` target matches exact
+                        // authored `"Driveline"` `prop_kind == 4` spline or `1..=3` XYZ curve at `sample_d`!
+                        let node = dls.camera_nodes.iter().find(|n| n.id == target_id);
+                        let expected_phys = if let Some(n) = node
+                            && (n.path_group != 0 || n.path_spline != 0)
+                            && let Some(sp_ch) = dl_set
+                                .property_channels
+                                .iter()
+                                .find(|c| c.target_id == target_id && c.prop_kind == 4)
+                            && let Some(arc_m) = sp_ch.sample(sample_d)
+                            && let Some(sp) = dls
+                                .camera_splines
+                                .iter()
+                                .find(|s| s.group_id == n.path_group && s.spline_id == n.path_spline)
+                            && let Some(pos) = sp.eval_at_distance(arc_m)
+                        {
+                            Vec3::from(pos)
+                        } else {
+                            let mut pos = node.map_or(tpos, |n| n.pos_phys);
+                            for ch in &dl_set.property_channels {
+                                if ch.target_id == target_id {
+                                    match ch.prop_kind {
+                                        1 => if let Some(v) = ch.sample(sample_d) { pos[0] = v; },
+                                        2 => if let Some(v) = ch.sample(sample_d) { pos[1] = v; },
+                                        3 => if let Some(v) = ch.sample(sample_d) { pos[2] = v; },
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Vec3::from(pos)
+                        };
+                        let expected_target = phys_to_render(expected_phys);
+                        assert!(
+                            (f1.target_render - expected_target).length() < 1e-2,
+                            "A4-O4-3-TEST: animated node-target cut cam {} must aim at evaluated animated target (got {:?}, expected {:?})",
+                            z.cam_id,
+                            f1.target_render,
+                            expected_target
+                        );
+                    }
                     node_target_checked += 1;
                 }
             }
@@ -2703,10 +2763,13 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     for _ in 0..12 {
         live_sim.step_fixed_once(&stage, rev_in);
     }
+    // `A2-O3-3` (`RBR!0x005093f2..0x00509475`, `NGP.dll!0x1004740e..0x10047463`): rejecting Reverse
+    // above 3 m/s drops to Neutral cleanly without subtracting `-0.08` from `gear_health[0]`.
     assert!(
-        (live_sim.state.gearbox_health - 0.92).abs() < 1e-4,
-        "live held H-shifter Reverse debounce must charge -0.08 once (0.92), got {}",
-        live_sim.state.gearbox_health
+        (live_sim.state.gearbox_health - 1.0).abs() < 1e-4 && live_sim.state.gear_idx == 1,
+        "live held H-shifter Reverse lockout must drop to Neutral without -0.08 wear (health={}, gear={})",
+        live_sim.state.gearbox_health,
+        live_sim.state.gear_idx
     );
     live_sim.step_fixed_once(&stage, CarInputs { direct_gear: Some(2), ..base_in });
     for _ in 0..180 {
@@ -2718,8 +2781,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         "deterministic replay held Reverse + re-engage 1st must match live H-shifter bit-for-bit"
     );
 
-    // Releasing Reverse for 1 tick disarms held-gate lockout so a fresh second Reverse slam pays
-    // another -0.08 crunch (0.92 -> 0.84) and diverges from an unbroken 12-tick hold, matching live!
+    // Releasing Reverse for 1 tick and re-slamming Reverse preserves Neutral lockout and 1.0 health.
     let rpl_rev_reslam = make_rpl(vec![
         pkt(360, throttle_ctrl(0, 0)),
         pkt(5, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
@@ -2739,9 +2801,9 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     );
     assert_eq!(res_reslam.summary.shift_events, 1);
     assert!(
-        (res_hold.summary.final_gearbox_health - 0.92).abs() < 1e-4
-            && (res_reslam.summary.final_gearbox_health - 0.84).abs() < 1e-4,
-        "releasing Reverse gate must disarm lockout so a fresh slam charges wear again (hold={}, reslam={})",
+        (res_hold.summary.final_gearbox_health - 1.0).abs() < 1e-4
+            && (res_reslam.summary.final_gearbox_health - 1.0).abs() < 1e-4,
+        "A2-O3-3: Reverse lockout must keep gearbox_health = 1.0 (hold={}, reslam={})",
         res_hold.summary.final_gearbox_health,
         res_reslam.summary.final_gearbox_health
     );
@@ -2844,12 +2906,12 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     assert_eq!(res_600_rel.summary.shift_events, 1);
     assert_eq!(
         res_600_hold.summary.final_fingerprint, res_hold.summary.final_fingerprint,
-        "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold (live 0.92 health) bit-for-bit"
+        "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold bit-for-bit"
     );
     assert!(
-        (res_600_hold.summary.final_gearbox_health - 0.92).abs() < 1e-4
-            && (res_600_rel.summary.final_gearbox_health - 0.84).abs() < 1e-4,
-        "600 Hz zero-substep gate release must disarm Reverse lockout so a second slam pays wear (hold={}, rel={})",
+        (res_600_hold.summary.final_gearbox_health - 1.0).abs() < 1e-4
+            && (res_600_rel.summary.final_gearbox_health - 1.0).abs() < 1e-4,
+        "A2-O3-3: 600 Hz Reverse lockout preserves 1.0 health (hold={}, rel={})",
         res_600_hold.summary.final_gearbox_health,
         res_600_rel.summary.final_gearbox_health
     );
@@ -2933,34 +2995,24 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
 
         assert_eq!(
             res_same.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
-            "{hz} Hz same-sample queued+held Reverse must deduplicate to 1 charge (0.92)"
+            "{hz} Hz same-sample queued+held Reverse must match single queued Reverse bit-for-bit"
         );
         assert!(
-            (res_q1.summary.final_gearbox_health - 0.92).abs() < 1e-4
-                && (res_same.summary.final_gearbox_health - 0.92).abs() < 1e-4,
-            "{hz} Hz single / deduplicated Reverse charge must yield 0.92 health (q1={}, same={})",
-            res_q1.summary.final_gearbox_health,
-            res_same.summary.final_gearbox_health
+            (res_q1.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_same.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_q2.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_q_then_h.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_h_rel_on.summary.final_gearbox_health - 1.0).abs() < 1e-4
+                && (res_h_rel_before.summary.final_gearbox_health - 1.0).abs() < 1e-4,
+            "{hz} Hz Reverse lockouts must keep gearbox_health = 1.0 per RBR!0x005093f2 / NGP!0x1004740e"
         );
-        assert!(
-            (res_q2.summary.final_gearbox_health - 0.84).abs() < 1e-4,
-            "{hz} Hz two separate queued Reverse samples must charge 2x (0.84 vs 0.92), got {}",
-            res_q2.summary.final_gearbox_health
+        assert_eq!(
+            res_q_then_h.summary.trajectory_hash_u64, res_q2.summary.trajectory_hash_u64,
+            "{hz} Hz separate queued then fresh held Reverse must match two separate queued Reverse samples"
         );
-        assert!(
-            (res_q_then_h.summary.final_gearbox_health - 0.84).abs() < 1e-4
-                && res_q_then_h.summary.trajectory_hash_u64 == res_q2.summary.trajectory_hash_u64,
-            "{hz} Hz separate queued then fresh held Reverse must charge 2x (0.84), not merge across zero-substep ticks (got {})",
-            res_q_then_h.summary.final_gearbox_health
-        );
-        assert!(
-            (res_h_rel_on.summary.final_gearbox_health - 0.84).abs() < 1e-4
-                && (res_h_rel_before.summary.final_gearbox_health - 0.84).abs() < 1e-4
-                && res_h_rel_on.summary.trajectory_hash_u64
-                    == res_h_rel_before.summary.trajectory_hash_u64,
-            "{hz} Hz releasing held Reverse on the queued-Reverse sample must match releasing one zero-substep tick earlier (0.84; on={}, before={})",
-            res_h_rel_on.summary.final_gearbox_health,
-            res_h_rel_before.summary.final_gearbox_health
+        assert_eq!(
+            res_h_rel_on.summary.trajectory_hash_u64, res_h_rel_before.summary.trajectory_hash_u64,
+            "{hz} Hz releasing held Reverse on the queued-Reverse sample must match releasing one zero-substep tick earlier"
         );
     }
 }
@@ -3238,7 +3290,9 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
         "RG-11: B5 must exempt car damage from SeverityMax cap"
     );
 
-    // RG-3: B2 zone[1] (`min=0, max=40 km/h` from target=20 ± 20 fallback) fails if speed > 40 km/h!
+    // `A4-O3-1` (`RBR!0x00497dd0..0x00497e18`): speed-zone evaluation skips any zone with
+    // `min_speed_kmh == 0.0` OR `max_speed_kmh == 0.0`! On Rally School `B2` (`track-87_M.dls`),
+    // `zone[1]` resolves to `(0.0, 40.0)`, so crossing at 55 km/h MUST NOT fail `zone[1]`.
     if let Some(root) = game_root() {
         let b2_dls_path = root.join("Maps/track-87_M.dls");
         if b2_dls_path.is_file() {
@@ -3247,8 +3301,13 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
             let mut b2_fast = SchoolTriggerSession::for_lesson_with_dls(b2, Some(&b2_dls));
             b2_fast.update_with_inputs(55.0, 0.0, 1.0, 0.0, 0.0, Some(795.0), false, 0.1);
             assert!(
-                b2_fast.evaluate_pass().is_err(),
-                "RG-3: exceeding B2 zone[1] 40 km/h ceiling (min=0) must fail"
+                !b2_fast.hud_objective_prompt().contains("FAIL: ABOVE"),
+                "A4-O3-1: B2 zone[1] (min=0.0, max=40.0) must be skipped per RBR!0x00497dd0, got prompt: {}",
+                b2_fast.hud_objective_prompt()
+            );
+            assert!(
+                b2_fast.evaluate_exercise_grade(25.0, b2).is_ok(),
+                "A4-O3-1: B2 zone[1] (min=0.0, max=40.0) must not fail exercise grade at 55 km/h"
             );
         }
     }
@@ -3523,13 +3582,17 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
         StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
     ));
 
-    // RG-12: TelemetryData::total_steps uses vehicle.physics_steps when non-zero!
+    // RG-12 + A4-O3-4 (`NGP.dll!0x1005a8e6`): TelemetryData::total_steps scales our 300 Hz
+    // `vehicle.physics_steps` into NGP 7.5's exact 720 Hz substep counter (`1500 * 720 / 300 = 3600`).
     let veh_phys = VehicleState {
         physics_steps: 1500,
         ..VehicleState::default()
     };
     let pkt = NgpTelemetryPacket::from_live(&s_bw, &veh_phys, &CarInputs::default(), None, None, 0.016);
-    assert_eq!(pkt.total_steps, 1500, "RG-12: total_steps must come from physics substep counter");
+    assert_eq!(
+        pkt.total_steps, 3600,
+        "RG-12 / A4-O3-4: total_steps must scale 300 Hz physics_steps into NGP 720 Hz ticks"
+    );
 }
 
 #[test]

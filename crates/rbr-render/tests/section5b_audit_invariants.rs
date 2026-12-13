@@ -500,6 +500,9 @@ fn s5b_h10_car_light_flares_respect_hemisphere_normal_culling() {
             normal: [0.0, 0.0, -1.0],
             color_rgb: [1.0, 0.96, 0.86],
             size: 0.30,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         },
         CarLightFlareDef {
             id: 1,
@@ -509,6 +512,9 @@ fn s5b_h10_car_light_flares_respect_hemisphere_normal_culling() {
             normal: [0.0, 0.0, 1.0],
             color_rgb: [1.0, 0.08, 0.04],
             size: 0.25,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         },
     ];
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -1010,6 +1016,9 @@ fn s5b_m16_headlight_damage_extinguishes_beam_and_lit_mesh_and_zero_rgb_fallback
         normal: [0.0, 0.0, -1.0],
         color_rgb: [0.0, 0.0, 0.0],
         size: 0.30,
+        texture: "Light.tga".to_string(),
+        fade_in_time_s: 1.0,
+        fade_out_time_s: 1.0,
     }];
     // Road quad in front of the car (`-Z`, y = 0, CW viewed from above).
     let (r_vb, r_ib) = push_quad(
@@ -1470,6 +1479,9 @@ fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marsh
             normal: [0.0, 0.0, -1.0],
             color_rgb: [1.0, 1.0, 1.0],
             size: 0.25,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         });
     }
     let mut r_flare = Renderer::new_headless(&flare_scene).expect("flare renderer");
@@ -2232,4 +2244,562 @@ fn heldout_rerbr_round2_render_rr2_2_to_rr2_4() {
             g_scene.car_ground_offset_y
         );
     }
+}
+
+#[test]
+fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() {
+    // 1. `A5-O4-2`: `Renderer::break_skid_anchors()` purges airborne particles while preserving
+    //    ground skidmarks and cleanly resetting temporal post-process/sun-flare/shadow caches.
+    let mut fx_scene = SceneData::new();
+    fx_scene.atmosphere = Atmosphere::default();
+    let mut r_fx = Renderer::new_headless(&fx_scene).expect("fx renderer");
+    let w0 = WheelEffectInput {
+        grounded: true,
+        contact_pos: Vec3::new(0.0, 0.0, -2.0),
+        contact_normal: Vec3::Y,
+        spray_origin: Vec3::new(0.0, 0.2, -2.0),
+        velocity: Vec3::new(0.0, 0.0, -15.0),
+        slip_ratio: 0.8,
+        slip_angle: 0.2,
+        normal_load: 4000.0,
+        tyre_width: 0.22,
+        surface: EffectSurfaceKind::Gravel,
+        water_depth_m: 0.0,
+        ..Default::default()
+    };
+    let mut w1 = w0;
+    w1.contact_pos.z = -2.6;
+    w1.spray_origin.z = -2.6;
+    r_fx.update_effects(&[w0, w0, w0, w0], 0.05);
+    r_fx.update_effects(&[w1, w1, w1, w1], 0.05);
+    let (skids_before, parts_before) = r_fx.effect_counts();
+    assert!(skids_before > 0 && parts_before > 0);
+    r_fx.break_skid_anchors();
+    let (skids_after, parts_after) = r_fx.effect_counts();
+    assert_eq!(parts_after, 0, "A5-O4-2: break_skid_anchors must purge airborne particles");
+    assert_eq!(skids_after, skids_before, "A5-O4-2: break_skid_anchors must keep ground skidmarks");
+
+    // 2. `A5-O4-4`: `effects.wgsl` particle scattering applies retail `UseFog` (`scatter_mode = 1`
+    //    Hoffman-Preetham & `scatter_mode = 2` BTB) along camera view-Z. Render a bright dust puff
+    //    at `z = -80 m` under `UseFog = true` (black-free bright magenta fog) vs `UseFog = false`.
+    let make_fog_img = |use_fog: bool, btb_mode: bool| -> Vec<u8> {
+        let mut s = SceneData::new();
+        s.atmosphere = Atmosphere::default();
+        s.atmosphere.sky_zenith = [0.0, 0.0, 0.0];
+        s.atmosphere.sky_horizon = [0.0, 0.0, 0.0];
+        s.atmosphere.ambient_color = [0.1, 0.1, 0.1];
+        s.atmosphere.diffuse_color = [0.1, 0.1, 0.1];
+        s.atmosphere.fog_color = [0.95, 0.1, 0.95];
+        s.atmosphere.fog_start = 1.0;
+        s.atmosphere.fog_end = 25.0;
+        s.atmosphere.use_fog = use_fog;
+        s.atmosphere.scatter_mode = if btb_mode { 2 } else { 1 };
+        s.atmosphere.scattering = rbr_render::RetailScatteringConstants {
+            sun_dir_c41: [0.0, 1.0, 0.0],
+            sun_trans_c55: [1.0, 1.0, 1.0, 1.0],
+            terr_refl_c56: [1.0, 1.0, 1.0],
+            extinction: 1.0,
+            raw_fog_start: 1.0,
+            raw_fog_end: 25.0,
+            raw_fog_rgb: [0.95, 0.1, 0.95],
+            raw_use_fog: use_fog,
+            ..rbr_render::RetailScatteringConstants::default()
+        };
+        let mut r = Renderer::new_headless(&s).expect("fog renderer");
+        let w = WheelEffectInput {
+            grounded: true,
+            contact_pos: Vec3::new(0.0, 0.0, -40.0),
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::new(0.0, 0.5, -40.0),
+            velocity: Vec3::new(0.0, 0.0, -25.0),
+            slip_ratio: 0.9,
+            slip_angle: 0.3,
+            normal_load: 4500.0,
+            tyre_width: 0.25,
+            surface: EffectSurfaceKind::Gravel,
+            water_depth_m: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            r.update_effects(&[w, w, w, w], 0.04);
+        }
+        let cam = Camera::look_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, -40.0), 30.0);
+        r.render_to_rgba8(64, 64, &cam).expect("render fogged particle")
+    };
+    let img_hp_nofog = make_fog_img(false, false);
+    let img_hp_fog = make_fog_img(true, false);
+    assert!(
+        count_diff_pixels(&img_hp_nofog, &img_hp_fog, 5) > 10,
+        "A5-O4-4: scatter_mode=1 UseFog=true must visibly fog distant particles in effects.wgsl"
+    );
+    let img_btb_nofog = make_fog_img(false, true);
+    let img_btb_fog = make_fog_img(true, true);
+    assert!(
+        count_diff_pixels(&img_btb_nofog, &img_btb_fog, 5) > 10,
+        "A5-O4-4: scatter_mode=2 BTB UseFog=true must visibly fog distant particles in effects.wgsl"
+    );
+
+    // 2b. `A5-R4-4`: Rayleigh/Mie scattering, `Particle.vso` `cos_theta = min(dot, 0.0)` clamp
+    //     when sun is behind the camera (`dot > 0`), and night darkening in BOTH `scatter_mode = 1`
+    //     and `scatter_mode = 0`.
+    let make_scatter_img = |scatter_mode: u32, use_fog: bool, sun_c41: [f32; 3], night: f32| -> (Vec<u8>, Vec<u8>) {
+        let mut s = SceneData::new();
+        s.atmosphere = Atmosphere::default();
+        s.atmosphere.sky_zenith = [0.0, 0.0, 0.0];
+        s.atmosphere.sky_horizon = [0.0, 0.0, 0.0];
+        s.atmosphere.ambient_color = [0.1, 0.1, 0.1];
+        s.atmosphere.diffuse_color = [0.1, 0.1, 0.1];
+        s.atmosphere.fog_color = [0.95, 0.1, 0.95];
+        s.atmosphere.fog_start = 1.0;
+        s.atmosphere.fog_end = 25.0;
+        s.atmosphere.fog_density = 1.0;
+        s.atmosphere.use_fog = use_fog;
+        s.atmosphere.night_dusk_factor = night;
+        s.atmosphere.scatter_mode = scatter_mode;
+        s.atmosphere.scattering = rbr_render::RetailScatteringConstants {
+            sun_dir_c41: sun_c41,
+            sun_trans_c55: [1.0, 1.0, 1.0, 1.0],
+            terr_refl_c56: [1.0, 1.0, 1.0],
+            extinction: 1.0,
+            inscattering: 1.0,
+            beta_dr_c59: [0.02, 0.02, 0.02],
+            beta_dm_c60: [0.015, 0.015, 0.015],
+            brm_c61: [0.03, 0.03, 0.03],
+            hg_c63: [0.5, 1.25, 1.0],
+            raw_fog_start: 1.0,
+            raw_fog_end: 25.0,
+            raw_fog_rgb: [0.95, 0.1, 0.95],
+            raw_use_fog: use_fog,
+            ..rbr_render::RetailScatteringConstants::default()
+        };
+        let mut r = Renderer::new_headless(&s).expect("scatter renderer");
+        let cam = Camera::look_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, -40.0), 30.0);
+        let bg = r.render_to_rgba8(64, 64, &cam).expect("render bg");
+        let w = WheelEffectInput {
+            grounded: true,
+            contact_pos: Vec3::new(0.0, 0.0, -40.0),
+            contact_normal: Vec3::Y,
+            spray_origin: Vec3::new(0.0, 0.5, -40.0),
+            velocity: Vec3::new(0.0, 0.0, -25.0),
+            slip_ratio: 0.9,
+            slip_angle: 0.3,
+            normal_load: 4500.0,
+            tyre_width: 0.25,
+            surface: EffectSurfaceKind::Gravel,
+            water_depth_m: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            r.update_effects(&[w, w, w, w], 0.04);
+        }
+        let fg = r.render_to_rgba8(64, 64, &cam).expect("render scatter particle");
+        (fg, bg)
+    };
+    // `view_v` points from particle (z=-40) to eye (z=0) -> `+Z` (within 15 deg across 30 deg FOV).
+    // Two distinct back-hemisphere sun dirs (`+Z` dot≈+1.0 and `(0, 0.707, 0.707)` dot≈+0.71 > 0 for
+    // every pixel in view) MUST both clamp `cos_theta = min(dot, 0.0) == 0.0` identically (`0` diff
+    // pixels), whereas sun in front (`-Z`, dot≈-1.0) differs visibly via forward Rayleigh/Mie scatter!
+    let (img_sun_behind, _) = make_scatter_img(1, false, [0.0, 0.0, 1.0], 0.0);
+    let (img_sun_behind_diag, _) = make_scatter_img(1, false, [0.0, 0.707_106_77, 0.707_106_77], 0.0);
+    let (img_sun_front, _) = make_scatter_img(1, false, [0.0, 0.0, -1.0], 0.0);
+    assert_eq!(
+        count_diff_pixels(&img_sun_behind, &img_sun_behind_diag, 2),
+        0,
+        "A5-R4-4: Particle.vso cos_theta=min(dot, 0.0) must clamp all dot>0 directions identically to 0.0"
+    );
+    assert!(
+        count_diff_pixels(&img_sun_front, &img_sun_behind, 5) > 10,
+        "A5-R4-4: forward Rayleigh/Mie inscatter (dot<0) must visibly brighten particles vs clamped dot>0"
+    );
+    // Night darkening in BOTH `scatter_mode = 1` (Hoffman-Preetham `o_d1` + `retail_fog_color`)
+    // and `scatter_mode = 0` (`fog_lin` darkened at night): identify exact particle-covered pixel
+    // indices from the `m0_clear_fg`/`m0_clear_bg` diff so sky background pixels never drown out
+    // the particle cloud's fogged red channel (`magenta fog R = 0.95`).
+    let sum_rgb = |img: &[u8]| -> u64 {
+        img.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum()
+    };
+    let (m0_clear_fg, m0_clear_bg) = make_scatter_img(0, false, [0.0, 1.0, 0.0], 0.0);
+    let particle_px_indices: Vec<usize> = m0_clear_fg
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(m0_clear_bg.as_chunks::<4>().0.iter())
+        .enumerate()
+        .filter_map(|(idx, (f, b))| {
+            let dr = f[0].abs_diff(b[0]);
+            let dg = f[1].abs_diff(b[1]);
+            let db = f[2].abs_diff(b[2]);
+            (dr > 2 || dg > 2 || db > 2).then_some(idx)
+        })
+        .collect();
+    assert!(
+        particle_px_indices.len() > 10 && particle_px_indices.len() < 1500,
+        "precondition: dust cloud mask must isolate particle pixels (got {})",
+        particle_px_indices.len()
+    );
+    let sum_particle_red = |img: &[u8]| -> u64 {
+        particle_px_indices
+            .iter()
+            .map(|&idx| u64::from(img[idx * 4]))
+            .sum()
+    };
+    let (m1_nofog_night, _) = make_scatter_img(1, false, [0.0, 0.0, -1.0], 1.0);
+    let r_m1_nofog_day = sum_particle_red(&img_sun_front);
+    let r_m1_nofog_night = sum_particle_red(&m1_nofog_night);
+    let max_m1_nofog_night_r = particle_px_indices
+        .iter()
+        .map(|&idx| m1_nofog_night[idx * 4])
+        .max()
+        .unwrap_or(0);
+    assert!(
+        r_m1_nofog_day > 500
+            && r_m1_nofog_night * 4 < r_m1_nofog_day
+            && max_m1_nofog_night_r < 120,
+        "A5-R4-4-TEST: scatter_mode=1 use_fog=false must darken o_d1 by day_scale_srgb at night (day_r={r_m1_nofog_day}, night_r={r_m1_nofog_night}, max_night_r={max_m1_nofog_night_r})"
+    );
+    let (m1_day, _) = make_scatter_img(1, true, [0.0, 0.0, -1.0], 0.0);
+    let (m1_night, _) = make_scatter_img(1, true, [0.0, 0.0, -1.0], 1.0);
+    let r_m1_day = sum_particle_red(&m1_day);
+    let r_m1_night = sum_particle_red(&m1_night);
+    assert!(
+        r_m1_day > 500 && r_m1_night * 3 < r_m1_day,
+        "A5-R4-4: scatter_mode=1 use_fog=true must darken retail_fog_color at night (day_r={r_m1_day}, night_r={r_m1_night})"
+    );
+    let (m0_day, _) = make_scatter_img(0, true, [0.0, 1.0, 0.0], 0.0);
+    let (m0_night, _) = make_scatter_img(0, true, [0.0, 1.0, 0.0], 1.0);
+    let r_m0_day = sum_particle_red(&m0_day);
+    let r_m0_night = sum_particle_red(&m0_night);
+    assert!(
+        r_m0_day > 500 && r_m0_night * 3 < r_m0_day,
+        "A5-R4-4: scatter_mode=0 must darken fog_color at night (day_r={r_m0_day}, night_r={r_m0_night})"
+    );
+
+    // 3. `A5-O4-5` / `A5-R4-2` / `A5-R4-3`:
+    //    - `fs_flare` multiplies `s_sun.a` so alpha-masked per-car `Light*.tga` renders a circular/centered
+    //      glow instead of a glowing square (`A5-R4-2`)
+    //    - distinct per-car flare texture batching renders two different textures in one frame (`A5-R4-2`)
+    //    - dual facing gate checks BOTH `dot(n, to_cam) > 0` AND `dot(-cam_fwd, n) > 0` independently
+    //    - `dt == 0.0` HOLDS an initialized mid-fade value across pause while snapping uninitialized flares,
+    //      and `dt = 0.75` is NOT clamped to `0.25` (`A5-R4-3`).
+    let write_rgba_tga = |path: &std::path::Path, w: u16, h: u16, px_fn: &dyn Fn(u16, u16) -> [u8; 4]| {
+        let mut hdr = [0u8; 18];
+        hdr[2] = 2; // uncompressed true-color
+        hdr[12] = (w & 0xFF) as u8;
+        hdr[13] = (w >> 8) as u8;
+        hdr[14] = (h & 0xFF) as u8;
+        hdr[15] = (h >> 8) as u8;
+        hdr[16] = 32; // 32-bit BGRA
+        hdr[17] = 0x28; // top-left origin, 8-bit alpha
+        let mut buf = Vec::with_capacity(18 + usize::from(w) * usize::from(h) * 4);
+        buf.extend_from_slice(&hdr);
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b, a] = px_fn(x, y);
+                buf.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+        std::fs::write(path, &buf).expect("write synthetic TGA");
+    };
+    let tmp_flare_dir = std::env::temp_dir().join(format!(
+        "rbr_outer_r4_a5_flares_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_flare_dir);
+    std::fs::create_dir_all(&tmp_flare_dir).expect("create flare temp dir");
+    // White RGB everywhere (`255,255,255`), alpha=255 strictly in center 4x4, alpha=0 on outer ring!
+    write_rgba_tga(&tmp_flare_dir.join("LightAlpha.tga"), 16, 16, &|x, y| {
+        let a = if (6..10).contains(&x) && (6..10).contains(&y) { 255 } else { 0 };
+        [255, 255, 255, a]
+    });
+    // Distinct cyan-tinted alpha-masked flare to prove multi-texture batching:
+    write_rgba_tga(&tmp_flare_dir.join("LightCyan.tga"), 16, 16, &|x, y| {
+        let a = if (6..10).contains(&x) && (6..10).contains(&y) { 255 } else { 0 };
+        [0, 255, 255, a]
+    });
+
+    let mut fl_scene = SceneData::new();
+    fl_scene.atmosphere.sky_zenith = [0.0, 0.0, 0.0];
+    fl_scene.atmosphere.sky_horizon = [0.0, 0.0, 0.0];
+    fl_scene.car_is_dynamic = true;
+    fl_scene.car_initial_body_matrix = Mat4::IDENTITY;
+    fl_scene.car_light_flare_dir = Some(tmp_flare_dir.clone());
+    fl_scene.car_light_flares = vec![CarLightFlareDef {
+        id: 1,
+        car_part: "light_lf".to_string(),
+        kind: CarLightKind::Headlight,
+        pos: [0.0, 0.6, -2.0],
+        normal: [0.0, 0.0, -1.0],
+        color_rgb: [1.0, 1.0, 1.0],
+        size: 1.5,
+        texture: "LightAlpha.tga".to_string(),
+        fade_in_time_s: 1.0,
+        fade_out_time_s: 1.0,
+    }];
+    let mut r_fl = Renderer::new_headless(&fl_scene).expect("flare gate renderer");
+    r_fl.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    r_fl.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    // Gate 1: Camera BEHIND light (`z = +2`, looking `-Z`, `dot(n=-Z, to_cam=+Z) < 0`): 0 flares!
+    let rear_cam = Camera::look_at(Vec3::new(0.0, 0.6, 2.0), Vec3::new(0.0, 0.6, -2.0), 60.0);
+    let _ = r_fl.render_to_rgba8(64, 64, &rear_cam).expect("rear render");
+    assert_eq!(
+        r_fl.last_flare_quad_count(),
+        0,
+        "A5-O4-5: camera behind headlight normal must emit 0 flare quads"
+    );
+    // Gate 2 (`A5-R4-2`): Camera IN FRONT of light (`z = -6`, so `dot(to_cam, n) = +1 > 0`),
+    // but LOOKING AWAY (`target = (0, 0.6, -12)` -> `cam_fwd = -Z`, `dot(-cam_fwd, n) = -1 <= 0`): 0 flares!
+    let away_cam = Camera::look_at(Vec3::new(0.0, 0.6, -6.0), Vec3::new(0.0, 0.6, -12.0), 60.0);
+    let _ = r_fl.render_to_rgba8(64, 64, &away_cam).expect("away render");
+    assert_eq!(
+        r_fl.last_flare_quad_count(),
+        0,
+        "A5-R4-2: dot(-cam_fwd, world_n) <= 0 must reject flare even when dot(to_cam, world_n) > 0"
+    );
+
+    // Camera IN FRONT facing light (`z = -5`, looking `+Z`, `size = 1.5` covers billboard corners):
+    // 1. Initialize OFF at `dt = 0.0` (snaps `None -> Some(0.0)`).
+    let front_cam = Camera::look_at(Vec3::new(0.0, 0.6, -5.0), Vec3::new(0.0, 0.6, -2.0), 60.0);
+    r_fl.break_skid_anchors(); // clears car_flare_fades back to empty
+    r_fl.set_vehicle_lights(VehicleLightState::default());
+    r_fl.set_light_flare_dt(0.0);
+    let _ = r_fl.render_to_rgba8(64, 64, &front_cam).expect("off snap");
+    assert_eq!(r_fl.last_flare_quad_count(), 0);
+
+    // 2. Turn ON and step `dt = 0.25` (`fade = 0.25`).
+    r_fl.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    r_fl.set_light_flare_dt(0.25);
+    let img_partial = r_fl.render_to_rgba8(64, 64, &front_cam).expect("partial fade-in");
+    assert_eq!(r_fl.last_flare_quad_count(), 1);
+    let sum_partial = sum_rgb(&img_partial);
+
+    // 3. `A5-R4-3`: Pause (`dt = 0.0`) MUST HOLD `fade = 0.25` (NEVER snap to `1.0`)!
+    r_fl.set_light_flare_dt(0.0);
+    let img_paused = r_fl.render_to_rgba8(64, 64, &front_cam).expect("paused mid-fade");
+    assert_eq!(
+        sum_rgb(&img_paused),
+        sum_partial,
+        "A5-R4-3: dt=0.0 (pause/camera editor) must HOLD initialized mid-fade flare instead of snapping"
+    );
+
+    // 4. `A5-R4-3`: Step `dt = 0.75` (`0.25 + 0.75 = 1.0`, must NOT be clamped to `0.25 -> 0.50`!):
+    //    stepping another `dt = 1.0` must produce identical intensity because fade ALREADY reached `1.0`!
+    r_fl.set_light_flare_dt(0.75);
+    let img_full = r_fl.render_to_rgba8(64, 64, &front_cam).expect("full fade-in after dt=0.75");
+    r_fl.set_light_flare_dt(1.0);
+    let img_full2 = r_fl.render_to_rgba8(64, 64, &front_cam).expect("steady full fade-in");
+    let sum_full = sum_rgb(&img_full);
+    let sum_full2 = sum_rgb(&img_full2);
+    assert!(
+        sum_full > sum_partial + 500 && sum_full == sum_full2,
+        "A5-R4-3: dt=0.75 must advance 0.25->1.0 without 0.25s cap (partial={sum_partial}, full={sum_full}, full2={sum_full2})"
+    );
+    // 5. `A5-R4-2`: `LightAlpha.tga` center pixel `(32, 32)` is bright white while outer billboard pixels
+    //    `(16, 16)` (inside the `size=1.5` billboard where RGB=255 but A=0!) MUST stay black!
+    let center_px = &img_full[((32 * 64 + 32) * 4) as usize..((32 * 64 + 32) * 4 + 4) as usize];
+    let outer_px = &img_full[((20 * 64 + 20) * 4) as usize..((20 * 64 + 20) * 4 + 4) as usize];
+    assert!(
+        center_px[0] > 140 && outer_px[0] < 10 && outer_px[1] < 10 && outer_px[2] < 10,
+        "A5-R4-2: fs_flare must multiply s_sun.a so alpha-masked Light.tga renders center glow ({center_px:?}) with dark outer billboard ({outer_px:?})"
+    );
+
+    // 6. `A5-R4-2`: Multi-texture batching: left headlight (`LightAlpha.tga`, white) and right headlight
+    //    (`LightCyan.tga`, cyan `R=0,G=255,B=255`) render distinctly in a single frame!
+    let mut fl_multi = fl_scene;
+    fl_multi.car_light_flares = vec![
+        CarLightFlareDef {
+            id: 1,
+            car_part: "light_lf".to_string(),
+            kind: CarLightKind::Headlight,
+            pos: [-1.0, 0.6, -2.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 1.0, 1.0],
+            size: 1.2,
+            texture: "LightAlpha.tga".to_string(),
+            fade_in_time_s: 0.0,
+            fade_out_time_s: 0.0,
+        },
+        CarLightFlareDef {
+            id: 2,
+            car_part: "light_rf".to_string(),
+            kind: CarLightKind::Headlight,
+            pos: [1.0, 0.6, -2.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 1.0, 1.0],
+            size: 1.2,
+            texture: "LightCyan.tga".to_string(),
+            fade_in_time_s: 0.0,
+            fade_out_time_s: 0.0,
+        },
+    ];
+    let mut r_multi = Renderer::new_headless(&fl_multi).expect("multi-tex flare renderer");
+    r_multi.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    r_multi.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    let img_multi = r_multi.render_to_rgba8(64, 64, &front_cam).expect("multi-tex render");
+    assert_eq!(r_multi.last_flare_quad_count(), 2);
+    // Camera at z=-5 looking +Z projects x=-1 (`LightAlpha.tga` white) to left half (x < 32)
+    // and x=+1 (`LightCyan.tga` cyan R=0,G=255,B=255) to right half (x >= 32).
+    let (mut left_r, mut left_g, mut right_r, mut right_g) = (0u64, 0u64, 0u64, 0u64);
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = ((y * 64 + x) * 4) as usize;
+            if x < 32 {
+                left_r += u64::from(img_multi[i]);
+                left_g += u64::from(img_multi[i + 1]);
+            } else {
+                right_r += u64::from(img_multi[i]);
+                right_g += u64::from(img_multi[i + 1]);
+            }
+        }
+    }
+    assert!(
+        left_r > 400 && left_g > 400 && right_g > 400 && right_r < 20,
+        "A5-R4-2: multi-texture flare batching must render white left (r={left_r},g={left_g}) and cyan right (r={right_r},g={right_g})"
+    );
+
+    // 7. Parked Triples multi-view flare visibility & spherical billboard basis (`renderer.rs:5197`,
+    //    `live_world.rs:2462,2614`): in LH Y-up (`center_fwd = -Z`, `left = +X`), a flare at
+    //    `(+3.0, 0.6, -1.732)` with normal `(-0.98, 0, -0.2)` viewed from `(0, 0.6, 0)` has
+    //    `dot(-center_fwd, normal) = -0.2 < 0` so single-screen culls it (`0` quads), whereas Triples
+    //    (`±60°` side screens) has `dot(-left_fwd, normal) ≈ +0.75 > 0` and renders it on the left monitor!
+    let mut fl_triples = fl_multi;
+    fl_triples.car_light_flares = vec![CarLightFlareDef {
+        id: 9,
+        car_part: "light_lf".to_string(),
+        kind: CarLightKind::Headlight,
+        pos: [3.0, 0.6, -1.732],
+        normal: [-0.98, 0.0, -0.2],
+        color_rgb: [1.0, 1.0, 1.0],
+        size: 2.0,
+        texture: "LightAlpha.tga".to_string(),
+        fade_in_time_s: 0.0,
+        fade_out_time_s: 0.0,
+    }];
+    let mut r_triples = Renderer::new_headless(&fl_triples).expect("triples flare renderer");
+    r_triples.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    r_triples.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    let center_cam = Camera::look_at(Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.0, 0.6, -5.0), 60.0);
+    let _ = r_triples
+        .render_to_rgba8(64, 64, &center_cam)
+        .expect("single-screen side-normal flare");
+    assert_eq!(
+        r_triples.last_flare_quad_count(),
+        0,
+        "single-screen Gate 2 must cull flare with dot(-center_fwd, normal) == 0"
+    );
+    let mut t_state = rbr_render::TriplesRenderState {
+        enabled: true,
+        config: rbr_formats::triples::TriplesConfig::default_triple(64, 64),
+        ..Default::default()
+    };
+    t_state
+        .config
+        .set_half_hz_mode(rbr_formats::triples::TriplesHalfHzMode::Off);
+    r_triples.set_triples_state(t_state);
+    r_triples.set_vehicle_lights(VehicleLightState::default());
+    r_triples.set_light_flare_dt(0.1);
+    let bg_triples = r_triples
+        .render_to_rgba8(192, 64, &center_cam)
+        .expect("triples bg without headlights");
+    assert_eq!(r_triples.last_flare_quad_count(), 0);
+    r_triples.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    r_triples.set_light_flare_dt(0.1);
+    let img_triples = r_triples
+        .render_to_rgba8(192, 64, &center_cam)
+        .expect("triples side-normal flare");
+    assert_eq!(
+        r_triples.last_flare_quad_count(),
+        1,
+        "Triples multi-view Gate 2 must emit flare facing the angled left monitor"
+    );
+    let mut left_panel_diff = 0u64;
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = ((y * 192 + x) * 4) as usize;
+            left_panel_diff += u64::from(img_triples[i].saturating_sub(bg_triples[i]))
+                + u64::from(img_triples[i + 1].saturating_sub(bg_triples[i + 1]))
+                + u64::from(img_triples[i + 2].saturating_sub(bg_triples[i + 2]));
+        }
+    }
+    let horiz_span = (0..64)
+        .filter(|&x| {
+            let i = ((32 * 192 + x) * 4) as usize;
+            img_triples[i].saturating_sub(bg_triples[i]) > 30
+        })
+        .count();
+    let vert_span = (0..64)
+        .filter(|&y| {
+            let i = ((y * 192 + 32) * 4) as usize;
+            img_triples[i].saturating_sub(bg_triples[i]) > 30
+        })
+        .count();
+    assert!(
+        left_panel_diff > 5000 && vert_span >= 12 && horiz_span * 5 >= vert_span * 4,
+        "Triples left monitor must visibly render a round (non-foreshortened) spherical flare (diff={left_panel_diff}, horiz={horiz_span}, vert={vert_span})"
+    );
+
+    // 8. `dt > 0` broken taillight (`!lamp_works`) MUST extinguish immediately on the next frame,
+    //    bypassing `fade_out_time_s = 2.0` (`live_world.rs:2576`).
+    let mut fl_tail = fl_triples;
+    fl_tail.car_light_flares = vec![CarLightFlareDef {
+        id: 10,
+        car_part: "light_lb".to_string(),
+        kind: CarLightKind::Taillight,
+        pos: [0.0, 0.6, -2.0],
+        normal: [0.0, 0.0, -1.0],
+        color_rgb: [1.0, 0.1, 0.1],
+        size: 1.5,
+        texture: "LightAlpha.tga".to_string(),
+        fade_in_time_s: 0.0,
+        fade_out_time_s: 2.0,
+    }];
+    let mut r_tail = Renderer::new_headless(&fl_tail).expect("broken taillight flare renderer");
+    r_tail.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    r_tail.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    r_tail.set_light_flare_dt(0.1);
+    let _ = r_tail
+        .render_to_rgba8(64, 64, &front_cam)
+        .expect("intact taillight on");
+    assert_eq!(r_tail.last_flare_quad_count(), 1);
+    r_tail.set_car_light_damage(rbr_render::CarLightDamageState {
+        taillight_works: [false, true],
+        ..Default::default()
+    });
+    r_tail.set_light_flare_dt(0.1);
+    let _ = r_tail
+        .render_to_rgba8(64, 64, &front_cam)
+        .expect("broken taillight immediate extinguish");
+    assert_eq!(
+        r_tail.last_flare_quad_count(),
+        0,
+        "broken taillight (!lamp_works) at dt=0.1 must extinguish immediately, bypassing fade_out_time_s=2.0"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_flare_dir);
 }

@@ -552,6 +552,37 @@ pub(crate) fn is_legacy_button_overridden_by_sim_rig(
     false
 }
 
+/// Checks whether a bound digital button received an intra-frame rising press edge
+/// (`A6-O1-3`: prevents press+release taps within one frame from being dropped).
+#[must_use]
+fn bound_button_had_latched_press(
+    devices: &[LiveHidDevice],
+    binding: &ButtonBinding,
+    latched_presses: &[(usize, Option<MappedButton>, u32)],
+) -> bool {
+    if latched_presses.is_empty() {
+        return false;
+    }
+    let matches_btn = |mapped: Option<MappedButton>, raw_code: u32| -> bool {
+        match binding.button {
+            HidButtonId::Mapped(m) => mapped == Some(m),
+            HidButtonId::RawCode(c) => raw_code == c,
+            HidButtonId::AxisThreshold { .. } => false,
+        }
+    };
+    if let Some(dev_idx) = resolve_device_index(devices, &binding.device) {
+        return latched_presses
+            .iter()
+            .any(|&(di, m, rc)| di == dev_idx && matches_btn(m, rc));
+    }
+    if binding.device.is_none() {
+        return latched_presses
+            .iter()
+            .any(|&(_, m, rc)| matches_btn(m, rc));
+    }
+    false
+}
+
 /// Reads whether a bound digital button / shifter gate / POV hat threshold is pressed across `devices`.
 #[must_use]
 pub(crate) fn read_bound_button(devices: &[LiveHidDevice], binding: &ButtonBinding) -> bool {
@@ -621,16 +652,86 @@ pub(crate) struct JoyToKeyEvaluator {
     slots: Vec<JoyHoldSlot>,
 }
 
+/// Active runtime UI/gameplay state passed into [`JoyToKeyEvaluator`] and
+/// [`InputManager::poll_joy_to_key`] (`RBRControls.dll!0x100169d2..0x10016b17`, `A6-O2-3`, `A6-R2-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoyPollMode {
+    Driving,
+    Menu,
+    Pause,
+    Replay,
+}
+
+impl JoyPollMode {
+    #[must_use]
+    pub const fn allows_binding(self, bind: &JoyToKeyBinding) -> bool {
+        match self {
+            Self::Driving => bind.context.allows(false),
+            Self::Menu => bind.context.allows(true),
+            // `RBRControls.dll!0x10016b0f..0x10016b17`: `JOYKEY_RESTART_STAGE` (`0x17`) stays
+            // active in Pause (`game_mode == 2`) even when saved with `_GAMEMODE == 1` (`Driving`).
+            Self::Pause => {
+                bind.context.allows(true)
+                    || (matches!(bind.context, rbr_formats::sim_rig::JoyContext::Driving)
+                        && matches!(bind.action, JoyAction::RestartStage))
+            }
+            // Replay playback honors `All`/`Menu` bindings plus legacy `Driving`-context bindings
+            // for Replay-wired camera/restart/pacenote-lead actions (`A6-R2-3`).
+            Self::Replay => {
+                bind.context.allows(true)
+                    || (matches!(bind.context, rbr_formats::sim_rig::JoyContext::Driving)
+                        && matches!(
+                            bind.action,
+                            JoyAction::CycleCamera
+                                | JoyAction::RestartStage
+                                | JoyAction::PacenoteEarlier
+                                | JoyAction::PacenoteLater
+                        ))
+            }
+        }
+    }
+}
+
 impl JoyToKeyEvaluator {
     pub fn reset(&mut self) {
         self.slots.clear();
     }
 
+    #[allow(dead_code)]
     pub fn update(
         &mut self,
         bindings: &[JoyToKeyBinding],
         devices: &[LiveHidDevice],
         in_menu: bool,
+        dt_s: f32,
+        actions: &mut PadActions,
+    ) -> bool {
+        self.update_with_latched_presses(bindings, devices, &[], in_menu, dt_s, actions)
+    }
+
+    pub fn update_with_latched_presses(
+        &mut self,
+        bindings: &[JoyToKeyBinding],
+        devices: &[LiveHidDevice],
+        latched_presses: &[(usize, Option<MappedButton>, u32)],
+        in_menu: bool,
+        dt_s: f32,
+        actions: &mut PadActions,
+    ) -> bool {
+        let mode = if in_menu {
+            JoyPollMode::Menu
+        } else {
+            JoyPollMode::Driving
+        };
+        self.update_with_latched_presses_mode(bindings, devices, latched_presses, mode, dt_s, actions)
+    }
+
+    pub fn update_with_latched_presses_mode(
+        &mut self,
+        bindings: &[JoyToKeyBinding],
+        devices: &[LiveHidDevice],
+        latched_presses: &[(usize, Option<MappedButton>, u32)],
+        mode: JoyPollMode,
         dt_s: f32,
         actions: &mut PadActions,
     ) -> bool {
@@ -646,16 +747,18 @@ impl JoyToKeyEvaluator {
 
         for (idx, bind) in bindings.iter().enumerate() {
             let slot = &mut self.slots[idx];
-            if !bind.context.allows(in_menu) {
+            if !mode.allows_binding(bind) {
                 *slot = JoyHoldSlot::default();
                 continue;
             }
             let pressed = read_bound_button(devices, &bind.button);
-            if pressed {
+            let latched_press =
+                bound_button_had_latched_press(devices, &bind.button, latched_presses);
+            if pressed || latched_press {
                 any_active = true;
             }
             if bind.action.is_held_action() {
-                if pressed {
+                if pressed || latched_press {
                     apply_joy_action(bind.action, actions);
                 }
                 slot.was_pressed = pressed;
@@ -665,13 +768,13 @@ impl JoyToKeyEvaluator {
                 && bindings.iter().enumerate().any(|(j, other)| {
                     j != idx
                         && other.trigger == JoyTriggerType::LongHold
-                        && other.context.allows(in_menu)
+                        && mode.allows_binding(other)
                         && other.button.same_target(&bind.button)
                 });
             let mut fire = false;
             match bind.trigger {
                 JoyTriggerType::Instant => {
-                    if pressed && !slot.was_pressed {
+                    if (pressed && !slot.was_pressed) || latched_press {
                         fire = true;
                     }
                 }
@@ -1058,6 +1161,76 @@ mod linux_evdev_map {
             _ => None,
         }
     }
+
+    pub(super) const EV_ABS_TYPE: u16 = 0x03;
+
+    #[inline]
+    #[must_use]
+    pub(super) fn encode_abs_raw_code(code: u16) -> u32 {
+        (u32::from(EV_ABS_TYPE) << 16) | u32::from(code)
+    }
+
+    /// Pure cross-platform state transition for a single Linux `EV_ABS` axis sample (`A6-R1-3`,
+    /// `A6-R2-2`). Updates `axes`/`buttons` and pushes any rising synthesized D-pad hat or analog
+    /// trigger edges into `pressed_out` so intra-frame taps latch identically to `gilrs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_evdev_abs_sample(
+        axes: &mut std::collections::HashMap<super::HidAxisId, f32>,
+        buttons: &mut std::collections::HashMap<super::HidButtonId, (bool, f32)>,
+        has_abs_z: bool,
+        has_abs_rz: bool,
+        has_gamepad_face: bool,
+        has_digital_l2: bool,
+        has_digital_r2: bool,
+        code: u16,
+        norm: f32,
+        pressed_out: &mut Vec<(Option<MappedButton>, u32)>,
+    ) -> bool {
+        let raw_code = encode_abs_raw_code(code);
+        let raw_key = super::HidAxisId::RawCode(raw_code);
+        let prev = axes.insert(raw_key, norm).unwrap_or(norm);
+        let mut activity = (norm - prev).abs() > 0.25 && norm.abs() > 0.45;
+        if let Some((mapped, negate_y)) = map_abs_code(code, has_abs_z, has_abs_rz) {
+            let val = if negate_y { -norm } else { norm };
+            axes.insert(super::HidAxisId::Mapped(mapped), val);
+            if let Some(hat_btns) = hat_axis_to_buttons(mapped, val) {
+                for (btn, pressed) in hat_btns {
+                    let prev_p = buttons
+                        .insert(
+                            super::HidButtonId::Mapped(btn),
+                            (pressed, if pressed { 1.0 } else { 0.0 }),
+                        )
+                        .is_some_and(|(p, _)| p);
+                    if !prev_p && pressed {
+                        activity = true;
+                        pressed_out.push((Some(btn), raw_code));
+                    }
+                }
+            }
+            if has_gamepad_face {
+                let trig_btn = match mapped {
+                    MappedAxis::LeftZ => Some((MappedButton::LeftTrigger2, has_digital_l2)),
+                    MappedAxis::RightZ => Some((MappedButton::RightTrigger2, has_digital_r2)),
+                    _ => None,
+                };
+                if let Some((mbtn, has_digital)) = trig_btn {
+                    let v01 = ((val + 1.0) * 0.5).clamp(0.0, 1.0);
+                    axes.insert(super::HidAxisId::Mapped(MappedAxis::ButtonAnalog(mbtn)), v01);
+                    if !has_digital {
+                        let pressed = v01 > 0.5;
+                        let prev_p = buttons
+                            .insert(super::HidButtonId::Mapped(mbtn), (pressed, v01))
+                            .is_some_and(|(p, _)| p);
+                        if !prev_p && pressed {
+                            activity = true;
+                            pressed_out.push((Some(mbtn), raw_code));
+                        }
+                    }
+                }
+            }
+        }
+        activity
+    }
 }
 
 /// Pure-Rust Linux `/dev/input/event*` `evdev` input backend (zero `gilrs` / `libudev-sys` /
@@ -1075,12 +1248,12 @@ mod linux_evdev {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use rbr_formats::sim_rig::{HidAxisId, HidButtonId, HidDeviceKey, MappedAxis, MappedButton};
+    use rbr_formats::sim_rig::{HidAxisId, HidButtonId, HidDeviceKey, MappedButton};
 
     use super::LiveHidDevice;
     use super::linux_evdev_map::{
         ABS_RZ, ABS_Z, BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_SOUTH, BTN_TL, BTN_TL2, BTN_TR, BTN_TR2,
-        hat_axis_to_buttons, map_abs_code, map_key_code, normalize_abs,
+        apply_evdev_abs_sample, map_key_code, normalize_abs,
     };
 
     const O_NONBLOCK: c_int = 0x800;
@@ -1360,49 +1533,32 @@ mod linux_evdev {
             }
 
             // Seed initial axis states from `EVIOCGABS.value` (including mapped gamepad axes & hats).
+            let mut init_presses = Vec::new();
             for (code, norm) in initial_abs {
-                let _ = dev.apply_abs_sample(code, norm);
+                let _ = dev.apply_abs_sample(code, norm, &mut init_presses);
             }
 
             Some(dev)
         }
 
-        fn apply_abs_sample(&mut self, code: u16, norm: f32) -> bool {
-            let raw_key = HidAxisId::RawCode(encode_ev_code(EV_ABS, code));
-            let prev = self.axes.insert(raw_key, norm).unwrap_or(norm);
-            let mut activity = (norm - prev).abs() > 0.25 && norm.abs() > 0.45;
-            if let Some((mapped, negate_y)) = map_abs_code(code, self.has_abs_z, self.has_abs_rz) {
-                let val = if negate_y { -norm } else { norm };
-                self.axes.insert(HidAxisId::Mapped(mapped), val);
-                if let Some(hat_btns) = hat_axis_to_buttons(mapped, val) {
-                    for (btn, pressed) in hat_btns {
-                        let prev_p = self
-                            .buttons
-                            .insert(HidButtonId::Mapped(btn), (pressed, if pressed { 1.0 } else { 0.0 }))
-                            .is_some_and(|(p, _)| p);
-                        if !prev_p && pressed {
-                            activity = true;
-                        }
-                    }
-                }
-                if self.has_gamepad_face {
-                    let trig_btn = match mapped {
-                        MappedAxis::LeftZ => Some((MappedButton::LeftTrigger2, self.has_digital_l2)),
-                        MappedAxis::RightZ => Some((MappedButton::RightTrigger2, self.has_digital_r2)),
-                        _ => None,
-                    };
-                    if let Some((mbtn, has_digital)) = trig_btn {
-                        let v01 = ((val + 1.0) * 0.5).clamp(0.0, 1.0);
-                        self.axes
-                            .insert(HidAxisId::Mapped(MappedAxis::ButtonAnalog(mbtn)), v01);
-                        if !has_digital {
-                            self.buttons
-                                .insert(HidButtonId::Mapped(mbtn), (v01 > 0.5, v01));
-                        }
-                    }
-                }
-            }
-            activity
+        fn apply_abs_sample(
+            &mut self,
+            code: u16,
+            norm: f32,
+            pressed_out: &mut Vec<(Option<MappedButton>, u32)>,
+        ) -> bool {
+            apply_evdev_abs_sample(
+                &mut self.axes,
+                &mut self.buttons,
+                self.has_abs_z,
+                self.has_abs_rz,
+                self.has_gamepad_face,
+                self.has_digital_l2,
+                self.has_digital_r2,
+                code,
+                norm,
+                pressed_out,
+            )
         }
 
         fn apply_key_sample(&mut self, code: u16, pressed: bool) -> (bool, Option<MappedButton>, u32) {
@@ -1440,7 +1596,9 @@ mod linux_evdev {
                             if ev.kind == EV_ABS {
                                 if let Some(&(min, max)) = self.abs_ranges.get(&ev.code) {
                                     let norm = normalize_abs(ev.value, min, max);
-                                    if norm.is_finite() && self.apply_abs_sample(ev.code, norm) {
+                                    if norm.is_finite()
+                                        && self.apply_abs_sample(ev.code, norm, &mut pressed_out)
+                                    {
                                         activity = true;
                                     }
                                 }
@@ -1723,6 +1881,53 @@ pub(crate) fn resolve_pedal_input(btn: Option<f32>, axis: Option<f32>, invert: b
     } else {
         0.0
     }
+}
+
+/// Evaluates a single calibrated `SimRig` axis for the Controls Monitor, honoring `input.ini`
+/// `InvertSteeringAxis` on steering (`A6-O4-7`).
+#[inline]
+fn monitor_axis_calibrated(
+    kind: SimRigAxisKind,
+    binding: &rbr_formats::sim_rig::AxisBinding,
+    raw: f32,
+    is_01: bool,
+    invert_steering: bool,
+) -> f32 {
+    let mut cal = if kind.is_bipolar() {
+        binding.cal.calibrate_bipolar(raw)
+    } else {
+        binding.cal.calibrate_unipolar(raw, is_01)
+    };
+    if kind == SimRigAxisKind::Steer && invert_steering {
+        cal = -cal;
+    }
+    cal
+}
+
+/// Converts a calibrated bound steering axis into RBR steering polarity (`+1 = left, -1 = right`),
+/// honoring `input.ini` `InvertSteeringAxis` (`A6-O4-7`).
+#[inline]
+fn bound_steer_raw(
+    binding: &rbr_formats::sim_rig::AxisBinding,
+    raw: f32,
+    invert_steering: bool,
+) -> (f32, f32) {
+    let cal_x = binding.cal.calibrate_bipolar(raw);
+    let steer_raw = if invert_steering { cal_x } else { -cal_x };
+    (cal_x, steer_raw)
+}
+
+/// Converts an unbound primary `LeftStickX` reading directly into `(dz_x, steer_raw)` with zero
+/// fabricated deadzone (`RBR!0x0044b040` / `PC_InputFilter.ini`, `A6-O4-8`).
+#[inline]
+fn unbound_stick_steer_raw(raw_x: f32, invert_steering: bool) -> (f32, f32) {
+    let dz_x = if raw_x.is_finite() {
+        raw_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let steer_raw = if invert_steering { dz_x } else { -dz_x };
+    (dz_x, steer_raw)
 }
 
 /// Resolves a combined throttle/brake wheel axis (`-1.0..=+1.0`, `input.ini` `InvertCombinedAxis`)
@@ -2065,6 +2270,9 @@ pub struct InputManager {
     /// Live car gearbox index (`0=R, 1=N, 2=1st, ...`) used for duplicate H-shifter suppression
     /// (`NGP.dll!0x1008eb43..0x1008eb48`).
     live_gear_0based: i32,
+    /// Latched HID button/axis activity observed during `drain_events_inner()` (e.g., when
+    /// `poll_joy_to_key()` runs before `poll_any_gamepad_activity()` in the same frame, `A6-8`).
+    pending_gamepad_activity: bool,
 }
 
 impl InputManager {
@@ -2094,6 +2302,9 @@ impl InputManager {
         #[cfg(target_os = "linux")]
         let hid_active = self.linux_evdev.is_enabled();
         self.async_poller = AsyncInputPoller::new(input_rate_hz, hid_active);
+        if hid_active {
+            self.try_reprobe_constant_force(None);
+        }
     }
 
     /// Initializes the input manager, loading `PC_InputFilter.ini` (fallback `PC_InputFilter.ini.bak`)
@@ -2146,6 +2357,7 @@ impl InputManager {
                 seq_down_cooldown_s: 0.0,
                 async_poller: AsyncInputPoller::new(0, false),
                 live_gear_0based: 1,
+                pending_gamepad_activity: false,
             };
         }
         let (ffb_rate_hz, input_rate_hz) = game_root
@@ -2203,6 +2415,7 @@ impl InputManager {
                 seq_down_cooldown_s: 0.0,
                 async_poller: AsyncInputPoller::new(input_rate_hz, true),
                 live_gear_0based: 1,
+                pending_gamepad_activity: false,
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -2254,6 +2467,7 @@ impl InputManager {
                         seq_down_cooldown_s: 0.0,
                         async_poller: AsyncInputPoller::new(input_rate_hz, true),
                         live_gear_0based: 1,
+                        pending_gamepad_activity: false,
                     }
                 }
                 Err(err) => {
@@ -2289,6 +2503,7 @@ impl InputManager {
                         seq_down_cooldown_s: 0.0,
                         async_poller: AsyncInputPoller::new(input_rate_hz, false),
                         live_gear_0based: 1,
+                        pending_gamepad_activity: false,
                     }
                 }
             }
@@ -2330,13 +2545,28 @@ impl InputManager {
     }
 
     /// Applies updated multi-USB sim-rig configuration (`controls.ini`) live, resetting transient
-    /// H-shifter & joy-to-key latches so menu capture presses never leak into driving.
+    /// H-shifter & joy-to-key latches so menu capture presses never leak into driving, and
+    /// re-probing native constant-force FFB whenever the bound steering device changes (`A6-O1-1`).
     pub fn set_sim_rig_config(&mut self, cfg: SimRigConfig) {
+        let prev_steer = self
+            .sim_rig
+            .steer
+            .device
+            .as_ref()
+            .map(|d| d.name.clone());
+        let next_steer = cfg.steer.device.as_ref().map(|d| d.name.clone());
         self.sim_rig = cfg;
         self.hshifter.reset();
         self.joy_eval.reset();
         self.seq_up_cooldown_s = 0.0;
         self.seq_down_cooldown_s = 0.0;
+        #[cfg(not(target_os = "linux"))]
+        let hid_active = self.gilrs.is_some();
+        #[cfg(target_os = "linux")]
+        let hid_active = self.linux_evdev.is_enabled();
+        if hid_active && prev_steer != next_steer {
+            self.try_reprobe_constant_force(None);
+        }
     }
 
     /// Returns the active sim-rig configuration.
@@ -2395,7 +2625,8 @@ impl InputManager {
             HShifterMode::AutoDetect => self
                 .active_car_gearbox
                 .as_ref()
-                .is_none_or(|e| e.h_pattern),
+                .and_then(|e| e.h_pattern)
+                .unwrap_or(true),
         }
     }
 
@@ -2541,9 +2772,6 @@ impl InputManager {
     }
 
     fn try_reprobe_constant_force(&mut self, preferred_name: Option<&str>) {
-        if self.constant_force.is_connected() {
-            return;
-        }
         let pref = self
             .sim_rig
             .steer
@@ -2551,6 +2779,34 @@ impl InputManager {
             .as_ref()
             .map(|d| d.name.as_str())
             .or(preferred_name);
+        if self.constant_force.is_connected() {
+            // If a specific steering device is preferred (`sim_rig.steer.device`) and the
+            // currently connected FFB backend targets a different wheel, probe for the preferred
+            // wheel and switch only if it is actually present (`A6-O1-1`).
+            if let Some(want) = pref
+                && !self
+                    .constant_force
+                    .device_name()
+                    .is_some_and(|cf| Self::constant_force_matches_name(cf, want))
+            {
+                let probed = ConstantForceController::probe_native_with_hwnd_and_name(
+                    self.ffb_rate_hz,
+                    self.attached_hwnd,
+                    Some(want),
+                );
+                if let Some(cf_name) = probed.device_name()
+                    && Self::constant_force_matches_name(cf_name, want)
+                {
+                    eprintln!(
+                        "Constant-force FFB wheel switched to preferred device: {cf_name} ({} Hz)",
+                        probed.rate_hz()
+                    );
+                    probed.set_autocenter(self.ffb_autocenter);
+                    self.constant_force = probed;
+                }
+            }
+            return;
+        }
         let probed = ConstantForceController::probe_native_with_hwnd_and_name(
             self.ffb_rate_hz,
             self.attached_hwnd,
@@ -2627,19 +2883,16 @@ impl InputManager {
         for (wi, &bump) in front_wheel_bumps.iter().enumerate() {
             self.impact_ffb.on_tyre_bump(wi, bump);
         }
-        let (heavy_jolt, rumble_hold_gain) = self.impact_ffb.step(dt_s);
+        let (_heavy_jolt, rumble_hold_gain) = self.impact_ffb.step(dt_s);
 
-        // 1. Directional signed constant-force wheel path: honor authoritative signed DI magnitude
-        //    directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`) plus `0x00491480`
-        //    heavy impact jolt along the active torque polarity. Guard against non-finite atomic
-        //    steer snapshots from `NGP.dll!0x1008e9c0`.
+        // 1. Directional signed constant-force wheel path (`A6-O4-10`): honor authoritative
+        //    signed DI magnitude directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`).
+        //    Retail `0x00491480` never injects an impact-jolt offset into steering `ConstantForce`;
+        //    `self.impact_ffb` stays solely for the unsigned gamepad rumble fallback below.
+        //    Guard against non-finite atomic steer snapshots from `NGP.dll!0x1008e9c0`.
         let live_steer_ok = self.async_poller.latest_steer().is_finite();
-        let jolt_sign = if ffb_di_magnitude < 0 { -1 } else { 1 };
-        let jolt_di = (heavy_jolt * DI_FF_NOMINALMAX as f32).round() as i32 * jolt_sign;
         let di_mag = if live_steer_ok {
-            ffb_di_magnitude
-                .saturating_add(jolt_di)
-                .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX)
+            ffb_di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX)
         } else {
             0
         };
@@ -2780,145 +3033,228 @@ impl InputManager {
         self.window_focused
     }
 
-    /// Drains queued `gilrs` events while preserving hotplug connect/disconnect tracking and
-    /// discarding buffered `ButtonPressed` actions (called during pause, menu open, replay
-    /// playback, and while unfocused so stale presses never fire on resume).
+    /// Drains queued HID/`gilrs` events while preserving hotplug connect/disconnect tracking and
+    /// discarding buffered `ButtonPressed` actions (called while unfocused, loading, or in the
+    /// Controls calibration monitor so stale presses never fire on resume).
     pub fn drain_events(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            let delta = self.linux_evdev.poll(false);
-            for name in &delta.removed_names {
-                if is_dedicated_shifter_name(name) {
-                    self.hshifter.reset();
-                } else {
-                    self.maybe_disconnect_constant_force(name);
-                }
-            }
-            if !delta.removed_paths.is_empty()
-                && self
-                    .linux_rumble
-                    .as_ref()
-                    .is_some_and(|r| delta.removed_paths.iter().any(|p| p == r.device_path()))
-                && let Some(mut old) = self.linux_rumble.take()
-            {
-                old.stop();
-            }
-            for name in &delta.added_names {
-                if !is_dedicated_shifter_name(name) {
-                    self.try_reprobe_constant_force(Some(name));
-                }
-            }
-            if !delta.removed_names.is_empty() || !delta.added_names.is_empty() {
-                let live = self.linux_evdev.live_devices();
-                self.active_pad_name = select_primary_device(
-                    live.iter()
-                        .enumerate()
-                        .map(|(idx, d)| (idx, d.key.name.as_str())),
-                )
-                .map(|(_, name)| name.to_string());
-                if self.active_pad_name.is_none() {
-                    self.pad_steer_state = 0.0;
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            for (k, v) in self.deferred_raw_axes.drain() {
-                self.raw_axes.insert(k, v);
-            }
-            let mut connected_name: Option<String> = None;
-            let mut disconnected_names: Vec<String> = Vec::new();
-            let mut newly_seen_axes: HashSet<(GamepadId, u32)> = HashSet::new();
-            if let Some(gilrs) = self.gilrs.as_mut() {
-                while let Some(ev) = next_gilrs_event_filtered(gilrs) {
-                    match ev.event {
-                        EventType::Connected => {
-                            let gp = gilrs.gamepad(ev.id);
-                            let name = gp.name().to_string();
-                            eprintln!("Controller connected: {name}");
-                            if !is_dedicated_shifter_name(&name) {
-                                connected_name = Some(name.clone());
-                                if self.primary_pad_id.is_none() {
-                                    self.primary_pad_id = Some(ev.id);
-                                    self.active_pad_name = Some(name);
-                                }
-                            }
-                        }
-                        EventType::Disconnected => {
-                            self.raw_axes.retain(|&(gid, _), _| gid != ev.id);
-                            self.deferred_raw_axes.retain(|&(gid, _), _| gid != ev.id);
-                            self.raw_buttons.retain(|&(gid, _), _| gid != ev.id);
-                            let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
-                            if is_dedicated_shifter_name(&disconnected_name) {
-                                self.hshifter.reset();
-                            } else {
-                                disconnected_names.push(disconnected_name);
-                            }
-                            if self.primary_pad_id == Some(ev.id) {
-                                self.pad_steer_state = 0.0;
-                                self.primary_pad_id = None;
-                            }
-                            if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
-                                && let Some(mut old) = self.ff_state.take()
-                            {
-                                old.stop_motors();
-                            }
-                            let next_primary = select_primary_device(
-                                gilrs
-                                    .gamepads()
-                                    .filter(|(_, gp)| gp.is_connected())
-                                    .map(|(id, gp)| (id, gp.name().to_string())),
-                            );
-                            self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
-                            self.active_pad_name = next_primary.map(|(_, name)| name);
-                            if self.primary_pad_id.is_none() {
-                                self.pad_steer_state = 0.0;
-                            }
-                        }
-                        EventType::AxisChanged(_, val, code) => {
-                            if val.is_finite() {
-                                let key = (ev.id, code.into_u32());
-                                match self.raw_axes.entry(key) {
-                                    std::collections::hash_map::Entry::Vacant(e) => {
-                                        e.insert(val);
-                                        newly_seen_axes.insert(key);
-                                    }
-                                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                                        if newly_seen_axes.contains(&key) {
-                                            // Preserve the very first sample for Frame-0 capture baseline
-                                            // and defer later burst samples to next frame (`AX5-6`).
-                                            self.deferred_raw_axes.insert(key, val);
-                                        } else {
-                                            e.insert(val);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        EventType::ButtonPressed(_, code) => {
-                            self.raw_buttons.insert((ev.id, code.into_u32()), (true, 1.0));
-                        }
-                        EventType::ButtonReleased(_, code) => {
-                            self.raw_buttons
-                                .insert((ev.id, code.into_u32()), (false, 0.0));
-                        }
-                        EventType::ButtonChanged(_, val, code) => {
-                            let v = if val.is_finite() { val } else { 0.0 };
-                            self.raw_buttons
-                                .insert((ev.id, code.into_u32()), (v > 0.5, v));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            for name in &disconnected_names {
+        let _ = self.drain_events_inner();
+        self.pending_gamepad_activity = false;
+        self.joy_eval.reset();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_events_inner(&mut self) -> Vec<(usize, Option<MappedButton>, u32)> {
+        let delta = self.linux_evdev.poll(false);
+        for name in &delta.removed_names {
+            if is_dedicated_shifter_name(name) {
+                self.hshifter.reset();
+            } else {
                 self.maybe_disconnect_constant_force(name);
             }
-            if let Some(name) = connected_name {
-                self.try_reprobe_constant_force(Some(&name));
+        }
+        if !delta.removed_paths.is_empty()
+            && self
+                .linux_rumble
+                .as_ref()
+                .is_some_and(|r| delta.removed_paths.iter().any(|p| p == r.device_path()))
+            && let Some(mut old) = self.linux_rumble.take()
+        {
+            old.stop();
+        }
+        for name in &delta.added_names {
+            if !is_dedicated_shifter_name(name) {
+                self.try_reprobe_constant_force(Some(name));
             }
         }
-        self.joy_eval.reset();
+        if !delta.removed_names.is_empty() || !delta.added_names.is_empty() {
+            let live = self.linux_evdev.live_devices();
+            self.active_pad_name = select_primary_device(
+                live.iter()
+                    .enumerate()
+                    .map(|(idx, d)| (idx, d.key.name.as_str())),
+            )
+            .map(|(_, name)| name.to_string());
+            if self.active_pad_name.is_none() {
+                self.pad_steer_state = 0.0;
+            }
+        }
+        if delta.activity {
+            self.pending_gamepad_activity = true;
+        }
+        delta.pressed_buttons
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn drain_events_inner(&mut self) -> Vec<(GamepadId, Button, u32)> {
+        for (k, v) in self.deferred_raw_axes.drain() {
+            self.raw_axes.insert(k, v);
+        }
+        let mut connected_name: Option<String> = None;
+        let mut disconnected_names: Vec<String> = Vec::new();
+        let mut newly_seen_axes: HashSet<(GamepadId, u32)> = HashSet::new();
+        let mut pressed_ev: Vec<(GamepadId, Button, u32)> = Vec::new();
+        if let Some(gilrs) = self.gilrs.as_mut() {
+            while let Some(ev) = next_gilrs_event_filtered(gilrs) {
+                match ev.event {
+                    EventType::Connected => {
+                        let gp = gilrs.gamepad(ev.id);
+                        let name = gp.name().to_string();
+                        eprintln!("Controller connected: {name}");
+                        if !is_dedicated_shifter_name(&name) {
+                            connected_name = Some(name.clone());
+                            if self.primary_pad_id.is_none() {
+                                self.primary_pad_id = Some(ev.id);
+                                self.active_pad_name = Some(name);
+                            }
+                        }
+                    }
+                    EventType::Disconnected => {
+                        self.raw_axes.retain(|&(gid, _), _| gid != ev.id);
+                        self.deferred_raw_axes.retain(|&(gid, _), _| gid != ev.id);
+                        self.raw_buttons.retain(|&(gid, _), _| gid != ev.id);
+                        let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
+                        if is_dedicated_shifter_name(&disconnected_name) {
+                            self.hshifter.reset();
+                        } else {
+                            disconnected_names.push(disconnected_name);
+                        }
+                        if self.primary_pad_id == Some(ev.id) {
+                            self.pad_steer_state = 0.0;
+                            self.primary_pad_id = None;
+                        }
+                        if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
+                            && let Some(mut old) = self.ff_state.take()
+                        {
+                            old.stop_motors();
+                        }
+                        let next_primary = select_primary_device(
+                            gilrs
+                                .gamepads()
+                                .filter(|(_, gp)| gp.is_connected())
+                                .map(|(id, gp)| (id, gp.name().to_string())),
+                        );
+                        self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
+                        self.active_pad_name = next_primary.map(|(_, name)| name);
+                        if self.primary_pad_id.is_none() {
+                            self.pad_steer_state = 0.0;
+                        }
+                    }
+                    EventType::AxisChanged(_, val, code) => {
+                        if val.is_finite() {
+                            let key = (ev.id, code.into_u32());
+                            match self.raw_axes.entry(key) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(val);
+                                    newly_seen_axes.insert(key);
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                    if newly_seen_axes.contains(&key) {
+                                        // Preserve the very first sample for Frame-0 capture baseline
+                                        // and defer later burst samples to next frame (`AX5-6`).
+                                        self.deferred_raw_axes.insert(key, val);
+                                    } else {
+                                        let prev = *e.get();
+                                        if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
+                                            self.pending_gamepad_activity = true;
+                                        }
+                                        e.insert(val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    EventType::ButtonPressed(btn, code) => {
+                        let raw_code = code.into_u32();
+                        self.raw_buttons.insert((ev.id, raw_code), (true, 1.0));
+                        self.pending_gamepad_activity = true;
+                        pressed_ev.push((ev.id, btn, raw_code));
+                    }
+                    EventType::ButtonReleased(_, code) => {
+                        self.raw_buttons
+                            .insert((ev.id, code.into_u32()), (false, 0.0));
+                    }
+                    EventType::ButtonChanged(_, val, code) => {
+                        let v = if val.is_finite() { val } else { 0.0 };
+                        let prev = self
+                            .raw_buttons
+                            .insert((ev.id, code.into_u32()), (v > 0.5, v))
+                            .is_some_and(|(p, _)| p);
+                        if !prev && v > 0.5 {
+                            self.pending_gamepad_activity = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for name in &disconnected_names {
+            self.maybe_disconnect_constant_force(name);
+        }
+        if let Some(name) = connected_name {
+            self.try_reprobe_constant_force(Some(&name));
+        }
+        pressed_ev
+    }
+
+    /// Evaluates configured `JoyToKey` bindings (`RBRControls.dll!0x100169d2..0x10016b17`,
+    /// `A6-O2-3`, `A6-R2-3`) during non-driving states without resetting `joy_eval` edge/repeat
+    /// timers across frames.
+    pub fn poll_joy_to_key(&mut self, mode: JoyPollMode, dt: f32) -> PadActions {
+        if !self.window_focused {
+            self.drain_events();
+            return PadActions::default();
+        }
+        let pressed_ev = self.drain_events_inner();
+        if self.sim_rig.joy_to_key.is_empty() {
+            return PadActions::default();
+        }
+        let dt_clamped = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        #[cfg(target_os = "linux")]
+        let live_devices: Vec<LiveHidDevice> = self.linux_evdev.live_devices();
+        #[cfg(target_os = "linux")]
+        let joy_latched_presses = &pressed_ev;
+
+        #[cfg(not(target_os = "linux"))]
+        let live_pairs: Vec<(GamepadId, LiveHidDevice)> = if let Some(gilrs) = self.gilrs.as_ref() {
+            snapshot_connected_gilrs_devices(
+                gilrs,
+                &self.raw_axes,
+                &self.deferred_raw_axes,
+                &self.raw_buttons,
+            )
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let live_devices: Vec<LiveHidDevice> =
+            live_pairs.iter().map(|(_, d)| d.clone()).collect();
+        #[cfg(not(target_os = "linux"))]
+        let joy_latched_presses_owned: Vec<(usize, Option<MappedButton>, u32)> = pressed_ev
+            .iter()
+            .filter_map(|&(ev_id, btn, raw_code)| {
+                live_pairs
+                    .iter()
+                    .position(|(id, _)| *id == ev_id)
+                    .map(|dev_idx| (dev_idx, map_gilrs_button(btn), raw_code))
+            })
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        let joy_latched_presses = &joy_latched_presses_owned;
+
+        let mut actions = PadActions::default();
+        let _ = self.joy_eval.update_with_latched_presses_mode(
+            &self.sim_rig.joy_to_key,
+            &live_devices,
+            joy_latched_presses,
+            mode,
+            dt_clamped,
+            &mut actions,
+        );
+        actions
     }
 
     /// Non-driving HID monitor poll used while `[5] CONTROLS` is open: updates cached raw axes &
@@ -2953,11 +3289,13 @@ impl InputManager {
         for (i, kind) in SimRigAxisKind::ALL.iter().enumerate() {
             let binding = self.sim_rig.axis(*kind);
             if let Some((raw, is_01)) = read_bound_axis(&devices, binding) {
-                let cal = if kind.is_bipolar() {
-                    binding.cal.calibrate_bipolar(raw)
-                } else {
-                    binding.cal.calibrate_unipolar(raw, is_01)
-                };
+                let cal = monitor_axis_calibrated(
+                    *kind,
+                    binding,
+                    raw,
+                    is_01,
+                    self.settings.invert_steering,
+                );
                 axes_raw_cal[i] = (Some(raw), cal);
             }
         }
@@ -3049,6 +3387,7 @@ impl InputManager {
         dt: f32,
     ) -> (CarInputs, PadActions, bool) {
         let mut actions = PadActions::default();
+        self.pending_gamepad_activity = false;
         let mut pad_steer = 0.0f32;
         let mut pad_throttle = 0.0f32;
         let mut pad_brake = 0.0f32;
@@ -3195,7 +3534,7 @@ impl InputManager {
             // Legacy hardcoded gamepad button actions — suppressed per button/device whenever
             // claimed by an active `sim_rig.joy_to_key` binding or `sim_rig.hshifter` gate.
             #[cfg(target_os = "linux")]
-            for (dev_idx, mapped_btn, raw_code) in legacy_pressed_events {
+            for &(dev_idx, mapped_btn, raw_code) in &legacy_pressed_events {
                 let Some(dev) = live_devices.get(dev_idx) else {
                     continue;
                 };
@@ -3222,7 +3561,7 @@ impl InputManager {
                 }
             }
             #[cfg(not(target_os = "linux"))]
-            for (ev_id, btn, raw_code) in legacy_pressed_events {
+            for &(ev_id, btn, raw_code) in &legacy_pressed_events {
                 let Some(dev_idx) = live_pairs.iter().position(|(id, _)| *id == ev_id) else {
                     continue;
                 };
@@ -3249,12 +3588,30 @@ impl InputManager {
                 }
             }
 
-            // 1. Multi-USB Joy-to-Key dispatch (driving context).
+            // 1. Multi-USB Joy-to-Key dispatch (driving context), forwarding intra-frame rising
+            //    presses (`A6-O1-3`) so rapid press+release taps within one frame never drop.
             if !self.sim_rig.joy_to_key.is_empty() {
+                #[cfg(target_os = "linux")]
+                let joy_latched_presses = &legacy_pressed_events;
+                #[cfg(not(target_os = "linux"))]
+                let joy_latched_presses_owned: Vec<(usize, Option<MappedButton>, u32)> =
+                    legacy_pressed_events
+                        .iter()
+                        .filter_map(|&(ev_id, btn, raw_code)| {
+                            live_pairs
+                                .iter()
+                                .position(|(id, _)| *id == ev_id)
+                                .map(|dev_idx| (dev_idx, map_gilrs_button(btn), raw_code))
+                        })
+                        .collect();
+                #[cfg(not(target_os = "linux"))]
+                let joy_latched_presses = &joy_latched_presses_owned;
+
                 let mut joy_actions = PadActions::default();
-                let joy_active = self.joy_eval.update(
+                let joy_active = self.joy_eval.update_with_latched_presses(
                     &self.sim_rig.joy_to_key,
                     &live_devices,
+                    joy_latched_presses,
                     false,
                     dt_clamped,
                     &mut joy_actions,
@@ -3285,9 +3642,8 @@ impl InputManager {
             if self.sim_rig.steer.is_bound() {
                 steer_handled = true;
                 if let Some((raw, _)) = read_bound_axis(&live_devices, &self.sim_rig.steer) {
-                    let cal_x = self.sim_rig.steer.cal.calibrate_bipolar(raw);
-                    // RBR convention: +1 = left, -1 = right (`gilrs` raw -1 = left, +1 = right).
-                    let steer_raw = -cal_x;
+                    let (cal_x, steer_raw) =
+                        bound_steer_raw(&self.sim_rig.steer, raw, self.settings.invert_steering);
                     // Route explicit wheel axis through `PC_InputFilter.ini` `[STEER::AXIS]`
                     // (exact 1:1 linear passthrough when `Active=false`).
                     self.pad_steer_state = self.filter.steer_axis.step(
@@ -3369,12 +3725,8 @@ impl InputManager {
                             .get(&HidAxisId::Mapped(MappedAxis::LeftStickX))
                             .copied()
                             .unwrap_or(0.0);
-                        let dz_x = apply_deadzone(raw_x, 0.05);
-                        let steer_raw = if self.settings.invert_steering {
-                            dz_x
-                        } else {
-                            -dz_x
-                        };
+                        let (dz_x, steer_raw) =
+                            unbound_stick_steer_raw(raw_x, self.settings.invert_steering);
                         self.pad_steer_state = self.filter.steer_stick.step(
                             steer_raw,
                             self.pad_steer_state,
@@ -3504,12 +3856,8 @@ impl InputManager {
                     }
                     if !steer_handled {
                         let raw_x = gp.value(Axis::LeftStickX);
-                        let dz_x = apply_deadzone(raw_x, 0.05);
-                        let steer_raw = if self.settings.invert_steering {
-                            dz_x
-                        } else {
-                            -dz_x
-                        };
+                        let (dz_x, steer_raw) =
+                            unbound_stick_steer_raw(raw_x, self.settings.invert_steering);
                         self.pad_steer_state = self.filter.steer_stick.step(
                             steer_raw,
                             self.pad_steer_state,
@@ -3770,7 +4118,13 @@ impl InputManager {
     /// (`RBR!0x005452b0..0x00545483`). Returns `true` when any connected controller presses a
     /// button or deflects an axis significantly (`|v| > 0.45`).
     pub fn poll_any_gamepad_activity(&mut self) -> bool {
-        let mut active = false;
+        // `A6-O4-9`: ignore global HID activity while window lacks OS focus (matching `poll` &
+        // `update_ffb_with_impact_state`), and clear any stale edge flag.
+        if !self.window_focused {
+            self.pending_gamepad_activity = false;
+            return false;
+        }
+        let mut active = std::mem::take(&mut self.pending_gamepad_activity);
         #[cfg(target_os = "linux")]
         {
             let delta = self.linux_evdev.poll(false);
@@ -4948,6 +5302,448 @@ mod tests {
         assert_eq!(
             hat_axis_to_buttons(MappedAxis::DPadY, 1.0),
             Some([(MappedButton::DPadUp, true), (MappedButton::DPadDown, false)])
+        );
+    }
+
+    #[test]
+    fn outer_r1_a6_joy_to_key_latches_intra_frame_press_release_tap() {
+        // A6-O1-3: a rapid press+release within a single poll frame leaves the live button state
+        // `false`, but `latched_presses` carries the rising press edge so `Instant` actions fire!
+        let dev_key = HidDeviceKey::new("Wheel Button Box".to_string(), Some((0x1234, 0x5678)), 0);
+        let released_devs = vec![LiveHidDevice {
+            key: dev_key.clone(),
+            axes: HashMap::new(),
+            buttons: HashMap::from([(HidButtonId::RawCode(42), (false, 0.0))]),
+            ff_supported: false,
+        }];
+        let bindings = vec![JoyToKeyBinding {
+            action: JoyAction::ShiftUp,
+            button: ButtonBinding {
+                device: Some(dev_key),
+                button: HidButtonId::RawCode(42),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: rbr_formats::sim_rig::JoyContext::Driving,
+        }];
+        let mut eval = JoyToKeyEvaluator::default();
+
+        // Without latched press, released snapshot does NOT fire.
+        let mut acts_plain = PadActions::default();
+        eval.update(&bindings, &released_devs, false, 0.016, &mut acts_plain);
+        assert!(!acts_plain.shift_up);
+
+        // With intra-frame latched press on device 0 raw_code 42, Instant action FIRES!
+        let mut acts_tap = PadActions::default();
+        let active = eval.update_with_latched_presses(
+            &bindings,
+            &released_devs,
+            &[(0, None, 42)],
+            false,
+            0.016,
+            &mut acts_tap,
+        );
+        assert!(active && acts_tap.shift_up, "A6-O1-3: intra-frame tap must trigger ShiftUp");
+
+        // Subsequent frame with no press must NOT double-fire.
+        let mut acts_next = PadActions::default();
+        eval.update_with_latched_presses(&bindings, &released_devs, &[], false, 0.016, &mut acts_next);
+        assert!(!acts_next.shift_up, "subsequent idle frame must not double-fire");
+
+        // A6-R1-3 / A6-R2-2: Exercise production `apply_evdev_abs_sample` directly on intra-frame
+        // POV hat (`ABS_HAT0Y`) press+release AND analog trigger (`ABS_Z` without digital L2)
+        // fallback, proving rising edges latch into `pressed_out` and drive `JoyToKeyEvaluator`.
+        let mut ev_axes = HashMap::new();
+        let mut ev_buttons = HashMap::new();
+        // Initial open seed (`init_presses` discarded, mirroring `EvdevDevice::try_open`).
+        let mut init_presses = Vec::new();
+        let _ = super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            0.0,
+            &mut init_presses,
+        );
+        assert!(init_presses.is_empty());
+
+        // Intra-frame hat tap: press `-1.0` (Y-negated -> `+1.0` = DPadUp) then release `0.0`!
+        let mut frame_presses = Vec::new();
+        assert!(super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            -1.0,
+            &mut frame_presses,
+        ));
+        // Held sample must NOT duplicate rising edge; release returns live button state to `false`.
+        let _ = super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            -1.0,
+            &mut frame_presses,
+        );
+        let _ = super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_HAT0Y,
+            0.0,
+            &mut frame_presses,
+        );
+        assert_eq!(
+            frame_presses,
+            vec![(
+                Some(MappedButton::DPadUp),
+                super::linux_evdev_map::encode_abs_raw_code(super::linux_evdev_map::ABS_HAT0Y)
+            )],
+            "A6-R2-2: production apply_evdev_abs_sample must emit exactly 1 latched DPadUp rising edge"
+        );
+        assert_eq!(
+            ev_buttons.get(&HidButtonId::Mapped(MappedButton::DPadUp)),
+            Some(&(false, 0.0)),
+            "live button state is false after intra-frame release"
+        );
+
+        // Also test analog trigger (`ABS_Z` -> `LeftTrigger2`) when `has_digital_l2 == false`.
+        let mut trig_presses = Vec::new();
+        assert!(super::linux_evdev_map::apply_evdev_abs_sample(
+            &mut ev_axes,
+            &mut ev_buttons,
+            true,
+            true,
+            true,
+            false,
+            false,
+            super::linux_evdev_map::ABS_Z,
+            0.8,
+            &mut trig_presses,
+        ));
+        assert_eq!(
+            trig_presses,
+            vec![(
+                Some(MappedButton::LeftTrigger2),
+                super::linux_evdev_map::encode_abs_raw_code(super::linux_evdev_map::ABS_Z)
+            )],
+            "A6-R2-2: analog trigger fallback without digital L2 must latch rising LeftTrigger2 edge"
+        );
+
+        let dpad_dev_key = HidDeviceKey::new("Linux Wheel Hat".to_string(), Some((0x046d, 0xc24f)), 0);
+        let hat_released_devs = vec![LiveHidDevice {
+            key: dpad_dev_key.clone(),
+            axes: ev_axes,
+            buttons: ev_buttons,
+            ff_supported: false,
+        }];
+        let hat_bindings = vec![JoyToKeyBinding {
+            action: JoyAction::CycleCamera,
+            button: ButtonBinding {
+                device: Some(dpad_dev_key),
+                button: HidButtonId::Mapped(MappedButton::DPadUp),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: rbr_formats::sim_rig::JoyContext::Driving,
+        }];
+        let mut hat_eval = JoyToKeyEvaluator::default();
+        let mut hat_acts = PadActions::default();
+        let latched: Vec<(usize, Option<MappedButton>, u32)> = frame_presses
+            .iter()
+            .map(|&(m, r)| (0, m, r))
+            .collect();
+        let hat_fired = hat_eval.update_with_latched_presses(
+            &hat_bindings,
+            &hat_released_devs,
+            &latched,
+            false,
+            0.016,
+            &mut hat_acts,
+        );
+        assert!(
+            hat_fired && hat_acts.cycle_cam,
+            "A6-R1-3 / A6-R2-2: latched POV hat DPadUp edge from apply_evdev_abs_sample must trigger CycleCamera"
+        );
+    }
+
+    #[test]
+    fn outer_r2_a6_r2_3_joy_poll_mode_and_a1_o2_2_hpattern_autodetect() {
+        use rbr_formats::sim_rig::{
+            HShifterMode, JoyContext, RbrControlsCarEntry, RbrControlsEngagement,
+        };
+
+        // 1. TOS-2 (`A1-O2-2`): `effective_hpattern_enabled` under `HShifterMode::AutoDetect`
+        //    maps `h_pattern: None` (`-1`/omitted) -> `true`, `Some(false)` -> `false`, `Some(true)` -> `true`.
+        let mut mgr = InputManager::new(false);
+        mgr.sim_rig.hshifter.enabled = true;
+        mgr.sim_rig.hshifter.mode = HShifterMode::AutoDetect;
+        let mk_car = |h_pattern: Option<bool>| RbrControlsCarEntry {
+            car_slot: Some(53),
+            car_name: Some("TestCar".into()),
+            h_pattern,
+            engagement: RbrControlsEngagement::Synchro,
+            dogleg: false,
+        };
+        mgr.set_active_car_gearbox(Some(mk_car(None)), 6);
+        assert!(
+            mgr.effective_hpattern_enabled(),
+            "TOS-2: AutoDetect with h_pattern=None (-1) must default to H-pattern enabled"
+        );
+        mgr.set_active_car_gearbox(Some(mk_car(Some(false))), 6);
+        assert!(
+            !mgr.effective_hpattern_enabled(),
+            "TOS-2: AutoDetect with h_pattern=Some(false) must disable H-pattern"
+        );
+        mgr.set_active_car_gearbox(Some(mk_car(Some(true))), 6);
+        assert!(
+            mgr.effective_hpattern_enabled(),
+            "TOS-2: AutoDetect with h_pattern=Some(true) must enable H-pattern"
+        );
+
+        // 2. A6-R2-3: `JoyPollMode` allows UI-bound (`default_context`) AND legacy `Driving`-context
+        //    `RestartStage` in `Pause` (`RBRControls.dll!0x10016b0f..0x10016b17`), allows
+        //    `CycleCamera`/`RestartStage`/`PacenoteEarlier`/`PacenoteLater` in `Replay`, preserves
+        //    edge-detection across `Driving -> Pause` hold (zero unpause bounce), and keeps
+        //    `Driving`-only bindings (`Wipers`) gated in `Menu`/`Pause`/`Replay`.
+        let dev_key = HidDeviceKey::new("SimButtonBox", None, 0);
+        let bindings = vec![
+            JoyToKeyBinding {
+                action: JoyAction::Pause,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(1),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyAction::Pause.default_context(),
+            },
+            JoyToKeyBinding {
+                action: JoyAction::RestartStage,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(2),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving, // legacy saved `sim_rig.ini` / `RBRControls.ini`
+            },
+            JoyToKeyBinding {
+                action: JoyAction::CycleCamera,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(3),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving, // legacy saved `sim_rig.ini`
+            },
+            JoyToKeyBinding {
+                action: JoyAction::Wipers,
+                button: ButtonBinding {
+                    device: Some(dev_key.clone()),
+                    button: HidButtonId::RawCode(4),
+                },
+                trigger: JoyTriggerType::Instant,
+                context: JoyContext::Driving,
+            },
+        ];
+        let mk_dev = |pressed: &[u32]| {
+            let mut buttons = HashMap::new();
+            for &c in pressed {
+                buttons.insert(HidButtonId::RawCode(c), (true, 1.0));
+            }
+            vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: HashMap::new(),
+                buttons,
+                ff_supported: false,
+            }]
+        };
+        let mut eval = JoyToKeyEvaluator::default();
+        // Frame 1 (Driving): press Pause button -> fires `pause`.
+        let mut a1 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[1]), &[], JoyPollMode::Driving, 0.016, &mut a1);
+        assert!(a1.pause, "Pause must fire on rising edge in Driving");
+        // Frame 2 (Pause): STILL holding Pause button, while pressing Restart + Wipers ->
+        // Pause must NOT bounce-unpause, Restart MUST fire (even with Driving context!), Wipers stays gated!
+        let mut a2 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[1, 2, 4]), &[], JoyPollMode::Pause, 0.016, &mut a2);
+        assert!(!a2.pause, "A6-O2-3: holding Pause across Driving -> Pause must not bounce-unpause");
+        assert!(a2.restart, "A6-R2-3: RestartStage must fire in Pause even with Driving context");
+        assert!(!a2.wipers, "Driving-only Wipers must stay gated in Pause");
+        // Frame 3 (Menu): RestartStage with Driving context stays gated in main Menu.
+        let mut a3 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings, &mk_dev(&[2, 3, 4]), &[], JoyPollMode::Menu, 0.016, &mut a3);
+        assert!(!a3.restart && !a3.cycle_cam && !a3.wipers, "Driving context stays gated in Menu");
+        // Frame 4 (Replay): CycleCamera, RestartStage, PacenoteEarlier, PacenoteLater fire, while Wipers stays gated.
+        let mut bindings_replay = bindings.clone();
+        bindings_replay.push(JoyToKeyBinding {
+            action: JoyAction::PacenoteEarlier,
+            button: ButtonBinding {
+                device: Some(dev_key.clone()),
+                button: HidButtonId::RawCode(5),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Driving,
+        });
+        let mut a4 = PadActions::default();
+        eval.update_with_latched_presses_mode(&bindings_replay, &mk_dev(&[2, 3, 4, 5]), &[], JoyPollMode::Replay, 0.016, &mut a4);
+        assert!(
+            a4.cycle_cam && a4.restart && a4.pacenote_earlier && !a4.wipers,
+            "A6-R2-3: Replay fires CycleCamera, RestartStage & PacenoteEarlier while gating Wipers"
+        );
+        // Shared ShortHold (Pause, All) + LongHold (RestartStage, Driving) on same button in Pause
+        // must detect sibling LongHold via `mode.allows_binding(other)` so releasing at 850 ms fires ShortHold!
+        let shared_btn = ButtonBinding {
+            device: Some(dev_key.clone()),
+            button: HidButtonId::RawCode(9),
+        };
+        let shared_binds = vec![
+            JoyToKeyBinding {
+                action: JoyAction::Pause,
+                button: shared_btn.clone(),
+                trigger: JoyTriggerType::ShortHold,
+                context: JoyContext::All,
+            },
+            JoyToKeyBinding {
+                action: JoyAction::RestartStage,
+                button: shared_btn,
+                trigger: JoyTriggerType::LongHold,
+                context: JoyContext::Driving,
+            },
+        ];
+        let mut eval_sh = JoyToKeyEvaluator::default();
+        for _ in 0..17 {
+            let mut a = PadActions::default();
+            eval_sh.update_with_latched_presses_mode(&shared_binds, &mk_dev(&[9]), &[], JoyPollMode::Pause, 0.05, &mut a);
+            assert!(!a.pause && !a.restart, "has_sibling_long must defer ShortHold until release in Pause");
+        }
+        let mut a_rel = PadActions::default();
+        eval_sh.update_with_latched_presses_mode(&shared_binds, &mk_dev(&[]), &[], JoyPollMode::Pause, 0.05, &mut a_rel);
+        assert!(a_rel.pause && !a_rel.restart, "releasing at 850 ms in Pause must fire deferred ShortHold");
+
+        // 3. `InputManager::poll_joy_to_key` preserves `joy_eval` slots when focused and
+        //    directly resets them when `window_focused == false` (bypassing `set_window_focused`
+        //    so `poll_joy_to_key`'s own unfocused guard is discriminated).
+        mgr.sim_rig.joy_to_key = bindings;
+        mgr.joy_eval = eval;
+        assert!(!mgr.joy_eval.slots.is_empty());
+        mgr.window_focused = true;
+        let _ = mgr.poll_joy_to_key(JoyPollMode::Pause, 0.016);
+        assert!(
+            !mgr.joy_eval.slots.is_empty(),
+            "focused poll_joy_to_key must preserve joy_eval slots across frames"
+        );
+        mgr.window_focused = false;
+        assert!(!mgr.joy_eval.slots.is_empty(), "precondition: slots still populated prior to unfocused poll");
+        let _ = mgr.poll_joy_to_key(JoyPollMode::Pause, 0.016);
+        assert!(
+            mgr.joy_eval.slots.is_empty(),
+            "unfocused poll_joy_to_key must drain and reset joy_eval directly"
+        );
+    }
+
+    #[test]
+    fn parked_a6_8_poll_any_gamepad_activity_consumes_latched_activity() {
+        // A6-8: `poll_joy_to_key()` calls `drain_events_inner()` before `poll_any_gamepad_activity()`
+        // runs in Menu / Attract Replay frames, so HID activity observed during `drain_events_inner()`
+        // must latch in `pending_gamepad_activity` until consumed by `poll_any_gamepad_activity()`,
+        // while `drain_events()` / focus loss clears any stale latch.
+        let mut mgr = InputManager::new(false);
+        assert!(!mgr.poll_any_gamepad_activity());
+
+        mgr.pending_gamepad_activity = true;
+        assert!(
+            mgr.poll_any_gamepad_activity(),
+            "A6-8: poll_any_gamepad_activity must observe latched activity drained earlier in the frame"
+        );
+        assert!(
+            !mgr.poll_any_gamepad_activity(),
+            "A6-8: latched activity must be consumed once so subsequent idle polls return false"
+        );
+
+        mgr.pending_gamepad_activity = true;
+        mgr.set_window_focused(false);
+        assert!(
+            !mgr.poll_any_gamepad_activity(),
+            "A6-8: focus loss / drain_events must discard stale latched gamepad activity"
+        );
+    }
+
+    #[test]
+    fn outer_r4_a6_o4_7_8_9_10_input_polarity_deadzone_focus_and_constant_force() {
+        use std::sync::{Arc, Mutex};
+        use crate::ffb::{ConstantForceBackend, ConstantForceController};
+
+        // 1. `A6-O4-7`: Bound `sim_rig.steer` honors `input.ini` `InvertSteeringAxis` in both
+        //    live driving (`bound_steer_raw`) and Controls Monitor (`monitor_axis_calibrated`).
+        let steer_bind = rbr_formats::sim_rig::AxisBinding::default();
+        let (_, norm_steer) = bound_steer_raw(&steer_bind, 0.5, false);
+        let (_, inv_steer) = bound_steer_raw(&steer_bind, 0.5, true);
+        assert!((norm_steer - (-0.5)).abs() < 1e-5 && (inv_steer - 0.5).abs() < 1e-5);
+        let mon_norm = monitor_axis_calibrated(SimRigAxisKind::Steer, &steer_bind, 0.5, false, false);
+        let mon_inv = monitor_axis_calibrated(SimRigAxisKind::Steer, &steer_bind, 0.5, false, true);
+        assert!((mon_norm - 0.5).abs() < 1e-5 && (mon_inv - (-0.5)).abs() < 1e-5);
+
+        // 2. `A6-O4-8`: Unbound `LeftStickX` passes sub-5% deflections through without a
+        //    fabricated `0.05` deadzone.
+        let (dz_small, steer_small) = unbound_stick_steer_raw(0.03, false);
+        assert!(
+            (dz_small - 0.03).abs() < 1e-6 && (steer_small - (-0.03)).abs() < 1e-6,
+            "A6-O4-8: 3% stick deflection must not be zeroed by a fabricated 0.05 deadzone"
+        );
+
+        // 3. `A6-O4-9`: `poll_any_gamepad_activity` stays silent and discards pending activity
+        //    when `window_focused == false` (directly bypassing `set_window_focused`).
+        let mut mgr = InputManager::new(false);
+        mgr.window_focused = false;
+        mgr.pending_gamepad_activity = true;
+        assert!(
+            !mgr.poll_any_gamepad_activity(),
+            "A6-O4-9: unfocused poll_any_gamepad_activity must return false"
+        );
+        assert!(
+            !mgr.pending_gamepad_activity,
+            "A6-O4-9: unfocused poll_any_gamepad_activity must clear stale pending flag"
+        );
+
+        // 4. `A6-O4-10`: Directional `ConstantForce` receives exact `ffb_di_magnitude` with zero
+        //    synthetic impact-jolt injection even under a 30,000 N·s crash + heavy bumps.
+        struct RecordingBackend(Arc<Mutex<Vec<i32>>>);
+        impl ConstantForceBackend for RecordingBackend {
+            fn device_name(&self) -> &str {
+                "MockWheel"
+            }
+            fn set_constant_force(&mut self, di_magnitude: i32) -> bool {
+                self.0.lock().unwrap().push(di_magnitude);
+                true
+            }
+            fn stop(&mut self) {}
+        }
+        let log = Arc::new(Mutex::new(Vec::<i32>::new()));
+        mgr.window_focused = true;
+        mgr.constant_force =
+            ConstantForceController::with_backend(Box::new(RecordingBackend(Arc::clone(&log))), 0);
+        mgr.update_ffb_with_impact_state(0.25, 2500, 30_000.0, 1230.0, [5.0, 5.0], 0.016);
+        mgr.update_ffb_with_impact_state(0.0, 0, 30_000.0, 1230.0, [5.0, 5.0], 0.016);
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![2500, 0],
+            "A6-O4-10: ConstantForce must send exact ffb_di_magnitude without synthetic impact jolt"
         );
     }
 }

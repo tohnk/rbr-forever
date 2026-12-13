@@ -716,6 +716,7 @@ pub struct Renderer {
     car_bonnet_hinge_sign: f32,
     detached_panels: [DetachedPanelPose; 7],
     car_light_flares: Vec<CarLightFlareDef>,
+    pending_flare_dt_s: f32,
     car_lights: VehicleLightState,
     car_light_damage: CarLightDamageState,
     headlight_damage: [f32; 2],
@@ -1614,7 +1615,7 @@ impl Renderer {
             uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
-        let live_world_renderer = LiveWorldRenderer::new(
+        let mut live_world_renderer = LiveWorldRenderer::new(
             &device,
             &queue,
             &shadow_frame_bgl,
@@ -1627,6 +1628,13 @@ impl Renderer {
             bytemuck::bytes_of(&prop_draw_uniform),
             bytemuck::bytes_of(&clock_draw_uniform),
             scene.game_root.as_deref(),
+        );
+        live_world_renderer.reload_car_light_flare_textures(
+            &device,
+            &queue,
+            scene.game_root.as_deref(),
+            scene.car_light_flare_dir.as_deref(),
+            &scene.car_light_flares,
         );
         let lm_driver_config = scene
             .game_root
@@ -1922,6 +1930,7 @@ impl Renderer {
             car_bonnet_hinge_sign: scene.car_bonnet_hinge_sign,
             detached_panels: [DetachedPanelPose::default(); 7],
             car_light_flares: scene.car_light_flares.clone(),
+            pending_flare_dt_s: 0.0,
             car_lights: VehicleLightState::default(),
             car_light_damage: CarLightDamageState::default(),
             headlight_damage: [0.0; 2],
@@ -2130,6 +2139,14 @@ impl Renderer {
         self.car_bonnet_hinge_sign = scene.car_bonnet_hinge_sign;
         self.detached_panels = [DetachedPanelPose::default(); 7];
         self.car_light_flares = scene.car_light_flares.clone();
+        self.pending_flare_dt_s = 0.0;
+        self.live_world_renderer.reload_car_light_flare_textures(
+            &self.device,
+            &self.queue,
+            scene.game_root.as_deref(),
+            scene.car_light_flare_dir.as_deref(),
+            &self.car_light_flares,
+        );
         self.car_lights = VehicleLightState::default();
         self.car_light_damage = CarLightDamageState::default();
         self.headlight_damage = [0.0; 2];
@@ -2191,6 +2208,9 @@ impl Renderer {
         };
         self.hud_renderer.clear_last_quad_count();
         self.env_cubemap.reset_for_scene();
+        // `A5-O3-2` (`HedgeHog3D.dll!0x1006939d..0x100693b6`): reset 5-sample car shadow ring on
+        // scene reload so dark canopy samples never leak across stage swaps or into Replay/Menus.
+        self.car_shadow_ring = CarShadowRingBuffer::new();
 
         self.scene_reloads += 1;
         self.pipelines_reused += self.pipelines_compiled;
@@ -2477,6 +2497,8 @@ impl Renderer {
         self.effects_renderer.clear();
         self.windscreen_renderer.clear();
         self.live_world_renderer.clear_dynamic_props();
+        self.live_world_renderer.reset_car_flare_fades();
+        self.pending_flare_dt_s = 0.0;
         self.knocked_props.clear();
         self.knocked_prop_deltas.clear();
         self.reset_triggered_characters();
@@ -2489,6 +2511,13 @@ impl Renderer {
         self.impact_fade_alpha = 0.0;
         self.brake_disc_temps_k = [293.15; 4];
         self.env_cubemap.reset_for_scene();
+        // `A5-O3-1`, `A5-O3-2`, & `A5-R3-2`: reset FakeMotionBlur trail RT/timer, Triples half-Hz
+        // retention cache, sun-flare occlusion slew, and 5-sample car canopy shadow ring across
+        // stage restarts (mirroring `reload_scene_inner`).
+        self.post_process_renderer.reset_for_scene();
+        self.triples_half_hz_cache.invalidate();
+        self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.car_shadow_ring = CarShadowRingBuffer::new();
     }
 
     /// Updates live telemetry and overlay settings feeding RSF `Plugins/RBRHUD/` 3D gauges and
@@ -2590,6 +2619,12 @@ impl Renderer {
         } else {
             0.0
         };
+    }
+
+    /// Returns the active full-screen red impact fade alpha (`0.0..=1.0`).
+    #[must_use]
+    pub const fn impact_fade_alpha(&self) -> f32 {
+        self.impact_fade_alpha
     }
 
     /// Sets the live FPS readout displayed when `HudCustomization::show_fps` is enabled (`RBR!0x0044d152`).
@@ -2888,11 +2923,18 @@ impl Renderer {
         );
     }
 
-    /// Breaks continuous skidmark ribbon anchors across vehicle teleports (Call-for-Help /
-    /// spectator recovery) so grounded wheels never bridge a stretched skidmark across the jump.
+    /// Breaks continuous skidmark ribbon anchors & resets temporal/spatial render caches across
+    /// vehicle teleports / replay discontinuities (Call-for-Help, spectator recovery, replay seek/wrap)
+    /// matching `clear_effects()` (`A5-O4-2` / `A6-O4-2`).
     pub fn break_skid_anchors(&mut self) {
         self.effects_renderer.break_skid_anchors();
+        self.live_world_renderer.reset_car_flare_fades();
+        self.pending_flare_dt_s = 0.0;
         self.env_cubemap.reset_for_scene();
+        self.post_process_renderer.reset_for_scene();
+        self.triples_half_hz_cache.invalidate();
+        self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.car_shadow_ring = CarShadowRingBuffer::new();
     }
 
     /// Resets proximity-triggered trackside character/wildlife timestamps (e.g. on stage restart
@@ -3016,7 +3058,17 @@ impl Renderer {
     /// Advances 2D interior windscreen raindrop accumulation, airflow streaking, wiper clearing,
     /// and cracked-glass overlay (`RBR!0x00451770`, `0x005f23f0`, `0x005f3960`, `0x005f5960`).
     pub fn update_windscreen(&mut self, dt: f32, input: WindscreenOverlayInput) {
+        if dt.is_finite() && dt > 0.0 {
+            self.pending_flare_dt_s = (self.pending_flare_dt_s + dt).min(0.25);
+        }
         self.windscreen_renderer.step(dt, input);
+    }
+
+    /// Sets explicit delta time (seconds) for the next car light flare fade ramp (`HedgeHog3D.dll!0x10015aa2`).
+    pub fn set_light_flare_dt(&mut self, dt_s: f32) {
+        if dt_s.is_finite() && dt_s >= 0.0 {
+            self.pending_flare_dt_s = dt_s.min(10.0);
+        }
     }
 
     /// Clears all active 2D windscreen droplets and fading wiper trails.
@@ -3937,6 +3989,12 @@ impl Renderer {
     /// active so `pc_e_premove` cabin particle occlusion is skipped per `0x10076965`.
     pub fn set_bumper_camera_mode(&mut self, bumper: bool) {
         self.bumper_camera_mode = bumper;
+    }
+
+    /// Returns whether bumper camera mode is active (suppresses `pc_e_premove` cabin occlusion).
+    #[must_use]
+    pub const fn bumper_camera_mode(&self) -> bool {
+        self.bumper_camera_mode
     }
 
     /// Sets `NGPCarMenu` per-part cockpit visibility overrides (`CockpitSteeringWheel`,
@@ -5135,9 +5193,11 @@ impl Renderer {
             self.start_clock_matrix,
             self.start_clock_state,
         );
+        let flare_dt = std::mem::take(&mut self.pending_flare_dt_s);
         self.live_world_renderer.update_light_flares(
             &self.queue,
             fx_cam,
+            &extra_view_fwds[..extra_view_fwd_n],
             flare_body,
             &self.car_light_flares,
             self.car_lights,
@@ -5147,6 +5207,7 @@ impl Renderer {
             self.car_drop_shadow_ground_grid.as_ref(),
             self.start_clock_matrix,
             self.start_clock_state,
+            flare_dt,
         );
         let has_real_car_chassis = self.car_is_dynamic
             || self.car_static_body_matrix != glam::Mat4::IDENTITY
@@ -8967,6 +9028,72 @@ mod tests {
             (glass_normal - paint_normal * 0.5).abs() < 1e-5,
             "near-normal CarGlass/Plastic/Rim must cap G at 0.5 (0.5x CarPaint): paint={paint_normal} glass={glass_normal}"
         );
+
+        // 4. `A5-O3-1`, `A5-O3-2`, & `A5-R3-1`: `clear_effects` and `reload_scene` reset
+        //    `car_shadow_ring`, `post_process_renderer` (FakeMotionBlur crash timer & trail RT
+        //    primed flag while preserving `active_filter`), and `sun_flare_renderer` (occlusion
+        //    slew reset while preserving `sun_flares_enabled`).
+        let mut r_reset = Renderer::new_headless_with_config(
+            &SceneData::new(),
+            RendererConfig::default(),
+        )
+        .expect("headless renderer");
+        let cam_reset = Camera::look_at(glam::Vec3::new(0.0, 2.0, -5.0), glam::Vec3::ZERO, 60.0);
+        r_reset.set_image_filter(crate::post_process::RetailImageFilter::FakeMotionBlur);
+        r_reset.set_image_filter_speed_mps(35.0);
+        r_reset.notify_image_filter_crash_impulse(50_000.0);
+        r_reset.set_sun_flares_enabled(true);
+        let _ = r_reset.render_to_rgba8(128, 72, &cam_reset).expect("prime pp + sun");
+        assert!(
+            r_reset.image_filter_crash_trail_timer_s() > 0.0,
+            "A5-R3-1 setup: crash impulse must arm FakeMotionBlur crash_trail_timer_s"
+        );
+        assert!(
+            r_reset.post_process_renderer.is_trail_primed(),
+            "A5-R3-1 setup: rendering FakeMotionBlur must prime trail RT history"
+        );
+        assert!(
+            !r_reset.sun_flare_renderer.all_slots_need_slew_reset(),
+            "A5-R3-1 setup: rendering with sun flares enabled must clear slot 0 needs_slew_reset"
+        );
+        r_reset.prime_car_shadow_sample(0.2);
+        assert_eq!(r_reset.car_shadow_factor(), 0.0);
+        r_reset.clear_effects();
+        assert!(
+            (r_reset.car_shadow_factor() - 1.0).abs() < 1e-6,
+            "A5-O3-2: clear_effects must reset car_shadow_ring to 1.0, got {}",
+            r_reset.car_shadow_factor()
+        );
+        assert_eq!(
+            r_reset.image_filter_crash_trail_timer_s(),
+            0.0,
+            "A5-O3-1 / A5-R3-1: clear_effects must zero FakeMotionBlur crash_trail_timer_s"
+        );
+        assert!(
+            !r_reset.post_process_renderer.is_trail_primed(),
+            "A5-O3-1 / A5-R3-1: clear_effects must invalidate FakeMotionBlur trail RT history"
+        );
+        assert_eq!(
+            r_reset.image_filter(),
+            crate::post_process::RetailImageFilter::FakeMotionBlur,
+            "A5-O3-1 / A5-R3-1: clear_effects must preserve active image filter selection"
+        );
+        assert!(
+            r_reset.sun_flare_renderer.all_slots_need_slew_reset(),
+            "A5-O3-1 / A5-R3-1: clear_effects must reset sun-flare occlusion slew on all slots"
+        );
+        assert!(
+            r_reset.sun_flares_enabled,
+            "A5-O3-1 / A5-R3-1: clear_effects must preserve sun_flares_enabled flag"
+        );
+        r_reset.prime_car_shadow_sample(0.2);
+        assert_eq!(r_reset.car_shadow_factor(), 0.0);
+        r_reset.reload_scene(&SceneData::new());
+        assert!(
+            (r_reset.car_shadow_factor() - 1.0).abs() < 1e-6,
+            "A5-O3-2: reload_scene must reset car_shadow_ring to 1.0, got {}",
+            r_reset.car_shadow_factor()
+        );
     }
 
     fn make_display_plugin_test_scene() -> SceneData {
@@ -9423,9 +9550,155 @@ mod tests {
             let pp_img = renderer.render_to_rgba8(w, h, &cam).expect("triples half_hz + warpspeed + sun");
             assert_eq!(pp_img.len(), (w * h * 4) as usize);
 
+            // `A5-R3-2`: `clear_effects()` must invalidate the Triples half-Hz retention cache so
+            // frame 0 after a stage restart renders ALL 3 views fresh instead of compositing stale
+            // pre-restart side monitor pixels.
+            assert_eq!(
+                renderer.triples_half_hz_cache.primed_for(w, h),
+                [true, true],
+                "msaa={msaa} A5-R3-2 setup: half_hz side monitors must be primed before clear_effects"
+            );
+            renderer.clear_effects();
+            assert_eq!(
+                renderer.triples_half_hz_cache.primed_for(w, h),
+                [false, false],
+                "msaa={msaa} A5-R3-2: clear_effects must invalidate triples_half_hz_cache"
+            );
+            let _ = renderer
+                .render_to_rgba8(w, h, &cam)
+                .expect("triples half_hz post-clear_effects frame 0");
+            assert_eq!(
+                renderer.last_frame_stats().main_draws_submitted,
+                full_draws,
+                "msaa={msaa} A5-R3-2: frame 0 after clear_effects must render all 3 views fresh (not skip side)"
+            );
+
             // Disabling Triples releases the lazy half-Hz cache.
             renderer.set_triples_state(TriplesRenderState::default());
             assert!(!renderer.has_triples_half_hz_allocated());
         }
+    }
+
+    #[test]
+    fn outer_r4_a5_r4_5_break_skid_anchors_resets_all_temporal_render_caches() {
+        let mut scene = SceneData::new();
+        scene.car_is_dynamic = true;
+        scene.car_initial_body_matrix = glam::Mat4::IDENTITY;
+        // Include a player-car draw so `scene_gpu.has_player_car == true` and `env_cubemap`
+        // genuinely primes during `render_to_rgba8` (`A5-R4-5-TEST`).
+        let mk_v = |position: [f32; 3]| crate::scene::GpuVertex {
+            position,
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0; 4],
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+            uv2: [0.0; 2],
+            uv3: [0.0; 2],
+            weights: [0.0; 2],
+        };
+        scene.vertices.extend_from_slice(&[
+            mk_v([-0.5, 0.5, 0.0]),
+            mk_v([0.5, 0.5, 0.0]),
+            mk_v([0.0, 1.0, 0.0]),
+        ]);
+        scene.indices.extend_from_slice(&[0, 1, 2]);
+        scene.draws.push(crate::scene::DrawSurface {
+            index_count: 3,
+            transform_slot: 1,
+            is_player_car: true,
+            ..crate::scene::DrawSurface::default()
+        });
+        scene.car_light_flares = vec![rbr_formats::ini::CarLightFlareDef {
+            id: 1,
+            car_part: "light_lf".to_string(),
+            kind: rbr_formats::ini::CarLightKind::Headlight,
+            pos: [0.0, 0.6, -2.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 1.0, 1.0],
+            size: 0.4,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
+        }];
+        let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+        let (w, h) = (960u32, 240u32);
+        let mut t_state = TriplesRenderState {
+            enabled: true,
+            config: rbr_formats::triples::TriplesConfig::default_triple(320, 240),
+            ..Default::default()
+        };
+        t_state
+            .config
+            .set_half_hz_mode(rbr_formats::triples::TriplesHalfHzMode::On);
+        renderer.set_triples_state(t_state);
+        renderer.set_image_filter(crate::post_process::RetailImageFilter::FakeMotionBlur);
+        renderer.set_image_filter_speed_mps(35.0);
+        renderer.notify_image_filter_crash_impulse(50_000.0);
+        renderer.set_sun_flares_enabled(true);
+        renderer.set_vehicle_lights(crate::scene::VehicleLightState {
+            headlights: true,
+            brake: false,
+            reverse: false,
+        });
+        renderer.set_light_flare_dt(0.25);
+        // Prime car_shadow_ring with a dark sample (not 1.0)
+        renderer.push_car_shadow_sample(0.25, 0.25);
+        let cam = Camera::look_at(
+            glam::Vec3::new(0.0, 0.6, -6.0),
+            glam::Vec3::new(0.0, 0.6, -2.0),
+            50.0,
+        );
+        let _ = renderer.render_to_rgba8(w, h, &cam).expect("prime caches");
+        renderer.set_light_flare_dt(0.33);
+
+        assert_eq!(renderer.triples_half_hz_cache.primed_for(w, h), [true, true]);
+        assert!(renderer.image_filter_crash_trail_timer_s() > 0.0);
+        assert!(renderer.post_process_renderer.is_trail_primed());
+        assert!(!renderer.sun_flare_renderer.all_slots_need_slew_reset());
+        assert!(!renderer.live_world_renderer.car_flare_fades_is_empty());
+        assert!(
+            !renderer.env_cubemap.needs_full_prime() && renderer.env_cubemap.has_cached_probe_state(),
+            "precondition: env_cubemap must be primed after render_to_rgba8"
+        );
+        assert!(renderer.car_shadow_factor() < 0.9);
+        assert!(renderer.pending_flare_dt_s > 0.0);
+
+        renderer.break_skid_anchors();
+
+        assert_eq!(
+            renderer.triples_half_hz_cache.primed_for(w, h),
+            [false, false],
+            "A5-R4-5: break_skid_anchors must invalidate triples_half_hz_cache"
+        );
+        assert!(
+            renderer.env_cubemap.needs_full_prime() && !renderer.env_cubemap.has_cached_probe_state(),
+            "A5-R4-5-TEST: break_skid_anchors must reset env_cubemap priming & probe state"
+        );
+        assert_eq!(
+            renderer.image_filter_crash_trail_timer_s(),
+            0.0,
+            "A5-R4-5: break_skid_anchors must zero FakeMotionBlur crash_trail_timer_s"
+        );
+        assert!(
+            !renderer.post_process_renderer.is_trail_primed(),
+            "A5-R4-5: break_skid_anchors must reset post_process_renderer trail history"
+        );
+        assert!(
+            renderer.sun_flare_renderer.all_slots_need_slew_reset(),
+            "A5-R4-5: break_skid_anchors must reset sun_flare_renderer slew slots"
+        );
+        assert!(
+            renderer.live_world_renderer.car_flare_fades_is_empty(),
+            "A5-R4-5: break_skid_anchors must clear car_flare_fades"
+        );
+        assert_eq!(
+            renderer.pending_flare_dt_s, 0.0,
+            "A5-R4-5: break_skid_anchors must zero pending_flare_dt_s"
+        );
+        assert!(
+            (renderer.car_shadow_factor() - 1.0).abs() < 1e-5,
+            "A5-R4-5: break_skid_anchors must reset car_shadow_ring to 1.0, got {}",
+            renderer.car_shadow_factor()
+        );
     }
 }

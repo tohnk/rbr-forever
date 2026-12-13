@@ -257,7 +257,22 @@ fn t1_near_zero_grounded_load_preserves_spin_bleed_and_cooling() {
         st.carcass_deflect_tors = -0.10;
         st.static_sliding = true;
         st.inflict_puncture(false, inp.pressure_pa);
-        let bleed_before = st.pressure_loss_pa;
+        // A2-R2-3: even if a legacy snapshot directly sets `SlowPuncture` / `pressure_loss_pa`,
+        // `live_pressure_pa` must ignore puncture deflation and `step_tyre_forces` at `fz <= 1.0`
+        // must clear it back to `Intact` with zero air bleed.
+        st.puncture_state = TyrePunctureState::Flat;
+        st.pressure_loss_pa = 20_000.0;
+        assert!(
+            (st.live_pressure_pa(inp.pressure_pa) - inp.pressure_pa).abs() < 1.0,
+            "A2-R2-3: live_pressure_pa must ignore non-retail Flat state & pressure_loss_pa"
+        );
+        st.puncture_state = TyrePunctureState::SlowPuncture {
+            leak_rate_pa_s: 50_000.0,
+        };
+        assert!(
+            (st.live_pressure_pa(inp.pressure_pa) - inp.pressure_pa).abs() < 1.0,
+            "A2-R2-3: live_pressure_pa must ignore non-retail SlowPuncture & pressure_loss_pa"
+        );
         let temp_before = st.surface_temp_k;
         let out = step_tyre_forces(&TyreStepInput { normal_load_n: fz, ..inp }, &mut st);
         assert_eq!(out.force_long, 0.0);
@@ -270,7 +285,8 @@ fn t1_near_zero_grounded_load_preserves_spin_bleed_and_cooling() {
         assert_eq!(st.carcass_deflect_lat, 0.0);
         assert_eq!(st.carcass_deflect_tors, 0.0);
         assert!(!st.static_sliding);
-        assert!(st.pressure_loss_pa > bleed_before, "Fz={fz} must still bleed slow puncture");
+        assert_eq!(st.puncture_state, TyrePunctureState::Intact, "A2-R2-3: fz<=1 must clear SlowPuncture");
+        assert_eq!(st.pressure_loss_pa, 0.0, "A2-O2-8/A2-R2-3: AuthenticNgp75 has no tyre puncture air leak");
         assert!(st.surface_temp_k < temp_before, "Fz={fz} must still run convective cooling");
     }
 }
@@ -564,35 +580,33 @@ fn t1_spare_wheel_telemetry_sync_and_call_for_help_preserves_puncture() {
 
     let mut sim = VehicleSim::new(cfg, tyre.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
     sim.inflict_puncture(WheelId::FrontLeft, true);
+    let parked = CarInputs {
+        brake: 1.0,
+        clutch: 1.0,
+        ..CarInputs::default()
+    };
     for _ in 0..90 {
-        sim.step_fixed_once(&stage, CarInputs::default());
+        sim.step_fixed_once(&stage, parked);
     }
     let cooled_skin = sim.state.wheels[0].tyre_surface_temp_k;
     assert!(cooled_skin < tyre.optimal_temp_k - 0.5, "tyre should cool while stationary");
 
-    let changed = sim.change_punctured_wheels().unwrap();
-    assert_eq!(changed, 1);
+    // A2-O2-8: AuthenticNgp75 has no tyre puncture / spare-wheel mechanics (`inflict_puncture` is no-op).
     assert_eq!(sim.state.wheels[0].puncture_state, TyrePunctureState::Intact);
-    assert!(
-        (sim.state.wheels[0].tyre_surface_temp_k - tyre.optimal_temp_k).abs() < 1e-3,
-        "spare wheel surface temp must sync immediately on swap"
-    );
-    assert!((sim.state.wheels[0].tyre_tread_temp_k - tyre.optimal_temp_k).abs() < 1e-3);
-    assert!((sim.state.wheels[0].tyre_carcass_temp_k - tyre.optimal_temp_k).abs() < 1e-3);
+    assert!(!sim.state.any_puncture);
+    assert!(sim.change_punctured_wheels().is_err());
 
-    // Call-for-Help (`reset_sim_time: false`) must NOT heal a flat tyre for free.
-    sim.inflict_puncture(WheelId::FrontLeft, true);
-    let spares_before = sim.state.spare_wheels_remaining;
+    // Call-for-Help (`reset_sim_time: false`) preserves cooled tyre temperatures, while full reset restores them.
     sim.reset_to_pose(&stage, Vec3::ZERO, Vec3::NEG_Y, false);
-    assert_eq!(sim.state.wheels[0].puncture_state, TyrePunctureState::Flat);
-    assert!(sim.state.any_puncture);
-    assert_eq!(sim.state.spare_wheels_remaining, spares_before);
+    assert!(sim.state.wheels[0].tyre_surface_temp_k < tyre.optimal_temp_k - 0.5);
 
-    // Full stage reset (`reset_sim_time: true`) resets tyres and spare wheels cleanly.
     sim.reset(&stage);
     assert_eq!(sim.state.wheels[0].puncture_state, TyrePunctureState::Intact);
     assert!(!sim.state.any_puncture);
-    assert_eq!(sim.state.spare_wheels_remaining, 2);
+    assert!(
+        (sim.state.wheels[0].tyre_surface_temp_k - tyre.optimal_temp_k).abs() < 1e-3,
+        "full stage reset must restore nominal tyre temperature"
+    );
 }
 
 #[test]

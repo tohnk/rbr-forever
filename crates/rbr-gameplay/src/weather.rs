@@ -628,11 +628,13 @@ pub fn generate_rally_season_weather(
                     };
                     row = fog_rows[pick];
                     // Exact `0x005cf028..0x005cf032`: fog override zeros BOTH intensity AND chance
-                    // and overwrites temperature to `20.0°C`.
+                    // and overwrites temperature to `20.0°C`; `RBR!0x005cef37..0x005ceffb` recomputes
+                    // `prev_is_fog` from the selected row's actual weather enum (false on retail's
+                    // copy-paste non-fog rows, `A4-O1-1`).
                     precip_intensity = 0.0;
                     precip_chance = 0.0;
                     temp_c = 20.0;
-                    is_fog = true;
+                    is_fog = is_fog_weather_type(row.weather);
                 }
             }
         }
@@ -860,5 +862,52 @@ mod tests {
         da.clock_sec = 59.0;
         da.step(2.0);
         assert_eq!(da.clock_hour, 24.0, "Retail `> 24.0` rollover allows 24:xx");
+    }
+
+    #[test]
+    fn outer_r1_a4_fog_override_recomputes_prev_is_fog_from_selected_row() {
+        // A4-O1-1 (`RBR!0x005cef37..0x005ceffb`): retail's fog override selects from
+        // `filter_non_fog_weather_rows` (copy-paste bug) and recomputes `prev_is_fog` from the
+        // selected row's actual weather enum (`false` on non-fog rows), so the following stage's
+        // fog chance is NOT halved by a prior non-fog override!
+        // With `fog_chance = 100.0` (so `eff_fog = 100.0` when `prev_is_fog = false`, vs `50.0`
+        // when erroneously forced `true`), consecutive morning/evening stages MUST trigger fog
+        // override (`temp == 20.0`, `precip == 0.0`) 100% of the time rather than ~50%.
+        let stage_ids = [20u16, 21, 22, 23, 24, 25];
+        let mut overrides_seen = 0usize;
+        for seed in 1u32..120 {
+            let plan = generate_rally_season_weather(
+                2,
+                20,
+                &stage_ids,
+                0.0,
+                0.0,
+                10.0, // base_temp != 20.0 so fog-override temp_c = 20.0 is unambiguous
+                100.0,
+                seed,
+            );
+            for i in 1..plan.stages.len() {
+                let prev = plan.stages[i - 1];
+                let cur = plan.stages[i];
+                let prev_row = prev.row.expect("prev row");
+                let cur_row = cur.row.expect("cur row");
+                if (cur.temperature_c - 20.0).abs() < 1e-4 {
+                    overrides_seen += 1;
+                }
+                if !is_fog_weather_type(prev_row.weather) && matches!(cur_row.sky, 0 | 2) {
+                    assert!(
+                        (cur.temperature_c - 20.0).abs() < 1e-4,
+                        "A4-O1-1 (seed={seed}, stage={i}): after non-fog stage (temp={}), morning/evening stage with fog_chance=100 must NEVER halve eff_fog and escape override (got sky={}, temp={})",
+                        prev.temperature_c,
+                        cur_row.sky,
+                        cur.temperature_c
+                    );
+                }
+            }
+        }
+        assert!(
+            overrides_seen >= 20,
+            "test must exercise fog overrides across seeds (got {overrides_seen})"
+        );
     }
 }

@@ -1,12 +1,13 @@
 # Development & `/swarm` Workflow
 
-Active plan: [plan.md](plan.md) · RE & map procedures: [workflow.md](workflow.md) · Cross-branch queue: [deferred-to-audit.md](deferred-to-audit.md) · Audit archive: [audit-archive.md](audit-archive.md)
+Follows `~/.gemini/GEMINI.md` and [GEMINI.md](GEMINI.md) rules (branching, separate commit types, High/Medium/Low ASAP bug policy, sequential vs. `/swarm` sizing, and Merge Gate).  
+Related docs: [plan.md](plan.md) · [parity-audit.md](parity-audit.md) · [workflow.md](workflow.md) · [deferred-to-audit.md](deferred-to-audit.md)
 
 ---
 
 ## When to Use `/swarm` vs. Main Session
 
-Use `/swarm` only for **parallelizable read-only discovery** (independent subsystems or modules). Run **naturally sequential work directly in the main session**.
+Use `/swarm` strictly for **parallelizable read-only discovery** (2+ genuinely independent subsystems or modules). Run naturally sequential work directly in the main session.
 
 | Stage | Parallel? | Default | Exceptions for a fresh-context worker |
 | --- | --- | --- | --- |
@@ -20,52 +21,34 @@ Use `/swarm` only for **parallelizable read-only discovery** (independent subsys
 
 ---
 
-## Standard `/swarm` Workflow
+## Standard `/swarm` Procedure
 
-All `/swarm` workers run read-only in `workspace: "inherit"` (zero git worktree overhead, zero duplicate Cargo builds, zero merge conflicts):
+All `/swarm` workers run read-only in `workspace: "inherit"` (zero git worktree overhead, zero duplicate Cargo builds, zero merge conflicts) and never edit workspace files or run shared `cargo` builds while active:
 
-1. **Start-of-Round High/Medium Handoffs (Main Session, before `/swarm`):**
-   - Clear any incoming High/Medium deferred handoffs for this crate from [deferred-to-audit.md](deferred-to-audit.md) and commit them before launching investigators so discovery runs against clean, current contracts.
+1. **Start-of-Round Incoming Handoffs (Main Session, before `/swarm`):**
+   - Clear any incoming cross-branch handoffs for the active crate from [deferred-to-audit.md](deferred-to-audit.md) and commit them before launching investigators so discovery runs against clean contracts.
 2. **Parallel Read-Only Discovery (`workspace: "inherit"`, 2–6 investigators):**
-   - Partition investigators by subsystem/module with light overlap at cross-module seams (or deliberate overlap on tricky binary-RE questions).
-   - **Mandatory binary-ground-truth & map-discrepancy check (every investigator brief):** Instruct investigators to use `analysis/recovery/index.sqlite` to get the lay of the land (target VAs, call graph, RTTI vtables, hooks, existing `symbols`/`claims`/`gaps`), **ground their implementation spec directly in the shipped binaries** (`objdump -d -M intel` / raw PE bytes / REA / Ghidra) and shipped `out/rbr_game/` assets, and include a dedicated **`Map & Claim Discrepancies`** section listing every mismatch between `index.sqlite` / `analysis/knowledge/*.jsonl` and the binary (wrong symbol names, wrong claim constants/polarities, misclassified `plumbing_irrelevant` functions, missing hooks/callers, or Ghidra-unindexed pointer-table entry VAs) settled from the binary.
-   - Do not edit files in the working copy while `inherit` investigators are actively reading.
+   - Partition investigators strictly along genuine subsystem boundaries with light overlap at cross-module seams.
+   - **Mandatory binary-ground-truth & map-discrepancy check (every investigator brief):** Use `analysis/recovery/index.sqlite` as a navigational atlas (target VAs, call graph, RTTI vtables, hooks, existing `symbols`/`claims`/`gaps`), **ground every spec directly in the shipped binaries** (`objdump -d -M intel` / raw PE bytes / REA / Ghidra) and `out/rbr_game/` assets, and include a **`Map & Claim Discrepancies`** section listing every mismatch between `index.sqlite` / `analysis/knowledge/*.jsonl` and the binary settled from the binary.
+   - Never edit working-copy files while `inherit` investigators are actively reading.
 3. **Synthesis, Binary Verification, Implementation & Map Reconciliation (Main Session):**
-   - Reconcile investigator findings and seam contradictions (using `@mention` on the board if investigators need to re-check evidence), and independently verify every reported **`Map & Claim Discrepancies`** item (and any tricky equation/edge case) directly against the shipped binary before implementing.
-   - Fix High & Medium bugs ASAP (foundational/contract bugs first) and implement new features directly against binary ground truth with discriminating tests, keeping separate commits by type (`fix` vs. `feat`).
-   - Reconcile all confirmed map corrections, promoted `L3`/`L4` symbols, updated/new `claims.jsonl` entries, pruned `triage_dispositions.jsonl` rules, closed `gaps.jsonl` items, and any discovered unindexed pointer-table VAs back into `analysis/knowledge/` and rebuild `index.sqlite` via `python3 -B analysis/tools/build_map.py`.
-4. **Verification & End-of-Round Low-Severity Sweep (Main Session):**
-   - Optionally run a fresh-context read-only `inherit` verifier over the diff, invariants, and tests.
-   - Fix any verifier High/Medium findings immediately and batch all Low-severity findings into an end-of-round fix commit, update docs in a separate `docs` commit, run the merge gate (`cargo test --workspace --release`, `./scripts/clippy-all-os.sh`, `cargo build --release -p rbr-viewer`, plus `build_map.py` if `analysis/knowledge/` changed), and merge `--no-ff` into `main`.
-   - For dedicated audits, repeat this single-tier round until investigators stop finding new issues (or pause for manual review if findings fail to converge naturally); only run two-level (outer/inner) convergence or cross-model review loops when explicitly authorized by the user (see [plan.md](plan.md)).
+   - Reconcile investigator findings and seam contradictions (`@mention` on the board when evidence needs re-checking) and independently verify every reported **`Map & Claim Discrepancies`** item directly against the binary before implementing.
+   - Implement features and fix **all verified objective bugs (High, Medium, Low) ASAP** with discriminating tests, keeping separate commits by type (`fix:` vs. `feat:`).
+   - Reconcile confirmed map updates (`symbols.jsonl`, `claims.jsonl`, `triage_dispositions.jsonl`, `gaps.jsonl`, `ghidra_seed_vas.txt`) back into `analysis/knowledge/` and rebuild `index.sqlite` via `python3 -B analysis/tools/build_map.py`.
+4. **Verification & Close (Main Session):**
+   - Optionally run a fresh-context read-only `inherit` verifier over the diff, invariants, and tests (for full outer/inner parity audits, follow [parity-audit.md](parity-audit.md)).
+   - Fix any verified verifier findings ASAP, update docs in a separate `docs:` commit, pass the `GEMINI.md` Merge Gate, merge `--no-ff` into `main`, and delete the branch.
 
 ---
 
-## Bug-Fix Ordering & Commit Grouping
+## Workspace Crate Boundaries (For Investigator Sizing)
 
-Every real in-scope bug (High, Medium, Low) is resolved by the main session before merging the branch to `main`:
-
-1. **High & Medium bugs → ASAP (main session):**
-   - Incoming cross-branch High/Medium handoffs are fixed at the start of the target branch before spawning `/swarm` investigators.
-   - High/Medium bugs surfaced by discovery, implementation, or verification are fixed as soon as active read-only investigators finish (foundational/shared-contract bugs before dependent work).
-2. **Low-severity findings → batched end-of-round sweep:**
-   - Group Low-severity polish/edge-case items (deferred, discovered, and verifier findings) into one clean end-of-round fix pass before the merge gate.
-3. **Group commits by type:**
-   - Keep `docs`, `feat` (new implementation), and `fix` (each bug-fix batch or standalone High/Medium fix) in separate commits so history stays bisectable and easy to review.
-4. **Out-of-scope items:** Log cross-branch handoffs or user-deferred items in [deferred-to-audit.md](deferred-to-audit.md), and retail quirks kept faithful in Stage A in [stage-b-backlog.md](stage-b-backlog.md).
-
----
-
-## Crate Layout Map (Verified 2026-12-03)
-
-Reference for sizing read-only investigators across subsystem boundaries:
-
-| Crate | Src files | LOC | Notes |
-| --- | ---: | ---: | --- |
-| `rbr-formats` | 30 | 25,789 | Modular per format |
-| `rbr-physics` | 8 | 21,183 | Large files: `collision.rs` (5.6k), `car_config.rs` (4.1k), `body_collision.rs` (4.1k) |
-| `rbr-viewer` | 3 | 16,669 | Large files: `main.rs` (11.2k), `menu.rs` (4.8k) |
-| `rbr-render` | 17 | 13,621 | Modular across loaders, renderer/shaders (`renderer.rs` 2.6k), effects/live world, HUD |
-| `rbr-audio` | 6 | 12,385 | Lock-free RT audio + FMOD synth |
-| `rbr-gameplay` | 10 | 6,501 | Clean module split |
-| `rbr-inspect` | 1 | 222 | CLI utility |
+| Crate | Responsibility |
+| --- | --- |
+| `rbr-formats` | VFS/`.rbz`/`.dat`, stage/car/BTB/animation/audio/HUD/INI/plugin binary & text parsers and serializers |
+| `rbr-physics` | NGP 7.5 rev 779 tyres, surfaces, suspension, drivetrain/turbo/diffs/thermal/damage, terrain & rigid-body collision |
+| `rbr-audio` | Lock-free RT mixer, FMOD Studio `.bank` synth/DSP/convolution reverb, `.eng`/SFX/speech/ambient/rain audio |
+| `rbr-gameplay` | Stage loop, driveline, pacenotes, Rally Season, Service Park, AI themes, Hotseat, Rally School, replays, TV cameras, weather, telemetry |
+| `rbr-render` | `wgpu` direct-LDR renderer, WGSL shaders, classic/BTB/car loaders, FX/windscreen/cloth/IK, `PC_Generic` HUD, `RBRHUD`, `Gauger`, `Triples`, `VR` |
+| `rbr-viewer` | Desktop runtime, event loop, multi-USB input & FFB (`evdev`/DirectInput/`ForceFeedback.framework`), menus, cameras, cross-crate orchestration |
+| `rbr-inspect` | CLI format/corpus inspector and asset sweep utility |

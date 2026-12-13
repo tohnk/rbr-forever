@@ -2860,12 +2860,13 @@ impl RallyCampaign {
                             continue;
                         }
                         let stat = if matches!(part_id, 3..=5) { speed } else { eff_tech };
-                        let mut score = u32::from(dmg) + u32::from(stat);
-                        if dmg == 1 {
-                            score += 20;
-                        }
+                        // Exact `RBR!0x005ca620..0x005ca650` (`A4-O1-2`): compare unpenalized
+                        // `dmg + stat` against `best`, then apply the `+20` threshold bump for
+                        // `dmg == 1` only AFTER selecting a new leader.
+                        let score = u32::from(dmg) + u32::from(stat);
                         if best.is_none_or(|(_, bs)| score < bs) {
-                            best = Some((part_id, score));
+                            let stored = if dmg == 1 { score + 20 } else { score };
+                            best = Some((part_id, stored));
                         }
                     }
                     let Some((pid, _)) = best else {
@@ -4629,7 +4630,7 @@ mod tests {
         let tree = rbr_formats::season::RepairPartTree::parse_bytes(ini.as_bytes()).unwrap();
 
         let mut dmg = VehicleDamageState {
-            starter_health: 0.35,
+            battery_health: 0.35,
             ..VehicleDamageState::default()
         };
         // NGP `0x1005fc10` averages all 8 rim floats (4 radial + 4 axial); mean = 4*0.60/8 = 0.30 -> tier 1!
@@ -4677,7 +4678,7 @@ mod tests {
         let mut b_wear = wear.brake_wear;
         let _ = sp.apply_repairs_with_wear(&mut dmg, &mut t_wear, &mut b_wear);
 
-        assert_eq!(dmg.starter_health, 1.0, "starter must repair via battery/starter pid 34/33");
+        assert_eq!(dmg.battery_health, 1.0, "battery must repair via battery pid 34");
         assert_eq!(dmg.rim_quadrant_damage[1], [0.0; 4], "wheel_RF pid 125 must clear RF rim");
         assert_eq!(dmg.top_mount_damage[1], 0.0, "pid 130 must repair RF top-mount despite name typo");
         assert_eq!(t_wear[1], [0.0; 8], "selected tyre_RF (126) must clear RF tyre sectors");
@@ -5707,6 +5708,77 @@ mod tests {
         assert!(
             dmg.brake_caliper_intact[0],
             "AX3-2: BrakeCaliperLF (pid 108) repair must restore brake_caliper_intact[0]"
+        );
+    }
+
+    #[test]
+    fn outer_r1_a4_ai_service_park_pass3_adds_20_after_selection() {
+        // A4-O1-2 (`RBR!0x005ca620..0x005ca650`): retail compares unpenalized `dmg + stat` against
+        // `best`, then adds `+20` ONLY when storing a winning `dmg == 1` candidate.
+        // Here `part 4` has `dmg=2, speed=10` (score 12) and `part 7` has `dmg=1, tech=2` (raw
+        // score 3 < 12, whereas pre-penalized 23 > 12). With time for only 1 repair, retail MUST
+        // pick `part 7` over `part 4`.
+        let roster = AiDriverRoster {
+            drivers: vec![rbr_formats::season::AiDriverProfile {
+                name: "AiPass3".into(),
+                codriver: "Co".into(),
+                photo_id: 0,
+                tarmac_skill: 3,
+                gravel_skill: 3,
+                snow_skill: 3,
+                wet_skill: 3,
+                speed: 10,
+                technique: 2,
+                endurance: 3,
+                temperament: 0,
+                physical_condition: 9,
+                history_string_id: 0,
+                nationality: 0,
+            }],
+            teams: vec![rbr_formats::season::AiTeamProfile {
+                name: "Team0".into(),
+                budget: 50,
+                manager_style: 2, // Erratic: strictly forbids overtime (`used_min <= 20`)
+                mechanics_count: 3,
+                engineering_skill: 3,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 0,
+                manager_name: "Boss".into(),
+            }],
+            ..AiDriverRoster::default()
+        };
+        let mut c = RallyCampaign::from_season_rally(
+            &rbr_formats::season::SeasonRally {
+                name: "Test".into(),
+                setup: Default::default(),
+                stages: vec![],
+            },
+            0,
+            1,
+            1,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        c.ai_runtime.insert(
+            "AiPass3".into(),
+            AiDriverRuntimeState {
+                part_damage: [0, 0, 0, 0, 2, 0, 0, 1],
+                ..AiDriverRuntimeState::default()
+            },
+        );
+        c.apply_ai_service_park(20);
+        let after = c.ai_runtime["AiPass3"].part_damage;
+        assert_eq!(
+            after[7], 0,
+            "A4-O1-2: unpenalized dmg=1+tech=2 (3) must beat dmg=2+speed=10 (12) and repair slot 7"
+        );
+        assert_eq!(
+            after[4], 2,
+            "A4-O1-2: slot 4 must remain unrepaired once 20 min budget is spent on slot 7"
         );
     }
 }

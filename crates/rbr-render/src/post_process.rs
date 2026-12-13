@@ -406,6 +406,15 @@ impl PostProcessRenderer {
         self.invalidate_trail_history();
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_trail_primed(&self) -> bool {
+        self.targets
+            .as_ref()
+            .and_then(|t| t.trail.as_ref())
+            .is_some_and(|tr| tr.primed)
+    }
+
     fn create_rt(
         device: &wgpu::Device,
         label: &str,

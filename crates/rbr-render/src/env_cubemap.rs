@@ -432,6 +432,16 @@ impl EnvCubemapRenderer {
         self.last_atmo_key = None;
     }
 
+    #[cfg(test)]
+    pub(crate) const fn needs_full_prime(&self) -> bool {
+        self.needs_full_prime
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn has_cached_probe_state(&self) -> bool {
+        self.last_probe_pos.is_some() && self.last_atmo_key.is_some()
+    }
+
     /// Decides which cubemap face indices to render on this frame:
     /// - Full 6-face prime `[0..6]` on scene load, teleport (`>12 m`), or atmosphere/weather/night change
     /// - `0` faces when paused while full-screen launcher/loading/setup overlay is active (once primed)
