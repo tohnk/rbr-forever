@@ -310,6 +310,10 @@ impl GenericHudAtlas {
 
         // 6. Measure exact ink cap-top & cap-height per retail bitmap font so bitmap text aligns
         //    1:1 with `HUD_FONT_CAP_UNIT` and mixes seamlessly with SDF fallback glyphs.
+        //    Retail `CPC_View::DrawBitmapText` (`rbr_sse_non4gb:0x00472b50..0x00472b8b`) scales
+        //    `GetFontSpacing()` (`0x00470090`: `1.0` Font 0, `2.0` Font 1/3) by `ScaleX`
+        //    (`bank_res_w / 640.0` in authored bank pixels).
+        let bank_res_w = RetailBitmapFont::bank_res_w_from_filename(&bank_name);
         let mut font_metrics = [RetailBitmapFontMetrics::default(); 3];
         for font in RetailBitmapFont::ALL {
             let mut top_sum = 0.0f32;
@@ -355,7 +359,7 @@ impl GenericHudAtlas {
                 line_height_px: ref_h.max(cap_height_px),
                 space_width_px: space_w,
                 digit_slot_px: if digit_slot > 0.5 { digit_slot } else { cap_height_px * 0.55 },
-                letter_spacing_px: font.letter_spacing_px(),
+                letter_spacing_px: font.letter_spacing_bank_px(bank_res_w),
                 available: has_core,
             };
         }
@@ -558,7 +562,11 @@ mod tests {
             assert!(spr.size_px[0] > 200.0 && spr.size_px[1] > 100.0, "screenshot 0x{idx:03x} size={:?}", spr.size_px);
         }
 
-        // Verify all 3 retail bitmap fonts have valid ink cap metrics and measure non-zero widths.
+        // Verify all 3 retail bitmap fonts have valid ink cap metrics, exact `bank_res_w / 640`
+        // scaled letter spacing (`T4A-R-5`, `0x00472b50`), and measure non-zero widths.
+        assert_eq!(atlas.font_metrics(RetailBitmapFont::SmallFont0).letter_spacing_px, 2.0);
+        assert_eq!(atlas.font_metrics(RetailBitmapFont::LargeFont1).letter_spacing_px, 4.0);
+        assert_eq!(atlas.font_metrics(RetailBitmapFont::TimerDisplayFont3).letter_spacing_px, 4.0);
         for font in RetailBitmapFont::ALL {
             let m = atlas.font_metrics(font);
             assert!(m.available, "{font:?} must be available");
@@ -567,9 +575,13 @@ mod tests {
             assert!(w > 40.0, "{font:?} measured width too small: {w}");
         }
 
-        // Also verify smaller resolution bank (`PC_Generic_640.bnk`) packs all 8 sheets cleanly into `1536×1536`.
+        // Also verify smaller resolution bank (`PC_Generic_640.bnk`) packs all 8 sheets cleanly into `1536×1536`
+        // and uses unscaled `1.0` / `2.0` bank-pixel letter spacing (`640 / 640 = 1.0`).
         let atlas_640 = GenericHudAtlas::load_from_bnk(&root.join("Generic"), "PC_Generic_640.bnk");
         assert!(atlas_640.available);
         assert_eq!((atlas_640.width, atlas_640.height), (1536, 1536));
+        assert_eq!(atlas_640.font_metrics(RetailBitmapFont::SmallFont0).letter_spacing_px, 1.0);
+        assert_eq!(atlas_640.font_metrics(RetailBitmapFont::LargeFont1).letter_spacing_px, 2.0);
+        assert_eq!(atlas_640.font_metrics(RetailBitmapFont::TimerDisplayFont3).letter_spacing_px, 2.0);
     }
 }

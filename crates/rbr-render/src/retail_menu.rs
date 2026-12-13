@@ -24,6 +24,7 @@ use crate::hud::{
     HudBatch, MenuDetailLine, MenuTone, PauseMenuOverlay, PostStageResultsOverlay,
     StageMinimapPreview, UiLocaleLabels, draw_menumap3d_ribbon, srgb, tone_color,
 };
+use crate::hud_font::hud_font_atlas;
 
 /// Retail Warthog virtual canvas dimensions (`rbr_sse_non4gb:0x0072d7f8`, `0x0072d7f4`).
 pub const VIRTUAL_W: f32 = 640.0;
@@ -69,16 +70,160 @@ pub const RETAIL_BACKDROP_PRESETS: [[f32; 4]; 26] = [
     [0.0, 120.0, 641.0, 300.0],   // P25: Large center band
 ];
 
-/// Exact 45-key Warthog `COnScreenKeyboard` grid (`rbr_sse_non4gb:0x0165fef8`, 9 cols × 5 rows).
-pub const OSK_COLS: usize = 9;
+/// Exact 45-key Warthog `COnScreenKeyboard` ragged `14×5` grid
+/// (`rbr_sse_non4gb:0x00724a90..0x007259a0`, global table `0x0165fef8`, stride `0x18`).
+pub const OSK_COLS: usize = 14;
 pub const OSK_ROWS: usize = 5;
-pub const OSK_KEYS: [&str; 45] = [
-    "A", "B", "C", "D", "E", "F", "G", "H", "I",
-    "J", "K", "L", "M", "N", "O", "P", "Q", "R",
-    "S", "T", "U", "V", "W", "X", "Y", "Z", "0",
-    "1", "2", "3", "4", "5", "6", "7", "8", "9",
-    "_", "-", ".", "SPC", "DEL", "CLR", "OK", "ESC", " ",
+pub const OSK_KEY_COUNT: usize = 45;
+
+/// One key entry in Warthog's exact 45-key `COnScreenKeyboard` (`0x0165fef8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetailOskKeySpec {
+    /// Retail key code (`0x08` = Backspace, `0x0a` = Enter/Confirm, `0x00` = Cancel,
+    /// `0x20` = Space, `0x0d` = Shift case toggle, otherwise ASCII char).
+    pub code: u8,
+    pub label: &'static str,
+    pub col: u8,
+    pub row: u8,
+    pub w: u8,
+    pub h: u8,
+}
+
+/// All 45 keys of Warthog's `COnScreenKeyboard` in exact `.bss 0x0165fef8` table order.
+pub const OSK_KEY_SPECS: [RetailOskKeySpec; OSK_KEY_COUNT] = [
+    // Row 0: '0'..'9' (cols 0..=9), BACKSPACE (col 10, w=4, h=1)
+    RetailOskKeySpec { code: b'0', label: "0", col: 0, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'1', label: "1", col: 1, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'2', label: "2", col: 2, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'3', label: "3", col: 3, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'4', label: "4", col: 4, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'5', label: "5", col: 5, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'6', label: "6", col: 6, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'7', label: "7", col: 7, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'8', label: "8", col: 8, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'9', label: "9", col: 9, row: 0, w: 1, h: 1 },
+    RetailOskKeySpec { code: 0x08, label: "BACKSPACE", col: 10, row: 0, w: 4, h: 1 },
+    // Row 1: 'A'..'J' (cols 0..=9), ENTER (col 10, row 1, w=4, h=2 — spans rows 1 & 2)
+    RetailOskKeySpec { code: b'A', label: "A", col: 0, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'B', label: "B", col: 1, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'C', label: "C", col: 2, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'D', label: "D", col: 3, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'E', label: "E", col: 4, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'F', label: "F", col: 5, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'G', label: "G", col: 6, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'H', label: "H", col: 7, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'I', label: "I", col: 8, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'J', label: "J", col: 9, row: 1, w: 1, h: 1 },
+    RetailOskKeySpec { code: 0x0a, label: "ENTER", col: 10, row: 1, w: 4, h: 2 },
+    // Row 2: 'K'..'T' (cols 0..=9; cols 10..=13 covered by ENTER)
+    RetailOskKeySpec { code: b'K', label: "K", col: 0, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'L', label: "L", col: 1, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'M', label: "M", col: 2, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'N', label: "N", col: 3, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'O', label: "O", col: 4, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'P', label: "P", col: 5, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'Q', label: "Q", col: 6, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'R', label: "R", col: 7, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'S', label: "S", col: 8, row: 2, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'T', label: "T", col: 9, row: 2, w: 1, h: 1 },
+    // Row 3: 'U'..'Z', '[', ']', '-', '.' (cols 0..=9), CANCEL (col 10, w=4, h=1)
+    RetailOskKeySpec { code: b'U', label: "U", col: 0, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'V', label: "V", col: 1, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'W', label: "W", col: 2, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'X', label: "X", col: 3, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'Y', label: "Y", col: 4, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'Z', label: "Z", col: 5, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'[', label: "[", col: 6, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b']', label: "]", col: 7, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'-', label: "-", col: 8, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: b'.', label: ".", col: 9, row: 3, w: 1, h: 1 },
+    RetailOskKeySpec { code: 0x00, label: "CANCEL", col: 10, row: 3, w: 4, h: 1 },
+    // Row 4: (cols 0..=2 empty), SPACE (col 3, w=7, h=1), SHIFT (col 10, w=4, h=1)
+    RetailOskKeySpec { code: 0x20, label: "SPACE", col: 3, row: 4, w: 7, h: 1 },
+    RetailOskKeySpec { code: 0x0d, label: "SHIFT", col: 10, row: 4, w: 4, h: 1 },
 ];
+
+/// Returns the `640×480` virtual rectangle `[x, y, w, h]` of OSK key `key_idx` (`0..45`),
+/// shared 1:1 between [`draw_retail_frontend`] and [`retail_menu_hit_test`].
+#[must_use]
+pub fn osk_key_rect_virtual(key_idx: usize) -> [f32; 4] {
+    let spec = OSK_KEY_SPECS[key_idx.min(OSK_KEY_COUNT - 1)];
+    let gx0 = 65.0;
+    let gy0 = 148.0;
+    let cell_w = 34.0;
+    let cell_h = 34.0;
+    let gap_x = 2.5;
+    let gap_y = 3.0;
+    let x = gx0 + spec.col as f32 * (cell_w + gap_x);
+    let y = gy0 + spec.row as f32 * (cell_h + gap_y);
+    let w = spec.w as f32 * cell_w + (spec.w.saturating_sub(1) as f32) * gap_x;
+    let h = spec.h as f32 * cell_h + (spec.h.saturating_sub(1) as f32) * gap_y;
+    [x, y, w, h]
+}
+
+fn osk_key_covering_cell(col: u8, row: u8) -> Option<usize> {
+    OSK_KEY_SPECS.iter().position(|k| {
+        col >= k.col && col < k.col + k.w && row >= k.row && row < k.row + k.h
+    })
+}
+
+/// Retail `COnScreenKeyboard` ragged `14×5` directional navigation
+/// (`rbr_sse_non4gb:0x0057d400` Right, `0x0057d505` Up, `0x0057d550` Down).
+#[must_use]
+pub fn osk_navigate(selected_key: usize, dir_col: i8, dir_row: i8) -> usize {
+    let cur_idx = selected_key.min(OSK_KEY_COUNT - 1);
+    let k = OSK_KEY_SPECS[cur_idx];
+    if dir_col > 0 {
+        // Right (`0x0057d400`): row 2 right of 'T' (`col+w == 10`) steps onto `ENTER` (`row 1, col 10`).
+        let next_col = k.col + k.w;
+        if next_col < OSK_COLS as u8
+            && let Some(hit) = osk_key_covering_cell(next_col, k.row)
+        {
+            return hit;
+        }
+        // Wrap to leftmost key on the current row (`col 3` on row 4, `col 0` on rows 0..=3).
+        let min_col = if k.row == 4 { 3 } else { 0 };
+        return osk_key_covering_cell(min_col, k.row).unwrap_or(cur_idx);
+    }
+    if dir_col < 0 {
+        if k.col > 0
+            && let Some(hit) = osk_key_covering_cell(k.col - 1, k.row)
+        {
+            return hit;
+        }
+        // Wrap to rightmost key on the current row (covers `ENTER` on rows 1 & 2, `SHIFT` on row 4).
+        return osk_key_covering_cell((OSK_COLS - 1) as u8, k.row).unwrap_or(cur_idx);
+    }
+    if dir_row > 0 {
+        // Down (`0x0057d550`): `(row == 3 && col < 3)` skips empty row 4 cols 0..=2 and wraps to row 0.
+        if (k.row == 3 && k.col < 3) || k.row == 4 {
+            return osk_key_covering_cell(k.col, 0).unwrap_or(cur_idx);
+        }
+        let next_row = k.row + k.h;
+        if next_row < OSK_ROWS as u8
+            && let Some(hit) = osk_key_covering_cell(k.col, next_row)
+        {
+            return hit;
+        }
+        return osk_key_covering_cell(k.col, 0).unwrap_or(cur_idx);
+    }
+    if dir_row < 0 {
+        // Up (`0x0057d505`): from row 0, `col < 3` wraps to row 3; `col >= 10` wraps to `SHIFT`; `3..10` to `SPACE`.
+        if k.row == 0 {
+            if k.col < 3 {
+                return osk_key_covering_cell(k.col, 3).unwrap_or(cur_idx);
+            }
+            if k.col >= 10 {
+                return 44; // SHIFT (row 4, col 10)
+            }
+            return 43; // SPACE (row 4, col 3..=9)
+        }
+        if let Some(hit) = osk_key_covering_cell(k.col, k.row - 1) {
+            return hit;
+        }
+    }
+    cur_idx
+}
 
 /// Exact Warthog `640×480` virtual-to-screen projection honoring `[NGP] centerMenu`
 /// (`rbr_sse_non4gb:0x00471c00`, `ngp_dll:0x10082410`, `0x1007d650`).
@@ -321,6 +466,8 @@ pub struct RetailOnScreenKeyboard {
     pub max_len: usize,
     pub selected_key: usize,
     pub hovered_key: Option<usize>,
+    /// Retail `SHIFT` toggle (`ch = 0x0d`, key 44): `false` = uppercase (default), `true` = lowercase.
+    pub lowercase: bool,
 }
 
 /// Complete declarative snapshot of the active retail `CFrontEndDaemon` screen.
@@ -435,6 +582,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
             // Compact `CCarSetupPageBase` (`0x00547cb0`): 15.0 row h + 1.5 gap = 16.5 pitch.
             let has_tabs = !view.sub_tabs.is_empty();
             let list_y = if has_tabs { 108.0 } else { 88.0 };
+            let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 42.0,
                 list_y,
@@ -444,7 +592,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 cursor_x: 38.0,
                 cursor_w: 324.0,
                 subtab_rect: has_tabs.then_some([42.0, 82.0, 556.0, 20.0]),
-                right_rect: view.right_panel.as_ref().map(|_| [372.0, list_y, 226.0, 326.0]),
+                right_rect: view.right_panel.as_ref().map(|_| [372.0, list_y, 226.0, right_h]),
                 divider_x: Some(365.0),
             }
         }
@@ -452,6 +600,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
             // `0x00541850` + `CMenuMap3DUI` / `CScreenshotUI`: left stage list + right preview & 3D map.
             let has_tabs = !view.sub_tabs.is_empty();
             let list_y = if has_tabs { 112.0 } else { 90.0 };
+            let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 46.0,
                 list_y,
@@ -461,7 +610,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 cursor_x: 42.0,
                 cursor_w: 234.0,
                 subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
-                right_rect: Some([286.0, list_y, 310.0, 326.0]),
+                right_rect: Some([286.0, list_y, 310.0, right_h]),
                 divider_x: Some(279.0),
             }
         }
@@ -469,6 +618,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
             // `0x005a79a0` + `CCarInfoUI` (`0x00545670`): left car list + right specs/logo.
             let has_tabs = !view.sub_tabs.is_empty();
             let list_y = if has_tabs { 112.0 } else { 90.0 };
+            let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 46.0,
                 list_y,
@@ -478,7 +628,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 cursor_x: 42.0,
                 cursor_w: 250.0,
                 subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
-                right_rect: Some([302.0, list_y, 294.0, 326.0]),
+                right_rect: Some([302.0, list_y, 294.0, right_h]),
                 divider_x: Some(295.0),
             }
         }
@@ -487,6 +637,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
             let list_y = if has_tabs { 112.0 } else { 90.0 };
             let has_right = view.right_panel.is_some();
             let list_w = if has_right { 318.0 } else { 548.0 };
+            let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 46.0,
                 list_y,
@@ -496,7 +647,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 cursor_x: 42.0,
                 cursor_w: list_w + 6.0,
                 subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
-                right_rect: has_right.then_some([376.0, list_y, 220.0, 326.0]),
+                right_rect: has_right.then_some([376.0, list_y, 220.0, right_h]),
                 divider_x: has_right.then_some(369.0),
             }
         }
@@ -505,6 +656,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
             let list_y = if has_tabs { 112.0 } else { 90.0 };
             let has_right = view.right_panel.is_some();
             let list_w = if has_right { 236.0 } else { 548.0 };
+            let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 46.0,
                 list_y,
@@ -514,7 +666,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 cursor_x: 42.0,
                 cursor_w: list_w + 6.0,
                 subtab_rect: has_tabs.then_some([46.0, 84.0, 548.0, 20.0]),
-                right_rect: has_right.then_some([294.0, list_y, 302.0, 326.0]),
+                right_rect: has_right.then_some([294.0, list_y, 302.0, right_h]),
                 divider_x: has_right.then_some(287.0),
             }
         }
@@ -529,6 +681,7 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 94.0
             };
             let list_w = if has_right { 246.0 } else { 320.0 };
+            let right_h = (420.0_f32 - list_y).max(200.0);
             ListGeometry {
                 list_x: 52.0,
                 list_y,
@@ -538,11 +691,29 @@ fn compute_list_geometry(view: &RetailFrontendView) -> ListGeometry {
                 cursor_x: 48.0,
                 cursor_w: list_w + 6.0,
                 subtab_rect: has_tabs.then_some([52.0, 84.0, 542.0, 20.0]),
-                right_rect: has_right.then_some([310.0, list_y, 286.0, 322.0]),
+                right_rect: has_right.then_some([310.0, list_y, 286.0, right_h]),
                 divider_x: has_right.then_some(303.0),
             }
         }
     }
+}
+
+/// Consistent Warthog drop-shadow pixel offset (`+1.5` virtual px, unified across left/right/centered text).
+#[inline]
+fn shadow_offset_px(vp: &RetailMenuViewport) -> (f32, f32) {
+    ((1.5 * vp.sx).trunc().max(1.0), (1.5 * vp.sy).trunc().max(1.0))
+}
+
+/// Shared modal divider virtual X coordinate (`draw_retail_frontend` and `retail_menu_hit_test` 1:1).
+fn modal_divider_x(modal: &RetailModalDialog) -> f32 {
+    let max_chars = modal
+        .buttons
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(6);
+    let est_btn_w = (max_chars as f32 * 8.5 + 24.0).max(122.0);
+    (est_btn_w + 78.0).clamp(200.0, 310.0)
 }
 
 /// Draws text in `640×480` virtual coordinates with Warthog's exact `(+1.5, +1.5)` virtual-px
@@ -565,12 +736,11 @@ fn draw_vtext(
     let px = vp.vx(vx);
     let py = vp.vy(vy);
     if shadow {
-        let sx = vp.vx(vx + 1.5);
-        let sy = vp.vy(vy + 1.5);
+        let (dx, dy) = shadow_offset_px(vp);
         b.bitmap_text(
             font,
-            sx,
-            sy,
+            px + dx,
+            py + dy,
             text,
             px_scale,
             [0.0, 0.0, 0.0, (color[3] * 0.5).clamp(0.0, 1.0)],
@@ -599,10 +769,11 @@ fn draw_vtext_right(
     let x_px = vp.vx(vx_right) - w_px;
     let y_px = vp.vy(vy);
     if shadow {
+        let (dx, dy) = shadow_offset_px(vp);
         b.bitmap_text(
             font,
-            x_px + (1.5 * vp.sx).max(0.75),
-            y_px + (1.5 * vp.sy).max(0.75),
+            x_px + dx,
+            y_px + dy,
             text,
             px_scale,
             [0.0, 0.0, 0.0, (color[3] * 0.5).clamp(0.0, 1.0)],
@@ -611,8 +782,13 @@ fn draw_vtext_right(
     b.bitmap_text(font, x_px, y_px, text, px_scale, color);
 }
 
-/// Draws a Warthog panel with feathered `PC_Generic` drop-shadow masks (`0x513..=0x515`,
-/// `CView::DrawFilledPanelWithShadow` `rbr_sse_non4gb:0x004a2fd0`).
+/// Draws a Warthog panel with feathered `PC_Generic` drop-shadow masks matching
+/// `CView::DrawFilledPanelWithShadow` (`rbr_sse_non4gb:0x004a2fd0`):
+/// - Bottom-left corner: `0x513` (`flip_x = true`)
+/// - Bottom edge: `0x515` (`SHADOW_EDGE_BOTTOM`, T→B fade)
+/// - Top-right corner: `0x513` (`flip_y = true`)
+/// - Right edge: `0x514` (`SHADOW_EDGE_RIGHT`, L→R fade)
+/// - Bottom-right corner: `0x513` (unflipped)
 #[allow(clippy::too_many_arguments)]
 fn draw_feathered_panel(
     b: &mut HudBatch<'_>,
@@ -624,35 +800,77 @@ fn draw_feathered_panel(
     fill: [f32; 4],
     shadow_alpha: f32,
 ) {
-    if vw <= 0.5 || vh <= 0.5 {
+    // Clamp panel strictly inside `[0, VIRTUAL_W] × [0, VIRTUAL_H]` so presets never bleed
+    // into 16:9 widescreen wings when `[NGP] centerMenu` is enabled (`T4A-R-2`).
+    let cx0 = vx.clamp(0.0, VIRTUAL_W);
+    let cy0 = vy.clamp(0.0, VIRTUAL_H);
+    let cx1 = (vx + vw).clamp(0.0, VIRTUAL_W);
+    let cy1 = (vy + vh).clamp(0.0, VIRTUAL_H);
+    let cw = cx1 - cx0;
+    let ch = cy1 - cy0;
+    if cw <= 0.5 || ch <= 0.5 {
         return;
     }
-    let rect = vp.rect(vx, vy, vw, vh);
+    let rect = vp.rect(cx0, cy0, cw, ch);
     if shadow_alpha > 0.01 && b.has_generic_dash() {
-        let pad = 8.0;
+        let pad: f32 = 8.0;
         let sc = [0.0, 0.0, 0.0, shadow_alpha.clamp(0.0, 1.0)];
-        // Bottom & right feathered drop-shadow edges + corner.
-        b.generic_sprite(
-            menu_sprites::SHADOW_EDGE_H,
-            vp.rect(vx + pad * 0.5, vy + vh, (vw - pad * 0.5).max(1.0), pad),
-            false,
-            false,
-            sc,
-        );
-        b.generic_sprite(
-            menu_sprites::SHADOW_EDGE_V,
-            vp.rect(vx + vw, vy + pad * 0.5, pad, (vh - pad * 0.5).max(1.0)),
-            false,
-            false,
-            sc,
-        );
-        b.generic_sprite(
-            menu_sprites::SHADOW_CORNER,
-            vp.rect(vx + vw, vy + vh, pad, pad),
-            false,
-            false,
-            sc,
-        );
+        let draw_bottom = cy1 < VIRTUAL_H - 0.5;
+        let draw_right = cx1 < VIRTUAL_W - 0.5;
+        let bot_pad = pad.min((VIRTUAL_H - cy1).max(0.0));
+        let right_pad = pad.min((VIRTUAL_W - cx1).max(0.0));
+        if draw_bottom && bot_pad > 0.5 {
+            // Bottom-left `0x513` (`flip_h`, flag `0x10` at `0x4a3024`).
+            let bl_w = pad.min(cw);
+            b.generic_sprite(
+                menu_sprites::SHADOW_CORNER,
+                vp.rect(cx0, cy1, bl_w, bot_pad),
+                true,
+                false,
+                sc,
+            );
+            // Bottom edge `0x515` (`0x4a3078`, T→B fade).
+            if cw > pad {
+                b.generic_sprite(
+                    menu_sprites::SHADOW_EDGE_BOTTOM,
+                    vp.rect(cx0 + pad, cy1, cw - pad, bot_pad),
+                    false,
+                    false,
+                    sc,
+                );
+            }
+        }
+        if draw_right && right_pad > 0.5 {
+            // Top-right `0x513` (`flip_v`, flag `0x20` at `0x4a3087`).
+            let tr_h = pad.min(ch);
+            b.generic_sprite(
+                menu_sprites::SHADOW_CORNER,
+                vp.rect(cx1, cy0, right_pad, tr_h),
+                false,
+                true,
+                sc,
+            );
+            // Right edge `0x514` (`0x4a30d2`, L→R fade).
+            if ch > pad {
+                b.generic_sprite(
+                    menu_sprites::SHADOW_EDGE_RIGHT,
+                    vp.rect(cx1, cy0 + pad, right_pad, ch - pad),
+                    false,
+                    false,
+                    sc,
+                );
+            }
+        }
+        if draw_bottom && draw_right && bot_pad > 0.5 && right_pad > 0.5 {
+            // Bottom-right `0x513` (unflipped at `0x4a30e7`).
+            b.generic_sprite(
+                menu_sprites::SHADOW_CORNER,
+                vp.rect(cx1, cy1, right_pad, bot_pad),
+                false,
+                false,
+                sc,
+            );
+        }
     }
     b.rect(rect[0], rect[1], rect[2], rect[3], fill);
 }
@@ -698,9 +916,7 @@ fn draw_crimson_divider(
     b.rect(r[0], r[1], r[2].max(2.0), r[3], crimson);
 }
 
-/// Renders the authentic retail Warthog `CFrontEndDaemon` screen (`640×480` virtual canvas,
-/// `[NGP] centerMenu`, `PC_Generic_*.bnk` icons/logos/screenshots/fonts, sliding crimson cursor,
-/// modals, and On-Screen Keyboard).
+/// Converts normalized sRGB `[0..1]` RGBA float components to linear-light space for `HudBatch`.
 #[inline]
 fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
     [
@@ -709,6 +925,38 @@ fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
         c[2].clamp(0.0, 1.0).powf(2.2),
         c[3].clamp(0.0, 1.0),
     ]
+}
+
+#[inline]
+fn srgb_f(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
+    srgb_rgba_to_linear([r, g, b, a])
+}
+
+/// Computes the exact virtual X span `[x0, x1]` for each footer prompt, matching `draw_retail_frontend`.
+fn footer_prompt_back_bounds(
+    vp: &RetailMenuViewport,
+    prompts: &[(Option<usize>, String)],
+) -> Option<[f32; 2]> {
+    let f0_sm = vp.font0_small_scale();
+    let sdf = hud_font_atlas();
+    let mut cx = 55.0f32;
+    for (keycap_opt, label) in prompts {
+        if cx > 575.0 {
+            break;
+        }
+        let x0 = cx;
+        if keycap_opt.is_some() {
+            cx += 20.0;
+        }
+        let max_w_v = (590.0 - cx).max(20.0);
+        let w_v = (sdf.measure_width(label, f0_sm) / vp.sx.max(1e-6)).min(max_w_v);
+        let x1 = cx + w_v;
+        if *keycap_opt == Some(menu_sprites::KEYCAP_BACK) {
+            return Some([x0 - 4.0, x1 + 6.0]);
+        }
+        cx = x1 + 12.0;
+    }
+    None
 }
 
 pub(crate) fn draw_retail_frontend(
@@ -723,7 +971,8 @@ pub(crate) fn draw_retail_frontend(
     let heading_blue = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_heading));
     let text_white = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_text));
     let icon_gray = srgb_rgba_to_linear(RetailMenuColors::to_sprite_srgb(view.palette.menu_icon));
-    let cell_lit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_cell_lit));
+    let cell_lit_srgb = RetailMenuColors::to_rect_srgb(view.palette.menu_cell_lit);
+    let cell_lit = srgb_rgba_to_linear(cell_lit_srgb);
     let cell_unlit = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_cell_unlit));
     let scrim_col = srgb_rgba_to_linear(RetailMenuColors::to_rect_srgb(view.palette.menu_ingame));
     let disabled_text = srgb(127, 127, 127, 1.0);
@@ -743,29 +992,29 @@ pub(crate) fn draw_retail_frontend(
         );
     }
 
-    // 2. Retail `CClipAnimUI` backdrop panel (`0x00540930`, 26 presets, `0.28 s` linear clip wipe).
+    // 2. Retail `CClipAnimUI` single-pass matte framing strictly clamped inside `[0, 640] × [0, 480]`
+    //    (`rbr_sse_non4gb:0x004a8520`, `0x00540930`: `P0` leaves `[325..589]` 3D showcase open on MainMenu;
+    //    non-MainMenu pages draw one clean dark slate panel with zero double-composited overhang).
     let preset_idx = (view.backdrop_preset as usize).min(RETAIL_BACKDROP_PRESETS.len() - 1);
-    let [bx, by, bw, bh] = RETAIL_BACKDROP_PRESETS[preset_idx];
+    let [bx, _by, bw, _bh] = RETAIL_BACKDROP_PRESETS[preset_idx];
     let wipe = view.backdrop_wipe_01.clamp(0.05, 1.0);
-    let bg_alpha = if view.has_3d_backdrop { 0.78 } else { 0.92 };
-    if bw > 1.0 && bh > 1.0 {
-        let cur_h = bh * wipe;
-        draw_feathered_panel(
-            b,
-            &vp,
-            bx,
-            by,
-            bw,
-            cur_h,
-            srgb(24, 26, 32, bg_alpha),
-            0.42,
-        );
-    }
-
-    // For non-MainMenu pages, draw the authentic Warthog full-content dark slate panel so text
-    // stays razor-sharp against bright 3D `.arp` backdrops while leaving left/top/bottom margins.
-    if view.layout_kind != RetailPageLayoutKind::MainMenu {
-        let panel_alpha = if view.has_3d_backdrop { 0.80 } else { 0.94 };
+    if view.layout_kind == RetailPageLayoutKind::MainMenu {
+        // Main Menu: left translucent column behind RBR logo + 9 retail items, open 3D car window
+        // `[325..589]` (`P0`), and subtle right matte strip `[589..640]` matching `0x004a8520`.
+        let left_alpha = if view.has_3d_backdrop { 0.72 } else { 0.92 };
+        let cut_l = bx.clamp(0.0, VIRTUAL_W);
+        let cut_r = (bx + bw).clamp(cut_l, VIRTUAL_W);
+        if cut_l > 0.5 {
+            let r = vp.rect(0.0, 0.0, cut_l, VIRTUAL_H * wipe);
+            b.rect(r[0], r[1], r[2], r[3], srgb(16, 18, 22, left_alpha));
+        }
+        if cut_r < VIRTUAL_W - 0.5 {
+            let r = vp.rect(cut_r, 0.0, VIRTUAL_W - cut_r, VIRTUAL_H * wipe);
+            b.rect(r[0], r[1], r[2], r[3], srgb(16, 18, 22, left_alpha * 0.72));
+        }
+    } else {
+        // Non-MainMenu pages: single clean Warthog dark slate frame strictly inside `[28..612, 34..442]`.
+        let panel_alpha = if view.has_3d_backdrop { 0.84 } else { 0.95 };
         let panel_h = 408.0 * wipe;
         draw_feathered_panel(
             b,
@@ -777,14 +1026,8 @@ pub(crate) fn draw_retail_frontend(
             srgb(22, 24, 30, panel_alpha),
             0.48,
         );
-        // Subtle top crimson rule framing the page header.
         let rule = vp.rect(28.0, 34.0, 584.0, 2.5);
         b.rect(rule[0], rule[1], rule[2], rule[3], crimson);
-    } else {
-        // Main Menu left translucent backdrop column behind the 9 retail items + RBR logo.
-        let left_alpha = if view.has_3d_backdrop { 0.66 } else { 0.90 };
-        let r = vp.rect(0.0, 0.0, 325.0, 480.0 * wipe);
-        b.rect(r[0], r[1], r[2], r[3], srgb(16, 18, 22, left_alpha));
     }
 
     // 3. Page Header / RBR Title Logo.
@@ -794,28 +1037,44 @@ pub(crate) fn draw_retail_frontend(
     let f0_sm = vp.font0_small_scale();
 
     if view.layout_kind == RetailPageLayoutKind::MainMenu {
-        // Retail 2-part RBR Title Logo (`CLogoMenuItemUI` `0x005c7510`, sprites `0x4c0`/`0x4c1`).
-        let drew_top = draw_sprite_fit(
-            b,
-            &vp,
-            menu_sprites::RBR_LOGO_TOP,
-            42.0,
-            26.0,
-            246.0,
-            92.0,
-            [1.0, 1.0, 1.0, 1.0],
-        );
-        let drew_bot = draw_sprite_fit(
-            b,
-            &vp,
-            menu_sprites::RBR_LOGO_BOTTOM,
-            42.0,
-            116.0,
-            246.0,
-            54.0,
-            [1.0, 1.0, 1.0, 1.0],
-        );
-        if !drew_top && !drew_bot {
+        // Retail 2-part RBR Title Logo (`CLogoMenuItemUI` `0x005c7510`, sprites `0x4c0`/`0x4c1`):
+        // fit BOTH sprites with one shared width/scale so they align seamlessly with zero overlap (`T4A-R-10`).
+        let drew_logo = if let (Some(sz_top), Some(sz_bot)) = (
+            b.generic_sprite_size_px(menu_sprites::RBR_LOGO_TOP),
+            b.generic_sprite_size_px(menu_sprites::RBR_LOGO_BOTTOM),
+        ) {
+            let max_sw = sz_top[0].max(sz_bot[0]).max(1.0);
+            let sum_sh = (sz_top[1] + sz_bot[1]).max(1.0);
+            let box_w_px = vp.vw(246.0).max(1.0);
+            let box_h_px = vp.vh(144.0).max(1.0);
+            let gap_px = vp.vh(2.0).max(1.0);
+            let scale = (box_w_px / max_sw).min((box_h_px - gap_px) / sum_sh);
+            let top_w = sz_top[0] * scale;
+            let top_h = sz_top[1] * scale;
+            let bot_w = sz_bot[0] * scale;
+            let bot_h = sz_bot[1] * scale;
+            let total_h = top_h + gap_px + bot_h;
+            let base_x = vp.vx(42.0);
+            let base_y = vp.vy(24.0) + (box_h_px - total_h) * 0.5;
+            let top_ok = b.generic_sprite(
+                menu_sprites::RBR_LOGO_TOP,
+                [base_x + (box_w_px - top_w) * 0.5, base_y, top_w, top_h],
+                false,
+                false,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            let bot_ok = b.generic_sprite(
+                menu_sprites::RBR_LOGO_BOTTOM,
+                [base_x + (box_w_px - bot_w) * 0.5, base_y + top_h + gap_px, bot_w, bot_h],
+                false,
+                false,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            top_ok || bot_ok
+        } else {
+            false
+        };
+        if !drew_logo {
             draw_vtext(
                 b,
                 &vp,
@@ -839,23 +1098,27 @@ pub(crate) fn draw_retail_frontend(
                 true,
             );
         }
-        // Subtle active profile tag on the right Preset 0 strip.
+        // Subtle active profile tag neatly framed in top-right without dimming the 3D car showcase.
         if let Some(sub) = &view.subheading {
             let sub_trunc = b.truncate_bitmap_text(
                 RetailBitmapFont::SmallFont0,
                 sub,
                 f0_sm,
-                vp.vw(240.0),
+                vp.vw(286.0),
             );
+            let sub_w_v = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &sub_trunc, f0_sm)
+                / vp.sx.max(1e-6);
+            let pill = vp.rect(334.0, 36.0, (sub_w_v + 14.0).min(298.0), 19.0);
+            b.rect(pill[0], pill[1], pill[2], pill[3], srgb(16, 18, 22, 0.68));
             draw_vtext(
                 b,
                 &vp,
                 RetailBitmapFont::SmallFont0,
-                338.0,
-                42.0,
+                340.0,
+                41.0,
                 &sub_trunc,
                 f0_sm,
-                [0.86, 0.88, 0.94, 0.94],
+                srgb_f(0.86, 0.88, 0.94, 0.96),
                 true,
             );
         }
@@ -876,16 +1139,31 @@ pub(crate) fn draw_retail_frontend(
                 41.0,
                 32.0,
                 32.0,
-                [0.92, 0.94, 1.0, 0.95],
+                srgb_f(0.92, 0.94, 1.0, 0.95),
             );
             head_x = 82.0;
         }
+        // Compute right-aligned subheading width first so breadcrumb & heading never overlap (`T4A-R-8`).
+        let (sub_trunc_opt, right_limit) = if let Some(sub) = &view.subheading {
+            let st = b.truncate_bitmap_text(
+                RetailBitmapFont::SmallFont0,
+                sub,
+                f0_sm,
+                vp.vw(200.0),
+            );
+            let sw_v = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &st, f0_sm)
+                / vp.sx.max(1e-6);
+            (Some(st), (596.0 - sw_v - 10.0).max(head_x + 90.0))
+        } else {
+            (None, 596.0)
+        };
+        let avail_hdr_w = (right_limit - head_x).max(80.0);
         if !view.breadcrumb.is_empty() {
             let bc = b.truncate_bitmap_text(
                 RetailBitmapFont::SmallFont0,
                 &view.breadcrumb,
                 f0_sm * 0.92,
-                vp.vw(380.0),
+                vp.vw(avail_hdr_w),
             );
             draw_vtext(
                 b,
@@ -895,7 +1173,7 @@ pub(crate) fn draw_retail_frontend(
                 40.0,
                 &bc,
                 f0_sm * 0.92,
-                [0.64, 0.70, 0.84, 0.88],
+                srgb_f(0.64, 0.70, 0.84, 0.88),
                 true,
             );
         }
@@ -903,7 +1181,7 @@ pub(crate) fn draw_retail_frontend(
             RetailBitmapFont::LargeFont1,
             &view.heading,
             f1_hdr,
-            vp.vw(360.0),
+            vp.vw(avail_hdr_w),
         );
         draw_vtext(
             b,
@@ -916,13 +1194,7 @@ pub(crate) fn draw_retail_frontend(
             heading_blue,
             true,
         );
-        if let Some(sub) = &view.subheading {
-            let sub_trunc = b.truncate_bitmap_text(
-                RetailBitmapFont::SmallFont0,
-                sub,
-                f0_sm,
-                vp.vw(210.0),
-            );
+        if let Some(sub_trunc) = sub_trunc_opt {
             draw_vtext_right(
                 b,
                 &vp,
@@ -931,7 +1203,7 @@ pub(crate) fn draw_retail_frontend(
                 55.0,
                 &sub_trunc,
                 f0_sm,
-                [0.88, 0.90, 0.95, 0.94],
+                srgb_f(0.88, 0.90, 0.95, 0.94),
                 true,
             );
         }
@@ -948,6 +1220,12 @@ pub(crate) fn draw_retail_frontend(
         let n = view.sub_tabs.len();
         let gap = 3.0;
         let tab_w = ((tw - gap * (n.saturating_sub(1) as f32)) / n as f32).max(20.0);
+        let sub_hover_bg = srgb_rgba_to_linear([
+            (cell_lit_srgb[0] + 0.10).min(1.0),
+            (cell_lit_srgb[1] + 0.10).min(1.0),
+            (cell_lit_srgb[2] + 0.14).min(1.0),
+            0.95,
+        ]);
         for (i, label) in view.sub_tabs.iter().enumerate() {
             let x = tx + i as f32 * (tab_w + gap);
             let active = i == view.active_sub_tab;
@@ -955,7 +1233,7 @@ pub(crate) fn draw_retail_frontend(
             let bg = if active {
                 crimson
             } else if hovered {
-                [cell_lit[0] + 0.10, cell_lit[1] + 0.10, cell_lit[2] + 0.14, 0.95]
+                sub_hover_bg
             } else {
                 [cell_unlit[0], cell_unlit[1], cell_unlit[2], 0.88]
             };
@@ -976,7 +1254,7 @@ pub(crate) fn draw_retail_frontend(
                 ly,
                 &trunc,
                 f0_sm,
-                if active { text_white } else { [0.82, 0.84, 0.88, 0.94] },
+                if active { text_white } else { srgb_f(0.82, 0.84, 0.88, 0.94) },
             );
         }
     }
@@ -992,7 +1270,7 @@ pub(crate) fn draw_retail_frontend(
         if let Some(div_x) = geom.divider_x
             && view.layout_kind != RetailPageLayoutKind::MainMenu
         {
-            draw_crimson_divider(b, &vp, div_x, geom.list_y, 320.0, crimson);
+            draw_crimson_divider(b, &vp, div_x, geom.list_y, (420.0 - geom.list_y).max(200.0), crimson);
         }
 
         // Retail `CSelectionCursorUI`: `0.06 s` linear vertical slide (`item_y - 2.0`, `h = 21.0`).
@@ -1003,7 +1281,7 @@ pub(crate) fn draw_retail_frontend(
             let cur_r = vp.rect(geom.cursor_x, cur_y, geom.cursor_w, geom.row_h + 1.0);
             let cur_fill = if view.modal.is_some() || view.osk.is_some() {
                 // Inactive crimson cursor (`rbr_sse_non4gb:0x005c7ed1`: `(1.0, 0.0, 0.0, 0.3)`).
-                [1.0, 0.0, 0.0, 0.30]
+                srgb_f(1.0, 0.0, 0.0, 0.30)
             } else {
                 crimson
             };
@@ -1020,9 +1298,8 @@ pub(crate) fn draw_retail_frontend(
         }
         if end < view.items.len() {
             let ax = geom.list_x + geom.list_w * 0.5 - 5.0;
-            let ay = geom.list_y + max_vis as f32 * geom.pitch + 1.0;
-            if let Some(spr_sz) = b.generic_sprite_size_px(menu_sprites::ARROW_UP) {
-                let _ = spr_sz;
+            let ay = (geom.list_y + max_vis as f32 * geom.pitch + 1.0).min(413.0);
+            if b.generic_sprite_size_px(menu_sprites::ARROW_UP).is_some() {
                 b.generic_sprite(
                     menu_sprites::ARROW_UP,
                     vp.rect(ax, ay, 10.0, 8.0),
@@ -1058,7 +1335,7 @@ pub(crate) fn draw_retail_frontend(
             if !selected && view.layout_kind != RetailPageLayoutKind::MainMenu {
                 if hovered && item.is_selectable() {
                     let hr = vp.rect(geom.cursor_x, ry - 1.0, geom.cursor_w, geom.row_h);
-                    b.rect(hr[0], hr[1], hr[2], hr[3], [0.28, 0.30, 0.38, 0.72]);
+                    b.rect(hr[0], hr[1], hr[2], hr[3], srgb_f(0.28, 0.30, 0.38, 0.72));
                 } else if item.kind == RetailMenuItemKind::SubHeading {
                     let hr = vp.rect(geom.cursor_x, ry - 1.0, geom.cursor_w, geom.row_h);
                     b.rect(hr[0], hr[1], hr[2], hr[3], [heading_blue[0] * 0.35, heading_blue[1] * 0.35, heading_blue[2] * 0.45, 0.55]);
@@ -1071,7 +1348,7 @@ pub(crate) fn draw_retail_frontend(
                 }
             } else if hovered && !selected && item.is_selectable() {
                 let hr = vp.rect(geom.cursor_x, ry - 2.0, geom.cursor_w, geom.row_h + 1.0);
-                b.rect(hr[0], hr[1], hr[2], hr[3], [0.35, 0.14, 0.14, 0.55]);
+                b.rect(hr[0], hr[1], hr[2], hr[3], srgb_f(0.35, 0.14, 0.14, 0.55));
             }
 
             let mut text_x = geom.list_x + 4.0;
@@ -1095,14 +1372,18 @@ pub(crate) fn draw_retail_frontend(
                 RetailMenuItemKind::SubHeading => heading_blue,
                 RetailMenuItemKind::Disabled => disabled_text,
                 _ if selected => text_white,
-                _ => [0.90, 0.91, 0.94, 0.96],
+                _ => srgb_f(0.90, 0.91, 0.94, 0.96),
             };
 
             let right_edge = geom.list_x + geom.list_w - 4.0;
+            // Reserve full value budget for Toggle (even when value_text is empty -> "ON"/"OFF"),
+            // ListCycle (including "<  >" decoration), Sliders, and Badges (`T4A-R-9`).
             let val_reserve = match item.kind {
-                RetailMenuItemKind::Slider { .. } => 104.0,
-                _ if !item.value_text.is_empty() => 88.0,
-                _ if item.badge.is_some() => 54.0,
+                RetailMenuItemKind::Slider { .. } => 106.0,
+                RetailMenuItemKind::Toggle { .. } => 68.0,
+                RetailMenuItemKind::ListCycle if !item.value_text.is_empty() => 96.0,
+                _ if !item.value_text.is_empty() => 92.0,
+                _ if item.badge.is_some() => 58.0,
                 _ => 0.0,
             };
             let label_max_w = vp.vw((right_edge - text_x - val_reserve).max(40.0));
@@ -1144,7 +1425,7 @@ pub(crate) fn draw_retail_frontend(
                     let bar_y = ry + 3.0;
                     let bar_h = (geom.row_h - 6.0).clamp(8.0, 13.0);
                     let tr = vp.rect(bar_x, bar_y, bar_w, bar_h);
-                    b.rect(tr[0], tr[1], tr[2], tr[3], [0.25, 0.25, 0.27, 0.95]);
+                    b.rect(tr[0], tr[1], tr[2], tr[3], srgb_f(0.25, 0.25, 0.27, 0.95));
                     let fw = bar_w * fill_01.clamp(0.0, 1.0);
                     let fr = vp.rect(bar_x + 1.0, bar_y + 1.0, (fw - 2.0).max(0.0), (bar_h - 2.0).max(1.0));
                     b.rect(
@@ -1152,34 +1433,41 @@ pub(crate) fn draw_retail_frontend(
                         fr[1],
                         fr[2],
                         fr[3],
-                        if selected { [0.95, 0.85, 0.45, 0.98] } else { [0.68, 0.72, 0.80, 0.95] },
+                        if selected { srgb_f(0.95, 0.85, 0.45, 0.98) } else { srgb_f(0.68, 0.72, 0.80, 0.95) },
                     );
-                    b.rect_outline(tr[0], tr[1], tr[2], tr[3], 1.0, [0.45, 0.48, 0.55, 0.75]);
+                    b.rect_outline(tr[0], tr[1], tr[2], tr[3], 1.0, srgb_f(0.45, 0.48, 0.55, 0.75));
                     if !item.value_text.is_empty() {
                         let vt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &item.value_text, f0_sm, vp.vw(40.0));
                         draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, &vt, f0_sm, txt_col, true);
                     }
                 }
                 RetailMenuItemKind::Toggle { on } => {
-                    let val = if !item.value_text.is_empty() {
+                    let raw_val = if !item.value_text.is_empty() {
                         item.value_text.as_str()
                     } else if on {
                         "ON"
                     } else {
                         "OFF"
                     };
+                    let val = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, raw_val, f0_sm, vp.vw(64.0));
                     let col = if on {
-                        [0.45, 0.95, 0.55, 1.0]
+                        srgb_f(0.45, 0.95, 0.55, 1.0)
                     } else {
-                        [0.72, 0.74, 0.80, 0.92]
+                        srgb_f(0.72, 0.74, 0.80, 0.92)
                     };
-                    draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, val, f0_sm, col, true);
+                    draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, &val, f0_sm, col, true);
                 }
                 RetailMenuItemKind::ListCycle => {
                     if !item.value_text.is_empty() {
-                        let vt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &item.value_text, f0_sm, vp.vw(94.0));
+                        let dec_w = if selected {
+                            b.bitmap_text_width(RetailBitmapFont::SmallFont0, "<  >", f0_sm)
+                        } else {
+                            0.0
+                        };
+                        let max_inner = (vp.vw(92.0) - dec_w).max(vp.vw(24.0));
+                        let vt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &item.value_text, f0_sm, max_inner);
                         let decorated = if selected { format!("< {vt} >") } else { vt };
-                        draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, &decorated, f0_sm, [1.0, 0.90, 0.56, 1.0], true);
+                        draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, &decorated, f0_sm, srgb_f(1.0, 0.90, 0.56, 1.0), true);
                     }
                 }
                 _ => {
@@ -1188,8 +1476,8 @@ pub(crate) fn draw_retail_frontend(
                         let bt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, badge_txt, f0_sm * 0.92, vp.vw(54.0));
                         draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, &bt, f0_sm * 0.92, bc, true);
                     } else if !item.value_text.is_empty() {
-                        let vt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &item.value_text, f0_sm, vp.vw(94.0));
-                        draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, &vt, f0_sm, [0.85, 0.88, 0.95, 0.95], true);
+                        let vt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &item.value_text, f0_sm, vp.vw(88.0));
+                        draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, right_edge, ry + 4.0, &vt, f0_sm, srgb_f(0.85, 0.88, 0.95, 0.95), true);
                     }
                 }
             }
@@ -1201,18 +1489,18 @@ pub(crate) fn draw_retail_frontend(
         draw_retail_right_panel(b, &vp, panel, rrect, view, map3d_yaw_rad);
     }
 
-    // 7. Status Toast (above footer bar).
+    // 7. Status Toast (strictly in `y = 424..442`, clear of `right_rect` `<= 420` & `ScrollDown` `<= 421`).
     if let Some(msg) = &view.status_message {
         let tr = vp.rect(42.0, 424.0, 556.0, 18.0);
         b.rect(tr[0], tr[1], tr[2], tr[3], [crimson[0] * 0.55, crimson[1] * 0.45, crimson[2] * 0.45, 0.92]);
         let trunc = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, msg, f0_sm, vp.vw(544.0));
-        draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 48.0, 428.0, &trunc, f0_sm, [1.0, 0.93, 0.65, 1.0], true);
+        draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 48.0, 428.0, &trunc, f0_sm, srgb_f(1.0, 0.93, 0.65, 1.0), true);
     }
 
     // 8. Retail Footer Help Bar (`0x005af860`: start `(55.0, 452.0)`, `10.0` horizontal gap, PC keycaps).
     {
         let fr = vp.rect(0.0, 446.0, 640.0, 34.0);
-        b.rect(fr[0], fr[1], fr[2], fr[3], [0.02, 0.025, 0.035, 0.82]);
+        b.rect(fr[0], fr[1], fr[2], fr[3], srgb_f(0.02, 0.025, 0.035, 0.82));
         let mut cx = 55.0;
         for (keycap_opt, label) in &view.footer_prompts {
             if cx > 575.0 {
@@ -1242,31 +1530,32 @@ pub(crate) fn draw_retail_frontend(
             148.0,
             536.0,
             box_h.min(260.0),
-            [0.05, 0.055, 0.07, 0.96],
+            srgb_f(0.05, 0.055, 0.07, 0.96),
             0.60,
         );
         let top_rule = vp.rect(52.0, 148.0, 536.0, 3.0);
         b.rect(top_rule[0], top_rule[1], top_rule[2], top_rule[3], crimson);
 
+        let div_x = modal_divider_x(modal);
+        let title_trunc = b.truncate_bitmap_text(
+            RetailBitmapFont::LargeFont1,
+            &modal.title,
+            f1_hdr * 0.92,
+            vp.vw((div_x - 79.0).max(80.0)),
+        );
         draw_vtext(
             b,
             &vp,
             RetailBitmapFont::LargeFont1,
             73.0,
             164.0,
-            &modal.title,
+            &title_trunc,
             f1_hdr * 0.92,
             heading_blue,
             true,
         );
 
         let btn_y0 = 192.0;
-        let mut max_btn_w = 122.0f32;
-        for btxt in &modal.buttons {
-            let bw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, btxt, f0) / vp.sx.max(1e-6);
-            max_btn_w = max_btn_w.max(bw + 24.0);
-        }
-        let div_x = (max_btn_w + 78.0).clamp(200.0, 310.0);
         draw_crimson_divider(b, &vp, div_x, 164.0, 100.0, crimson);
         let icon_id = modal.icon_sprite.unwrap_or(menu_sprites::ICON_WARNING);
         let _ = draw_sprite_fit(b, &vp, icon_id, div_x + 12.0, 164.0, 32.0, 32.0, text_white);
@@ -1284,29 +1573,31 @@ pub(crate) fn draw_retail_frontend(
                 168.0 + li as f32 * 15.0,
                 &lt,
                 f0_sm,
-                [0.90, 0.92, 0.96, 0.96],
+                srgb_f(0.90, 0.92, 0.96, 0.96),
                 true,
             );
         }
 
-        // Modal buttons (`x = 73`, `y = 192 + i * 20`).
+        // Modal buttons (`x = 73`, `y = 192 + i * 20`, shared `div_x` width with hit-tester `T4A-R-6`).
+        let btn_w = (div_x - 75.0).max(80.0);
         for (bi, btxt) in modal.buttons.iter().enumerate() {
             let by = btn_y0 + bi as f32 * 20.0;
             let sel = bi == modal.selected_btn;
             let hov = modal.hovered_btn == Some(bi);
-            let br = vp.rect(69.0, by - 2.0, (div_x - 75.0).max(80.0), 19.0);
+            let br = vp.rect(69.0, by - 2.0, btn_w, 19.0);
             if sel {
                 b.rect(br[0], br[1], br[2], br[3], crimson);
             } else if hov {
-                b.rect(br[0], br[1], br[2], br[3], [0.28, 0.30, 0.38, 0.85]);
+                b.rect(br[0], br[1], br[2], br[3], srgb_f(0.28, 0.30, 0.38, 0.85));
             }
+            let bt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, btxt, f0, vp.vw((btn_w - 8.0).max(40.0)));
             draw_vtext(
                 b,
                 &vp,
                 RetailBitmapFont::SmallFont0,
                 73.0,
                 by + 2.0,
-                btxt,
+                &bt,
                 f0,
                 text_white,
                 true,
@@ -1314,57 +1605,66 @@ pub(crate) fn draw_retail_frontend(
         }
     }
 
-    // 10. Retail `COnScreenKeyboard` Overlay (`0x0057ce90`: heading `(65,50)`, divider `(295,50)`,
-    //     icon `0x4cf` at `(307,50)`, 45-key grid + direct ASCII input).
+    // 10. Retail `COnScreenKeyboard` Overlay (`0x0057ce90` / `0x00724a90`: heading `(65,50)`,
+    //     divider `(295,50)`, icon `0x4cf` at `(307,50)`, exact 45-key `14×5` ragged grid + direct ASCII).
     if let Some(osk) = &view.osk {
         b.rect(0.0, 0.0, sw, sh, scrim_col);
-        draw_feathered_panel(b, &vp, 48.0, 38.0, 544.0, 354.0, [0.045, 0.05, 0.065, 0.97], 0.60);
+        draw_feathered_panel(b, &vp, 48.0, 38.0, 544.0, 354.0, srgb_f(0.045, 0.05, 0.065, 0.97), 0.60);
         let top_r = vp.rect(48.0, 38.0, 544.0, 3.0);
         b.rect(top_r[0], top_r[1], top_r[2], top_r[3], crimson);
-        draw_vtext(b, &vp, RetailBitmapFont::LargeFont1, 65.0, 50.0, &osk.title, f1_hdr * 0.9, heading_blue, true);
+        let osk_title = b.truncate_bitmap_text(RetailBitmapFont::LargeFont1, &osk.title, f1_hdr * 0.9, vp.vw(222.0));
+        draw_vtext(b, &vp, RetailBitmapFont::LargeFont1, 65.0, 50.0, &osk_title, f1_hdr * 0.9, heading_blue, true);
         draw_crimson_divider(b, &vp, 295.0, 50.0, 43.0, crimson);
         let _ = draw_sprite_fit(b, &vp, menu_sprites::ICON_PROFILE, 307.0, 50.0, 36.0, 36.0, text_white);
 
         // Live text input field.
         let ir = vp.rect(65.0, 102.0, 510.0, 28.0);
-        b.rect(ir[0], ir[1], ir[2], ir[3], [0.10, 0.11, 0.14, 0.98]);
+        b.rect(ir[0], ir[1], ir[2], ir[3], srgb_f(0.10, 0.11, 0.14, 0.98));
         b.rect_outline(ir[0], ir[1], ir[2], ir[3], 1.5, crimson);
         let disp = format!("{}_", osk.input_text);
-        draw_vtext(b, &vp, RetailBitmapFont::LargeFont1, 74.0, 109.0, &disp, f1_item, text_white, true);
-        let cap_info = format!("{}/{}", osk.input_text.chars().count(), osk.max_len);
-        draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, 568.0, 111.0, &cap_info, f0_sm, [0.70, 0.74, 0.82, 0.9], false);
+        let disp_t = b.truncate_bitmap_text(RetailBitmapFont::LargeFont1, &disp, f1_item, vp.vw(430.0));
+        draw_vtext(b, &vp, RetailBitmapFont::LargeFont1, 74.0, 109.0, &disp_t, f1_item, text_white, true);
+        let cap_info = format!(
+            "{}/{}  {}",
+            osk.input_text.chars().count(),
+            osk.max_len,
+            if osk.lowercase { "abc" } else { "ABC" }
+        );
+        draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, 568.0, 111.0, &cap_info, f0_sm, srgb_f(0.70, 0.74, 0.82, 0.9), false);
 
-        // 9×5 = 45-key grid (`0x0165fef8`).
-        let gx0 = 65.0;
-        let gy0 = 148.0;
-        let cell_w = 54.0;
-        let cell_h = 34.0;
-        let gap = 3.0;
-        for (ki, klabel) in OSK_KEYS.iter().enumerate() {
-            let col = ki % OSK_COLS;
-            let row = ki / OSK_COLS;
-            let kx = gx0 + col as f32 * (cell_w + gap);
-            let ky = gy0 + row as f32 * (cell_h + gap);
+        // Exact 45-key `14×5` ragged Warthog OSK grid (`0x0165fef8`, `T4A-R-4`).
+        for (ki, spec) in OSK_KEY_SPECS.iter().enumerate() {
+            let [kx, ky, kw, kh] = osk_key_rect_virtual(ki);
             let sel = ki == osk.selected_key;
             let hov = osk.hovered_key == Some(ki);
-            let kr = vp.rect(kx, ky, cell_w, cell_h);
+            let kr = vp.rect(kx, ky, kw, kh);
+            let is_shift_active = spec.code == 0x0d && osk.lowercase;
             let bg = if sel {
                 crimson
             } else if hov {
-                [0.30, 0.32, 0.40, 0.95]
-            } else if (row + col).is_multiple_of(2) {
+                srgb_f(0.30, 0.32, 0.40, 0.95)
+            } else if is_shift_active {
+                [heading_blue[0] * 0.55, heading_blue[1] * 0.55, heading_blue[2] * 0.65, 0.95]
+            } else if (spec.row as usize + spec.col as usize).is_multiple_of(2) {
                 cell_lit
             } else {
                 cell_unlit
             };
             b.rect(kr[0], kr[1], kr[2], kr[3], bg);
-            let lw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, klabel, f0);
+            let label_owned: String = if osk.lowercase && spec.code.is_ascii_uppercase() {
+                (spec.code as char).to_ascii_lowercase().to_string()
+            } else {
+                spec.label.to_string()
+            };
+            let kscale = if spec.w > 1 { f0_sm } else { f0 };
+            let klbl = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &label_owned, kscale, (kr[2] - vp.vw(4.0)).max(6.0));
+            let lw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &klbl, kscale);
             b.bitmap_text(
                 RetailBitmapFont::SmallFont0,
                 kr[0] + (kr[2] - lw) * 0.5,
                 kr[1] + (kr[3] - vp.vh(10.0)) * 0.5,
-                klabel,
-                f0,
+                &klbl,
+                kscale,
                 text_white,
             );
         }
@@ -1374,9 +1674,9 @@ pub(crate) fn draw_retail_frontend(
             RetailBitmapFont::SmallFont0,
             65.0,
             344.0,
-            "TYPE DIRECTLY ON KEYBOARD OR SELECT GRID  |  ENTER: CONFIRM  |  ESC: CANCEL",
+            "TYPE DIRECTLY OR USE GRID  |  ENTER: SELECT KEY  |  ESC: CANCEL",
             f0_sm * 0.92,
-            [0.78, 0.82, 0.90, 0.92],
+            srgb_f(0.78, 0.82, 0.90, 0.92),
             true,
         );
     }
@@ -1422,7 +1722,7 @@ fn draw_retail_right_panel(
             if let Some(shot_id) = *screenshot_sprite {
                 let sh_h = 114.0;
                 let sr = vp.rect(rx, cy, rw, sh_h);
-                b.rect(sr[0], sr[1], sr[2], sr[3], [0.02, 0.02, 0.03, 0.92]);
+                b.rect(sr[0], sr[1], sr[2], sr[3], srgb_f(0.02, 0.02, 0.03, 0.92));
                 if draw_sprite_fit(b, vp, shot_id, rx + 2.0, cy + 2.0, rw - 4.0, sh_h - 4.0, [1.0, 1.0, 1.0, 1.0]) {
                     b.rect_outline(sr[0], sr[1], sr[2], sr[3], 1.0, [crimson[0], crimson[1], crimson[2], 0.72]);
                     cy += sh_h + 6.0;
@@ -1433,7 +1733,7 @@ fn draw_retail_right_panel(
             if let Some(preview) = map_preview {
                 let map_h = if screenshot_sprite.is_some() { 104.0 } else { 158.0 };
                 let mr = vp.rect(rx, cy, rw, map_h);
-                b.rect(mr[0], mr[1], mr[2], mr[3], [0.03, 0.04, 0.06, 0.88]);
+                b.rect(mr[0], mr[1], mr[2], mr[3], srgb_f(0.03, 0.04, 0.06, 0.88));
                 b.rect_outline(mr[0], mr[1], mr[2], mr[3], 1.0, [heading_blue[0], heading_blue[1], heading_blue[2], 0.45]);
                 let pad_px = (6.0 * vp.sy).max(3.0);
                 if let Some(m3d) = preview.map_3d.as_ref() {
@@ -1454,7 +1754,7 @@ fn draw_retail_right_panel(
                 b.rect(rr[0], rr[1], rr[2], rr[3], [bg[0], bg[1], bg[2], 0.62]);
                 let lt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &line.left, f0_sm, vp.vw(rw * 0.52));
                 let rt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &line.right, f0_sm, vp.vw(rw * 0.46));
-                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy + 3.0, &lt, f0_sm, [0.80, 0.84, 0.92, 0.96], false);
+                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy + 3.0, &lt, f0_sm, srgb_f(0.80, 0.84, 0.92, 0.96), false);
                 draw_vtext_right(b, vp, RetailBitmapFont::SmallFont0, rx + rw - 4.0, cy + 3.0, &rt, f0_sm, tone_color(line.tone), true);
                 cy += 16.0;
             }
@@ -1462,7 +1762,7 @@ fn draw_retail_right_panel(
                 && cy + 12.0 <= ry + rh
             {
                 let dt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, desc, f0_sm * 0.92, vp.vw(rw - 4.0));
-                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 2.0, cy + 2.0, &dt, f0_sm * 0.92, [0.76, 0.80, 0.88, 0.90], false);
+                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 2.0, cy + 2.0, &dt, f0_sm * 0.92, srgb_f(0.76, 0.80, 0.88, 0.90), false);
             }
         }
         RetailRightPanel::CarStats {
@@ -1492,7 +1792,7 @@ fn draw_retail_right_panel(
                 cy += 80.0;
             }
             if let Some(surf) = surface_label {
-                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy, surf, f0_sm, [1.0, 0.88, 0.45, 0.98], true);
+                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy, surf, f0_sm, srgb_f(1.0, 0.88, 0.45, 0.98), true);
                 cy += 16.0;
             }
             for (i, line) in stats.iter().enumerate() {
@@ -1504,7 +1804,7 @@ fn draw_retail_right_panel(
                 b.rect(rr[0], rr[1], rr[2], rr[3], [bg[0], bg[1], bg[2], 0.65]);
                 let lt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &line.left, f0_sm, vp.vw(rw * 0.48));
                 let rt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &line.right, f0_sm, vp.vw(rw * 0.50));
-                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy + 3.5, &lt, f0_sm, [0.80, 0.84, 0.92, 0.96], false);
+                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy + 3.5, &lt, f0_sm, srgb_f(0.80, 0.84, 0.92, 0.96), false);
                 draw_vtext_right(b, vp, RetailBitmapFont::SmallFont0, rx + rw - 4.0, cy + 3.5, &rt, f0_sm, tone_color(line.tone), true);
                 cy += 18.0;
             }
@@ -1538,7 +1838,7 @@ fn draw_retail_right_panel(
                 draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 2.0, cy, &gt, f0_sm, tone_color(*gtone), true);
                 cy += 13.0;
                 let tr = vp.rect(rx, cy, rw, 11.0);
-                b.rect(tr[0], tr[1], tr[2], tr[3], [0.14, 0.16, 0.20, 0.95]);
+                b.rect(tr[0], tr[1], tr[2], tr[3], srgb_f(0.14, 0.16, 0.20, 0.95));
                 let fr = vp.rect(rx + 1.0, cy + 1.0, ((rw - 2.0) * gfill.clamp(0.0, 1.0)).max(0.0), 9.0);
                 b.rect(fr[0], fr[1], fr[2], fr[3], tone_color(*gtone));
                 cy += 16.0;
@@ -1564,7 +1864,7 @@ fn draw_retail_right_panel(
                     let lw_px = (vp.vw(rw - 12.0) - rw_px).max(vp.vw(40.0));
                     let lt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &line.left, f0_sm, lw_px);
                     let rt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &line.right, f0_sm, rw_px + 2.0);
-                    draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy + 3.0, &lt, f0_sm, [0.84, 0.87, 0.93, 0.96], false);
+                    draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 4.0, cy + 3.0, &lt, f0_sm, srgb_f(0.84, 0.87, 0.93, 0.96), false);
                     draw_vtext_right(b, vp, RetailBitmapFont::SmallFont0, rx + rw - 4.0, cy + 3.0, &rt, f0_sm, col, true);
                 }
                 cy += 16.5;
@@ -1574,7 +1874,7 @@ fn draw_retail_right_panel(
                 && cy + 12.0 <= ry + rh
             {
                 let dt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, desc, f0_sm * 0.92, vp.vw(rw - 4.0));
-                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 2.0, cy + 4.0, &dt, f0_sm * 0.92, [0.76, 0.80, 0.88, 0.92], false);
+                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 2.0, cy + 4.0, &dt, f0_sm * 0.92, srgb_f(0.76, 0.80, 0.88, 0.92), false);
             }
         }
         RetailRightPanel::Table {
@@ -1629,7 +1929,7 @@ fn draw_retail_right_panel(
             }
             if let Some(ft) = footer {
                 let f_trunc = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, ft, f0_sm * 0.92, vp.vw(rw));
-                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 2.0, ry + rh - 14.0, &f_trunc, f0_sm * 0.92, [0.80, 0.84, 0.92, 0.92], false);
+                draw_vtext(b, vp, RetailBitmapFont::SmallFont0, rx + 2.0, ry + rh - 14.0, &f_trunc, f0_sm * 0.92, srgb_f(0.80, 0.84, 0.92, 0.92), false);
             }
         }
         RetailRightPanel::Credits {
@@ -1644,24 +1944,25 @@ fn draw_retail_right_panel(
                 (*total_pages).max(1),
                 if *paused { "  [PAUSED]" } else { "" }
             );
-            draw_vtext_right(b, vp, RetailBitmapFont::SmallFont0, rx + rw, ry, &hdr, f0_sm, [0.82, 0.86, 0.94, 0.94], true);
+            draw_vtext_right(b, vp, RetailBitmapFont::SmallFont0, rx + rw, ry, &hdr, f0_sm, srgb_f(0.82, 0.86, 0.94, 0.94), true);
             let mut cy = ry + 20.0;
+            let (sdx, sdy) = shadow_offset_px(vp);
             for (text, style) in lines {
                 if cy + 16.0 > ry + rh {
                     break;
                 }
                 let (font, sc, col) = match *style {
                     1 => (RetailBitmapFont::LargeFont1, f1, heading_blue),
-                    2 => (RetailBitmapFont::SmallFont0, f0, [1.0, 0.86, 0.45, 1.0]),
+                    2 => (RetailBitmapFont::SmallFont0, f0, srgb_f(1.0, 0.86, 0.45, 1.0)),
                     3 => (RetailBitmapFont::SmallFont0, f0, crimson),
-                    4 => (RetailBitmapFont::SmallFont0, f0_sm, [0.70, 0.74, 0.82, 0.92]),
+                    4 => (RetailBitmapFont::SmallFont0, f0_sm, srgb_f(0.70, 0.74, 0.82, 0.92)),
                     _ => (RetailBitmapFont::SmallFont0, f0, text_white),
                 };
                 let lt = b.truncate_bitmap_text(font, text, sc, vp.vw(rw - 16.0));
                 let lw = b.bitmap_text_width(font, &lt, sc);
                 let cx_px = vp.vx(rx) + (vp.vw(rw) - lw) * 0.5;
                 let cy_px = vp.vy(cy);
-                b.bitmap_text(font, cx_px + 1.5 * vp.sx, cy_px + 1.5 * vp.sy, &lt, sc, [0.0, 0.0, 0.0, 0.5]);
+                b.bitmap_text(font, cx_px + sdx, cy_px + sdy, &lt, sc, [0.0, 0.0, 0.0, 0.5]);
                 b.bitmap_text(font, cx_px, cy_px, &lt, sc, col);
                 cy += if *style == 1 { 22.0 } else { 17.5 };
             }
@@ -1692,15 +1993,15 @@ fn draw_compact_2d_stage_map(
     for (i, w) in preview.points_2d.windows(2).enumerate() {
         let sev = preview.segment_severity.get(i).copied().unwrap_or(0);
         let col = match sev {
-            2 => [0.95, 0.30, 0.24, 0.96],
-            1 => [0.98, 0.78, 0.26, 0.96],
-            _ => [0.88, 0.92, 0.98, 0.94],
+            2 => srgb_f(0.95, 0.30, 0.24, 0.96),
+            1 => srgb_f(0.98, 0.78, 0.26, 0.96),
+            _ => srgb_f(0.88, 0.92, 0.98, 0.94),
         };
         b.line_aa(to_px(w[0]), to_px(w[1]), 2.0, col);
     }
     let p0 = to_px(preview.points_2d[0]);
     let p1 = to_px(*preview.points_2d.last().unwrap_or(&preview.points_2d[0]));
-    b.rect(p0[0] - 3.5, p0[1] - 3.5, 7.0, 7.0, [0.22, 0.90, 0.40, 1.0]);
+    b.rect(p0[0] - 3.5, p0[1] - 3.5, 7.0, 7.0, srgb_f(0.22, 0.90, 0.40, 1.0));
     b.rect(p1[0] - 3.5, p1[1] - 3.5, 7.0, 7.0, accent);
 }
 
@@ -1721,31 +2022,25 @@ pub fn retail_menu_hit_test(
         return RetailMenuHit::None;
     };
 
-    // 1. On-Screen Keyboard captures all clicks when open.
+    // 1. On-Screen Keyboard captures all clicks when open (exact 45-key `14×5` ragged rects `T4A-R-4`).
     if view.osk.is_some() {
-        let gx0 = 65.0;
-        let gy0 = 148.0;
-        let cell_w = 54.0;
-        let cell_h = 34.0;
-        let gap = 3.0;
-        for ki in 0..OSK_KEYS.len() {
-            let col = ki % OSK_COLS;
-            let row = ki / OSK_COLS;
-            let kx = gx0 + col as f32 * (cell_w + gap);
-            let ky = gy0 + row as f32 * (cell_h + gap);
-            if vx >= kx && vx <= kx + cell_w && vy >= ky && vy <= ky + cell_h {
+        for ki in 0..OSK_KEY_COUNT {
+            let [kx, ky, kw, kh] = osk_key_rect_virtual(ki);
+            if vx >= kx && vx <= kx + kw && vy >= ky && vy <= ky + kh {
                 return RetailMenuHit::OskKey(ki);
             }
         }
         return RetailMenuHit::None;
     }
 
-    // 2. Modal dialog captures all clicks when open.
+    // 2. Modal dialog captures all clicks when open (shared `modal_divider_x` `T4A-R-6`).
     if let Some(modal) = &view.modal {
+        let div_x = modal_divider_x(modal);
+        let btn_w = (div_x - 75.0).max(80.0);
         let btn_y0 = 192.0;
         for bi in 0..modal.buttons.len() {
             let by = btn_y0 + bi as f32 * 20.0;
-            if (69.0..=280.0).contains(&vx) && vy >= by - 2.0 && vy <= by + 17.0 {
+            if vx >= 69.0 && vx <= 69.0 + btn_w && vy >= by - 2.0 && vy < by + 18.0 {
                 return RetailMenuHit::ModalButton(bi);
             }
         }
@@ -1773,7 +2068,7 @@ pub fn retail_menu_hit_test(
         }
     }
 
-    // 4. List items, sliders, and scroll arrows.
+    // 4. List items, sliders, and scroll arrows (strictly non-overlapping half-open row intervals `T4A-R-11`).
     if view.layout_kind != RetailPageLayoutKind::CreditsPage {
         let max_vis = view.max_visible_rows.max(1);
         let start = view.scroll_offset.min(view.items.len());
@@ -1783,16 +2078,16 @@ pub fn retail_menu_hit_test(
             && vx >= geom.list_x
             && vx <= geom.list_x + geom.list_w
             && vy >= geom.list_y - 14.0
-            && vy < geom.list_y - 1.0
+            && vy < geom.list_y - 1.5
         {
             return RetailMenuHit::ScrollUp;
         }
-        let bottom_y = geom.list_y + max_vis as f32 * geom.pitch;
+        let bottom_y = (geom.list_y + max_vis as f32 * geom.pitch + 1.0).min(413.0);
         if end < view.items.len()
             && vx >= geom.list_x
             && vx <= geom.list_x + geom.list_w
-            && vy >= bottom_y
-            && vy <= bottom_y + 14.0
+            && vy >= bottom_y - 1.0
+            && vy <= bottom_y + 10.0
         {
             return RetailMenuHit::ScrollDown;
         }
@@ -1805,8 +2100,8 @@ pub fn retail_menu_hit_test(
             let ry = geom.list_y + slot as f32 * geom.pitch;
             if vx >= geom.cursor_x
                 && vx <= geom.cursor_x + geom.cursor_w
-                && vy >= ry - 2.0
-                && vy <= ry + geom.row_h
+                && vy >= ry - 1.5
+                && vy < ry + geom.pitch - 1.5
             {
                 if matches!(item.kind, RetailMenuItemKind::Slider { .. }) {
                     let right_edge = geom.list_x + geom.list_w - 4.0;
@@ -1822,8 +2117,13 @@ pub fn retail_menu_hit_test(
         }
     }
 
-    // 5. Footer back prompt area (clickable Escape/Back convenience on right half of footer).
-    if (446.0..=480.0).contains(&vy) && (420.0..=620.0).contains(&vx) {
+    // 5. Footer back prompt area — gated strictly on `KEYCAP_BACK` being present in `footer_prompts`
+    //    and matched against its exact flowed bounds (`T4A-R-7`).
+    if (446.0..=480.0).contains(&vy)
+        && let Some([bx0, bx1]) = footer_prompt_back_bounds(&vp, &view.footer_prompts)
+        && vx >= bx0
+        && vx <= bx1
+    {
         return RetailMenuHit::BackPrompt;
     }
 
@@ -1879,7 +2179,7 @@ pub(crate) fn draw_retail_pause_overlay(
 
     let sub_raw = format!("{}  |  {}", pause.stage_name, pause.subtitle);
     let sub_trunc = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &sub_raw, f0_sm, vp.vw(panel_w - 34.0));
-    draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 55.0, 86.0, &sub_trunc, f0_sm, [0.92, 0.88, 0.70, 0.96], true);
+    draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 55.0, 86.0, &sub_trunc, f0_sm, srgb_f(0.92, 0.88, 0.70, 0.96), true);
 
     let div_h = vp.rect(55.0, 104.0, panel_w - 34.0, 1.5);
     b.rect(div_h[0], div_h[1], div_h[2], div_h[3], [heading_blue[0], heading_blue[1], heading_blue[2], 0.45]);
@@ -1898,7 +2198,7 @@ pub(crate) fn draw_retail_pause_overlay(
             if sel {
                 b.rect(rr[0], rr[1], rr[2], rr[3], crimson);
             } else if hov {
-                b.rect(rr[0], rr[1], rr[2], rr[3], [0.28, 0.30, 0.38, 0.78]);
+                b.rect(rr[0], rr[1], rr[2], rr[3], srgb_f(0.28, 0.30, 0.38, 0.78));
             } else {
                 let bg = if idx % 2 == 0 { cell_lit } else { cell_unlit };
                 b.rect(rr[0], rr[1], rr[2], rr[3], [bg[0], bg[1], bg[2], 0.45]);
@@ -1909,13 +2209,15 @@ pub(crate) fn draw_retail_pause_overlay(
                 RetailMenuItemKind::Slider { fill_01 } => {
                     let bx = list_x + list_w - 130.0;
                     let tr = vp.rect(bx, ry + 3.0, 74.0, 12.0);
-                    b.rect(tr[0], tr[1], tr[2], tr[3], [0.24, 0.25, 0.28, 0.95]);
+                    b.rect(tr[0], tr[1], tr[2], tr[3], srgb_f(0.24, 0.25, 0.28, 0.95));
                     let fr = vp.rect(bx + 1.0, ry + 4.0, (72.0 * fill_01.clamp(0.0, 1.0)).max(0.0), 10.0);
-                    b.rect(fr[0], fr[1], fr[2], fr[3], [0.95, 0.85, 0.45, 0.98]);
-                    draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, list_x + list_w - 2.0, ry + 3.0, &item.value_text, f0_sm, text_white, true);
+                    b.rect(fr[0], fr[1], fr[2], fr[3], srgb_f(0.95, 0.85, 0.45, 0.98));
+                    let vt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &item.value_text, f0_sm, vp.vw(50.0));
+                    draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, list_x + list_w - 2.0, ry + 3.0, &vt, f0_sm, text_white, true);
                 }
                 _ if !item.value_text.is_empty() => {
-                    draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, list_x + list_w - 2.0, ry + 3.0, &item.value_text, f0_sm, [1.0, 0.90, 0.56, 1.0], true);
+                    let vt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &item.value_text, f0_sm, vp.vw(196.0));
+                    draw_vtext_right(b, &vp, RetailBitmapFont::SmallFont0, list_x + list_w - 2.0, ry + 3.0, &vt, f0_sm, srgb_f(1.0, 0.90, 0.56, 1.0), true);
                 }
                 _ => {}
             }
@@ -1938,7 +2240,7 @@ pub(crate) fn draw_retail_pause_overlay(
             if sel {
                 b.rect(rr[0], rr[1], rr[2], rr[3], crimson);
             } else if hov {
-                b.rect(rr[0], rr[1], rr[2], rr[3], [0.28, 0.30, 0.38, 0.72]);
+                b.rect(rr[0], rr[1], rr[2], rr[3], srgb_f(0.28, 0.30, 0.38, 0.72));
             }
             let it = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, item, f0, vp.vw(272.0));
             draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 58.0, ry + 3.0, &it, f0, text_white, true);
@@ -1947,12 +2249,12 @@ pub(crate) fn draw_retail_pause_overlay(
 
     // Footer bar (`y = 452`).
     let fr = vp.rect(0.0, 446.0, 640.0, 34.0);
-    b.rect(fr[0], fr[1], fr[2], fr[3], [0.02, 0.025, 0.035, 0.85]);
+    b.rect(fr[0], fr[1], fr[2], fr[3], srgb_f(0.02, 0.025, 0.035, 0.85));
     let hint = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &locale.pause_hint, f0_sm, vp.vw(540.0));
     draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 55.0, 453.0, &hint, f0_sm, text_white, true);
 }
 
-/// Exact mouse hit-test matching [`draw_retail_pause_overlay`].
+/// Exact mouse hit-test matching [`draw_retail_pause_overlay`] (non-overlapping half-open rows).
 #[must_use]
 pub fn retail_pause_hit_test(
     viewport: (u32, u32),
@@ -1972,7 +2274,11 @@ pub fn retail_pause_hit_test(
         let pitch = 21.0;
         for idx in 0..opt.items.len().min(13) {
             let ry = list_y + idx as f32 * pitch;
-            if vx >= list_x - 4.0 && vx <= list_x + list_w + 4.0 && vy >= ry - 2.0 && vy <= ry + 18.0 {
+            if vx >= list_x - 4.0
+                && vx <= list_x + list_w + 4.0
+                && vy >= ry - 2.0
+                && vy < ry + pitch - 2.0
+            {
                 return Some(idx);
             }
         }
@@ -1986,11 +2292,41 @@ pub fn retail_pause_hit_test(
     let pitch = 21.0;
     for idx in 0..pause.items.len() {
         let ry = list_y + idx as f32 * pitch;
-        if (52.0..=334.0).contains(&vx) && vy >= ry - 2.0 && vy <= ry + 18.5 {
+        if (52.0..=334.0).contains(&vx) && vy >= ry - 2.0 && vy < ry + pitch - 2.0 {
             return Some(idx);
         }
     }
     None
+}
+
+/// Returns `Some((row_idx, frac_01))` when `cursor_px` lands on the slider bar of a
+/// `PauseOptionsPage` `Slider` row, enabling left/right directional mouse stepping (`T4A-V-7`).
+#[must_use]
+pub fn retail_pause_slider_fraction(
+    viewport: (u32, u32),
+    cursor_px: (f32, f32),
+    pause: &PauseMenuOverlay,
+) -> Option<(usize, f32)> {
+    let opt = pause.options_panel.as_ref()?;
+    let idx = retail_pause_hit_test(viewport, cursor_px, pause)?;
+    if !matches!(opt.items.get(idx)?.kind, RetailMenuItemKind::Slider { .. }) {
+        return None;
+    }
+    let vp = RetailMenuViewport::compute(
+        viewport.0.max(1) as f32,
+        viewport.1.max(1) as f32,
+        pause.center_menu_4_3,
+    );
+    let (vx, _) = vp.px_to_virtual(cursor_px.0, cursor_px.1)?;
+    let list_x = 55.0;
+    let list_w = 528.0;
+    let bx = list_x + list_w - 130.0;
+    let bw = 74.0;
+    if vx >= bx && vx <= bx + bw {
+        Some((idx, ((vx - bx) / bw).clamp(0.0, 1.0)))
+    } else {
+        None
+    }
 }
 
 /// Renders the authentic retail Warthog `CQRResultBaseUI` / `CResultsUI` Post-Stage Results overlay
@@ -2040,7 +2376,7 @@ pub(crate) fn draw_retail_stage_results_overlay(
             let bt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, badge_txt, f0_sm, vp.vw(160.0));
             let bw = b.bitmap_text_width(RetailBitmapFont::SmallFont0, &bt, f0_sm) / vp.sx.max(1e-6) + 12.0;
             let br = vp.rect(bx, top_y, bw, 16.0);
-            b.rect(br[0], br[1], br[2], br[3], [0.10, 0.12, 0.16, 0.94]);
+            b.rect(br[0], br[1], br[2], br[3], srgb_f(0.10, 0.12, 0.16, 0.94));
             b.rect(br[0], br[1], vp.vw(3.0).max(2.0), br[3], accent);
             draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, bx + 6.0, top_y + 3.0, &bt, f0_sm, accent, false);
             bx += bw + 6.0;
@@ -2092,14 +2428,14 @@ pub(crate) fn draw_retail_stage_results_overlay(
 
     if !res.bulletins.is_empty() {
         y += 6.0;
-        draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, lx, y, &locale.results_bulletins_header, f0_sm, [1.0, 0.78, 0.36, 1.0], true);
+        draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, lx, y, &locale.results_bulletins_header, f0_sm, srgb_f(1.0, 0.78, 0.36, 1.0), true);
         y += 15.0;
         for bline in res.bulletins.iter().take(6) {
             if y + 13.0 > 426.0 {
                 break;
             }
             let bt = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, bline, f0_sm * 0.90, vp.vw(col_w - 4.0));
-            draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, lx + 2.0, y, &bt, f0_sm * 0.90, [0.96, 0.80, 0.56, 0.95], false);
+            draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, lx + 2.0, y, &bt, f0_sm * 0.90, srgb_f(0.96, 0.80, 0.56, 0.95), false);
             y += 13.5;
         }
     }
@@ -2124,7 +2460,7 @@ pub(crate) fn draw_retail_stage_results_overlay(
 
     // Footer bar (`y = 452`).
     let fr = vp.rect(0.0, 446.0, 640.0, 34.0);
-    b.rect(fr[0], fr[1], fr[2], fr[3], [0.02, 0.025, 0.035, 0.86]);
+    b.rect(fr[0], fr[1], fr[2], fr[3], srgb_f(0.02, 0.025, 0.035, 0.86));
     let ft = b.truncate_bitmap_text(RetailBitmapFont::SmallFont0, &res.footer_hint, f0_sm, vp.vw(540.0));
     draw_vtext(b, &vp, RetailBitmapFont::SmallFont0, 55.0, 453.0, &ft, f0_sm, text_white, true);
 }
@@ -2233,23 +2569,154 @@ mod tests {
             RetailMenuHit::ModalButton(1)
         );
 
-        // On-screen keyboard captures clicks and hits key 0 ('A') and key 42 ('OK').
+        // On-screen keyboard captures clicks and hits exact 45-key `14×5` ragged layout (`T4A-R-4`).
         view.osk = Some(RetailOnScreenKeyboard {
             title: "ENTER NAME".to_string(),
             input_text: "RBR".to_string(),
             max_len: 16,
             selected_key: 0,
             hovered_key: None,
+            lowercase: false,
         });
+        let [k0x, k0y, k0w, k0h] = osk_key_rect_virtual(0);
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(80.0), vp.vy(160.0)), &view),
-            RetailMenuHit::OskKey(0)
+            retail_menu_hit_test((1920, 1080), (vp.vx(k0x + k0w * 0.5), vp.vy(k0y + k0h * 0.5)), &view),
+            RetailMenuHit::OskKey(0) // '0'
         );
-        // Key 42 = row 4, col 6 -> x = 65 + 6*57 = 407, y = 148 + 4*37 = 296.
+        // Key 21 = ENTER (`col=10, row=1, w=4, h=2`): clicking bottom half (row 2) also hits ENTER!
+        let [k21x, k21y, k21w, k21h] = osk_key_rect_virtual(21);
+        assert_eq!(OSK_KEY_SPECS[21].label, "ENTER");
         assert_eq!(
-            retail_menu_hit_test((1920, 1080), (vp.vx(420.0), vp.vy(310.0)), &view),
-            RetailMenuHit::OskKey(42)
+            retail_menu_hit_test((1920, 1080), (vp.vx(k21x + k21w * 0.5), vp.vy(k21y + k21h * 0.75)), &view),
+            RetailMenuHit::OskKey(21)
         );
+        // Key 42 = CANCEL, Key 43 = SPACE (`col=3..10, row=4`), Key 44 = SHIFT (`col=10..14, row=4`).
+        let [k43x, k43y, k43w, k43h] = osk_key_rect_virtual(43);
+        assert_eq!(OSK_KEY_SPECS[43].label, "SPACE");
+        assert_eq!(
+            retail_menu_hit_test((1920, 1080), (vp.vx(k43x + k43w * 0.5), vp.vy(k43y + k43h * 0.5)), &view),
+            RetailMenuHit::OskKey(43)
+        );
+        // Empty row 4 cols 0..=2 returns None.
+        assert_eq!(
+            retail_menu_hit_test((1920, 1080), (vp.vx(80.0), vp.vy(k43y + k43h * 0.5)), &view),
+            RetailMenuHit::None
+        );
+
+        // `T4A-R-4` ragged directional navigation matches `0x57d400`/`0x57d505`/`0x57d550`.
+        assert_eq!(osk_navigate(31, 1, 0), 21, "Right from 'T' (row 2, col 9) enters 2-row ENTER");
+        assert_eq!(osk_navigate(21, 0, 1), 42, "Down from 2-row ENTER skips row 2 and lands on CANCEL");
+        assert_eq!(osk_navigate(32, 0, 1), 0, "Down from 'U' (row 3, col 0) skips empty row 4 and wraps to '0'");
+        assert_eq!(osk_navigate(0, 0, -1), 32, "Up from '0' wraps to 'U' (row 3, col 0)");
+        assert_eq!(osk_navigate(10, 0, -1), 44, "Up from BACKSPACE wraps to SHIFT");
+        assert_eq!(osk_navigate(5, 0, -1), 43, "Up from '5' wraps to SPACE");
+
+        // `T4A-R-7`: BackPrompt hit-test is gated on `KEYCAP_BACK` presence and exact flowed bounds.
+        view.osk = None;
+        view.modal = None;
+        view.footer_prompts = vec![
+            (Some(menu_sprites::KEYCAP_ARROWS), "NAVIGATE".to_string()),
+            (Some(menu_sprites::KEYCAP_SELECT), "SELECT".to_string()),
+        ];
+        assert_eq!(
+            retail_menu_hit_test((1920, 1080), (vp.vx(500.0), vp.vy(460.0)), &view),
+            RetailMenuHit::None,
+            "footer without KEYCAP_BACK must never trigger BackPrompt"
+        );
+        view.footer_prompts
+            .push((Some(menu_sprites::KEYCAP_BACK), "BACK".to_string()));
+        let [bx0, bx1] = footer_prompt_back_bounds(&vp, &view.footer_prompts).expect("back bounds");
+        assert_eq!(
+            retail_menu_hit_test((1920, 1080), (vp.vx((bx0 + bx1) * 0.5), vp.vy(460.0)), &view),
+            RetailMenuHit::BackPrompt
+        );
+        assert_eq!(
+            retail_menu_hit_test((1920, 1080), (vp.vx(590.0), vp.vy(460.0)), &view),
+            RetailMenuHit::None,
+            "far-right footer outside flowed BACK prompt must return None"
+        );
+
+        // `T4A-R-6`: Modal button hit-test matches dynamic `modal_divider_x` (never clipped at 280 for wide labels).
+        let wide_modal = RetailModalDialog {
+            title: "CONFIRM".to_string(),
+            body_lines: vec!["SAVE CHANGES?".to_string()],
+            buttons: vec!["SAVE AND CONTINUE TO STAGE".to_string(), "NO".to_string()],
+            selected_btn: 0,
+            hovered_btn: None,
+            icon_sprite: None,
+        };
+        let div_x = modal_divider_x(&wide_modal);
+        assert!(div_x > 290.0);
+        view.modal = Some(wide_modal);
+        assert_eq!(
+            retail_menu_hit_test((1920, 1080), (vp.vx(div_x - 10.0), vp.vy(198.0)), &view),
+            RetailMenuHit::ModalButton(0),
+            "wide modal button must stay clickable up to its rendered right edge"
+        );
+    }
+
+    #[test]
+    fn retail_feathered_panel_shadow_orientation_and_4_3_bounds_clamp() {
+        use crate::hud::{HudBatch, HudVertex};
+        use crate::hud_generic::GenericHudAtlas;
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Generic/PC_Generic_1280.bnk").is_file() {
+            return;
+        }
+        let atlas = GenericHudAtlas::load(Some(&root));
+        assert!(atlas.available);
+
+        // `T4A-R-1` & `T4A-R-2`: Preset 17 (`x=252, w=412 -> 664 > 640`) must NEVER overflow past 4:3 view_w,
+        // and feathered panel must emit `0x515` on bottom, `0x514` on right, and 3 `0x513` corners!
+        let mut view = sample_main_menu();
+        view.layout_kind = RetailPageLayoutKind::OptionsPage;
+        view.backdrop_preset = 17;
+        let mut verts: Vec<HudVertex> = Vec::new();
+        let mut inds: Vec<u32> = Vec::new();
+        {
+            let mut b = HudBatch::new_for_test_with_generic(1920.0, 1080.0, &mut verts, &mut inds, Some(&atlas));
+            draw_retail_frontend(&mut b, &view, 0.0, 1920.0, 1080.0);
+        }
+        let vp = RetailMenuViewport::compute(1920.0, 1080.0, true);
+        let spr_bottom = atlas.sprite(menu_sprites::SHADOW_EDGE_BOTTOM).unwrap();
+        let spr_right = atlas.sprite(menu_sprites::SHADOW_EDGE_RIGHT).unwrap();
+        let spr_corner = atlas.sprite(menu_sprites::SHADOW_CORNER).unwrap();
+        let mut bottom_quads = 0usize;
+        let mut right_quads = 0usize;
+        let mut corner_quads = 0usize;
+        for q in verts.as_chunks::<4>().0 {
+            if (q[0].params[0] - 6.0).abs() > 0.01 {
+                continue;
+            }
+            let to_px_x = |nx: f32| (nx + 1.0) * 0.5 * 1920.0;
+            let to_px_y = |ny: f32| (1.0 - ny) * 0.5 * 1080.0;
+            let qx0 = to_px_x(q[0].pos[0].min(q[1].pos[0]).min(q[2].pos[0]).min(q[3].pos[0]));
+            let qx1 = to_px_x(q[0].pos[0].max(q[1].pos[0]).max(q[2].pos[0]).max(q[3].pos[0]));
+            let qy0 = to_px_y(q[0].pos[1].max(q[1].pos[1]).max(q[2].pos[1]).max(q[3].pos[1]));
+            let qy1 = to_px_y(q[0].pos[1].min(q[1].pos[1]).min(q[2].pos[1]).min(q[3].pos[1]));
+            assert!(
+                qx0 >= vp.offset_x - 1.0 && qx1 <= vp.offset_x + vp.view_w + 1.0,
+                "mode-6 menu sprite must stay inside centered 4:3 frame [{}, {}], got [{qx0}, {qx1}]",
+                vp.offset_x,
+                vp.offset_x + vp.view_w
+            );
+            let umin = q[0].uv[0].min(q[1].uv[0]).min(q[2].uv[0]).min(q[3].uv[0]);
+            let vmin = q[0].uv[1].min(q[1].uv[1]).min(q[2].uv[1]).min(q[3].uv[1]);
+            if (umin - spr_bottom.uv0[0]).abs() < 1e-4 && (vmin - spr_bottom.uv0[1]).abs() < 1e-4 {
+                assert!(qx1 - qx0 > qy1 - qy0, "0x515 SHADOW_EDGE_BOTTOM must be stretched horizontally along bottom");
+                bottom_quads += 1;
+            } else if (umin - spr_right.uv0[0]).abs() < 1e-4 && (vmin - spr_right.uv0[1]).abs() < 1e-4 {
+                assert!(qy1 - qy0 > qx1 - qx0, "0x514 SHADOW_EDGE_RIGHT must be stretched vertically along right");
+                right_quads += 1;
+            } else if (umin - spr_corner.uv0[0]).abs() < 1e-4 && (vmin - spr_corner.uv0[1]).abs() < 1e-4 {
+                corner_quads += 1;
+            }
+        }
+        assert_eq!(bottom_quads, 1, "expected 1 bottom shadow edge (0x515)");
+        assert_eq!(right_quads, 1, "expected 1 right shadow edge (0x514)");
+        assert_eq!(corner_quads, 3, "expected 3 corner shadows (BL flip_h, TR flip_v, BR unflipped 0x513)");
     }
 
     #[test]

@@ -84,11 +84,12 @@ pub use rbrhud::{
     RbrHudGaugeSceneTarget, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot,
 };
 pub use retail_menu::{
-    OSK_COLS, OSK_KEYS, OSK_ROWS, RETAIL_BACKDROP_PRESETS, RETAIL_CURSOR_SLIDE_S,
-    RETAIL_KEY_REPEAT_DEBOUNCE_S, RETAIL_PANEL_WIPE_S, RetailFrontendView, RetailMenuHit,
-    RetailMenuItem, RetailMenuItemKind, RetailMenuViewport, RetailModalDialog,
-    RetailOnScreenKeyboard, RetailPageLayoutKind, RetailPauseOptionsPanel, RetailRightPanel,
-    VIRTUAL_H, VIRTUAL_W, retail_menu_hit_test, retail_pause_hit_test,
+    OSK_COLS, OSK_KEY_COUNT, OSK_KEY_SPECS, OSK_ROWS, RETAIL_BACKDROP_PRESETS,
+    RETAIL_CURSOR_SLIDE_S, RETAIL_KEY_REPEAT_DEBOUNCE_S, RETAIL_PANEL_WIPE_S, RetailFrontendView,
+    RetailMenuHit, RetailMenuItem, RetailMenuItemKind, RetailMenuViewport, RetailModalDialog,
+    RetailOnScreenKeyboard, RetailOskKeySpec, RetailPageLayoutKind, RetailPauseOptionsPanel,
+    RetailRightPanel, VIRTUAL_H, VIRTUAL_W, osk_key_rect_virtual, osk_navigate,
+    retail_menu_hit_test, retail_pause_hit_test, retail_pause_slider_fraction,
 };
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
 pub use hud_generic::{GenericHudAtlas, GenericPackedSprite, RetailBitmapFontMetrics};

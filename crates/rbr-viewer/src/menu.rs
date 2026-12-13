@@ -1158,6 +1158,118 @@ pub struct LauncherMenu {
     pub retail_fe: crate::retail_frontend::RetailFrontendState,
 }
 
+/// Exact retail fixed Richard Burns Challenge stage weather parameters from
+/// `rbr_sse_non4gb:0x007d2898` (`0x005a7850`, 7 entries × 40 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RbcStageWeatherSpec {
+    pub track_id: u32,
+    pub condition_label: &'static str,
+    pub weather: u32,
+    pub rain_intensity_pct: f32,
+    pub wetness: u32,
+    pub surface_age: u32,
+    pub sky: u32,
+    pub temperature_c: f32,
+    pub cloud: u32,
+}
+
+/// Resolves the exact retail fixed RBC stage weather (`rbr_sse_non4gb:0x007d2898`) for `stage_id`.
+#[must_use]
+pub(crate) const fn rbc_stage_weather_spec(stage_id: u32) -> Option<RbcStageWeatherSpec> {
+    match stage_id {
+        71 => Some(RbcStageWeatherSpec {
+            track_id: 71,
+            condition_label: "dry",
+            weather: 0,
+            rain_intensity_pct: 0.0,
+            wetness: 0,
+            surface_age: 0,
+            sky: 0,
+            temperature_c: 20.0,
+            cloud: 0,
+        }),
+        53 => Some(RbcStageWeatherSpec {
+            track_id: 53,
+            condition_label: "wet",
+            weather: 3,
+            rain_intensity_pct: 10.0,
+            wetness: 0,
+            surface_age: 0,
+            sky: 2,
+            temperature_c: 20.0,
+            cloud: 1,
+        }),
+        41 => Some(RbcStageWeatherSpec {
+            track_id: 41,
+            condition_label: "dry",
+            weather: 0,
+            rain_intensity_pct: 0.0,
+            wetness: 0,
+            surface_age: 0,
+            sky: 0,
+            temperature_c: 20.0,
+            cloud: 0,
+        }),
+        22 => Some(RbcStageWeatherSpec {
+            track_id: 22,
+            condition_label: "wet",
+            weather: 3,
+            rain_intensity_pct: 90.0,
+            wetness: 1,
+            surface_age: 2,
+            sky: 3,
+            temperature_c: 20.0,
+            cloud: 1,
+        }),
+        62 => Some(RbcStageWeatherSpec {
+            track_id: 62,
+            condition_label: "dry",
+            weather: 0,
+            rain_intensity_pct: 0.0,
+            wetness: 0,
+            surface_age: 0,
+            sky: 0,
+            temperature_c: 20.0,
+            cloud: 0,
+        }),
+        13 => Some(RbcStageWeatherSpec {
+            track_id: 13,
+            condition_label: "wet",
+            weather: 3,
+            rain_intensity_pct: 30.0,
+            wetness: 0,
+            surface_age: 0,
+            sky: 3,
+            temperature_c: -10.0,
+            cloud: 2,
+        }),
+        33 => Some(RbcStageWeatherSpec {
+            track_id: 33,
+            condition_label: "damp",
+            weather: 1,
+            rain_intensity_pct: 0.0,
+            wetness: 0,
+            surface_age: 0,
+            sky: 0,
+            temperature_c: 20.0,
+            cloud: 1,
+        }),
+        _ => None,
+    }
+}
+
+/// Official 7 retail Service Park tyre compound definitions (`FE[86..88]`, matching
+/// `TyreCompound::ngp75_compound(0..7)` and `menu_sprites::TYRE_COMPOUND_SPRITES`).
+pub(crate) const RETAIL_TYRE_COMPOUND_LABELS: [(&str, &str); 7] = [
+    ("TARMAC DRY", "DRY SLICK TARMAC"),
+    ("TARMAC INTERMEDIATE", "DAMP / MIXED TARMAC"),
+    ("TARMAC WET", "HEAVY RAIN TARMAC"),
+    ("GRAVEL DRY", "DRY LOOSE GRAVEL"),
+    ("GRAVEL INTERMEDIATE", "DAMP / RUTTED GRAVEL"),
+    ("GRAVEL WET", "MUDDY / WET GRAVEL"),
+    ("SNOW", "STUDDED ICE & SNOW"),
+];
+
 impl LauncherMenu {
     #[must_use]
     pub fn new(
@@ -1735,6 +1847,7 @@ impl LauncherMenu {
                 .set_root(crate::retail_frontend::RetailPageId::MainMenu);
             let target = crate::retail_frontend::RetailFrontendState::page_for_legacy_tab(tab);
             self.retail_fe.push_page(target);
+            crate::retail_frontend::sync_page_cursor(self, target);
         } else if boot_to_profile_select && !self.profiles.is_empty() {
             self.retail_fe
                 .set_root(crate::retail_frontend::RetailPageId::SelectProfile);
@@ -1765,6 +1878,7 @@ impl LauncherMenu {
             self.retail_fe.set_root(RetailPageId::MainMenu);
             self.retail_fe.push_page(RetailPageId::RallySeasonHub);
             self.retail_fe.push_page(RetailPageId::ServiceParkRepair);
+            crate::retail_frontend::sync_page_cursor(self, RetailPageId::ServiceParkRepair);
             return;
         }
         match self.active_run_mode {
@@ -1794,6 +1908,8 @@ impl LauncherMenu {
             }
             ActiveRunMode::SingleStage => {}
         }
+        let cur = self.retail_fe.current_page();
+        crate::retail_frontend::sync_page_cursor(self, cur);
     }
 
     /// Forwards printable text input to `COnScreenKeyboard` when active. Returns `true` if consumed.
@@ -1801,19 +1917,77 @@ impl LauncherMenu {
         crate::retail_frontend::handle_retail_text_char(self, ch)
     }
 
+    /// Starts a live `HotseatSession` from `self.hotseat_draft` + currently selected stage & weather
+    /// for retail `FE[57]` Multiplayer Hub (`T4A-V-3`).
+    pub(crate) fn launch_retail_hotseat_session(&mut self) -> bool {
+        let Some(st) = self.current_stage().cloned() else {
+            self.status_message = Some("NO STAGES AVAILABLE".to_string());
+            return false;
+        };
+        self.record_stage_sidecar_expectation(&st.spec);
+        let count = self.hotseat_draft.player_count.clamp(2, 4);
+        let n_cars = self.catalog.cars.len().max(1);
+        for ci in &mut self.hotseat_draft.car_indices {
+            *ci %= n_cars;
+        }
+        let names = self.hotseat_draft.active_driver_names();
+        let cars = self.hotseat_draft.car_indices[..count].to_vec();
+        self.active_hotseat = Some(HotseatSession::new_hotseat_with_cars(
+            st.spec,
+            st.display_name,
+            self.current_condition().to_string(),
+            names,
+            &cars,
+        ));
+        self.status_message = Some(format!(
+            "{count}-PLAYER HOTSEAT READY - PRESS [ENTER] FOR PLAYER 1"
+        ));
+        true
+    }
+
+    /// Loads the saved `.lsp` setup slot for the active car & stage (`GarageHub` `LOAD SETUP`, `T4A-V-8`).
+    pub(crate) fn load_current_garage_setup(&mut self) -> MenuCommand {
+        self.handle_garage_key(KeyCode::KeyL, false)
+    }
+
     /// Launches the currently selected stage & car under `mode` (`SingleStage` or `RichardBurnsChallenge`).
     pub(crate) fn launch_current_stage_with_mode(&mut self, mode: ActiveRunMode) -> MenuCommand {
         if let (Some(st), Some(car)) = (self.current_stage().cloned(), self.current_car().cloned()) {
             self.reload_setup_for_selected_car();
-            self.prepare_launch_mode(mode);
+            self.prepare_launch_mode(mode.clone());
             let stage_spec = st.spec;
             let car_sgc = car.sgc_rel_path;
-            let ghost_replay = if self.ghost_enabled {
-                self.pb_replay_for_selected_stage()
-            } else {
-                None
+            let (condition, ghost_replay, ghost_recording) = match mode {
+                ActiveRunMode::RichardBurnsChallenge { stage_id } => {
+                    // Retail `0x005a7850` (`T4A-V-2`): fixed per-stage RBC weather from `0x007d2898`
+                    // and shipped `ghosts.rbz::Ghosts/rb_{stage_id}.gho` Richard Burns ghost car!
+                    let cond = rbc_stage_weather_spec(stage_id)
+                        .map_or_else(|| self.current_condition().to_string(), |w| w.condition_label.to_string());
+                    let rb_ghost = if self.ghost_enabled {
+                        let rbz_path = rbr_formats::vfs::resolve_path_ci(&self.game_root, "ghosts.rbz")
+                            .unwrap_or_else(|| self.game_root.join("ghosts.rbz"));
+                        let entry = format!("Ghosts/rb_{stage_id}.gho");
+                        read_rbz_entry(&rbz_path, &entry)
+                            .and_then(|b| GhoGhostFile::parse(&b))
+                            .ok()
+                            .map(|gho| {
+                                let gho_car = format!("car-slot-{}", gho.car_slot);
+                                Box::new(gho.to_replay_recording(&stage_spec, &gho_car))
+                            })
+                    } else {
+                        None
+                    };
+                    (cond, None, rb_ghost)
+                }
+                _ => {
+                    let ghost = if self.ghost_enabled {
+                        self.pb_replay_for_selected_stage()
+                    } else {
+                        None
+                    };
+                    (self.current_condition().to_string(), ghost, None)
+                }
             };
-            let condition = self.current_condition().to_string();
             let countdown = self.countdown_enabled;
             let setup_override =
                 self.garage_setup_override_for(&car_sgc, &stage_spec, &condition);
@@ -1825,7 +1999,7 @@ impl LauncherMenu {
                 wet_water_override: None,
                 countdown,
                 ghost_replay,
-                ghost_recording: None,
+                ghost_recording,
                 setup_override,
                 initial_damage: None,
                 initial_wear: None,
@@ -5072,7 +5246,7 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
-    fn is_garage_ui_only_row(&self, row: usize) -> bool {
+    pub(crate) fn is_garage_ui_only_row(&self, row: usize) -> bool {
         matches!(
             (self.garage_sub_page, row),
             (GarageSubPage::Springs, 11 | 12)
@@ -5115,6 +5289,7 @@ impl LauncherMenu {
                     && self.nudge_setup_row(self.selected_setup_row, -1)
                         == GarageNudgeOutcome::PhysicsChanged
                 {
+                    self.retail_fe.garage_dirty = true;
                     self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
@@ -5131,6 +5306,7 @@ impl LauncherMenu {
                     && self.nudge_setup_row(self.selected_setup_row, 1)
                         == GarageNudgeOutcome::PhysicsChanged
                 {
+                    self.retail_fe.garage_dirty = true;
                     self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
@@ -5147,6 +5323,7 @@ impl LauncherMenu {
                     && self.nudge_setup_row(self.selected_setup_row, -5)
                         == GarageNudgeOutcome::PhysicsChanged
                 {
+                    self.retail_fe.garage_dirty = true;
                     self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
@@ -5163,6 +5340,7 @@ impl LauncherMenu {
                     && self.nudge_setup_row(self.selected_setup_row, 5)
                         == GarageNudgeOutcome::PhysicsChanged
                 {
+                    self.retail_fe.garage_dirty = true;
                     self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
@@ -5170,7 +5348,9 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyF => {
-                let _ = self.save_current_garage_setup();
+                if self.save_current_garage_setup() {
+                    self.retail_fe.garage_dirty = false;
+                }
             }
             KeyCode::KeyL => {
                 if rally_school_locked {
@@ -5260,6 +5440,7 @@ impl LauncherMenu {
                                 && cfg.drive.drivetrain == DrivetrainType::Fwd;
                             self.setup_doc = loaded;
                             self.setup_preview_cfg = Some(cfg);
+                            self.retail_fe.garage_dirty = false;
                             self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
                             return MenuCommand::ApplyLiveSetup {
                                 setup: Box::new(self.setup_doc.clone()),
@@ -5286,6 +5467,7 @@ impl LauncherMenu {
                 self.setup_selection_context = None;
                 self.selected_stage_surface_cache = None;
                 if self.reload_setup_for_selected_car() {
+                    self.retail_fe.garage_dirty = false;
                     self.status_message = Some("RESET TO CAR DEFAULT D_*.LSP SETUP".to_string());
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
@@ -6522,6 +6704,10 @@ impl LauncherMenu {
                         if self.ffb_settings.invert { "YES" } else { "NO" }
                     ));
                     return self.apply_controls_cmd();
+                } else if matches!(self.selected_control_row, 10 | 11) {
+                    // Retail `FE[124]` / `GM[56]` Pacenotes (`T4A-V-4`): Enter/Space cycles
+                    // Co-Driver Voice Pack (row 10) or Pacenote Style (row 11) without closing menu!
+                    return self.handle_controls_general_key(KeyCode::ArrowRight, can_resume);
                 } else {
                     if can_resume {
                         self.open = false;

@@ -123,7 +123,8 @@ use rbr_render::{
     arp_pose_to_backdrop_body_matrix, eval_camera_lens_dirt_rate, global_asset_cache,
     load_car_into_scene_with_cache, load_stage_with_cache, pacenote_editor_hit_test,
     pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction,
-    retail_pause_hit_test, sample_backdrop_col_floor_z, save_png, setup_hit_test,
+    retail_pause_hit_test, retail_pause_slider_fraction, sample_backdrop_col_floor_z, save_png,
+    setup_hit_test,
     spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
@@ -4500,10 +4501,20 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
     build_replay_hud_state_localized(rig, pose, None)
 }
 
+#[cfg(test)]
 fn build_replay_hud_state_localized(
     rig: &ReplayRig,
     pose: &ReplayPose,
     menu: Option<&LauncherMenu>,
+) -> HudState {
+    build_replay_hud_state_localized_with_pause(rig, pose, menu, None)
+}
+
+fn build_replay_hud_state_localized_with_pause(
+    rig: &ReplayRig,
+    pose: &ReplayPose,
+    menu: Option<&LauncherMenu>,
+    pause_menu: Option<PauseMenuOverlay>,
 ) -> HudState {
     let f = &pose.frame;
     let gear_label = match f.gear_idx {
@@ -4620,7 +4631,7 @@ fn build_replay_hud_state_localized(
             None
         },
         banner,
-        pause_menu: None,
+        pause_menu,
         stage_results: None,
         replay_theater: Some(build_replay_theater_overlay_localized(rig, menu)),
         pacenote_editor: None,
@@ -5673,6 +5684,31 @@ fn sync_renderer_to_replay_pose_with_cam(
     cam_view_override: Option<ResolvedCameraViewState>,
     active_custom_camera: Option<&str>,
 ) {
+    sync_renderer_to_replay_pose_with_pause(
+        renderer,
+        rrig,
+        pose,
+        car_vel_render,
+        dt_precip,
+        menu,
+        cam_view_override,
+        active_custom_camera,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_renderer_to_replay_pose_with_pause(
+    renderer: &mut Renderer,
+    rrig: &ReplayRig,
+    pose: &ReplayPose,
+    car_vel_render: Vec3,
+    dt_precip: f32,
+    menu: Option<&LauncherMenu>,
+    cam_view_override: Option<ResolvedCameraViewState>,
+    active_custom_camera: Option<&str>,
+    pause_menu: Option<PauseMenuOverlay>,
+) {
     renderer.set_vehicle_pose(
         pose.body_render_mat,
         pose.frame.wheel_steer,
@@ -5845,7 +5881,8 @@ fn sync_renderer_to_replay_pose_with_cam(
     renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
     // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
-    let mut replay_hud = build_replay_hud_state_localized(rrig, pose, menu);
+    let mut replay_hud =
+        build_replay_hud_state_localized_with_pause(rrig, pose, menu, pause_menu);
     if !rrig.director_active
         && let Some(custom) = active_custom_camera
     {
@@ -9182,9 +9219,11 @@ fn configure_session_rules_for_menu(session: &mut StageSession, menu: &LauncherM
 fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu) {
     configure_session_rules_for_menu(&mut rig.session, menu);
     // Exact retail `RBR!0x00567640` stage damage difficulty mode switch:
-    // 1=QuickRally, 3=Season, 4=Hotseat, 6=RallySchool (forced Safe), 7=RBC (forced Reduced).
+    // 1=QuickRally, 2=RBC (`0x005a792b` `SetGameMode(2)` honors `FE[17]` `CARDAM` `[0x1660850]`!),
+    // 3=Season, 4=Hotseat, 6=RallySchool (forced Safe), 7=legacy Hotseat-RBC (forced Reduced).
     let retail_mode = match menu.active_run_mode {
         ActiveRunMode::SingleStage => 1u32,
+        ActiveRunMode::RichardBurnsChallenge { .. } => 2u32,
         ActiveRunMode::RallyCampaign => 3u32,
         ActiveRunMode::Hotseat => {
             if menu
@@ -9198,7 +9237,6 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
             }
         }
         ActiveRunMode::RallySchool { .. } => 6u32,
-        ActiveRunMode::RichardBurnsChallenge { .. } => 7u32,
     };
     let quick_rally_dmg = match menu.quick_rally_damage {
         0 => rbr_physics::DamageDifficulty::Off,
@@ -9220,6 +9258,27 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         quick_rally_dmg,
         season_diff,
     ));
+    // Forward exact fixed Richard Burns Challenge stage weather (`rbr_sse_non4gb:0x005a7850`, `0x007d2898`, `T4A-V-2`).
+    if let ActiveRunMode::RichardBurnsChallenge { stage_id } = menu.active_run_mode
+        && let Some(rbc_wx) = menu::rbc_stage_weather_spec(stage_id)
+    {
+        rig.weather_daemon.sky = rbc_wx.sky as u8;
+        rig.weather_daemon.cloud = rbc_wx.cloud as u8;
+        rig.weather_daemon.weather = rbc_wx.weather as u8;
+        rig.weather_daemon.surface_cond = (rbc_wx.wetness.min(2)) as u8;
+        rig.weather_daemon.temperature_c = rbc_wx.temperature_c;
+        rig.weather_daemon
+            .set_precip_ramp(rbc_wx.rain_intensity_pct, rbc_wx.rain_intensity_pct, 300.0);
+        rig.initial_weather_daemon = rig.weather_daemon.clone();
+    }
+    // Apply explicit Service Park tyre compound selection (`FE[86..88]`, `T4A-V-3`) on Season stages.
+    if menu.active_run_mode == ActiveRunMode::RallyCampaign
+        && let Some(tyre_idx) = menu.retail_fe.selected_tyre_compound
+    {
+        let cur_setup = rig.sim.config.extract_setup();
+        rig.sim
+            .apply_setup(&cur_setup, Some(rbr_physics::TyreCompound::ngp75_compound(tyre_idx)));
+    }
     // Forward generated Season weather row, temperature & flat precipitation ramp (`RBR!0x005cea80`, `STAGE-B-S4-7`).
     if menu.active_run_mode == ActiveRunMode::RallyCampaign
         && let Some((row_opt, start_p, target_p, temp_c)) = menu.active_campaign_stage_weather()
@@ -9399,13 +9458,26 @@ impl ViewerApp {
                 .collect();
         }
         if self.replay_rig.is_some() {
+            let is_hotseat_replay = self.menu.active_run_mode == ActiveRunMode::Hotseat
+                || self.menu.active_hotseat.is_some();
+            if is_hotseat_replay {
+                // Retail `GM[26]` Hotseat Replay Pause (`T4A-V-1`): `CH_CAM`, `RESREPLAY`,
+                // `OPTIONS`, `CONTRALLY` (no `QuitDesktop`).
+                return vec![
+                    (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME REPLAY")),
+                    (PauseAction::ChangeReplayCamera, self.menu.tr_ui("CH_CAM", "CHANGE CAMERA")),
+                    (PauseAction::RestartReplay, self.menu.tr_ui("RESREPLAY", "RESTART REPLAY")),
+                    (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
+                    (PauseAction::ExitToMainMenu, self.menu.tr_ui("CONTRALLY", "CONTINUE RALLY")),
+                ];
+            }
+            // Retail `GM[25]` Free Replay Pause (`T4A-V-1`): `EXIT` exits replay to menu (no `QuitDesktop`).
             return vec![
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME REPLAY")),
-                (PauseAction::ChangeReplayCamera, "CHANGE CAMERA".to_string()),
-                (PauseAction::RestartReplay, self.menu.tr_ui("RESTART", "RESTART REPLAY")),
+                (PauseAction::ChangeReplayCamera, self.menu.tr_ui("CH_CAM", "CHANGE CAMERA")),
+                (PauseAction::RestartReplay, self.menu.tr_ui("RESREPLAY", "RESTART REPLAY")),
                 (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
-                (PauseAction::ExitToMainMenu, self.menu.tr_ui("EXIT2MM", "EXIT TO MAIN MENU")),
-                (PauseAction::QuitDesktop, self.menu.tr_ui("EXIT", "QUIT TO DESKTOP")),
+                (PauseAction::ExitToMainMenu, self.menu.tr_ui("EXIT", "EXIT REPLAY")),
             ];
         }
         match self.menu.active_run_mode {
@@ -9431,7 +9503,7 @@ impl ViewerApp {
                 (PauseAction::ExitToMainMenu, "EXIT TO RALLY SCHOOL".to_string()),
             ],
             ActiveRunMode::SingleStage | ActiveRunMode::RichardBurnsChallenge { .. } => vec![
-                // `GM[1]` Quick Rally / RBC (`0x0056c360`): full action list.
+                // `GM[1]` Quick Rally / RBC (`0x0056eb40..0x0056edf0`, `T4A-V-4`): NO `QuitDesktop` row!
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME STAGE")),
                 (
                     PauseAction::CallForHelp,
@@ -9444,7 +9516,6 @@ impl ViewerApp {
                     format!("{} [O]", self.menu.tr_ui("PACENOTES", "PACENOTE EDITOR")),
                 ),
                 (PauseAction::ExitToMainMenu, self.menu.tr_ui("EXIT2MM", "EXIT TO MAIN MENU")),
-                (PauseAction::QuitDesktop, self.menu.tr_ui("RETIRE", "RETIRE / QUIT")),
             ],
         }
     }
@@ -9493,11 +9564,19 @@ impl ViewerApp {
                 )
             }
             PauseOptionsPage::Audio => {
+                // Retail `GM[7]` Pause Audio (`T4A-V-4`): excludes `AUDIO_HUD_ROW_MUS_VOL` (row 3)
+                // which is Main-Menu only in retail; exposes the exact 6 in-stage rows `[0,1,2,4,5,6]`.
                 let p = self.menu.build_controls_audio_hud_panel();
                 (
                     self.menu.tr_ui("AUDIO", "AUDIO MIXER"),
                     Some(menu_sprites::ICON_MUSIC),
-                    p.left_rows.iter().take(7).map(to_item).collect(),
+                    p.left_rows
+                        .iter()
+                        .take(7)
+                        .enumerate()
+                        .filter(|(i, _)| *i != menu::AUDIO_HUD_ROW_MUS_VOL)
+                        .map(|(_, r)| to_item(r))
+                        .collect(),
                 )
             }
             PauseOptionsPage::Pacenotes => {
@@ -9567,6 +9646,11 @@ impl ViewerApp {
             }
             _ => {}
         }
+        let code = if code == KeyCode::NumpadEnter {
+            KeyCode::Enter
+        } else {
+            code
+        };
         if page == PauseOptionsPage::Hub {
             if matches!(code, KeyCode::Enter | KeyCode::Space) {
                 self.play_ui_sfx(UiSfxKind::Confirm);
@@ -9596,7 +9680,8 @@ impl ViewerApp {
                 }
                 PauseOptionsPage::Audio => {
                     self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
-                    self.menu.selected_audio_hud_row = cur;
+                    const PAUSE_AUDIO_ROWS: [usize; 6] = [0, 1, 2, 4, 5, 6];
+                    self.menu.selected_audio_hud_row = PAUSE_AUDIO_ROWS[cur.min(5)];
                 }
                 PauseOptionsPage::Pacenotes => {
                     if cur < 2 {
@@ -9616,7 +9701,9 @@ impl ViewerApp {
             let cmd = self.menu.handle_key_legacy_direct(code, true);
             self.menu.active_tab = prev_tab;
             self.menu.controls_sub_page = prev_sub;
-            self.play_ui_sfx(UiSfxKind::CursorDown);
+            if !matches!(cmd, MenuCommand::None) {
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+            }
             return self.execute_menu_command_headless(cmd);
         }
         false
@@ -10689,7 +10776,20 @@ impl ViewerApp {
             return false;
         }
         let changed = self.menu.handle_mouse_wheel(rows);
-        if changed {
+        if self.menu.retail_fe.enabled {
+            let queued = self.menu.drain_retail_ui_sfx();
+            if changed {
+                if let Some(sfx) = queued.into_iter().last() {
+                    self.play_ui_sfx(sfx);
+                } else {
+                    self.play_ui_sfx(if rows < 0 {
+                        UiSfxKind::CursorUp
+                    } else {
+                        UiSfxKind::CursorDown
+                    });
+                }
+            }
+        } else if changed {
             self.play_ui_sfx(if rows < 0 {
                 UiSfxKind::CursorUp
             } else {
@@ -11427,7 +11527,16 @@ impl ViewerApp {
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
                 self.reset_replay_scrub_drag();
+                self.flush_active_telemetry_recorder("Exited to Menu");
                 if self.menu.retail_fe.enabled {
+                    // Retail `0x00570f50` (`EXIT2MM` / `GM[25/26]` exit): tear down active stage
+                    // or replay rig cleanly so returning to Main Menu does not leave a stale car
+                    // resumable via `Tab`/`Esc` (`T4A-F-1`, `T4A-V-1`).
+                    self.rig = None;
+                    self.replay_rig = None;
+                    self.school_tracker = None;
+                    self.stage_results_dismissed = true;
+                    self.restore_menu_audio_if_idle();
                     match self.menu.active_run_mode {
                         ActiveRunMode::RallySchool { lesson_idx } => {
                             self.menu
@@ -11436,16 +11545,28 @@ impl ViewerApp {
                             self.menu
                                 .retail_fe
                                 .push_page(crate::retail_frontend::RetailPageId::RallySchoolHub);
-                            self.menu.retail_fe.push_page(
-                                crate::retail_frontend::RetailPageId::RallySchoolLessons {
-                                    advanced: lesson_idx >= 6,
-                                },
-                            );
+                            let target = crate::retail_frontend::RetailPageId::RallySchoolLessons {
+                                advanced: lesson_idx >= 6,
+                            };
+                            self.menu.retail_fe.push_page(target);
+                            crate::retail_frontend::sync_page_cursor(&mut self.menu, target);
+                        }
+                        ActiveRunMode::Hotseat if self.menu.active_hotseat.is_some() => {
+                            self.menu
+                                .retail_fe
+                                .set_root(crate::retail_frontend::RetailPageId::MainMenu);
+                            let target = crate::retail_frontend::RetailPageId::MultiplayerHub;
+                            self.menu.retail_fe.push_page(target);
+                            crate::retail_frontend::sync_page_cursor(&mut self.menu, target);
                         }
                         _ => {
                             self.menu
                                 .retail_fe
                                 .set_root(crate::retail_frontend::RetailPageId::MainMenu);
+                            crate::retail_frontend::sync_page_cursor(
+                                &mut self.menu,
+                                crate::retail_frontend::RetailPageId::MainMenu,
+                            );
                         }
                     }
                 }
@@ -11453,7 +11574,10 @@ impl ViewerApp {
                 self.keys_down.clear();
             }
             PauseAction::RetireFromStage => {
-                // Retail `GM[2]` Rally Season / Hotseat retirement: records DNF & opens Season/Hotseat menu!
+                // Retail `GM[2]` Rally Season / Hotseat retirement (`0x00570f50`, `T4A-F-1`, `T4A-F-2`):
+                // only record DNF/wear and tear down `self.rig` when `retire_now` actually transitioned
+                // from `StagePhase::Running` (preventing both spurious DNF and free stage escape during
+                // `Countdown`, or losing a finished stage during `StopControl`).
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
@@ -11461,21 +11585,37 @@ impl ViewerApp {
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
-                self.flush_active_telemetry_recorder("Retired (Player)");
-                if let Some(rig) = self.rig.as_mut() {
-                    let _ = rig.session.retire_now(rbr_gameplay::StageRetireReason::PlayerRetired);
-                    let attempt_token = rig.run_attempt_token.take();
-                    let _ = self.menu.record_retirement_for_context_with_wear(
-                        rbr_gameplay::StageRetireReason::PlayerRetired,
-                        Some(&rig.car_sgc),
-                        rig.sim.state.damage,
-                        Some(rig.sim.stage_wear()),
-                        attempt_token,
-                    );
+                let retired = self.rig.as_mut().is_some_and(|rig| {
+                    if rig
+                        .session
+                        .retire_now(rbr_gameplay::StageRetireReason::PlayerRetired)
+                        .is_some()
+                    {
+                        let attempt_token = rig.run_attempt_token.take();
+                        rig.pb_submitted = true;
+                        let _ = self.menu.record_retirement_for_context_with_wear(
+                            rbr_gameplay::StageRetireReason::PlayerRetired,
+                            Some(&rig.car_sgc),
+                            rig.sim.state.damage,
+                            Some(rig.sim.stage_wear()),
+                            attempt_token,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if retired {
+                    self.flush_active_telemetry_recorder("Retired (Player)");
+                    self.rig = None;
+                    self.school_tracker = None;
+                    self.stage_results_dismissed = true;
+                    self.restore_menu_audio_if_idle();
+                    self.menu.sync_retail_page_on_return_from_stage();
+                    self.menu.open = true;
+                } else {
+                    self.last_frame = Instant::now();
                 }
-                self.stage_results_dismissed = true;
-                self.menu.sync_retail_page_on_return_from_stage();
-                self.menu.open = true;
                 self.keys_down.clear();
             }
             PauseAction::LegacyControlsTab => {
@@ -14945,11 +15085,27 @@ impl ViewerApp {
                 return;
             }
             if joy.restart && !self.is_pause_clean_freeze() {
-                self.pause_menu_open = false;
-                self.pause_menu_force_overlay = false;
-                self.pause_menu_hovered = None;
-                self.trigger_full_restart();
-                return;
+                let actions = self.active_pause_actions();
+                if actions.iter().any(|(a, _)| *a == PauseAction::RestartStage) {
+                    self.pause_menu_open = false;
+                    self.pause_menu_force_overlay = false;
+                    self.pause_menu_hovered = None;
+                    self.pause_options_page = None;
+                    self.pause_options_hovered = None;
+                    self.trigger_full_restart();
+                    return;
+                } else if actions.iter().any(|(a, _)| *a == PauseAction::RestartReplay) {
+                    self.pause_menu_open = false;
+                    self.pause_menu_force_overlay = false;
+                    self.pause_menu_hovered = None;
+                    self.pause_options_page = None;
+                    self.pause_options_hovered = None;
+                    if let Some(rrig) = self.replay_rig.as_mut() {
+                        rrig.player.time_s = 0.0;
+                        rrig.player.paused = false;
+                    }
+                    return;
+                }
             }
             let clean_freeze = self.is_pause_clean_freeze();
             let pause_overlay = self.build_pause_overlay();
@@ -14962,6 +15118,10 @@ impl ViewerApp {
                 .rig
                 .as_ref()
                 .map(|rig| self.resolve_live_camera_view_state(rig));
+            let replay_cam_view = self
+                .replay_rig
+                .as_ref()
+                .map(|rrig| self.resolve_replay_camera_view_state(rrig));
             if let Some(rig) = self.rig.as_mut() {
                 // Break inertial shake finite-difference baseline across pause (`D4-8`).
                 rig.prev_world_vel_render = None;
@@ -15006,6 +15166,43 @@ impl ViewerApp {
                         renderer.set_rbrhud_telemetry(
                             RbrHudTelemetrySnapshot::default(),
                             RbrHudPhase::InRace,
+                            RbrHudOverlayPack::Off,
+                            0.0,
+                        );
+                    }
+                }
+            } else if let Some(rrig) = self.replay_rig.as_mut() {
+                // Retail `GM[25/26]` Replay Pause (`T4A-V-1`): freeze replay audio & render
+                // current replay frame with live `pause_overlay`!
+                rrig.prev_world_vel_render = None;
+                if let Some(audio) = rrig.audio.as_mut() {
+                    audio.set_muted(rrig.audio_muted);
+                    audio.set_vehicle_paused(true);
+                    audio.set_music_mode(if clean_freeze {
+                        MusicMode::Off
+                    } else {
+                        MusicMode::Frontend
+                    });
+                }
+                if let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
+                    && let Some(renderer) = self.renderer.as_mut()
+                {
+                    sync_renderer_to_replay_pose_with_pause(
+                        renderer,
+                        rrig,
+                        &pose,
+                        Vec3::ZERO,
+                        0.0,
+                        Some(&self.menu),
+                        replay_cam_view,
+                        self.active_custom_camera.as_deref(),
+                        pause_overlay,
+                    );
+                    if clean_freeze {
+                        renderer.set_hud(None);
+                        renderer.set_rbrhud_telemetry(
+                            RbrHudTelemetrySnapshot::default(),
+                            RbrHudPhase::InReplay,
                             RbrHudOverlayPack::Off,
                             0.0,
                         );
@@ -17952,7 +18149,7 @@ impl ViewerApp {
                             self.pause_menu_selected =
                                 (self.pause_menu_selected + 1) % item_count;
                         }
-                        KeyCode::Enter | KeyCode::Space => {
+                        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
                             self.play_ui_sfx(UiSfxKind::Confirm);
                             let choice = self.pause_menu_selected.min(item_count - 1);
                             return self.activate_pause_menu_choice_headless(choice);
@@ -17983,7 +18180,7 @@ impl ViewerApp {
                         .is_some_and(|r| matches!(r.session.phase, StagePhase::Finished(_)))
                 {
                     match code {
-                        KeyCode::Enter | KeyCode::Space => {
+                        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
                             self.play_ui_sfx(UiSfxKind::Confirm);
                             self.stage_results_dismissed = true;
                             self.input_mgr.stop_ffb();
@@ -19099,6 +19296,14 @@ impl ApplicationHandler for ViewerApp {
                                     self.pause_options_selected = idx;
                                     let key = if self.pause_options_page == Some(PauseOptionsPage::Hub) {
                                         KeyCode::Enter
+                                    } else if let Some((_, frac)) =
+                                        retail_pause_slider_fraction(ui_vp, (mx, my), &overlay)
+                                    {
+                                        if frac < 0.5 {
+                                            KeyCode::ArrowLeft
+                                        } else {
+                                            KeyCode::ArrowRight
+                                        }
                                     } else {
                                         KeyCode::ArrowRight
                                     };
@@ -36846,14 +37051,19 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         app.menu.open = false;
         app.pause_menu_open = true;
 
-        // 1. `GM[1]` Quick Rally Pause: 7 items including Restart Stage, Call For Help, Options, Exit To Main Menu.
+        // 1. `GM[1]` Quick Rally Pause (`0x0056eb40..0x0056edf0`, `T4A-V-4`): 6 items including
+        //    Restart Stage, Call For Help, Options, Exit To Main Menu — NO `QuitDesktop` row!
         app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
         let qr_actions = app.active_pause_actions();
-        assert_eq!(qr_actions.len(), 7);
+        assert_eq!(qr_actions.len(), 6);
         assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage));
         assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::CallForHelp));
         assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::Options));
         assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu));
+        assert!(
+            !qr_actions.iter().any(|(a, _)| *a == super::PauseAction::QuitDesktop),
+            "GM[1] Quick Rally Pause must not expose QuitDesktop"
+        );
 
         let ov = app.build_pause_overlay().expect("retail pause overlay");
         assert!(ov.retail_style, "retail mode must enable retail_style pause overlay");
@@ -36899,12 +37109,31 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             .expect("Options action");
         assert!(!app.activate_pause_menu_choice_headless(opt_idx));
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
-        // Select row 1 ("AUDIO MIXER") -> Enter -> pushes Audio subpage (`7` rows).
+        // Select row 1 ("AUDIO MIXER") -> Enter -> pushes `GM[7]` Audio subpage (`6` rows, excluding `MUS_VOL`, `T4A-V-4`).
         assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowDown));
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Audio));
         let ov_aud = app.build_pause_overlay().expect("pause options audio overlay");
-        assert_eq!(ov_aud.options_panel.as_ref().unwrap().items.len(), 7);
+        let aud_items = &ov_aud.options_panel.as_ref().unwrap().items;
+        assert_eq!(aud_items.len(), 6, "GM[7] Pause Audio must omit Main-Menu-only MUS_VOL");
+        assert!(
+            !aud_items.iter().any(|it| it.label.contains("MUSIC VOLUME")),
+            "GM[7] Pause Audio must not include MUS_VOL"
+        );
+        // `T4A-V-7`: Pause Options slider click fraction distinguishes left (< 0.5) vs right (>= 0.5).
+        let vp_opt = rbr_render::RetailMenuViewport::compute(1280.0, 720.0, ov_aud.center_menu_4_3);
+        let left_frac = rbr_render::retail_pause_slider_fraction(
+            (1280, 720),
+            (vp_opt.vx(55.0 + 528.0 - 125.0), vp_opt.vy(120.0 + 8.0)),
+            &ov_aud,
+        );
+        let right_frac = rbr_render::retail_pause_slider_fraction(
+            (1280, 720),
+            (vp_opt.vx(55.0 + 528.0 - 60.0), vp_opt.vy(120.0 + 8.0)),
+            &ov_aud,
+        );
+        assert!(left_frac.is_some_and(|(i, f)| i == 0 && f < 0.5));
+        assert!(right_frac.is_some_and(|(i, f)| i == 0 && f >= 0.5));
         let eng_before = app.menu.audio_mixer.engine;
         assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowLeft));
         assert!(
@@ -36917,6 +37146,135 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
         assert!(!app.handle_pause_options_key_headless(KeyCode::Escape));
         assert_eq!(app.pause_options_page, None);
+
+        // 5. `T4A-V-4`: Pause Options Pacenotes Enter cycles Voice Pack without closing pause/menu!
+        app.pause_options_page = Some(super::PauseOptionsPage::Pacenotes);
+        app.pause_options_selected = 0;
+        app.menu.open = true;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert!(app.menu.open, "Enter on Pause Pacenotes Voice Pack must not close menu");
+        app.pause_options_page = None;
+        app.menu.open = false;
+
+        // 6. `T4A-V-2`: Standalone RBC (`ActiveRunMode::RichardBurnsChallenge`) uses `retail_mode = 2`
+        //    so `FE[17]` `CARDAM` (`quick_rally_damage`) controls damage difficulty instead of forcing Reduced!
+        assert_eq!(
+            rbr_gameplay::stage_damage_difficulty_for_mode(
+                2,
+                rbr_physics::DamageDifficulty::Realistic,
+                rbr_physics::DamageDifficulty::Safe,
+            ),
+            rbr_physics::DamageDifficulty::Realistic
+        );
+        assert_eq!(
+            rbr_gameplay::stage_damage_difficulty_for_mode(
+                2,
+                rbr_physics::DamageDifficulty::Off,
+                rbr_physics::DamageDifficulty::Realistic,
+            ),
+            rbr_physics::DamageDifficulty::Off
+        );
+
+        // 7. `T4A-F-1` & `T4A-F-2`: `PauseAction::RetireFromStage` gates DNF on `retire_now().is_some()`
+        //    and tears down `app.rig` cleanly so `Tab`/`Esc` cannot resume into a retired stage!
+        let stage_path = root.join("Maps/track-41_M.col");
+        if stage_path.is_file() {
+            let mut rcli = super::CliArgs::desktop_defaults();
+            rcli.game_root = root.clone();
+            rcli.saves_dir = tmp_saves.clone();
+            rcli.stage = Some("Maps/track-41_M".to_string());
+            rcli.no_countdown = false;
+            if let Ok((_scene, Some(rig))) = super::build_scene_and_rig(&rcli, None) {
+                // (a) During Countdown (`!Running`), `retire_now` returns `None`, so Retire must NOT
+                //     record a spurious DNF/attempt penalty and must NOT tear down the active stage.
+                let mut app_ret = make_headless_viewer_app(&root, tmp_saves.clone(), rcli.clone(), Some(rig), None);
+                app_ret.menu.enable_retail_frontend(false, None);
+                app_ret.menu.open = false;
+                app_ret.menu.active_run_mode = super::ActiveRunMode::RallyCampaign;
+                app_ret.pause_menu_open = true;
+                assert!(matches!(app_ret.rig.as_ref().unwrap().session.phase, rbr_gameplay::StagePhase::Countdown { .. }));
+                let ret_idx = app_ret
+                    .active_pause_actions()
+                    .iter()
+                    .position(|(a, _)| *a == super::PauseAction::RetireFromStage)
+                    .expect("RetireFromStage action");
+                assert!(!app_ret.activate_pause_menu_choice_headless(ret_idx));
+                assert!(
+                    app_ret.rig.is_some() && !app_ret.menu.open,
+                    "RetireFromStage during Countdown must not escape or tear down a non-Running stage"
+                );
+                assert!(
+                    app_ret.menu.last_finish_note.is_none(),
+                    "RetireFromStage during Countdown must not record a spurious DNF outcome"
+                );
+                // (a2) Once `Running`, `RetireFromStage` records DNF and tears down `app.rig` cleanly
+                //      so `Tab`/`Esc` cannot resume back into the retired stage!
+                app_ret.rig.as_mut().unwrap().session.phase = rbr_gameplay::StagePhase::Running;
+                app_ret.pause_menu_open = true;
+                assert!(!app_ret.activate_pause_menu_choice_headless(ret_idx));
+                assert!(
+                    app_ret.rig.is_none(),
+                    "RetireFromStage during Running must tear down self.rig so retired stage cannot be resumed"
+                );
+                assert!(app_ret.menu.open);
+                assert!(
+                    app_ret.menu.last_finish_note.is_some(),
+                    "RetireFromStage during Running must record retirement outcome"
+                );
+            }
+            // (b) `T4A-V-1`: Replay Pause (`GM[25]` Free Replay vs `GM[26]` Hotseat Replay) renders
+            //     `pause_menu: Some(...)` in `build_replay_hud_state_localized_with_pause` and never exposes QuitDesktop!
+            let ghosts_rbz = root.join("ghosts.rbz");
+            if ghosts_rbz.is_file()
+                && let Ok(bytes) = rbr_formats::vfs::read_rbz_entry(&ghosts_rbz, "Ghosts/rb_41.gho")
+                && let Ok(gho) = rbr_formats::replay::GhoGhostFile::parse(&bytes)
+            {
+                let rec = gho.to_replay_recording("Maps/track-41_M", "car-slot-5");
+                let mut rcli2 = super::CliArgs::desktop_defaults();
+                rcli2.game_root = root.clone();
+                rcli2.saves_dir = tmp_saves.clone();
+                if let Ok((_sc, rrig)) = super::build_replay_scene_from_recording(
+                    &rcli2,
+                    rec,
+                    "RBC 41",
+                    "dry",
+                ) {
+                    let mut app_rpl = make_headless_viewer_app(&root, tmp_saves.clone(), rcli2, None, Some(rrig));
+                    app_rpl.menu.enable_retail_frontend(false, None);
+                    app_rpl.menu.open = false;
+                    app_rpl.pause_menu_open = true;
+                    app_rpl.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+                    let gm25 = app_rpl.active_pause_actions();
+                    assert_eq!(gm25.len(), 5);
+                    assert!(
+                        !gm25.iter().any(|(a, _)| *a == super::PauseAction::QuitDesktop),
+                        "GM[25] Free Replay Pause must map EXIT to ExitToMainMenu, never QuitDesktop"
+                    );
+                    let ov_rpl = app_rpl.build_pause_overlay().expect("replay pause overlay");
+                    let pose = app_rpl.replay_rig.as_ref().unwrap().player.sample_at(0.0).unwrap();
+                    let hud = super::build_replay_hud_state_localized_with_pause(
+                        app_rpl.replay_rig.as_ref().unwrap(),
+                        &pose,
+                        Some(&app_rpl.menu),
+                        Some(ov_rpl),
+                    );
+                    assert!(
+                        hud.pause_menu.is_some(),
+                        "Replay Pause must thread pause_menu into Replay HudState"
+                    );
+                    // `GM[26]` Hotseat Replay Pause uses `CONTRALLY` label for ExitToMainMenu!
+                    app_rpl.menu.active_run_mode = super::ActiveRunMode::Hotseat;
+                    let gm26 = app_rpl.active_pause_actions();
+                    assert_eq!(gm26.len(), 5);
+                    assert!(gm26.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu));
+                    // Activating ExitToMainMenu tears down replay_rig cleanly!
+                    let exit_idx = gm26.iter().position(|(a, _)| *a == super::PauseAction::ExitToMainMenu).unwrap();
+                    assert!(!app_rpl.activate_pause_menu_choice_headless(exit_idx));
+                    assert!(app_rpl.replay_rig.is_none());
+                    assert!(app_rpl.menu.open);
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

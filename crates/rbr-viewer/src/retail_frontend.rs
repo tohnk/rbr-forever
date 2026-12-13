@@ -25,15 +25,16 @@ use rbr_formats::profile::DriverProfile;
 use rbr_formats::splash::track_id_from_stage_spec;
 use rbr_gameplay::format_stage_time;
 use rbr_render::{
-    MenuDetailLine, MenuPanelView, MenuTab, MenuTone, OSK_COLS, OSK_KEYS, OSK_ROWS,
+    MenuDetailLine, MenuPanelView, MenuTab, MenuTone, OSK_KEY_COUNT, OSK_KEY_SPECS,
     RETAIL_CURSOR_SLIDE_S, RETAIL_KEY_REPEAT_DEBOUNCE_S, RETAIL_PANEL_WIPE_S, RetailFrontendView,
     RetailMenuHit, RetailMenuItem, RetailMenuItemKind, RetailModalDialog, RetailOnScreenKeyboard,
-    RetailPageLayoutKind, RetailRightPanel, retail_menu_hit_test,
+    RetailPageLayoutKind, RetailRightPanel, osk_navigate, retail_menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
 use crate::menu::{
-    ActiveRunMode, ControlsSubPage, GarageSubPage, LauncherMenu, MenuCommand, RallySubPage,
+    ActiveRunMode, ControlsSubPage, GarageSubPage, LauncherMenu, MenuCommand,
+    RETAIL_TYRE_COMPOUND_LABELS, RallySubPage, rbc_stage_weather_spec,
 };
 
 /// Official 7 Richard Burns Challenge stages in `Misc/rbctimes.ini` (`FE[15]`).
@@ -167,6 +168,7 @@ pub struct RetailOskState {
     pub max_len: usize,
     pub selected_key: usize,
     pub hovered_key: Option<usize>,
+    pub lowercase: bool,
 }
 
 /// Complete `CFrontEndDaemon` state owned by [`LauncherMenu`].
@@ -187,6 +189,8 @@ pub struct RetailFrontendState {
     pub car_class_filter: usize,
     pub rbc_stage_idx: usize,
     pub garage_dirty: bool,
+    /// Optional explicit Service Park tyre compound override (`0..=6`, `FE[86..88]`).
+    pub selected_tyre_compound: Option<usize>,
     pub pending_sfx: Vec<UiSfxKind>,
 }
 
@@ -209,6 +213,7 @@ impl RetailFrontendState {
             car_class_filter: 0,
             rbc_stage_idx: 0,
             garage_dirty: false,
+            selected_tyre_compound: None,
             pending_sfx: Vec::new(),
         }
     }
@@ -1075,6 +1080,15 @@ pub fn build_retail_frontend_view(
             let car_name = menu
                 .current_car()
                 .map_or_else(|| "-".to_string(), |c| c.display_name.to_uppercase());
+            let weather_summary = if page == RetailPageId::RbcSetup {
+                let sid = RBC_OFFICIAL_STAGE_IDS[fe.rbc_stage_idx.min(RBC_OFFICIAL_STAGE_IDS.len() - 1)];
+                rbc_stage_weather_spec(sid).map_or_else(
+                    || format!("{} / {}", menu.current_condition().to_uppercase(), menu.current_wear_label()),
+                    |w| format!("{} ({:.0}C, FIXED RBC)", w.condition_label.to_uppercase(), w.temperature_c),
+                )
+            } else {
+                format!("{} / {}", menu.current_condition().to_uppercase(), menu.current_wear_label())
+            };
             let mut rows = vec![
                 MenuDetailLine {
                     left: menu.tr_ui("STAGE", "STAGE"),
@@ -1088,7 +1102,7 @@ pub fn build_retail_frontend_view(
                 },
                 MenuDetailLine {
                     left: menu.tr_ui("WEATHER", "WEATHER"),
-                    right: format!("{} / {}", menu.current_condition().to_uppercase(), menu.current_wear_label()),
+                    right: weather_summary,
                     tone: MenuTone::Normal,
                 },
             ];
@@ -1111,20 +1125,16 @@ pub fn build_retail_frontend_view(
                 feature_sprite: None,
             });
         }
-        RetailPageId::RallySeasonHub | RetailPageId::ServiceParkRepair | RetailPageId::ServiceParkTyres => {
+        RetailPageId::RallySeasonHub | RetailPageId::ServiceParkRepair => {
             layout_kind = RetailPageLayoutKind::ResultsPage;
             backdrop_preset = 17;
-            page_icon = Some(if page == RetailPageId::ServiceParkTyres {
-                menu_sprites::ICON_TYRES
-            } else if menu.in_service_park() {
+            page_icon = Some(if menu.in_service_park() {
                 menu_sprites::ICON_CAR_SETUP
             } else {
                 menu_sprites::ICON_TROPHY
             });
             let panel = menu.build_rally_panel();
-            let feat = if page == RetailPageId::ServiceParkTyres {
-                Some(menu_sprites::TYRE_COMPOUND_SPRITES[0])
-            } else if menu.selected_rally_idx < 6 {
+            let feat = if menu.selected_rally_idx < 6 {
                 Some(menu_sprites::RALLY_EMBLEMS[menu.selected_rally_idx])
             } else {
                 None
@@ -1136,15 +1146,184 @@ pub fn build_retail_frontend_view(
             active_sub_tab = panel.active_sub_tab;
             right_panel = Some(rp);
         }
+        RetailPageId::ServiceParkTyres => {
+            // Retail `FE[86..88]` Service Park Tyre Selection (`T4A-V-3`): 7 compounds (`0..=6`)
+            // with compound preview sprite `0x53b..=0x541` and next-stage weather forecast.
+            layout_kind = RetailPageLayoutKind::StandardList;
+            backdrop_preset = 2;
+            page_icon = Some(menu_sprites::ICON_TYRES);
+            heading = menu.tr_ui("SELECTTYRES", "SELECT TYRES");
+            let fitted = fe
+                .selected_tyre_compound
+                .unwrap_or(menu.setup_doc.tyre_compound_idx as usize)
+                .min(6);
+            for (ci, (name, _desc)) in RETAIL_TYRE_COMPOUND_LABELS.iter().enumerate() {
+                let mut it = RetailMenuItem::button(*name);
+                it.icon_sprite = Some(menu_sprites::ICON_TYRES);
+                if ci == fitted {
+                    it.badge = Some(("FITTED".to_string(), MenuTone::Good));
+                }
+                items.push(it);
+            }
+            selected_idx = fe.selected_for(page).min(items.len().saturating_sub(1));
+            let (sel_name, sel_desc) = RETAIL_TYRE_COMPOUND_LABELS[selected_idx];
+            let forecast_cond = menu
+                .active_campaign_stage_weather()
+                .map_or_else(
+                    || menu.current_condition().to_uppercase(),
+                    |(row_opt, start_p, _target_p, temp_c)| {
+                        let cond = row_opt.map_or("DRY", |r| match r.surface_cond {
+                            2 => "WET",
+                            1 => "DAMP",
+                            _ => "DRY",
+                        });
+                        format!("{cond} ({start_p:.0}% RAIN, {temp_c:.0}C)")
+                    },
+                );
+            let st_surf = menu
+                .current_stage()
+                .map_or_else(|| "GRAVEL".to_string(), |s| menu.tr_surface(menu.catalog.stage_surface_hint(s)));
+            right_panel = Some(RetailRightPanel::InfoCard {
+                title: sel_name.to_string(),
+                icon_sprite: Some(menu_sprites::ICON_TYRES),
+                rows: vec![
+                    MenuDetailLine {
+                        left: "COMPOUND".to_string(),
+                        right: sel_desc.to_string(),
+                        tone: MenuTone::Accent,
+                    },
+                    MenuDetailLine {
+                        left: "CURRENTLY FITTED".to_string(),
+                        right: RETAIL_TYRE_COMPOUND_LABELS[fitted].0.to_string(),
+                        tone: MenuTone::Good,
+                    },
+                    MenuDetailLine {
+                        left: "STAGE SURFACE".to_string(),
+                        right: st_surf,
+                        tone: MenuTone::Normal,
+                    },
+                    MenuDetailLine {
+                        left: "WEATHER FORECAST".to_string(),
+                        right: forecast_cond,
+                        tone: MenuTone::Warning,
+                    },
+                ],
+                description: Some("PRESS ENTER TO FIT SELECTED TYRE COMPOUND AND RETURN TO SERVICE PARK.".to_string()),
+                gauge: None,
+                feature_sprite: Some(menu_sprites::TYRE_COMPOUND_SPRITES[selected_idx]),
+            });
+        }
         RetailPageId::MultiplayerHub => {
-            layout_kind = RetailPageLayoutKind::ResultsPage;
+            // Retail `FE[57]` Multiplayer / Hotseat Hub (`T4A-V-3`): when a Hotseat session is
+            // active, show turn order & standings; otherwise show dedicated Hotseat Setup (never Season!).
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_PLAYER);
-            let panel = menu.build_rally_panel();
-            let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::ICON_PLAYER));
-            items = it;
-            selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
+            heading = menu.tr_ui("MULTIPLAYER", "MULTIPLAYER (HOTSEAT)");
+            if menu.active_hotseat.is_some() {
+                layout_kind = RetailPageLayoutKind::ResultsPage;
+                let panel = menu.build_rally_panel();
+                let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::ICON_PLAYER));
+                items = it;
+                selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
+                right_panel = Some(rp);
+            } else {
+                layout_kind = RetailPageLayoutKind::StandardList;
+                let count = menu.hotseat_draft.player_count.clamp(2, 4);
+                let mut start_it = RetailMenuItem::button("START HOTSEAT SESSION");
+                start_it.icon_sprite = Some(menu_sprites::ICON_RESULTS);
+                items.push(start_it);
+
+                let mut players_it = RetailMenuItem::button("PLAYERS");
+                players_it.kind = RetailMenuItemKind::ListCycle;
+                players_it.value_text = format!("{count} PLAYERS");
+                players_it.icon_sprite = Some(menu_sprites::ICON_PLAYER);
+                items.push(players_it);
+
+                let n_cars = menu.catalog.cars.len().max(1);
+                for slot in 0..count {
+                    let pname = menu
+                        .hotseat_draft
+                        .player_names
+                        .get(slot)
+                        .cloned()
+                        .unwrap_or_else(|| format!("PLAYER {}", slot + 1));
+                    let ci = menu.hotseat_draft.car_indices[slot] % n_cars;
+                    let cname = menu
+                        .catalog
+                        .cars
+                        .get(ci)
+                        .map_or("CAR", |c| c.display_name.as_str());
+                    let mut p_it = RetailMenuItem::button(format!("P{}: {}", slot + 1, pname.to_uppercase()));
+                    p_it.kind = RetailMenuItemKind::ListCycle;
+                    p_it.value_text = cname.to_uppercase();
+                    p_it.icon_sprite = Some(menu_sprites::ICON_PROFILE);
+                    items.push(p_it);
+                }
+
+                let mut st_it = RetailMenuItem::button(menu.tr_ui("STAGE", "STAGE"));
+                st_it.kind = RetailMenuItemKind::ListCycle;
+                st_it.value_text = menu
+                    .current_stage()
+                    .map_or_else(|| "-".to_string(), |s| s.display_name.to_uppercase());
+                st_it.icon_sprite = Some(menu_sprites::ICON_MAP3D);
+                items.push(st_it);
+
+                let mut wx_it = RetailMenuItem::button(menu.tr_ui("WEATHER", "WEATHER"));
+                wx_it.kind = RetailMenuItemKind::ListCycle;
+                wx_it.value_text = menu.current_condition().to_uppercase();
+                wx_it.icon_sprite = Some(menu_sprites::ICON_WEATHER);
+                items.push(wx_it);
+
+                selected_idx = fe.selected_for(page).min(items.len().saturating_sub(1));
+                let mut rows = vec![
+                    MenuDetailLine {
+                        left: "MODE".to_string(),
+                        right: format!("{count}-PLAYER HOTSEAT"),
+                        tone: MenuTone::Heading,
+                    },
+                    MenuDetailLine {
+                        left: "STAGE".to_string(),
+                        right: menu
+                            .current_stage()
+                            .map_or_else(|| "-".to_string(), |s| s.display_name.to_uppercase()),
+                        tone: MenuTone::Accent,
+                    },
+                    MenuDetailLine {
+                        left: "WEATHER".to_string(),
+                        right: menu.current_condition().to_uppercase(),
+                        tone: MenuTone::Normal,
+                    },
+                ];
+                for slot in 0..count {
+                    let pname = menu
+                        .hotseat_draft
+                        .player_names
+                        .get(slot)
+                        .map_or("PLAYER", String::as_str);
+                    let ci = menu.hotseat_draft.car_indices[slot] % n_cars;
+                    let cname = menu
+                        .catalog
+                        .cars
+                        .get(ci)
+                        .map_or("CAR", |c| c.display_name.as_str());
+                    rows.push(MenuDetailLine {
+                        left: format!("P{}: {}", slot + 1, pname.to_uppercase()),
+                        right: cname.to_uppercase(),
+                        tone: MenuTone::Good,
+                    });
+                }
+                right_panel = Some(RetailRightPanel::InfoCard {
+                    title: "HOTSEAT SETUP (FE[57])".to_string(),
+                    icon_sprite: Some(menu_sprites::ICON_PLAYER),
+                    rows,
+                    description: Some(
+                        "ENTER ON P1..P4: EDIT NAME (OSK)  |  LEFT/RIGHT: CYCLE CAR / STAGE / PLAYERS"
+                            .to_string(),
+                    ),
+                    gauge: None,
+                    feature_sprite: Some(menu_sprites::ICON_PLAYER),
+                });
+            }
         }
         RetailPageId::RbcWelcome => {
             layout_kind = RetailPageLayoutKind::StandardList;
@@ -1597,8 +1776,12 @@ pub fn build_retail_frontend_view(
             heading = menu.tr_ui("CAR_TUNE", "TUNE CAR");
             let mut diff_it = RetailMenuItem::button(menu.tr_ui("DIFFERENTIAL", "DIFFERENTIAL"));
             diff_it.icon_sprite = Some(menu_sprites::ICON_DIFF);
-            let mut susp_it = RetailMenuItem::button(menu.tr_ui("SUSPENSION", "SUSPENSION & DAMPERS"));
+            let mut diff_maps_it = RetailMenuItem::button("DIFFERENTIAL MAPS");
+            diff_maps_it.icon_sprite = Some(menu_sprites::ICON_DIFF);
+            let mut susp_it = RetailMenuItem::button(menu.tr_ui("SUSPENSION", "SPRINGS & BARS"));
             susp_it.icon_sprite = Some(menu_sprites::ICON_SUSPENSION);
+            let mut damp_it = RetailMenuItem::button(menu.tr_ui("CS_DAMPERS", "DAMPERS"));
+            damp_it.icon_sprite = Some(menu_sprites::ICON_SUSPENSION);
             let mut geom_it = RetailMenuItem::button(menu.tr_ui("CS_GEOMETRY_F", "GEOMETRY"));
             geom_it.icon_sprite = Some(menu_sprites::ICON_SUSPENSION);
             let mut brk_it = RetailMenuItem::button(menu.tr_ui("BRAKES", "BRAKES, TYRES & GEARS"));
@@ -1607,15 +1790,28 @@ pub fn build_retail_frontend_view(
             sym_it.kind = RetailMenuItemKind::Toggle { on: menu.setup_symmetry };
             let mut save_it = RetailMenuItem::button(menu.tr_ui("SAVE_SETTINGS", "SAVE SETUP"));
             save_it.icon_sprite = Some(menu_sprites::ICON_SAVE);
+            let mut load_it = RetailMenuItem::button(menu.tr_ui("LOAD_SETTINGS", "LOAD SETUP"));
+            load_it.icon_sprite = Some(menu_sprites::ICON_SAVE);
             let def_it = RetailMenuItem::button(menu.tr_ui("DEF_SETT", "DEFAULT SETUP"));
-            items = vec![diff_it, susp_it, geom_it, brk_it, sym_it, save_it, def_it];
+            items = vec![
+                diff_it,
+                diff_maps_it,
+                susp_it,
+                damp_it,
+                geom_it,
+                brk_it,
+                sym_it,
+                save_it,
+                load_it,
+                def_it,
+            ];
 
             let panel = menu.build_garage_panel();
             right_panel = Some(RetailRightPanel::InfoCard {
                 title: panel.right_title,
                 icon_sprite: Some(menu_sprites::ICON_CAR_SETUP),
                 rows: panel.right_lines,
-                description: Some("SELECT A SUBSYSTEM TO TUNE OR SAVE TO SLOTS 1..127.".to_string()),
+                description: Some("SELECT A SUBSYSTEM TO TUNE OR LOAD/SAVE SLOTS 1..127.".to_string()),
                 gauge: None,
                 feature_sprite: Some(menu_sprites::ICON_CAR_SETUP),
             });
@@ -1695,6 +1891,7 @@ pub fn build_retail_frontend_view(
         max_len: o.max_len,
         selected_key: o.selected_key,
         hovered_key: o.hovered_key,
+        lowercase: o.lowercase,
     });
 
     RetailFrontendView {
@@ -1790,6 +1987,79 @@ fn create_and_select_profile(menu: &mut LauncherMenu, raw_name: &str) {
     select_profile_by_index(menu, idx);
 }
 
+/// Synchronizes `menu.retail_fe.page_selected`, `cursor_slot_anim`, and `page_scroll` with
+/// the authoritative domain cursor for `page` (`T4A-V-5`, `T4A-V-6`).
+pub fn sync_page_cursor(menu: &mut LauncherMenu, page: RetailPageId) {
+    let sel = current_selected_index_for_page(menu, page);
+    menu.retail_fe.set_selected(page, sel);
+    menu.retail_fe.cursor_slot_anim = sel as f32;
+    persist_scroll_for_page(menu, page);
+}
+
+/// Persists the computed `scroll_offset` into `menu.retail_fe.page_scroll` so scrollable lists
+/// stay anchored cleanly on `ArrowUp`/`ArrowDown` instead of jumping (`T4A-V-5`).
+pub fn persist_scroll_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
+    let view = build_retail_frontend_view(menu, None);
+    let next_scroll = compute_scroll(
+        view.selected_idx,
+        view.items.len(),
+        view.max_visible_rows,
+        menu.retail_fe.page_scroll.get(&page).copied().unwrap_or(0),
+    );
+    menu.retail_fe.page_scroll.insert(page, next_scroll);
+}
+
+fn trophy_flat_index(menu: &LauncherMenu) -> usize {
+    let wall = menu.trophy_cabinet.current_wall();
+    let mut flat = 0usize;
+    for (si, shelf) in wall.shelves.iter().enumerate() {
+        for ci in 0..shelf.slots.len() {
+            if si == menu.trophy_cabinet.shelf_idx && ci == menu.trophy_cabinet.col_idx {
+                return flat;
+            }
+            flat += 1;
+        }
+    }
+    0
+}
+
+fn set_trophy_flat_index(menu: &mut LauncherMenu, target_flat: usize) {
+    let wall = menu.trophy_cabinet.current_wall();
+    let mut flat = 0usize;
+    let mut resolved = None;
+    for (si, shelf) in wall.shelves.iter().enumerate() {
+        for ci in 0..shelf.slots.len() {
+            if flat == target_flat {
+                resolved = Some((si, ci));
+                break;
+            }
+            flat += 1;
+        }
+        if resolved.is_some() {
+            break;
+        }
+    }
+    if let Some((si, ci)) = resolved {
+        menu.trophy_cabinet.shelf_idx = si;
+        menu.trophy_cabinet.col_idx = ci;
+    }
+}
+
+fn is_blocked_legacy_tab_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::Digit4
+            | KeyCode::Digit5
+            | KeyCode::Digit6
+            | KeyCode::BracketLeft
+            | KeyCode::BracketRight
+            | KeyCode::Tab
+    )
+}
+
 /// Handles printable character input while `COnScreenKeyboard` is active (`RBR!0x004508d0`,
 /// rejecting `'$'` `0x24`). Returns `true` if consumed.
 pub fn handle_retail_text_char(menu: &mut LauncherMenu, ch: char) -> bool {
@@ -1803,10 +2073,14 @@ pub fn handle_retail_text_char(menu: &mut LauncherMenu, ch: char) -> bool {
         return false;
     }
     if ch.is_ascii() && osk.input_text.chars().count() < osk.max_len {
-        let up = ch.to_ascii_uppercase();
-        osk.input_text.push(up);
-        let key_s = up.to_string();
-        if let Some(pos) = OSK_KEYS.iter().position(|&k| k == key_s) {
+        let out_ch = if osk.lowercase {
+            ch.to_ascii_lowercase()
+        } else {
+            ch.to_ascii_uppercase()
+        };
+        osk.input_text.push(out_ch);
+        let lookup_code = ch.to_ascii_uppercase() as u8;
+        if let Some(pos) = OSK_KEY_SPECS.iter().position(|k| k.code == lookup_code) {
             osk.selected_key = pos;
         }
         menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
@@ -1827,6 +2101,13 @@ pub fn handle_retail_key(
     if menu.is_capturing_input() {
         return menu.handle_key_legacy_direct(code, can_resume);
     }
+
+    // Normalize `NumpadEnter` to `Enter` across all retail modals, OSK, and menus (`T4A-V-10`).
+    let code = if code == KeyCode::NumpadEnter {
+        KeyCode::Enter
+    } else {
+        code
+    };
 
     // Retail `CPCKeyboard` 70 ms auto-repeat debounce (`0x004502aa`, `0x0072c07c`).
     if is_repeat
@@ -1857,12 +2138,12 @@ pub fn handle_retail_key(
     }
 
     menu.status_message = None;
-    let page = menu.retail_fe.current_page();
+    let prev_page = menu.retail_fe.current_page();
 
     // Sync `menu.active_tab` / subpages for delegated pages so existing domain handlers stay exact.
-    sync_legacy_tab_for_page(menu, page);
+    sync_legacy_tab_for_page(menu, prev_page);
 
-    match page {
+    let cmd = match prev_page {
         RetailPageId::SelectProfile => handle_select_profile_key(menu, code),
         RetailPageId::MainMenu => handle_main_menu_key(menu, code, can_resume),
         RetailPageId::RallySchoolHub => handle_school_hub_key(menu, code),
@@ -1880,6 +2161,10 @@ pub fn handle_retail_key(
         RetailPageId::RbcStageSelect => handle_rbc_stage_key(menu, code),
         RetailPageId::RbcCarSelect => handle_car_select_key(menu, code, true),
         RetailPageId::RbcSetup => handle_stage_setup_key(menu, code, true),
+        RetailPageId::ServiceParkTyres => handle_service_park_tyres_key(menu, code),
+        RetailPageId::MultiplayerHub if menu.active_hotseat.is_none() => {
+            handle_multiplayer_setup_key(menu, code)
+        }
         RetailPageId::DriverProfileHub => handle_driver_profile_hub_key(menu, code),
         RetailPageId::ProfileBrowser => handle_profile_browser_key(menu, code),
         RetailPageId::OptionsMain => handle_options_main_key(menu, code),
@@ -1895,7 +2180,6 @@ pub fn handle_retail_key(
         // Delegated rich domain editors rendered in retail 640×480 style!
         RetailPageId::RallySeasonHub
         | RetailPageId::ServiceParkRepair
-        | RetailPageId::ServiceParkTyres
         | RetailPageId::MultiplayerHub
         | RetailPageId::LoadReplay
         | RetailPageId::TrophyRoom
@@ -1903,8 +2187,19 @@ pub fn handle_retail_key(
         | RetailPageId::OptionsSimRig
         | RetailPageId::OptionsCameraFfb
         | RetailPageId::PluginHost { .. }
-        | RetailPageId::GarageEditor => handle_delegated_domain_key(menu, page, code, can_resume),
+        | RetailPageId::GarageEditor => {
+            handle_delegated_domain_key(menu, prev_page, code, can_resume)
+        }
+    };
+
+    // Keep cursor & scroll persisted across page pushes/pops and within-page moves (`T4A-V-5`, `T4A-V-6`).
+    let cur_page = menu.retail_fe.current_page();
+    if cur_page != prev_page {
+        sync_page_cursor(menu, cur_page);
+    } else {
+        persist_scroll_for_page(menu, cur_page);
     }
+    cmd
 }
 
 fn sync_legacy_tab_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
@@ -1999,58 +2294,64 @@ fn handle_osk_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowLeft => {
-            let row = osk.selected_key / OSK_COLS;
-            let col = (osk.selected_key % OSK_COLS + OSK_COLS - 1) % OSK_COLS;
-            osk.selected_key = row * OSK_COLS + col;
+            osk.selected_key = osk_navigate(osk.selected_key, -1, 0);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowRight => {
-            let row = osk.selected_key / OSK_COLS;
-            let col = (osk.selected_key % OSK_COLS + 1) % OSK_COLS;
-            osk.selected_key = row * OSK_COLS + col;
+            osk.selected_key = osk_navigate(osk.selected_key, 1, 0);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
         KeyCode::ArrowUp => {
-            let row = (osk.selected_key / OSK_COLS + OSK_ROWS - 1) % OSK_ROWS;
-            let col = osk.selected_key % OSK_COLS;
-            osk.selected_key = row * OSK_COLS + col;
+            osk.selected_key = osk_navigate(osk.selected_key, 0, -1);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowDown => {
-            let row = (osk.selected_key / OSK_COLS + 1) % OSK_ROWS;
-            let col = osk.selected_key % OSK_COLS;
-            osk.selected_key = row * OSK_COLS + col;
+            osk.selected_key = osk_navigate(osk.selected_key, 0, 1);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
-        KeyCode::Enter => {
-            let k = OSK_KEYS[osk.selected_key.min(OSK_KEYS.len() - 1)];
-            match k {
-                "OK" => {
-                    commit_text = Some((osk.target, osk.input_text.clone()));
-                    keep = false;
-                    menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+        KeyCode::Enter | KeyCode::NumpadEnter => {
+            let spec = OSK_KEY_SPECS[osk.selected_key.min(OSK_KEY_COUNT - 1)];
+            match spec.code {
+                0x0a => {
+                    // Retail `ENTER` (`key 21`, `0x57d016`): commits when text is non-empty!
+                    if !osk.input_text.trim().is_empty() {
+                        commit_text = Some((osk.target, osk.input_text.clone()));
+                        keep = false;
+                        menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+                    } else {
+                        menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+                    }
                 }
-                "ESC" => {
+                0x00 => {
+                    // Retail `CANCEL` (`key 42`)
                     keep = false;
                     menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
                 }
-                "DEL" => {
+                0x08 => {
+                    // Retail `BACKSPACE` (`key 10`)
                     osk.input_text.pop();
                     menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
                 }
-                "CLR" => {
-                    osk.input_text.clear();
-                    menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+                0x0d => {
+                    // Retail `SHIFT` (`key 44`): toggles uppercase / lowercase!
+                    osk.lowercase = !osk.lowercase;
+                    menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
                 }
-                "SPC" | " " => {
+                0x20 => {
+                    // Retail `SPACE` (`key 43`)
                     if osk.input_text.chars().count() < osk.max_len {
                         osk.input_text.push(' ');
                     }
                     menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
                 }
-                ch_str => {
+                ch_byte => {
                     if osk.input_text.chars().count() < osk.max_len {
-                        osk.input_text.push_str(ch_str);
+                        let c = ch_byte as char;
+                        osk.input_text.push(if osk.lowercase {
+                            c.to_ascii_lowercase()
+                        } else {
+                            c
+                        });
                     }
                     menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
                 }
@@ -2101,7 +2402,7 @@ fn handle_modal_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
-        KeyCode::Enter | KeyCode::Space => {
+        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             execute_modal_button(menu, modal.action, modal.selected_btn)
         }
@@ -2191,6 +2492,7 @@ fn handle_select_profile_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComm
                     max_len: 16,
                     selected_key: 0,
                     hovered_key: None,
+                    lowercase: false,
                 });
             }
         }
@@ -2369,6 +2671,9 @@ fn handle_school_lessons_key(
             MenuCommand::None
         }
         _ => {
+            if is_blocked_legacy_tab_key(code) {
+                return MenuCommand::None;
+            }
             menu.selected_lesson = (base + cur).min(menu.school.lessons.len().saturating_sub(1));
             menu.handle_key_legacy_direct(code, false)
         }
@@ -2865,6 +3170,7 @@ fn handle_profile_browser_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCom
                     max_len: 16,
                     selected_key: 0,
                     hovered_key: None,
+                    lowercase: false,
                 });
             }
         }
@@ -2930,6 +3236,147 @@ fn handle_options_main_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
     }
 }
 
+fn handle_service_park_tyres_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
+    let page = RetailPageId::ServiceParkTyres;
+    let len = RETAIL_TYRE_COMPOUND_LABELS.len();
+    let cur = menu.retail_fe.selected_for(page).min(len - 1);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, len, -1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, len, 1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            menu.setup_doc.tyre_compound_idx = cur as u8;
+            menu.retail_fe.selected_tyre_compound = Some(cur);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            menu.status_message = Some(format!(
+                "FITTED TYRES: {}",
+                RETAIL_TYRE_COMPOUND_LABELS[cur].0
+            ));
+            menu.retail_fe.pop_page();
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        }
+        _ => {}
+    }
+    MenuCommand::None
+}
+
+fn handle_multiplayer_setup_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
+    let page = RetailPageId::MultiplayerHub;
+    let count = menu.hotseat_draft.player_count.clamp(2, 4);
+    // Rows: 0=Start, 1=Players, 2..2+count=P1..PN, 2+count=Stage, 3+count=Weather
+    let stage_row = 2 + count;
+    let weather_row = 3 + count;
+    let total_len = 4 + count;
+    let cur = menu.retail_fe.selected_for(page).min(total_len - 1);
+    let cycle_player_car = |menu: &mut LauncherMenu, slot: usize, dir: isize| {
+        let n_cars = menu.catalog.cars.len();
+        if n_cars == 0 {
+            return;
+        }
+        let step = if dir >= 0 { 1 } else { n_cars - 1 };
+        let cur_ci = menu.hotseat_draft.car_indices[slot] % n_cars;
+        for off in 1..=n_cars {
+            let cand = (cur_ci + off * step) % n_cars;
+            if menu.hotseat_draft.can_assign_car(slot, cand)
+                && menu.hotseat_draft.assign_car(slot, cand)
+            {
+                menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+                break;
+            }
+        }
+    };
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, -1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, 1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+        }
+        KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD => {
+            let dir = if matches!(code, KeyCode::ArrowRight | KeyCode::KeyD) {
+                1isize
+            } else {
+                -1isize
+            };
+            if cur == 1 {
+                let next_cnt = if dir > 0 {
+                    if count >= 4 { 2 } else { count + 1 }
+                } else if count <= 2 {
+                    4
+                } else {
+                    count - 1
+                };
+                menu.hotseat_draft.set_player_count(next_cnt);
+                menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            } else if cur >= 2 && cur < stage_row {
+                cycle_player_car(menu, cur - 2, dir);
+            } else if cur == stage_row && !menu.catalog.stages.is_empty() {
+                menu.selected_stage = wrap_step(menu.selected_stage, menu.catalog.stages.len(), dir);
+                menu.reload_setup_for_selected_car();
+                menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            } else if cur == weather_row {
+                menu.condition_idx = wrap_step(menu.condition_idx, 3, dir);
+                menu.reload_setup_for_selected_car();
+                menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            }
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            if cur == 0 {
+                if menu.launch_retail_hotseat_session() {
+                    menu.retail_fe.set_selected(page, 0);
+                    menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+                }
+            } else if cur == 1 {
+                let next_cnt = if count >= 4 { 2 } else { count + 1 };
+                menu.hotseat_draft.set_player_count(next_cnt);
+                menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            } else if cur >= 2 && cur < stage_row {
+                let slot = cur - 2;
+                let current_name = menu
+                    .hotseat_draft
+                    .player_names
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| format!("PLAYER {}", slot + 1));
+                menu.retail_fe.osk = Some(RetailOskState {
+                    target: RetailOskTarget::HotseatPlayerName(slot),
+                    title: format!("HOTSEAT PLAYER {} NAME", slot + 1),
+                    input_text: current_name,
+                    max_len: 16,
+                    selected_key: 0,
+                    hovered_key: None,
+                    lowercase: false,
+                });
+                menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            } else if cur == stage_row && !menu.catalog.stages.is_empty() {
+                menu.selected_stage = wrap_step(menu.selected_stage, menu.catalog.stages.len(), 1);
+                menu.reload_setup_for_selected_car();
+                menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            } else if cur == weather_row {
+                menu.condition_idx = wrap_step(menu.condition_idx, 3, 1);
+                menu.reload_setup_for_selected_car();
+                menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            }
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        }
+        _ => {}
+    }
+    MenuCommand::None
+}
+
 fn handle_options_screen_key(
     menu: &mut LauncherMenu,
     code: KeyCode,
@@ -2959,6 +3406,24 @@ fn handle_options_screen_key(
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
+        KeyCode::PageUp => {
+            let next = cur.saturating_sub(5);
+            menu.retail_fe.set_selected(page, next);
+            if next > 0 {
+                menu.selected_audio_hud_row = 13 + (next - 1);
+            }
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::PageDown => {
+            let next = (cur + 5).min(total_len.saturating_sub(1));
+            menu.retail_fe.set_selected(page, next);
+            if next > 0 {
+                menu.selected_audio_hud_row = 13 + (next - 1);
+            }
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
         KeyCode::Enter | KeyCode::Space if cur == 0 => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             menu.retail_fe.push_page(RetailPageId::OptionsLanguage);
@@ -2970,7 +3435,7 @@ fn handle_options_screen_key(
             MenuCommand::None
         }
         _ => {
-            if cur > 0 {
+            if cur > 0 && !is_blocked_legacy_tab_key(code) {
                 menu.active_tab = MenuTab::Controls;
                 menu.controls_sub_page = ControlsSubPage::AudioAndHud;
                 menu.selected_audio_hud_row = 13 + (cur - 1);
@@ -3005,12 +3470,29 @@ fn handle_options_audio_key(
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
+        KeyCode::PageUp => {
+            let next = cur.saturating_sub(4);
+            menu.retail_fe.set_selected(page, next);
+            menu.selected_audio_hud_row = next;
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::PageDown => {
+            let next = (cur + 4).min(total_len - 1);
+            menu.retail_fe.set_selected(page, next);
+            menu.selected_audio_hud_row = next;
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
         KeyCode::Escape | KeyCode::Backspace => {
             menu.retail_fe.pop_page();
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
         _ => {
+            if is_blocked_legacy_tab_key(code) {
+                return MenuCommand::None;
+            }
             menu.active_tab = MenuTab::Controls;
             menu.controls_sub_page = ControlsSubPage::AudioAndHud;
             menu.selected_audio_hud_row = cur;
@@ -3040,12 +3522,27 @@ fn handle_options_pacenotes_key(
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
+        KeyCode::PageUp => {
+            let next = cur.saturating_sub(4);
+            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::PageDown => {
+            let next = (cur + 4).min(total_len - 1);
+            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
         KeyCode::Escape | KeyCode::Backspace => {
             menu.retail_fe.pop_page();
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
         _ => {
+            if is_blocked_legacy_tab_key(code) {
+                return MenuCommand::None;
+            }
             menu.active_tab = MenuTab::Controls;
             if cur < 2 {
                 menu.controls_sub_page = ControlsSubPage::GeneralAndKeys;
@@ -3080,12 +3577,25 @@ fn handle_options_gears_key(
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
+        KeyCode::PageUp => {
+            menu.retail_fe.set_selected(page, 0);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::PageDown => {
+            menu.retail_fe.set_selected(page, total_len - 1);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
         KeyCode::Escape | KeyCode::Backspace => {
             menu.retail_fe.pop_page();
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
         _ => {
+            if is_blocked_legacy_tab_key(code) {
+                return MenuCommand::None;
+            }
             menu.active_tab = MenuTab::Controls;
             menu.controls_sub_page = ControlsSubPage::CameraFfbFilters;
             menu.selected_camera_ffb_row = 17 + cur;
@@ -3185,17 +3695,18 @@ fn handle_plugins_list_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
 
 fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::GarageHub;
-    let cur = menu.retail_fe.selected_for(page).min(6);
+    let len = 10usize;
+    let cur = menu.retail_fe.selected_for(page).min(len - 1);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 7, -1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, len, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 7, 1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, len, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
-        KeyCode::ArrowLeft | KeyCode::ArrowRight if cur == 4 => {
+        KeyCode::ArrowLeft | KeyCode::ArrowRight if cur == 6 => {
             menu.setup_symmetry = !menu.setup_symmetry;
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
@@ -3208,26 +3719,40 @@ fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 1 => {
-                    menu.garage_sub_page = GarageSubPage::Springs;
+                    menu.garage_sub_page = GarageSubPage::DiffMaps;
                     menu.selected_setup_row = 0;
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 2 => {
-                    menu.garage_sub_page = GarageSubPage::Geometry;
+                    menu.garage_sub_page = GarageSubPage::Springs;
                     menu.selected_setup_row = 0;
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 3 => {
-                    menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
+                    menu.garage_sub_page = GarageSubPage::Dampers;
                     menu.selected_setup_row = 0;
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 4 => {
-                    menu.setup_symmetry = !menu.setup_symmetry;
+                    menu.garage_sub_page = GarageSubPage::Geometry;
+                    menu.selected_setup_row = 0;
+                    menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 5 => {
-                    let _ = menu.save_current_garage_setup();
-                    menu.retail_fe.garage_dirty = false;
+                    menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
+                    menu.selected_setup_row = 0;
+                    menu.retail_fe.push_page(RetailPageId::GarageEditor);
+                }
+                6 => {
+                    menu.setup_symmetry = !menu.setup_symmetry;
+                }
+                7 => {
+                    if menu.save_current_garage_setup() {
+                        menu.retail_fe.garage_dirty = false;
+                    }
+                }
+                8 => {
+                    return menu.load_current_garage_setup();
                 }
                 _ => {
                     menu.reload_setup_for_selected_car();
@@ -3268,6 +3793,7 @@ fn handle_credits_page_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
+        _ if is_blocked_legacy_tab_key(code) => MenuCommand::None,
         _ => menu.handle_key_legacy_direct(code, false),
     }
 }
@@ -3281,6 +3807,10 @@ fn handle_delegated_domain_key(
     if matches!(code, KeyCode::Escape | KeyCode::Backspace) {
         menu.retail_fe.pop_page();
         menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        return MenuCommand::None;
+    }
+    // Block legacy 6-tab hotkeys (`Digit1..6`, `BracketLeft/Right`, `Tab`) from leaking on retail pages (`T4A-V-10`).
+    if is_blocked_legacy_tab_key(code) {
         return MenuCommand::None;
     }
     if page == RetailPageId::RallySeasonHub
@@ -3300,56 +3830,15 @@ fn handle_delegated_domain_key(
         return MenuCommand::None;
     }
     if page == RetailPageId::ServiceParkRepair && code == KeyCode::KeyT {
+        menu.retail_fe
+            .set_selected(RetailPageId::ServiceParkTyres, (menu.setup_doc.tyre_compound_idx as usize).min(6));
         menu.retail_fe.push_page(RetailPageId::ServiceParkTyres);
         menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
         return MenuCommand::None;
     }
-    if page == RetailPageId::MultiplayerHub
-        && code == KeyCode::KeyN
-        && menu.active_hotseat.is_none()
-    {
-        let current_p1 = menu
-            .hotseat_draft
-            .player_names
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "PLAYER 1".to_string());
-        menu.retail_fe.osk = Some(RetailOskState {
-            target: RetailOskTarget::HotseatPlayerName(0),
-            title: "HOTSEAT PLAYER 1 NAME".to_string(),
-            input_text: current_p1,
-            max_len: 16,
-            selected_key: 0,
-            hovered_key: None,
-        });
-        menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
-        return MenuCommand::None;
-    }
-    if page == RetailPageId::GarageEditor
-        && matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
-    {
-        menu.retail_fe.garage_dirty = true;
-    }
     let cmd = menu.handle_key_legacy_direct(code, can_resume);
-    // Keep retail cursor synced with the delegated page's selected row.
-    let sel = match page {
-        RetailPageId::GarageEditor => menu.selected_setup_row,
-        RetailPageId::LoadReplay => menu.selected_replay_row,
-        RetailPageId::OptionsAudio => menu.retail_fe.selected_for(page),
-        RetailPageId::OptionsKeyBindings | RetailPageId::PluginHost { plugin_idx: 2 } => {
-            menu.selected_control_row
-        }
-        RetailPageId::OptionsPacenotes | RetailPageId::OptionsGears => {
-            menu.retail_fe.selected_for(page)
-        }
-        RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 } => {
-            menu.selected_simrig_row
-        }
-        RetailPageId::OptionsCameraFfb => menu.selected_camera_ffb_row,
-        RetailPageId::PluginHost { plugin_idx: 1 } => menu.selected_telemetry_row,
-        RetailPageId::PluginHost { plugin_idx: 3 } => menu.selected_display_plugins_row,
-        _ => menu.selected_service_item,
-    };
+    // Keep retail cursor synced with the authoritative delegated domain cursor (`T4A-V-6`).
+    let sel = current_selected_index_for_page(menu, page);
     menu.retail_fe.set_selected(page, sel);
     cmd
 }
@@ -3427,14 +3916,26 @@ pub fn handle_retail_mouse_click(
             handle_retail_key(menu, KeyCode::Escape, can_resume, false),
             true,
         ),
-        RetailMenuHit::ScrollUp => (
-            handle_retail_key(menu, KeyCode::PageUp, can_resume, false),
-            true,
-        ),
-        RetailMenuHit::ScrollDown => (
-            handle_retail_key(menu, KeyCode::PageDown, can_resume, false),
-            true,
-        ),
+        RetailMenuHit::ScrollUp => {
+            // Directly step selection/scroll up without firing `PageUp` (which mutates Garage setup
+            // values by -5 or switches TrophyRoom walls; `T4A-V-7`).
+            let page = menu.retail_fe.current_page();
+            let cur = current_selected_index_for_page(menu, page);
+            let next = cur.saturating_sub(3);
+            select_item_for_click(menu, page, next);
+            persist_scroll_for_page(menu, page);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            (MenuCommand::None, true)
+        }
+        RetailMenuHit::ScrollDown => {
+            let page = menu.retail_fe.current_page();
+            let cur = current_selected_index_for_page(menu, page);
+            let next = (cur + 3).min(view.items.len().saturating_sub(1));
+            select_item_for_click(menu, page, next);
+            persist_scroll_for_page(menu, page);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            (MenuCommand::None, true)
+        }
         RetailMenuHit::SubTab(ti) => {
             let page = menu.retail_fe.current_page();
             match page {
@@ -3453,6 +3954,7 @@ pub fn handle_retail_mouse_click(
                 }
                 _ => {}
             }
+            sync_page_cursor(menu, menu.retail_fe.current_page());
             (MenuCommand::None, true)
         }
         RetailMenuHit::Slider(idx, frac) => {
@@ -3469,8 +3971,10 @@ pub fn handle_retail_mouse_click(
             let page = menu.retail_fe.current_page();
             let already_sel = current_selected_index_for_page(menu, page) == idx;
             select_item_for_click(menu, page, idx);
+            persist_scroll_for_page(menu, page);
             // Single-click activates buttons on navigation hubs immediately; on stage/car/replay/options
-            // lists, first click selects & previews, second click activates (or Enter activates immediately).
+            // lists, first click selects & previews, second click activates (stepping Sliders/Toggles/
+            // ListCycles via `ArrowRight` rather than `Enter`, `T4A-V-7`).
             let instant_activate = matches!(
                 page,
                 RetailPageId::MainMenu
@@ -3481,6 +3985,7 @@ pub fn handle_retail_mouse_click(
                     | RetailPageId::QuickRallySetup
                     | RetailPageId::RbcWelcome
                     | RetailPageId::RbcSetup
+                    | RetailPageId::ServiceParkTyres
                     | RetailPageId::DriverProfileHub
                     | RetailPageId::OptionsMain
                     | RetailPageId::OptionsLanguage
@@ -3489,7 +3994,23 @@ pub fn handle_retail_mouse_click(
                     | RetailPageId::GarageHub
             );
             if instant_activate || already_sel {
-                (handle_retail_key(menu, KeyCode::Enter, can_resume, false), true)
+                let item_kind = view.items.get(idx).map(|it| it.kind);
+                let act_key = if !instant_activate
+                    && matches!(
+                        item_kind,
+                        Some(
+                            RetailMenuItemKind::Slider { .. }
+                                | RetailMenuItemKind::Toggle { .. }
+                                | RetailMenuItemKind::ListCycle
+                        )
+                    )
+                    && page != RetailPageId::MultiplayerHub
+                {
+                    KeyCode::ArrowRight
+                } else {
+                    KeyCode::Enter
+                };
+                (handle_retail_key(menu, act_key, can_resume, false), true)
             } else {
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
                 (MenuCommand::None, true)
@@ -3510,6 +4031,20 @@ fn current_selected_index_for_page(menu: &LauncherMenu, page: RetailPageId) -> u
                 .position(|&i| i == menu.selected_car)
                 .unwrap_or(0)
         }
+        RetailPageId::RbcStageSelect => menu.retail_fe.rbc_stage_idx,
+        RetailPageId::RallySeasonHub => {
+            if menu.in_service_park() {
+                menu.selected_service_item
+            } else {
+                menu.selected_rally_idx
+            }
+        }
+        RetailPageId::ServiceParkRepair => menu.selected_service_item,
+        RetailPageId::MultiplayerHub => menu
+            .active_hotseat
+            .as_ref()
+            .map_or_else(|| menu.retail_fe.selected_for(page), |hs| hs.active_driver_idx),
+        RetailPageId::TrophyRoom => trophy_flat_index(menu),
         RetailPageId::GarageEditor => menu.selected_setup_row,
         RetailPageId::LoadReplay => menu.selected_replay_row,
         RetailPageId::OptionsAudio => menu.retail_fe.selected_for(page),
@@ -3579,18 +4114,40 @@ fn select_item_for_click(menu: &mut LauncherMenu, page: RetailPageId, idx: usize
         RetailPageId::OptionsCameraFfb => menu.selected_camera_ffb_row = idx,
         RetailPageId::PluginHost { plugin_idx: 1 } => menu.selected_telemetry_row = idx,
         RetailPageId::PluginHost { plugin_idx: 3 } => menu.selected_display_plugins_row = idx,
-        RetailPageId::RallySeasonHub | RetailPageId::ServiceParkRepair => {
+        RetailPageId::RallySeasonHub => {
+            if menu.in_service_park() {
+                menu.selected_service_item = idx;
+            } else if !menu.season.rallies.is_empty() {
+                menu.selected_rally_idx = idx.min(menu.season.rallies.len() - 1);
+            }
+        }
+        RetailPageId::ServiceParkRepair => {
             menu.selected_service_item = idx;
+        }
+        RetailPageId::TrophyRoom => {
+            set_trophy_flat_index(menu, idx);
         }
         _ => {}
     }
 }
 
 /// Mouse wheel scroll handler for retail `CFrontEndDaemon` menus.
+/// Returns `true` only when the active selection, scroll offset, or credits page actually changed (`T4A-V-9`).
 pub fn handle_retail_mouse_wheel(menu: &mut LauncherMenu, delta_rows: isize) -> bool {
-    if delta_rows == 0 || menu.is_capturing_input() || menu.retail_fe.modal.is_some() || menu.retail_fe.osk.is_some() {
+    if delta_rows == 0
+        || menu.is_capturing_input()
+        || menu.retail_fe.modal.is_some()
+        || menu.retail_fe.osk.is_some()
+    {
         return false;
     }
+    let page = menu.retail_fe.current_page();
+    let before = (
+        current_selected_index_for_page(menu, page),
+        menu.retail_fe.page_scroll.get(&page).copied().unwrap_or(0),
+        menu.credits_page,
+    );
+    let sfx_before = menu.retail_fe.pending_sfx.len();
     let steps = delta_rows.unsigned_abs().min(6);
     let key = if delta_rows > 0 {
         KeyCode::ArrowDown
@@ -3600,7 +4157,17 @@ pub fn handle_retail_mouse_wheel(menu: &mut LauncherMenu, delta_rows: isize) -> 
     for _ in 0..steps {
         let _ = handle_retail_key(menu, key, false, false);
     }
-    true
+    let after = (
+        current_selected_index_for_page(menu, page),
+        menu.retail_fe.page_scroll.get(&page).copied().unwrap_or(0),
+        menu.credits_page,
+    );
+    if after == before {
+        menu.retail_fe.pending_sfx.truncate(sfx_before);
+        false
+    } else {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -3859,15 +4426,110 @@ mod tests {
             menu.retail_fe.osk.as_ref().unwrap().input_text,
             "MULLIGATAWNY"
         );
-        // Move to `OK` key (`42`) and press Enter!
-        menu.retail_fe.osk.as_mut().unwrap().selected_key = 42;
-        let _ = menu.handle_key(KeyCode::Enter, false);
+        // Move to authentic `ENTER` key (`21`, `ch=0x0a`, `col=10, row=1, w=4, h=2`) and press NumpadEnter!
+        menu.retail_fe.osk.as_mut().unwrap().selected_key = 21;
+        let _ = menu.handle_key(KeyCode::NumpadEnter, false);
         assert!(menu.retail_fe.osk.is_none());
         assert!(menu.active_profile_name().eq_ignore_ascii_case("MULLIGATAWNY"));
         assert!(
             menu.active_profile().is_some_and(|p| p.mulligatawny_unlocked),
             "creating MULLIGATAWNY profile via OSK must unlock all stock content"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tier4a_checkpoint_audit_multiplayer_tyres_scroll_pacenotes_garage_and_legacy_blocks() {
+        let (mut menu, tmp) = make_retail_menu("chk_audit");
+        if menu.catalog.stages.is_empty() || menu.catalog.cars.is_empty() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+
+        // 1. `T4A-V-3`: MultiplayerHub shows dedicated Hotseat setup when no Hotseat is active
+        //    (NOT Championship rallies!), opens OSK for player name, and launches Hotseat!
+        menu.retail_fe.push_page(RetailPageId::MultiplayerHub);
+        let mp_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(mp_view.items[0].label, "START HOTSEAT SESSION");
+        assert!(mp_view.items[1].label.contains("PLAYERS"));
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert!(menu.active_hotseat.is_some(), "START HOTSEAT must create active HotseatSession");
+        assert!(menu.active_campaign.is_none(), "MultiplayerHub must never start solo Championship");
+        menu.active_hotseat = None;
+
+        // 2. `T4A-V-3`: ServiceParkTyres lists all 7 retail compounds and updates `tyre_compound_idx`.
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::ServiceParkTyres);
+        let tyre_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(tyre_view.items.len(), 7);
+        assert_eq!(tyre_view.items[6].label, "SNOW");
+        menu.retail_fe.set_selected(RetailPageId::ServiceParkTyres, 6);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(menu.setup_doc.tyre_compound_idx, 6, "selecting SNOW must fit compound 6");
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::MainMenu);
+
+        // 3. `T4A-V-4`: OptionsPacenotes rows 0..=1 cycle Voice Pack / Style on Enter without closing menu.
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::OptionsPacenotes);
+        menu.open = true;
+        let _ = menu.handle_key(KeyCode::Enter, true);
+        assert!(menu.open, "Enter on Voice Pack must cycle instead of closing menu");
+
+        // 4. `T4A-V-5`: Scrollable QuickRallyCar persists `page_scroll` on down/up without jumping.
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::QuickRallyCar);
+        let car_count = filtered_car_indices(&menu, 0).len();
+        if car_count > 16 {
+            for _ in 0..15 {
+                let _ = menu.handle_key(KeyCode::ArrowDown, false);
+            }
+            let scroll_at_15 = menu.retail_fe.page_scroll.get(&RetailPageId::QuickRallyCar).copied().unwrap_or(0);
+            assert!(scroll_at_15 > 0, "page_scroll must persist non-zero offset after scrolling past max_vis");
+            let _ = menu.handle_key(KeyCode::ArrowUp, false);
+            let scroll_at_14 = menu.retail_fe.page_scroll.get(&RetailPageId::QuickRallyCar).copied().unwrap_or(0);
+            assert_eq!(scroll_at_14, scroll_at_15, "ArrowUp within visible window must not jump scroll to 0");
+        }
+
+        // 5. `T4A-V-8` & `T4A-V-10`: GarageHub exposes Dampers, DiffMaps, and Load Setup;
+        //    legacy `Digit1..6`/`Tab` are blocked on delegated pages; UI-only row does not set `garage_dirty`.
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::GarageHub);
+        let ghub = build_retail_frontend_view(&menu, None);
+        assert_eq!(ghub.items.len(), 10);
+        assert!(ghub.items.iter().any(|i| i.label.contains("DAMPER")));
+        assert!(ghub.items.iter().any(|i| i.label.contains("DIFFERENTIAL MAPS")));
+        assert!(ghub.items.iter().any(|i| i.label.contains("LOAD")));
+        menu.retail_fe.garage_dirty = false;
+        menu.garage_sub_page = GarageSubPage::Springs;
+        menu.selected_setup_row = 11; // Symmetry UI-only row
+        menu.retail_fe.push_page(RetailPageId::GarageEditor);
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(!menu.retail_fe.garage_dirty, "toggling UI-only Symmetry row must not mark garage_dirty");
+        let _ = menu.handle_key(KeyCode::Digit1, true);
+        assert_eq!(menu.active_tab, MenuTab::Garage, "Digit1 must not leak legacy tab switch on GarageEditor");
+        let _ = menu.handle_key(KeyCode::Tab, true);
+        assert!(menu.open, "Tab must not leak legacy close-resume inside GarageEditor");
+
+        // 6. `T4A-V-2`: Standalone RBC launch uses fixed RBC weather (`track 13` -> wet) & `rb_13.gho` ghost!
+        menu.condition_idx = 0; // dry in Quick Rally
+        menu.ghost_enabled = true;
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.rbc_stage_idx = 0; // track 13 (Harwood, wet 30%, -10C in 0x007d2898)
+        if let Some(pos) = menu.catalog.stages.iter().position(|s| stage_track_id(s) == Some(13)) {
+            menu.selected_stage = pos;
+            let cmd = menu.launch_current_stage_with_mode(ActiveRunMode::RichardBurnsChallenge { stage_id: 13 });
+            match cmd {
+                MenuCommand::LaunchDrive { condition, ghost_replay, ghost_recording, .. } => {
+                    assert_eq!(condition, "wet", "RBC track 13 must use fixed 0x007d2898 wet weather, not QuickRally dry");
+                    assert!(ghost_replay.is_none(), "RBC must load rb_13.gho ghost_recording, not PB ghost_replay");
+                    if menu.game_root.join("ghosts.rbz").is_file() {
+                        assert!(ghost_recording.is_some(), "RBC track 13 must load ghosts.rbz::Ghosts/rb_13.gho");
+                    }
+                }
+                other => panic!("expected LaunchDrive for RBC, got {other:?}"),
+            }
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
