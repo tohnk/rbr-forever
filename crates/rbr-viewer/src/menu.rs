@@ -3817,22 +3817,14 @@ impl LauncherMenu {
                             });
                         }
                         None => {
-                            let time_medal = self.school.lessons.get(lesson_idx).map_or(
-                                SchoolMedal::None,
-                                |l| {
-                                    if !total_time_s.is_finite() || total_time_s <= 0.0 {
-                                        SchoolMedal::None
-                                    } else if total_time_s <= l.gold_time_s {
-                                        SchoolMedal::Gold
-                                    } else if total_time_s <= l.silver_time_s {
-                                        SchoolMedal::Silver
-                                    } else if total_time_s <= l.bronze_time_s {
-                                        SchoolMedal::Bronze
-                                    } else {
-                                        SchoolMedal::None
-                                    }
-                                },
-                            );
+                            // `A4-O4-5-REV`: share pure `RallySchoolLesson::grade_for_time` (`RBR!0x00498387`)
+                            // so untimed `B1`/`B6`/`A5` award Gold and timed lessons fail above `silver_time_s`,
+                            // without mutating `lesson.medal` before `record_lesson_pass` inspects `old_medal`.
+                            let time_medal = self
+                                .school
+                                .lessons
+                                .get(lesson_idx)
+                                .map_or(SchoolMedal::None, |l| l.grade_for_time(total_time_s));
                             let outcome = self.school.record_lesson_pass(
                                 lesson_idx,
                                 total_time_s,
@@ -16363,16 +16355,33 @@ telemetryTics = 3
         assert!(extras.camera_settings.view_angle_deg.is_finite());
         assert!(extras.camera_settings.fov_deg.is_finite());
         assert!(extras.display_plugins.triples_horizon_adj.is_finite());
+        // `A6-O4-11-TEST`: verify `[TRIPLES]` NaN/Inf guards protect `left`/`right` angle & fov too.
+        let left_t = extras
+            .display_plugins
+            .triples_config
+            .left
+            .as_ref()
+            .expect("default triples left monitor");
+        let right_t = extras
+            .display_plugins
+            .triples_config
+            .right
+            .as_ref()
+            .expect("default triples right monitor");
+        assert!(left_t.angle.is_finite() && left_t.fov.is_finite());
+        assert!(right_t.angle.is_finite() && right_t.fov.is_finite());
         assert!(extras.display_plugins.gauger_config.gauger_scale.is_finite());
         assert!(!extras.has_gauger_scale, "A6-O4-11: NaN gauger scale must not set has_gauger_scale");
         assert!(extras.display_plugins.vr_ipd_mm.is_finite());
         assert!(extras.display_plugins.vr_fov_deg.is_finite());
 
-        // 2. `A6-O4-3` Page 1 stepper: steps by 0.2 over [2.0, 10.0] matching Page 5 (`0x0055f43a`).
+        // 2. `A6-O4-3` / `A6-O4-SIBLING-TESTS` Page 1 steppers & `bar_01`: BOTH rise_rate (Row 0)
+        //    and fall_rate (Row 1) step by 0.2 over [2.0, 10.0] matching Page 5 (`0x0055f43a`).
         let mut menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
         menu.active_tab = MenuTab::Controls;
         menu.controls_sub_page = super::ControlsSubPage::GeneralAndKeys;
         menu.input_filter.steer_digital.rise_rate = 2.0;
+        menu.input_filter.steer_digital.fall_rate = 2.0;
         menu.selected_control_row = 0;
         let _ = menu.handle_key(KeyCode::ArrowRight, false);
         assert!(
@@ -16387,8 +16396,35 @@ telemetryTics = 3
             "A6-O4-3: Page 1 rise_rate floor must be 2.0, got {}",
             menu.input_filter.steer_digital.rise_rate
         );
+        menu.selected_control_row = 1;
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(
+            (menu.input_filter.steer_digital.fall_rate - 2.2).abs() < 1e-5,
+            "A6-O4-SIBLING-TESTS: Page 1 fall_rate must step by 0.2 (2.0 -> 2.2), got {}",
+            menu.input_filter.steer_digital.fall_rate
+        );
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        assert!(
+            (menu.input_filter.steer_digital.fall_rate - 2.0).abs() < 1e-5,
+            "A6-O4-SIBLING-TESTS: Page 1 fall_rate floor must be 2.0, got {}",
+            menu.input_filter.steer_digital.fall_rate
+        );
+        // Verify exact `bar_01` scaling on Rows 0 (`(rise - 2)/8`), 1 (`(fall - 2)/8`), and 12 (`(lead - 0.05)/7.95`).
+        menu.input_filter.steer_digital.rise_rate = 6.0;
+        menu.input_filter.steer_digital.fall_rate = 4.0;
+        menu.pacenote_lead_s = 0.05;
+        let panel = menu.build_controls_general_panel();
+        assert!((panel.left_rows[0].bar_01.unwrap() - 0.5).abs() < 1e-5);
+        assert!((panel.left_rows[1].bar_01.unwrap() - 0.25).abs() < 1e-5);
+        assert!(
+            panel.left_rows[12].bar_01.unwrap().abs() < 1e-5,
+            "A6-O4-SIBLING-TESTS: Row 12 bar_01 at 0.05s must be 0.0 (not clamped from 0.2), got {:?}",
+            panel.left_rows[12].bar_01
+        );
 
-        // 3. `A6-O4-4`: Row 12 & Audio/HUD `CALLOUTD` clamp down to `0.05` and persist to active profile!
+        // 3. `A6-O4-4` / `A6-O4-SIBLING-TESTS`: Row 12, Controls `KeyR`, & Audio/HUD `CALLOUTD`
+        //    clamp down to `0.05` and persist to active profile!
         menu.pacenote_lead_s = 0.2;
         menu.selected_control_row = 12;
         let _ = menu.handle_key(KeyCode::ArrowLeft, false);
@@ -16397,12 +16433,26 @@ telemetryTics = 3
             "A6-O4-4: Controls Row 12 must clamp pacenote_lead_s down to 0.05, got {}",
             menu.pacenote_lead_s
         );
+        // Controls GeneralAndKeys `KeyR` must persist DEFAULT_CALLOUT_LEAD_S to active profile (`menu.rs:6319`)!
+        let active_name = menu.active_profile().unwrap().name.clone();
+        menu.save_active_profile();
+        let _ = menu.handle_key(KeyCode::KeyR, false);
+        let reloaded_ctrl_reset = super::DriverProfile::discover_profiles(&tmp, &tmp);
+        let ctrl_reset_lead = reloaded_ctrl_reset
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&active_name))
+            .unwrap()
+            .pacenote_lead_s;
+        assert!(
+            (ctrl_reset_lead - rbr_gameplay::DEFAULT_CALLOUT_LEAD_S).abs() < 1e-4,
+            "A6-O4-SIBLING-TESTS: Controls Page 1 KeyR must persist DEFAULT_CALLOUT_LEAD_S to active profile (got {ctrl_reset_lead})"
+        );
+        menu.pacenote_lead_s = 0.05;
         menu.controls_sub_page = super::ControlsSubPage::AudioAndHud;
         menu.selected_audio_hud_row = super::AUDIO_HUD_ROW_CALLOUTD;
         let _ = menu.handle_key(KeyCode::ArrowRight, false);
         assert!((menu.pacenote_lead_s - 0.55).abs() < 1e-5);
         // Reload profiles from disk and verify Audio/HUD CALLOUTD persisted `0.55`!
-        let active_name = menu.active_profile().unwrap().name.clone();
         let reloaded_profs = super::DriverProfile::discover_profiles(&tmp, &tmp);
         let saved_lead = reloaded_profs
             .iter()
@@ -16439,6 +16489,72 @@ telemetryTics = 3
             fresh_menu.active_profile().unwrap().name,
             after_name,
             "A6-O4-12: active career profile must survive restart via controls.ini [PROFILE]"
+        );
+
+        // 5. `A4-O4-5-REV`: `submit_finish_for_context_with_meta(..., None, ...)` in `RallySchool`
+        //    mode must award Gold on untimed `B1` (`0.0` thresholds) and Fail (`None`) on timed `B2`
+        //    when `total_time_s` falls in `(silver_time_s, bronze_time_s]` (never awarding Bronze).
+        let mut school_menu = LauncherMenu::new(&tmp, tmp.clone(), None, None, "dry", true, true);
+        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 }; // B1 (untimed)
+        let _ = school_menu.submit_finish_for_context_with_meta(
+            "Maps/track-41_O",
+            35.0,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let b1_out = school_menu
+            .last_school_pass_outcome
+            .as_ref()
+            .expect("B1 pass outcome");
+        assert_eq!(
+            b1_out.new_medal,
+            rbr_gameplay::SchoolMedal::Gold,
+            "A4-O4-5-REV: untimed B1 with school_trigger_result=None must award Gold"
+        );
+        assert_eq!(
+            b1_out.unlocked_lesson_idx,
+            Some(1),
+            "A4-O4-5-REV: passing untimed B1 for the first time must unlock lesson 1 (B2)"
+        );
+        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 1 }; // B2 (timed: gold 70, silver 85, bronze 100)
+        let b2_silver = school_menu.school.lessons[1].silver_time_s;
+        let b2_bronze = school_menu.school.lessons[1].bronze_time_s;
+        let b2_mid = 0.5 * (b2_silver + b2_bronze);
+        assert!(b2_mid > b2_silver && b2_mid < b2_bronze);
+        let _ = school_menu.submit_finish_for_context_with_meta(
+            "Maps/track-41_O",
+            b2_mid,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            school_menu
+                .last_school_pass_outcome
+                .as_ref()
+                .expect("B2 outcome")
+                .new_medal,
+            rbr_gameplay::SchoolMedal::None,
+            "A4-O4-5-REV: timed B2 in (t1, t2] with school_trigger_result=None must Fail (None), not award Bronze"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

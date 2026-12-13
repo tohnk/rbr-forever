@@ -4798,8 +4798,10 @@ pub fn step_powertrain(
     }
     // Enforce identical forward-speed Reverse lockout for pending queued shifts (`select_gear(0)` /
     // `shift_down`) and held H-shifter gates (`direct_gear = Some(0)`) if forward speed exceeds
-    // `3.0 m/s` before Reverse engages, without ejecting an already-engaged Reverse gear.
-    if state.target_gear == 0
+    // `3.0 m/s` before Reverse engages, without ejecting an already-engaged Reverse gear — and
+    // skipped when `!damage.gear_actuator_intact` (`RBR!0x00508590 -> je 0x508686`, `A2-R4-3`).
+    if damage.gear_actuator_intact
+        && state.target_gear == 0
         && (state.current_gear != 0 || !state.gear_engaged)
         && car_speed_mps > 3.0
     {

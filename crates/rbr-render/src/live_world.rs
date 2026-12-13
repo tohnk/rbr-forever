@@ -1460,9 +1460,11 @@ fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
         let rgb = encode_if_non_srgb(lin_col * s_ref.rgb * a);
         return vec4<f32>(rgb, clamp(a, 0.0, 1.0));
     }
-    // Retail `Textures/flare/sunflare02.dds` (`HedgeHog3D.dll!0x100707bb`, `0x10016fd0`):
-    // radial RGB glow on black background (`A=255`).
-    let rgb_lin = lin_col * s_sun.rgb * in.color.a * fog_f;
+    // Retail `HedgeHog3D.dll!0x10017b43..0x10017b6f` (`InitLights`, `A5-R4-2`):
+    // `ALPHAOP = MODULATE(TEX, DIFFUSE)` + `SRCALPHA/ONE`. Multiplying `s_sun.a` cleanly masks
+    // alpha-shaped per-car `Cars/*/Textures/Light*` flares (`116/123` have bright RGB to corners
+    // with falloff strictly in alpha) while preserving `sunflare02.dds` (`A = 255` everywhere).
+    let rgb_lin = lin_col * s_sun.rgb * s_sun.a * in.color.a * fog_f;
     let peak = max(rgb_lin.r, max(rgb_lin.g, rgb_lin.b));
     return vec4<f32>(encode_if_non_srgb(rgb_lin), clamp(peak, 0.0, 1.0));
 }
@@ -1559,7 +1561,7 @@ pub(crate) struct LiveWorldRenderer {
     flare_tex_bg: wgpu::BindGroup,
     car_flare_tex_bgs: Vec<(String, wgpu::BindGroup)>,
     flare_batches: Vec<(usize, std::ops::Range<u32>)>,
-    car_flare_fades: Vec<f32>,
+    car_flare_fades: Vec<Option<f32>>,
     flare_pipeline: wgpu::RenderPipeline,
     flare_vb: wgpu::Buffer,
     flare_ib: wgpu::Buffer,
@@ -2279,6 +2281,11 @@ impl LiveWorldRenderer {
         self.car_flare_fades.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn car_flare_fades_is_empty(&self) -> bool {
+        self.car_flare_fades.is_empty()
+    }
+
     /// Clears transient per-scene geometry/state when swapping stages via `Renderer::reload_scene`.
     pub(crate) fn clear_transient_scene_state(&mut self) {
         self.clear_dynamic_props();
@@ -2453,7 +2460,7 @@ impl LiveWorldRenderer {
         let fallback_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
         let dt = if dt_s.is_finite() && dt_s > 0.0 {
-            dt_s.min(0.25)
+            dt_s.min(10.0)
         } else {
             0.0
         };
@@ -2514,7 +2521,7 @@ impl LiveWorldRenderer {
         }
 
         if self.car_flare_fades.len() != flares.len() {
-            self.car_flare_fades.resize(flares.len(), 0.0);
+            self.car_flare_fades.resize(flares.len(), None);
         }
         let body_rot = Mat3::from_mat4(car_body_mat);
         for (fi, flare) in flares.iter().enumerate() {
@@ -2522,7 +2529,7 @@ impl LiveWorldRenderer {
                 break;
             }
             if flare.kind == CarLightKind::LightGlass || !flare.size.is_finite() || flare.size <= 0.0 {
-                self.car_flare_fades[fi] = 0.0;
+                self.car_flare_fades[fi] = Some(0.0);
                 continue;
             }
             let part_b = flare.car_part.as_bytes();
@@ -2565,23 +2572,34 @@ impl LiveWorldRenderer {
                 CarLightKind::LightGlass => false,
             };
             let dmg_scale = headlight_flare_damage_scale(flare, headlight_damage);
-            let want_on = lights.is_kind_on(flare.kind) && lamp_works && dmg_scale > 0.01;
-            // Exact `HedgeHog3D.dll!0x10015aa2..0x10015ad8` (`A5-O4-5`): per-light `Fade In Time` /
-            // `Fade Out Time` linear ramp when `dt > 0`, snapping directly on static headless renders (`dt == 0`).
+            // A broken/smashed bulb extinguishes immediately without waiting for `fade_out_time_s`.
+            if !lamp_works || dmg_scale <= 0.01 {
+                self.car_flare_fades[fi] = Some(0.0);
+                continue;
+            }
+            let want_on = lights.is_kind_on(flare.kind);
+            // Exact `HedgeHog3D.dll!0x10015aa2..0x10015ad8` (`A5-O4-5` / `A5-R4-3`): per-light
+            // `Fade In Time` / `Fade Out Time` linear ramp when `dt > 0`. When `dt <= 0` (pause /
+            // camera editor), snap ONLY uninitialized (`None`) flares and HOLD initialized (`Some`)
+            // mid-fade values frozen so pausing never snaps partially-faded flares!
+            let prev_opt = self.car_flare_fades[fi];
             let fade = if dt <= 0.0 {
-                if want_on { 1.0 } else { 0.0 }
-            } else if want_on {
-                if flare.fade_in_time_s > 1e-4 {
-                    (self.car_flare_fades[fi] + dt / flare.fade_in_time_s).min(1.0)
-                } else {
-                    1.0
-                }
-            } else if flare.fade_out_time_s > 1e-4 {
-                (self.car_flare_fades[fi] - dt / flare.fade_out_time_s).max(0.0)
+                prev_opt.unwrap_or(if want_on { 1.0 } else { 0.0 })
             } else {
-                0.0
+                let prev = prev_opt.unwrap_or(0.0);
+                if want_on {
+                    if flare.fade_in_time_s > 1e-4 {
+                        (prev + dt / flare.fade_in_time_s).min(1.0)
+                    } else {
+                        1.0
+                    }
+                } else if flare.fade_out_time_s > 1e-4 {
+                    (prev - dt / flare.fade_out_time_s).max(0.0)
+                } else {
+                    0.0
+                }
             };
-            self.car_flare_fades[fi] = fade;
+            self.car_flare_fades[fi] = Some(fade);
             if fade <= 1e-4 {
                 continue;
             }

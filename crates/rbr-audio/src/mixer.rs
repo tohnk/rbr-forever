@@ -416,6 +416,11 @@ pub struct AudioVehicleParams {
     /// `0.125` modes `0/7/8/9+` FreeFly/TracksideTV/Heli/TopDown;
     /// `<= 0.0` auto-derives `0.65` for `interior_view` and `0.125` for exterior).
     pub engine_cam_scale: f32,
+    /// True while playing back a Replay (`RBR!0x004aaf75` `[eax+0x728] == 8`, `A3-R4-BLK-1`),
+    /// independent of `music_mode == MusicMode::Replay` (which is `MusicMode::Off` while unpaused
+    /// in `rbr-viewer`). Set by `AudioEngine::update_replay_frame` and cleared by
+    /// `AudioEngine::update_vehicle_spatial` / `reset_stage_audio_*`.
+    pub in_replay: bool,
 }
 
 /// Resolves retail legacy `.eng` camera scale (`RBR!0x004b0e47` `[0x4b1534]`):
@@ -493,6 +498,7 @@ impl Default for AudioVehicleParams {
             all_wheels_offroad: false,
             battery_health: 1.0,
             engine_cam_scale: 0.0,
+            in_replay: false,
         }
     }
 }
@@ -2182,10 +2188,11 @@ impl MixerState {
 
         // Sanitize all telemetry inputs up front so non-finite inputs can never enter recursive state.
         let mut p = sanitize_params(self.params);
+        let in_replay = p.in_replay || p.music_mode == MusicMode::Replay;
         let gains = self.mixer_gains.sanitized();
         // Exact retail `OSND_INCAR` (`RBR!0x004b0de9`, `0x004b0e35`): forces interior acoustics
         // (`edi = 3`, `cam_scale = 0.65`) in live driving, ignored during Replay (`game_mode == 8`).
-        if gains.force_in_car_sound && p.music_mode != MusicMode::Replay {
+        if gains.force_in_car_sound && !in_replay {
             p.interior_view = true;
             p.engine_cam_scale = 0.65;
         }
@@ -2307,7 +2314,7 @@ impl MixerState {
         // Replay camera-to-car proximity ducking (`d < 100 m` -> music floor `0.5`, ambient floor `0.0`)
         // while the replayed vehicle audio is actively playing (`!p.vehicle_paused`).
         let (target_replay_music_duck, target_replay_amb_duck) =
-            if p.music_mode == MusicMode::Replay && !p.vehicle_paused {
+            if in_replay && !p.vehicle_paused {
             let m_duck = if dist_m < 100.0 {
                 (dist_m * 0.01).max(0.5)
             } else {
@@ -2331,10 +2338,10 @@ impl MixerState {
         self.exhaust_seq_prev_rpm = cur_clamped_rpm;
         let inv_sr = 1.0 / sr;
         let step_44k = 44_100.0 / sr;
-        // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`, `A3-O4-4`): reflection gain ramps `128..256`
-        // (`0.5..1.0`) over `0..4500 RPM` for ALL non-Replay driving (`[edx+0x728] != 8`; bypassed
-        // strictly in Replay mode, NOT on live non-Replay TV cameras).
-        let refl_rpm_ramp = if p.music_mode == MusicMode::Replay {
+        // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`, `A3-O4-4`, `A3-R4-BLK-1`): reflection gain
+        // ramps `128..256` (`0.5..1.0`) over `0..4500 RPM` for ALL non-Replay driving
+        // (`[edx+0x728] != 8`; bypassed strictly in Replay mode, even when `MusicMode::Off`).
+        let refl_rpm_ramp = if in_replay {
             1.0
         } else {
             0.5 + 0.5 * (p.engine_rpm / 4500.0).clamp(0.0, 1.0)
@@ -2964,7 +2971,7 @@ impl MixerState {
             //        and `atten * amp.bird` volume!
             if !p.vehicle_paused
                 && !p.interior_view
-                && p.music_mode == MusicMode::Replay
+                && in_replay
                 && p.camera_distance_m > 50.0
                 && !self.bird_clips.is_empty()
                 && amp.bird > 1e-4
@@ -3591,5 +3598,194 @@ mod tests {
         m.mix_interleaved(&mut buf2, 2);
         let cd_muted: f32 = buf2.iter().map(|s| s * s).sum();
         assert!(cd_muted < 1e-8, "codriver=0.0 must silence codriver bus completely, got {cd_muted}");
+    }
+
+    #[test]
+    fn outer_r4_a3_r4_mixer_stereo_pan_no_062_refl_ramp_and_exact_brush_bird_voices() {
+        // 1. `A3-O4-2` / `A3-R4-BLK-2`: Engine mixer output preserves full stereo separation (`pan = +1.0`
+        //    yields `L == 0.0`, no `0.72/0.28` collapse) AND unity center gain (`no 0.62` double attenuation).
+        //    Keep DC small (`0.05`) so `soft_limit` (`tanh`) stays in its linear `< 0.2%` region.
+        let dc_eng = EngineSynth::from_dc_pcm_for_test(0.05);
+        let mut m_pan = MixerState::new(
+            48_000.0,
+            dc_eng.clone(),
+            [None, None, None],
+            [None, None, None],
+        );
+        m_pan.smooth_source_pan = 1.0;
+        m_pan.params = AudioVehicleParams {
+            engine_rpm: 4000.0,
+            throttle: 1.0,
+            interior_view: true,
+            source_pan: 1.0,
+            master_volume: 1.0,
+            wind_ambient: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        let mut buf_pan = vec![0.0f32; 4096 * 2];
+        m_pan.mix_interleaved(&mut buf_pan, 2);
+        let last_l = buf_pan[buf_pan.len() - 2];
+        let last_r = buf_pan[buf_pan.len() - 1];
+        assert!(
+            last_l.abs() < 1e-5 && last_r.abs() > 0.05,
+            "A3-O4-2: source_pan=+1.0 must keep L==0 (no 0.72/0.28 collapse), got L={last_l}, R={last_r}"
+        );
+        // Center pan unity check (`no 0.62`): compare MixerState center sample vs raw `EngineSynth` sample.
+        let mut m_ctr = MixerState::new(
+            48_000.0,
+            dc_eng.clone(),
+            [None, None, None],
+            [None, None, None],
+        );
+        m_ctr.smooth_vehicle_gate = 1.0;
+        m_ctr.smooth_master_vol = 1.0;
+        m_ctr.params = AudioVehicleParams {
+            engine_rpm: 4000.0,
+            throttle: 1.0,
+            interior_view: true,
+            source_pan: 0.0,
+            master_volume: 1.0,
+            wind_ambient: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        let mut raw_eng = dc_eng.clone();
+        let mut raw_last = 0.0f32;
+        for _ in 0..4096 {
+            let (l, _, _) = raw_eng.next_stereo_sample_attenuated(
+                &m_ctr.params,
+                48_000.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                m_ctr.amp_sounds.engine,
+                m_ctr.amp_sounds.turbo,
+                0.5 * (m_ctr.amp_sounds.engine_transmission + m_ctr.amp_sounds.transmission_diff),
+            );
+            raw_last = l;
+        }
+        let mut buf_ctr = vec![0.0f32; 4096 * 2];
+        m_ctr.mix_interleaved(&mut buf_ctr, 2);
+        let mix_last = buf_ctr[buf_ctr.len() - 2];
+        let ratio = mix_last / raw_last;
+        assert!(
+            (ratio - 1.0).abs() < 0.02,
+            "A3-O4-2: center-panned engine must pass at unity (no 0.62 attenuation): mix={mix_last:.5}, raw={raw_last:.5}, ratio={ratio:.4}"
+        );
+
+        // 2. `A3-O4-4` / `A3-R4-BLK-1`: `refl_rpm_ramp == 1.0` in unpaused Replay (`in_replay=true`,
+        //    `music_mode=MusicMode::Off`) vs `0.5 + 0.5*(100/4500) = 0.5111` in live driving at
+        //    `engine_rpm = 100.0` (exact `1.9565x` reflection delta ratio).
+        let measure_refl_delta = |in_replay: bool| -> f32 {
+            let run_once = |wall_refl: f32| -> f32 {
+                let mut m = MixerState::new(
+                    48_000.0,
+                    EngineSynth::from_dc_pcm_for_test(0.05),
+                    [None, None, None],
+                    [None, None, None],
+                );
+                m.smooth_vehicle_gate = 1.0;
+                m.smooth_master_vol = 1.0;
+                m.params = AudioVehicleParams {
+                    engine_rpm: 100.0,
+                    engine_min_rpm: 100.0,
+                    engine_running: true,
+                    interior_view: true,
+                    in_replay,
+                    music_mode: MusicMode::Off,
+                    wall_reflection_l: wall_refl,
+                    wall_reflection_r: wall_refl,
+                    refl_dist_l_m: 1.0,
+                    refl_dist_r_m: 1.0,
+                    master_volume: 1.0,
+                    wind_ambient: 0.0,
+                    ..AudioVehicleParams::default()
+                };
+                let mut buf = vec![0.0f32; 16_384 * 2];
+                m.mix_interleaved(&mut buf, 2);
+                buf[buf.len() - 2]
+            };
+            (run_once(1.0) - run_once(0.0)).abs()
+        };
+        let refl_live = measure_refl_delta(false);
+        let refl_replay = measure_refl_delta(true);
+        let expected_ramp_ratio = 1.0 / (0.5 + 0.5 * (100.0 / 4500.0));
+        assert!(
+            refl_live > 1e-3 && ((refl_replay / refl_live) - expected_ramp_ratio).abs() < 0.08,
+            "A3-R4-BLK-1/A3-O4-4: unpaused Replay (MusicMode::Off) must bypass refl_rpm_ramp (1.0 vs 0.5111 -> {expected_ramp_ratio:.3}x): replay={refl_replay:.5}, live={refl_live:.5}, ratio={:.3}",
+            refl_replay / refl_live.max(1e-9)
+        );
+
+        // 3. `A3-O4-6` & `A3-O4-7`: exact unity pitch (`1.0`) and exact voice gains (`amp.offtrack * brush_atten`
+        //    and `atten * amp.bird`), plus birds firing when `in_replay=true && music_mode=MusicMode::Off`.
+        let tone = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5; 4800],
+        });
+        let mut cfg = rbr_formats::ini::AudioIniConfig::default();
+        cfg.amp.offtrack = 0.8;
+        cfg.amp.bird = 0.9;
+        let mut m_v = MixerState::new(
+            48_000.0,
+            EngineSynth::load_for_car(std::path::Path::new(""), "test"),
+            [None, None, None],
+            [None, None, None],
+        )
+        .with_ambient_clips(AmbientAudioClips {
+            offroad_brush: vec![Arc::clone(&tone)],
+            birds: vec![Arc::clone(&tone)],
+            ..AmbientAudioClips::default()
+        })
+        .with_audio_ini(&cfg, None);
+        // 3a. Off-road brush at dist = 15 m exterior (10..20 m -> brush_atten = 0.5 -> gain = 0.8 * 0.5 = 0.4).
+        m_v.params = AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            all_wheels_offroad: true,
+            speed_mps: 10.0,
+            camera_distance_m: 15.0,
+            interior_view: false,
+            wind_ambient: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        let mut scratch = vec![0.0f32; 64 * 2];
+        m_v.mix_interleaved(&mut scratch, 2);
+        let brush_v = m_v
+            .offroad_brush_voices
+            .iter()
+            .flatten()
+            .next()
+            .expect("A3-O4-6: offroad_brush voice must spawn immediately");
+        assert_eq!(brush_v.pitch, 1.0, "A3-O4-6: offroad_brush pitch must be exact unity 1.0");
+        assert!(
+            (brush_v.gain - 0.4).abs() < 1e-6,
+            "A3-O4-6: offroad_brush gain must be exact amp.offtrack * brush_atten (0.4), got {}",
+            brush_v.gain
+        );
+        // 3b. Replay forest bird at dist = 80 m (`atten = 0.8 -> gain = 0.8 * 0.9 = 0.72`) with `MusicMode::Off`!
+        m_v.bird_countdown = 1;
+        m_v.params = AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            in_replay: true,
+            music_mode: MusicMode::Off,
+            camera_distance_m: 80.0,
+            interior_view: false,
+            wind_ambient: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        m_v.mix_interleaved(&mut scratch, 2);
+        let bird_v = m_v
+            .bird_voices
+            .iter()
+            .flatten()
+            .next()
+            .expect("A3-R4-BLK-1/A3-O4-7: bird voice must spawn under unpaused Replay (in_replay=true, MusicMode::Off)");
+        assert_eq!(bird_v.pitch, 1.0, "A3-O4-7: bird pitch must be exact unity 1.0");
+        assert!(
+            (bird_v.gain - 0.72).abs() < 1e-6,
+            "A3-O4-7: bird gain must be exact atten * amp.bird (0.72), got {}",
+            bird_v.gain
+        );
     }
 }

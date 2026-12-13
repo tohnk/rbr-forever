@@ -7423,11 +7423,26 @@ udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
         assert!((spring_constant - 0.005).abs() < 1e-6);
         assert!((damping_ratio - (-0.1)).abs() < 1e-6);
 
-        // A1-O4-2: CookTorranceM = 0 preserved verbatim (not clamped to 0.001) & > 128 unclamped.
-        let sh_doc = IniDoc::parse_str("[CarPaintInt]\nCookTorranceM = 0\n[CarPaint]\nCookTorranceM = 200.0\n");
+        // A1-O4-2 / A1-R4-2: CookTorranceM = 0 preserved verbatim (not clamped to 0.001) & all
+        // shader settings stored unclamped per `HedgeHog3D.dll!0x1007b5db..0x1007b7ce`.
+        let sh_doc = IniDoc::parse_str(
+            "[CarPaintInt]\nCookTorranceM = 0\n\
+             [CarPaint]\nCookTorranceM = 200.0\nKa = 5.0\nKd = 6.0\nKf = 7.0\n\
+             CookTorranceB = 12.0\nCookTorranceKs = 9.0\nFresnelMin = -0.5\n\
+             FresnelMax = 3.0\nFresnelPower = 40.0\n",
+        );
         let sh = parse_car_shader_settings(&sh_doc);
         assert_eq!(sh.materials.get("carpaintint").unwrap().cook_torrance_m, 0.0);
-        assert_eq!(sh.materials.get("carpaint").unwrap().cook_torrance_m, 200.0);
+        let cp = sh.materials.get("carpaint").unwrap();
+        assert_eq!(cp.cook_torrance_m, 200.0);
+        assert_eq!(cp.ka, 5.0);
+        assert_eq!(cp.kd, 6.0);
+        assert_eq!(cp.kf, 7.0);
+        assert_eq!(cp.cook_torrance_b, 12.0);
+        assert_eq!(cp.cook_torrance_ks, 9.0);
+        assert_eq!(cp.fresnel_min, -0.5);
+        assert_eq!(cp.fresnel_max, 3.0);
+        assert_eq!(cp.fresnel_power, 40.0);
 
         // A1-O4-3: [LightN] Size = 0 preserved, missing Size -> 1.0, Texture / Fade In/Out Time parsed.
         let car_doc = IniDoc::parse_str(
@@ -7502,19 +7517,34 @@ udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
         assert!(pf.flares[0].mirror_texture);
         assert!(PcFlaresConfig::from_ini(&IniDoc::parse_str("[Settings]\nMax Flares = 4\n")).flares.is_empty());
 
-        // A1-O4-9: CarCameraDef preserves Favorit FOV = 1.9999 (~114.59 deg) and Near > 2.0.
+        // A1-O4-9 / A1-R4-2: CarCameraDef preserves Favorit FOV = 1.9999 (~114.59 deg), widescreen
+        // Hor+ FOV > 110 deg, Near > 2.0, and Backup_Near > 2.0.
         let cam_doc = IniDoc::parse_str(
-            "[Cam_internal]\nPos = 0 0 0\nTarget = 0 1 0\nFOV = 1.9999\nNear = 5.0\n",
+            "[Cam_internal]\nPos = 0 0 0\nTarget = 0 1 0\nFOV = 1.9999\nNear = 5.0\n\
+             [Cam_bonnet]\nBackup_Pos = 0 0 0\nBackup_Target = 0 1 0\nBackup_Near = 3.5\n",
         );
         let c_ini = parse_car_ini(&cam_doc);
         let int_cam = c_ini.internal.as_ref().unwrap();
         assert!((int_cam.fov_deg() - 1.9999_f32.to_degrees()).abs() < 1e-3);
+        let expected_wide = 2.0
+            * ((1.9999_f32.to_degrees() * 0.75 * 0.5).to_radians().tan() * (16.0 / 9.0))
+                .atan()
+                .to_degrees();
+        assert!(
+            (int_cam.widescreen_fov_x_deg(16.0 / 9.0) - expected_wide).abs() < 1e-3,
+            "widescreen_fov_x_deg must not clamp FOV to 110 deg (expected {expected_wide}, got {})",
+            int_cam.widescreen_fov_x_deg(16.0 / 9.0)
+        );
         assert_eq!(int_cam.effective_near(), 5.0);
+        assert_eq!(c_ini.bonnet.as_ref().unwrap().effective_near(), 3.5);
         let ov_ini = CarCameraOverrides::default().apply_to_car_ini(&c_ini, Some(2.1));
         assert!((ov_ini.internal.as_ref().unwrap().fov_rad - 2.1).abs() < 1e-6);
 
-        // A1-O4-10: CarsAudioIni LowShelfFrequency unclamped.
-        let ca = CarsAudioIni::from_ini(&IniDoc::parse_str("[CARS]\nCar0_LowShelfFrequency = 2500\n"));
+        // A1-O4-10 / A1-R4-2: CarsAudioIni LowShelfFrequency & InsideCutFrequency unclamped.
+        let ca = CarsAudioIni::from_ini(&IniDoc::parse_str(
+            "[CARS]\nInsideCutFrequency = 4000\nCar0_LowShelfFrequency = 2500\n",
+        ));
+        assert_eq!(ca.inside_cut_frequency, 4000.0);
         assert_eq!(ca.low_shelf_freq_hz[0], 2500.0);
 
         // A1-O4-13: NGP settings preserve values above synthetic caps while keeping ffbRate/inputRate [0, 1000].

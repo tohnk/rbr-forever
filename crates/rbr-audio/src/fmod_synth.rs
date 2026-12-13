@@ -7792,4 +7792,195 @@ mod unsorted_lookup_tests {
             drt.param_slewer.slots[0].current
         );
     }
+
+    #[test]
+    fn outer_r4_a3_r4_fmod_battery_latch_wheel_deadband_and_evnt_pid10_doppler_scale() {
+        use rbr_formats::fmod_studio::{FmodCurve, FmodCurvePoint, FmodExtraPropCurve};
+
+        // 1. `A3-O4-3` & `A3-O4-2` (`battery_health` latch, `"battery"`/`"startup"` params, and
+        //    `< 1.0 km/h` wheel speed deadband):
+        let mut bank = FmodBankSynth {
+            bank_name: "test_r4".into(),
+            master_volume: 1.0,
+            engine_int: None,
+            engine_ext: None,
+            turbo: None,
+            transmission: None,
+            wind: None,
+            ignition: None,
+            wheels: [None, None, None, None],
+            gear_int_rt: None,
+            gear_ext_rt: None,
+            backfire_int_rt: None,
+            backfire_ext_rt: None,
+            blowoff_int_rt: None,
+            blowoff_ext_rt: None,
+            last_gear_idx: 1,
+            pending_accepted_shift: None,
+            discrete_rng: 1,
+            last_eval: FmodEvalParams::default(),
+            smooth_int_mix: 1.0,
+            control_countdown: 0,
+            latched_battery: 1.0,
+        };
+        // Running with degraded battery (`0.35`): MUST NOT latch `"battery"`, `"startup" == 0.0`.
+        // Wheel speed `0.8 km/h < 1.0 km/h` must deadband to `0.0`.
+        let p_run = AudioVehicleParams {
+            engine_running: true,
+            starter_active: false,
+            battery_health: 0.35,
+            has_per_wheel_state: true,
+            wheel_speeds_kmh: [0.8, 0.8, 0.8, 0.8],
+            ..AudioVehicleParams::default()
+        };
+        let _ = bank.next_stereo_sample(&p_run, 48_000.0, 1.0);
+        assert_eq!(bank.latched_battery, 1.0);
+        assert_eq!(bank.last_eval.get("battery"), 1.0);
+        assert_eq!(bank.last_eval.get("startup"), 0.0);
+        assert_eq!(
+            bank.last_eval.wheel_speed_kmh, 0.0,
+            "A3-O4-2: wheel speed 0.8 km/h (< 1.0 km/h) must deadband to 0.0"
+        );
+
+        // Stopped & cranking (`battery_health = 0.42`): latches `"battery" = 0.42` and sets `"startup" = 1.0`.
+        // Wheel speed `1.5 km/h >= 1.0` passes through unzeroed.
+        bank.control_countdown = 0;
+        let p_crank = AudioVehicleParams {
+            engine_running: false,
+            starter_active: true,
+            battery_health: 0.42,
+            has_per_wheel_state: true,
+            wheel_speeds_kmh: [1.5, 1.5, 1.5, 1.5],
+            ..AudioVehicleParams::default()
+        };
+        let _ = bank.next_stereo_sample(&p_crank, 48_000.0, 1.0);
+        assert!((bank.latched_battery - 0.42).abs() < 1e-6);
+        assert!((bank.last_eval.get("battery") - 0.42).abs() < 1e-6);
+        assert_eq!(bank.last_eval.get("startup"), 1.0);
+        assert!((bank.last_eval.wheel_speed_kmh - 1.5).abs() < 1e-5);
+
+        // Engine fires up (`battery_health = 0.99`): `"startup"` drops to `0.0`, `"battery"` stays latched at `0.42`.
+        bank.control_countdown = 0;
+        let p_after = AudioVehicleParams {
+            engine_running: true,
+            starter_active: false,
+            battery_health: 0.99,
+            ..AudioVehicleParams::default()
+        };
+        let _ = bank.next_stereo_sample(&p_after, 48_000.0, 1.0);
+        assert_eq!(bank.last_eval.get("startup"), 0.0);
+        assert!(
+            (bank.last_eval.get("battery") - 0.42).abs() < 1e-6,
+            "A3-O4-3: battery must stay latched at 0.42 after cranking ends, got {}",
+            bank.last_eval.get("battery")
+        );
+
+        // Dead battery cranking (`battery_health = 0.0`): `"startup" == 0.0`, `"battery"` stays latched.
+        bank.control_countdown = 0;
+        let p_dead_bat = AudioVehicleParams {
+            engine_running: false,
+            starter_active: true,
+            battery_health: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        let _ = bank.next_stereo_sample(&p_dead_bat, 48_000.0, 1.0);
+        assert_eq!(bank.last_eval.get("startup"), 0.0);
+        assert!((bank.last_eval.get("battery") - 0.42).abs() < 1e-6);
+
+        // 2. `A3-O4-9`: `EVNT PROP pid=10` maps `0..180 deg -> 100..165` into `doppler_scale = 1.0..1.65`
+        //    (NOT dB volume attenuation — `mod_gain` remains `1.0`).
+        let pid10 = FmodExtraPropCurve {
+            instrument_index: None,
+            property_id: 10,
+            curve: FmodBoundCurve {
+                param_name: "event cone angle".into(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 0.0, y: 100.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 180.0, y: 165.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        };
+        let mut mod_rt = EventModulatorRuntime::from_bindings(&[], std::slice::from_ref(&pid10));
+        let p_c0 = FmodEvalParams { cone_angle_deg: 0.0, ..Default::default() };
+        mod_rt.update_params(&p_c0);
+        let (g0, p0, d0) = mod_rt.step_continuous(48_000.0);
+        assert!((g0 - 1.0).abs() < 1e-6 && (p0 - 1.0).abs() < 1e-6 && (d0 - 1.0).abs() < 1e-5);
+        let p_c180 = FmodEvalParams { cone_angle_deg: 180.0, ..Default::default() };
+        mod_rt.update_params(&p_c180);
+        let (g180, p180, d180) = mod_rt.step_continuous(48_000.0);
+        assert!(
+            (g180 - 1.0).abs() < 1e-6 && (p180 - 1.0).abs() < 1e-6 && (d180 - 1.65).abs() < 1e-5,
+            "A3-O4-9: EVNT PROP pid=10 must set doppler_scale=1.65 without changing gain/pitch (g={g180}, p={p180}, d={d180})"
+        );
+        // Also verify `FmodContinuousEvent::next_stereo_sample` (`fmod_synth.rs:2444-2446`) applies
+        // `scaled_doppler = 1 + (doppler_pitch - 1) * doppler_scale` (`1.2 -> 1.33` at `cone=180` vs `1.20` at `cone=0`)!
+        let ramp_pcm = Arc::new(
+            FmodPcmLoop::from_mono(48_000, (0..4096).map(|i| i as f32 / 4096.0).collect())
+                .expect("ramp pcm"),
+        );
+        let mut pool = HashMap::new();
+        pool.insert((0usize, 0usize), ramp_pcm);
+        let ev = FmodEventGraph {
+            guid: FmodGuid([91; 16]),
+            path: "event:/doppler_pid10".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![rbr_formats::fmod_studio::FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "ramp".into(),
+                    weight: 1.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                looping: true,
+                loop_count: -1,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            bus_effects: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+        let mut cev0 = FmodContinuousEvent::from_graph_with_modulators(
+            &ev,
+            &[],
+            std::slice::from_ref(&pid10),
+            &pool,
+            48_000.0,
+        )
+        .unwrap();
+        let mut cev180 = FmodContinuousEvent::from_graph_with_modulators(&ev, &[], &[pid10], &pool, 48_000.0).unwrap();
+        cev0.update_targets(p_c0);
+        cev180.update_targets(p_c180);
+        let ph0_start = cev0.layers[0].phase;
+        let ph180_start = cev180.layers[0].phase;
+        for _ in 0..100 {
+            let _ = cev0.next_stereo_sample(48_000.0, 1.0, 1.2);
+            let _ = cev180.next_stereo_sample(48_000.0, 1.0, 1.2);
+        }
+        let dph0 = cev0.layers[0].phase - ph0_start;
+        let dph180 = cev180.layers[0].phase - ph180_start;
+        assert!(
+            (dph0 - 120.0).abs() < 0.25 && (dph180 - 133.0).abs() < 0.25,
+            "A3-O4-9: scaled_doppler must advance phase by 120.0 at cone=0 vs 133.0 at cone=180 (got dph0={dph0:.3}, dph180={dph180:.3})"
+        );
+    }
 }

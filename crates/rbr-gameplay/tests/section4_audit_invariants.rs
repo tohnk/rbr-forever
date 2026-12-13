@@ -2026,6 +2026,46 @@ fn g1_8_tv_camera_same_zone_restart_snap_and_fixed_angle_plus_node_target_dls() 
                             "static node-target cut cam {} must aim at resolved target node",
                             z.cam_id
                         );
+                    } else if let Some(dl_set) = dls.driveline_set() {
+                        // `A4-O4-3-TEST`: verify animated `TracksideLookAtNode` target matches exact
+                        // authored `"Driveline"` `prop_kind == 4` spline or `1..=3` XYZ curve at `sample_d`!
+                        let node = dls.camera_nodes.iter().find(|n| n.id == target_id);
+                        let expected_phys = if let Some(n) = node
+                            && (n.path_group != 0 || n.path_spline != 0)
+                            && let Some(sp_ch) = dl_set
+                                .property_channels
+                                .iter()
+                                .find(|c| c.target_id == target_id && c.prop_kind == 4)
+                            && let Some(arc_m) = sp_ch.sample(sample_d)
+                            && let Some(sp) = dls
+                                .camera_splines
+                                .iter()
+                                .find(|s| s.group_id == n.path_group && s.spline_id == n.path_spline)
+                            && let Some(pos) = sp.eval_at_distance(arc_m)
+                        {
+                            Vec3::from(pos)
+                        } else {
+                            let mut pos = node.map_or(tpos, |n| n.pos_phys);
+                            for ch in &dl_set.property_channels {
+                                if ch.target_id == target_id {
+                                    match ch.prop_kind {
+                                        1 => if let Some(v) = ch.sample(sample_d) { pos[0] = v; },
+                                        2 => if let Some(v) = ch.sample(sample_d) { pos[1] = v; },
+                                        3 => if let Some(v) = ch.sample(sample_d) { pos[2] = v; },
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Vec3::from(pos)
+                        };
+                        let expected_target = phys_to_render(expected_phys);
+                        assert!(
+                            (f1.target_render - expected_target).length() < 1e-2,
+                            "A4-O4-3-TEST: animated node-target cut cam {} must aim at evaluated animated target (got {:?}, expected {:?})",
+                            z.cam_id,
+                            f1.target_render,
+                            expected_target
+                        );
                     }
                     node_target_checked += 1;
                 }

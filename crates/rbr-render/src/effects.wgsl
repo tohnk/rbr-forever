@@ -298,7 +298,8 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
 
     var out_rgb: vec3<f32>;
     if (scatter_mode == 1u) {
-        let cos_theta = clamp(dot(frame.scatter_sun_c41.xyz, view_v), -1.0, 1.0);
+        // `Particle.vso` `min r0.x, r0.x, c64.w` (`c64.w = 0.0`, matching `shader.wgsl:212`, `A5-R4-4`).
+        let cos_theta = min(clamp(dot(frame.scatter_sun_c41.xyz, view_v), -1.0, 1.0), 0.0);
         let phase1 = cos_theta * cos_theta + 1.0;
         let denom = frame.scatter_hg_c63.z * cos_theta + frame.scatter_hg_c63.y;
         let phase2 = select(
@@ -336,10 +337,13 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         if (is_additive_flame) {
             out_rgb = clamp(rgb * pow(o_d0, vec3<f32>(2.2)) * o_fog, vec3<f32>(0.0), vec3<f32>(1.0));
         } else {
+            let day_scale_srgb = pow(day_scale, 1.0 / 2.2);
             var srgb_out = pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-            srgb_out = clamp(srgb_out * o_d0 + o_d1, vec3<f32>(0.0), vec3<f32>(1.0));
+            srgb_out = clamp(srgb_out * o_d0 + o_d1 * day_scale_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
             if (use_fog) {
-                srgb_out = mix(frame.retail_fog_color.rgb, srgb_out, o_fog);
+                let fog_day_srgb = frame.retail_fog_color.rgb * day_scale_srgb;
+                let fog_col_srgb = mix(fog_day_srgb, vec3<f32>(0.06, 0.07, 0.11), smoothstep(0.0, 1.0, night));
+                srgb_out = mix(fog_col_srgb, srgb_out, o_fog);
             }
             out_rgb = clamp(pow(clamp(srgb_out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
         }
@@ -391,7 +395,8 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         let fog_end = frame.fog_params.x;
         let fog_max = clamp(frame.fog_params.y, 0.0, 1.0);
         let fog_factor = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0) * fog_max;
-        let fog_lin = pow(frame.fog_color.rgb, vec3<f32>(2.2));
+        let fog_day = pow(frame.fog_color.rgb, vec3<f32>(2.2));
+        let fog_lin = mix(fog_day, vec3<f32>(0.008, 0.012, 0.022), smoothstep(0.15, 1.0, night));
         if (is_additive_flame) {
             out_rgb = clamp(rgb * (1.0 - fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
         } else {

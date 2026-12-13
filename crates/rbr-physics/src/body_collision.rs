@@ -6526,9 +6526,55 @@ mod tests {
                 .copied()
                 .fold(0.0, f32::max);
             assert!(
-                max_deform > 0.0 && sim_bp.state.damage.deform_revision > 0,
-                "A2-O4-6: BreakableProp hit with chassis_hull must route through 64-zone damage graph (max_deform={max_deform}, rev={})",
-                sim_bp.state.damage.deform_revision
+                max_deform > 0.0
+                    && sim_bp.state.damage.deform_revision > 0
+                    && sim_bp.state.damage.damage_rng_seed != 1,
+                "A2-O4-6/A2-R4-1: BreakableProp hit with chassis_hull must route through 64-zone damage graph \
+                 (max_deform={max_deform}, rev={}, rng_seed={})",
+                sim_bp.state.damage.deform_revision,
+                sim_bp.state.damage.damage_rng_seed
+            );
+
+            // A2-R4-1: Sub-456.96 N*s BreakableProp impact (`mass_kg = 10 kg` at `-12 m/s`, ~120 N*s):
+            // 10-zone fallback returns early with 0 deformation below `456.96 N*s`, whereas 64-zone
+            // `accumulate_deform_zone` still deforms and advances `damage_rng_seed`.
+            let mut stage_light = flat_test_stage(54);
+            stage_light.add_synthetic_prop_box(
+                Vec3::new(-4.0, -7.0, -0.5),
+                Vec3::new(4.0, -5.0, 2.5),
+                32,
+                CollisionObjectKind::BreakableProp {
+                    prop_id: 43,
+                    mass_kg: 10.0,
+                    very_soft: false,
+                },
+            );
+            let mut sim_light = VehicleSim::new(
+                sim_bp.config.clone(),
+                TyreCompound::default_for(StageSurface::Tarmac),
+                &stage_light,
+                Vec3::new(0.0, 0.0, 0.1),
+                Vec3::NEG_Y,
+            );
+            sim_light.state.linear_vel_phys = Vec3::new(0.0, -12.0, 0.0);
+            for _ in 0..90 {
+                sim_light.step_fixed(&stage_light, CarInputs::default(), crate::vehicle::FIXED_DT);
+            }
+            let max_deform_light: f32 = sim_light
+                .state
+                .damage
+                .deform_zones
+                .iter()
+                .copied()
+                .fold(0.0, f32::max);
+            assert!(
+                max_deform_light > 0.0
+                    && sim_light.state.damage.deform_revision > 0
+                    && sim_light.state.damage.damage_rng_seed != 1,
+                "A2-R4-1: sub-456.96 N*s BreakableProp hit must still deform via 64-zone graph \
+                 (max_deform={max_deform_light}, rev={}, rng_seed={})",
+                sim_light.state.damage.deform_revision,
+                sim_light.state.damage.damage_rng_seed
             );
         }
     }

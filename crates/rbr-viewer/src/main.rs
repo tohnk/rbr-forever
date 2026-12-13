@@ -10209,6 +10209,10 @@ impl ViewerApp {
             {
                 self.flush_active_telemetry_recorder("Completed");
                 self.rig = None;
+                self.impact_fade_alpha = 0.0;
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_impact_fade_alpha(0.0);
+                }
                 self.gauger_trip.reset();
                 self.restore_menu_audio_if_idle();
             }
@@ -11355,6 +11359,10 @@ impl ViewerApp {
         self.flush_active_telemetry_recorder("Switched");
         self.rig = None;
         self.replay_rig = None;
+        self.impact_fade_alpha = 0.0;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_impact_fade_alpha(0.0);
+        }
         self.gauger_trip.reset();
         self.triples_active_horizon_adj = None;
         self.last_triples_car_cam = None;
@@ -12407,6 +12415,10 @@ impl ViewerApp {
         self.scene = new_scene;
         self.active_custom_camera = None;
         self.camera_editor = None;
+        self.impact_fade_alpha = 0.0;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_impact_fade_alpha(0.0);
+        }
         self.gauger_trip.reset();
         self.triples_active_horizon_adj = None;
         self.last_triples_car_cam = None;
@@ -14335,6 +14347,25 @@ impl ViewerApp {
         }
     }
 
+    fn apply_pacenote_lead_hotkey_delta(&mut self, earlier: bool, later: bool) {
+        if !(earlier || later) {
+            return;
+        }
+        let delta = if earlier { 0.5 } else { -0.5 };
+        self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.05, 8.0);
+        self.menu.save_active_profile();
+        if let Some(rig) = self.rig.as_mut() {
+            rig.session
+                .pacenotes
+                .set_callout_lead_s(self.menu.pacenote_lead_s);
+        }
+        if let Some(rrig) = self.replay_rig.as_mut()
+            && let Some(pn) = rrig.pacenotes.as_mut()
+        {
+            pn.set_callout_lead_s(self.menu.pacenote_lead_s);
+        }
+    }
+
     fn update_frame(&mut self, dt: f32) {
         if dt > 1e-4 && dt.is_finite() {
             let inst_fps = (1.0 / dt).clamp(1.0, 2000.0);
@@ -14750,16 +14781,7 @@ impl ViewerApp {
             if joy.restart {
                 self.seek_replay_to(0.0);
             }
-            if joy.pacenote_earlier || joy.pacenote_later {
-                let delta = if joy.pacenote_earlier { 0.5 } else { -0.5 };
-                self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.05, 8.0);
-                self.menu.save_active_profile();
-                if let Some(rrig) = self.replay_rig.as_mut()
-                    && let Some(pn) = rrig.pacenotes.as_mut()
-                {
-                    pn.set_callout_lead_s(self.menu.pacenote_lead_s);
-                }
-            }
+            self.apply_pacenote_lead_hotkey_delta(joy.pacenote_earlier, joy.pacenote_later);
         }
         if self
             .replay_rig
@@ -15419,20 +15441,10 @@ impl ViewerApp {
         if pad_actions.ignition_held {
             inputs.ignition_starter = true;
         }
-        if pad_actions.pacenote_earlier || pad_actions.pacenote_later {
-            let delta = if pad_actions.pacenote_earlier {
-                0.5
-            } else {
-                -0.5
-            };
-            self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.05, 8.0);
-            self.menu.save_active_profile();
-            if let Some(rig) = self.rig.as_mut() {
-                rig.session
-                    .pacenotes
-                    .set_callout_lead_s(self.menu.pacenote_lead_s);
-            }
-        }
+        self.apply_pacenote_lead_hotkey_delta(
+            pad_actions.pacenote_earlier,
+            pad_actions.pacenote_later,
+        );
 
         if self.replay_rig.is_none() && self.music_banner.active {
             self.music_banner.clear();
@@ -35751,10 +35763,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             };
             let car_p = glam::Vec3::new(0.0, 0.0, 2.0);
             let cam_still =
-                super::evaluate_redbull_cam(&make_rb_dls(0.0, 1.75), car_p, 0.5).expect("still rb cam");
+                super::evaluate_redbull_cam(&make_rb_dls(0.0, 2.5), car_p, 0.5).expect("still rb cam");
             assert!(
-                (cam_still.near_plane - 1.75).abs() < 1e-5,
-                "A5-O4-1 / A6-O4-6: redbull_cam near_plane > 1.0 must not clamp to 1.0 (got {})",
+                (cam_still.near_plane - 2.5).abs() < 1e-5,
+                "A5-O4-1 / A6-O4-6: redbull_cam near_plane > 2.0 must not clamp to 2.0 (got {})",
                 cam_still.near_plane
             );
             assert!(
@@ -35768,17 +35780,273 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 cam_shake.eye.distance(cam_still.eye) > 1e-3,
                 "A6-O4-6: redbull_cam with non-zero zoom_or_lead must apply retail handheld shake"
             );
+
+            // `A6-O4-6-TEST`: `apply_backdrop_runtime_frame` (`main.rs:10154`) must NOT clamp
+            // `.dls` `near_clip` to `[0.15, 1.0]` (`0.12` < `0.15` and `1.75` > `1.0` both preserved).
+            let bd_renderer = rbr_render::Renderer::new_headless_with_config(
+                &rbr_render::SceneData::new(),
+                rbr_render::RendererConfig::default(),
+            )
+            .expect("backdrop headless renderer");
+            app.renderer = Some(bd_renderer);
+            for test_near in [0.12f32, 1.75f32] {
+                let bd_dls = rbr_formats::dls::DlsFile {
+                    major_version: 18,
+                    minor_version: 0,
+                    section_offsets: [-1; 10],
+                    strings: Vec::new(),
+                    animation_sets: vec![rbr_formats::dls::DlsAnimationSet {
+                        name: "MainMenu".to_string(),
+                        anim_id_count: 1,
+                        anim_ids: vec![rbr_formats::dls::DlsAnimId { target_id: 10, kind: 0 }],
+                        pacenotes: Vec::new(),
+                        camera_cuts: vec![rbr_formats::dls::DlsCameraCut {
+                            anim_idx: 0,
+                            distance_m: 0.0,
+                            is_exit: false,
+                        }],
+                        animation_triggers: Vec::new(),
+                        property_channels: Vec::new(),
+                        far_clip_channel: None,
+                        triggers: Vec::new(),
+                        named_events: vec![rbr_formats::dls::DlsNamedEvent {
+                            name: "main_menu".to_string(),
+                            field1: 0.0_f32.to_bits(),
+                            field2: 10.0_f32.to_bits(),
+                            field3: 10.0_f32.to_bits(),
+                            flags: 0,
+                        }],
+                        spline_data_offset: 0,
+                    }],
+                    camera_splines: Vec::new(),
+                    camera_nodes: vec![rbr_formats::dls::DlsCameraNode {
+                        id: 10,
+                        sub_id: 0,
+                        path_group: 0,
+                        path_spline: 0,
+                        pos_phys: [0.0, 5.0, 2.0],
+                        euler_rad: [0.0; 3],
+                        extra: [0.0; 3],
+                        flags: 0,
+                    }],
+                    camera_descriptors: vec![rbr_formats::dls::DlsCameraDescriptor {
+                        cam_id: 10,
+                        target_id: 0,
+                        fov_deg: 55.0,
+                        zoom_or_lead: 0.0,
+                        flags: 0,
+                        param5: test_near,
+                    }],
+                    particle_emitters: Vec::new(),
+                    sound_emitters: Vec::new(),
+                    respawn_spheres: Vec::new(),
+                    stop_control_sphere: None,
+                    named_nodes: Vec::new(),
+                    school_exercise: None,
+                    acoustic_reflections: Default::default(),
+                };
+                let player = rbr_formats::dls::DlsCameraTimelinePlayer::from_dls(
+                    &bd_dls,
+                    "MainMenu",
+                    "main_menu",
+                )
+                .expect("synthetic backdrop cam player");
+                app.backdrop_runtime = Some(super::BackdropRuntime {
+                    key: super::BackdropSceneKey {
+                        kind: super::BackdropKind::Frontend,
+                        stage_stem: "test".to_string(),
+                        arp_rel_path: String::new(),
+                        car_sgc: None,
+                        tyre: super::TyreKind::Tarmac,
+                    },
+                    arp: None,
+                    dls: Some(bd_dls),
+                    col_floor_z: None,
+                    cam_player: Some(player),
+                    active_event_set: "MainMenu",
+                    active_event_name: "main_menu",
+                    arp_time_s: 0.0,
+                    actor_time_s: 0.0,
+                });
+                app.apply_backdrop_runtime_frame(0.016);
+                assert!(
+                    (app.camera.near_plane - test_near).abs() < 1e-5,
+                    "A6-O4-6-TEST: apply_backdrop_runtime_frame must preserve near_clip={test_near} without [0.15, 1.0] clamp (got {})",
+                    app.camera.near_plane
+                );
+            }
+            app.backdrop_runtime = None;
         }
 
-        // 3. `A6-O4-1`: `trigger_full_restart` clears stale `impact_fade_alpha`.
+        // 3. `A6-O4-1` / `A6-O4-1-REV`: `trigger_full_restart`, synchronous `LaunchDrive`, and
+        //    asynchronous `commit_loaded_payload` ALL clear BOTH `app.impact_fade_alpha` AND
+        //    `renderer.impact_fade_alpha()`!
         app.impact_fade_alpha = 0.62;
+        app.renderer.as_mut().unwrap().set_impact_fade_alpha(0.62);
         app.trigger_full_restart();
+        assert_eq!(app.impact_fade_alpha, 0.0, "A6-O4-1: trigger_full_restart must clear impact_fade_alpha");
+        assert_eq!(
+            app.renderer.as_ref().unwrap().impact_fade_alpha(),
+            0.0,
+            "A6-O4-1-REV: trigger_full_restart must clear renderer.impact_fade_alpha()"
+        );
+        // Synchronous `LaunchDrive` (`!self.async_loading`):
+        app.impact_fade_alpha = 0.77;
+        app.renderer.as_mut().unwrap().set_impact_fade_alpha(0.77);
+        app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-73_M".to_string(),
+            car_sgc: "Cars/IMPREZA03/IMPREZA03.sgc".to_string(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+            initial_wear: None,
+        });
         assert_eq!(
             app.impact_fade_alpha, 0.0,
-            "A6-O4-1: trigger_full_restart must clear impact_fade_alpha"
+            "A6-O4-1-REV: sync LaunchDrive must clear self.impact_fade_alpha"
+        );
+        assert_eq!(
+            app.renderer.as_ref().unwrap().impact_fade_alpha(),
+            0.0,
+            "A6-O4-1-REV: sync LaunchDrive must clear renderer.impact_fade_alpha()"
+        );
+        // Asynchronous `commit_loaded_payload`:
+        let loaded_rig = app.rig.take().unwrap().map_audio(|_| None);
+        app.impact_fade_alpha = 0.81;
+        app.renderer.as_mut().unwrap().set_impact_fade_alpha(0.81);
+        app.commit_loaded_payload(super::AsyncLoadPayload::Drive {
+            scene: Box::new(super::empty_scene_for_root(&root)),
+            rig: Some(Box::new(loaded_rig)),
+            from_menu_launch: false,
+        });
+        assert_eq!(
+            app.impact_fade_alpha, 0.0,
+            "A6-O4-1-REV: commit_loaded_payload must clear self.impact_fade_alpha"
+        );
+        assert_eq!(
+            app.renderer.as_ref().unwrap().impact_fade_alpha(),
+            0.0,
+            "A6-O4-1-REV: commit_loaded_payload must clear renderer.impact_fade_alpha()"
         );
 
-        // 4. `A6-O4-5`: `sync_renderer_to_sim_with_cam` clears `bumper_camera_mode` when an active
+        // 4. `A6-O4-2-TEST`: Call-for-Help (`outside_assist_car_reset`), `seek_replay_to`, and
+        //    replay wrap discontinuity all purge airborne particles and re-prime `car_shadow_ring`.
+        let start_car_origin_phys = app.rig.as_ref().unwrap().sim.state.car_origin_phys;
+        let spawn_test_particles_and_poison_shadow = |r: &mut rbr_render::Renderer| {
+            let w0 = rbr_render::WheelEffectInput {
+                grounded: true,
+                contact_pos: glam::Vec3::new(0.0, 0.0, -2.0),
+                contact_normal: glam::Vec3::Y,
+                spray_origin: glam::Vec3::new(0.0, 0.2, -2.0),
+                velocity: glam::Vec3::new(0.0, 0.0, -20.0),
+                slip_ratio: 0.9,
+                slip_angle: 0.3,
+                normal_load: 4500.0,
+                tyre_width: 0.25,
+                surface: rbr_render::EffectSurfaceKind::Gravel,
+                water_depth_m: 0.0,
+                ..Default::default()
+            };
+            let mut w1 = w0;
+            w1.contact_pos.z = -2.6;
+            w1.spray_origin.z = -2.6;
+            r.update_effects(&[w0, w0, w0, w0], 0.05);
+            r.update_effects(&[w1, w1, w1, w1], 0.05);
+            for _ in 0..5 {
+                r.push_car_shadow_sample(1.0, 0.5);
+            }
+            assert!(
+                r.effect_counts().1 >= 12 && (r.car_shadow_factor() - 1.0).abs() < 1e-4,
+                "precondition failed: effect_counts={:?}, car_shadow_factor={}",
+                r.effect_counts(),
+                r.car_shadow_factor()
+            );
+        };
+        // 4a. Live CFH (`outside_assist_car_reset`): `break_skid_anchors` purges the 16 dust
+        //     particles (leaving at most 0..3 fresh idle exhaust puffs) AND `prime_car_shadow_for_rig`
+        //     re-primes all 5 slots from poisoned `1.0` to shaded `track-73_M` start (`~0.23 < 0.5`).
+        {
+            let rig = app.rig.as_mut().unwrap();
+            rig.session.set_outside_assistance_rule(
+                rbr_gameplay::OutsideAssistanceRule::DamageOffOrSafe,
+            );
+            rig.session.race_time_s = 5.0;
+            rig.session.phase = rbr_gameplay::StagePhase::Running;
+            rig.session
+                .trigger_call_for_help_at_velocity(glam::Vec3::ZERO)
+                .expect("CFH allowed");
+        }
+        spawn_test_particles_and_poison_shadow(app.renderer.as_mut().unwrap());
+        let mut cfh_cleared = false;
+        for _ in 0..25 {
+            app.step_live_drive_frame(
+                0.05,
+                rbr_physics::CarInputs::default(),
+                crate::input::PadActions::default(),
+                false,
+            );
+            let r = app.renderer.as_ref().unwrap();
+            if r.effect_counts().1 < 4 && r.car_shadow_factor() < 0.5 {
+                cfh_cleared = true;
+                break;
+            }
+        }
+        assert!(
+            cfh_cleared,
+            "A6-O4-2-TEST: CFH outside_assist_car_reset must call break_skid_anchors & re-prime car_shadow_ring (parts={}, shadow={})",
+            app.renderer.as_ref().unwrap().effect_counts().1,
+            app.renderer.as_ref().unwrap().car_shadow_factor()
+        );
+
+        // 5. `A6-O4-SIBLING-TESTS` (live drive hotkey `0.05` clamp + profile disk persistence):
+        {
+            let mut p_live = rbr_formats::profile::DriverProfile::new("HotkeyProf");
+            p_live.pacenote_lead_s = 1.5;
+            std::fs::create_dir_all(tmp_saves.join("profiles")).unwrap();
+            p_live
+                .save_pro(&tmp_saves.join("profiles/HotkeyProf.pro"))
+                .unwrap();
+            app.menu = crate::menu::LauncherMenu::new(
+                &root,
+                tmp_saves.clone(),
+                None,
+                None,
+                "dry",
+                true,
+                true,
+            );
+            app.menu.pacenote_lead_s = 0.2;
+            app.step_live_drive_frame(
+                0.016,
+                rbr_physics::CarInputs::default(),
+                crate::input::PadActions {
+                    pacenote_later: true,
+                    ..Default::default()
+                },
+                false,
+            );
+            assert!(
+                (app.menu.pacenote_lead_s - 0.05).abs() < 1e-5,
+                "A6-O4-SIBLING-TESTS: live drive pacenote_later hotkey must clamp to 0.05 (got {})",
+                app.menu.pacenote_lead_s
+            );
+            let prof_name = app.menu.active_profile().unwrap().name.clone();
+            let disk_lead = rbr_formats::profile::DriverProfile::discover_profiles(&root, &tmp_saves)
+                .into_iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&prof_name))
+                .unwrap()
+                .pacenote_lead_s;
+            assert!(
+                (disk_lead - 0.05).abs() < 1e-4,
+                "A6-O4-SIBLING-TESTS: live drive pacenote hotkey must persist 0.05 to active profile (got {disk_lead})"
+            );
+        }
+
+        // 6. `A6-O4-5`: `sync_renderer_to_sim_with_cam` clears `bumper_camera_mode` when an active
         //    PaceNote custom camera preset overrides `DriveCameraMode::Bumper`.
         let mut r_bmp = rbr_render::Renderer::new_headless_with_config(
             &rbr_render::SceneData::new(),
@@ -35802,6 +36070,131 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             !r_bmp.bumper_camera_mode(),
             "A6-O4-5: active custom PaceNote camera preset must clear bumper_camera_mode"
+        );
+
+        // 7. `A6-O4-2-TEST` & `A6-O4-SIBLING-TESTS` (Replay `seek_replay_to`, replay wrap discontinuity,
+        //    replay hotkey `0.05` + persistence, AND `sync_renderer_to_replay_pose_with_cam` custom cam):
+        let make_frame = |t: f32| rbr_formats::replay::ReplayFrame {
+            time_s: t,
+            car_origin_phys: start_car_origin_phys.to_array(),
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            wheel_steer: [0.0; 4],
+            wheel_spin: [0.0; 4],
+            wheel_jounce: [0.0; 4],
+            speed_kmh: 50.0,
+            engine_rpm: 3000.0,
+            gear_idx: 2,
+            throttle: 0.5,
+            brake: 0.0,
+            steer: 0.0,
+            handbrake: 0.0,
+            surface_id: 0,
+            flags: 0,
+        };
+        let rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-73_M".to_string(),
+                car_path: "Cars/IMPREZA03/IMPREZA03.sgc".to_string(),
+                physics_pack: "default".to_string(),
+                stage_time_s: 1.0,
+                penalties_s: 0.0,
+                sample_hz: 60.0,
+                stage_condition: None,
+                stage_wear: None,
+            },
+            frames: vec![make_frame(0.0), make_frame(0.5), make_frame(1.0)],
+        };
+        app.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
+            recording: Box::new(rec),
+            label: "r4_replay_test".to_string(),
+        });
+        assert!(app.replay_rig.is_some());
+        // 7a. `seek_replay_to` clears particles & re-primes car_shadow_ring (`1.0 -> ~0.23 < 0.5`):
+        spawn_test_particles_and_poison_shadow(app.renderer.as_mut().unwrap());
+        app.seek_replay_to(0.5);
+        assert_eq!(
+            app.renderer.as_ref().unwrap().effect_counts().1,
+            0,
+            "A6-O4-2-TEST: seek_replay_to must purge airborne particles"
+        );
+        assert!(
+            app.renderer.as_ref().unwrap().car_shadow_factor() < 0.5,
+            "A6-O4-2-TEST: seek_replay_to must re-prime car_shadow_ring from 1.0 to shaded ground (got {})",
+            app.renderer.as_ref().unwrap().car_shadow_factor()
+        );
+        // 7b. Replay wrap discontinuity (`main.rs:14803-14813`) clears particles & re-primes car_shadow_ring:
+        {
+            let rrig = app.replay_rig.as_mut().unwrap();
+            rrig.player.paused = false;
+            rrig.player.time_s = 0.98;
+            rrig.prev_replay_time_s = 0.98;
+            rrig.replay_just_seeked = false;
+        }
+        app.menu.open = false;
+        spawn_test_particles_and_poison_shadow(app.renderer.as_mut().unwrap());
+        app.update_frame(0.05); // advances past 1.0 -> wraps to ~0.03!
+        assert!(
+            app.renderer.as_ref().unwrap().effect_counts().1 < 4,
+            "A6-O4-2-TEST: replay wrap discontinuity must purge airborne particles (got {})",
+            app.renderer.as_ref().unwrap().effect_counts().1
+        );
+        assert!(
+            app.renderer.as_ref().unwrap().car_shadow_factor() < 0.5,
+            "A6-O4-2-TEST: replay wrap discontinuity must re-prime car_shadow_ring from 1.0 to shaded ground (got {})",
+            app.renderer.as_ref().unwrap().car_shadow_factor()
+        );
+        // 7c. Replay sibling `sync_renderer_to_replay_pose_with_cam` (`main.rs:5789`) clears
+        //     `bumper_camera_mode` when `active_custom_camera.is_some()`:
+        {
+            let rrig = app.replay_rig.as_mut().unwrap();
+            rrig.cam_mode = super::DriveCameraMode::Bumper;
+            rrig.director_active = false;
+            let pose = rrig.player.sample_at(rrig.player.time_s).expect("replay pose");
+            super::sync_renderer_to_replay_pose_with_cam(
+                &mut r_bmp,
+                rrig,
+                &pose,
+                glam::Vec3::ZERO,
+                0.0,
+                None,
+                None,
+                None,
+            );
+            assert!(
+                r_bmp.bumper_camera_mode(),
+                "A6-O4-SIBLING-TESTS: replay Bumper without custom camera must enable bumper_camera_mode"
+            );
+            super::sync_renderer_to_replay_pose_with_cam(
+                &mut r_bmp,
+                rrig,
+                &pose,
+                glam::Vec3::ZERO,
+                0.0,
+                None,
+                None,
+                Some("CustomReplayCam"),
+            );
+            assert!(
+                !r_bmp.bumper_camera_mode(),
+                "A6-O4-SIBLING-TESTS: replay Bumper with active custom camera must clear bumper_camera_mode"
+            );
+        }
+        // 7d. Replay hotkey `apply_pacenote_lead_hotkey_delta` (`0.05` floor + active profile disk persistence):
+        app.menu.pacenote_lead_s = 0.25;
+        app.apply_pacenote_lead_hotkey_delta(false, true);
+        assert!(
+            (app.menu.pacenote_lead_s - 0.05).abs() < 1e-5,
+            "A6-O4-SIBLING-TESTS: replay pacenote_later hotkey must clamp to 0.05"
+        );
+        let prof_name_r = app.menu.active_profile().unwrap().name.clone();
+        let disk_lead_r = rbr_formats::profile::DriverProfile::discover_profiles(&root, &tmp_saves)
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&prof_name_r))
+            .unwrap()
+            .pacenote_lead_s;
+        assert!(
+            (disk_lead_r - 0.05).abs() < 1e-4,
+            "A6-O4-SIBLING-TESTS: replay pacenote hotkey must persist 0.05 to active profile (got {disk_lead_r})"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

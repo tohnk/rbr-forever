@@ -2621,6 +2621,12 @@ impl Renderer {
         };
     }
 
+    /// Returns the active full-screen red impact fade alpha (`0.0..=1.0`).
+    #[must_use]
+    pub const fn impact_fade_alpha(&self) -> f32 {
+        self.impact_fade_alpha
+    }
+
     /// Sets the live FPS readout displayed when `HudCustomization::show_fps` is enabled (`RBR!0x0044d152`).
     pub fn set_fps_readout(&mut self, fps: Option<f32>) {
         self.fps_readout = fps.filter(|v| v.is_finite() && *v > 0.0);
@@ -9570,5 +9576,96 @@ mod tests {
             renderer.set_triples_state(TriplesRenderState::default());
             assert!(!renderer.has_triples_half_hz_allocated());
         }
+    }
+
+    #[test]
+    fn outer_r4_a5_r4_5_break_skid_anchors_resets_all_temporal_render_caches() {
+        let mut scene = SceneData::new();
+        scene.car_is_dynamic = true;
+        scene.car_initial_body_matrix = glam::Mat4::IDENTITY;
+        scene.car_light_flares = vec![rbr_formats::ini::CarLightFlareDef {
+            id: 1,
+            car_part: "light_lf".to_string(),
+            kind: rbr_formats::ini::CarLightKind::Headlight,
+            pos: [0.0, 0.6, -2.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 1.0, 1.0],
+            size: 0.4,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
+        }];
+        let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+        let (w, h) = (960u32, 240u32);
+        let mut t_state = TriplesRenderState {
+            enabled: true,
+            config: rbr_formats::triples::TriplesConfig::default_triple(320, 240),
+            ..Default::default()
+        };
+        t_state
+            .config
+            .set_half_hz_mode(rbr_formats::triples::TriplesHalfHzMode::On);
+        renderer.set_triples_state(t_state);
+        renderer.set_image_filter(crate::post_process::RetailImageFilter::FakeMotionBlur);
+        renderer.set_image_filter_speed_mps(35.0);
+        renderer.notify_image_filter_crash_impulse(50_000.0);
+        renderer.set_sun_flares_enabled(true);
+        renderer.set_vehicle_lights(crate::scene::VehicleLightState {
+            headlights: true,
+            brake: false,
+            reverse: false,
+        });
+        renderer.set_light_flare_dt(0.25);
+        // Prime car_shadow_ring with a dark sample (not 1.0)
+        renderer.push_car_shadow_sample(0.25, 0.25);
+        let cam = Camera::look_at(
+            glam::Vec3::new(0.0, 0.6, -6.0),
+            glam::Vec3::new(0.0, 0.6, -2.0),
+            50.0,
+        );
+        let _ = renderer.render_to_rgba8(w, h, &cam).expect("prime caches");
+        renderer.set_light_flare_dt(0.33);
+
+        assert_eq!(renderer.triples_half_hz_cache.primed_for(w, h), [true, true]);
+        assert!(renderer.image_filter_crash_trail_timer_s() > 0.0);
+        assert!(renderer.post_process_renderer.is_trail_primed());
+        assert!(!renderer.sun_flare_renderer.all_slots_need_slew_reset());
+        assert!(!renderer.live_world_renderer.car_flare_fades_is_empty());
+        assert!(renderer.car_shadow_factor() < 0.9);
+        assert!(renderer.pending_flare_dt_s > 0.0);
+
+        renderer.break_skid_anchors();
+
+        assert_eq!(
+            renderer.triples_half_hz_cache.primed_for(w, h),
+            [false, false],
+            "A5-R4-5: break_skid_anchors must invalidate triples_half_hz_cache"
+        );
+        assert_eq!(
+            renderer.image_filter_crash_trail_timer_s(),
+            0.0,
+            "A5-R4-5: break_skid_anchors must zero FakeMotionBlur crash_trail_timer_s"
+        );
+        assert!(
+            !renderer.post_process_renderer.is_trail_primed(),
+            "A5-R4-5: break_skid_anchors must reset post_process_renderer trail history"
+        );
+        assert!(
+            renderer.sun_flare_renderer.all_slots_need_slew_reset(),
+            "A5-R4-5: break_skid_anchors must reset sun_flare_renderer slew slots"
+        );
+        assert!(
+            renderer.live_world_renderer.car_flare_fades_is_empty(),
+            "A5-R4-5: break_skid_anchors must clear car_flare_fades"
+        );
+        assert_eq!(
+            renderer.pending_flare_dt_s, 0.0,
+            "A5-R4-5: break_skid_anchors must zero pending_flare_dt_s"
+        );
+        assert!(
+            (renderer.car_shadow_factor() - 1.0).abs() < 1e-5,
+            "A5-R4-5: break_skid_anchors must reset car_shadow_ring to 1.0, got {}",
+            renderer.car_shadow_factor()
+        );
     }
 }

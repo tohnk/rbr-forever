@@ -1359,14 +1359,17 @@ pub fn load_car_into_scene_with_cache(
             } else {
                 is_window_mesh || mat_name_low.contains("glass")
             };
-            // `RR-12`: `CShaderCarPlastic::Load` (`HedgeHog3D.dll!0x1007dc09`) uses
-            // `ZWrite=TRUE, AlphaTest>0 (AlphaRef=0), AlphaBlend=SRCALPHA/INVSRCALPHA, Cull=NONE`
-            // for opacity-mapped plastic rather than hard-clipping at `alpha_ref = 0.35`.
-            let is_car_plastic_opacity = !opts.as_ghost
-                && resolved.transparent
+            // `RR-12` & `A5-R4-1` (`HedgeHog3D.dll!0x1003f4b0..0x1003f55a`, `0x1007dc04..0x1007dc2e`):
+            // - `CShaderCarPlastic::Load` uses `ZWrite=TRUE, AlphaTest>0, AlphaBlend=SRCALPHA/INVSRCALPHA, Cull=NONE`
+            //   (`car_plastic_blend_pipeline`).
+            // - All other non-diffuse transparent car materials (`CarGlass`, `CarTextureNoDirt`, `CarTire`,
+            //   `CarTexture`, `CarPaint transparent`, `CarLight`, `CarRim`, `Texture`, `CarColor`) use
+            //   `ZWrite=FALSE, AlphaTest>0, AlphaBlend=SRCALPHA/INVSRCALPHA` -> `RenderLayer::Transparent`
+            //   (NEVER opaque `RenderLayer::Cutout` hard-discard at `0.35`!).
+            let is_car_transparent = !opts.as_ghost && !is_diffuse_shader && resolved.transparent;
+            let is_car_plastic_opacity = is_car_transparent
                 && !is_glass
                 && (ini_shader.contains("plastic") || mat_name_low.contains("plastic"));
-            let is_cutout = !is_car_plastic_opacity && resolved.transparent && !is_glass;
 
             let layer = if is_diffuse_shader {
                 // Retail `CHH_ShaderDiffuse` (`HedgeHog3D.dll!0x10036200` / `0x10036310`):
@@ -1378,14 +1381,12 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     RenderLayer::Opaque
                 }
-            } else if is_cutout {
-                RenderLayer::Cutout
-            } else if is_glass || is_car_plastic_opacity {
+            } else if is_glass || resolved.transparent {
                 RenderLayer::Transparent
             } else if resolved.two_sided {
                 // Retail `HedgeHog3D.dll!0x1003eca0`: `(Requirements & 1) != 0` sets `D3DCULL_NONE`
                 // on all shader classes, not only `CHH_ShaderDiffuse` (`alpha_cutout` stays false
-                // when `!is_cutout && !is_car_plastic_opacity`).
+                // for opaque two-sided draws).
                 RenderLayer::Cutout
             } else {
                 RenderLayer::Opaque
@@ -1543,7 +1544,7 @@ pub fn load_car_into_scene_with_cache(
                         &ini_shader,
                         is_interior_mesh,
                         is_glass,
-                        is_cutout,
+                        false,
                         &mat_name_low,
                     )
                 };
@@ -1586,12 +1587,21 @@ pub fn load_car_into_scene_with_cache(
                 vert_lerp_blend: false,
                 btb_shader_mode: BtbShaderMode::Standard,
                 specular_color: mat_lighting_scale,
+                // `A5-R4-1`: on `RenderLayer::Transparent`, setting `alpha_cutout = true` with
+                // `alpha_ref = 0.004` (`AlphaTest > 0`) for non-glass transparent car draws preserves
+                // `CarPaint`/`CarPaintInt` texture alpha in `shader.wgsl:958, 970` (`draw.flags.y >= 0.5`),
+                // discards `alpha == 0` pixels in `fs_shadow`, and keeps `car_plastic_blend_pipeline`
+                // (`car_plastic_opacity`) discarding `alpha < 0.004`.
                 alpha_cutout: if opts.as_ghost || is_diffuse_shader {
                     false
                 } else {
-                    is_cutout || is_car_plastic_opacity
+                    is_car_transparent && !is_glass
                 },
-                alpha_ref: if is_car_plastic_opacity { 0.004 } else { 0.35 },
+                alpha_ref: if is_car_transparent && !is_glass {
+                    0.004
+                } else {
+                    0.35
+                },
                 lit: true,
                 is_sky: false,
                 emissive_boost: draw_emissive_boost,
@@ -1635,7 +1645,7 @@ pub fn load_car_into_scene_with_cache(
                     } else {
                         0.0
                     }
-                } else if is_glass && !is_cutout && !is_int_glass_shader {
+                } else if is_glass && !is_int_glass_shader {
                     104.0
                 } else if is_int_glass_shader {
                     14.0
@@ -3797,34 +3807,45 @@ mod tests {
             );
         }
 
-        // R-6: Non-glass `RenderLayer::Cutout` draws (vents, grilles, wheel spokes, plastic nets)
-        // must NOT receive `CarGlass` shininess (`104.0` -> `env_mip = 0.0` mirror cubemap),
-        // while real `RenderLayer::Transparent` glass draws retain `104.0`.
+        // R-6 + A5-R4-1 (`HedgeHog3D.dll!0x1003f4ea..0x1003f50d`): Non-glass transparent car draws
+        // (e.g. `e_bumpervents` `CarTexture`, `e_lightglass_*` `CarPlastic`) route to
+        // `RenderLayer::Transparent` (`ALPHA_BLENDING`, NOT opaque `Cutout`) and must NOT receive
+        // `CarGlass` shininess (`104.0` -> `env_mip = 0.0` mirror cubemap), while real `CarGlass`
+        // transparent draws retain `104.0`.
         let accent = "Cars/ACCENT/accent.sgc";
         if root.join(accent).is_file() {
             let mut acc_scene = SceneData::new();
             let mut aopts = CarLoadOptions::new(accent);
             aopts.dynamic_car = true;
             load_car_into_scene(&root, &aopts, &mut acc_scene).expect("load ACCENT");
-            let cutout_draws: Vec<_> = acc_scene
+            let non_glass_trans: Vec<_> = acc_scene
                 .draws
                 .iter()
-                .filter(|d| d.layer == RenderLayer::Cutout)
+                .filter(|d| {
+                    let cls = (d.car_wear_flags >> CAR_SHADER_CLASS_SHIFT)
+                        & crate::scene::CAR_SHADER_CLASS_MASK;
+                    d.layer == RenderLayer::Transparent
+                        && cls != CAR_SHADER_CLASS_GLASS
+                        && cls != CAR_SHADER_CLASS_INT_GLASS
+                })
                 .collect();
             assert!(
-                !cutout_draws.is_empty(),
-                "ACCENT must contain at least one RenderLayer::Cutout draw (e.g. e_bumpervents)"
+                !non_glass_trans.is_empty(),
+                "ACCENT must contain non-glass RenderLayer::Transparent draws (e.g. e_bumpervents, e_lightglass_*)"
             );
             assert!(
-                cutout_draws.iter().all(|d| d.shininess < 100.0),
-                "R-6: non-glass RenderLayer::Cutout draws must not receive CarGlass shininess 104.0"
+                non_glass_trans.iter().all(|d| d.shininess < 100.0),
+                "R-6: non-glass transparent car draws must not receive CarGlass shininess 104.0"
             );
             assert!(
-                acc_scene
-                    .draws
-                    .iter()
-                    .any(|d| d.layer == RenderLayer::Transparent && (d.shininess - 104.0).abs() < 0.5),
-                "R-6: real RenderLayer::Transparent glass draws must retain CarGlass shininess 104.0"
+                acc_scene.draws.iter().any(|d| {
+                    let cls = (d.car_wear_flags >> CAR_SHADER_CLASS_SHIFT)
+                        & crate::scene::CAR_SHADER_CLASS_MASK;
+                    d.layer == RenderLayer::Transparent
+                        && cls == CAR_SHADER_CLASS_GLASS
+                        && (d.shininess - 104.0).abs() < 0.5
+                }),
+                "R-6: real RenderLayer::Transparent CarGlass draws must retain CarGlass shininess 104.0"
             );
         }
     }
@@ -4339,5 +4360,48 @@ ShineStrength = 0.5
             transparent_carplastic_with_mud_and_scrape,
             "A5-O4-3: IMPREZA03 transparent CarPlastic draws (e_lightglass_*) must retain CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE without is_glass override"
         );
+
+        // `A5-R4-1`: Non-glass, non-plastic `transparent::*` car draws (`CarTextureNoDirt`, `CarTire`,
+        // `CarPaint transparent`, etc.) must route to `RenderLayer::Transparent` (`ALPHA_BLENDING`,
+        // `alpha_ref = 0.004`), NEVER to opaque `RenderLayer::Cutout` with `alpha_cutout = true`!
+        let bad_cutout_car_draws = scene
+            .draws
+            .iter()
+            .filter(|d| d.layer == RenderLayer::Cutout && d.alpha_cutout)
+            .count();
+        assert_eq!(
+            bad_cutout_car_draws, 0,
+            "A5-R4-1: IMPREZA03 must have 0 transparent car draws misrouted to opaque RenderLayer::Cutout + alpha_cutout"
+        );
+        let abarth = "Cars/124_Abarth_RGT/124_Abarth_RGT.sgc";
+        if root.join(abarth).is_file() {
+            let mut s2 = SceneData::new();
+            let mut o2 = CarLoadOptions::new(abarth);
+            o2.dynamic_car = true;
+            load_car_into_scene(&root, &o2, &mut s2).expect("load 124_Abarth_RGT");
+            let bad_abarth = s2
+                .draws
+                .iter()
+                .filter(|d| d.layer == RenderLayer::Cutout && d.alpha_cutout)
+                .count();
+            assert_eq!(
+                bad_abarth, 0,
+                "A5-R4-1: 124_Abarth_RGT CarTextureNoDirt/transparent draws must use RenderLayer::Transparent, not Cutout"
+            );
+            let non_glass_non_plastic_trans = s2.draws.iter().any(|d| {
+                let cls = (d.car_wear_flags >> CAR_SHADER_CLASS_SHIFT)
+                    & crate::scene::CAR_SHADER_CLASS_MASK;
+                d.layer == RenderLayer::Transparent
+                    && !d.car_plastic_opacity
+                    && cls != CAR_SHADER_CLASS_GLASS
+                    && cls != CAR_SHADER_CLASS_INT_GLASS
+                    && d.alpha_cutout
+                    && (d.alpha_ref - 0.004).abs() < 1e-4
+            });
+            assert!(
+                non_glass_non_plastic_trans,
+                "A5-R4-1: 124_Abarth_RGT must emit non-glass non-plastic RenderLayer::Transparent car draws with alpha_ref=0.004"
+            );
+        }
     }
 }

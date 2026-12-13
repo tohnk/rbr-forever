@@ -808,7 +808,7 @@ impl EngineSynth {
         // Provenance: rbr_sse_non4gb:0x004cebc0, rbr_sse_non4gb:0x004ddf30
         let eng_out = if interior_view {
             (self.cabin_lp.process(compressed) * 2.0).clamp(-1.5, 1.5) * amp_engine * cam_scale
-        } else if params.tv_cam_active || params.music_mode == MusicMode::Replay {
+        } else if params.tv_cam_active || params.in_replay || params.music_mode == MusicMode::Replay {
             let cone_rad = sanitize_f32(params.camera_cone_deg, 15.0)
                 .clamp(0.0, 180.0)
                 .to_radians();
@@ -929,6 +929,26 @@ fn select_eng_filename(car_name: &str) -> &'static str {
 }
 
 #[cfg(test)]
+impl EngineSynth {
+    pub(crate) fn from_dc_pcm_for_test(dc: f32) -> Self {
+        let mut s = Self::load_for_car(std::path::Path::new(""), "test_dc");
+        let layer = EngLayer {
+            rpm: 4000.0,
+            sample_rate: 48_000.0,
+            samples: vec![dc; 256],
+            phase: 0.0,
+            loop_start: 0.0,
+            loop_end: 255.0,
+            fade_len: 0.0,
+        };
+        s.on_load = vec![layer.clone()];
+        s.off_load = vec![layer];
+        s.reset();
+        s
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mixer::MusicMode;
@@ -1034,6 +1054,29 @@ mod tests {
         assert!(
             (y_dc - 0.771_875).abs() < 0.04,
             "M2: MixScale [1.0, 2.5] load+RPM pre-gain at 8000 RPM full load must drive 0.35 -> 0.59375 (*2 * 0.65 cam_scale = 0.7719), got {y_dc:.4}"
+        );
+        // `A3-O4-4` / `A3-R4-BLK-2`: exterior TV (`0.125`) vs Chase (`0.05`) produces exact `2.5x` output ratio.
+        let mut s_tv = EngineSynth::from_dc_pcm_for_test(0.35);
+        let mut s_ch = EngineSynth::from_dc_pcm_for_test(0.35);
+        let p_tv = AudioVehicleParams {
+            engine_rpm: 2000.0,
+            throttle: 0.5,
+            interior_view: false,
+            engine_cam_scale: 0.125,
+            ..AudioVehicleParams::default()
+        };
+        let p_ch = AudioVehicleParams {
+            engine_cam_scale: 0.05,
+            ..p_tv
+        };
+        let (mut y_tv, mut y_ch) = (0.0f32, 0.0f32);
+        for _ in 0..2000 {
+            y_tv = s_tv.next_eng_or_fallback(&p_tv, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0).0;
+            y_ch = s_ch.next_eng_or_fallback(&p_ch, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0).0;
+        }
+        assert!(
+            y_ch.abs() > 1e-3 && ((y_tv / y_ch) - 2.5).abs() < 1e-4,
+            "A3-O4-4: exterior TV (0.125) / Chase (0.05) must equal 2.5x (tv={y_tv:.5}, ch={y_ch:.5})"
         );
     }
 }

@@ -868,6 +868,217 @@ mod tests {
                 f_start.fov_deg,
                 f_end.fov_deg
             );
+            // `A4-O4-3-TEST`: on `track-10_O.dls` `cam_id = 29818` also has an authored `prop_kind == 4`
+            // spline arc-length channel animating `eye_render`!
+            assert!(
+                (f_start.eye_render - f_end.eye_render).length() > 1.0,
+                "A4-O4-3-TEST: authored prop_kind=4 spline channel must animate eye_render across zone {} (delta={})",
+                fov_zone.cam_id,
+                (f_start.eye_render - f_end.eye_render).length()
+            );
         }
+
+        // `A4-O4-3-TEST` (shipped `.dls` real-asset checks for XYZ `prop_kind 1..=3` & animated targets):
+        for (rel, expected_cam) in [
+            ("../../out/rbr_game/Maps/track-68_M.dls", 2315u32),
+            ("../../out/rbr_game/Maps/track-51_N.dls", 83292u32),
+        ] {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            if p.is_file() {
+                let dls = DlsFile::parse(&std::fs::read(&p).unwrap()).unwrap();
+                let dl = DrivelineTrack::from_samples(vec![
+                    crate::driveline::DrivelineSample {
+                        distance_m: 0.0,
+                        position: Vec3::ZERO,
+                        tangent: Vec3::NEG_Y,
+                    },
+                    crate::driveline::DrivelineSample {
+                        distance_m: 8000.0,
+                        position: Vec3::new(0.0, -8000.0, 0.0),
+                        tangent: Vec3::NEG_Y,
+                    },
+                ]);
+                let mut ctrl = TracksideTvCameraController::from_dls_or_driveline(Some(&dls), &dl);
+                let z = dls
+                    .tv_camera_zones()
+                    .into_iter()
+                    .find(|z| z.cam_id == expected_cam)
+                    .expect("expected authored animated-target zone");
+                let d0 = z.enter_m;
+                let d1 = if z.exit_m.is_finite() {
+                    z.exit_m.max(d0 + 5.0)
+                } else {
+                    d0 + 200.0
+                };
+                let f0 = ctrl.evaluate(d0, Vec3::ZERO, Vec3::ZERO, 0.016);
+                assert_eq!(f0.active_cam_id, expected_cam);
+                let mut max_target_delta = 0.0f32;
+                for s in 1..=16 {
+                    let frac = s as f32 / 16.0;
+                    let fs = ctrl.evaluate(d0 + (d1 - d0) * frac, Vec3::ZERO, Vec3::ZERO, 0.016);
+                    if fs.active_cam_id == expected_cam {
+                        max_target_delta =
+                            max_target_delta.max((fs.target_render - f0.target_render).length());
+                    }
+                }
+                assert!(
+                    max_target_delta > 0.02,
+                    "A4-O4-3-TEST: shipped {rel} cam {expected_cam} animated TracksideLookAtNode target must move across zone (max_delta={max_target_delta})"
+                );
+            }
+        }
+
+        // `A4-O4-3-TEST` (CI-safe synthetic DLS): discriminates `.rposition` overlap resolution,
+        // `prop_kind == 4` spline arc-length `eye_render`, `prop_kind 1..=3` XYZ eye & target,
+        // `prop_kind 5..=7` Euler orientation, `prop_kind == 12` FOV, and animated `TracksideLookAtNode`.
+        use rbr_formats::dls::{
+            DlsAnimId, DlsAnimationSet, DlsCameraCut, DlsCameraDescriptor, DlsCameraNode,
+            DlsCameraSpline, DlsPropertyChannel, DlsPropertyKey, DlsSplineKey,
+        };
+        let lin_ch = |target_id: u32, prop_kind: u32, t0: f32, v0: f32, t1: f32, v1: f32| {
+            DlsPropertyChannel {
+                target_id,
+                prop_kind,
+                flags: 0,
+                keys: vec![
+                    DlsPropertyKey { ktype: 0x200, time: t0, value: v0, tangents: [0.0; 4] },
+                    DlsPropertyKey { ktype: 0x200, time: t1, value: v1, tangents: [0.0; 4] },
+                ],
+            }
+        };
+        let synth_dls = DlsFile {
+            major_version: 18,
+            minor_version: 0,
+            section_offsets: [-1; 10],
+            strings: Vec::new(),
+            animation_sets: vec![DlsAnimationSet {
+                name: "Driveline".to_string(),
+                anim_id_count: 5,
+                anim_ids: [100u32, 101, 200, 300, 400]
+                    .into_iter()
+                    .map(|target_id| DlsAnimId { target_id, kind: 0 })
+                    .collect(),
+                pacenotes: Vec::new(),
+                camera_cuts: vec![
+                    // Overlapping zones `[0..100]` (`cam 100`) and `[20..100]` (`cam 101`):
+                    // `.rposition` MUST select later-entered `cam 101` at `d = 50`!
+                    DlsCameraCut { anim_idx: 0, distance_m: 0.0, is_exit: false },
+                    DlsCameraCut { anim_idx: 0, distance_m: 100.0, is_exit: true },
+                    DlsCameraCut { anim_idx: 1, distance_m: 20.0, is_exit: false },
+                    DlsCameraCut { anim_idx: 1, distance_m: 100.0, is_exit: true },
+                    // XYZ camera (`cam 200`, looking at animated target node `201`) over `[100..200]`
+                    DlsCameraCut { anim_idx: 2, distance_m: 100.0, is_exit: false },
+                    DlsCameraCut { anim_idx: 2, distance_m: 200.0, is_exit: true },
+                    // Fixed Euler camera (`cam 300`, `target_id = 0` -> fixed Euler, `prop_kind 5..=7`) over `[200..300]`
+                    DlsCameraCut { anim_idx: 3, distance_m: 200.0, is_exit: false },
+                    DlsCameraCut { anim_idx: 3, distance_m: 300.0, is_exit: true },
+                ],
+                animation_triggers: Vec::new(),
+                property_channels: vec![
+                    // cam 101: `prop_kind == 4` spline arc-length `0 -> 50 m` + `prop_kind == 12` FOV `20 -> 60 deg`
+                    lin_ch(101, 4, 20.0, 0.0, 100.0, 50.0),
+                    lin_ch(101, 12, 20.0, 20.0, 100.0, 60.0),
+                    // cam 200: `prop_kind 1..=3` XYZ eye `(0,0,5) -> (30,-40,15)`
+                    lin_ch(200, 1, 100.0, 0.0, 200.0, 30.0),
+                    lin_ch(200, 2, 100.0, 0.0, 200.0, -40.0),
+                    lin_ch(200, 3, 100.0, 5.0, 200.0, 15.0),
+                    // target node 201: `prop_kind 1..=3` XYZ target `(5, -10, 1) -> (-15, -60, 4)`
+                    lin_ch(201, 1, 100.0, 5.0, 200.0, -15.0),
+                    lin_ch(201, 2, 100.0, -10.0, 200.0, -60.0),
+                    lin_ch(201, 3, 100.0, 1.0, 200.0, 4.0),
+                    // cam 300: `prop_kind 5..=7` Euler rotation `(0,0,0) -> (25, 15, 70)` deg
+                    lin_ch(300, 5, 200.0, 0.0, 300.0, 25.0),
+                    lin_ch(300, 6, 200.0, 0.0, 300.0, 15.0),
+                    lin_ch(300, 7, 200.0, 0.0, 300.0, 70.0),
+                ],
+                far_clip_channel: None,
+                triggers: Vec::new(),
+                named_events: Vec::new(),
+                spline_data_offset: 0,
+            }],
+            camera_splines: vec![DlsCameraSpline {
+                group_id: 1,
+                spline_id: 1,
+                points_phys: vec![[0.0, 0.0, 5.0], [50.0, 0.0, 5.0]],
+                keys: vec![
+                    DlsSplineKey {
+                        flags: 0x200,
+                        pos_phys: [0.0, 0.0, 5.0],
+                        in_tangent_phys: [0.0; 3],
+                        out_tangent_phys: [0.0; 3],
+                        cum_arc_len_m: 0.0,
+                    },
+                    DlsSplineKey {
+                        flags: 0x200,
+                        pos_phys: [50.0, 0.0, 5.0],
+                        in_tangent_phys: [0.0; 3],
+                        out_tangent_phys: [0.0; 3],
+                        cum_arc_len_m: 50.0,
+                    },
+                ],
+            }],
+            camera_nodes: vec![
+                DlsCameraNode { id: 100, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [0.0, 0.0, 2.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
+                DlsCameraNode { id: 101, sub_id: 0, path_group: 1, path_spline: 1, pos_phys: [0.0, 0.0, 5.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
+                DlsCameraNode { id: 200, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [0.0, 0.0, 5.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
+                DlsCameraNode { id: 201, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [5.0, -10.0, 1.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
+                DlsCameraNode { id: 300, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [0.0, -250.0, 5.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
+            ],
+            camera_descriptors: vec![
+                DlsCameraDescriptor { cam_id: 100, target_id: u32::MAX, fov_deg: 50.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
+                DlsCameraDescriptor { cam_id: 101, target_id: u32::MAX, fov_deg: 40.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
+                DlsCameraDescriptor { cam_id: 200, target_id: 201, fov_deg: 45.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
+                DlsCameraDescriptor { cam_id: 300, target_id: 0, fov_deg: 45.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
+            ],
+            particle_emitters: Vec::new(),
+            sound_emitters: Vec::new(),
+            respawn_spheres: Vec::new(),
+            stop_control_sphere: None,
+            named_nodes: Vec::new(),
+            school_exercise: None,
+            acoustic_reflections: Default::default(),
+        };
+        let synth_dl = DrivelineTrack::from_samples(vec![
+            crate::driveline::DrivelineSample { distance_m: 0.0, position: Vec3::ZERO, tangent: Vec3::NEG_Y },
+            crate::driveline::DrivelineSample { distance_m: 400.0, position: Vec3::new(0.0, -400.0, 0.0), tangent: Vec3::NEG_Y },
+        ]);
+        let mut sctrl = TracksideTvCameraController::from_dls_or_driveline(Some(&synth_dls), &synth_dl);
+        // 1. Overlapping zones -> `.rposition` picks cam 101; `prop_kind == 4` moves eye_render across X (`-x_phys`), `prop_kind == 12` animates FOV `20 -> 60`.
+        let s101_a = sctrl.evaluate(20.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+        let s101_b = sctrl.evaluate(99.9, Vec3::ZERO, Vec3::ZERO, 0.016);
+        assert_eq!(s101_a.active_cam_id, 101, "A4-O4-3-TEST: .rposition must select overlapping later zone 101");
+        assert_eq!(s101_b.active_cam_id, 101);
+        assert!((s101_a.fov_deg - 20.0).abs() < 0.1 && (s101_b.fov_deg - 60.0).abs() < 0.2);
+        assert!(
+            (s101_a.eye_render - phys_to_render(Vec3::new(0.0, 0.0, 5.0))).length() < 1e-3
+                && (s101_b.eye_render - phys_to_render(Vec3::new(50.0, 0.0, 5.0))).length() < 0.2,
+            "A4-O4-3-TEST: prop_kind=4 spline must animate eye_render from (0,0,5) to (50,0,5)"
+        );
+        // 2. `prop_kind 1..=3` XYZ camera eye AND animated `TracksideLookAtNode` target (`target_id = 201`).
+        let s200_a = sctrl.evaluate(100.5, Vec3::ZERO, Vec3::ZERO, 0.016);
+        let s200_b = sctrl.evaluate(199.5, Vec3::ZERO, Vec3::ZERO, 0.016);
+        assert_eq!(s200_a.active_cam_id, 200);
+        assert!(
+            (s200_b.eye_render - s200_a.eye_render).length() > 40.0,
+            "A4-O4-3-TEST: prop_kind 1..=3 must animate eye_render (delta={})",
+            (s200_b.eye_render - s200_a.eye_render).length()
+        );
+        assert!(
+            (s200_b.target_render - s200_a.target_render).length() > 40.0,
+            "A4-O4-3-TEST: animated TracksideLookAtNode target must move with prop_kind 1..=3 (delta={})",
+            (s200_b.target_render - s200_a.target_render).length()
+        );
+        // 3. `prop_kind 5..=7` Euler animation rotates fixed-Euler camera direction & up vector.
+        let s300_a = sctrl.evaluate(200.5, Vec3::ZERO, Vec3::ZERO, 0.016);
+        let s300_b = sctrl.evaluate(299.5, Vec3::ZERO, Vec3::ZERO, 0.016);
+        assert_eq!(s300_a.active_cam_id, 300);
+        let dir_a = (s300_a.target_render - s300_a.eye_render).normalize();
+        let dir_b = (s300_b.target_render - s300_b.eye_render).normalize();
+        assert!(
+            dir_a.dot(dir_b) < 0.85 && s300_a.up_render.dot(s300_b.up_render) < 0.99,
+            "A4-O4-3-TEST: prop_kind 5..=7 must animate fixed-Euler camera orientation (dir_dot={}, up_dot={})",
+            dir_a.dot(dir_b),
+            s300_a.up_render.dot(s300_b.up_render)
+        );
     }
 }

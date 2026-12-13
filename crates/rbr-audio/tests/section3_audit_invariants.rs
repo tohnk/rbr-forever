@@ -3013,6 +3013,38 @@ fn r2_6_listener_relative_wheel_pan_flips_front_vs_rear_camera() {
             f_rl > 1e-4 && f_rl > f_rr * 1.15 && f_fr > f_fl * 1.15,
             "FMOD event:/wheel FL must flip L/R between rear ({f_rl:.5},{f_rr:.5}) and front ({f_fl:.5},{f_fr:.5})"
         );
+        // `A3-O4-2` / `A3-R4-BLK-2`: airborne (`wheel_grounded = false`) vs grounded (`wheel_grounded = true`)
+        // must produce IDENTICAL `event:/wheel` RMS (proving zero synthetic `0.14` airborne penalty).
+        let mut s_gnd = FmodBankSynth::load(&root, &resolved).unwrap().0;
+        let mut s_air = s_gnd.clone();
+        let p_gnd = AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            starter_active: false,
+            brake: 1.0,
+            speed_mps: 28.0,
+            camera_distance_m: 3.0,
+            has_per_wheel_state: true,
+            wheel_speeds_kmh: [100.0, 0.0, 0.0, 0.0],
+            wheel_grounded: [true, true, true, true],
+            wheel_pans: rear_pans,
+            interior_view: false,
+            ..AudioVehicleParams::default()
+        };
+        let p_air = AudioVehicleParams {
+            wheel_grounded: [false, false, false, false],
+            ..p_gnd
+        };
+        let mut max_gnd_air_diff = 0.0f32;
+        for _ in 0..9600 {
+            let (lg, rg) = s_gnd.next_stereo_sample(&p_gnd, 48_000.0, 1.0);
+            let (la, ra) = s_air.next_stereo_sample(&p_air, 48_000.0, 1.0);
+            max_gnd_air_diff = max_gnd_air_diff.max((lg - la).abs()).max((rg - ra).abs());
+        }
+        assert!(
+            max_gnd_air_diff < 1e-6,
+            "A3-O4-2: grounded vs airborne spinning wheel must produce identical FMOD output (max_diff={max_gnd_air_diff:.6})"
+        );
     }
 }
 
@@ -9018,8 +9050,24 @@ fn heldout_rerbr_wave3_audio_parity() {
             let b = e_tb.next_sample_full(&p_turbo, 48_000.0);
             diff_tb = diff_tb.max((a - b).abs());
         }
-        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0f65`) scales `turbo.wav` by 0.125.
+        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0f65`) scales `turbo.wav` by 0.125,
+        // and Chase `cam_scale = 0.05` scales `turbo.wav` by exact `0.05 / 0.125 = 0.40x`!
         assert!(diff_tb > 0.002, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
+        let p_na_chase = AudioVehicleParams { engine_cam_scale: 0.05, ..p_na };
+        let p_tb_chase = AudioVehicleParams { engine_cam_scale: 0.05, ..p_turbo };
+        let mut e_na_c = eng_stock.clone();
+        let mut e_tb_c = eng_stock.clone();
+        let mut diff_tb_chase = 0.0f32;
+        for _ in 0..4096 {
+            let a = e_na_c.next_sample_full(&p_na_chase, 48_000.0);
+            let b = e_tb_c.next_sample_full(&p_tb_chase, 48_000.0);
+            diff_tb_chase = diff_tb_chase.max((a - b).abs());
+        }
+        let tb_ratio = diff_tb / diff_tb_chase.max(1e-9);
+        assert!(
+            (tb_ratio - 2.5).abs() < 0.05,
+            "A3-O4-4/A3-R4-BLK-2: turbo.wav must scale by cam_scale (0.125 / 0.05 = 2.5x): tv={diff_tb:.5}, chase={diff_tb_chase:.5}, ratio={tb_ratio:.3}"
+        );
         let p_gear = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, ..p_na };
         let mut e_n = eng_stock.clone();
         let mut e_g = eng_stock.clone();

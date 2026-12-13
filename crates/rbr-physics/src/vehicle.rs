@@ -6316,6 +6316,26 @@ mod snapshot_tests {
             },
         );
         assert!(!pt.gear_engaged, "A2-O4-2: broken gear actuator must leave gear_engaged == false");
+        // A2-R4-3: broken actuator in popped-out Reverse above 3 m/s must NOT call reject_reverse_shift (0 -> 1).
+        pt.current_gear = 0;
+        pt.target_gear = 0;
+        pt.gear_engaged = false;
+        pt.gear_popped_out = true;
+        let _ = crate::drivetrain::step_powertrain(
+            &cfg,
+            &mut pt,
+            &mut dmg,
+            crate::drivetrain::PowertrainStepInput {
+                car_speed_mps: 10.0,
+                dt: FIXED_DT,
+                ..crate::drivetrain::PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(pt.current_gear, 0, "A2-R4-3: broken actuator must keep Reverse gear frozen at 0");
+        assert_eq!(pt.target_gear, 0);
+        assert!(!pt.gear_engaged);
+        assert!(pt.gear_popped_out, "A2-R4-3: broken actuator must not clear gear_popped_out");
+        assert!(!pt.last_shift_crunched);
         dmg.gear_actuator_intact = true;
 
         // A2-O4-3: Synchro/Dogbox miss-shift to Neutral clears prior `gear_popped_out` latch.
@@ -6357,9 +6377,30 @@ mod snapshot_tests {
         assert!(sim.is_engine_alive(), "A2-O4-4: is_engine_alive must read omega_smooth against unclamped 0.375*idle_omega");
         sim.reset_to_pose(&stage, Vec3::ZERO, Vec3::NEG_Y, false);
         assert_eq!(sim.powertrain.omega_smooth, 0.0, "A2-O4-4: CFH dead reset must sync omega_smooth = 0");
+        // A2-R4-2: `set_damage` must sync `omega_smooth` on BOTH dead (`0.0`) and repaired (`idle_omega`) transitions.
+        sim.powertrain.engine_omega = 150.0;
+        sim.powertrain.omega_smooth = 150.0;
+        sim.set_damage(crate::drivetrain::VehicleDamageState {
+            engine_alive: false,
+            oil_level: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(sim.powertrain.omega_smooth, 0.0, "A2-R4-2: set_damage dead must zero omega_smooth");
+        sim.set_damage(crate::drivetrain::VehicleDamageState {
+            engine_alive: true,
+            oil_level: 1.0,
+            ..Default::default()
+        });
+        let expected_idle = sim.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        assert!(
+            (sim.powertrain.omega_smooth - expected_idle).abs() < 1e-4,
+            "A2-R4-2: set_damage repair must restore omega_smooth to idle_omega ({expected_idle}), got {}",
+            sim.powertrain.omega_smooth
+        );
 
-        // A2-O4-5: VCU auto_shift: forces auto_clutch, Reverse pedal swap, 1->0 Reverse engage,
-        // 0<|v|<7 upshift suppress, and hold timer frozen during shift.
+        // A2-O4-5 / A2-R4-2: VCU auto_shift: forces auto_clutch in gear, Reverse pedal swap (strictly
+        // asymmetric pedals), NGP scaled `5000 * rpm_limit / 7800`, 1->0 Reverse engage, 0->1 Neutral timer,
+        // `upshift_rpm[g] == 0.0` skip with `cur_gear < max_gear`, 0<|v|<7 upshift suppress, and hold timer frozen during shift.
         let mut cfg_as = CarPhysicsConfig::from_documents(
             "outer_r4_autoshift".to_string(),
             StageSurface::Tarmac,
@@ -6370,25 +6411,107 @@ mod snapshot_tests {
         )
         .unwrap();
         cfg_as.engine.is_ngp_engine = true;
-        cfg_as.engine.rpm_limit = 7800.0;
+        cfg_as.engine.rpm_limit = 6240.0; // NGP engage_rpm = 5000 * 6240 / 7800 = 4000 RPM (< 5000)
         cfg_as.engine.upshift_rpm = [0.0, 0.0, 7000.0, 7200.0, 7200.0, 7200.0, 7200.0, 0.0];
         cfg_as.engine.downshift_rpm = [0.0, 0.0, 0.0, 4000.0, 4500.0, 5000.0, 5500.0, 6000.0];
         let mut sim_as = VehicleSim::new(cfg_as, TyreCompound::default_for(StageSurface::Tarmac), &stage, Vec3::ZERO, Vec3::NEG_Y);
-        // 1. Neutral + brake > 0.9 + RPM > 5000 -> auto-shifts into Reverse (0) and swaps pedals (brake drives engine, throttle lights brakes).
+        // 0. `eff_auto_clutch` forced true in gear even when `manual_clutch: true` (low RPM engages auto-clutch > 0.5).
+        sim_as.powertrain.current_gear = 2;
+        sim_as.powertrain.target_gear = 2;
+        sim_as.powertrain.gear_engaged = true;
+        sim_as.powertrain.engine_omega = 50.0; // low omega so auto-clutch disengages clutch
+        sim_as.powertrain.omega_smooth = 50.0;
+        sim_as.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 0.0,
+                brake: 0.0,
+                clutch: 0.0,
+                auto_shift: true,
+                manual_clutch: true,
+                ..CarInputs::default()
+            },
+        );
+        assert!(
+            sim_as.state.clutch_engagement < 0.5,
+            "A2-R4-2: auto_shift must force eff_auto_clutch=true in gear (disengaging clutch at low RPM) even with manual_clutch=true (got engagement={})",
+            sim_as.state.clutch_engagement
+        );
+        // 1. Neutral + brake > 0.9 + throttle = 0.0 + RPM = 4500 (> NGP 4000, < vanilla 5000):
+        //    engages Reverse (0), activates pedal swap, and keeps brake_lights_on == FALSE (raw throttle = 0.0)!
         sim_as.powertrain.current_gear = 1;
         sim_as.powertrain.target_gear = 1;
         sim_as.powertrain.gear_engaged = true;
-        sim_as.powertrain.engine_omega = 5500.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        sim_as.auto_shift_hold_s = 0.0;
+        sim_as.powertrain.engine_omega = 4500.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
         sim_as.powertrain.omega_smooth = sim_as.powertrain.engine_omega;
-        sim_as.step_fixed_once(&stage, CarInputs { throttle: 0.2, brake: 0.95, auto_shift: true, manual_clutch: true, ..CarInputs::default() });
-        assert_eq!(sim_as.powertrain.target_gear, 0, "A2-O4-5: auto_shift must engage Reverse from Neutral on brake > 0.9 & rpm > 5000");
+        sim_as.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 0.0,
+                brake: 0.95,
+                auto_shift: true,
+                manual_clutch: true,
+                ..CarInputs::default()
+            },
+        );
+        assert_eq!(
+            sim_as.powertrain.target_gear, 0,
+            "A2-O4-5/A2-R4-2: NGP auto_shift (rpm_limit=6240 -> engage_rpm=4000) must engage Reverse at 4500 RPM"
+        );
         assert!(sim_as.auto_reverse_pedal_swap, "A2-O4-5: Reverse must activate pedal swap");
-        assert!(sim_as.state.brake_lights_on, "A2-O4-5: swapped brake (raw throttle=0.2 > 0.1) must illuminate brake lights");
-        // 2. While shift is in progress (`current_gear != target_gear`), `auto_shift_hold_s` must NOT decrement.
+        assert!(
+            !sim_as.state.brake_lights_on,
+            "A2-R4-2: under Reverse pedal swap, raw brake=0.95/throttle=0.0 must NOT illuminate brake lights"
+        );
+        // 1b. With `auto_reverse_pedal_swap` active, raw throttle=0.2, raw brake=0.0 DOES illuminate brake lights.
         let hold_before = sim_as.auto_shift_hold_s;
         assert!(hold_before > 0.0);
-        sim_as.step_fixed_once(&stage, CarInputs { brake: 0.95, auto_shift: true, ..CarInputs::default() });
+        sim_as.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 0.2,
+                brake: 0.0,
+                auto_shift: true,
+                ..CarInputs::default()
+            },
+        );
+        assert!(
+            sim_as.state.brake_lights_on,
+            "A2-R4-2: under Reverse pedal swap, raw throttle=0.2/brake=0.0 MUST illuminate brake lights"
+        );
+        // 2. While shift is in progress (`current_gear != target_gear`), `auto_shift_hold_s` must NOT decrement.
         assert_eq!(sim_as.auto_shift_hold_s, hold_before, "A2-O4-5: auto_shift_hold_s must not drain during shift_in_progress");
+        // 2b. `0 -> 1` Reverse-to-Neutral timer (`|v| < 0.5 && raw_brake < 0.3` for `> 0.4 s`).
+        sim_as.powertrain.current_gear = 0;
+        sim_as.powertrain.target_gear = 0;
+        sim_as.powertrain.gear_engaged = true;
+        sim_as.auto_shift_hold_s = 0.0;
+        sim_as.auto_neutral_timer_s = 0.0;
+        sim_as.state.linear_vel_phys = Vec3::ZERO;
+        sim_as.state.forward_speed_mps = 0.0;
+        sim_as.powertrain.engine_omega = 900.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        sim_as.powertrain.omega_smooth = sim_as.powertrain.engine_omega;
+        // `FIXED_DT = 1/300 s` / `1/720 s` -> 400 substeps (> 0.4 s) at standstill (`handbrake = 1.0`).
+        for _ in 0..400 {
+            sim_as.step_fixed_once(
+                &stage,
+                CarInputs {
+                    throttle: 0.0,
+                    brake: 0.0,
+                    handbrake: 1.0,
+                    auto_shift: true,
+                    ..CarInputs::default()
+                },
+            );
+            if sim_as.powertrain.target_gear == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            sim_as.powertrain.target_gear, 1,
+            "A2-R4-2: Reverse at standstill with brake < 0.3 for > 0.4 s must return to Neutral (1)"
+        );
         // 3. Low-speed wheelspin (`0 < |v| < 7.0 m/s`) suppresses upshift even above upshift_rpm[2].
         sim_as.powertrain.current_gear = 2;
         sim_as.powertrain.target_gear = 2;
@@ -6399,5 +6522,15 @@ mod snapshot_tests {
         sim_as.powertrain.engine_omega = 7500.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
         sim_as.step_fixed_once(&stage, CarInputs { throttle: 1.0, auto_shift: true, ..CarInputs::default() });
         assert_eq!(sim_as.powertrain.target_gear, 2, "A2-O4-5: 0 < |v| < 7.0 m/s must suppress upshift");
+        // 4. `upshift_rpm[2] == 0.0` skips upshift even with `cur_gear = 2 < max_gear` and `|v| > 7 m/s`.
+        sim_as.config.engine.upshift_rpm[2] = 0.0;
+        sim_as.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+        sim_as.state.forward_speed_mps = 15.0;
+        sim_as.powertrain.engine_omega = 7500.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        sim_as.step_fixed_once(&stage, CarInputs { throttle: 1.0, auto_shift: true, ..CarInputs::default() });
+        assert_eq!(
+            sim_as.powertrain.target_gear, 2,
+            "A2-R4-2: authored upshift_rpm[2] == 0.0 must suppress upshift even when cur_gear < max_gear"
+        );
     }
 }

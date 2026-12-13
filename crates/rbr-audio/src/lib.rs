@@ -261,6 +261,7 @@ struct AtomicVehicleParams {
     all_wheels_offroad: AtomicBool,
     battery_health: AtomicU32,
     engine_cam_scale: AtomicU32,
+    in_replay: AtomicBool,
     mixer_engine: AtomicU32,
     mixer_codriver: AtomicU32,
     mixer_effects: AtomicU32,
@@ -338,6 +339,7 @@ impl AtomicVehicleParams {
             all_wheels_offroad: AtomicBool::new(init.all_wheels_offroad),
             battery_health: AtomicU32::new(init.battery_health.to_bits()),
             engine_cam_scale: AtomicU32::new(init.engine_cam_scale.to_bits()),
+            in_replay: AtomicBool::new(init.in_replay),
             mixer_engine: AtomicU32::new(1.0f32.to_bits()),
             mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
             mixer_effects: AtomicU32::new(1.0f32.to_bits()),
@@ -533,6 +535,7 @@ impl AtomicVehicleParams {
             sanitize_f32(p.engine_cam_scale, 0.0).to_bits(),
             Ordering::Relaxed,
         );
+        self.in_replay.store(p.in_replay, Ordering::Relaxed);
     }
 
     fn set_master_volume(&self, vol: f32) {
@@ -711,6 +714,7 @@ impl AtomicVehicleParams {
                 all_wheels_offroad: self.all_wheels_offroad.load(Ordering::Relaxed),
                 battery_health: f32::from_bits(self.battery_health.load(Ordering::Relaxed)),
                 engine_cam_scale: f32::from_bits(self.engine_cam_scale.load(Ordering::Relaxed)),
+                in_replay: self.in_replay.load(Ordering::Relaxed),
             },
             param_gen,
         )
@@ -2674,6 +2678,7 @@ impl AudioEngine {
                 }),
                 battery_health: sanitize_f32(vehicle.damage.battery_health, 1.0).clamp(0.0, 1.0),
                 engine_cam_scale: self.engine_cam_scale,
+                in_replay: false,
             },
             cur_gen,
         );
@@ -2801,6 +2806,7 @@ impl AudioEngine {
                 all_wheels_offroad: frame.all_wheels_offroad,
                 battery_health: 1.0,
                 engine_cam_scale: self.engine_cam_scale,
+                in_replay: true,
             },
             cur_gen,
         );
@@ -3123,6 +3129,7 @@ impl AudioEngine {
         self.heli_use_cockpit_clip = false;
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
+        self.shared_params.in_replay.store(false, Ordering::Relaxed);
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
@@ -3152,6 +3159,7 @@ impl AudioEngine {
         self.heli_use_cockpit_clip = false;
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
+        self.shared_params.in_replay.store(false, Ordering::Relaxed);
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
     }
@@ -6527,24 +6535,44 @@ OutsideVolume = 0.0
         assert_eq!(evp.get("car_speed"), 95.0);
         assert_eq!(evp.get("speed"), 0.0);
 
-        // A3-O4-4: retail `cam_scale` ratios Interior (0.65) > Chase/TV (0.125) > Bumper/Bonnet (0.05).
+        // A3-O4-4: retail `cam_scale` ratios Interior/Bumper/Bonnet (0.65) > FreeFly/TV/Heli (0.125) > Chase/ChaseFar (0.05).
         let p_int = AudioVehicleParams {
             interior_view: true,
             ..Default::default()
         };
-        let p_chase = AudioVehicleParams {
+        let p_tv = AudioVehicleParams {
             interior_view: false,
             engine_cam_scale: 0.125,
             ..Default::default()
         };
-        let p_bumper = AudioVehicleParams {
+        let p_chase = AudioVehicleParams {
             interior_view: false,
             engine_cam_scale: 0.05,
             ..Default::default()
         };
         assert!((mixer::retail_engine_cam_scale(&p_int) - 0.65).abs() < 1e-6);
-        assert!((mixer::retail_engine_cam_scale(&p_chase) - 0.125).abs() < 1e-6);
-        assert!((mixer::retail_engine_cam_scale(&p_bumper) - 0.05).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_tv) - 0.125).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_chase) - 0.05).abs() < 1e-6);
+
+        // A3-R4-BLK-1: `AudioEngine::update_replay_frame` sets `in_replay = true` (even when `music_mode == Off`),
+        // and `update_vehicle_spatial` clears `in_replay = false`, so unpaused replay birds & refl_rpm_ramp work in rbr-viewer!
+        eng.set_music_mode(MusicMode::Off);
+        eng.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 2000.0,
+            camera_distance_m: 80.0,
+            interior_view: false,
+            paused: false,
+            ..Default::default()
+        });
+        assert!(
+            eng.shared_params.load_with_gen().0.in_replay,
+            "A3-R4-BLK-1: update_replay_frame must set in_replay=true even when MusicMode::Off"
+        );
+        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], false, 80.0, 0.0, 0.0, [0.0; 4]);
+        assert!(
+            !eng.shared_params.load_with_gen().0.in_replay,
+            "A3-R4-BLK-1: update_vehicle_spatial must clear in_replay=false"
+        );
 
         // A3-O4-5: Stage events (`FalseStart`, `SplitCrossed`, `StageFinished`, empty impact) emit ZERO chimes/cheers.
         eng.reset_stage_audio();
@@ -6577,10 +6605,11 @@ OutsideVolume = 0.0
         assert!((wiper_gain.unwrap_or(0.0) - 0.8).abs() < 1e-5, "A3-O4-8: wiper_engine gain must be 1.0 * amp");
 
         // Sibling (`A6-O4-11`): `AudioMixerGains::from_ini_section` ignores NaN/Inf without zeroing valid base.
-        let nan_doc = rbr_formats::ini::IniDoc::parse_str("[AUDIO]\nengine_vol = NaN\ntry = inf\ncodriver_vol = inf\n");
+        let nan_doc = rbr_formats::ini::IniDoc::parse_str("[AUDIO]\nengine_vol = NaN\ntyres_vol = inf\ncodriver_vol = inf\n");
         let base = AudioMixerGains::default();
         let parsed = AudioMixerGains::from_ini_section(nan_doc.section("AUDIO").unwrap(), base);
         assert!((parsed.engine - base.engine).abs() < 1e-6);
+        assert!((parsed.tyres - base.tyres).abs() < 1e-6);
         assert!((parsed.codriver - base.codriver).abs() < 1e-6);
     }
 }

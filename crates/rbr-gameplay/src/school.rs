@@ -265,6 +265,24 @@ pub struct RallySchoolLesson {
 }
 
 impl RallySchoolLesson {
+    /// Pure retail medal evaluator matching `RBR!0x00498387` (`A4-O4-5` / `A4-O4-5-REV`):
+    /// untimed lessons (`gold == 0 && silver == 0`) award Gold; timed lessons award Gold (`<= t0`),
+    /// Silver (`<= t1`), and Fail (`> t1`, never awarding Bronze for `t1 < t <= t2`).
+    /// Returns [`SchoolMedal::None`] for non-finite or non-positive (`<= 0.0`) times.
+    #[must_use]
+    pub fn grade_for_time(&self, time_s: f32) -> SchoolMedal {
+        if !time_s.is_finite() || time_s <= 0.0 {
+            return SchoolMedal::None;
+        }
+        if (self.gold_time_s <= 0.0 && self.silver_time_s <= 0.0) || time_s <= self.gold_time_s {
+            SchoolMedal::Gold
+        } else if time_s <= self.silver_time_s {
+            SchoolMedal::Silver
+        } else {
+            SchoolMedal::None
+        }
+    }
+
     /// Evaluates medal grade for a completed run time `time_s` matching retail `RBR!0x00498387`
     /// (`A4-O4-5`): untimed lessons (`gold == 0 && silver == 0`) award Gold; timed lessons award
     /// Gold (`<= t0`), Silver (`<= t1`), and Fail (`> t1`, never awarding Bronze for `t1 < t <= t2`).
@@ -273,15 +291,7 @@ impl RallySchoolLesson {
         if !time_s.is_finite() || time_s <= 0.0 {
             return SchoolMedal::None;
         }
-        let earned = if (self.gold_time_s <= 0.0 && self.silver_time_s <= 0.0)
-            || time_s <= self.gold_time_s
-        {
-            SchoolMedal::Gold
-        } else if time_s <= self.silver_time_s {
-            SchoolMedal::Silver
-        } else {
-            SchoolMedal::None
-        };
+        let earned = self.grade_for_time(time_s);
         if self.best_time_s.is_none_or(|b| time_s < b) {
             self.best_time_s = Some(time_s);
         }

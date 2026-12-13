@@ -394,7 +394,8 @@ impl OpenRbrVrConfig {
 
         if let Some(oxr) = root.get("OpenXR").and_then(TomlValue::as_table) {
             if let Some(v) = oxr.get("worldScale").and_then(TomlValue::as_i64) {
-                cfg.world_scale = v as i32;
+                // `openRBRVR.dll!0x1007b8ce..0x1007b8e6` (`A1-R4-1`): explicit `[500, 1500]` clamp.
+                cfg.world_scale = (v as i32).clamp(500, 1500);
             }
             if let Some(v) = oxr.get("quadViewRendering").and_then(TomlValue::as_bool) {
                 cfg.quad_view_rendering = v;
@@ -409,7 +410,8 @@ impl OpenRbrVrConfig {
                 cfg.motion_compensation = v;
             }
             if let Some(v) = oxr.get("predictionDampening").and_then(TomlValue::as_i64) {
-                cfg.prediction_dampening = v;
+                // `openRBRVR.dll!0x1007b71b..0x1007b733` (`A1-R4-1`): explicit `[0, 100]` clamp.
+                cfg.prediction_dampening = v.clamp(0, 100);
             }
             if let Some(v) = oxr
                 .get("xrApiPathModification")
@@ -794,14 +796,27 @@ adjustDisplayTimeMs = -4
         assert_eq!(cfg.desktop_window_mode, VrDesktopWindowMode::Static);
         assert_eq!(cfg.debug_mode, VrDebugMode::FpsOnly);
         assert_eq!(cfg.desktop_eye, VrDesktopEye::Right);
-        // `A1-O4-12` (`openRBRVR.dll!0x10090762..0x100908e0`): TOML fields are stored unclamped.
-        assert_eq!(cfg.world_scale, 2500, "worldScale stored unclamped");
+        // `openRBRVR.dll!0x1007b8ce..0x1007b8e6` & `0x1007b71b..0x1007b733` (`A1-R4-1`):
+        // `worldScale` explicitly clamps `[500, 1500]` and `predictionDampening` clamps `[0, 100]`.
+        assert_eq!(cfg.world_scale, 1500, "worldScale clamped to [500, 1500]");
         assert_eq!(
-            cfg.prediction_dampening, 180,
-            "predictionDampening stored unclamped"
+            cfg.prediction_dampening, 100,
+            "predictionDampening clamped to [0, 100]"
         );
-        let ss_cfg = OpenRbrVrConfig::parse_toml("[gfx.default]\nsuperSampling = 5.0\n").unwrap();
-        assert!((ss_cfg.resolve_gfx_for_stage(0).super_sampling - 5.0).abs() < 1e-5);
+        // `A1-O4-12` / `A1-R4-2`: the 5 genuinely unclamped `openRBRVR.dll` parse fields
+        // (`lockToHorizon`, `desktopWindowSize`, `peripheralAntiAliasing`, `[gfx.*].superSampling`,
+        // `[gfx.*].antiAliasing`) preserve out-of-range values verbatim.
+        let unclamped_cfg = OpenRbrVrConfig::parse_toml(
+            "lockToHorizon = 12\ndesktopWindowSize = 200\n\
+             [OpenXR]\nperipheralAntiAliasing = 16\n\
+             [gfx.default]\nsuperSampling = 5.0\nantiAliasing = 16\n",
+        )
+        .unwrap();
+        assert_eq!(unclamped_cfg.lock_to_horizon, 12);
+        assert_eq!(unclamped_cfg.desktop_window_size, 200);
+        assert_eq!(unclamped_cfg.peripheral_anti_aliasing, 16);
+        assert!((unclamped_cfg.resolve_gfx_for_stage(0).super_sampling - 5.0).abs() < 1e-5);
+        assert_eq!(unclamped_cfg.resolve_gfx_for_stage(0).anti_aliasing, 16);
         assert!(cfg.three_dof);
         assert!(cfg.always_render_particles_in_replay);
         assert!(!cfg.xr_api_path_modification);
