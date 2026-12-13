@@ -2447,13 +2447,20 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
             .map(|&idx| u64::from(img[idx * 4]))
             .sum()
     };
+    let (m1_nofog_night, _) = make_scatter_img(1, false, [0.0, 0.0, -1.0], 1.0);
+    let r_m1_nofog_day = sum_particle_red(&img_sun_front);
+    let r_m1_nofog_night = sum_particle_red(&m1_nofog_night);
+    assert!(
+        r_m1_nofog_day > 500 && r_m1_nofog_night * 2 < r_m1_nofog_day,
+        "A5-R4-4-TEST: scatter_mode=1 use_fog=false must darken o_d1 by day_scale_srgb at night (day_r={r_m1_nofog_day}, night_r={r_m1_nofog_night})"
+    );
     let (m1_day, _) = make_scatter_img(1, true, [0.0, 0.0, -1.0], 0.0);
     let (m1_night, _) = make_scatter_img(1, true, [0.0, 0.0, -1.0], 1.0);
     let r_m1_day = sum_particle_red(&m1_day);
     let r_m1_night = sum_particle_red(&m1_night);
     assert!(
         r_m1_day > 500 && r_m1_night * 3 < r_m1_day,
-        "A5-R4-4: scatter_mode=1 must darken o_d1 & retail_fog_color at night (day_r={r_m1_day}, night_r={r_m1_night})"
+        "A5-R4-4: scatter_mode=1 use_fog=true must darken retail_fog_color at night (day_r={r_m1_day}, night_r={r_m1_night})"
     );
     let (m0_day, _) = make_scatter_img(0, true, [0.0, 1.0, 0.0], 0.0);
     let (m0_night, _) = make_scatter_img(0, true, [0.0, 1.0, 0.0], 1.0);

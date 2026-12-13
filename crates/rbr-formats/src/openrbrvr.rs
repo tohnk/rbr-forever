@@ -797,11 +797,21 @@ adjustDisplayTimeMs = -4
         assert_eq!(cfg.debug_mode, VrDebugMode::FpsOnly);
         assert_eq!(cfg.desktop_eye, VrDesktopEye::Right);
         // `openRBRVR.dll!0x1007b8ce..0x1007b8e6` & `0x1007b71b..0x1007b733` (`A1-R4-1`):
-        // `worldScale` explicitly clamps `[500, 1500]` and `predictionDampening` clamps `[0, 100]`.
-        assert_eq!(cfg.world_scale, 1500, "worldScale clamped to [500, 1500]");
+        // `worldScale` explicitly clamps `[500, 1500]` and `predictionDampening` clamps `[0, 100]`
+        // on BOTH upper and lower bounds.
+        assert_eq!(cfg.world_scale, 1500, "worldScale upper clamp to 1500");
         assert_eq!(
             cfg.prediction_dampening, 100,
-            "predictionDampening clamped to [0, 100]"
+            "predictionDampening upper clamp to 100"
+        );
+        let low_clamp_cfg = OpenRbrVrConfig::parse_toml(
+            "[OpenXR]\nworldScale = 100\npredictionDampening = -20\n",
+        )
+        .unwrap();
+        assert_eq!(low_clamp_cfg.world_scale, 500, "worldScale lower clamp to 500");
+        assert_eq!(
+            low_clamp_cfg.prediction_dampening, 0,
+            "predictionDampening lower clamp to 0"
         );
         // `A1-O4-12` / `A1-R4-2`: the 5 genuinely unclamped `openRBRVR.dll` parse fields
         // (`lockToHorizon`, `desktopWindowSize`, `peripheralAntiAliasing`, `[gfx.*].superSampling`,

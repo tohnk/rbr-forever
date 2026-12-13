@@ -868,8 +868,41 @@ mod tests {
                 f_start.fov_deg,
                 f_end.fov_deg
             );
-            // `A4-O4-3-TEST`: on `track-10_O.dls` `cam_id = 29818` also has an authored `prop_kind == 4`
-            // spline arc-length channel animating `eye_render`!
+            // `A4-O4-3-TEST` / `A4-R4-BLK-1`: on `track-10_O.dls` `cam_id = 29818` also has an authored
+            // `prop_kind == 4` spline arc-length channel animating `eye_render` — verify exact Hermite
+            // spline position at `d_start` and confirm it diverges sharply from linear `sample_polyline`.
+            let cam_node = dls
+                .camera_nodes
+                .iter()
+                .find(|n| n.id == fov_zone.cam_id)
+                .expect("cam node for fov_zone");
+            let cam_spline = dls
+                .camera_splines
+                .iter()
+                .find(|s| s.group_id == cam_node.path_group && s.spline_id == cam_node.path_spline)
+                .expect("camera spline for fov_zone");
+            let dl_set = dls
+                .animation_sets
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("Driveline"))
+                .expect("Driveline animation set");
+            let pk4_ch = dl_set
+                .property_channels
+                .iter()
+                .find(|c| c.target_id == fov_zone.cam_id && c.prop_kind == 4)
+                .expect("authored prop_kind=4 spline channel on fov_zone");
+            let expected_arc_m = pk4_ch.sample(d_start).expect("pk4 sample at d_start");
+            let expected_start_eye =
+                phys_to_render(Vec3::from(cam_spline.eval_at_distance(expected_arc_m).unwrap()));
+            let u_start = ((d_start - fov_zone.enter_m) / (fov_zone.exit_m - fov_zone.enter_m)).clamp(0.0, 1.0);
+            let fallback_poly_eye = phys_to_render(sample_polyline(&fov_zone.path_points_phys, u_start));
+            assert!(
+                (f_start.eye_render - expected_start_eye).length() < 0.5
+                    && (f_start.eye_render - fallback_poly_eye).length() > 50.0,
+                "A4-O4-3-TEST: prop_kind=4 must evaluate Hermite spline arc_m={expected_arc_m} (err={}, poly_gap={})",
+                (f_start.eye_render - expected_start_eye).length(),
+                (f_start.eye_render - fallback_poly_eye).length()
+            );
             assert!(
                 (f_start.eye_render - f_end.eye_render).length() > 1.0,
                 "A4-O4-3-TEST: authored prop_kind=4 spline channel must animate eye_render across zone {} (delta={})",
@@ -975,8 +1008,9 @@ mod tests {
                 ],
                 animation_triggers: Vec::new(),
                 property_channels: vec![
-                    // cam 101: `prop_kind == 4` spline arc-length `0 -> 50 m` + `prop_kind == 12` FOV `20 -> 60 deg`
-                    lin_ch(101, 4, 20.0, 0.0, 100.0, 50.0),
+                    // cam 101: reversed `prop_kind == 4` spline arc-length `50 -> 0 m` (diverges 50 m
+                    // from linear `sample_polyline` fallback `0 -> 50 m`!) + `prop_kind == 12` FOV `20 -> 60 deg`
+                    lin_ch(101, 4, 20.0, 50.0, 100.0, 0.0),
                     lin_ch(101, 12, 20.0, 20.0, 100.0, 60.0),
                     // cam 200: `prop_kind 1..=3` XYZ eye `(0,0,5) -> (30,-40,15)`
                     lin_ch(200, 1, 100.0, 0.0, 200.0, 30.0),
@@ -1043,42 +1077,64 @@ mod tests {
             crate::driveline::DrivelineSample { distance_m: 400.0, position: Vec3::new(0.0, -400.0, 0.0), tangent: Vec3::NEG_Y },
         ]);
         let mut sctrl = TracksideTvCameraController::from_dls_or_driveline(Some(&synth_dls), &synth_dl);
-        // 1. Overlapping zones -> `.rposition` picks cam 101; `prop_kind == 4` moves eye_render across X (`-x_phys`), `prop_kind == 12` animates FOV `20 -> 60`.
+        // 1. Overlapping zones -> `.rposition` picks cam 101; reversed `prop_kind == 4` moves
+        //    `eye_render` from `(50,0,5)` to `(0.0625,0,5)` (49.9 m from `sample_polyline`),
+        //    `prop_kind == 12` animates FOV `20 -> 60`.
         let s101_a = sctrl.evaluate(20.0, Vec3::ZERO, Vec3::ZERO, 0.016);
         let s101_b = sctrl.evaluate(99.9, Vec3::ZERO, Vec3::ZERO, 0.016);
         assert_eq!(s101_a.active_cam_id, 101, "A4-O4-3-TEST: .rposition must select overlapping later zone 101");
         assert_eq!(s101_b.active_cam_id, 101);
         assert!((s101_a.fov_deg - 20.0).abs() < 0.1 && (s101_b.fov_deg - 60.0).abs() < 0.2);
         assert!(
-            (s101_a.eye_render - phys_to_render(Vec3::new(0.0, 0.0, 5.0))).length() < 1e-3
-                && (s101_b.eye_render - phys_to_render(Vec3::new(50.0, 0.0, 5.0))).length() < 0.2,
-            "A4-O4-3-TEST: prop_kind=4 spline must animate eye_render from (0,0,5) to (50,0,5)"
+            (s101_a.eye_render - phys_to_render(Vec3::new(50.0, 0.0, 5.0))).length() < 1e-3
+                && (s101_b.eye_render - phys_to_render(Vec3::new(0.0625, 0.0, 5.0))).length() < 1e-3,
+            "A4-O4-3-TEST: reversed prop_kind=4 spline must evaluate (50,0,5)->(0.0625,0,5) (got a={:?}, b={:?})",
+            s101_a.eye_render,
+            s101_b.eye_render
         );
-        // 2. `prop_kind 1..=3` XYZ camera eye AND animated `TracksideLookAtNode` target (`target_id = 201`).
+        // 2. `prop_kind 1..=3` XYZ camera eye AND animated `TracksideLookAtNode` target (`target_id = 201`):
+        //    exact vector match discriminates every individual axis `pk = 1, 2, 3`.
         let s200_a = sctrl.evaluate(100.5, Vec3::ZERO, Vec3::ZERO, 0.016);
         let s200_b = sctrl.evaluate(199.5, Vec3::ZERO, Vec3::ZERO, 0.016);
         assert_eq!(s200_a.active_cam_id, 200);
+        let f200 = 99.5_f32 / 100.0;
+        let exp_s200_eye = phys_to_render(Vec3::new(30.0 * f200, -40.0 * f200, 5.0 + 10.0 * f200));
+        let exp_s200_tgt = phys_to_render(Vec3::new(
+            5.0 - 20.0 * f200,
+            -10.0 - 50.0 * f200,
+            1.0 + 3.0 * f200,
+        ));
         assert!(
-            (s200_b.eye_render - s200_a.eye_render).length() > 40.0,
-            "A4-O4-3-TEST: prop_kind 1..=3 must animate eye_render (delta={})",
-            (s200_b.eye_render - s200_a.eye_render).length()
+            (s200_b.eye_render - exp_s200_eye).length() < 1e-2,
+            "A4-O4-3-TEST: prop_kind 1..=3 eye_render must match exact XYZ ({:?} vs {:?})",
+            s200_b.eye_render,
+            exp_s200_eye
         );
         assert!(
-            (s200_b.target_render - s200_a.target_render).length() > 40.0,
-            "A4-O4-3-TEST: animated TracksideLookAtNode target must move with prop_kind 1..=3 (delta={})",
-            (s200_b.target_render - s200_a.target_render).length()
+            (s200_b.target_render - exp_s200_tgt).length() < 1e-2,
+            "A4-O4-3-TEST: animated TracksideLookAtNode target must match exact XYZ ({:?} vs {:?})",
+            s200_b.target_render,
+            exp_s200_tgt
         );
-        // 3. `prop_kind 5..=7` Euler animation rotates fixed-Euler camera direction & up vector.
+        // 3. `prop_kind 5..=7` Euler animation: exact `(dir, up)` match discriminates every
+        //    individual Euler channel `pk = 5, 6, 7`.
         let s300_a = sctrl.evaluate(200.5, Vec3::ZERO, Vec3::ZERO, 0.016);
         let s300_b = sctrl.evaluate(299.5, Vec3::ZERO, Vec3::ZERO, 0.016);
         assert_eq!(s300_a.active_cam_id, 300);
-        let dir_a = (s300_a.target_render - s300_a.eye_render).normalize();
         let dir_b = (s300_b.target_render - s300_b.eye_render).normalize();
+        let f300 = 99.5_f32 / 100.0;
+        let (exp_fwd_phys, exp_up_phys) = fixed_basis_from_euler([
+            (25.0 * f300).to_radians(),
+            (15.0 * f300).to_radians(),
+            (70.0 * f300).to_radians(),
+        ]);
+        let exp_dir_b = phys_to_render(exp_fwd_phys).normalize();
+        let exp_up_b = phys_to_render(exp_up_phys).normalize();
         assert!(
-            dir_a.dot(dir_b) < 0.85 && s300_a.up_render.dot(s300_b.up_render) < 0.99,
-            "A4-O4-3-TEST: prop_kind 5..=7 must animate fixed-Euler camera orientation (dir_dot={}, up_dot={})",
-            dir_a.dot(dir_b),
-            s300_a.up_render.dot(s300_b.up_render)
+            (dir_b - exp_dir_b).length() < 1e-2 && (s300_b.up_render - exp_up_b).length() < 1e-2,
+            "A4-O4-3-TEST: prop_kind 5..=7 must match exact fixed_basis_from_euler (dir_err={}, up_err={})",
+            (dir_b - exp_dir_b).length(),
+            (s300_b.up_render - exp_up_b).length()
         );
     }
 }

@@ -35966,9 +35966,11 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 r.car_shadow_factor()
             );
         };
-        // 4a. Live CFH (`outside_assist_car_reset`): `break_skid_anchors` purges the 16 dust
-        //     particles (leaving at most 0..3 fresh idle exhaust puffs) AND `prime_car_shadow_for_rig`
-        //     re-primes all 5 slots from poisoned `1.0` to shaded `track-73_M` start (`~0.23 < 0.5`).
+        // 4a. Live CFH (`outside_assist_car_reset`): advance 9 ticks (`0.45 s`) to just before the
+        //     `0.50 s` car-reset dispatch, THEN spawn 16 dust particles + poison `car_shadow_ring` to
+        //     `1.0` and step EXACTLY ONE frame (`0.05 s` crossing `0.50 s`):
+        //     - Without `break_skid_anchors`: 16 particles (`>= 0.45 s` life) stay alive (`>= 12 >= 4`).
+        //     - Without `prime_car_shadow_for_rig`: 1 sample into reset `[1.0; 5]` gives `>= 0.60 >= 0.5`.
         {
             let rig = app.rig.as_mut().unwrap();
             rig.session.set_outside_assistance_rule(
@@ -35980,27 +35982,45 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 .trigger_call_for_help_at_velocity(glam::Vec3::ZERO)
                 .expect("CFH allowed");
         }
-        spawn_test_particles_and_poison_shadow(app.renderer.as_mut().unwrap());
-        let mut cfh_cleared = false;
-        for _ in 0..25 {
+        for _ in 0..9 {
             app.step_live_drive_frame(
                 0.05,
                 rbr_physics::CarInputs::default(),
                 crate::input::PadActions::default(),
                 false,
             );
-            let r = app.renderer.as_ref().unwrap();
-            if r.effect_counts().1 < 4 && r.car_shadow_factor() < 0.5 {
-                cfh_cleared = true;
-                break;
-            }
         }
+        let pre_reset_age = app
+            .rig
+            .as_ref()
+            .unwrap()
+            .session
+            .pending_outside_assistance_age_s()
+            .expect("CFH still pending before 0.50s");
         assert!(
-            cfh_cleared,
-            "A6-O4-2-TEST: CFH outside_assist_car_reset must call break_skid_anchors & re-prime car_shadow_ring (parts={}, shadow={})",
-            app.renderer.as_ref().unwrap().effect_counts().1,
-            app.renderer.as_ref().unwrap().car_shadow_factor()
+            pre_reset_age > 0.44 && pre_reset_age < 0.50,
+            "precondition: expected CFH age just before 0.50s reset (got {pre_reset_age})"
         );
+        spawn_test_particles_and_poison_shadow(app.renderer.as_mut().unwrap());
+        app.step_live_drive_frame(
+            0.05,
+            rbr_physics::CarInputs::default(),
+            crate::input::PadActions::default(),
+            false,
+        );
+        {
+            let r = app.renderer.as_ref().unwrap();
+            assert!(
+                r.effect_counts().1 < 4,
+                "A6-O4-2-TEST: single CFH reset tick must purge airborne particles via break_skid_anchors (got {})",
+                r.effect_counts().1
+            );
+            assert!(
+                r.car_shadow_factor() < 0.5,
+                "A6-O4-2-TEST: single CFH reset tick must re-prime all 5 car_shadow_ring slots via prime_car_shadow_for_rig (got {})",
+                r.car_shadow_factor()
+            );
+        }
 
         // 5. `A6-O4-SIBLING-TESTS` (live drive hotkey `0.05` clamp + profile disk persistence):
         {
@@ -36071,6 +36091,67 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             !r_bmp.bumper_camera_mode(),
             "A6-O4-5: active custom PaceNote camera preset must clear bumper_camera_mode"
         );
+
+        // 6b. `A6-R4-BLK-4` (`A6-O4-1-REV`): finished-rig `update_backdrop_scene` teardown
+        //     (`main.rs:10212-10215`) clears both `self.impact_fade_alpha` and `renderer.impact_fade_alpha()`.
+        {
+            let prev_no_3d = app.cli.no_3d_backdrop;
+            app.cli.no_3d_backdrop = false;
+            app.menu.active_tab = rbr_render::MenuTab::Rally;
+            app.menu.rally_sub_page = crate::menu::RallySubPage::TrophyRoom;
+            app.rig.as_mut().unwrap().session.phase =
+                rbr_gameplay::StagePhase::Finished(rbr_gameplay::StageResult {
+                    raw_time_s: 60.0,
+                    penalties_s: 0.0,
+                    total_time_s: 60.0,
+                    split1_s: None,
+                    split2_s: None,
+                    false_start: false,
+                    resets_count: 0,
+                    impact_count: 0,
+                    tyres_changed: 0,
+                    max_speed_kmh: 120.0,
+                    retired_reason: None,
+                });
+            let (bd_key, _, _) =
+                super::desired_backdrop_for_menu(&root, &app.menu).expect("trophy room backdrop");
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((
+                1u64,
+                Ok(super::LoadedBackdropBundle {
+                    scene: super::empty_scene_for_root(&root),
+                    arp: None,
+                    dls: None,
+                    col_floor_z: None,
+                }),
+            ))
+            .unwrap();
+            app.backdrop_loader.desired_key = Some(bd_key.clone());
+            app.backdrop_loader.active_job = Some(super::BackdropLoadJob {
+                key: bd_key,
+                generation: 1,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                rx,
+            });
+            app.impact_fade_alpha = 0.68;
+            app.renderer.as_mut().unwrap().set_impact_fade_alpha(0.68);
+            app.update_backdrop_scene(0.016);
+            assert!(
+                app.rig.is_none(),
+                "precondition: finished-rig update_backdrop_scene must tear down finished rig"
+            );
+            assert_eq!(
+                app.impact_fade_alpha, 0.0,
+                "A6-R4-BLK-4: finished-rig update_backdrop_scene teardown must clear self.impact_fade_alpha"
+            );
+            assert_eq!(
+                app.renderer.as_ref().unwrap().impact_fade_alpha(),
+                0.0,
+                "A6-R4-BLK-4: finished-rig update_backdrop_scene teardown must clear renderer.impact_fade_alpha()"
+            );
+            app.clear_backdrop_scene();
+            app.cli.no_3d_backdrop = prev_no_3d;
+        }
 
         // 7. `A6-O4-2-TEST` & `A6-O4-SIBLING-TESTS` (Replay `seek_replay_to`, replay wrap discontinuity,
         //    replay hotkey `0.05` + persistence, AND `sync_renderer_to_replay_pose_with_cam` custom cam):
@@ -36180,6 +36261,14 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             );
         }
         // 7d. Replay hotkey `apply_pacenote_lead_hotkey_delta` (`0.05` floor + active profile disk persistence):
+        //     Reset on-disk `HotkeyProf.pro` back to `1.5` first so replay persistence is proven fresh.
+        {
+            let mut p_reset = rbr_formats::profile::DriverProfile::new("HotkeyProf");
+            p_reset.pacenote_lead_s = 1.5;
+            p_reset
+                .save_pro(&tmp_saves.join("profiles/HotkeyProf.pro"))
+                .unwrap();
+        }
         app.menu.pacenote_lead_s = 0.25;
         app.apply_pacenote_lead_hotkey_delta(false, true);
         assert!(
@@ -36195,6 +36284,21 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             (disk_lead_r - 0.05).abs() < 1e-4,
             "A6-O4-SIBLING-TESTS: replay pacenote hotkey must persist 0.05 to active profile (got {disk_lead_r})"
+        );
+
+        // 8. `A6-R4-BLK-4` (`A6-O4-1-REV`): `commit_game_root_hot_swap` (`main.rs:11362-11365`)
+        //    clears BOTH `self.impact_fade_alpha` and `renderer.impact_fade_alpha()` (renderer is not reloaded).
+        app.impact_fade_alpha = 0.73;
+        app.renderer.as_mut().unwrap().set_impact_fade_alpha(0.73);
+        assert!(app.commit_game_root_hot_swap(root.to_path_buf()));
+        assert_eq!(
+            app.impact_fade_alpha, 0.0,
+            "A6-R4-BLK-4: commit_game_root_hot_swap must clear self.impact_fade_alpha"
+        );
+        assert_eq!(
+            app.renderer.as_ref().unwrap().impact_fade_alpha(),
+            0.0,
+            "A6-R4-BLK-4: commit_game_root_hot_swap must clear renderer.impact_fade_alpha()"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

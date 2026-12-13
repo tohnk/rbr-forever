@@ -7424,24 +7424,24 @@ udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
         assert!((damping_ratio - (-0.1)).abs() < 1e-6);
 
         // A1-O4-2 / A1-R4-2: CookTorranceM = 0 preserved verbatim (not clamped to 0.001) & all
-        // shader settings stored unclamped per `HedgeHog3D.dll!0x1007b5db..0x1007b7ce`.
+        // shader settings stored unclamped (> 32.0, < 0.0, > 128.0) per `HedgeHog3D.dll!0x1007b5db..0x1007b7ce`.
         let sh_doc = IniDoc::parse_str(
             "[CarPaintInt]\nCookTorranceM = 0\n\
-             [CarPaint]\nCookTorranceM = 200.0\nKa = 5.0\nKd = 6.0\nKf = 7.0\n\
-             CookTorranceB = 12.0\nCookTorranceKs = 9.0\nFresnelMin = -0.5\n\
-             FresnelMax = 3.0\nFresnelPower = 40.0\n",
+             [CarPaint]\nCookTorranceM = 200.0\nKa = 41.0\nKd = 42.0\nKf = 43.0\n\
+             CookTorranceB = 44.0\nCookTorranceKs = 45.0\nFresnelMin = -0.5\n\
+             FresnelMax = 46.0\nFresnelPower = 40.0\n",
         );
         let sh = parse_car_shader_settings(&sh_doc);
         assert_eq!(sh.materials.get("carpaintint").unwrap().cook_torrance_m, 0.0);
         let cp = sh.materials.get("carpaint").unwrap();
         assert_eq!(cp.cook_torrance_m, 200.0);
-        assert_eq!(cp.ka, 5.0);
-        assert_eq!(cp.kd, 6.0);
-        assert_eq!(cp.kf, 7.0);
-        assert_eq!(cp.cook_torrance_b, 12.0);
-        assert_eq!(cp.cook_torrance_ks, 9.0);
+        assert_eq!(cp.ka, 41.0);
+        assert_eq!(cp.kd, 42.0);
+        assert_eq!(cp.kf, 43.0);
+        assert_eq!(cp.cook_torrance_b, 44.0);
+        assert_eq!(cp.cook_torrance_ks, 45.0);
         assert_eq!(cp.fresnel_min, -0.5);
-        assert_eq!(cp.fresnel_max, 3.0);
+        assert_eq!(cp.fresnel_max, 46.0);
         assert_eq!(cp.fresnel_power, 40.0);
 
         // A1-O4-3: [LightN] Size = 0 preserved, missing Size -> 1.0, Texture / Fade In/Out Time parsed.
@@ -7526,25 +7526,27 @@ udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
         let c_ini = parse_car_ini(&cam_doc);
         let int_cam = c_ini.internal.as_ref().unwrap();
         assert!((int_cam.fov_deg() - 1.9999_f32.to_degrees()).abs() < 1e-3);
-        let expected_wide = 2.0
-            * ((1.9999_f32.to_degrees() * 0.75 * 0.5).to_radians().tan() * (16.0 / 9.0))
-                .atan()
-                .to_degrees();
-        assert!(
-            (int_cam.widescreen_fov_x_deg(16.0 / 9.0) - expected_wide).abs() < 1e-3,
-            "widescreen_fov_x_deg must not clamp FOV to 110 deg (expected {expected_wide}, got {})",
-            int_cam.widescreen_fov_x_deg(16.0 / 9.0)
-        );
+        for aspect in [0.5_f32, 16.0 / 9.0, 4.0] {
+            let expected_wide = 2.0
+                * ((1.9999_f32.to_degrees() * 0.75 * 0.5).to_radians().tan() * aspect)
+                    .atan()
+                    .to_degrees();
+            assert!(
+                (int_cam.widescreen_fov_x_deg(aspect) - expected_wide).abs() < 1e-3,
+                "widescreen_fov_x_deg must not clamp FOV to 110 deg or aspect to [1.0, 3.5] (aspect={aspect}, expected={expected_wide}, got={})",
+                int_cam.widescreen_fov_x_deg(aspect)
+            );
+        }
         assert_eq!(int_cam.effective_near(), 5.0);
         assert_eq!(c_ini.bonnet.as_ref().unwrap().effective_near(), 3.5);
         let ov_ini = CarCameraOverrides::default().apply_to_car_ini(&c_ini, Some(2.1));
         assert!((ov_ini.internal.as_ref().unwrap().fov_rad - 2.1).abs() < 1e-6);
 
-        // A1-O4-10 / A1-R4-2: CarsAudioIni LowShelfFrequency & InsideCutFrequency unclamped.
+        // A1-O4-10 / A1-R4-2: CarsAudioIni LowShelfFrequency (> 2000) & InsideCutFrequency (> 20000) unclamped.
         let ca = CarsAudioIni::from_ini(&IniDoc::parse_str(
-            "[CARS]\nInsideCutFrequency = 4000\nCar0_LowShelfFrequency = 2500\n",
+            "[CARS]\nInsideCutFrequency = 25000\nCar0_LowShelfFrequency = 2500\n",
         ));
-        assert_eq!(ca.inside_cut_frequency, 4000.0);
+        assert_eq!(ca.inside_cut_frequency, 25000.0);
         assert_eq!(ca.low_shelf_freq_hz[0], 2500.0);
 
         // A1-O4-13: NGP settings preserve values above synthetic caps while keeping ffbRate/inputRate [0, 1000].

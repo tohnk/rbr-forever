@@ -16350,12 +16350,18 @@ telemetryTics = 3
             "A6-O4-3: kb_fall_rate must clamp to retail 10.0 ceiling, got {}",
             flt.steer_digital.fall_rate
         );
-        assert!(extras.camera_settings.radius_m.is_finite());
-        assert!(extras.camera_settings.angle_deg.is_finite());
-        assert!(extras.camera_settings.view_angle_deg.is_finite());
-        assert!(extras.camera_settings.fov_deg.is_finite());
-        assert!(extras.display_plugins.triples_horizon_adj.is_finite());
-        // `A6-O4-11-TEST`: verify `[TRIPLES]` NaN/Inf guards protect `left`/`right` angle & fov too.
+        let def_cam = crate::menu::RbrCameraSettings::default();
+        let def_dp = crate::menu::DisplayPluginsConfig::default();
+        assert_eq!(extras.camera_settings.radius_m, def_cam.radius_m);
+        assert_eq!(extras.camera_settings.angle_deg, def_cam.angle_deg);
+        assert_eq!(extras.camera_settings.view_angle_deg, def_cam.view_angle_deg);
+        assert_eq!(extras.camera_settings.fov_deg, def_cam.fov_deg);
+        assert_eq!(
+            extras.display_plugins.triples_horizon_adj,
+            def_dp.triples_horizon_adj
+        );
+        // `A6-O4-11-TEST` / `A6-R4-BLK-3`: verify `[TRIPLES]` NaN/Inf guards preserve `0.0` defaults
+        // on `left`/`right` angle & fov (not clamped to `+/-45.0` or `+/-0.5` from `inf`/`-inf`).
         let left_t = extras
             .display_plugins
             .triples_config
@@ -16368,12 +16374,17 @@ telemetryTics = 3
             .right
             .as_ref()
             .expect("default triples right monitor");
-        assert!(left_t.angle.is_finite() && left_t.fov.is_finite());
-        assert!(right_t.angle.is_finite() && right_t.fov.is_finite());
-        assert!(extras.display_plugins.gauger_config.gauger_scale.is_finite());
+        assert_eq!(left_t.angle, 0.0);
+        assert_eq!(left_t.fov, 0.0);
+        assert_eq!(right_t.angle, 0.0);
+        assert_eq!(right_t.fov, 0.0);
+        assert_eq!(
+            extras.display_plugins.gauger_config.gauger_scale,
+            def_dp.gauger_config.gauger_scale
+        );
         assert!(!extras.has_gauger_scale, "A6-O4-11: NaN gauger scale must not set has_gauger_scale");
-        assert!(extras.display_plugins.vr_ipd_mm.is_finite());
-        assert!(extras.display_plugins.vr_fov_deg.is_finite());
+        assert_eq!(extras.display_plugins.vr_ipd_mm, def_dp.vr_ipd_mm);
+        assert_eq!(extras.display_plugins.vr_fov_deg, def_dp.vr_fov_deg);
 
         // 2. `A6-O4-3` / `A6-O4-SIBLING-TESTS` Page 1 steppers & `bar_01`: BOTH rise_rate (Row 0)
         //    and fall_rate (Row 1) step by 0.2 over [2.0, 10.0] matching Page 5 (`0x0055f43a`).
@@ -16419,8 +16430,17 @@ telemetryTics = 3
         assert!((panel.left_rows[1].bar_01.unwrap() - 0.25).abs() < 1e-5);
         assert!(
             panel.left_rows[12].bar_01.unwrap().abs() < 1e-5,
-            "A6-O4-SIBLING-TESTS: Row 12 bar_01 at 0.05s must be 0.0 (not clamped from 0.2), got {:?}",
+            "A6-O4-SIBLING-TESTS: Row 12 bar_01 at 0.05s must be 0.0, got {:?}",
             panel.left_rows[12].bar_01
+        );
+        // `A6-R4-BLK-2`: interior point `0.5s` discriminates `(lead - 0.05)/7.95` (~0.05660) vs old `(lead - 0.5)/7.5` (0.0).
+        menu.pacenote_lead_s = 0.5;
+        let panel_mid = menu.build_controls_general_panel();
+        let expected_bar_mid = (0.5_f32 - 0.05) / 7.95;
+        assert!(
+            (panel_mid.left_rows[12].bar_01.unwrap() - expected_bar_mid).abs() < 1e-4,
+            "A6-R4-BLK-2: Row 12 bar_01 at 0.5s must be {expected_bar_mid} (not old 0.0), got {:?}",
+            panel_mid.left_rows[12].bar_01
         );
 
         // 3. `A6-O4-4` / `A6-O4-SIBLING-TESTS`: Row 12, Controls `KeyR`, & Audio/HUD `CALLOUTD`

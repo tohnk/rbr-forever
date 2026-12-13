@@ -9583,6 +9583,30 @@ mod tests {
         let mut scene = SceneData::new();
         scene.car_is_dynamic = true;
         scene.car_initial_body_matrix = glam::Mat4::IDENTITY;
+        // Include a player-car draw so `scene_gpu.has_player_car == true` and `env_cubemap`
+        // genuinely primes during `render_to_rgba8` (`A5-R4-5-TEST`).
+        let mk_v = |position: [f32; 3]| crate::scene::GpuVertex {
+            position,
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0; 4],
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+            uv2: [0.0; 2],
+            uv3: [0.0; 2],
+            weights: [0.0; 2],
+        };
+        scene.vertices.extend_from_slice(&[
+            mk_v([-0.5, 0.5, 0.0]),
+            mk_v([0.5, 0.5, 0.0]),
+            mk_v([0.0, 1.0, 0.0]),
+        ]);
+        scene.indices.extend_from_slice(&[0, 1, 2]);
+        scene.draws.push(crate::scene::DrawSurface {
+            index_count: 3,
+            transform_slot: 1,
+            is_player_car: true,
+            ..crate::scene::DrawSurface::default()
+        });
         scene.car_light_flares = vec![rbr_formats::ini::CarLightFlareDef {
             id: 1,
             car_part: "light_lf".to_string(),
@@ -9631,6 +9655,10 @@ mod tests {
         assert!(renderer.post_process_renderer.is_trail_primed());
         assert!(!renderer.sun_flare_renderer.all_slots_need_slew_reset());
         assert!(!renderer.live_world_renderer.car_flare_fades_is_empty());
+        assert!(
+            !renderer.env_cubemap.needs_full_prime() && renderer.env_cubemap.has_cached_probe_state(),
+            "precondition: env_cubemap must be primed after render_to_rgba8"
+        );
         assert!(renderer.car_shadow_factor() < 0.9);
         assert!(renderer.pending_flare_dt_s > 0.0);
 
@@ -9640,6 +9668,10 @@ mod tests {
             renderer.triples_half_hz_cache.primed_for(w, h),
             [false, false],
             "A5-R4-5: break_skid_anchors must invalidate triples_half_hz_cache"
+        );
+        assert!(
+            renderer.env_cubemap.needs_full_prime() && !renderer.env_cubemap.has_cached_probe_state(),
+            "A5-R4-5-TEST: break_skid_anchors must reset env_cubemap priming & probe state"
         );
         assert_eq!(
             renderer.image_filter_crash_trail_timer_s(),
