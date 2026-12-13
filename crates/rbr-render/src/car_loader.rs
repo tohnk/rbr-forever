@@ -1589,9 +1589,9 @@ pub fn load_car_into_scene_with_cache(
                 specular_color: mat_lighting_scale,
                 // `A5-R4-1`: on `RenderLayer::Transparent`, setting `alpha_cutout = true` with
                 // `alpha_ref = 0.004` (`AlphaTest > 0`) for non-glass transparent car draws preserves
-                // `CarPaint`/`CarPaintInt` texture alpha in `shader.wgsl:958, 970` (`draw.flags.y >= 0.5`),
-                // discards `alpha == 0` pixels in `fs_shadow`, and keeps `car_plastic_blend_pipeline`
-                // (`car_plastic_opacity`) discarding `alpha < 0.004`.
+                // `CarPaint`/`CarPaintInt` texture alpha in `shader.wgsl:958, 970` (`draw.flags.y >= 0.5`)
+                // and keeps `car_plastic_blend_pipeline` (`car_plastic_opacity`, `fs_main_cutout`)
+                // discarding `alpha < 0.004`.
                 alpha_cutout: if opts.as_ghost || is_diffuse_shader {
                     false
                 } else {

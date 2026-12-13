@@ -286,6 +286,37 @@ impl Default for OpenRbrVrConfig {
     }
 }
 
+/// Matches `toml++` `node::value<int>()` (`openRBRVR.dll!0x1007b040..0x1007b04c`,
+/// `0x1007b84e..0x1007b8c8`, `0x1007b1e9..0x1007b217`, `0x10078cc4..0x10078cf1`):
+/// - Rejects `>32-bit` `i64` overflow (`None` -> field default) instead of silently truncating;
+/// - Accepts exact-integer `f64` floats in `i32::MIN..=i32::MAX` (e.g. `1200.0`, rejecting `1200.5`);
+/// - Accepts `Bool` as `0`/`1`.
+fn toml_value_as_i32(v: &TomlValue) -> Option<i32> {
+    match v {
+        TomlValue::Int(i) => i32::try_from(*i).ok(),
+        TomlValue::Float(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= f64::from(i32::MIN)
+                && *f <= f64::from(i32::MAX) =>
+        {
+            Some(*f as i32)
+        }
+        TomlValue::Bool(b) => Some(i32::from(*b)),
+        _ => None,
+    }
+}
+
+/// Matches `toml++` `node::value<float>()` (`openRBRVR.dll!0x100907b0..0x10090811`):
+/// accepts finite floats AND integers in exact 24-bit `f32` range `[-16_777_216, +16_777_216]`.
+fn toml_value_as_f32(v: &TomlValue) -> Option<f32> {
+    match v {
+        TomlValue::Float(f) if f.is_finite() => Some(*f as f32),
+        TomlValue::Int(i) if (-16_777_216..=16_777_216).contains(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
 impl OpenRbrVrConfig {
     /// Parses `openRBRVR.toml` matching `openRBRVR.dll` v2.2.4 schema and value clamps.
     pub fn parse_toml(input: &str) -> Result<Self> {
@@ -310,7 +341,7 @@ impl OpenRbrVrConfig {
         if let Some(v) = root.get("overlayTranslateZ").and_then(TomlValue::as_f64) {
             cfg.overlay_translate_z = v as f32;
         }
-        if let Some(v) = root.get("lockToHorizon").and_then(TomlValue::as_i64) {
+        if let Some(v) = root.get("lockToHorizon").and_then(toml_value_as_i32) {
             cfg.lock_to_horizon = v as u8;
         }
         if let Some(v) = root.get("horizonLockMultiplier").and_then(TomlValue::as_f64) {
@@ -337,7 +368,7 @@ impl OpenRbrVrConfig {
         if let Some(v) = root.get("debug").and_then(TomlValue::as_bool) {
             cfg.debug = v;
         }
-        if let Some(v) = root.get("debugMode").and_then(TomlValue::as_i64) {
+        if let Some(v) = root.get("debugMode").and_then(toml_value_as_i32) {
             cfg.debug_mode = VrDebugMode::from_u32(v.max(0) as u32);
         }
         if let Some(v) = root.get("renderPauseMenu3d").and_then(TomlValue::as_bool) {
@@ -352,16 +383,16 @@ impl OpenRbrVrConfig {
         if let Some(v) = root.get("runtime").and_then(TomlValue::as_str) {
             cfg.runtime = VrRuntimeKind::parse(v);
         }
-        if let Some(v) = root.get("desktopWindowOffsetX").and_then(TomlValue::as_i64) {
-            cfg.desktop_window_offset_x = v as i32;
+        if let Some(v) = root.get("desktopWindowOffsetX").and_then(toml_value_as_i32) {
+            cfg.desktop_window_offset_x = v;
         }
-        if let Some(v) = root.get("desktopWindowOffsetY").and_then(TomlValue::as_i64) {
-            cfg.desktop_window_offset_y = v as i32;
+        if let Some(v) = root.get("desktopWindowOffsetY").and_then(toml_value_as_i32) {
+            cfg.desktop_window_offset_y = v;
         }
-        if let Some(v) = root.get("desktopWindowSize").and_then(TomlValue::as_i64) {
-            cfg.desktop_window_size = v as i32;
+        if let Some(v) = root.get("desktopWindowSize").and_then(toml_value_as_i32) {
+            cfg.desktop_window_size = v;
         }
-        if let Some(v) = root.get("desktopEye").and_then(TomlValue::as_i64) {
+        if let Some(v) = root.get("desktopEye").and_then(toml_value_as_i32) {
             cfg.desktop_eye = VrDesktopEye::from_u32(v.max(0) as u32);
         }
         if let Some(v) = root.get("renderParticles").and_then(TomlValue::as_bool) {
@@ -393,25 +424,28 @@ impl OpenRbrVrConfig {
         }
 
         if let Some(oxr) = root.get("OpenXR").and_then(TomlValue::as_table) {
-            if let Some(v) = oxr.get("worldScale").and_then(TomlValue::as_i64) {
+            if let Some(v) = oxr.get("worldScale").and_then(toml_value_as_i32) {
                 // `openRBRVR.dll!0x1007b8ce..0x1007b8e6` (`A1-R4-1`): explicit `[500, 1500]` clamp.
-                cfg.world_scale = (v as i32).clamp(500, 1500);
+                cfg.world_scale = v.clamp(500, 1500);
             }
             if let Some(v) = oxr.get("quadViewRendering").and_then(TomlValue::as_bool) {
                 cfg.quad_view_rendering = v;
             }
             if let Some(v) = oxr
                 .get("peripheralAntiAliasing")
-                .and_then(TomlValue::as_i64)
+                .and_then(toml_value_as_i32)
             {
-                cfg.peripheral_anti_aliasing = v as i32;
+                cfg.peripheral_anti_aliasing = v;
             }
             if let Some(v) = oxr.get("motionCompensation").and_then(TomlValue::as_bool) {
                 cfg.motion_compensation = v;
             }
-            if let Some(v) = oxr.get("predictionDampening").and_then(TomlValue::as_i64) {
+            if let Some(v) = oxr
+                .get("predictionDampening")
+                .and_then(toml_value_as_i32)
+            {
                 // `openRBRVR.dll!0x1007b71b..0x1007b733` (`A1-R4-1`): explicit `[0, 100]` clamp.
-                cfg.prediction_dampening = v.clamp(0, 100);
+                cfg.prediction_dampening = i64::from(v.clamp(0, 100));
             }
             if let Some(v) = oxr
                 .get("xrApiPathModification")
@@ -430,21 +464,16 @@ impl OpenRbrVrConfig {
                     continue;
                 };
                 let mut prof = VrGfxProfile::default();
-                // Exact `openRBRVR.dll!0x10090762..0x100908e0` (`A1-O4-12`): no parse-time clamp.
-                if let Some(ss) = prof_tbl.get("superSampling").and_then(TomlValue::as_f64)
-                    && ss.is_finite()
-                {
-                    prof.super_sampling = ss as f32;
+                // Exact `openRBRVR.dll!0x10090762..0x100908e0` (`A1-O4-12`): no parse-time clamp;
+                // accepts floats and exact 24-bit `f32`-range integers (`[-16_777_216, 16_777_216]`).
+                if let Some(ss) = prof_tbl.get("superSampling").and_then(toml_value_as_f32) {
+                    prof.super_sampling = ss;
                 }
-                if let Some(aa) = prof_tbl.get("antiAliasing").and_then(TomlValue::as_i64) {
-                    prof.anti_aliasing = Some(aa as i32);
+                if let Some(aa) = prof_tbl.get("antiAliasing").and_then(toml_value_as_i32) {
+                    prof.anti_aliasing = Some(aa);
                 }
                 if let Some(arr) = prof_tbl.get("stages").and_then(TomlValue::as_array) {
-                    prof.stages = arr
-                        .iter()
-                        .filter_map(TomlValue::as_i64)
-                        .map(|i| i as i32)
-                        .collect();
+                    prof.stages = arr.iter().filter_map(toml_value_as_i32).collect();
                 }
                 prof.quad_view_rendering = prof_tbl
                     .get("quadViewRendering")
@@ -466,8 +495,8 @@ impl OpenRbrVrConfig {
             if let Some(v) = exp.get("disableMultiView").and_then(TomlValue::as_bool) {
                 cfg.disable_multi_view = v;
             }
-            if let Some(v) = exp.get("adjustDisplayTimeMs").and_then(TomlValue::as_i64) {
-                cfg.adjust_display_time_ms = v;
+            if let Some(v) = exp.get("adjustDisplayTimeMs").and_then(toml_value_as_i32) {
+                cfg.adjust_display_time_ms = i64::from(v);
             }
         }
 
@@ -812,6 +841,42 @@ adjustDisplayTimeMs = -4
         assert_eq!(
             low_clamp_cfg.prediction_dampening, 0,
             "predictionDampening lower clamp to 0"
+        );
+        // `openRBRVR.dll!0x1007b040..0x1007b04c`, `0x1007b84e..0x1007b8c8`, `0x100907b0..0x10090811`:
+        // >32-bit `i64` overflow falls back to default, exact-integer floats parse cleanly while
+        // fractional floats are rejected, and integer `superSampling` parses inside `[-2^24, 2^24]`.
+        let tomlpp_edge_cfg = OpenRbrVrConfig::parse_toml(
+            "[OpenXR]\nworldScale = 4294968000\npredictionDampening = 50.0\n\
+             [gfx.default]\nsuperSampling = 2\n\
+             [gfx.overflow]\nsuperSampling = 20000000\n\
+             [experimental]\nadjustDisplayTimeMs = 4294967299\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tomlpp_edge_cfg.world_scale, 1000,
+            ">32-bit i64 worldScale overflow must fall back to default 1000 (not truncate to 704)"
+        );
+        assert_eq!(
+            tomlpp_edge_cfg.prediction_dampening, 50,
+            "exact-integer float predictionDampening = 50.0 must parse as 50"
+        );
+        assert!((tomlpp_edge_cfg.resolve_gfx_for_stage(0).super_sampling - 2.0).abs() < 1e-6);
+        assert!(
+            (tomlpp_edge_cfg.gfx.get("overflow").unwrap().super_sampling - 1.0).abs() < 1e-6,
+            ">2^24 integer superSampling must fall back to default 1.0"
+        );
+        assert_eq!(
+            tomlpp_edge_cfg.adjust_display_time_ms, 0,
+            ">32-bit i64 adjustDisplayTimeMs overflow must fall back to default 0"
+        );
+        let float_int_cfg = OpenRbrVrConfig::parse_toml(
+            "[OpenXR]\nworldScale = 1200.0\npredictionDampening = 50.5\n",
+        )
+        .unwrap();
+        assert_eq!(float_int_cfg.world_scale, 1200);
+        assert_eq!(
+            float_int_cfg.prediction_dampening, 0,
+            "fractional float 50.5 must be rejected by toml++ value<int>()"
         );
         // `A1-O4-12` / `A1-R4-2`: the 5 genuinely unclamped `openRBRVR.dll` parse fields
         // (`lockToHorizon`, `desktopWindowSize`, `peripheralAntiAliasing`, `[gfx.*].superSampling`,

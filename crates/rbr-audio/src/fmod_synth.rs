@@ -6118,10 +6118,12 @@ impl FmodBankSynth {
         if self.control_countdown == 0 {
             self.control_countdown = CONTROL_BLOCK_SAMPLES;
             let block_dt = CONTROL_BLOCK_SAMPLES as f32 / sr;
+            // Exact `NGP.dll!0x100b3865..0x100b388a`: `trans_wheel_kmh` applies `.abs()` + `< 1.0`
+            // deadband identically in both per-wheel and scalar fallback paths (`wheel_speeds[0]`).
             let trans_wheel_kmh = if params.has_per_wheel_state {
                 0.25 * (wheel_speeds[0] + wheel_speeds[1] + wheel_speeds[2] + wheel_speeds[3])
             } else {
-                sanitize_f32(params.wheel_speed_kmh, 0.0).clamp(0.0, 350.0)
+                wheel_speeds[0]
             };
 
             let fmod_boost = if params.has_fmod_boost {
@@ -7876,16 +7878,37 @@ mod unsorted_lookup_tests {
         );
 
         // Dead battery cranking (`battery_health = 0.0`): `"startup" == 0.0`, `"battery"` stays latched.
+        // Also verify `!has_per_wheel_state` fallback applies `.abs()` + `< 1.0 -> 0.0` deadband
+        // (`NGP.dll!0x100b3865..0x100b388a`): `-0.8 -> 0.0` and `-15.0 -> 15.0`.
         bank.control_countdown = 0;
         let p_dead_bat = AudioVehicleParams {
             engine_running: false,
             starter_active: true,
             battery_health: 0.0,
+            has_per_wheel_state: false,
+            wheel_speed_kmh: -0.8,
             ..AudioVehicleParams::default()
         };
         let _ = bank.next_stereo_sample(&p_dead_bat, 48_000.0, 1.0);
         assert_eq!(bank.last_eval.get("startup"), 0.0);
         assert!((bank.last_eval.get("battery") - 0.42).abs() < 1e-6);
+        assert_eq!(
+            bank.last_eval.wheel_speed_kmh, 0.0,
+            "!has_per_wheel_state trans_wheel_kmh (-0.8 km/h) must deadband to 0.0"
+        );
+        bank.control_countdown = 0;
+        let p_rev_scalar = AudioVehicleParams {
+            engine_running: true,
+            has_per_wheel_state: false,
+            wheel_speed_kmh: -15.0,
+            ..AudioVehicleParams::default()
+        };
+        let _ = bank.next_stereo_sample(&p_rev_scalar, 48_000.0, 1.0);
+        assert!(
+            (bank.last_eval.wheel_speed_kmh - 15.0).abs() < 1e-5,
+            "!has_per_wheel_state trans_wheel_kmh (-15.0 km/h) must take abs -> 15.0, got {}",
+            bank.last_eval.wheel_speed_kmh
+        );
 
         // 2. `A3-O4-9`: `EVNT PROP pid=10` maps `0..180 deg -> 100..165` into `doppler_scale = 1.0..1.65`
         //    (NOT dB volume attenuation — `mod_gain` remains `1.0`).

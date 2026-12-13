@@ -50,7 +50,7 @@ pub struct Camera {
     pub up: Vec3,
     /// Horizontal field of view in degrees.
     pub fov_x_deg: f32,
-    /// Near clip plane in metres (clamped to `[0.02, 2.0]` when building projection matrices).
+    /// Near clip plane in metres (floored at `0.1 m` with no upper cap per `HedgeHog3D.dll!0x10066dc8`).
     pub near_plane: f32,
     /// Far clip plane in metres (clamped to `[250.0, FAR_PLANE]`, modulated by DLS `prop_kind == 16`).
     pub far_plane: f32,
@@ -305,7 +305,7 @@ impl Camera {
         far: f32,
     ) -> Mat4 {
         let n = if near.is_finite() {
-            near.clamp(0.005, 50.0)
+            near.max(0.005)
         } else {
             NEAR_PLANE
         };
@@ -346,7 +346,7 @@ impl Camera {
         far: f32,
     ) -> Mat4 {
         let n = if near.is_finite() {
-            near.clamp(0.005, 50.0)
+            near.max(0.005)
         } else {
             NEAR_PLANE
         };
@@ -586,6 +586,20 @@ mod tests {
         assert!((cam_default.with_near_plane(5.0).effective_near_plane() - 5.0).abs() < 1e-6);
         assert!((cam_default.with_near_plane(60.0).effective_near_plane() - 60.0).abs() < 1e-6);
         assert!((cam_default.with_near_plane(f32::NAN).effective_near_plane() - NEAR_PLANE).abs() < 1e-6);
+        // `openRBRTriples.dll!0x1003a697` (`vmaxss 0.01f`, zero upper cap): off-axis and tangent
+        // projections must not clamp `near = 60.0` down to `50.0` (`z = 60.0` maps to reversed-Z `1.0`).
+        let proj_off = Camera::reversed_z_perspective_off_axis(-60.0, 60.0, -45.0, 45.0, 60.0, 5000.0);
+        let z_off_60 = proj_off.project_point3(Vec3::new(0.0, 0.0, 60.0)).z;
+        assert!(
+            (z_off_60 - 1.0).abs() < 1e-4,
+            "off-axis projection must preserve near=60.0 without 50.0 cap (z_ndc={z_off_60})"
+        );
+        let proj_tan = Camera::reversed_z_perspective_from_tangents(-1.0, 1.0, -0.75, 0.75, 60.0, 5000.0);
+        let z_tan_60 = proj_tan.project_point3(Vec3::new(0.0, 0.0, 60.0)).z;
+        assert!(
+            (z_tan_60 - 1.0).abs() < 1e-4,
+            "tangent projection must preserve near=60.0 without 50.0 cap (z_ndc={z_tan_60})"
+        );
     }
 
     #[test]

@@ -2441,6 +2441,7 @@ impl LiveWorldRenderer {
         &mut self,
         queue: &wgpu::Queue,
         camera: &Camera,
+        extra_view_fwds: &[Vec3],
         car_body_mat: Mat4,
         flares: &[CarLightFlareDef],
         lights: VehicleLightState,
@@ -2457,6 +2458,19 @@ impl LiveWorldRenderer {
         let cam_right = camera.right();
         let cam_up = camera.up_vector();
         let cam_fwd = camera.forward();
+        let multi_view_wide = !extra_view_fwds.is_empty();
+        let flare_billboard_basis = |world_pos: Vec3| -> (Vec3, Vec3) {
+            if multi_view_wide {
+                // Spherical eye-facing billboard basis for multi-view (`openRBRTriples` / VR) so
+                // angled side monitors (`±60°`) avoid `cos(angle)` billboard foreshortening.
+                let fwd_to_p = (world_pos - camera.eye).normalize_or(cam_fwd);
+                let eff_right = cam_up.cross(fwd_to_p).normalize_or(cam_right);
+                let eff_up = fwd_to_p.cross(eff_right).normalize_or(cam_up);
+                (eff_right, eff_up)
+            } else {
+                (cam_right, cam_up)
+            }
+        };
         let fallback_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
         let dt = if dt_s.is_finite() && dt_s > 0.0 {
@@ -2495,8 +2509,9 @@ impl LiveWorldRenderer {
             if facing > 0.05 {
                 let center = world_lamp + to_cam * 0.08;
                 let half = 0.28 * (0.45 + 0.55 * facing);
-                let r_vec = cam_right * half;
-                let u_vec = cam_up * half;
+                let (eff_right, eff_up) = flare_billboard_basis(world_lamp);
+                let r_vec = eff_right * half;
+                let u_vec = eff_up * half;
                 let col = if start_clock_state.green_light {
                     [0.14, 1.0, 0.22, 1.65 * facing]
                 } else {
@@ -2611,8 +2626,9 @@ impl LiveWorldRenderer {
             let facing = if local_n.is_finite() && local_n.length_squared() > 1e-4 {
                 let world_n = body_rot.mul_vec3(local_n).normalize_or(Vec3::Y);
                 let f = world_n.dot(to_cam);
-                let cam_facing = (-cam_fwd).dot(world_n);
-                if f <= 0.0 || cam_facing <= 0.0 {
+                let cam_facing_any = (-cam_fwd).dot(world_n) > 0.0
+                    || extra_view_fwds.iter().any(|&fwd| (-fwd).dot(world_n) > 0.0);
+                if f <= 0.0 || !cam_facing_any {
                     continue;
                 }
                 f.clamp(0.0, 1.0)
@@ -2626,8 +2642,9 @@ impl LiveWorldRenderer {
             if half <= 1e-4 {
                 continue;
             }
-            let r_vec = cam_right * half;
-            let u_vec = cam_up * half;
+            let (eff_right, eff_up) = flare_billboard_basis(world_pos);
+            let r_vec = eff_right * half;
+            let u_vec = eff_up * half;
             let alpha = facing * fade * (114.75 / 255.0) * dmg_scale;
             let col = [
                 flare.color_rgb[0],

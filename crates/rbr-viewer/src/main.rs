@@ -1396,8 +1396,13 @@ impl DriveCameraMode {
         }
     }
 
+    /// Retail `RBR!0x004b0db1..0x004b0de9` & `NGP.dll!0x100b37a5` (`CSoundManager::bInsideCar`
+    /// `0x106ec = 1` for modes `3..=6`: `Bumper`, `Bonnet`, `Cockpit`, `Backseat`).
     const fn is_interior(self) -> bool {
-        matches!(self, Self::Bonnet | Self::Cockpit | Self::Backseat)
+        matches!(
+            self,
+            Self::Bumper | Self::Bonnet | Self::Cockpit | Self::Backseat
+        )
     }
 }
 
@@ -35710,6 +35715,27 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "A3-O4-4: unexpected engine_cam_scale for ({mode:?}, ext={ext_cin}, custom={custom_int:?})"
             );
         }
+        // Retail `RBR!0x004b0db1..0x004b0de9` & `NGP.dll!0x100b37a5`: `DriveCameraMode::Bumper`
+        // (mode 3) sets `audio_interior = true` (`bInsideCar = 1`) while keeping `interior_shell = false`.
+        let bumper_view = super::resolve_camera_view_state(
+            super::DriveCameraMode::Bumper,
+            None,
+            None,
+            false,
+            rbr_render::CockpitVisibilityOverrides::default(),
+        );
+        assert!(
+            bumper_view.audio_interior && !bumper_view.interior_shell,
+            "Bumper camera must set audio_interior=true (`0x004b0db1`) with interior_shell=false, got {bumper_view:?}"
+        );
+        let chase_view = super::resolve_camera_view_state(
+            super::DriveCameraMode::Chase,
+            None,
+            None,
+            false,
+            rbr_render::CockpitVisibilityOverrides::default(),
+        );
+        assert!(!chase_view.audio_interior && !chase_view.interior_shell);
 
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../out/rbr_game");

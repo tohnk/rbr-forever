@@ -3767,12 +3767,19 @@ impl LauncherMenu {
                 // Retail `EndRace` (`RBR!0x004808d8..0x004808e6`): mode `7` (Rally School) saves
                 // school progress (`school.ini`) only — never Quick Race `records` or stage `.gho`.
                 counts_for_pb_and_stats = false;
-                if let Some((code, bronze, old_medal)) = self
+                if let Some((code, silver, old_medal)) = self
                     .school
                     .lessons
                     .get(lesson_idx)
-                    .map(|l| (l.code.clone(), l.bronze_time_s, l.medal))
+                    .map(|l| (l.code.clone(), l.silver_time_s, l.medal))
                 {
+                    let fail_banner = || {
+                        if silver > 0.0 {
+                            format!("SCHOOL {code}: TRY AGAIN (TARGET {})", format_stage_time(silver))
+                        } else {
+                            format!("SCHOOL {code}: TRY AGAIN")
+                        }
+                    };
                     match school_trigger_result {
                         Some(Err(reason)) => {
                             self.last_school_outcome =
@@ -3809,10 +3816,7 @@ impl LauncherMenu {
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
                             self.last_school_pass_outcome = Some(outcome);
                             banner_note = Some(match outcome.new_medal {
-                                SchoolMedal::None => format!(
-                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
-                                    format_stage_time(bronze)
-                                ),
+                                SchoolMedal::None => fail_banner(),
                                 m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
                             });
                         }
@@ -3848,10 +3852,7 @@ impl LauncherMenu {
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
                             self.last_school_pass_outcome = Some(outcome);
                             banner_note = Some(match outcome.new_medal {
-                                SchoolMedal::None => format!(
-                                    "SCHOOL {code}: TRY AGAIN (TARGET {})",
-                                    format_stage_time(bronze)
-                                ),
+                                SchoolMedal::None => fail_banner(),
                                 m => format!("SCHOOL {code} PASSED: {} MEDAL!", m.label()),
                             });
                         }
@@ -8213,21 +8214,18 @@ impl LauncherMenu {
                 };
                 standings_title = self.tr_ui("RALLY_SCHOOL", "LESSON TARGETS & MEDALS");
                 if let Some(l) = self.school.lessons.get(lesson_idx) {
-                    standings_rows.push((
-                        self.tr_ui("GOLD", "GOLD MEDAL TARGET"),
-                        format_stage_time(l.gold_time_s),
-                        MenuTone::Heading,
-                    ));
-                    standings_rows.push((
-                        self.tr_ui("SILVER", "SILVER MEDAL TARGET"),
-                        format_stage_time(l.silver_time_s),
-                        MenuTone::Accent,
-                    ));
-                    standings_rows.push((
-                        self.tr_ui("BRONZE", "BRONZE MEDAL TARGET"),
-                        format_stage_time(l.bronze_time_s),
-                        MenuTone::Warning,
-                    ));
+                    if l.gold_time_s > 0.0 || l.silver_time_s > 0.0 {
+                        standings_rows.push((
+                            self.tr_ui("GOLD", "GOLD MEDAL TARGET"),
+                            format_stage_time(l.gold_time_s),
+                            MenuTone::Heading,
+                        ));
+                        standings_rows.push((
+                            self.tr_ui("SILVER", "SILVER MEDAL TARGET"),
+                            format_stage_time(l.silver_time_s),
+                            MenuTone::Accent,
+                        ));
+                    }
                     match &self.last_school_outcome {
                         Some(SchoolAttemptOutcome::Failed(_)) => {
                             standings_rows.push((
@@ -9392,12 +9390,15 @@ impl LauncherMenu {
                 tone: MenuTone::Accent,
             });
             right_lines.push(MenuDetailLine {
-                left: format!(
-                    "G {}  S {}  B {}",
-                    format_stage_time(l.gold_time_s),
-                    format_stage_time(l.silver_time_s),
-                    format_stage_time(l.bronze_time_s)
-                ),
+                left: if l.gold_time_s > 0.0 || l.silver_time_s > 0.0 {
+                    format!(
+                        "G {}  S {}",
+                        format_stage_time(l.gold_time_s),
+                        format_stage_time(l.silver_time_s),
+                    )
+                } else {
+                    "UNTIMED EXERCISE".to_string()
+                },
                 right: self.tr_medal(l.medal),
                 tone: MenuTone::Good,
             });
@@ -16575,6 +16576,62 @@ telemetryTics = 3
                 .new_medal,
             rbr_gameplay::SchoolMedal::None,
             "A4-O4-5-REV: timed B2 in (t1, t2] with school_trigger_result=None must Fail (None), not award Bronze"
+        );
+        let b2_note = school_menu
+            .last_finish_note
+            .as_deref()
+            .expect("B2 fail banner");
+        assert!(
+            b2_note.contains(&super::format_stage_time(b2_silver))
+                && !b2_note.contains(&super::format_stage_time(b2_bronze)),
+            "Rally School failure banner must cite passing silver_time_s target (not bronze_time_s): {b2_note}"
+        );
+        school_menu.active_tab = MenuTab::School;
+        school_menu.selected_lesson = 0; // B1 untimed
+        let b1_panel = school_menu.build_school_panel();
+        assert!(
+            b1_panel
+                .right_lines
+                .iter()
+                .any(|l| l.left.contains("UNTIMED EXERCISE")),
+            "Untimed B1 school detail card must display UNTIMED EXERCISE: {:?}",
+            b1_panel.right_lines
+        );
+        school_menu.selected_lesson = 1; // B2 timed
+        let b2_panel = school_menu.build_school_panel();
+        let b2_targets_line = b2_panel
+            .right_lines
+            .iter()
+            .find(|l| l.left.starts_with("G "))
+            .expect("B2 timed target detail line");
+        assert!(
+            b2_targets_line.left.contains(&super::format_stage_time(b2_silver))
+                && !b2_targets_line.left.contains("B "),
+            "Timed B2 school detail card must show G/S targets without misleading B time: {:?}",
+            b2_targets_line.left
+        );
+        let b2_res = rbr_gameplay::StageResult {
+            raw_time_s: b2_mid,
+            penalties_s: 0.0,
+            total_time_s: b2_mid,
+            split1_s: None,
+            split2_s: None,
+            false_start: false,
+            resets_count: 0,
+            impact_count: 0,
+            tyres_changed: 0,
+            max_speed_kmh: 95.0,
+            retired_reason: None,
+        };
+        let b2_results =
+            school_menu.build_post_stage_results(&b2_res, "Maps/track-41_O", "School B2", None);
+        assert!(
+            b2_results
+                .standings_rows
+                .iter()
+                .all(|(k, _, _)| !k.to_ascii_uppercase().contains("BRONZE")),
+            "Rally School results must omit misleading BRONZE MEDAL TARGET time row: {:?}",
+            b2_results.standings_rows
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

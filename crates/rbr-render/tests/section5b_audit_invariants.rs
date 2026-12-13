@@ -2671,5 +2671,94 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
         left_r > 400 && left_g > 400 && right_g > 400 && right_r < 20,
         "A5-R4-2: multi-texture flare batching must render white left (r={left_r},g={left_g}) and cyan right (r={right_r},g={right_g})"
     );
+
+    // 7. Parked Triples multi-view flare visibility & spherical billboard basis (`renderer.rs:5197`,
+    //    `live_world.rs:2462,2614`): in LH Y-up (`center_fwd = -Z`, `left = +X`), a flare at
+    //    `(+3.0, 0.6, -1.732)` with normal `(-0.98, 0, -0.2)` viewed from `(0, 0.6, 0)` has
+    //    `dot(-center_fwd, normal) = -0.2 < 0` so single-screen culls it (`0` quads), whereas Triples
+    //    (`±60°` side screens) has `dot(-left_fwd, normal) ≈ +0.75 > 0` and renders it on the left monitor!
+    let mut fl_triples = fl_multi;
+    fl_triples.car_light_flares = vec![CarLightFlareDef {
+        id: 9,
+        car_part: "light_lf".to_string(),
+        kind: CarLightKind::Headlight,
+        pos: [3.0, 0.6, -1.732],
+        normal: [-0.98, 0.0, -0.2],
+        color_rgb: [1.0, 1.0, 1.0],
+        size: 2.0,
+        texture: "LightAlpha.tga".to_string(),
+        fade_in_time_s: 0.0,
+        fade_out_time_s: 0.0,
+    }];
+    let mut r_triples = Renderer::new_headless(&fl_triples).expect("triples flare renderer");
+    r_triples.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    r_triples.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    let center_cam = Camera::look_at(Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.0, 0.6, -5.0), 60.0);
+    let _ = r_triples
+        .render_to_rgba8(64, 64, &center_cam)
+        .expect("single-screen side-normal flare");
+    assert_eq!(
+        r_triples.last_flare_quad_count(),
+        0,
+        "single-screen Gate 2 must cull flare with dot(-center_fwd, normal) == 0"
+    );
+    let mut t_state = rbr_render::TriplesRenderState {
+        enabled: true,
+        config: rbr_formats::triples::TriplesConfig::default_triple(64, 64),
+        ..Default::default()
+    };
+    t_state
+        .config
+        .set_half_hz_mode(rbr_formats::triples::TriplesHalfHzMode::Off);
+    r_triples.set_triples_state(t_state);
+    r_triples.set_vehicle_lights(VehicleLightState::default());
+    r_triples.set_light_flare_dt(0.1);
+    let bg_triples = r_triples
+        .render_to_rgba8(192, 64, &center_cam)
+        .expect("triples bg without headlights");
+    assert_eq!(r_triples.last_flare_quad_count(), 0);
+    r_triples.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    r_triples.set_light_flare_dt(0.1);
+    let img_triples = r_triples
+        .render_to_rgba8(192, 64, &center_cam)
+        .expect("triples side-normal flare");
+    assert_eq!(
+        r_triples.last_flare_quad_count(),
+        1,
+        "Triples multi-view Gate 2 must emit flare facing the angled left monitor"
+    );
+    let mut left_panel_diff = 0u64;
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = ((y * 192 + x) * 4) as usize;
+            left_panel_diff += u64::from(img_triples[i].saturating_sub(bg_triples[i]))
+                + u64::from(img_triples[i + 1].saturating_sub(bg_triples[i + 1]))
+                + u64::from(img_triples[i + 2].saturating_sub(bg_triples[i + 2]));
+        }
+    }
+    let horiz_span = (0..64)
+        .filter(|&x| {
+            let i = ((32 * 192 + x) * 4) as usize;
+            img_triples[i].saturating_sub(bg_triples[i]) > 30
+        })
+        .count();
+    let vert_span = (0..64)
+        .filter(|&y| {
+            let i = ((y * 192 + 32) * 4) as usize;
+            img_triples[i].saturating_sub(bg_triples[i]) > 30
+        })
+        .count();
+    assert!(
+        left_panel_diff > 5000 && vert_span >= 12 && horiz_span * 5 >= vert_span * 4,
+        "Triples left monitor must visibly render a round (non-foreshortened) spherical flare (diff={left_panel_diff}, horiz={horiz_span}, vert={vert_span})"
+    );
     let _ = std::fs::remove_dir_all(&tmp_flare_dir);
 }

@@ -2317,9 +2317,26 @@ impl CarIniData {
                 if is_extra_lightpod && sec.get_bool("Active") == Some(false) {
                     continue;
                 }
-                let r = sec.get_f32("Red").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
-                let g = sec.get_f32("Green").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
-                let b = sec.get_f32("Blue").unwrap_or(255.0).clamp(0.0, 255.0) / 255.0;
+                // Exact `HedgeHog3D.dll!0x100172a5..0x100173ca, 0x10017772..0x1001778b`:
+                // `Red`/`Green`/`Blue` default to `255` (`0xff`) packed as `D3DCOLOR` bytes `[0..=255]`.
+                let r = sec
+                    .get_f32("Red")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(255.0)
+                    .clamp(0.0, 255.0)
+                    / 255.0;
+                let g = sec
+                    .get_f32("Green")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(255.0)
+                    .clamp(0.0, 255.0)
+                    / 255.0;
+                let b = sec
+                    .get_f32("Blue")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(255.0)
+                    .clamp(0.0, 255.0)
+                    / 255.0;
                 // Exact `HedgeHog3D.dll!0x100173fe..0x100177fa` (`A1-O4-3`, `A5-O4-5`):
                 // `Size` defaults to `1.0f` (`0x3f800000`) unclamped (preserving `Size = 0` on
                 // 170 shipped suppressed flares), `Texture` defaults to `"Light.tga"`, and
@@ -7452,12 +7469,15 @@ udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
         let car_ini = parse_car_ini(&car_doc);
         let set_doc = IniDoc::parse_str(
             "[Light0]\nId = 0\nCar Part = Point_light_lf\nSize = 0\nTexture = Light2.dds\n\
-             Fade In Time = 0.25\nFade Out Time = 0.5\n\
+             Fade In Time = 0.25\nFade Out Time = 0.5\nRed = NaN\nGreen = 128\nBlue = 300\n\
              [Light1]\nId = 1\nCar Part = Point_light_rf\n",
         );
         let flares = car_ini.resolve_light_flares(Some(&set_doc));
         assert_eq!(flares.len(), 2);
         assert_eq!(flares[0].size, 0.0);
+        assert_eq!(flares[0].color_rgb[0], 1.0, "NaN Red must fall back to 255 -> 1.0");
+        assert!((flares[0].color_rgb[1] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(flares[0].color_rgb[2], 1.0);
         assert_eq!(flares[0].texture, "Light2.dds");
         assert!((flares[0].fade_in_time_s - 0.25).abs() < 1e-6);
         assert!((flares[0].fade_out_time_s - 0.5).abs() < 1e-6);

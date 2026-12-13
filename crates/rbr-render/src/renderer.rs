@@ -5197,6 +5197,7 @@ impl Renderer {
         self.live_world_renderer.update_light_flares(
             &self.queue,
             fx_cam,
+            &extra_view_fwds[..extra_view_fwd_n],
             flare_body,
             &self.car_light_flares,
             self.car_lights,

@@ -1361,6 +1361,7 @@ pub struct AudioEngine {
     active_replay_track_idx: u16,
     replay_track_generation: u64,
     last_interior_view: bool,
+    last_in_replay: bool,
     last_throttle: f32,
     prev_water_depth: f32,
     prev_broken_props: u32,
@@ -1548,6 +1549,7 @@ impl AudioEngine {
             active_replay_track_idx: 0,
             replay_track_generation: 0,
             last_interior_view: false,
+            last_in_replay: false,
             last_throttle: 0.0,
             prev_water_depth: 0.0,
             prev_broken_props: 0,
@@ -2409,6 +2411,7 @@ impl AudioEngine {
     ) {
         self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = interior_view;
+        self.last_in_replay = false;
         self.last_throttle = sanitize_f32(inputs.throttle, 0.0).clamp(0.0, 1.0);
 
         let speed_mps = sanitize_f32(vehicle.linear_vel_phys.length(), 0.0).clamp(0.0, 150.0);
@@ -2689,6 +2692,7 @@ impl AudioEngine {
     pub fn update_replay_frame(&mut self, frame: &ReplayAudioFrame) {
         self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = frame.interior_view;
+        self.last_in_replay = true;
         let rpm = sanitize_f32(frame.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
         let throttle = sanitize_f32(frame.throttle, 0.0).clamp(0.0, 1.0);
         let brake = sanitize_f32(frame.brake, 0.0).clamp(0.0, 1.0);
@@ -2697,7 +2701,7 @@ impl AudioEngine {
 
         let wheel_speeds_kmh = frame
             .wheel_speeds_kmh
-            .map(|w| sanitize_f32(w, 0.0).clamp(0.0, 350.0));
+            .map(|w| sanitize_f32(w, 0.0).abs().clamp(0.0, 350.0));
         let avg_wheel_kmh =
             0.25 * (wheel_speeds_kmh[0] + wheel_speeds_kmh[1] + wheel_speeds_kmh[2] + wheel_speeds_kmh[3]);
         let grounded_cnt = frame.wheel_grounded.iter().filter(|&&g| g).count();
@@ -2892,7 +2896,8 @@ impl AudioEngine {
                     // (`6 -> 7`, `weve_got_fire`) and `RBR!0x004ae2ef` (`7 -> 6`, `sus_broke`) at
                     // load time, fixing vanilla 1.02's swap (`A4-O3-3`).
                     let retail_idx = kind.index();
-                    if self.music_mode != MusicMode::Replay
+                    if !self.last_in_replay
+                        && self.music_mode != MusicMode::Replay
                         && let Some(clip) = &self.sfx.damage_speech[retail_idx]
                     {
                         self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
@@ -2907,7 +2912,7 @@ impl AudioEngine {
                     // Retail `RBR!0x00577567`: suppress incident callouts in Replay mode.
                     // Retail `CRallyIncidentSnd` (`RBR!0x004b7d10`): clears/stops `CDXSpeech` and
                     // formats `snd_chopper.wav` into a stack buffer without ever calling Enqueue.
-                    if self.music_mode != MusicMode::Replay {
+                    if !self.last_in_replay && self.music_mode != MusicMode::Replay {
                         match kind {
                             IncidentSpeechKind::SpectatorChopper => {
                                 self.clear_codriver_queue();
@@ -2941,7 +2946,8 @@ impl AudioEngine {
                     // Retail `CCollisionSnd` (`RBR!0x004b29d7..0x004b2a17`): interior view only,
                     // suppressed in Replay mode, purges active/queued speech, scaled by
                     // `audio.ini[AMP::SOUNDS].ImpactScreams` (0.5).
-                    if self.music_mode != MusicMode::Replay
+                    if !self.last_in_replay
+                        && self.music_mode != MusicMode::Replay
                         && self.last_interior_view
                         && !self.sfx.impact_speech.is_empty()
                     {
@@ -3129,6 +3135,7 @@ impl AudioEngine {
         self.heli_use_cockpit_clip = false;
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
+        self.last_in_replay = false;
         self.shared_params.in_replay.store(false, Ordering::Relaxed);
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
@@ -3159,6 +3166,7 @@ impl AudioEngine {
         self.heli_use_cockpit_clip = false;
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
+        self.last_in_replay = false;
         self.shared_params.in_replay.store(false, Ordering::Relaxed);
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
@@ -6554,24 +6562,83 @@ OutsideVolume = 0.0
         assert!((mixer::retail_engine_cam_scale(&p_tv) - 0.125).abs() < 1e-6);
         assert!((mixer::retail_engine_cam_scale(&p_chase) - 0.05).abs() < 1e-6);
 
-        // A3-R4-BLK-1: `AudioEngine::update_replay_frame` sets `in_replay = true` (even when `music_mode == Off`),
-        // and `update_vehicle_spatial` clears `in_replay = false`, so unpaused replay birds & refl_rpm_ramp work in rbr-viewer!
+        // A3-R4-BLK-1 + parked replay leads:
+        // - `update_replay_frame` sets `in_replay = true` (even when `music_mode == Off`) and
+        //   preserves negative reverse `wheel_speeds_kmh` via `.abs()`.
+        // - `handle_stage_events` suppresses `DamageSpeech`, `IncidentSpeech`, and `ImpactReaction`
+        //   while `last_in_replay == true` even when `music_mode == MusicMode::Off`.
+        // - `reset_stage_audio()` and `update_vehicle_spatial` clear `in_replay = false`.
+        let dummy_clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5; 256],
+        });
+        eng.sfx.damage_speech[0] = Some(Arc::clone(&dummy_clip));
+        eng.sfx.incident_sendheli = Some(Arc::clone(&dummy_clip));
+        eng.sfx.impact_speech = vec![Arc::clone(&dummy_clip)];
         eng.set_music_mode(MusicMode::Off);
         eng.update_replay_frame(&ReplayAudioFrame {
             engine_rpm: 2000.0,
             camera_distance_m: 80.0,
-            interior_view: false,
+            interior_view: true,
+            paused: false,
+            wheel_speeds_kmh: [-10.0, -20.0, -30.0, -40.0],
+            ..Default::default()
+        });
+        let rp_loaded = eng.shared_params.load_with_gen().0;
+        assert!(
+            rp_loaded.in_replay,
+            "A3-R4-BLK-1: update_replay_frame must set in_replay=true even when MusicMode::Off"
+        );
+        assert_eq!(
+            rp_loaded.wheel_speeds_kmh,
+            [10.0, 20.0, 30.0, 40.0],
+            "update_replay_frame must take .abs() on negative reverse wheel_speeds_kmh"
+        );
+        {
+            let mut q = eng.mailbox.inner.lock().unwrap();
+            q.queue.clear();
+        }
+        eng.handle_stage_events(&[
+            StageEvent::DamageSpeech(rbr_gameplay::DamageSpeechKind::BatteryFlat),
+            StageEvent::IncidentSpeech(rbr_gameplay::IncidentSpeechKind::SendHeli),
+            StageEvent::ImpactReaction { intensity: 1.0 },
+        ]);
+        assert!(
+            eng.mailbox.inner.lock().unwrap().queue.is_empty(),
+            "handle_stage_events must suppress Damage/Incident/Impact speech while in_replay=true even with MusicMode::Off"
+        );
+        // `reset_stage_audio()` clears `in_replay` directly from `true -> false`:
+        eng.reset_stage_audio();
+        assert!(
+            !eng.shared_params.load_with_gen().0.in_replay,
+            "reset_stage_audio must clear in_replay=false"
+        );
+        // Re-enter replay, then verify `update_vehicle_spatial` clears `in_replay` and restores live speech:
+        eng.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 2000.0,
+            interior_view: true,
             paused: false,
             ..Default::default()
         });
-        assert!(
-            eng.shared_params.load_with_gen().0.in_replay,
-            "A3-R4-BLK-1: update_replay_frame must set in_replay=true even when MusicMode::Off"
-        );
-        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], false, 80.0, 0.0, 0.0, [0.0; 4]);
+        assert!(eng.shared_params.load_with_gen().0.in_replay);
+        eng.update_vehicle_spatial(&st, &inp, [SurfaceType::Tarmac; 4], true, 80.0, 0.0, 0.0, [0.0; 4]);
         assert!(
             !eng.shared_params.load_with_gen().0.in_replay,
             "A3-R4-BLK-1: update_vehicle_spatial must clear in_replay=false"
+        );
+        {
+            let mut q = eng.mailbox.inner.lock().unwrap();
+            q.queue.clear();
+        }
+        eng.handle_stage_events(&[
+            StageEvent::DamageSpeech(rbr_gameplay::DamageSpeechKind::BatteryFlat),
+            StageEvent::IncidentSpeech(rbr_gameplay::IncidentSpeechKind::SendHeli),
+            StageEvent::ImpactReaction { intensity: 1.0 },
+        ]);
+        assert_eq!(
+            eng.mailbox.inner.lock().unwrap().queue.len(),
+            3,
+            "live mode after clearing in_replay must emit DamageSpeech, IncidentSpeech, and ImpactReaction"
         );
 
         // A3-O4-5: Stage events (`FalseStart`, `SplitCrossed`, `StageFinished`, empty impact) emit ZERO chimes/cheers.

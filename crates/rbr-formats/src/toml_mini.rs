@@ -33,6 +33,7 @@ impl TomlValue {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(i) => Some(*i),

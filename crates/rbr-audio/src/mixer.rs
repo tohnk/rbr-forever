@@ -3458,7 +3458,7 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.speed_mps = sanitize_f32(p.speed_mps, 0.0).clamp(0.0, 150.0);
     p.boost_norm = sanitize_f32(p.boost_norm, 0.0).clamp(0.0, 1.0);
     p.fmod_boost_norm = sanitize_f32(p.fmod_boost_norm, 0.0).clamp(0.0, 1.0);
-    p.wheel_speed_kmh = sanitize_f32(p.wheel_speed_kmh, 0.0).clamp(0.0, 350.0);
+    p.wheel_speed_kmh = sanitize_f32(p.wheel_speed_kmh, 0.0).abs().clamp(0.0, 350.0);
     p.camera_distance_m = sanitize_f32(p.camera_distance_m, 4.5).clamp(0.0, 1500.0);
     p.camera_cone_deg = sanitize_f32(p.camera_cone_deg, 0.0).clamp(0.0, 180.0);
     p.tyre_slip = sanitize_f32(p.tyre_slip, 0.0).clamp(0.0, 1.0);
@@ -3494,7 +3494,9 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.engine_cam_scale = sanitize_f32(p.engine_cam_scale, 0.0).clamp(0.0, 2.0);
     const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
     for (wi, &def_pan) in DEFAULT_WHEEL_PAN.iter().enumerate() {
-        p.wheel_speeds_kmh[wi] = sanitize_f32(p.wheel_speeds_kmh[wi], 0.0).clamp(0.0, 350.0);
+        p.wheel_speeds_kmh[wi] = sanitize_f32(p.wheel_speeds_kmh[wi], 0.0)
+            .abs()
+            .clamp(0.0, 350.0);
         p.wheel_slips[wi] = sanitize_f32(p.wheel_slips[wi], 0.0).clamp(0.0, 4.0);
         p.wheel_normal_loads_n[wi] =
             sanitize_f32(p.wheel_normal_loads_n[wi], 3200.0).clamp(0.0, 30_000.0);
@@ -3787,5 +3789,15 @@ mod tests {
             "A3-O4-7: bird gain must be exact atten * amp.bird (0.72), got {}",
             bird_v.gain
         );
+
+        // `NGP.dll!0x100b3849..0x100b388a`: `sanitize_params` preserves reverse negative wheel
+        // speeds via `.abs()` instead of clamping negative speeds to `0.0`.
+        let sp = sanitize_params(AudioVehicleParams {
+            wheel_speed_kmh: -24.5,
+            wheel_speeds_kmh: [-12.0, -18.5, -24.0, -30.5],
+            ..AudioVehicleParams::default()
+        });
+        assert!((sp.wheel_speed_kmh - 24.5).abs() < 1e-5);
+        assert_eq!(sp.wheel_speeds_kmh, [12.0, 18.5, 24.0, 30.5]);
     }
 }
