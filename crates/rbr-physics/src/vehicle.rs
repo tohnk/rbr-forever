@@ -6203,45 +6203,59 @@ mod snapshot_tests {
             "A2-R3-4 / A4-R3-2: 60 Hz VehicleSim::update with auto_shift must latch pop-out rattle across substeps"
         );
         assert_eq!(sim_auto.powertrain.gear_popout_rattle_rads, 0.0);
+        // Drain leftover `accum_dt` (`1/60 - 4*(1/300)` is 2 ULPs below `FIXED_DT`) so `dt = 0.001`
+        // truly hits the `steps == 0` branch (`physics_steps` unchanged) rather than running 1 step.
+        sim_auto.accum_dt = 0.0;
+        let phys_steps_before_clear = sim_auto.state.physics_steps;
         sim_auto.update(&stage, CarInputs { auto_shift: true, ..CarInputs::default() }, 0.001);
+        assert_eq!(
+            sim_auto.state.physics_steps, phys_steps_before_clear,
+            "A2-R3-4 setup: dt=0.001 with accum_dt=0 must take the steps==0 branch"
+        );
         assert_eq!(
             sim_auto.state.gear_popout_rattle_rads, 0.0,
             "A2-R3-4: sub-FIXED_DT steps==0 update must clear prior frame latch once powertrain rattle is 0"
         );
         // Conversely, while manually popped out, a sub-`FIXED_DT` (`steps == 0`) update preserves > 0.0.
+        sim_auto.accum_dt = 0.0;
+        let phys_steps_before_keep = sim_auto.state.physics_steps;
         sim_auto.powertrain.gear_engaged = false;
         sim_auto.powertrain.gear_popped_out = true;
         sim_auto.powertrain.gear_popout_rattle_rads = 64.0;
         sim_auto.state.gear_popout_rattle_rads = 0.0;
         sim_auto.update(&stage, CarInputs::default(), 0.001);
+        assert_eq!(sim_auto.state.physics_steps, phys_steps_before_keep);
         assert!(
             (sim_auto.state.gear_popout_rattle_rads - 64.0).abs() < 1e-5,
             "A2-R3-4: sub-FIXED_DT steps==0 update must preserve active manual pop-out rattle"
         );
 
-        // 5. `raw_gear_ratio == 0.0` guard (`RBR!0x00505a3c`): popped-out gear with zero ratio
-        //    must return `0.0` (never `Inf`/`NaN`).
-        let mut cfg_zero = cfg;
-        cfg_zero.drive.gear_ratios[2] = 0.0;
-        let mut pt_zero = crate::drivetrain::PowertrainState::new(&cfg_zero);
-        let mut dmg_zero = dmg;
-        pt_zero.current_gear = 2;
-        pt_zero.target_gear = 2;
-        pt_zero.gear_engaged = false;
-        pt_zero.gear_popped_out = true;
-        pt_zero.engine_omega = 400.0;
-        let _ = crate::drivetrain::step_powertrain(
-            &cfg_zero,
-            &mut pt_zero,
-            &mut dmg_zero,
-            crate::drivetrain::PowertrainStepInput {
-                dt: FIXED_DT,
-                ..crate::drivetrain::PowertrainStepInput::default()
-            },
-        );
-        assert_eq!(
-            pt_zero.gear_popout_rattle_rads, 0.0,
-            "A2-R3-3: zero raw_gear_ratio must guard division and return 0.0 (`RBR!0x00505a3c`)"
-        );
+        // 5. `raw_gear_ratio` guard (`RBR!0x00505a3c` + `raw_gear_ratio.abs() > 1e-4`): test both
+        //    exact `0.0` AND nonzero sub-threshold `1e-4` (`raw_gear_ratio ~ 2.56e-5 <= 1e-4`,
+        //    where `engine_omega / raw_gear_ratio` is finite so ONLY the `> 1e-4` guard returns 0.0).
+        for ratio_val in [0.0f32, 1e-4f32] {
+            let mut cfg_zero = cfg.clone();
+            cfg_zero.drive.gear_ratios[2] = ratio_val;
+            let mut pt_zero = crate::drivetrain::PowertrainState::new(&cfg_zero);
+            let mut dmg_zero = dmg;
+            pt_zero.current_gear = 2;
+            pt_zero.target_gear = 2;
+            pt_zero.gear_engaged = false;
+            pt_zero.gear_popped_out = true;
+            pt_zero.engine_omega = 400.0;
+            let _ = crate::drivetrain::step_powertrain(
+                &cfg_zero,
+                &mut pt_zero,
+                &mut dmg_zero,
+                crate::drivetrain::PowertrainStepInput {
+                    dt: FIXED_DT,
+                    ..crate::drivetrain::PowertrainStepInput::default()
+                },
+            );
+            assert_eq!(
+                pt_zero.gear_popout_rattle_rads, 0.0,
+                "A2-R3-3: gear_ratio={ratio_val} must trip raw_gear_ratio.abs() > 1e-4 guard and return 0.0"
+            );
+        }
     }
 }
