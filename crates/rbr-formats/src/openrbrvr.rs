@@ -307,11 +307,12 @@ fn toml_value_as_i32(v: &TomlValue) -> Option<i32> {
     }
 }
 
-/// Matches `toml++` `node::value<float>()` (`openRBRVR.dll!0x100907b0..0x10090811`):
-/// accepts finite floats AND integers in exact 24-bit `f32` range `[-16_777_216, +16_777_216]`.
+/// Matches `toml++` `node::value<float>()` (`openRBRVR.dll!0x100907b0..0x100908e0`):
+/// accepts finite floats within `[-f32::MAX, +f32::MAX]` (rejecting `f32` overflow to default)
+/// AND integers in exact 24-bit `f32` range `[-16_777_216, +16_777_216]`.
 fn toml_value_as_f32(v: &TomlValue) -> Option<f32> {
     match v {
-        TomlValue::Float(f) if f.is_finite() => Some(*f as f32),
+        TomlValue::Float(f) if f.is_finite() && f.abs() <= f64::from(f32::MAX) => Some(*f as f32),
         TomlValue::Int(i) if (-16_777_216..=16_777_216).contains(i) => Some(*i as f32),
         _ => None,
     }
@@ -472,8 +473,14 @@ impl OpenRbrVrConfig {
                 if let Some(aa) = prof_tbl.get("antiAliasing").and_then(toml_value_as_i32) {
                     prof.anti_aliasing = Some(aa);
                 }
+                // Exact `openRBRVR.dll!0x10090962..0x10090a38` (`stages`): checks `node_type == 4`
+                // (TOML integer ONLY — skips floats & bools) and reads low 32 bits (`i as i32`).
                 if let Some(arr) = prof_tbl.get("stages").and_then(TomlValue::as_array) {
-                    prof.stages = arr.iter().filter_map(toml_value_as_i32).collect();
+                    prof.stages = arr
+                        .iter()
+                        .filter_map(TomlValue::as_i64)
+                        .map(|i| i as i32)
+                        .collect();
                 }
                 prof.quad_view_rendering = prof_tbl
                     .get("quadViewRendering")
@@ -848,7 +855,8 @@ adjustDisplayTimeMs = -4
         let tomlpp_edge_cfg = OpenRbrVrConfig::parse_toml(
             "[OpenXR]\nworldScale = 4294968000\npredictionDampening = 50.0\n\
              [gfx.default]\nsuperSampling = 2\n\
-             [gfx.overflow]\nsuperSampling = 20000000\n\
+             [gfx.overflow]\nsuperSampling = 20000000\nstages = [1121, 1122.0, true, 4294968418]\n\
+             [gfx.f32overflow]\nsuperSampling = 1e40\n\
              [experimental]\nadjustDisplayTimeMs = 4294967299\n",
         )
         .unwrap();
@@ -866,6 +874,15 @@ adjustDisplayTimeMs = -4
             ">2^24 integer superSampling must fall back to default 1.0"
         );
         assert_eq!(
+            tomlpp_edge_cfg.gfx.get("overflow").unwrap().stages,
+            vec![1121, 1122],
+            "openRBRVR!0x10090a0f: stages must accept TOML integers only (low-32 trunc) and skip floats/bools"
+        );
+        assert!(
+            (tomlpp_edge_cfg.gfx.get("f32overflow").unwrap().super_sampling - 1.0).abs() < 1e-6,
+            ">f32::MAX finite f64 superSampling must fall back to default 1.0 (not f32::INFINITY)"
+        );
+        assert_eq!(
             tomlpp_edge_cfg.adjust_display_time_ms, 0,
             ">32-bit i64 adjustDisplayTimeMs overflow must fall back to default 0"
         );
@@ -877,6 +894,12 @@ adjustDisplayTimeMs = -4
         assert_eq!(
             float_int_cfg.prediction_dampening, 0,
             "fractional float 50.5 must be rejected by toml++ value<int>()"
+        );
+        let bool_int_cfg =
+            OpenRbrVrConfig::parse_toml("[OpenXR]\npredictionDampening = true\n").unwrap();
+        assert_eq!(
+            bool_int_cfg.prediction_dampening, 1,
+            "toml++ value<int>() maps Bool true -> 1"
         );
         // `A1-O4-12` / `A1-R4-2`: the 5 genuinely unclamped `openRBRVR.dll` parse fields
         // (`lockToHorizon`, `desktopWindowSize`, `peripheralAntiAliasing`, `[gfx.*].superSampling`,

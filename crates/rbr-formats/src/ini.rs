@@ -2317,26 +2317,19 @@ impl CarIniData {
                 if is_extra_lightpod && sec.get_bool("Active") == Some(false) {
                     continue;
                 }
-                // Exact `HedgeHog3D.dll!0x100172a5..0x100173ca, 0x10017772..0x1001778b`:
-                // `Red`/`Green`/`Blue` default to `255` (`0xff`) packed as `D3DCOLOR` bytes `[0..=255]`.
-                let r = sec
-                    .get_f32("Red")
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(255.0)
-                    .clamp(0.0, 255.0)
-                    / 255.0;
-                let g = sec
-                    .get_f32("Green")
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(255.0)
-                    .clamp(0.0, 255.0)
-                    / 255.0;
-                let b = sec
-                    .get_f32("Blue")
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(255.0)
-                    .clamp(0.0, 255.0)
-                    / 255.0;
+                // Exact `HedgeHog3D.dll!0x100172a5..0x100173ca, 0x10092c70, 0x10017772..0x1001778b`:
+                // `Red`/`Green`/`Blue` parse via `sscanf("%d")` (default `255` = `0xff`) and store
+                // the low byte (`movb %al`, wrapping mod 256) into `D3DCOLOR` `0x00RRGGBB`.
+                let parse_rgb_byte = |key: &str| -> f32 {
+                    let byte = sec
+                        .get_unquoted(key)
+                        .and_then(parse_c_sscanf_i32)
+                        .map_or(255u8, |v| v as u8);
+                    f32::from(byte) / 255.0
+                };
+                let r = parse_rgb_byte("Red");
+                let g = parse_rgb_byte("Green");
+                let b = parse_rgb_byte("Blue");
                 // Exact `HedgeHog3D.dll!0x100173fe..0x100177fa` (`A1-O4-3`, `A5-O4-5`):
                 // `Size` defaults to `1.0f` (`0x3f800000`) unclamped (preserving `Size = 0` on
                 // 170 shipped suppressed flares), `Texture` defaults to `"Light.tga"`, and
@@ -4272,6 +4265,39 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
 /// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`): skips leading
 /// whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits, stops at the first
 /// non-digit suffix, and returns `0` when empty or non-numeric.
+/// Exact C `sscanf(raw, "%d", &out)` decimal integer parse (`HedgeHog3D.dll!0x10092c70`):
+/// trims leading ASCII whitespace, reads optional `+`/`-` and one or more ASCII digits,
+/// returning `None` when no leading integer exists (so callers keep their retail default).
+fn parse_c_sscanf_i32(raw: &str) -> Option<i32> {
+    let s = raw.trim_start();
+    let mut chars = s.chars().peekable();
+    let sign = match chars.peek().copied() {
+        Some('-') => {
+            chars.next();
+            -1i64
+        }
+        Some('+') => {
+            chars.next();
+            1i64
+        }
+        _ => 1i64,
+    };
+    let mut acc: i64 = 0;
+    let mut any_digit = false;
+    for ch in chars {
+        if let Some(d) = ch.to_digit(10) {
+            any_digit = true;
+            acc = acc.saturating_mul(10).saturating_add(i64::from(d));
+        } else {
+            break;
+        }
+    }
+    if !any_digit {
+        return None;
+    }
+    Some((sign.saturating_mul(acc)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
 fn parse_c_atoi(raw: &str) -> i32 {
     let s = raw.trim_start();
     let mut chars = s.chars().peekable();
@@ -7477,7 +7503,11 @@ udpTelemetryEndpoints = 192.168.1.50:7000, 127.0.0.1:6777
         assert_eq!(flares[0].size, 0.0);
         assert_eq!(flares[0].color_rgb[0], 1.0, "NaN Red must fall back to 255 -> 1.0");
         assert!((flares[0].color_rgb[1] - 128.0 / 255.0).abs() < 1e-6);
-        assert_eq!(flares[0].color_rgb[2], 1.0);
+        assert!(
+            (flares[0].color_rgb[2] - 44.0 / 255.0).abs() < 1e-6,
+            "Blue = 300 must wrap low byte (300 & 0xff = 44) per HedgeHog3D!0x100173c6, got {}",
+            flares[0].color_rgb[2]
+        );
         assert_eq!(flares[0].texture, "Light2.dds");
         assert!((flares[0].fade_in_time_s - 0.25).abs() < 1e-6);
         assert!((flares[0].fade_out_time_s - 0.5).abs() < 1e-6);
