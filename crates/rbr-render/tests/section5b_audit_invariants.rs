@@ -883,6 +883,7 @@ fn s5b_m14_clear_effects_clears_dynamic_props_and_menu_suppresses_windscreen() {
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     };
     renderer.set_menu(Some(menu.clone()));
     let clean_menu = renderer.render_to_rgba8(256, 144, &cam).expect("clean menu");
@@ -1525,6 +1526,7 @@ fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marsh
         stage_minimap: None,
         has_3d_backdrop: false,
         center_menu_4_3: false,
+        retail_frontend: None,
     }));
     let _ = r_flare
         .render_to_rgba8(160, 120, &low_cam)

@@ -198,6 +198,8 @@ pub enum StageRetireReason {
     FalseStartExclusion,
     /// Championship Champion-tier spectator incident rescue helicopter retirement (`24.0 s`, `RBR!0x0049c170`).
     SpectatorIncident,
+    /// Player manually selected `Retire From Stage` inside in-game Pause (`GM[2]`, `RBR!0x0056c360`).
+    PlayerRetired,
 }
 
 impl StageRetireReason {
@@ -209,6 +211,7 @@ impl StageRetireReason {
             Self::TerminalDamage => "RETIRED — TERMINAL DAMAGE",
             Self::FalseStartExclusion => "RETIRED — 4TH FALSE START EXCLUSION",
             Self::SpectatorIncident => "RETIRED — SPECTATOR INCIDENT",
+            Self::PlayerRetired => "RETIRED FROM STAGE",
         }
     }
 }

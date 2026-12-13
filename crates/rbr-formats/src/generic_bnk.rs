@@ -3,20 +3,25 @@
 //!
 //! Independently derived from `RichardBurnsRally_SSE.exe`:
 //! - `0x004c1100` (`CPC_View::LoadGenericGfx`): loads `GENERIC\PC_Generic_%d.bnk` (`1357` sprites)
-//! - `0x004bcbb0`: initializes the 5 retail bitmap font tables (`Font 0, 1, 3, 4, 5`) + sorts the
-//!   `> 0xFF` extended Unicode lookup tables (`0x7c4c88` / `0x7c4e38`)
+//! - `0x004bcbb0`: initializes the 6 retail bitmap font tables (`Font 0..=5`, with `2 -> 1` in
+//!   `SetFont` and `4/5` uncalled) + sorts the `> 0xFF` extended Unicode lookup tables
+//!   (`0x7c4c88` / `0x7c4e38`)
 //! - `0x004bed90` / `0x004bedb0`: ASCII & Unicode `(font_id, codepoint) -> sprite_id` lookup
-//! - `0x0046ff20` / `0x0046ff40`: `SetFont` (`2 -> 1`) and `GetFontHeight` (`'A'` for Font 3, `'p'` otherwise)
-//! - `0x00470900` / `0x004728f0`: retail letter spacing (`1.0 px` Font 0, `2.0 px` Font 1 & Font 3)
+//! - `0x0046ff20` / `0x0046ff40` / `0x00470090`: `SetFont` (`2 -> 1`), `GetFontHeight` (`'A'` for
+//!   Font 3, `'p'` otherwise), and letter spacing (`1.0` Font 0, `2.0` Font 1 & Font 3)
+//! - `0x004a86e0` / `0x00411ac0` / `0x00472ee0`: `CView::CView` 8-color retail menu palette
+//!   (optional `Misc\Colors.ini` + hardcoded `[0.0..2.0]` fallbacks; `DrawRect` halves RGB by `0.5`)
+//! - `0x0053f7d0..0x0053faea` (`CScreenshotUI`): 25 classic stage screenshots (`0x520..=0x538`)
 //! - `0x0055acb0..0x0055c810` (`CDigiDash`) & `0x00571ac0..0x00577590` (`CHUD`): exact sprite IDs
 //!   for Digidash/Minidash corners, gears, 27-bar RPM arc, turbo bars, LCD digits, labels, 6 warning
 //!   lamps, shift LEDs, stage progress marker, and stopwatch icon.
 //!
-//! Provenance: rbr_sse_non4gb:0x004c1100, rbr_sse_non4gb:0x004bcbb0, rbr_sse_non4gb:0x004bed90, rbr_sse_non4gb:0x004bedb0, rbr_sse_non4gb:0x0046ff20, rbr_sse_non4gb:0x0046ff40, rbr_sse_non4gb:0x0055acb0, rbr_sse_non4gb:0x0055adc0, rbr_sse_non4gb:0x0055af30, rbr_sse_non4gb:0x0055b300, rbr_sse_non4gb:0x0055b410, rbr_sse_non4gb:0x0055baf0, rbr_sse_non4gb:0x0055c2d0, rbr_sse_non4gb:0x00571ac0
+//! Provenance: rbr_sse_non4gb:0x004c1100, rbr_sse_non4gb:0x004bcbb0, rbr_sse_non4gb:0x004bed90, rbr_sse_non4gb:0x004bedb0, rbr_sse_non4gb:0x0046ff20, rbr_sse_non4gb:0x0046ff40, rbr_sse_non4gb:0x00470090, rbr_sse_non4gb:0x004a86e0, rbr_sse_non4gb:0x00411ac0, rbr_sse_non4gb:0x00472ee0, rbr_sse_non4gb:0x0053f7d0, rbr_sse_non4gb:0x0055acb0, rbr_sse_non4gb:0x0055adc0, rbr_sse_non4gb:0x0055af30, rbr_sse_non4gb:0x0055b300, rbr_sse_non4gb:0x0055b410, rbr_sse_non4gb:0x0055baf0, rbr_sse_non4gb:0x0055c2d0, rbr_sse_non4gb:0x00571ac0
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::splash::retail_base_track_id;
 use crate::vfs::resolve_path_ci;
 use crate::{FormatError, Result};
 
@@ -139,6 +144,354 @@ pub mod hud_sprites {
     }
 }
 
+/// Exact retail `CFrontEndDaemon` / `CGameMenuDaemon` `PC_Generic_*.bnk` sprite indices
+/// verified from `RichardBurnsRally_SSE.exe` (`CPC_View`, `CIconUI`, `CLogoMenuItemUI`,
+/// `CScreenshotUI`, `CWheelChangeUI`, `CQuickTeamInfoUI`, `CLanguageSelectionUI`).
+pub mod menu_sprites {
+    use super::retail_base_track_id;
+
+    /// Solid white `1×1.5` fill primitive (`CPC_View::DrawRect` `0x00472ee0`).
+    pub const SOLID_WHITE: usize = 0x129; // 297
+    /// Feathered panel drop-shadow masks (`CView::DrawFilledPanelWithShadow` `0x004a2fd0`):
+    /// - `0x513`: corner mask (unflipped bottom-right, `flip_h` bottom-left, `flip_v` top-right)
+    /// - `0x514`: right edge (`16×2.5`, L→R fade, stretched vertically along right border)
+    /// - `0x515`: bottom edge (`2×16.5`, T→B fade, stretched horizontally along bottom border)
+    pub const SHADOW_CORNER: usize = 0x513; // 1299
+    pub const SHADOW_EDGE_RIGHT: usize = 0x514; // 1300
+    pub const SHADOW_EDGE_BOTTOM: usize = 0x515; // 1301
+    /// Rounded panel corner quarter-circle masks (`0x004a3100`, `0x004a3360`).
+    pub const PANEL_CORNER_LARGE: usize = 0x024; // 36
+    pub const PANEL_CORNER_SMALL: usize = 0x517; // 1303
+    /// Orange-amber callout pointer triangle (`0x004a3ec0`).
+    pub const POINTER_TRIANGLE: usize = 0x518; // 1304
+    /// Garage tweaker white `>` caret (`0x0054d470`).
+    pub const CARET_RIGHT: usize = 0x00a; // 10
+    /// Scroll/slider arrows (`0x00b` ▶, `0x00c` ■, `0x00d` ▲; `0x004a5250`).
+    pub const ARROW_RIGHT: usize = 0x00b; // 11
+    pub const BOX_SQUARE: usize = 0x00c; // 12
+    pub const ARROW_UP: usize = 0x00d; // 13
+    /// Solid `2×2` dot (`0x004a34f0`).
+    pub const BEVEL_DOT: usize = 0x030; // 48
+    /// Light-gray banner plates (`0x00571730`, `0x005732b0`).
+    pub const BANNER_PLATE_SM: usize = 0x4e3; // 1251
+    pub const BANNER_PLATE_LG: usize = 0x4e4; // 1252
+    /// Loading dot (`0x005b3160`) & radar beacon (`0x005401b0`).
+    pub const LOADING_DOT: usize = 0x4ea; // 1258
+    pub const RADAR_BEACON: usize = 0x4fb; // 1275
+    /// 2-part Richard Burns Rally title logo (`CLogoMenuItemUI` `0x005c7510`).
+    pub const RBR_LOGO_TOP: usize = 0x4c0; // 1216 (red)
+    pub const RBR_LOGO_BOTTOM: usize = 0x4c1; // 1217 (white)
+    /// EAX audio badge (`0x005bf610`) & gear shift icon (`CGearsPage`).
+    pub const EAX_LOGO: usize = 0x11c; // 284
+    pub const GEAR_SHIFT_ICON: usize = 0x4f4; // 1268
+
+    // 31 white alpha-mask menu category / page icons (`0x4c3..=0x4e1`, page 4 `PC_1280_05.dds`)
+    pub const ICON_MUSIC: usize = 0x4c3;
+    pub const ICON_BRAKES: usize = 0x4c4;
+    pub const ICON_CAR_INFO: usize = 0x4c5;
+    pub const ICON_CHECKED: usize = 0x4c6;
+    pub const ICON_PROFILE_ALT: usize = 0x4c7;
+    pub const ICON_DIFF: usize = 0x4c8;
+    pub const ICON_LOCKED_Q: usize = 0x4c9;
+    pub const ICON_RESULTS: usize = 0x4ca;
+    pub const ICON_RALLY_INFO: usize = 0x4cc;
+    pub const ICON_FALLBACK: usize = 0x4cd;
+    pub const ICON_PLAYER: usize = 0x4ce;
+    pub const ICON_PROFILE: usize = 0x4cf;
+    pub const ICON_UNCHECKED: usize = 0x4d0;
+    pub const ICON_OPTIONS: usize = 0x4d1;
+    pub const ICON_TROPHY: usize = 0x4d2;
+    pub const ICON_HISTORY: usize = 0x4d3;
+    pub const ICON_SAVE: usize = 0x4d4;
+    pub const ICON_SCHOOL: usize = 0x4d5;
+    pub const ICON_SCHOOL_PASS: usize = 0x4d6;
+    pub const ICON_MAP3D: usize = 0x4d7;
+    pub const ICON_SCHOOL_GOLD: usize = 0x4d8;
+    pub const ICON_SUSPENSION: usize = 0x4d9;
+    pub const ICON_TEAM_OFFERS: usize = 0x4da;
+    pub const ICON_TYRES: usize = 0x4dc;
+    pub const ICON_GEARBOX: usize = 0x4dd;
+    pub const ICON_WARNING: usize = 0x4df;
+    pub const ICON_WEATHER: usize = 0x4e0;
+    pub const ICON_CAR_SETUP: usize = 0x4e1;
+
+    /// Footer PC keycap sprites (`0x005af860`, `.data 0x007d2aa4`).
+    pub const KEYCAP_SELECT: usize = 0x015;
+    pub const KEYCAP_BACK: usize = 0x016;
+    pub const KEYCAP_DEL: usize = 0x01a;
+    pub const KEYCAP_ARROWS: usize = 0x021;
+    pub const FOOTER_KEYCAPS: [usize; 8] = [0x014, 0x015, 0x016, 0x019, 0x01a, 0x01d, 0x020, 0x021];
+
+    /// Seven weather icons (`0x545..=0x54b`, `CRBCWeatherIcon` / `CForecastUI`).
+    pub const WEATHER_ICONS: [usize; 7] = [0x545, 0x546, 0x547, 0x548, 0x549, 0x54a, 0x54b];
+
+    /// Eleven country/language flags (`0x11e..=0x128`).
+    pub const LANGUAGE_FLAGS: [usize; 7] = [0x127, 0x121, 0x122, 0x126, 0x123, 0x11f, 0x125];
+    pub const SEASON_COUNTRY_FLAGS: [usize; 6] = [0x128, 0x120, 0x127, 0x11e, 0x124, 0x121];
+
+    /// Small manufacturer badges for car slots `0..=7` (`0x519..=0x51f`).
+    pub const CAR_SLOT_BADGES: [usize; 8] =
+        [0x519, 0x51b, 0x51c, 0x51d, 0x51e, 0x51f, 0x51a, 0x51f];
+    /// Large team logos for the 7 Career/Season car slots `[0, 1, 3, 4, 5, 6, 7]`
+    /// (`rbr_sse_non4gb:0x005bdee2..0x005bdf0e`, `0x005c62c7..0x005c62f3`: Citroen, Hyundai,
+    /// Mitsubishi, Peugeot, Subaru, Toyota, Subaru; MG `0x4ef` is unused in Season builders).
+    pub const TEAM_LOGOS: [usize; 7] = [0x4ed, 0x4ee, 0x4f0, 0x4f1, 0x4f2, 0x4f3, 0x4f2];
+    /// Unused MG team logo sprite (`0x4ef`) shipped in `PC_Generic_*.bnk` (`0` UI callers).
+    pub const TEAM_LOGO_MG: usize = 0x4ef;
+    /// Six retail rally emblems (`0x50d..=0x512`, `CSeasonWelcomeUI` `0x005b85a0`).
+    pub const RALLY_EMBLEMS: [usize; 6] = [0x511, 0x50f, 0x50d, 0x512, 0x510, 0x50e];
+    /// World map backdrop (`0x4f8`, `490×182.5`).
+    pub const WORLD_MAP: usize = 0x4f8;
+    /// Seven Service Park tyre compound illustrations (`0x53b..=0x541`, `0x005b5bb0`).
+    pub const TYRE_COMPOUND_SPRITES: [usize; 7] =
+        [0x53c, 0x53e, 0x541, 0x53b, 0x53d, 0x540, 0x53f];
+
+    /// 25 classic stage screenshots (`0x520..=0x538`, `CScreenshotUI` `0x0053f7d0`).
+    pub const STAGE_SCREENSHOT_FIRST: usize = 0x520;
+    pub const STAGE_SCREENSHOT_LAST: usize = 0x538;
+
+    /// Exact retail `CScreenshotUI` (`rbr_sse_non4gb:0x0053f7d0..0x0053faea`) lookup from
+    /// numeric `track_id` (mapping reverse stages via `0x004a1560` first) to its `PC_Generic`
+    /// stage screenshot sprite (`0x520..=0x538`), or `None` for non-classic / BTB stages.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0053f7d0, rbr_sse_non4gb:0x004a1560
+    #[must_use]
+    pub const fn stage_screenshot_sprite_for_track_id(track_id: u32) -> Option<usize> {
+        let (base_id, _) = retail_base_track_id(track_id);
+        match base_id {
+            10 => Some(0x520),
+            11 => Some(0x521),
+            12 => Some(0x522),
+            13 => Some(0x523),
+            20 => Some(0x524),
+            21 => Some(0x525),
+            22 => Some(0x526),
+            23 => Some(0x527),
+            31 => Some(0x528),
+            32 => Some(0x529),
+            33 => Some(0x52a),
+            34 => Some(0x52b),
+            41 => Some(0x52c),
+            42 => Some(0x52d),
+            43 => Some(0x52e),
+            44 => Some(0x52f),
+            51 => Some(0x530),
+            52 => Some(0x531),
+            53 => Some(0x532),
+            54 => Some(0x533),
+            61 => Some(0x534),
+            62 => Some(0x535),
+            63 => Some(0x536),
+            64 => Some(0x537),
+            71 => Some(0x538),
+            _ => None,
+        }
+    }
+
+    /// Returns every retail menu sprite index needed for Tier 4A (`PC_Generic_*.bnk`),
+    /// including chrome, icons, logos, flags, weather, tyres, keycaps, and all 25 classic
+    /// stage screenshots (`0x520..=0x538`).
+    #[must_use]
+    pub fn all_menu_sprite_ids() -> Vec<usize> {
+        let mut out = Vec::with_capacity(180);
+        out.extend_from_slice(&[
+            SOLID_WHITE,
+            SHADOW_CORNER,
+            SHADOW_EDGE_RIGHT,
+            SHADOW_EDGE_BOTTOM,
+            PANEL_CORNER_LARGE,
+            PANEL_CORNER_SMALL,
+            POINTER_TRIANGLE,
+            CARET_RIGHT,
+            ARROW_RIGHT,
+            BOX_SQUARE,
+            ARROW_UP,
+            BEVEL_DOT,
+            BANNER_PLATE_SM,
+            BANNER_PLATE_LG,
+            LOADING_DOT,
+            RADAR_BEACON,
+            RBR_LOGO_TOP,
+            RBR_LOGO_BOTTOM,
+            EAX_LOGO,
+            GEAR_SHIFT_ICON,
+            WORLD_MAP,
+        ]);
+        out.extend_from_slice(&FOOTER_KEYCAPS);
+        out.extend(0x4c3..=0x4e1); // 31 category/page icons
+        out.extend(0x4e3..=0x4e8); // banner plates & ticks
+        out.extend(0x11e..=0x128); // 11 country/language flags
+        out.extend(0x519..=0x51f); // 7 small car badges
+        out.extend(0x4ed..=0x4f3); // 7 large team logos
+        out.extend(0x50d..=0x512); // 6 rally emblems
+        out.extend(0x53b..=0x541); // 7 tyre illustrations
+        out.extend(0x545..=0x54b); // 7 weather icons
+        out.extend(STAGE_SCREENSHOT_FIRST..=STAGE_SCREENSHOT_LAST); // 25 classic stage screenshots
+        out
+    }
+}
+
+/// Warthog 8-color retail menu palette (`rbr_sse_non4gb:0x004a86e0`, `0x00411ac0`,
+/// `0x007c3628..0x007c36a4`).
+///
+/// Colors are stored in Warthog's native PS2-era `[0.0 .. 2.0]` RGBA float space:
+/// - `CPC_View::DrawRect` (`0x00472ee0`, vtable `+0xb0`, solid white sprite `0x129` ONLY) multiplies
+///   RGB by `0.5` (`[0x795e18]`) before packing via `0x00472490` (leaving A intact).
+/// - `CPC_View::BlitSprite` (`0x00472e90`, vtable `+0xa8`, BOTH unscaled & scaled sprites) and
+///   `CPC_View::DrawBitmapText` (`0x004728f0`) pass RGB directly into `0x00472490` with NO `* 0.5`;
+///   retail `0x00472490` packs `(_ftol2(ch * 255.0f)) & 0xff` unclamped, while
+///   [`Self::to_sprite_srgb`] safely clamps `[0.0 .. 1.0]` for linear shader rendering.
+///
+/// Provenance: rbr_sse_non4gb:0x004a86e0, rbr_sse_non4gb:0x00411ac0, rbr_sse_non4gb:0x00411950, rbr_sse_non4gb:0x00472ee0, rbr_sse_non4gb:0x00472e90, rbr_sse_non4gb:0x00472490
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetailMenuColors {
+    /// Preset 0: `MenuBackground` (`0x007c3668`).
+    pub menu_background: [f32; 4],
+    /// Preset 1: `MenuSelection` (`0x007c3628`, effective crimson `#B32B2B`).
+    pub menu_selection: [f32; 4],
+    /// Preset 2: `MenuIcon` (`0x007c3678`, effective `#4E4E4E` sprite / `#272727` rect).
+    pub menu_icon: [f32; 4],
+    /// Preset 3: `MenuText` (`0x007c3688`, white).
+    pub menu_text: [f32; 4],
+    /// Preset 4: `MenuHeading` (`0x007c3658`, Warthog heading blue `#3F3F7F` rect / `#7F7FFF` text).
+    pub menu_heading: [f32; 4],
+    /// Preset 5: `MenuIngame` (`0x007c3698`, `0.5` alpha black pause/modal scrim).
+    pub menu_ingame: [f32; 4],
+    /// Preset 6: `MenuCellLit` (`0x007c3638`, alternating table row A `#2F2F2F`).
+    pub menu_cell_lit: [f32; 4],
+    /// Preset 7: `MenuCellUnlit` (`0x007c3648`, alternating table row B `#2A2A2A`).
+    pub menu_cell_unlit: [f32; 4],
+}
+
+impl Default for RetailMenuColors {
+    fn default() -> Self {
+        Self::retail_default()
+    }
+}
+
+impl RetailMenuColors {
+    /// Hardcoded retail fallback presets initialized by `CView::CView` (`rbr_sse_non4gb:0x004a86e0`)
+    /// when optional `Misc\Colors.ini` is absent (the standard shipped RBR 1.02 / RSF state).
+    #[must_use]
+    pub const fn retail_default() -> Self {
+        Self {
+            menu_background: [0.0, 0.0, 0.0, 2.0],
+            menu_selection: [1.408_125, 0.343_75, 0.343_75, 2.0],
+            menu_icon: [0.309, 0.309, 0.309, 2.0],
+            menu_text: [2.0, 2.0, 2.0, 2.0],
+            menu_heading: [0.5, 0.5, 1.0, 2.0],
+            menu_ingame: [0.0, 0.0, 0.0, 0.5],
+            menu_cell_lit: [0.375, 0.375, 0.375, 2.0],
+            menu_cell_unlit: [0.335, 0.335, 0.335, 2.0],
+        }
+    }
+
+    /// Loads optional `Misc/Colors.ini` overrides from `game_root` (matching `0x004a86e0` ->
+    /// `0x00411ac0` `CIniFile::GetColor4f`), falling back per key to [`Self::retail_default`].
+    #[must_use]
+    pub fn load(game_root: Option<&Path>) -> Self {
+        let mut out = Self::retail_default();
+        let Some(root) = game_root else {
+            return out;
+        };
+        let Some(path) = resolve_path_ci(root, "Misc/Colors.ini") else {
+            return out;
+        };
+        let Ok(bytes) = fs::read(path) else {
+            return out;
+        };
+        out.apply_ini_bytes(&bytes);
+        out
+    }
+
+    /// Applies valid 4-float color overrides from a `Misc/Colors.ini` payload matching retail
+    /// `CIniFile` (`rbr_sse_non4gb:0x00410a70`, `0x00410b10`, `0x00411950`, `0x00411ac0`):
+    /// - Raw `line[0] == '['` section headers with non-empty, untrimmed inner name (`[Color]` exact)
+    /// - Key/value split on `=`, trimming `" \t\r\n\""` (`0x0078f684`), case-sensitive key match
+    /// - Strict whitespace `sscanf(raw, "%f %f %f %f", ...)` requiring the first 4 whitespace tokens
+    ///   to parse as finite floats (`eax == 4` at `0x004119d4`); a later malformed duplicate key
+    ///   inside `[Color]` overwrites the earlier `std::map` entry and resets the slot to default.
+    pub fn apply_ini_bytes(&mut self, bytes: &[u8]) {
+        let defaults = Self::retail_default();
+        let text = String::from_utf8_lossy(bytes);
+        let mut in_color_section = false;
+        const TRIM_CHARS: &[char] = &[' ', '\t', '\r', '\n', '"'];
+        let parse_strict_c4 = |raw: &str| -> Option<[f32; 4]> {
+            let mut it = raw.split_ascii_whitespace();
+            let mut vals = [0.0f32; 4];
+            for slot in &mut vals {
+                let tok = it.next()?;
+                let v = tok.parse::<f32>().ok()?;
+                if !v.is_finite() {
+                    return None;
+                }
+                *slot = v;
+            }
+            Some(vals)
+        };
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+                continue;
+            }
+            // Retail `0x00410a70`: checks raw `line[0] == '['` without leading or inner trim and
+            // requires inner section name length `>= 1` (`[]`, `  [Color]`, `[ Color ]` ignored).
+            if let Some(rest) = raw_line.strip_prefix('[')
+                && let Some(end_idx) = rest.find(']')
+                && end_idx >= 1
+            {
+                in_color_section = &rest[..end_idx] == "Color";
+                continue;
+            }
+            if !in_color_section {
+                continue;
+            }
+            let Some((k, v)) = raw_line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim_matches(TRIM_CHARS);
+            let val = v.trim_matches(TRIM_CHARS);
+            let parsed = parse_strict_c4(val);
+            match key {
+                "MenuBackground" => self.menu_background = parsed.unwrap_or(defaults.menu_background),
+                "MenuSelection" => self.menu_selection = parsed.unwrap_or(defaults.menu_selection),
+                "MenuIcon" => self.menu_icon = parsed.unwrap_or(defaults.menu_icon),
+                "MenuText" => self.menu_text = parsed.unwrap_or(defaults.menu_text),
+                "MenuHeading" => self.menu_heading = parsed.unwrap_or(defaults.menu_heading),
+                "MenuIngame" => self.menu_ingame = parsed.unwrap_or(defaults.menu_ingame),
+                "MenuCellLit" => self.menu_cell_lit = parsed.unwrap_or(defaults.menu_cell_lit),
+                "MenuCellUnlit" => self.menu_cell_unlit = parsed.unwrap_or(defaults.menu_cell_unlit),
+                _ => {}
+            }
+        }
+    }
+
+    /// Converts a `[0.0..2.0]` retail preset into effective sRGB `[0.0..1.0]` RGBA for
+    /// `CPC_View::DrawRect` (`0x00472ee0`, solid sprite `0x129` ONLY: `RGB * 0.5`, `A` clamped `[0, 1]`).
+    #[must_use]
+    pub fn to_rect_srgb(raw: [f32; 4]) -> [f32; 4] {
+        [
+            (raw[0] * 0.5).clamp(0.0, 1.0),
+            (raw[1] * 0.5).clamp(0.0, 1.0),
+            (raw[2] * 0.5).clamp(0.0, 1.0),
+            raw[3].clamp(0.0, 1.0),
+        ]
+    }
+
+    /// Converts a `[0.0..2.0]` retail preset into effective sRGB `[0.0..1.0]` RGBA for
+    /// `CPC_View::BlitSprite` (both unscaled & scaled, `0x00472e90`) and `DrawBitmapText`
+    /// (`0x004728f0` -> `0x00472490`: NO `* 0.5`; safely clamps `[0, 1]` instead of modulo-256 wrap).
+    #[must_use]
+    pub fn to_sprite_srgb(raw: [f32; 4]) -> [f32; 4] {
+        [
+            raw[0].clamp(0.0, 1.0),
+            raw[1].clamp(0.0, 1.0),
+            raw[2].clamp(0.0, 1.0),
+            raw[3].clamp(0.0, 1.0),
+        ]
+    }
+}
+
 /// Retail `CPC_View` bitmap font slots shipped inside `Generic/PC_Generic_*.bnk`
 /// (`rbr_sse_non4gb:0x004bcbb0`, `0x0046ff20`, `0x004bed90`, `0x004bedb0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,12 +507,37 @@ pub enum RetailBitmapFont {
 impl RetailBitmapFont {
     pub const ALL: [Self; 3] = [Self::SmallFont0, Self::LargeFont1, Self::TimerDisplayFont3];
 
-    /// Retail inter-glyph horizontal spacing in bank pixels (`rbr_sse_non4gb:0x0047097a`, `0x00472a94`).
+    /// Retail inter-glyph horizontal spacing in `640×480` virtual units (`1.0` for Font 0,
+    /// `2.0` for Font 1 & Font 3; `rbr_sse_non4gb:0x00470090`, scaled by `ScaleX` in `0x00472b50`).
     #[must_use]
     pub const fn letter_spacing_px(self) -> f32 {
         match self {
             Self::SmallFont0 => 1.0,
             Self::LargeFont1 | Self::TimerDisplayFont3 => 2.0,
+        }
+    }
+
+    /// Converts [`Self::letter_spacing_px`] from `640×480` virtual units into authored bank pixels
+    /// for a `PC_Generic_<bank_res_w>.bnk` sheet (`spacing * (bank_res_w / 640.0)`, matching
+    /// `CPC_View::ScaleX` at `rbr_sse_non4gb:0x00472b50..0x00472b8b`).
+    #[must_use]
+    pub fn letter_spacing_bank_px(self, bank_res_w: f32) -> f32 {
+        self.letter_spacing_px() * (bank_res_w.max(640.0) / 640.0)
+    }
+
+    /// Infers the authored horizontal bank resolution (`1280`, `1024`, `800`, or `640`) from a
+    /// `PC_Generic_*.bnk` filename, defaulting to `640.0` if unrecognized.
+    #[must_use]
+    pub fn bank_res_w_from_filename(bank_name: &str) -> f32 {
+        let lower = bank_name.to_ascii_lowercase();
+        if lower.contains("1280") {
+            1280.0
+        } else if lower.contains("1024") {
+            1024.0
+        } else if lower.contains("800") {
+            800.0
+        } else {
+            640.0
         }
     }
 
@@ -573,5 +951,73 @@ mod tests {
             GenericBnk::load_best_from_game_root(&root).expect("load best PC_Generic bank");
         assert_eq!(best_name, "PC_Generic_1280.bnk");
         assert_eq!(best_bank.sprites.len(), RETAIL_GENERIC_SPRITE_COUNT);
+
+        // Tier 4A: every retail menu sprite + all 25 classic stage screenshots must resolve cleanly.
+        for idx in menu_sprites::all_menu_sprite_ids() {
+            assert!(
+                best_bank.get_sprite(idx).is_some(),
+                "PC_Generic_1280.bnk missing Tier 4A menu sprite 0x{idx:03x}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier4a_menu_screenshot_lookup_and_colors_ini_parity() {
+        // Exact `CScreenshotUI` (`0x0053f7d0..0x0053faea`) forward + reverse stage screenshot mapping.
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(10), Some(0x520));
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(14), Some(0x520)); // reverse -> 10
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(31), Some(0x528));
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(36), Some(0x52b)); // reverse -> 34
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(41), Some(0x52c));
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(46), Some(0x52c)); // reverse -> 41
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(64), Some(0x537));
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(66), Some(0x536)); // reverse -> 63
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(71), Some(0x538));
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(30), None);
+        assert_eq!(menu_sprites::stage_screenshot_sprite_for_track_id(999), None);
+
+        // `CView::CView` (`0x004a86e0`) default crimson selection & `DrawRect` `* 0.5` RGB halving.
+        let mut colors = RetailMenuColors::retail_default();
+        let sel_rect = RetailMenuColors::to_rect_srgb(colors.menu_selection);
+        assert!((sel_rect[0] - 0.704_062_5).abs() < 1e-6);
+        assert!((sel_rect[1] - 0.171_875).abs() < 1e-6);
+        assert!((sel_rect[2] - 0.171_875).abs() < 1e-6);
+        assert!((sel_rect[3] - 1.0).abs() < 1e-6);
+        let head_sprite = RetailMenuColors::to_sprite_srgb(colors.menu_heading);
+        assert!((head_sprite[0] - 0.5).abs() < 1e-6 && (head_sprite[2] - 1.0).abs() < 1e-6);
+
+        // Optional `Misc/Colors.ini` override (`0x00411ac0` -> `0x00411950`: strict `[Color]` + 4 whitespace floats).
+        let default_sel = colors.menu_selection;
+        // Must ignore sectionless keys, wrong-case, leading-space `[Color]`, padded `[ Color ]`, commas, and leading garbage!
+        colors.apply_ini_bytes(
+            b"MenuSelection = 0.2 0.8 1.6 2.0\n  [Color]\nMenuSelection = 0.2 0.8 1.6 2.0\n[ Color ]\nMenuSelection = 0.2 0.8 1.6 2.0\n[color]\nMenuSelection = 0.2 0.8 1.6 2.0\n[Color]\nmenuselection = 0.2 0.8 1.6 2.0\nMenuSelection = 0.2, 0.8, 1.6, 2.0\nMenuSelection = bad 0.2 0.8 1.6 2.0\n[Other]\nMenuSelection = 0.2 0.8 1.6 2.0\n",
+        );
+        assert_eq!(
+            colors.menu_selection, default_sel,
+            "malformed, wrong-section, wrong-case, indented, or comma-separated Colors.ini entries must not override defaults"
+        );
+        // Retail `0x00410a70`/`0x00410b10`: `[]` does not exit `[Color]`, quotes (`0x78f684`) are stripped!
+        colors.apply_ini_bytes(b"[Color]\n[]\n\"MenuSelection\" = \"0.2 0.8 1.6 2.0\"\n");
+        let ov = RetailMenuColors::to_rect_srgb(colors.menu_selection);
+        assert!((ov[0] - 0.1).abs() < 1e-6 && (ov[1] - 0.4).abs() < 1e-6 && (ov[2] - 0.8).abs() < 1e-6);
+        let ov_spr = RetailMenuColors::to_sprite_srgb(colors.menu_selection);
+        assert!((ov_spr[0] - 0.2).abs() < 1e-6 && (ov_spr[1] - 0.8).abs() < 1e-6 && (ov_spr[2] - 1.0).abs() < 1e-6);
+        // Duplicate key overwrite (`std::map`): a later malformed override resets the slot back to default.
+        colors.apply_ini_bytes(b"[Color]\nMenuSelection = 0.2 0.8 1.6 2.0\nMenuSelection = malformed\n");
+        assert_eq!(colors.menu_selection, default_sel);
+
+        // `T4A-F-4`: Retail 7-slot Career/Season team logos skip unused MG (`0x4ef`) and repeat Subaru (`0x4f2`).
+        assert_eq!(
+            menu_sprites::TEAM_LOGOS,
+            [0x4ed, 0x4ee, 0x4f0, 0x4f1, 0x4f2, 0x4f3, 0x4f2]
+        );
+        assert_eq!(menu_sprites::TEAM_LOGO_MG, 0x4ef);
+
+        // `T4A-R-5`: Retail bitmap letter spacing scales by `bank_res_w / 640.0` (`0x00472b50`).
+        assert_eq!(RetailBitmapFont::SmallFont0.letter_spacing_bank_px(1280.0), 2.0);
+        assert_eq!(RetailBitmapFont::LargeFont1.letter_spacing_bank_px(1280.0), 4.0);
+        assert_eq!(RetailBitmapFont::SmallFont0.letter_spacing_bank_px(640.0), 1.0);
+        assert_eq!(RetailBitmapFont::bank_res_w_from_filename("PC_Generic_1280.bnk"), 1280.0);
+        assert_eq!(RetailBitmapFont::bank_res_w_from_filename("PC_Generic_1024.bnk"), 1024.0);
     }
 }
