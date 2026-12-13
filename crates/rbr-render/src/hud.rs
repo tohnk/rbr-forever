@@ -1765,6 +1765,31 @@ pub(crate) struct HudRenderer {
     screenshot_toast: Option<String>,
 }
 
+fn draw_clean_video_replay_overlays(
+    b: &mut HudBatch<'_>,
+    hud: &HudState,
+    ui_locale: &UiLocaleLabels,
+    sw: f32,
+    sh: f32,
+    s: f32,
+) {
+    // Match non-clean replay (`hud.pause_menu.is_none()`): suppress the `[U]` restore pill while
+    // Replay Pause (`GM[25/26]`) is open so it does not bleed under the translucent pause scrim.
+    if let Some(rt) = &hud.replay_theater
+        && hud.pause_menu.is_none()
+    {
+        draw_replay_theater_bar(b, rt, sw, sh, s);
+    }
+    // `R1-A6-4`: Still draw Pause Menu overlay when paused inside Clean Video replay (`[U]`)!
+    if let Some(pause) = &hud.pause_menu {
+        if pause.retail_style {
+            crate::retail_menu::draw_retail_pause_overlay(b, pause, ui_locale, sw, sh);
+        } else {
+            draw_pause_menu_overlay_localized(b, pause, ui_locale, sw, sh, s);
+        }
+    }
+}
+
 impl HudRenderer {
     pub(crate) fn new(
         device: &wgpu::Device,
@@ -2553,17 +2578,7 @@ impl HudRenderer {
         } else if let Some(hud) = hud {
             let clean_video = hud.replay_theater.as_ref().is_some_and(|rt| rt.clean_video);
             if clean_video {
-                if let Some(rt) = &hud.replay_theater {
-                    draw_replay_theater_bar(&mut b, rt, sw, sh, s);
-                }
-                // `R1-A6-4`: Still draw Pause Menu overlay when paused inside Clean Video replay (`[U]`)!
-                if let Some(pause) = &hud.pause_menu {
-                    if pause.retail_style {
-                        crate::retail_menu::draw_retail_pause_overlay(&mut b, pause, ui_locale, sw, sh);
-                    } else {
-                        draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, s);
-                    }
-                }
+                draw_clean_video_replay_overlays(&mut b, hud, ui_locale, sw, sh, s);
             } else if let Some(editor) = &hud.pacenote_editor
                 && hud.pause_menu.is_none()
             {
@@ -14145,6 +14160,140 @@ mod tests {
             max_sprite_x > ox + 260.0,
             "A5-O3-3: digidash_640 interior sprites must span the bezel (> {:.1}), got max_x={max_sprite_x:.1}",
             ox + 260.0
+        );
+    }
+
+    #[test]
+    fn clean_video_replay_pause_suppresses_restore_pill_but_draws_pause_menu() {
+        let rt = super::ReplayTheaterOverlay {
+            paused: false,
+            scrubbing: false,
+            clean_video: true,
+            show_restore_pill: true,
+            progress_01: 0.42,
+            time_text: "01:12.34".to_string(),
+            duration_text: "02:54.10".to_string(),
+            speed_scale: 1.0,
+            dash_mode: super::HudDashMode::Off,
+            hud_scale: 1.0,
+            split1_frac: None,
+            split2_frac: None,
+            reset_markers: Vec::new(),
+            keyframe_markers: Vec::new(),
+            cameras: vec![super::ReplayCameraPill {
+                label: "TV CAM".to_string(),
+            }],
+            active_camera: 0,
+            tv_zone_label: None,
+            director_badge: None,
+            hovered: None,
+            labels: super::ReplayTheaterLabels::default(),
+        };
+
+        let pause = super::PauseMenuOverlay {
+            stage_name: "REPLAY PAUSE".to_string(),
+            subtitle: String::new(),
+            items: vec!["RESUME REPLAY".to_string(), "EXIT REPLAY".to_string()],
+            selected: 0,
+            hovered: None,
+            center_menu_4_3: true,
+            retail_style: true,
+            options_panel: None,
+        };
+
+        let make_hud = |pause_menu: Option<super::PauseMenuOverlay>| super::HudState {
+            stage_name: "TEST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:10.00".to_string(),
+            penalty_text: None,
+            progress_01: 0.25,
+            distance_remaining_m: 1000.0,
+            distance_driven_m: 500.0,
+            speed_kmh: 0.0,
+            engine_rpm: 1200.0,
+            redline_rpm: 8000.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
+            turbo_boost_01: 0.0,
+            turbo_pressure_pa: None,
+            engine_temp_c: 85.0,
+            gear_label: "N".to_string(),
+            auto_shift: false,
+            throttle: 0.0,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.0,
+            ffb_output: 0.0,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "TV".to_string(),
+            input_label: "WHEEL".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: super::HudDashMode::Off,
+            warnings: super::HudWarnings::default(),
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu,
+            stage_results: None,
+            replay_theater: Some(rt.clone()),
+            pacenote_editor: None,
+            hud_config: super::HudCustomization::default(),
+            countdown_overlay: None,
+        };
+
+        let locale = super::UiLocaleLabels::default();
+
+        // 1. Unpaused Clean Video with `show_restore_pill = true`: emits the `[U]` restore pill.
+        let hud_unpaused = make_hud(None);
+        let (mut v_unpaused, mut i_unpaused) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut v_unpaused,
+                inds: &mut i_unpaused,
+                generic: None,
+            };
+            super::draw_clean_video_replay_overlays(&mut b, &hud_unpaused, &locale, 1280.0, 720.0, 1.0);
+        }
+        assert!(!v_unpaused.is_empty(), "unpaused clean_video with show_restore_pill must draw pill");
+
+        // 2. Paused Clean Video with `show_restore_pill = true`: vertex count must match pause-only
+        //    (zero extra restore-pill vertices bleeding under the pause overlay).
+        let hud_paused_pill = make_hud(Some(pause.clone()));
+        let (mut v_paused_pill, mut i_paused_pill) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut v_paused_pill,
+                inds: &mut i_paused_pill,
+                generic: None,
+            };
+            super::draw_clean_video_replay_overlays(&mut b, &hud_paused_pill, &locale, 1280.0, 720.0, 1.0);
+        }
+        let mut hud_paused_no_pill = make_hud(Some(pause));
+        hud_paused_no_pill.replay_theater.as_mut().unwrap().show_restore_pill = false;
+        let (mut v_paused_only, mut i_paused_only) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut v_paused_only,
+                inds: &mut i_paused_only,
+                generic: None,
+            };
+            super::draw_clean_video_replay_overlays(&mut b, &hud_paused_no_pill, &locale, 1280.0, 720.0, 1.0);
+        }
+        assert!(!v_paused_only.is_empty(), "paused clean_video must draw the pause menu overlay");
+        assert_eq!(
+            v_paused_pill.len(),
+            v_paused_only.len(),
+            "paused clean_video must suppress the [U] restore pill while pause_menu is open"
         );
     }
 }

@@ -11539,6 +11539,10 @@ impl ViewerApp {
                     // Retail `0x00570f50` (`EXIT2MM` / `GM[25/26]` exit): tear down active stage
                     // or replay rig cleanly so returning to Main Menu does not leave a stale car
                     // resumable via `Tab`/`Esc` (`T4A-F-1`, `T4A-V-1`, `T4A-R1-F1-FINISHED-AND-RETIRE-PAUSE`).
+                    // Capture `was_replay` before clearing `replay_rig` so a parked `active_hotseat`
+                    // from an earlier menu visit cannot hijack Quick Rally / Rally School exits
+                    // (`T4A-R2-F1-HOTSEAT-EXIT-HIJACK`).
+                    let was_replay = self.replay_rig.is_some();
                     self.rig = None;
                     self.replay_rig = None;
                     self.school_tracker = None;
@@ -11549,7 +11553,9 @@ impl ViewerApp {
                     }
                     self.gauger_trip.reset();
                     self.restore_menu_audio_if_idle();
-                    if self.menu.active_hotseat.is_some() {
+                    if self.menu.active_run_mode == ActiveRunMode::Hotseat
+                        || (was_replay && self.menu.active_hotseat.is_some())
+                    {
                         // `T4A-R1-F1-HOTSEAT-REPLAY-EXIT`: Match `active_pause_actions` (`GM[26]` `CONTRALLY`)
                         // even when replay launch overwrote `active_run_mode` to `SingleStage`.
                         self.menu
@@ -12516,7 +12522,34 @@ impl ViewerApp {
         } else if let Some(rrig) = self.replay_rig.as_mut()
             && let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
         {
-            if let Some(def) = custom_def {
+            // `R2-A6-3-DIRECTOR-PAUSE-CAM`: Mirror `update_frame` camera priority (`director_active`
+            // first, clear `last_tv_frame` on non-TV branches, handle `TopDown` + interior head pose).
+            if rrig.director_active {
+                rrig.last_tv_frame = None;
+                let car_target = pose.render_cog_pos + Vec3::Y * 0.55;
+                if !rrig.director_track.is_empty()
+                    && !(rrig.player.paused && rrig.director_pose_edited)
+                    && let Some(sample) =
+                        rrig.director_track.evaluate(pose.frame.time_s, Some(car_target))
+                {
+                    self.camera = Camera::look_at_with_up(
+                        sample.eye_render,
+                        sample.eye_render + sample.look_dir,
+                        sample.up_render,
+                        sample.fov_deg,
+                    );
+                    rrig.director_fov_deg = sample.fov_deg;
+                    rrig.director_roll_deg = sample.roll_deg;
+                    rrig.director_focus_dist_m = sample.authored_focus_dist_m;
+                    rrig.director_dof_strength = sample.dof_strength;
+                    rrig.director_target_mode = sample.target_mode;
+                } else {
+                    self.camera.fov_x_deg = rrig.director_fov_deg;
+                    self.camera.up =
+                        rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
+                }
+            } else if let Some(def) = custom_def {
+                rrig.last_tv_frame = None;
                 let (eye, target, cam) =
                     transform_car_cam_def(&def, pose.body_render_mat, ground_offset_y, aspect);
                 rrig.smooth_cam_eye = eye;
@@ -12551,35 +12584,65 @@ impl ViewerApp {
                     }
                     self.camera = cam;
                 } else {
+                    if self.replay_tv_last_cam_id != Some(tv.active_cam_id) {
+                        self.replay_tv_freelook = (0.0, 0.0);
+                        self.replay_tv_last_cam_id = Some(tv.active_cam_id);
+                    }
                     rrig.smooth_cam_eye = tv.eye_render;
                     rrig.smooth_cam_target = tv.target_render;
-                    self.camera = Camera::look_at_with_up(
+                    let mut tv_cam = Camera::look_at_with_up(
                         tv.eye_render,
                         tv.target_render,
                         tv.up_render,
                         tv.fov_deg,
                     )
                     .with_near_plane(tv.near_clip);
+                    tv_cam.yaw += self.replay_tv_freelook.0;
+                    tv_cam.pitch = (tv_cam.pitch + self.replay_tv_freelook.1).clamp(-1.45, 1.45);
+                    self.camera = tv_cam;
                 }
-            } else if rrig.cam_mode != DriveCameraMode::FreeFly {
-                let mut cam = compute_chase_camera_from_pose(
-                    pose.body_render_mat,
-                    pose.render_cog_pos,
-                    pose.render_forward,
-                    eff_ini.as_ref(),
-                    ground_offset_y,
-                    aspect,
-                    rrig.cam_mode,
-                    &mut rrig.smooth_cam_eye,
-                    &mut rrig.smooth_cam_target,
-                    0.0,
-                );
-                if rrig.cam_mode == DriveCameraMode::Bumper
-                    && let Some(stage) = rrig.stage_collision.as_ref()
-                {
-                    cam = apply_bumper_ground_clip_lift(cam, stage);
+            } else {
+                rrig.last_tv_frame = None;
+                if rrig.cam_mode == DriveCameraMode::TopDown {
+                    self.camera = Camera::top_down_overview(
+                        pose.render_cog_pos,
+                        self.menu.camera_settings.radius_m,
+                    );
+                } else if rrig.cam_mode != DriveCameraMode::FreeFly {
+                    let mut cam = compute_chase_camera_from_pose(
+                        pose.body_render_mat,
+                        pose.render_cog_pos,
+                        pose.render_forward,
+                        eff_ini.as_ref(),
+                        ground_offset_y,
+                        aspect,
+                        rrig.cam_mode,
+                        &mut rrig.smooth_cam_eye,
+                        &mut rrig.smooth_cam_target,
+                        0.0,
+                    );
+                    if rrig.cam_mode == DriveCameraMode::Bumper
+                        && let Some(stage) = rrig.stage_collision.as_ref()
+                    {
+                        cam = apply_bumper_ground_clip_lift(cam, stage);
+                    }
+                    let vr_active = self.menu.display_plugins.vr_output_mode.is_active();
+                    let head_pose = if vr_active {
+                        self.head_tracker.poll_vr()
+                    } else {
+                        self.head_tracker.poll()
+                    };
+                    cam = apply_interior_passenger_and_head_pose(
+                        cam,
+                        pose.body_render_mat,
+                        rrig.cam_mode,
+                        Vec3::ZERO,
+                        head_pose,
+                        vr_active,
+                        vr_active && self.menu.display_plugins.vr_config.three_dof,
+                    );
+                    self.camera = cam;
                 }
-                self.camera = cam;
             }
         }
     }
@@ -18363,11 +18426,13 @@ impl ViewerApp {
                     return true;
                 }
                 if !repeat && code == KeyCode::Tab {
-                    // `T4A-R1-F1-CAMPAIGN-ESCAPE`: Block direct `Tab` menu escape during an active
-                    // stage in retail frontend or Season/Hotseat (use `Esc` Pause Menu instead).
-                    if self.rig.is_some()
-                        && (self.menu.retail_fe.enabled
-                            || matches!(
+                    // `T4A-R1-F1-CAMPAIGN-ESCAPE` + `T4A-R2-F1-REPLAY-TAB-BYPASS`: Block direct `Tab`
+                    // menu escape during an active stage OR replay in retail frontend (and in live
+                    // Season/Hotseat stages); use `Esc` Pause Menu (`GM[1/2/25/26/43/46]`) instead.
+                    if ((self.rig.is_some() || self.replay_rig.is_some())
+                        && self.menu.retail_fe.enabled)
+                        || (self.rig.is_some()
+                            && matches!(
                                 self.menu.active_run_mode,
                                 ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat
                             ))
@@ -37454,6 +37519,21 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                         hud.pause_menu.is_some(),
                         "Replay Pause must thread pause_menu into Replay HudState"
                     );
+                    // `T4A-R2-F1-REPLAY-TAB-BYPASS`: Pressing `Tab` during Replay in retail frontend
+                    // must NOT bypass `GM[25/26]` Replay Pause into `menu.open = true`!
+                    app_rpl.pause_menu_open = false;
+                    app_rpl.menu.open = false;
+                    assert!(!app_rpl.handle_key_input_headless(
+                        KeyCode::Tab,
+                        winit::event::ElementState::Pressed,
+                        false,
+                    ));
+                    assert!(
+                        !app_rpl.menu.open,
+                        "T4A-R2-F1-REPLAY-TAB-BYPASS: Tab must not open frontend over retail replay"
+                    );
+                    app_rpl.pause_menu_open = true;
+
                     // `GM[26]` Hotseat Replay Pause (`T4A-R1-F1-HOTSEAT-REPLAY-EXIT`): even when replay
                     // launch sets `active_run_mode = SingleStage`, `active_hotseat.is_some()` routes
                     // `CONTRALLY` (`ExitToMainMenu`) cleanly back to `MultiplayerHub`!
@@ -37474,6 +37554,58 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                         (app_rpl.camera.eye - cam_before).length() > 1e-3,
                         "ChangeReplayCamera during replay pause must update self.camera immediately"
                     );
+                    // `R2-A6-3-DIRECTOR-PAUSE-CAM`:
+                    // (a) Cycling `FreeFly -> Director` while paused evaluates `director_track` live!
+                    // (b) When `director_active` is already `true` over `TracksideTv`, `evaluate_active_camera_snapshot`
+                    //     must NOT clobber `self.camera` or set `last_tv_frame`!
+                    {
+                        let director_eye = glam::Vec3::new(123.0, 45.0, -67.0);
+                        let director_look = glam::Vec3::new(0.0, -0.2, -1.0).normalize();
+                        {
+                            let rrig = app_rpl.replay_rig.as_mut().unwrap();
+                            rrig.player.paused = true;
+                            rrig.director_track.keyframes.clear();
+                            rrig.director_track.upsert_keyframe(
+                                rbr_gameplay::director::DirectorKeyframe {
+                                    time_s: 0.0,
+                                    pos_render: director_eye,
+                                    look_dir: director_look,
+                                    fov_deg: 60.0,
+                                    roll_deg: 0.0,
+                                    target_mode: rbr_gameplay::director::DirectorTargetMode::Free,
+                                    focus_dist_m: 12.0,
+                                    dof_strength: 0.0,
+                                },
+                                super::DIRECTOR_MERGE_EPS_S,
+                            );
+                            rrig.director_active = false;
+                            rrig.cam_mode = super::DriveCameraMode::FreeFly;
+                        }
+                        app_rpl.camera.eye = glam::Vec3::new(-99.0, 2.0, 99.0);
+                        assert!(!app_rpl.activate_pause_menu_choice_headless(ch_cam_idx));
+                        assert!(
+                            app_rpl.replay_rig.as_ref().unwrap().director_active,
+                            "R2-A6-3: FreeFly -> ChangeReplayCamera with non-empty track must enter Director"
+                        );
+                        assert!(
+                            (app_rpl.camera.eye - director_eye).length() < 1e-3,
+                            "R2-A6-3: FreeFly -> Director while paused must evaluate director_track immediately, got {:?}",
+                            app_rpl.camera.eye
+                        );
+                        // Now set underlying cam_mode = TracksideTv while director_active = true:
+                        // snapshot evaluation must keep Director pose and leave last_tv_frame = None.
+                        app_rpl.replay_rig.as_mut().unwrap().cam_mode =
+                            super::DriveCameraMode::TracksideTv;
+                        app_rpl.evaluate_active_camera_snapshot();
+                        assert!(
+                            (app_rpl.camera.eye - director_eye).length() < 1e-3,
+                            "R2-A6-3: director_active over TracksideTv must not clobber camera"
+                        );
+                        assert!(
+                            app_rpl.replay_rig.as_ref().unwrap().last_tv_frame.is_none(),
+                            "R2-A6-3: director_active snapshot must keep last_tv_frame == None"
+                        );
+                    }
                     // Activating ExitToMainMenu tears down replay_rig and lands on MultiplayerHub!
                     let exit_idx = gm26.iter().position(|(a, _)| *a == super::PauseAction::ExitToMainMenu).unwrap();
                     assert!(!app_rpl.activate_pause_menu_choice_headless(exit_idx));
@@ -37486,6 +37618,53 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                     );
                 }
             }
+        }
+
+        // `T4A-R2-F1-HOTSEAT-EXIT-HIJACK`: With a parked `active_hotseat` left from visiting
+        // `MultiplayerHub`, exiting a live `RallySchool` or `SingleStage` Quick Rally stage via
+        // `PauseAction::ExitToMainMenu` must route to `RallySchoolLessons` / `MainMenu`, NOT
+        // hijack to `MultiplayerHub`!
+        {
+            let mut hcli = super::CliArgs::desktop_defaults();
+            hcli.game_root = root.clone();
+            hcli.saves_dir = tmp_saves.clone();
+            let mut app_hijack =
+                make_headless_viewer_app(&root, tmp_saves.clone(), hcli, None, None);
+            app_hijack.menu.enable_retail_frontend(false, None);
+            app_hijack.menu.active_hotseat = Some(rbr_gameplay::HotseatSession::new_hotseat(
+                "TRACK 41".to_string(),
+                "Maps/track-41_M".to_string(),
+                "dry".to_string(),
+                vec!["P1".to_string(), "P2".to_string()],
+            ));
+            // 1. Live RallySchool stage exit -> RallySchoolLessons { advanced: false }
+            app_hijack.menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 2 };
+            app_hijack.pause_menu_open = true;
+            let rs_actions = app_hijack.active_pause_actions();
+            let rs_exit_idx = rs_actions
+                .iter()
+                .position(|(a, _)| *a == super::PauseAction::ExitToMainMenu)
+                .expect("RallySchool pause menu has ExitToMainMenu");
+            assert!(!app_hijack.activate_pause_menu_choice_headless(rs_exit_idx));
+            assert_eq!(
+                app_hijack.menu.retail_fe.current_page(),
+                crate::retail_frontend::RetailPageId::RallySchoolLessons { advanced: false },
+                "T4A-R2-F1-HOTSEAT-EXIT-HIJACK: parked active_hotseat must not hijack RallySchool ExitToMainMenu"
+            );
+            // 2. Live SingleStage Quick Rally exit -> MainMenu
+            app_hijack.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+            app_hijack.pause_menu_open = true;
+            let qr_actions = app_hijack.active_pause_actions();
+            let qr_exit_idx = qr_actions
+                .iter()
+                .position(|(a, _)| *a == super::PauseAction::ExitToMainMenu)
+                .expect("Quick Rally pause menu has ExitToMainMenu");
+            assert!(!app_hijack.activate_pause_menu_choice_headless(qr_exit_idx));
+            assert_eq!(
+                app_hijack.menu.retail_fe.current_page(),
+                crate::retail_frontend::RetailPageId::MainMenu,
+                "T4A-R2-F1-HOTSEAT-EXIT-HIJACK: parked active_hotseat must not hijack Quick Rally ExitToMainMenu"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
