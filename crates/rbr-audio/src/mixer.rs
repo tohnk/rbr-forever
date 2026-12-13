@@ -3764,7 +3764,10 @@ mod tests {
             "A3-O4-6: offroad_brush gain must be exact amp.offtrack * brush_atten (0.4), got {}",
             brush_v.gain
         );
-        // 3b. Replay forest bird at dist = 80 m (`atten = 0.8 -> gain = 0.8 * 0.9 = 0.72`) with `MusicMode::Off`!
+        // 3b. Replay forest bird at dist = 80 m (`atten = 0.8 -> gain = 0.8 * 0.9 = 0.72`) with `MusicMode::Off`
+        //     AND `force_in_car_sound = true` (`OSND_INCAR` MUST be ignored when `in_replay=true`,
+        //     even when `music_mode == MusicMode::Off`!).
+        m_v.mixer_gains.force_in_car_sound = true;
         m_v.bird_countdown = 1;
         m_v.params = AudioVehicleParams {
             engine_rpm: 0.0,
@@ -3782,7 +3785,7 @@ mod tests {
             .iter()
             .flatten()
             .next()
-            .expect("A3-R4-BLK-1/A3-O4-7: bird voice must spawn under unpaused Replay (in_replay=true, MusicMode::Off)");
+            .expect("A3-R4-BLK-1/A3-O4-7: bird voice must spawn under unpaused Replay (in_replay=true, MusicMode::Off) even with OSND_INCAR=true");
         assert_eq!(bird_v.pitch, 1.0, "A3-O4-7: bird pitch must be exact unity 1.0");
         assert!(
             (bird_v.gain - 0.72).abs() < 1e-6,

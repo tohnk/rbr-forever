@@ -1005,6 +1005,10 @@ mod tests {
                     // Fixed Euler camera (`cam 300`, `target_id = 0` -> fixed Euler, `prop_kind 5..=7`) over `[200..300]`
                     DlsCameraCut { anim_idx: 3, distance_m: 200.0, is_exit: false },
                     DlsCameraCut { anim_idx: 3, distance_m: 300.0, is_exit: true },
+                    // Partial-channel camera (`cam 400`, `target_id = 0`) over `[300..400]`:
+                    // only `pk=1` (X) and `pk=7` (Z-yaw) animated -> static Y/Z & pitch/roll MUST stay intact!
+                    DlsCameraCut { anim_idx: 4, distance_m: 300.0, is_exit: false },
+                    DlsCameraCut { anim_idx: 4, distance_m: 400.0, is_exit: true },
                 ],
                 animation_triggers: Vec::new(),
                 property_channels: vec![
@@ -1024,6 +1028,9 @@ mod tests {
                     lin_ch(300, 5, 200.0, 0.0, 300.0, 25.0),
                     lin_ch(300, 6, 200.0, 0.0, 300.0, 15.0),
                     lin_ch(300, 7, 200.0, 0.0, 300.0, 70.0),
+                    // cam 400: partial channels (`pk=1` X `10 -> 20`, `pk=7` yaw `0 -> 45` deg)
+                    lin_ch(400, 1, 300.0, 10.0, 400.0, 20.0),
+                    lin_ch(400, 7, 300.0, 0.0, 400.0, 45.0),
                 ],
                 far_clip_channel: None,
                 triggers: Vec::new(),
@@ -1057,12 +1064,14 @@ mod tests {
                 DlsCameraNode { id: 200, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [0.0, 0.0, 5.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
                 DlsCameraNode { id: 201, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [5.0, -10.0, 1.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
                 DlsCameraNode { id: 300, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [0.0, -250.0, 5.0], euler_rad: [0.0; 3], extra: [0.0; 3], flags: 0 },
+                DlsCameraNode { id: 400, sub_id: 0, path_group: 0, path_spline: 0, pos_phys: [10.0, -350.0, 7.0], euler_rad: [0.25, -0.30, 0.0], extra: [0.0; 3], flags: 0 },
             ],
             camera_descriptors: vec![
                 DlsCameraDescriptor { cam_id: 100, target_id: u32::MAX, fov_deg: 50.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
                 DlsCameraDescriptor { cam_id: 101, target_id: u32::MAX, fov_deg: 40.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
                 DlsCameraDescriptor { cam_id: 200, target_id: 201, fov_deg: 45.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
                 DlsCameraDescriptor { cam_id: 300, target_id: 0, fov_deg: 45.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
+                DlsCameraDescriptor { cam_id: 400, target_id: 0, fov_deg: 45.0, zoom_or_lead: 0.0, flags: 0, param5: 0.0 },
             ],
             particle_emitters: Vec::new(),
             sound_emitters: Vec::new(),
@@ -1135,6 +1144,23 @@ mod tests {
             "A4-O4-3-TEST: prop_kind 5..=7 must match exact fixed_basis_from_euler (dir_err={}, up_err={})",
             (dir_b - exp_dir_b).length(),
             (s300_b.up_render - exp_up_b).length()
+        );
+        // 4. Partial-channel preservation (`cam 400`): un-keyframed static `pos_phys` (`y=-350, z=7`)
+        //    and non-zero `euler_rad` (`[0.25, -0.30, _]`) MUST stay intact alongside animated `pk=1, 7`.
+        let s400 = sctrl.evaluate(350.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+        assert_eq!(s400.active_cam_id, 400);
+        let exp_s400_eye = phys_to_render(Vec3::new(15.0, -350.0, 7.0));
+        assert!(
+            (s400.eye_render - exp_s400_eye).length() < 1e-3,
+            "partial-channel cam 400 must preserve static Y/Z (-350, 7) with animated X=15: got {:?}",
+            s400.eye_render
+        );
+        let (exp400_fwd, exp400_up) = fixed_basis_from_euler([0.25, -0.30, 22.5_f32.to_radians()]);
+        let dir400 = (s400.target_render - s400.eye_render).normalize();
+        assert!(
+            (dir400 - phys_to_render(exp400_fwd).normalize()).length() < 1e-3
+                && (s400.up_render - phys_to_render(exp400_up).normalize()).length() < 1e-3,
+            "partial-channel cam 400 must preserve non-zero static pitch/roll [0.25, -0.30] with animated yaw"
         );
     }
 }

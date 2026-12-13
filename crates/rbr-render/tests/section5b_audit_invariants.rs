@@ -2413,8 +2413,8 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
     );
     // Night darkening in BOTH `scatter_mode = 1` (Hoffman-Preetham `o_d1` + `retail_fog_color`)
     // and `scatter_mode = 0` (`fog_lin` darkened at night): identify exact particle-covered pixel
-    // indices from the `use_fog=false` black-sky render (`img_sun_front`) so sky background pixels
-    // never drown out the particle cloud's fogged red channel (`magenta fog R = 0.95`).
+    // indices from the `m0_clear_fg`/`m0_clear_bg` diff so sky background pixels never drown out
+    // the particle cloud's fogged red channel (`magenta fog R = 0.95`).
     let sum_rgb = |img: &[u8]| -> u64 {
         img.as_chunks::<4>()
             .0
@@ -2759,6 +2759,47 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
     assert!(
         left_panel_diff > 5000 && vert_span >= 12 && horiz_span * 5 >= vert_span * 4,
         "Triples left monitor must visibly render a round (non-foreshortened) spherical flare (diff={left_panel_diff}, horiz={horiz_span}, vert={vert_span})"
+    );
+
+    // 8. `dt > 0` broken taillight (`!lamp_works`) MUST extinguish immediately on the next frame,
+    //    bypassing `fade_out_time_s = 2.0` (`live_world.rs:2576`).
+    let mut fl_tail = fl_triples;
+    fl_tail.car_light_flares = vec![CarLightFlareDef {
+        id: 10,
+        car_part: "light_lb".to_string(),
+        kind: CarLightKind::Taillight,
+        pos: [0.0, 0.6, -2.0],
+        normal: [0.0, 0.0, -1.0],
+        color_rgb: [1.0, 0.1, 0.1],
+        size: 1.5,
+        texture: "LightAlpha.tga".to_string(),
+        fade_in_time_s: 0.0,
+        fade_out_time_s: 2.0,
+    }];
+    let mut r_tail = Renderer::new_headless(&fl_tail).expect("broken taillight flare renderer");
+    r_tail.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    r_tail.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        brake: false,
+        reverse: false,
+    });
+    r_tail.set_light_flare_dt(0.1);
+    let _ = r_tail
+        .render_to_rgba8(64, 64, &front_cam)
+        .expect("intact taillight on");
+    assert_eq!(r_tail.last_flare_quad_count(), 1);
+    r_tail.set_car_light_damage(rbr_render::CarLightDamageState {
+        taillight_works: [false, true],
+        ..Default::default()
+    });
+    r_tail.set_light_flare_dt(0.1);
+    let _ = r_tail
+        .render_to_rgba8(64, 64, &front_cam)
+        .expect("broken taillight immediate extinguish");
+    assert_eq!(
+        r_tail.last_flare_quad_count(),
+        0,
+        "broken taillight (!lamp_works) at dt=0.1 must extinguish immediately, bypassing fade_out_time_s=2.0"
     );
     let _ = std::fs::remove_dir_all(&tmp_flare_dir);
 }

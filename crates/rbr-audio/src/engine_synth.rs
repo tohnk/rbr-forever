@@ -1023,6 +1023,36 @@ mod tests {
             "M3: TV head-on 550 Hz LP must strongly muffle 4 kHz tone vs tail-on (head={rms_head:.4}, tail={rms_tail:.4})"
         );
 
+        // `A3-R4-BLK-1`: Unpaused Replay (`in_replay=true, tv_cam_active=false, music_mode=Off`)
+        // MUST also engage the 550 Hz head-on directional LP!
+        let mut head_rp = synth.clone();
+        let mut tail_rp = synth.clone();
+        let p_rp_head = AudioVehicleParams {
+            tv_cam_active: false,
+            in_replay: true,
+            music_mode: MusicMode::Off,
+            ..p_head
+        };
+        let p_rp_tail = AudioVehicleParams {
+            camera_cone_deg: 0.0,
+            ..p_rp_head
+        };
+        let (mut er_h, mut er_t) = (0.0f64, 0.0f64);
+        for i in 0..2048 {
+            let (yh, _) =
+                head_rp.next_eng_or_fallback(&p_rp_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let (yt, _) =
+                tail_rp.next_eng_or_fallback(&p_rp_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            if i >= 512 {
+                er_h += f64::from(yh * yh);
+                er_t += f64::from(yt * yt);
+            }
+        }
+        assert!(
+            (er_h / 1536.0).sqrt() < (er_t / 1536.0).sqrt() * 0.55,
+            "A3-R4-BLK-1: unpaused replay (in_replay=true, MusicMode::Off) must engage directional head-on LP"
+        );
+
         // M2: Pure constant `0.35` DC layer at `load=1.0, rpm=8000` (pre-gain = 2.5 -> 0.875 ->
         // 4:1 compressed to `0.5 + (0.875 - 0.5)*0.25 = 0.59375`; interior 400 Hz LP gain 2.0 -> ~1.1875).
         let dc_layer = EngLayer {

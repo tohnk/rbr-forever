@@ -6049,6 +6049,37 @@ mod tests {
             (duck_ratio - 0.5).abs() < 0.03,
             "Replay music at d=10 m must duck to 0.5x floor (near={rp_near:.4}, far={rp_far:.4}, ratio={duck_ratio:.3})"
         );
+        // Also verify unpaused Replay ambient ducking (`in_replay=true, music_mode=Off, tv_cam_active=false`)
+        // ducks wind ambient at `d = 10 m` (`0.1x`) vs `d = 150 m` (`1.0x`) (`A3-R4-BLK-1`).
+        mixer.reset_stage_state();
+        let amb_base = AudioVehicleParams {
+            in_replay: true,
+            music_mode: MusicMode::Off,
+            tv_cam_active: false,
+            wind_ambient: 1.0,
+            interior_view: false,
+            ..quiet_base
+        };
+        mixer.set_params(AudioVehicleParams {
+            camera_distance_m: 150.0,
+            ..amb_base
+        });
+        for _ in 0..8 {
+            mixer.mix_interleaved(&mut m_buf, 2);
+        }
+        let amb_far = rms(&m_buf);
+        mixer.set_params(AudioVehicleParams {
+            camera_distance_m: 10.0,
+            ..amb_base
+        });
+        for _ in 0..8 {
+            mixer.mix_interleaved(&mut m_buf, 2);
+        }
+        let amb_near = rms(&m_buf);
+        assert!(
+            amb_far > 1e-4 && amb_near < amb_far * 0.25,
+            "A3-R4-BLK-1: unpaused replay (in_replay=true, MusicMode::Off) must proximity-duck ambient (near={amb_near:.5}, far={amb_far:.5})"
+        );
 
         // Frontend music must NOT be ducked at d = 10 m.
         mixer.set_params(AudioVehicleParams {

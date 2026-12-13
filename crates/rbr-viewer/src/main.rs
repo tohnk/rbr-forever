@@ -36313,7 +36313,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         );
 
         // 8. `A6-R4-BLK-4` (`A6-O4-1-REV`): `commit_game_root_hot_swap` (`main.rs:11362-11365`)
-        //    clears BOTH `self.impact_fade_alpha` and `renderer.impact_fade_alpha()` (renderer is not reloaded).
+        //    clears BOTH `self.impact_fade_alpha` and `renderer.impact_fade_alpha()` (pipelines preserved; scene reloaded).
         app.impact_fade_alpha = 0.73;
         app.renderer.as_mut().unwrap().set_impact_fade_alpha(0.73);
         assert!(app.commit_game_root_hot_swap(root.to_path_buf()));

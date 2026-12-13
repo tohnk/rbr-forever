@@ -16547,7 +16547,7 @@ telemetryTics = 3
             Some(1),
             "A4-O4-5-REV: passing untimed B1 for the first time must unlock lesson 1 (B2)"
         );
-        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 1 }; // B2 (timed: gold 70, silver 85, bronze 100)
+        school_menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 1 }; // B2 (timed: gold 70, silver 90, bronze 105)
         let b2_silver = school_menu.school.lessons[1].silver_time_s;
         let b2_bronze = school_menu.school.lessons[1].bronze_time_s;
         let b2_mid = 0.5 * (b2_silver + b2_bronze);

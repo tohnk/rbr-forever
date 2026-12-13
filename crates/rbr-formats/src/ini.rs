@@ -6837,8 +6837,8 @@ EnableEQOnCars=true
             (0.10, 0.10)
         );
 
-        // D3-1: `CarCameraDef::effective_near` uses `HedgeHog3D.dll!0x10066dc8` `clamp(0.1, 2.0)`
-        // (NOT NGP's `.dls`-only `<= 0.01 -> 0.5` fix, which belongs in `rbr_formats::dls`).
+        // D3-1 / A1-O4-9: `CarCameraDef::effective_near` uses `HedgeHog3D.dll!0x10066dc8` `max(0.1)`
+        // (no upper cap; NOT NGP's `.dls`-only `<= 0.01 -> 0.5` fix, which belongs in `rbr_formats::dls`).
         let cam_zero = CarCameraDef {
             fov_rad: 1.2,
             near: 0.0,
