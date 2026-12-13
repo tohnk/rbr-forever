@@ -459,7 +459,7 @@ impl PaceNoteCatalog {
                     let parsed: Vec<f32> = strip_ini_comment(speeds)
                         .split(|c: char| c == ',' || c.is_whitespace())
                         .filter_map(|t| t.parse::<f32>().ok())
-                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0)
+                        .filter(|v| v.is_finite() && *v > 0.0)
                         .collect();
                     if !parsed.is_empty() {
                         ini_settings.replay_speeds = parsed;
@@ -1513,12 +1513,8 @@ fn parse_package_ini(
         if matches!(id, 13 | 21 | 23 | 24) || is_non_callout_metadata_id(id) {
             continue;
         }
-        if let Some(col_raw) = sec.get_unquoted("column")
-            && strip_ini_comment(col_raw).parse::<i32>().ok() == Some(-1)
-            && id != 22
-        {
-            continue;
-        }
+        // `PaceNote.dll!0x1002dd4e..0x1002dedd` (`A1-O4-11`): `column = -1` hides a note from the
+        // in-game editor palette grid without suppressing pacenote dictionary registration.
         let mut sound_files: Vec<String> = Vec::new();
         for si in 0..8 {
             let key_u = format!("Snd{si}");
@@ -2304,5 +2300,33 @@ mod tests {
                 "flags::MINUS must append minus.ogg"
             );
         }
+    }
+
+    #[test]
+    fn outer_r4_a1_o4_11_column_minus_one_and_unclamped_replay_speeds() {
+        let mut defs: HashMap<u32, PaceNoteDef> = HashMap::new();
+        let strings: HashMap<String, String> = HashMap::new();
+        parse_package_ini(
+            b"[PACENOTE::CUSTOM]\nid = 77\ncolumn = -1\nSnd0 = custom.ogg\n",
+            PaceNoteCategory::Other,
+            false,
+            &strings,
+            &mut defs,
+        );
+        assert!(
+            defs.contains_key(&77),
+            "A1-O4-11: column = -1 hides from editor grid but must register in dictionary"
+        );
+        let tmp = std::env::temp_dir().join("rbr_outer_r4_pacenote_speeds");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Plugins/Pacenote")).unwrap();
+        std::fs::write(
+            tmp.join("Plugins/Pacenote/PaceNote.ini"),
+            "[SETTINGS]\nreplaySpeeds = 0.5, 1.0, 200.0\n",
+        )
+        .unwrap();
+        let cat = PaceNoteCatalog::load_from_game_root(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(cat.ini_settings.replay_speeds, vec![0.5, 1.0, 200.0]);
     }
 }

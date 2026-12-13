@@ -1531,12 +1531,14 @@ fn round2_brake_thermal_implicit_solver_cools_monotonically_at_dt_025() {
 }
 
 #[test]
-fn round2_auto_shift_downshift_headroom_prevents_5th_6th_hunting_under_slip() {
+fn round2_auto_shift_downshift_follows_retail_0x537505_engine_rpm_threshold() {
     let mut cfg = base_cfg();
-    // Aston Martin Vantage RGT-like 5th/6th overlap (`r5=5.6`, `r6=4.8`, `up5=7800`, `down6=6740`).
+    // Exact retail `RBR!0x00537505..0x00537559` (`A2-O4-5`): downshifts `cur_gear - 1` directly
+    // when `downshift_rpm[cur_gear] != 0.0 && engine_rpm < downshift_rpm[cur_gear]` (and skips
+    // when `downshift_rpm[cur_gear] == 0.0`), with no synthetic ground-RPM headroom heuristic.
     cfg.drive.gear_ratios = vec![-12.0, 0.0, 14.0, 10.5, 8.0, 6.6, 5.6, 4.8];
     cfg.engine.rpm_limit = 8200.0;
-    cfg.engine.upshift_rpm = [0.0, 0.0, 7800.0, 7800.0, 7800.0, 7800.0, 7800.0, 8100.0];
+    cfg.engine.upshift_rpm = [0.0, 0.0, 7800.0, 7800.0, 7800.0, 7800.0, 7800.0, 0.0];
     cfg.engine.downshift_rpm = [0.0, 0.0, 0.0, 4200.0, 5000.0, 5800.0, 6200.0, 6740.0];
     cfg.eff_wheel_radius = 0.315;
     let stage = flat_test_stage(0);
@@ -1547,13 +1549,11 @@ fn round2_auto_shift_downshift_headroom_prevents_5th_6th_hunting_under_slip() {
         Vec3::ZERO,
         Vec3::NEG_Y,
     );
-    // Start in 6th gear (index 7) at the exact speed where 5th ground RPM is 7800 and 6th is 6686 <= 6740.
-    let v_fwd = 7800.0 / (5.6 * (60.0 / std::f32::consts::TAU)) * 0.315;
     sim.powertrain.current_gear = 7;
     sim.powertrain.target_gear = 7;
     sim.powertrain.gear_engaged = true;
     sim.powertrain.engine_omega = 6686.0 * (std::f32::consts::TAU / 60.0);
-    sim.state.forward_speed_mps = v_fwd;
+    sim.state.forward_speed_mps = 40.0;
     sim.state.engine_rpm = 6686.0;
     sim.step_fixed_once(
         &stage,
@@ -1564,9 +1564,16 @@ fn round2_auto_shift_downshift_headroom_prevents_5th_6th_hunting_under_slip() {
         },
     );
     assert_eq!(
-        sim.powertrain.target_gear, 7,
-        "auto-shift must not downshift from 6th into 5th when 5th would immediately hit upshift/redline"
+        sim.powertrain.target_gear, 6,
+        "retail 0x00537505 downshifts 6th->5th when engine_rpm (6686) < downshift_rpm[7] (6740)"
     );
+    // And when `upshift_rpm[cur] == 0.0` (e.g. top gear), upshift is skipped even above rpm_limit.
+    sim.powertrain.current_gear = 7;
+    sim.powertrain.target_gear = 7;
+    sim.powertrain.engine_omega = 8300.0 * (std::f32::consts::TAU / 60.0);
+    sim.state.engine_rpm = 8300.0;
+    sim.step_fixed_once(&stage, CarInputs { throttle: 1.0, auto_shift: true, ..CarInputs::default() });
+    assert_eq!(sim.powertrain.target_gear, 7);
 }
 
 #[test]
@@ -1771,13 +1778,10 @@ fn round3_gear_fallback_searches_whole_table_viability_across_fd_candidates() {
 }
 
 #[test]
-fn round3_aston_redline_upshift_inhibits_sustained_slip_hunting_and_recovers_on_decel() {
+fn round3_auto_shift_standstill_neutral_reverse_and_ngp_engage_rpm_match_retail() {
     let mut cfg = base_cfg();
-    cfg.drive.gear_ratios = vec![-12.0, 0.0, 14.0, 10.5, 8.0, 6.6, 5.6, 4.8];
-    cfg.engine.rpm_limit = 8500.0;
-    cfg.engine.upshift_rpm = [0.0, 0.0, 7800.0, 7800.0, 7800.0, 7800.0, 7800.0, 8400.0];
-    cfg.engine.downshift_rpm = [0.0, 0.0, 0.0, 4200.0, 5000.0, 5800.0, 6200.0, 6740.0];
-    cfg.eff_wheel_radius = 0.315;
+    cfg.engine.is_ngp_engine = true;
+    cfg.engine.rpm_limit = 7800.0; // NGP engage threshold = 5000 * 7800 / 7800 = 5000 RPM
     cfg.drive.upshift_delay_s = 0.05;
     cfg.drive.downshift_delay_s = 0.05;
     let stage = flat_test_stage(0);
@@ -1788,62 +1792,28 @@ fn round3_aston_redline_upshift_inhibits_sustained_slip_hunting_and_recovers_on_
         Vec3::ZERO,
         Vec3::NEG_Y,
     );
-
-    // Exact Sol repro: v = 43.884 m/s (rpm5_ground = 7450, rpm6_ground = 6385.7 <= 6740),
-    // 13% wheelspin in 5th pushes rpm to 8418.5 >= 8500 * 0.99 (8415), no slip in 6th.
-    let v_slip = 7450.0 / (5.6 * (60.0 / std::f32::consts::TAU)) * 0.315;
-    sim.powertrain.current_gear = 6;
-    sim.powertrain.target_gear = 6;
+    // 1. From 1st (2) at standstill (`|v| < 0.5, throttle < 0.3`), auto-shift drops to Neutral (1)
+    //    only after > 0.4 s (`RBR!0x0053720f..0x005372af`), never jumping straight from 0 -> 2.
+    sim.powertrain.current_gear = 2;
+    sim.powertrain.target_gear = 2;
     sim.powertrain.gear_engaged = true;
-    let mut transitions = Vec::new();
-    let mut last_target = 6usize;
-    for _ in 0..180 {
-        let cur = sim.powertrain.current_gear;
-        let rpm = if cur == 6 { 7450.0 * 1.13 } else { 6385.7 };
-        sim.state.forward_speed_mps = v_slip;
-        sim.state.engine_rpm = rpm;
-        sim.powertrain.engine_omega = rpm * (std::f32::consts::TAU / 60.0);
-        sim.step_fixed_once(
-            &stage,
-            CarInputs {
-                throttle: 1.0,
-                auto_shift: true,
-                ..CarInputs::default()
-            },
-        );
-        if sim.powertrain.target_gear != last_target {
-            last_target = sim.powertrain.target_gear;
-            transitions.push(last_target);
-        }
+    for _ in 0..100 {
+        sim.state.forward_speed_mps = 0.0;
+        sim.step_fixed_once(&stage, CarInputs { throttle: 0.0, auto_shift: true, ..CarInputs::default() });
     }
-    assert_eq!(
-        transitions,
-        vec![7],
-        "redline upshift under sustained 13% slip must stay in 6th instead of hunting 5->6->5"
-    );
+    assert_eq!(sim.powertrain.target_gear, 2, "0.33 s < 0.4 s must not drop 1st->Neutral yet");
+    for _ in 0..35 {
+        sim.state.forward_speed_mps = 0.0;
+        sim.step_fixed_once(&stage, CarInputs { throttle: 0.0, auto_shift: true, ..CarInputs::default() });
+    }
+    assert_eq!(sim.powertrain.target_gear, 1, "> 0.4 s standstill in 1st must shift to Neutral");
 
-    // Downshift recovery: once road speed falls below hysteresis floor (35.34 m/s), must downshift!
-    let v_slow = 6000.0 / (5.6 * (60.0 / std::f32::consts::TAU)) * 0.315;
-    for _ in 0..90 {
-        sim.state.forward_speed_mps = v_slow;
-        sim.state.engine_rpm = 5142.9;
-        sim.powertrain.engine_omega = 5142.9 * (std::f32::consts::TAU / 60.0);
-        sim.step_fixed_once(
-            &stage,
-            CarInputs {
-                throttle: 1.0,
-                auto_shift: true,
-                ..CarInputs::default()
-            },
-        );
-        if sim.powertrain.target_gear == 6 {
-            break;
-        }
-    }
-    assert_eq!(
-        sim.powertrain.target_gear, 6,
-        "after slowing to 35.34 m/s, auto-shift must recover downshift back to 5th"
-    );
+    // 2. From Reverse (0), pressing throttle (`0.5`) does NOT jump straight to 1st (`2`).
+    sim.powertrain.current_gear = 0;
+    sim.powertrain.target_gear = 0;
+    sim.powertrain.gear_engaged = true;
+    sim.step_fixed_once(&stage, CarInputs { throttle: 0.5, brake: 0.0, auto_shift: true, ..CarInputs::default() });
+    assert_ne!(sim.powertrain.target_gear, 2, "retail auto-shift must not jump Reverse (0) directly to 1st (2)");
 }
 
 #[test]

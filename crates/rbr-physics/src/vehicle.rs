@@ -745,7 +745,8 @@ pub struct VehicleSnapshot {
     pub ffb_torque_filtered: f32,
     pub smoothed_steer: f32,
     pub auto_shift_hold_s: f32,
-    pub auto_shift_redline_floor: Option<(usize, f32)>,
+    pub auto_neutral_timer_s: f32,
+    pub auto_reverse_pedal_swap: bool,
     pub accum_dt: f32,
     pub knocked_props: BTreeSet<u32>,
     pub dynamic_props: Vec<DynamicPropBody>,
@@ -900,9 +901,12 @@ pub struct VehicleSim {
     gravity_z: f32,
     smoothed_steer: f32,
     auto_shift_hold_s: f32,
-    /// Records `(target_gear, upshift_speed_mps)` after a redline-protection upshift under wheelspin
-    /// so auto-shift does not immediately hunt back down until forward speed drops with hysteresis.
-    auto_shift_redline_floor: Option<(usize, f32)>,
+    /// Signed standstill auto-neutral hold accumulator (`RBR!0x00537234..0x00537375`, `[+0x60]`):
+    /// positive accumulates `1st -> Neutral` (`> 0.4 s`), negative accumulates `Reverse -> Neutral` (`< -0.4 s`).
+    auto_neutral_timer_s: f32,
+    /// Retail `CVehicleControlUnitState+0x58` (`RBR!0x00537383..0x00537393`, `0x00537b22..0x00537b4d`,
+    /// `0x00537f83..0x00537fdb`): swaps throttle & brake inputs in `auto_shift` Reverse / Neutral-brake.
+    auto_reverse_pedal_swap: bool,
     accum_dt: f32,
     knocked_props: BTreeSet<u32>,
     /// Active 6-DOF tumbling breakable trackside props and detached car body panels.
@@ -969,7 +973,8 @@ impl VehicleSim {
             gravity_z,
             smoothed_steer: 0.0,
             auto_shift_hold_s: 0.0,
-            auto_shift_redline_floor: None,
+            auto_neutral_timer_s: 0.0,
+            auto_reverse_pedal_swap: false,
             accum_dt: 0.0,
             knocked_props: BTreeSet::new(),
             dynamic_props: Vec::new(),
@@ -1118,7 +1123,8 @@ impl VehicleSim {
                 self.powertrain.shift_timer_s = 0.0;
                 self.powertrain.torque_cut_timer_s = 0.0;
             }
-            self.auto_shift_redline_floor = None;
+            self.auto_neutral_timer_s = 0.0;
+            self.auto_reverse_pedal_swap = self.powertrain.target_gear == 0;
         }
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
@@ -1186,6 +1192,7 @@ impl VehicleSim {
         self.powertrain.water_intake_load = 0.0;
         if !damage.is_engine_alive() {
             self.powertrain.engine_omega = 0.0;
+            self.powertrain.omega_smooth = 0.0;
             self.powertrain.stalled = true;
             self.powertrain.low_rpm_steps = self.powertrain.low_rpm_steps.max(120);
             self.powertrain.low_rpm_steps_f = self.powertrain.low_rpm_steps_f.max(120.0);
@@ -1194,11 +1201,12 @@ impl VehicleSim {
         } else if self.powertrain.stalled
             && (!prev_engine_alive || self.powertrain.engine_omega <= 0.0)
         {
-            // `A2-O3-5` / `A2-R3-2`: restoring a live engine via `set_damage` (e.g. Service Park
-            // repair) clears prior dead-engine stall latch even when rolling with residual
-            // `engine_omega > 0.0`, while leaving live-engine rolling stalls untouched.
-            self.powertrain.engine_omega =
-                self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+            // `A2-O3-5` / `A2-R3-2` / `A2-O4-4`: restoring a live engine via `set_damage` (e.g.
+            // Service Park repair) clears prior dead-engine stall latch even when rolling with
+            // residual `engine_omega > 0.0`, while syncing `omega_smooth` with `engine_omega`.
+            let idle_omega = self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+            self.powertrain.engine_omega = idle_omega;
+            self.powertrain.omega_smooth = idle_omega;
             self.powertrain.stalled = false;
             self.powertrain.low_rpm_steps = 0;
             self.powertrain.low_rpm_steps_f = 0.0;
@@ -1236,8 +1244,8 @@ impl VehicleSim {
     }
 
     /// Exact retail `CEngine::IsAlive` (`rbr_sse_non4gb:0x0050ecf0` + NGP `data_patch` at
-    /// `0x0050ecfe -> 0.375 * idle_omega`):
-    /// `engine_omega > thresh || (oil_pump_health >= 0.10 && oil_level >= 0.10 && blown_cyls < 3)`
+    /// `0x0050ecfe -> 0.375 * idle_omega`, `A2-O4-4`):
+    /// `omega_smooth > thresh || (oil_pump_health >= 0.10 && oil_level >= 0.10 && blown_cyls < 3)`
     /// (gated on `engine_alive`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0050ecf0, ngp_dll:0x1004b9d0
@@ -1247,14 +1255,9 @@ impl VehicleSim {
         if !dmg.engine_alive {
             return false;
         }
-        let idle_omega = self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
-        let omega_thresh = if self.config.engine.is_ngp_engine {
-            0.375 * idle_omega
-        } else {
-            40.0
-        };
+        let omega_thresh = crate::drivetrain::engine_alive_omega_thresh(&self.config);
         let blown_cyls = dmg.cylinder_damage.iter().filter(|&&d| d > 0.70).count();
-        self.powertrain.engine_omega > omega_thresh
+        self.powertrain.omega_smooth > omega_thresh
             || (dmg.oil_pump_health >= 0.10 && dmg.oil_level >= 0.10 && blown_cyls < 3)
     }
 
@@ -1473,7 +1476,8 @@ impl VehicleSim {
             ffb_torque_filtered: self.ffb_torque_filtered,
             smoothed_steer: self.smoothed_steer,
             auto_shift_hold_s: self.auto_shift_hold_s,
-            auto_shift_redline_floor: self.auto_shift_redline_floor,
+            auto_neutral_timer_s: self.auto_neutral_timer_s,
+            auto_reverse_pedal_swap: self.auto_reverse_pedal_swap,
             accum_dt: self.accum_dt,
             knocked_props: self.knocked_props.clone(),
             dynamic_props: self.dynamic_props.clone(),
@@ -1547,9 +1551,8 @@ impl VehicleSim {
         self.ffb_torque_filtered = snap.ffb_torque_filtered;
         self.smoothed_steer = snap.smoothed_steer;
         self.auto_shift_hold_s = snap.auto_shift_hold_s;
-        self.auto_shift_redline_floor = snap
-            .auto_shift_redline_floor
-            .map(|(g, v)| (g.min(max_gear), v));
+        self.auto_neutral_timer_s = snap.auto_neutral_timer_s;
+        self.auto_reverse_pedal_swap = snap.auto_reverse_pedal_swap;
         self.accum_dt = snap.accum_dt;
         self.knocked_props = snap.knocked_props.clone();
         self.dynamic_props = snap.dynamic_props.clone();
@@ -1698,6 +1701,7 @@ impl VehicleSim {
             self.powertrain.water_intake_load = 0.0;
             if !engine_alive {
                 self.powertrain.engine_omega = 0.0;
+                self.powertrain.omega_smooth = 0.0;
                 self.powertrain.stalled = true;
                 self.powertrain.low_rpm_steps = 120;
                 self.powertrain.low_rpm_steps_f = 120.0;
@@ -1741,13 +1745,16 @@ impl VehicleSim {
             self.powertrain.starter_hold_s = 0.0;
             self.powertrain.last_wheel_reaction_torque_nm = None;
             if engine_alive {
-                self.powertrain.engine_omega =
+                let idle_omega =
                     self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+                self.powertrain.engine_omega = idle_omega;
+                self.powertrain.omega_smooth = idle_omega;
                 self.powertrain.stalled = false;
                 self.powertrain.low_rpm_steps = 0;
                 self.powertrain.low_rpm_steps_f = 0.0;
             } else {
                 self.powertrain.engine_omega = 0.0;
+                self.powertrain.omega_smooth = 0.0;
                 self.powertrain.stalled = true;
                 self.powertrain.low_rpm_steps = 120;
                 self.powertrain.low_rpm_steps_f = 120.0;
@@ -1756,7 +1763,8 @@ impl VehicleSim {
         self.ffb_torque_filtered = 0.0;
         self.smoothed_steer = 0.0;
         self.auto_shift_hold_s = 0.0;
-        self.auto_shift_redline_floor = None;
+        self.auto_neutral_timer_s = 0.0;
+        self.auto_reverse_pedal_swap = false;
         self.accum_dt = 0.0;
         if reset_sim_time {
             self.knocked_props.clear();
@@ -1874,13 +1882,14 @@ impl VehicleSim {
         if !self.state.damage.gear_actuator_intact {
             return;
         }
-        self.auto_shift_redline_floor = None;
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let base = self.powertrain.target_gear;
         if base < max_gear {
             self.powertrain.request_shift(base + 1);
             self.state.target_gear = self.powertrain.target_gear;
             self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
+            // `RBR!0x00537b22..0x00537b4d`: manual shift updates `[state+0x58]` reverse pedal swap.
+            self.auto_reverse_pedal_swap = self.powertrain.target_gear == 0;
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
                     .max(self.config.drive.shift_latency_s);
@@ -1943,7 +1952,6 @@ impl VehicleSim {
     ///
     /// Provenance: rbr_sse_non4gb:0x00537a80
     pub fn select_gear(&mut self, gear_idx: usize) {
-        self.auto_shift_redline_floor = None;
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let target = gear_idx.min(max_gear);
         let omega_front = 0.5
@@ -1984,6 +1992,8 @@ impl VehicleSim {
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
         if admitted && (self.powertrain.target_gear != prev_target || was_popped_out) {
+            // `RBR!0x00537b22..0x00537b4d`: sync `[state+0x58]` reverse pedal swap on target change.
+            self.auto_reverse_pedal_swap = self.powertrain.target_gear == 0;
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
                     .max(self.config.drive.shift_latency_s);
@@ -2028,7 +2038,6 @@ impl VehicleSim {
             self.powertrain.queued_reverse_rejected_pending_tick = false;
             return false;
         };
-        self.auto_shift_redline_floor = None;
         let omega_front = 0.5
             * (self.state.wheels[0].angular_velocity + self.state.wheels[1].angular_velocity);
         let omega_rear = 0.5
@@ -2066,6 +2075,7 @@ impl VehicleSim {
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
         if admitted && self.powertrain.target_gear != prev_target {
+            self.auto_reverse_pedal_swap = self.powertrain.target_gear == 0;
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
                     .max(self.config.drive.shift_latency_s);
@@ -2177,58 +2187,27 @@ impl VehicleSim {
         let rack_pos = self.smoothed_steer * rack_scale;
         let rack_vel = (delta_steer / dt) * rack_scale;
 
-        // Shift cooldown timer & optional sequential auto-shift.
+        // Shift cooldown timer & retail `CVehicleControlUnit::UpdateAutoGear` (`RBR!0x00537160..0x00537595`,
+        // `A2-O4-5`). Note: `auto_shift_hold_s` (`[state+0x2c]`) decrements ONLY inside `update_auto_shift`
+        // when `current_gear == target_gear` and no shift fires on the tick (`0x00537198`, `0x0053755f`).
         if self.state.shift_cooldown_s > 0.0 {
             self.state.shift_cooldown_s = (self.state.shift_cooldown_s - dt).max(0.0);
         }
-        if self.auto_shift_hold_s > 0.0 {
-            self.auto_shift_hold_s = (self.auto_shift_hold_s - dt).max(0.0);
+        if inputs.auto_shift && inputs.direct_gear.is_none() && self.state.damage.gear_actuator_intact
+        {
+            self.update_auto_shift(throttle, brake, dt);
         }
-        if !inputs.auto_shift || inputs.direct_gear.is_some() {
-            self.auto_shift_redline_floor = None;
+        // Exact `RBR!0x00537f83..0x00537fdb` (`A2-O4-5`): when `auto_shift` is active and
+        // `[CVehicleControlUnitState+0x58] != 0` (Reverse or Neutral with `brake > throttle`),
+        // swap throttle and brake inputs to engine, brakes, and brake lamps.
+        let (eff_throttle, eff_brake) = if inputs.auto_shift && self.auto_reverse_pedal_swap {
+            (brake, throttle)
         } else {
-            // Observe latch-clearing inputs (deceleration, throttle lift, braking, or clean
-            // acceleration above overlap) on EVERY tick — including during shift cooldown/hold —
-            // without bypassing shift timing timers.
-            if let Some((latched_gear, v_up)) = self.auto_shift_redline_floor {
-                let matches_latched = self.powertrain.current_gear == latched_gear
-                    || self.powertrain.target_gear == latched_gear;
-                let v_fwd = self.state.forward_speed_mps;
-                let recovery_speed = (v_up * 0.90).min(v_up - 3.0).max(0.0);
-                let cleared_by_rpm = if self.powertrain.current_gear == latched_gear {
-                    let ratio = self.config.drive.total_ratio(latched_gear).abs();
-                    let ground_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
-                        * ratio
-                        * crate::drivetrain::RPM_PER_RAD_PER_SEC;
-                    let down_rpm = self
-                        .config
-                        .engine
-                        .downshift_rpm
-                        .get(latched_gear)
-                        .copied()
-                        .filter(|&r| r > 1500.0)
-                        .unwrap_or(self.config.engine.rpm_limit * 0.52);
-                    ground_rpm >= down_rpm + 250.0
-                } else {
-                    false
-                };
-                if !matches_latched
-                    || v_fwd <= recovery_speed
-                    || brake > 0.35
-                    || throttle < 0.15
-                    || cleared_by_rpm
-                {
-                    self.auto_shift_redline_floor = None;
-                }
-            }
-            if self.state.damage.gear_actuator_intact
-                && !self.powertrain.shift_in_progress()
-                && self.state.shift_cooldown_s <= 0.0
-                && self.auto_shift_hold_s <= 0.0
-            {
-                self.update_auto_shift(throttle, brake);
-            }
-        }
+            (throttle, brake)
+        };
+        // Exact `RBR!0x00537eec..0x00537efc` (`A2-O4-5`): enabling `auto_shift` unconditionally
+        // forces `auto_clutch = true`.
+        let eff_auto_clutch = inputs.auto_shift || !inputs.manual_clutch;
 
         // Sanitize public rigid-body state & mass/inertia before stepping so zero/NaN/degenerate
         // parameters cannot poison velocities or orientations.
@@ -2292,11 +2271,11 @@ impl VehicleSim {
                 altitude_m,
                 ambient_temp_offset_k: self.ambient_temp_offset_k,
                 water_depth_m: self.state.water_depth_m,
-                throttle,
-                brake,
+                throttle: eff_throttle,
+                brake: eff_brake,
                 handbrake,
                 clutch: clutch_in,
-                auto_clutch: !inputs.manual_clutch,
+                auto_clutch: eff_auto_clutch,
                 ignition_starter: inputs.ignition_starter,
                 direct_gear: inputs.direct_gear,
                 dt,
@@ -3367,7 +3346,7 @@ impl VehicleSim {
         self.state.center_diff_lock_nm = self.powertrain.center_diff_lock_nm;
         self.state.front_diff_lock_nm = self.powertrain.front_diff_lock_nm;
         self.state.rear_diff_lock_nm = self.powertrain.rear_diff_lock_nm;
-        self.state.footbrake_pressure_pa = brake * self.config.drive.max_brake_pressure_front;
+        self.state.footbrake_pressure_pa = eff_brake * self.config.drive.max_brake_pressure_front;
         self.state.handbrake_pressure_pa =
             handbrake * self.config.drive.max_handbrake_pressure * self.config.drive.handbrake_percentage;
         self.state.stalled = self.powertrain.stalled;
@@ -3427,7 +3406,7 @@ impl VehicleSim {
         // Authentic ±270° cockpit steering wheel angle (`Misc/LM_Driver.ini.sample`) & light states
         // (`RBR!0x00537f50`: brake lamp threshold `> 0.1`).
         self.state.steer_wheel_angle_rad = self.smoothed_steer * 270.0_f32.to_radians();
-        self.state.brake_lights_on = brake > 0.1;
+        self.state.brake_lights_on = eff_brake > 0.1;
         self.state.reverse_lights_on = self.state.gear_idx == 0;
         self.state.headlights_on = self.headlights_on;
 
@@ -3466,174 +3445,152 @@ impl VehicleSim {
         self.state.physics_steps = self.state.physics_steps.wrapping_add(1);
     }
 
-    fn update_auto_shift(&mut self, throttle: f32, brake: f32) {
+    /// Exact retail `CVehicleControlUnit::UpdateAutoGear` (`RBR!0x00537160..0x00537595`,
+    /// `0x00537110..0x00537154`, `NGP.dll!0x1005d0eb..0x1005d11f` / `0x100f710e..0x100f718b`,
+    /// `A2-O4-5`).
+    fn update_auto_shift(&mut self, raw_throttle: f32, raw_brake: f32, dt: f32) {
+        // `0x00537198`: exit immediately (without decrementing `auto_shift_hold_s`) while a shift
+        // is already in flight (`current_gear != target_gear`).
+        if self.powertrain.current_gear != self.powertrain.target_gear {
+            return;
+        }
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         let cur_gear = self.powertrain.current_gear;
-        let rpm = self.state.engine_rpm;
-        let v_fwd = self.state.forward_speed_mps;
+        // `0x005371a3 -> 0x00504520`: `[CDriveState+0x45c] * 9.549296` (live engine RPM).
+        let engine_rpm = self.powertrain.engine_omega * crate::drivetrain::RPM_PER_RAD_PER_SEC;
+        let v_abs = self.state.forward_speed_mps.abs();
         let shift_window = (self.config.drive.gear_disengage_time_s
             + self.config.drive.gear_engage_time_s)
             .max(self.config.drive.shift_latency_s);
 
-        // Recover automatically after a Realistic torque-overload pop-out (`PHYS-B1`): select
-        // the speed-appropriate forward gear so auto-shift drivers never soft-lock in Neutral.
-        if self.powertrain.gear_popped_out && (throttle > 0.15 || v_fwd > 2.0) {
-            let mut reengage = max_gear.max(2);
-            for g in 2..=max_gear {
-                let ratio = self.config.drive.total_ratio(g).abs();
-                let ground_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
-                    * ratio
-                    * crate::drivetrain::RPM_PER_RAD_PER_SEC;
-                let up_rpm = self
-                    .config
-                    .engine
-                    .upshift_rpm
-                    .get(g)
-                    .copied()
-                    .filter(|&r| r > 2000.0)
-                    .unwrap_or(self.config.engine.rpm_limit * 0.93);
-                if ground_rpm <= up_rpm {
-                    reengage = g;
-                    break;
-                }
-            }
-            self.auto_shift_redline_floor = None;
-            self.powertrain.request_shift(reengage);
-            self.state.target_gear = reengage;
-            self.state.shift_cooldown_s = shift_window;
-            self.auto_shift_hold_s = 0.35;
-            return;
-        }
-
-        // Return to 1st when pressing throttle from Reverse or Neutral.
-        if throttle > 0.15 && cur_gear <= 1 && v_fwd > -1.0 {
-            self.powertrain.request_shift(2);
-            self.state.target_gear = 2;
-            self.state.shift_cooldown_s = shift_window;
-            self.auto_shift_hold_s = 0.35;
-            return;
-        }
-        // Only auto-drop to 1st when coming to a stop under brakes (use speed magnitude so
-        // braking while rolling backwards never commands 1st gear; manual shift_down engages Reverse).
-        if brake > 0.5 && throttle < 0.05 && v_fwd.abs() < 2.0 && cur_gear > 2 {
-            self.powertrain.request_shift(2);
-            self.state.target_gear = 2;
-            self.state.shift_cooldown_s = shift_window;
-            self.auto_shift_hold_s = 0.35;
-            return;
-        }
-
-        if cur_gear >= 2 {
-            let ratio = self.config.drive.total_ratio(cur_gear).abs();
-            // Ground-referenced RPM (prevents wheelspin burnouts from triggering premature upshifts).
-            let ground_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
-                * ratio
-                * crate::drivetrain::RPM_PER_RAD_PER_SEC;
-
-            let up_rpm = self
-                .config
-                .engine
-                .upshift_rpm
-                .get(cur_gear)
-                .copied()
-                .filter(|&r| r > 2000.0)
-                .unwrap_or(self.config.engine.rpm_limit * 0.93);
-            let down_rpm = self
-                .config
-                .engine
-                .downshift_rpm
-                .get(cur_gear)
-                .copied()
-                .filter(|&r| r > 1500.0)
-                .unwrap_or(self.config.engine.rpm_limit * 0.52);
-
-            let (upshift_clears_next_downshift, redline_override) = if cur_gear < max_gear {
-                let next_ratio = self.config.drive.total_ratio(cur_gear + 1).abs();
-                let projected_next_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
-                    * next_ratio
-                    * crate::drivetrain::RPM_PER_RAD_PER_SEC;
-                let next_down_rpm = self
-                    .config
-                    .engine
-                    .downshift_rpm
-                    .get(cur_gear + 1)
-                    .copied()
-                    .filter(|&r| r > 1500.0)
-                    .unwrap_or(0.0);
-                // Prevent overlap hunting (e.g. Aston Vantage RGT 5th->6th landing below 6th's
-                // downshift threshold) while still allowing redline protection upshift.
-                let clears_normally = projected_next_rpm >= next_down_rpm + 150.0;
-                let hit_redline = rpm >= self.config.engine.rpm_limit * 0.99;
-                (clears_normally || hit_redline, !clears_normally && hit_redline)
-            } else {
-                (false, false)
-            };
-
-            let downshift_has_headroom = if cur_gear > 2 {
-                let prev_ratio = self.config.drive.total_ratio(cur_gear - 1).abs();
-                let projected_prev_rpm = (v_fwd.max(0.0) / self.config.eff_wheel_radius.max(0.2))
-                    * prev_ratio
-                    * crate::drivetrain::RPM_PER_RAD_PER_SEC;
-                let prev_up_rpm = self
-                    .config
-                    .engine
-                    .upshift_rpm
-                    .get(cur_gear - 1)
-                    .copied()
-                    .filter(|&r| r > 2000.0)
-                    .unwrap_or(self.config.engine.rpm_limit * 0.93);
-                projected_prev_rpm
-                    <= (prev_up_rpm - 200.0).min(self.config.engine.rpm_limit * 0.95)
-            } else {
-                false
-            };
-
-            // If we just upshifted into `cur_gear` via redline protection under sustained wheelspin,
-            // inhibit an immediate WOT downshift back into the slipping gear until road speed drops
-            // with hysteresis (<= 90% and >= 3 m/s lower), or the driver brakes / lifts off throttle.
-            let mut redline_downshift_inhibited = false;
-            if let Some((latched_gear, v_up)) = self.auto_shift_redline_floor {
-                if latched_gear != cur_gear {
-                    self.auto_shift_redline_floor = None;
-                } else {
-                    let recovery_speed = (v_up * 0.90).min(v_up - 3.0).max(0.0);
-                    if v_fwd <= recovery_speed
-                        || ground_rpm >= down_rpm + 250.0
-                        || brake > 0.35
-                        || throttle < 0.15
-                    {
-                        self.auto_shift_redline_floor = None;
+        // `0x00537203..0x00537459`: standstill Neutral / Reverse / 1st auto-gear state machine.
+        match cur_gear {
+            2 => {
+                // `0x0053720f..0x005372af`: `1st -> Neutral` after `|v| < 0.5 && throttle < 0.3` for `> 0.4 s`.
+                if v_abs < 0.5 && raw_throttle < 0.3 {
+                    if self.auto_neutral_timer_s < 0.0 {
+                        self.auto_neutral_timer_s = dt;
+                    } else if self.auto_neutral_timer_s > 0.4 {
+                        if self.auto_shift_hold_s <= 0.0 {
+                            self.auto_neutral_timer_s = 0.0;
+                            self.powertrain.request_shift(1);
+                            self.state.target_gear = 1;
+                            self.state.shift_cooldown_s = shift_window;
+                            self.auto_shift_hold_s = self.config.drive.downshift_delay_s;
+                        }
                     } else {
-                        redline_downshift_inhibited = true;
+                        self.auto_neutral_timer_s += dt;
                     }
                 }
             }
-
-            if cur_gear < max_gear
-                && rpm >= up_rpm
-                && ground_rpm >= up_rpm * 0.58
-                && throttle > 0.25
-                && upshift_clears_next_downshift
-            {
-                let next_gear = cur_gear + 1;
-                self.auto_shift_redline_floor =
-                    redline_override.then_some((next_gear, v_fwd.max(0.0)));
-                self.powertrain.request_shift(next_gear);
-                self.state.target_gear = next_gear;
-                self.state.shift_cooldown_s = shift_window;
-                self.auto_shift_hold_s = self.config.drive.upshift_delay_s;
-            } else if cur_gear > 2
-                && rpm <= down_rpm
-                && ground_rpm <= down_rpm * 1.05
-                && downshift_has_headroom
-                && !redline_downshift_inhibited
-            {
-                self.auto_shift_redline_floor = None;
-                self.powertrain.request_shift(cur_gear - 1);
-                self.state.target_gear = cur_gear - 1;
-                self.state.shift_cooldown_s = shift_window;
-                self.auto_shift_hold_s = self.config.drive.downshift_delay_s;
+            0 => {
+                // `0x005372bc..0x00537375`: `Reverse -> Neutral` after `|v| < 0.5 && brake < 0.3` for `> 0.4 s`.
+                if v_abs < 0.5 && raw_brake < 0.3 {
+                    if self.auto_neutral_timer_s > 0.0 {
+                        self.auto_neutral_timer_s = -dt;
+                    } else if self.auto_neutral_timer_s < -0.4 {
+                        if self.auto_shift_hold_s <= 0.0 {
+                            self.auto_neutral_timer_s = 0.0;
+                            self.powertrain.request_shift(1);
+                            self.state.target_gear = 1;
+                            self.state.shift_cooldown_s = shift_window;
+                            self.auto_shift_hold_s = self.config.drive.downshift_delay_s;
+                        }
+                    } else {
+                        self.auto_neutral_timer_s -= dt;
+                    }
+                }
             }
+            1 => {
+                // `0x00537383..0x00537442`: Neutral sets `[state+0x58]` pedal swap (`brake > throttle`)
+                // and shifts `1 -> 2` (`throttle > 0.9 && brake < 0.5`) or `1 -> 0` (`throttle < 0.5 && brake > 0.9`)
+                // once `engine_rpm > engage_rpm` (`NGP!0x1005d0eb`: `5000.0 * MaxRPM / 7800.0`; vanilla `5000.0`).
+                self.auto_reverse_pedal_swap = raw_brake > raw_throttle;
+                let engage_rpm = if self.config.engine.is_ngp_engine {
+                    5000.0 * (self.config.engine.rpm_limit / 7800.0)
+                } else {
+                    5000.0
+                };
+                if raw_throttle > 0.9
+                    && raw_brake < 0.5
+                    && self.auto_shift_hold_s <= 0.0
+                    && engine_rpm > engage_rpm
+                {
+                    self.powertrain.request_shift(2);
+                    self.state.target_gear = 2;
+                    self.state.shift_cooldown_s = shift_window;
+                    self.auto_shift_hold_s = self.config.drive.upshift_delay_s;
+                } else if raw_throttle < 0.5
+                    && raw_brake > 0.9
+                    && self.auto_shift_hold_s <= 0.0
+                    && engine_rpm > engage_rpm
+                {
+                    self.powertrain.request_shift(0);
+                    self.state.target_gear = 0;
+                    self.state.shift_cooldown_s = shift_window;
+                    self.auto_shift_hold_s = self.config.drive.upshift_delay_s;
+                }
+            }
+            _ => {
+                // `0x00537447..0x00537452`: gears above 1st clear auto-neutral timer & reverse pedal swap.
+                self.auto_neutral_timer_s = 0.0;
+                self.auto_reverse_pedal_swap = false;
+            }
+        }
+
+        // `0x00537459..0x00537481`: if the standstill state machine just commanded a shift, stop.
+        if self.powertrain.current_gear != self.powertrain.target_gear {
+            return;
+        }
+
+        // `0x00537487..0x00537559`: direct `engine_rpm` vs authored `upshift_rpm[g]` / `downshift_rpm[g]`
+        // (`0.0` skips shifting via `ucomiss xmm1, 0.0; jnp`).
+        let up_rpm = self
+            .config
+            .engine
+            .upshift_rpm
+            .get(cur_gear)
+            .copied()
+            .unwrap_or(0.0);
+        // `0x00537110..0x00537154`: suppress upshift under low-speed wheelspin (`gear_engaged && 0 < |v| < 7.0`).
+        let wheelspin_suppress = self.powertrain.gear_engaged && v_abs > 0.0 && v_abs < 7.0;
+        if up_rpm != 0.0
+            && cur_gear < max_gear
+            && engine_rpm > up_rpm
+            && self.auto_shift_hold_s <= 0.0
+            && !wheelspin_suppress
+        {
+            let next_gear = cur_gear + 1;
+            self.powertrain.request_shift(next_gear);
+            self.state.target_gear = next_gear;
+            self.state.shift_cooldown_s = shift_window;
+            self.auto_shift_hold_s = self.config.drive.upshift_delay_s;
+            return;
+        }
+
+        let down_rpm = self
+            .config
+            .engine
+            .downshift_rpm
+            .get(cur_gear)
+            .copied()
+            .unwrap_or(0.0);
+        if down_rpm != 0.0
+            && cur_gear > 0
+            && engine_rpm < down_rpm
+            && self.auto_shift_hold_s <= 0.0
+        {
+            let prev_gear = cur_gear - 1;
+            self.powertrain.request_shift(prev_gear);
+            self.state.target_gear = prev_gear;
+            self.state.shift_cooldown_s = shift_window;
+            self.auto_shift_hold_s = self.config.drive.downshift_delay_s;
+            return;
+        }
+
+        // `0x0053755f..0x0053758e`: decrement `[state+0x2c]` only when no shift occurred on this tick.
+        if self.auto_shift_hold_s > 0.0 {
+            self.auto_shift_hold_s = (self.auto_shift_hold_s - dt).max(0.0);
         }
     }
 }
@@ -5076,10 +5033,12 @@ mod snapshot_tests {
         sim.state.damage.battery_health = 1.0;
         sim.powertrain.engine_omega = 120.0;
 
-        // 5. `0x0050ecf0`: 3 blown cylinders fails when stopped, passes while still spinning > thresh.
+        // 5. `0x0050ecf0`: 3 blown cylinders fails when stopped (`omega_smooth <= thresh`), passes while spinning > thresh.
         sim.state.damage.cylinder_damage = [0.8, 0.8, 0.8, 0.0];
+        sim.powertrain.omega_smooth = 120.0;
         assert!(sim.is_engine_alive(), "spinning above omega_thresh stays alive in 0x0050ecf0");
         sim.powertrain.engine_omega = 0.0;
+        sim.powertrain.omega_smooth = 0.0;
         assert!(!sim.is_engine_alive(), "stopped engine with 3 blown cyls fails 0x0050ecf0");
     }
 
@@ -5557,7 +5516,8 @@ mod snapshot_tests {
         assert!(!sim.powertrain.gear_protection, "restore_snapshot must preserve live gear_protection");
         assert_eq!(sim.panel_loosen_cooldown_s, [0.0; 7], "restore_snapshot must restore panel_loosen_cooldown_s");
 
-        // PHYS-B1: torque-overload popout must NOT lock auto_shift in Neutral or block manual re-slot.
+        // PHYS-B1 + A2-O4-5: torque-overload popout must NOT lock auto_shift when upshift RPM is authored.
+        sim.config.engine.upshift_rpm[2] = 6500.0;
         sim.set_damage_difficulty(crate::damage_graph::DamageDifficulty::Realistic);
         sim.powertrain.current_gear = 2;
         sim.powertrain.target_gear = 2;
@@ -5567,12 +5527,12 @@ mod snapshot_tests {
             !sim.powertrain.shift_in_progress(),
             "popped-out gear must not report shift_in_progress() == true forever"
         );
-        // Step with auto_shift + throttle -> must clear gear_popped_out and re-engage forward gear.
+        // Step with auto_shift + throttle -> revs past upshift_rpm[2], clears gear_popped_out and engages 2nd.
         for _ in 0..200 {
             sim.step_fixed(
                 &stage,
                 CarInputs {
-                    throttle: 0.6,
+                    throttle: 1.0,
                     auto_shift: true,
                     ..CarInputs::default()
                 },
@@ -6177,8 +6137,10 @@ mod snapshot_tests {
         //    re-engages on substep k+1 inside the same 16.6 ms frame, `frame_popout_rattle_rads`
         //    must remain latched > 0.0 for `StageSession::update`, and a subsequent sub-`FIXED_DT`
         //    (`steps == 0`) `update` must sync back to `powertrain.gear_popout_rattle_rads == 0.0`.
+        let mut cfg_auto = cfg.clone();
+        cfg_auto.engine.upshift_rpm[2] = 6000.0;
         let mut sim_auto = VehicleSim::new(
-            cfg.clone(),
+            cfg_auto,
             TyreCompound::default_for(StageSurface::Tarmac),
             &stage,
             Vec3::new(0.0, 0.0, 1.0),
@@ -6188,7 +6150,11 @@ mod snapshot_tests {
         sim_auto.powertrain.current_gear = 2;
         sim_auto.powertrain.target_gear = 2;
         sim_auto.powertrain.gear_engaged = true;
-        sim_auto.powertrain.engine_omega = 400.0;
+        // Start just below `upshift_rpm[2] = 6000` so substep 0 pops gear 2 out under WOT,
+        // and the unloaded engine then climbs past 6000 RPM on the next substep so retail
+        // `update_auto_shift` commands `2 -> 3` within the same 60 Hz frame.
+        sim_auto.powertrain.engine_omega = 620.0;
+        sim_auto.powertrain.omega_smooth = 620.0;
         sim_auto.update(
             &stage,
             CarInputs {
@@ -6257,5 +6223,179 @@ mod snapshot_tests {
                 "A2-R3-3: gear_ratio={ratio_val} must trip raw_gear_ratio.abs() > 1e-4 guard and return 0.0"
             );
         }
+    }
+
+    #[test]
+    fn outer_r4_a2_o4_1_to_5_clutch_bite_actuator_omega_smooth_and_autoshift() {
+        let empty = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "outer_r4_a2".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.engine.is_ngp_engine = true;
+        cfg.engine.idle_rpm = 300.0; // 0.375 * idle_omega = 11.78 rad/s (< old 20.0 clamp)
+        cfg.engine.rpm_limit = 7800.0;
+        cfg.engine.upshift_rpm = [0.0, 0.0, 7000.0, 7200.0, 7200.0, 7200.0, 7200.0, 0.0];
+        cfg.engine.downshift_rpm = [0.0, 0.0, 0.0, 4000.0, 4500.0, 5000.0, 5500.0, 6000.0];
+        let stage = flat_test_stage(0);
+
+        // A2-O4-1: `last_driven_gear` initializes to 1 (Neutral) and updates on Reverse (0).
+        let mut pt = crate::drivetrain::PowertrainState::new(&cfg);
+        assert_eq!(pt.last_driven_gear, 1);
+        pt.clutch_bite_mode = crate::drivetrain::ClutchBiteMode::Synchro;
+        pt.current_gear = 1;
+        pt.target_gear = 1;
+        pt.gear_engaged = false;
+        let expected_rpm = 500.0f32;
+        let r1 = cfg.drive.total_ratio(2);
+        let wheel_omega = expected_rpm / (r1 * crate::drivetrain::RPM_PER_RAD_PER_SEC);
+        // At 580 RPM (1.16x expected): Synchro downshift [0.98, 1.25] would accept, upshift [0.90, 1.05] rejects.
+        pt.engine_omega = 580.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        let mut dmg = crate::drivetrain::VehicleDamageState::default();
+        for _ in 0..4 {
+            let _ = crate::drivetrain::step_powertrain(
+                &cfg,
+                &mut pt,
+                &mut dmg,
+                crate::drivetrain::PowertrainStepInput {
+                    wheel_omega: [wheel_omega; 4],
+                    throttle: 0.0,
+                    clutch: 0.0,
+                    auto_clutch: false,
+                    direct_gear: Some(2),
+                    dt: FIXED_DT,
+                    ..crate::drivetrain::PowertrainStepInput::default()
+                },
+            );
+        }
+        assert_eq!(pt.target_gear, 1, "A2-O4-1: Neutral(1)->1st(2) must use upshift window and reject 1.16x RPM");
+
+        // Engaging Reverse (0) from 3rd (4) updates `last_driven_gear = 0` so `Reverse -> 2nd` is upshift (throttle > 0.50 rejected).
+        pt.current_gear = 0;
+        pt.target_gear = 0;
+        pt.gear_engaged = true;
+        pt.last_driven_gear = 4;
+        let r2 = cfg.drive.total_ratio(3);
+        let w2 = 1000.0 / (r2 * crate::drivetrain::RPM_PER_RAD_PER_SEC);
+        pt.engine_omega = 1000.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        let _ = crate::drivetrain::step_powertrain(
+            &cfg,
+            &mut pt,
+            &mut dmg,
+            crate::drivetrain::PowertrainStepInput {
+                wheel_omega: [w2; 4],
+                throttle: 0.8, // > 0.50 upshift throttle gate
+                clutch: 0.0,
+                auto_clutch: false,
+                direct_gear: Some(3),
+                dt: FIXED_DT,
+                ..crate::drivetrain::PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(pt.last_driven_gear, 0);
+        assert_eq!(pt.target_gear, 1, "A2-O4-1: Reverse(0)->2nd(3) must be upshift and enforce throttle <= 0.50");
+
+        // A2-O4-2: `!gear_actuator_intact` must freeze `gear_engaged == false` (never force true).
+        pt.current_gear = 2;
+        pt.target_gear = 2;
+        pt.gear_engaged = false;
+        pt.gear_popped_out = true;
+        dmg.gear_actuator_intact = false;
+        let _ = crate::drivetrain::step_powertrain(
+            &cfg,
+            &mut pt,
+            &mut dmg,
+            crate::drivetrain::PowertrainStepInput {
+                dt: FIXED_DT,
+                ..crate::drivetrain::PowertrainStepInput::default()
+            },
+        );
+        assert!(!pt.gear_engaged, "A2-O4-2: broken gear actuator must leave gear_engaged == false");
+        dmg.gear_actuator_intact = true;
+
+        // A2-O4-3: Synchro/Dogbox miss-shift to Neutral clears prior `gear_popped_out` latch.
+        pt.current_gear = 2;
+        pt.target_gear = 2;
+        pt.gear_engaged = false;
+        pt.gear_popped_out = true;
+        pt.gear_popout_rattle_rads = 42.0;
+        pt.engine_omega = 300.0;
+        let _ = crate::drivetrain::step_powertrain(
+            &cfg,
+            &mut pt,
+            &mut dmg,
+            crate::drivetrain::PowertrainStepInput {
+                wheel_omega: [0.0; 4],
+                throttle: 0.9,
+                clutch: 0.0,
+                auto_clutch: false,
+                direct_gear: Some(3),
+                dt: FIXED_DT,
+                ..crate::drivetrain::PowertrainStepInput::default()
+            },
+        );
+        assert!(!pt.gear_popped_out, "A2-O4-3: failed Synchro/Dogbox gate must clear gear_popped_out");
+        assert_eq!(pt.gear_popout_rattle_rads, 0.0);
+
+        // A2-O4-4: NGP `0.375 * idle_omega` unclamped (< 20 rad/s), `is_engine_alive` uses `omega_smooth`,
+        // and CFH / `set_damage` sync `omega_smooth` with `engine_omega`.
+        assert!((crate::drivetrain::engine_alive_omega_thresh(&cfg) - (0.375 * 300.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM)).abs() < 1e-4);
+        let mut sim = VehicleSim::new(cfg.clone(), TyreCompound::default_for(StageSurface::Tarmac), &stage, Vec3::ZERO, Vec3::NEG_Y);
+        let mut bad_oil = crate::drivetrain::VehicleDamageState::default();
+        bad_oil.oil_level = 0.05;
+        bad_oil.engine_alive = true;
+        sim.state.damage = bad_oil;
+        sim.powertrain.engine_omega = 0.0;
+        sim.powertrain.omega_smooth = 15.0; // > 11.78 rad/s (< old 20 clamp)
+        assert!(sim.is_engine_alive(), "A2-O4-4: is_engine_alive must read omega_smooth against unclamped 0.375*idle_omega");
+        sim.reset_to_pose(&stage, Vec3::ZERO, Vec3::NEG_Y, false);
+        assert_eq!(sim.powertrain.omega_smooth, 0.0, "A2-O4-4: CFH dead reset must sync omega_smooth = 0");
+
+        // A2-O4-5: VCU auto_shift: forces auto_clutch, Reverse pedal swap, 1->0 Reverse engage,
+        // 0<|v|<7 upshift suppress, and hold timer frozen during shift.
+        let mut cfg_as = CarPhysicsConfig::from_documents(
+            "outer_r4_autoshift".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg_as.engine.is_ngp_engine = true;
+        cfg_as.engine.rpm_limit = 7800.0;
+        cfg_as.engine.upshift_rpm = [0.0, 0.0, 7000.0, 7200.0, 7200.0, 7200.0, 7200.0, 0.0];
+        cfg_as.engine.downshift_rpm = [0.0, 0.0, 0.0, 4000.0, 4500.0, 5000.0, 5500.0, 6000.0];
+        let mut sim_as = VehicleSim::new(cfg_as, TyreCompound::default_for(StageSurface::Tarmac), &stage, Vec3::ZERO, Vec3::NEG_Y);
+        // 1. Neutral + brake > 0.9 + RPM > 5000 -> auto-shifts into Reverse (0) and swaps pedals (brake drives engine, throttle lights brakes).
+        sim_as.powertrain.current_gear = 1;
+        sim_as.powertrain.target_gear = 1;
+        sim_as.powertrain.gear_engaged = true;
+        sim_as.powertrain.engine_omega = 5500.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        sim_as.powertrain.omega_smooth = sim_as.powertrain.engine_omega;
+        sim_as.step_fixed_once(&stage, CarInputs { throttle: 0.2, brake: 0.95, auto_shift: true, manual_clutch: true, ..CarInputs::default() });
+        assert_eq!(sim_as.powertrain.target_gear, 0, "A2-O4-5: auto_shift must engage Reverse from Neutral on brake > 0.9 & rpm > 5000");
+        assert!(sim_as.auto_reverse_pedal_swap, "A2-O4-5: Reverse must activate pedal swap");
+        assert!(sim_as.state.brake_lights_on, "A2-O4-5: swapped brake (raw throttle=0.2 > 0.1) must illuminate brake lights");
+        // 2. While shift is in progress (`current_gear != target_gear`), `auto_shift_hold_s` must NOT decrement.
+        let hold_before = sim_as.auto_shift_hold_s;
+        assert!(hold_before > 0.0);
+        sim_as.step_fixed_once(&stage, CarInputs { brake: 0.95, auto_shift: true, ..CarInputs::default() });
+        assert_eq!(sim_as.auto_shift_hold_s, hold_before, "A2-O4-5: auto_shift_hold_s must not drain during shift_in_progress");
+        // 3. Low-speed wheelspin (`0 < |v| < 7.0 m/s`) suppresses upshift even above upshift_rpm[2].
+        sim_as.powertrain.current_gear = 2;
+        sim_as.powertrain.target_gear = 2;
+        sim_as.powertrain.gear_engaged = true;
+        sim_as.auto_shift_hold_s = 0.0;
+        sim_as.auto_reverse_pedal_swap = false;
+        sim_as.state.forward_speed_mps = 5.0;
+        sim_as.powertrain.engine_omega = 7500.0 * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        sim_as.step_fixed_once(&stage, CarInputs { throttle: 1.0, auto_shift: true, ..CarInputs::default() });
+        assert_eq!(sim_as.powertrain.target_gear, 2, "A2-O4-5: 0 < |v| < 7.0 m/s must suppress upshift");
     }
 }

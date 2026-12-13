@@ -2544,7 +2544,7 @@ pub struct PowertrainState {
     /// Per-cylinder intake charge pressure (`[cyl+0x24]`, Pa; feeds next exhaust pulse & gasket wear).
     pub cyl_intake_pressure_pa: [f32; 4],
     /// Exponentially smoothed engine angular velocity (`0.3 * raw + 0.7 * prev`, `0x00518e20`).
-    omega_smooth: f32,
+    pub omega_smooth: f32,
     /// Monotonic engine step counter (`[state+0x234]`).
     engine_step_tick: u32,
     /// Remaining live radiator liquid coolant mass (kg; leaks when `radiator_damage > 0`, `0x00518610`).
@@ -2643,8 +2643,9 @@ pub struct PowertrainState {
     pub gear_grind_intensity: f32,
     /// Live gear-grinding pitch multiplier (`0.65..=1.85` when grinding, `0.0` otherwise).
     pub gear_grind_pitch: f32,
-    /// Last engaged forward/reverse driven gear index (preserved across Neutral for upshift/downshift detection).
-    last_driven_gear: usize,
+    /// Last engaged gear for NGP/RBRControls clutch-bite direction tracking (`0=R, 1=N, 2..=7`;
+    /// `RBRControls.dll!0x1002f2a8` initialized to `1` Neutral).
+    pub last_driven_gear: usize,
     /// Continuous rev-match/clutch-ok duration for Synchro 4 ms commit (`RBRControls.dll!0x1002f4cd`).
     sync_match_timer_s: f32,
     /// Continuous mismatch duration for Dogbox 10 ms grind grace (`RBRControls.dll!0x1002f5a7`).
@@ -2764,7 +2765,9 @@ impl PowertrainState {
             gear_grinding: false,
             gear_grind_intensity: 0.0,
             gear_grind_pitch: 0.0,
-            last_driven_gear: 2,
+            // `RBRControls.dll!0x1002f0e3` (`A2-O4-1`): `[esi+0x88]` initializes to `1` (Neutral)
+            // rather than `2` so `Neutral -> 1st` evaluates as an upshift (`2 > 1`).
+            last_driven_gear: 1,
             sync_match_timer_s: 0.0,
             grind_grace_timer_s: 0.0,
             grind_target_gear: None,
@@ -2792,7 +2795,8 @@ impl PowertrainState {
         self.gear_grinding = false;
         self.gear_grind_intensity = 0.0;
         self.gear_grind_pitch = 0.0;
-        self.last_driven_gear = self.current_gear.max(2);
+        // `RBRControls.dll!0x1002f0e3` (`A2-O4-1`): preserve exact gear index (`0` Reverse / `1` Neutral / `>= 2` forward).
+        self.last_driven_gear = self.current_gear;
         self.sync_match_timer_s = 0.0;
         self.grind_grace_timer_s = 0.0;
         self.grind_target_gear = None;
@@ -4524,6 +4528,18 @@ impl Default for PowertrainStepInput {
     }
 }
 
+/// Exact retail `CEngine::IsAlive` omega threshold (`RBR!0x0050ecfe` patched by
+/// `NGP.dll!0x1004b33c..0x1004b37c` & `0x100f55e3`, `A2-O4-4`):
+/// `0.375 * idle_omega` unclamped when `is_ngp_engine`, else vanilla `40.0 rad/s`.
+#[must_use]
+pub fn engine_alive_omega_thresh(cfg: &CarPhysicsConfig) -> f32 {
+    if cfg.engine.is_ngp_engine {
+        0.375 * cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM
+    } else {
+        40.0
+    }
+}
+
 /// Advances the full NGP 7.5 powertrain, turbo/ALS, dog-box shift actuator, clutch lock/slip,
 /// active VCU differentials, two-layer brake thermal fade/wear, and engine cooling/damage.
 ///
@@ -4606,16 +4622,19 @@ pub fn step_powertrain(
     state.gear_grinding = false;
     state.gear_grind_intensity = 0.0;
     state.gear_grind_pitch = 0.0;
-    if state.current_gear >= 2 && state.gear_engaged {
+    // Exact `RBRControls.dll!0x1002f7ea..0x1002f7f0` (`A2-O4-1`): track every engaged non-Neutral
+    // gear (including Reverse `0` so `Reverse -> 2nd` evaluates `3 > 0` as an upshift, while
+    // passing through Neutral `1` retains the prior gear).
+    if state.current_gear != 1 && state.gear_engaged {
         state.last_driven_gear = state.current_gear;
     }
     let cur_held_direct = input.direct_gear.map(|g| g.min(max_gear_idx));
     if !damage.gear_actuator_intact {
-        // Retail `RBR!0x0050858a..0x00508595`: broken sequential actuator locks the car in its
-        // current gear, skipping all gear-change commands and actuator progression.
+        // Retail `RBR!0x0050858a..0x00508595 -> je 0x00508686` (`A2-O4-2`): broken sequential
+        // actuator skips all shift progression and freezes `[CDriveState+0x55c]` (`gear_engaged`)
+        // as-is (leaving Neutral, mid-shift disengaged, or popped-out gears disengaged).
         state.target_gear = state.current_gear;
         state.shift_timer_s = 0.0;
-        state.gear_engaged = true;
         state.sync_match_timer_s = 0.0;
         state.grind_grace_timer_s = 0.0;
         state.grind_target_gear = None;
@@ -4712,6 +4731,9 @@ pub fn step_powertrain(
                         // Rev-matched / clutched shift succeeded cleanly — do not trigger legacy crunch.
                         state.shift_crunch_charged = true;
                         state.last_committed_gear = Some(req_raw);
+                        if req_raw != 1 {
+                            state.last_driven_gear = req_raw;
+                        }
                         state.grind_target_gear = None;
                         state.sync_match_timer_s = 0.0;
                     }
@@ -4722,9 +4744,12 @@ pub fn step_powertrain(
                     // Reject miss-shift into Neutral until driver clutches or rev-matches.
                     // Exact `RBRControls.dll!0x1002f483..0x1002f7d8` (`A2-O3-2`): failed Synchro/
                     // Dogbox gates play grind audio only and NEVER call `apply_gear_crunch_wear`.
+                    // `A2-O4-3`: dropping to Neutral also clears any prior torque-overload pop-out latch.
                     state.current_gear = 1;
                     state.target_gear = 1;
                     state.gear_engaged = false;
+                    state.gear_popped_out = false;
+                    state.gear_popout_rattle_rads = 0.0;
                     state.shift_timer_s = 0.0;
                     state.shift_crunch_charged = false;
                     let grind_active = match state.clutch_bite_mode {
@@ -4789,8 +4814,8 @@ pub fn step_powertrain(
     }
     state.queued_reverse_rejected_pending_tick = false;
     if !damage.gear_actuator_intact {
+        // Retail `RBR!0x00508590 -> je 0x00508686` (`A2-O4-2`): never force `gear_engaged = true`.
         state.target_gear = state.current_gear;
-        state.gear_engaged = true;
         state.shift_timer_s = 0.0;
     } else if state.current_gear != state.target_gear
         || (!state.gear_engaged && !state.gear_popped_out)
@@ -4860,14 +4885,9 @@ pub fn step_powertrain(
     if state.engine_omega.abs() > rev_limit * 1.05 {
         damage.oil_level = (damage.oil_level - 0.05 * dt).clamp(0.0, 1.0);
     }
-    // Exact `NGP.dll!0x1004ac30` (`0x1004b450..0x1004b47a`) -> `RBR!0x0050ecfe`: alive omega
-    // threshold scales as `0.375 * idle_omega` when `EngineType_NGP & 2 != 0`, otherwise
-    // restores vanilla's fixed `40.0 rad/s`.
-    let alive_omega_thresh = if cfg.engine.is_ngp_engine {
-        (0.375 * cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM).clamp(20.0, 80.0)
-    } else {
-        40.0
-    };
+    // Exact `NGP.dll!0x1004b33c..0x1004b37c` -> `RBR!0x0050ecfe` (`A2-O4-4`): alive omega
+    // threshold is `0.375 * idle_omega` unclamped when `is_ngp_engine`, else vanilla `40.0 rad/s`.
+    let alive_omega_thresh = engine_alive_omega_thresh(cfg);
     // Retail RBR 1.02 + NGP 7.5 (`A2-O2-6`): no water intake sputter or engine hydrolock.
     let _ = water_depth_m;
     state.water_intake_load = 0.0;

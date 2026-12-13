@@ -3349,6 +3349,9 @@ mod tests {
             color_rgb: [1.0, 0.96, 0.86],
             size: 0.28,
             car_part: car_part.to_string(),
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         }
     }
 

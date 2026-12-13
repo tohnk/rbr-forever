@@ -404,17 +404,19 @@ pub fn collide_dynamic_props_with_chassis(
                     let dist = dist_sq.sqrt();
                     Some((diff / dist, prop_r - dist))
                 } else {
-                    // Center inside AABB: push along shallowest face axis.
+                    // Center inside AABB: push along shallowest of all 6 faces (`A2-O4-7`).
                     let dx_lo = (p_local.x - box_min.x).abs();
                     let dx_hi = (box_max.x - p_local.x).abs();
                     let dy_lo = (p_local.y - box_min.y).abs();
                     let dy_hi = (box_max.y - p_local.y).abs();
+                    let dz_lo = (p_local.z - box_min.z).abs();
                     let dz_hi = (box_max.z - p_local.z).abs();
                     let (n, depth) = [
                         (Vec3::NEG_X, dx_lo),
                         (Vec3::X, dx_hi),
                         (Vec3::NEG_Y, dy_lo),
                         (Vec3::Y, dy_hi),
+                        (Vec3::NEG_Z, dz_lo),
                         (Vec3::Z, dz_hi),
                     ]
                     .into_iter()
@@ -3280,28 +3282,40 @@ fn solve_hard_and_breakable_contacts(
         }
     }
 
+    // Exact `RBR!0x004f4dd3..0x004f4e87` (`A2-O4-6`): route `BreakableProp` impacts on
+    // `.sgc`-equipped cars (`chassis_hull.is_some()`) through the 64-zone damage graph identically
+    // to hard contacts, reserving the 10-zone fallback strictly for non-hull contacts.
+    let mut break_retail_graph_events: Vec<(u8, u8, f32)> = Vec::new();
     let mut break_zone_impulses = [0.0f32; 10];
     for bc in &break_work {
         let j_n = bc.jn_acc;
         if j_n > 0.0 {
             let c = &contacts[bc.idx];
             emit_impact_event(c, j_n, &mut report.impact_events);
+            let ev = report.impact_events.last().copied();
             prop_states[bc.prop_slot].total_jn += j_n;
             report.total_impulse_ns += j_n;
             let zone = c.zone;
-            let z_idx = match zone {
-                DamageZone::FrontLeft => 0,
-                DamageZone::FrontCenter => 1,
-                DamageZone::FrontRight => 2,
-                DamageZone::SideLeft => 3,
-                DamageZone::SideRight => 4,
-                DamageZone::RearLeft => 5,
-                DamageZone::RearCenter => 6,
-                DamageZone::RearRight => 7,
-                DamageZone::Roof => 8,
-                DamageZone::Underbody => 9,
-            };
-            break_zone_impulses[z_idx] += j_n;
+            if let Some(ev) = ev
+                && chassis_hull.is_some()
+                && (ev.damage_zone_id != 0 || ev.deform_zone_id != 0)
+            {
+                break_retail_graph_events.push((ev.damage_zone_id, ev.deform_zone_id, j_n));
+            } else {
+                let z_idx = match zone {
+                    DamageZone::FrontLeft => 0,
+                    DamageZone::FrontCenter => 1,
+                    DamageZone::FrontRight => 2,
+                    DamageZone::SideLeft => 3,
+                    DamageZone::SideRight => 4,
+                    DamageZone::RearLeft => 5,
+                    DamageZone::RearCenter => 6,
+                    DamageZone::RearRight => 7,
+                    DamageZone::Roof => 8,
+                    DamageZone::Underbody => 9,
+                };
+                break_zone_impulses[z_idx] += j_n;
+            }
             match zone {
                 DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
                 DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
@@ -3310,6 +3324,16 @@ fn solve_hard_and_breakable_contacts(
                 _ => {}
             }
         }
+    }
+    for (dmg_z, def_z, imp) in break_retail_graph_events {
+        let res = crate::damage_graph::apply_impact_64zone(damage, dmg_z, def_z, imp, safe_mass);
+        spawn_detached_panels(
+            res.newly_detached,
+            *linear_vel,
+            *angular_vel,
+            dynamic_props,
+            next_dynamic_prop_id,
+        );
     }
     for (z_idx, &zone_imp) in break_zone_impulses.iter().enumerate() {
         if zone_imp > 0.0 {
@@ -6412,5 +6436,100 @@ mod tests {
             "pure chassis yaw must sweep front-right prop outward (+X), got {:?}",
             side_props[0].vel_phys
         );
+
+        // A2-O4-7: non-hull AABB depenetration must test all 6 faces including NEG_Z (`dz_lo`).
+        let mut under_props = [DynamicPropBody {
+            id: 79,
+            source_prop_id: Some(79),
+            kind: DynamicPropKind::BreakableProp,
+            initial_pos_phys: Vec3::new(0.0, 0.0, bounds.bottom_z + 0.01),
+            initial_rot_phys: Quat::IDENTITY,
+            pos_phys: Vec3::new(0.0, 0.0, bounds.bottom_z + 0.01),
+            rot_phys: Quat::IDENTITY,
+            vel_phys: Vec3::ZERO,
+            ang_vel_phys: Vec3::ZERO,
+            half_extents: Vec3::splat(0.15),
+            color_rgb: [1.0; 3],
+            age_s: 0.5,
+            settled: false,
+            inv_inertia_diag: crate::collision::BreakablePropSpec::DEFAULT_INV_INERTIA,
+            sleep_delay_s: 0.75,
+            linear_sleep_vel: 0.5,
+            angular_sleep_vel: 1.0,
+            low_vel_elapsed_s: 0.0,
+        }];
+        let under_hits = collide_dynamic_props_with_chassis(
+            &mut under_props,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &bounds,
+            None,
+        );
+        assert_eq!(under_hits, 1);
+        assert!(
+            under_props[0].pos_phys.x.abs() < 1e-4 && under_props[0].pos_phys.z < bounds.bottom_z,
+            "A2-O4-7: prop 1cm inside bottom AABB face must expel along -Z, got {:?}",
+            under_props[0].pos_phys
+        );
+
+        // A2-O4-6: BreakableProp hit with `chassis_hull.is_some()` must route through 64-zone damage graph.
+        let accent_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Cars/ACCENT/ACCENT.sgc");
+        if accent_path.is_file() {
+            use std::sync::Arc;
+            use crate::collision::CollisionObjectKind;
+            use crate::surface::StageSurface;
+            use rbr_formats::lsp::LspDocument;
+            let bytes = std::fs::read(&accent_path).expect("read ACCENT.sgc");
+            let hull = Arc::new(ChassisHull::from_sgc_bytes(&bytes).expect("compile ACCENT hull"));
+            let empty = LspDocument::parse_str("").unwrap();
+            let mut cfg = CarPhysicsConfig::from_documents(
+                "accent_breakable_64zone".to_string(),
+                StageSurface::Tarmac,
+                &empty,
+                &empty,
+                None,
+                None,
+            )
+            .unwrap();
+            cfg.chassis_hull = Some(hull);
+            let mut stage_bp = flat_test_stage(54);
+            stage_bp.add_synthetic_prop_box(
+                Vec3::new(-4.0, -7.0, -0.5),
+                Vec3::new(4.0, -5.0, 2.5),
+                32,
+                CollisionObjectKind::BreakableProp {
+                    prop_id: 42,
+                    mass_kg: 120.0,
+                    very_soft: false,
+                },
+            );
+            let mut sim_bp = VehicleSim::new(
+                cfg,
+                TyreCompound::default_for(StageSurface::Tarmac),
+                &stage_bp,
+                Vec3::new(0.0, 0.0, 0.1),
+                Vec3::NEG_Y,
+            );
+            sim_bp.state.linear_vel_phys = Vec3::new(0.0, -28.0, 0.0);
+            for _ in 0..90 {
+                sim_bp.step_fixed(&stage_bp, CarInputs::default(), crate::vehicle::FIXED_DT);
+            }
+            let max_deform: f32 = sim_bp
+                .state
+                .damage
+                .deform_zones
+                .iter()
+                .copied()
+                .fold(0.0, f32::max);
+            assert!(
+                max_deform > 0.0 && sim_bp.state.damage.deform_revision > 0,
+                "A2-O4-6: BreakableProp hit with chassis_hull must route through 64-zone damage graph (max_deform={max_deform}, rev={})",
+                sim_bp.state.damage.deform_revision
+            );
+        }
     }
 }

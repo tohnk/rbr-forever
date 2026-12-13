@@ -341,10 +341,15 @@ impl DlsAcousticReflections {
 
     /// Evaluates `(dist_l_m, dist_r_m, gain_l, gain_r)` at `distance_m` along the stage driveline
     /// via piecewise-linear interpolation over the authored `.dls` keyframes.
+    ///
+    /// Exact `RBR!0x00477e46..0x00477e68`, `0x004acc2d..0x004accec` (`A1-O4-5`): preserves sub-meter
+    /// distances (`>= 0.0`, no `1.0 m` floor) and caps upper delay distance at `0x60c0` samples
+    /// (`24768 * 340 / 44100 ≈ 190.955 m`).
     #[must_use]
     pub fn sample(&self, distance_m: f32) -> (f32, f32, f32, f32) {
-        let dl = eval_reflection_curve(&self.dist_l, distance_m, 25.0).clamp(1.0, 250.0);
-        let dr = eval_reflection_curve(&self.dist_r, distance_m, 25.0).clamp(1.0, 250.0);
+        const MAX_REFL_DIST_M: f32 = 24_768.0 * 340.0 / 44_100.0;
+        let dl = eval_reflection_curve(&self.dist_l, distance_m, 25.0).clamp(0.0, MAX_REFL_DIST_M);
+        let dr = eval_reflection_curve(&self.dist_r, distance_m, 25.0).clamp(0.0, MAX_REFL_DIST_M);
         let gl = eval_reflection_curve(&self.gain_l, distance_m, 0.0).clamp(0.0, 1.0);
         let gr = eval_reflection_curve(&self.gain_r, distance_m, 0.0).clamp(0.0, 1.0);
         (dl, dr, gl, gr)
@@ -888,14 +893,14 @@ pub struct DlsCameraTimelinePlayer {
 impl DlsCameraTimelinePlayer {
     /// Starts playing named event `event_name` inside animation set `set_name` of `dls`
     /// (`RBR!0x004789b0` + `0x0047af90` + `0x00478a40`). Falls back to the first named event in
-    /// `set_name` (or the first set with named events) if `event_name` is absent.
+    /// `set_name` if `event_name` is absent, returning `None` when `set_name` itself is missing or
+    /// has no named events (`A6-O4-6`: never silently substitutes an unrelated animation set).
     #[must_use]
     pub fn from_dls(dls: &DlsFile, set_name: &str, event_name: &str) -> Option<Self> {
         let set = dls
             .animation_sets
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(set_name))
-            .or_else(|| dls.animation_sets.iter().find(|s| !s.named_events.is_empty()))?;
+            .find(|s| s.name.eq_ignore_ascii_case(set_name))?;
         let ev = set
             .named_events
             .iter()

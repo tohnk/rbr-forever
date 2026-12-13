@@ -500,6 +500,9 @@ fn s5b_h10_car_light_flares_respect_hemisphere_normal_culling() {
             normal: [0.0, 0.0, -1.0],
             color_rgb: [1.0, 0.96, 0.86],
             size: 0.30,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         },
         CarLightFlareDef {
             id: 1,
@@ -509,6 +512,9 @@ fn s5b_h10_car_light_flares_respect_hemisphere_normal_culling() {
             normal: [0.0, 0.0, 1.0],
             color_rgb: [1.0, 0.08, 0.04],
             size: 0.25,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         },
     ];
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -1010,6 +1016,9 @@ fn s5b_m16_headlight_damage_extinguishes_beam_and_lit_mesh_and_zero_rgb_fallback
         normal: [0.0, 0.0, -1.0],
         color_rgb: [0.0, 0.0, 0.0],
         size: 0.30,
+        texture: "Light.tga".to_string(),
+        fade_in_time_s: 1.0,
+        fade_out_time_s: 1.0,
     }];
     // Road quad in front of the car (`-Z`, y = 0, CW viewed from above).
     let (r_vb, r_ib) = push_quad(
@@ -1470,6 +1479,9 @@ fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marsh
             normal: [0.0, 0.0, -1.0],
             color_rgb: [1.0, 1.0, 1.0],
             size: 0.25,
+            texture: "Light.tga".to_string(),
+            fade_in_time_s: 1.0,
+            fade_out_time_s: 1.0,
         });
     }
     let mut r_flare = Renderer::new_headless(&flare_scene).expect("flare renderer");

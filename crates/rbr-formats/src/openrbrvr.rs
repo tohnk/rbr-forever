@@ -311,7 +311,7 @@ impl OpenRbrVrConfig {
             cfg.overlay_translate_z = v as f32;
         }
         if let Some(v) = root.get("lockToHorizon").and_then(TomlValue::as_i64) {
-            cfg.lock_to_horizon = (v.clamp(0, 7)) as u8;
+            cfg.lock_to_horizon = v as u8;
         }
         if let Some(v) = root.get("horizonLockMultiplier").and_then(TomlValue::as_f64) {
             cfg.horizon_lock_multiplier = v;
@@ -359,7 +359,7 @@ impl OpenRbrVrConfig {
             cfg.desktop_window_offset_y = v as i32;
         }
         if let Some(v) = root.get("desktopWindowSize").and_then(TomlValue::as_i64) {
-            cfg.desktop_window_size = (v as i32).clamp(10, 100);
+            cfg.desktop_window_size = v as i32;
         }
         if let Some(v) = root.get("desktopEye").and_then(TomlValue::as_i64) {
             cfg.desktop_eye = VrDesktopEye::from_u32(v.max(0) as u32);
@@ -394,7 +394,7 @@ impl OpenRbrVrConfig {
 
         if let Some(oxr) = root.get("OpenXR").and_then(TomlValue::as_table) {
             if let Some(v) = oxr.get("worldScale").and_then(TomlValue::as_i64) {
-                cfg.world_scale = (v as i32).clamp(500, 1500);
+                cfg.world_scale = v as i32;
             }
             if let Some(v) = oxr.get("quadViewRendering").and_then(TomlValue::as_bool) {
                 cfg.quad_view_rendering = v;
@@ -403,13 +403,13 @@ impl OpenRbrVrConfig {
                 .get("peripheralAntiAliasing")
                 .and_then(TomlValue::as_i64)
             {
-                cfg.peripheral_anti_aliasing = (v as i32).clamp(0, 8);
+                cfg.peripheral_anti_aliasing = v as i32;
             }
             if let Some(v) = oxr.get("motionCompensation").and_then(TomlValue::as_bool) {
                 cfg.motion_compensation = v;
             }
             if let Some(v) = oxr.get("predictionDampening").and_then(TomlValue::as_i64) {
-                cfg.prediction_dampening = v.clamp(0, 100);
+                cfg.prediction_dampening = v;
             }
             if let Some(v) = oxr
                 .get("xrApiPathModification")
@@ -428,11 +428,14 @@ impl OpenRbrVrConfig {
                     continue;
                 };
                 let mut prof = VrGfxProfile::default();
-                if let Some(ss) = prof_tbl.get("superSampling").and_then(TomlValue::as_f64) {
-                    prof.super_sampling = (ss as f32).clamp(0.1, 4.0);
+                // Exact `openRBRVR.dll!0x10090762..0x100908e0` (`A1-O4-12`): no parse-time clamp.
+                if let Some(ss) = prof_tbl.get("superSampling").and_then(TomlValue::as_f64)
+                    && ss.is_finite()
+                {
+                    prof.super_sampling = ss as f32;
                 }
                 if let Some(aa) = prof_tbl.get("antiAliasing").and_then(TomlValue::as_i64) {
-                    prof.anti_aliasing = Some((aa as i32).clamp(0, 8));
+                    prof.anti_aliasing = Some(aa as i32);
                 }
                 if let Some(arr) = prof_tbl.get("stages").and_then(TomlValue::as_array) {
                     prof.stages = arr
@@ -791,11 +794,14 @@ adjustDisplayTimeMs = -4
         assert_eq!(cfg.desktop_window_mode, VrDesktopWindowMode::Static);
         assert_eq!(cfg.debug_mode, VrDebugMode::FpsOnly);
         assert_eq!(cfg.desktop_eye, VrDesktopEye::Right);
-        assert_eq!(cfg.world_scale, 1500, "worldScale clamped to [500, 1500]");
+        // `A1-O4-12` (`openRBRVR.dll!0x10090762..0x100908e0`): TOML fields are stored unclamped.
+        assert_eq!(cfg.world_scale, 2500, "worldScale stored unclamped");
         assert_eq!(
-            cfg.prediction_dampening, 100,
-            "predictionDampening clamped to [0, 100]"
+            cfg.prediction_dampening, 180,
+            "predictionDampening stored unclamped"
         );
+        let ss_cfg = OpenRbrVrConfig::parse_toml("[gfx.default]\nsuperSampling = 5.0\n").unwrap();
+        assert!((ss_cfg.resolve_gfx_for_stage(0).super_sampling - 5.0).abs() < 1e-5);
         assert!(cfg.three_dof);
         assert!(cfg.always_render_particles_in_replay);
         assert!(!cfg.xr_api_path_modification);

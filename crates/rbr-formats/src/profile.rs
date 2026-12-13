@@ -1538,7 +1538,11 @@ impl DriverProfile {
             u8::from(self.mulligatawny_unlocked),
             self.voice_pack,
             self.pacenote_style,
-            self.pacenote_lead_s.clamp(0.5, 8.0),
+            if self.pacenote_lead_s.is_finite() {
+                self.pacenote_lead_s.clamp(0.05, 8.0)
+            } else {
+                2.5
+            },
             self.season_points,
             self.stages_completed,
             self.total_distance_km.max(0.0),
@@ -1598,8 +1602,8 @@ impl DriverProfile {
         {
             prof.pacenote_style = v.trim().to_string();
         }
-        if let Some(v) = sec.get_f32("PacenoteLeadSec") {
-            prof.pacenote_lead_s = v.clamp(0.5, 8.0);
+        if let Some(v) = sec.get_f32("PacenoteLeadSec").filter(|v| v.is_finite()) {
+            prof.pacenote_lead_s = v.clamp(0.05, 8.0);
         }
         if let Some(v) = sec.get_u32("SeasonPoints") {
             prof.season_points = v;

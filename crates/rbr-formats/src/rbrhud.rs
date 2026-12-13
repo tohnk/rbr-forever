@@ -1492,9 +1492,11 @@ fn parse_section_into_lists(
                         pivot,
                         points: parse_rotation_points(kvs),
                         digital: kv_bool(kvs, "digital").unwrap_or(false),
-                        rotation_speed: kv_f32(kvs, "rotationspeed").unwrap_or(10.0).max(0.1),
-                        spring_constant: kv_f32(kvs, "springconstant").unwrap_or(30.0).max(0.01),
-                        damping_ratio: kv_f32(kvs, "dampingratio").unwrap_or(2.0).max(0.0),
+                        // Exact `RBRHUD.dll!0x1032704e..0x103270c9`, `0x103273bf`, `0x103276a9`
+                        // (`A1-O4-1`): `strtof` stored unclamped (e.g. `bmw_m3_e30` uses `0.05`/`0.02`).
+                        rotation_speed: kv_f32(kvs, "rotationspeed").unwrap_or(10.0),
+                        spring_constant: kv_f32(kvs, "springconstant").unwrap_or(30.0),
+                        damping_ratio: kv_f32(kvs, "dampingratio").unwrap_or(2.0),
                     },
                 });
             }

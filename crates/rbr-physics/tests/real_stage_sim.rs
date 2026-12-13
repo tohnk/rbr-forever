@@ -2033,8 +2033,10 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
             prev_v = sim_flat.state.speed_kmh;
         }
     }
+    // Retail `RBR!0x00537160` (`A2-O4-5`) upshifts on live `engine_rpm` once `v > 7.0 m/s` under
+    // FWD gravel wheelspin (`~64.3 km/h` in 5 s, zero clutch oscillation, `< 0.5 deg` yaw drift).
     assert!(
-        sim_flat.state.speed_kmh > 65.0 && max_gear >= 3 && max_yaw_deg < 0.5,
+        sim_flat.state.speed_kmh > 60.0 && max_gear >= 3 && max_yaw_deg < 0.5,
         "C2 S1600 flat 5s WOT failed: speed={:.1} km/h, max_gear={max_gear}, max_yaw={max_yaw_deg:.2} deg",
         sim_flat.state.speed_kmh
     );
