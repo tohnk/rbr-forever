@@ -6417,3 +6417,406 @@ fn tier4b_stencil_shadow_volumes_retail_parity_wheels_no_self_shadow_gates_and_m
         assert_eq!(gr.last_frame_stats().shadow_draws_submitted, 0);
     }
 }
+
+/// Discriminating regression test for all Tier 4B checkpoint parity audit findings:
+/// - `T4B-G-O1-1`: first-match per `e_*` mesh attachment (`OPEL_MANTA_400`, `skoda_130LR`, `500_Abarth_R3T`)
+/// - `T4B-G-O1-2`: strict explicit `CarRim`/`CarTire` only (`vw_golf_86`, `fabia_rs_rally2` empty shaders)
+/// - `T4B-G-O1-3`: transparent exterior `CarRim`/`CarTire` drawn pre-shadow (`208_T16_R5_evo` + GPU pixel check)
+/// - `T4B-G-O1-4`: `i_*` `CarRim`/`CarTire` (`126P` `i_steeringwheel` `preview_only`) excluded from pre-shadow
+/// - `T4B-G-O1-5` (`STAGE-B-S6-15`): hidden detached panel (`world_matrix: None`) retains retail `0x10015820` shadow
+/// - `T4B-C-O1-1`: `.sgs` animated Driver/CoDriver crew rendered post-shadow (no roof self-shadowing)
+/// - `T4B-C-O1-2`: roof whip antennas rendered independently of `ParticleQuality::Off` and VR `render_particles = false`
+#[test]
+fn tier4b_checkpoint_audit_regressions_attachment_wheels_crew_detached_and_antennas() {
+    use glam::Mat4;
+    use rbr_formats::ini::ParticleQualityPreset;
+    use rbr_render::{
+        CarShadowFace, CarShadowVolumeMesh, CrewRole, DetachedPanelPose, RenderQualityConfig,
+        TyreKind, VrOutputMode, VrRenderState,
+    };
+
+    // --- Part A: Shipped corpus regressions (T4B-G-O1-1, T4B-G-O1-2, T4B-G-O1-3, T4B-G-O1-4, T4B-C-O1-1) ---
+    if let Some(root) = game_root() {
+        // T4B-G-O1-1: duplicate `(17, 0)` names must attach at most 1 shadow volume per `e_*` mesh.
+        if root.join("Cars/OPEL_MANTA_400/OPEL_MANTA_400.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/OPEL_MANTA_400/OPEL_MANTA_400.sgc");
+            o.dynamic_car = true;
+            load_car_into_scene(&root, &o, &mut s).expect("load OPEL_MANTA_400");
+            let door_l_cnt = s
+                .car_shadow_volumes
+                .iter()
+                .filter(|m| m.name == "s_door_l")
+                .count();
+            assert_eq!(
+                door_l_cnt, 1,
+                "T4B-G-O1-1: OPEL_MANTA_400 must attach only first s_door_l to e_door_l (got {door_l_cnt})"
+            );
+        }
+        if root.join("Cars/skoda_130LR/skoda_130LR.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/skoda_130LR/skoda_130LR.sgc");
+            o.dynamic_car = true;
+            o.tyre = TyreKind::Gravel;
+            load_car_into_scene(&root, &o, &mut s).expect("load skoda_130LR");
+            let wheel_cnt = s
+                .car_shadow_volumes
+                .iter()
+                .filter(|m| m.name.contains("_wheel_"))
+                .count();
+            assert_eq!(
+                wheel_cnt, 4,
+                "T4B-G-O1-1: skoda_130LR gravel must attach 4 wheel shadow volumes, not 8 (got {wheel_cnt})"
+            );
+        }
+        if root.join("Cars/500_Abarth_R3T/500_Abarth_R3T.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/500_Abarth_R3T/500_Abarth_R3T.sgc");
+            o.dynamic_car = true;
+            o.tyre = TyreKind::Snow;
+            load_car_into_scene(&root, &o, &mut s).expect("load 500_Abarth_R3T");
+            let rf_cnt = s
+                .car_shadow_volumes
+                .iter()
+                .filter(|m| m.name == "s_wheel_snow_rf")
+                .count();
+            let wheel_cnt = s
+                .car_shadow_volumes
+                .iter()
+                .filter(|m| m.name.contains("_wheel_"))
+                .count();
+            assert_eq!(
+                (rf_cnt, wheel_cnt),
+                (1, 3),
+                "T4B-G-O1-1: 500_Abarth_R3T snow has duplicate s_wheel_snow_rf and must attach (rf=1, total=3), not (2, 4)"
+            );
+        }
+
+        // T4B-G-O1-2: vw_golf_86 gravel `e_wheel_gravel_*` FB2 has empty shader `""` -> NOT pre-shadow!
+        if root.join("Cars/vw_golf_86/vw_golf_86.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/vw_golf_86/vw_golf_86.sgc");
+            o.dynamic_car = true;
+            o.tyre = TyreKind::Gravel;
+            load_car_into_scene(&root, &o, &mut s).expect("load vw_golf_86");
+            let wheel_non_recv = s
+                .draws
+                .iter()
+                .filter(|d| (2..=5).contains(&d.transform_slot) && !d.is_car_wheel_shadow_receiver)
+                .count();
+            assert!(
+                wheel_non_recv >= 4,
+                "T4B-G-O1-2: vw_golf_86 empty-shader gravel wheel FaceBlocks must NOT be pre-shadow receivers (count={wheel_non_recv})"
+            );
+        }
+
+        // T4B-G-O1-3: 208_T16_R5_evo snow transparent CarRim/CarTire FaceBlocks MUST be pre-shadow receivers.
+        if root.join("Cars/208_T16_R5_evo/208_T16_R5_evo.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/208_T16_R5_evo/208_T16_R5_evo.sgc");
+            o.dynamic_car = true;
+            o.tyre = TyreKind::Snow;
+            load_car_into_scene(&root, &o, &mut s).expect("load 208_T16_R5_evo");
+            let trans_wheel_recv = s
+                .draws
+                .iter()
+                .filter(|d| {
+                    d.layer == RenderLayer::Transparent
+                        && d.is_car_wheel_shadow_receiver
+                        && !d.car_plastic_opacity
+                })
+                .count();
+            assert!(
+                trans_wheel_recv >= 4,
+                "T4B-G-O1-3: 208_T16_R5_evo transparent snow CarRim/CarTire must be pre-shadow receivers (count={trans_wheel_recv})"
+            );
+        }
+
+        // T4B-G-O1-4: 126P `i_steeringwheel` (CarTire shader, preview_only fallback) MUST NOT be pre-shadow.
+        if root.join("Cars/126P/126p.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/126P/126p.sgc");
+            o.dynamic_car = false;
+            o.preview_only = true;
+            load_car_into_scene(&root, &o, &mut s).expect("load 126P preview");
+            let bad_sw = s
+                .draws
+                .iter()
+                .filter(|d| {
+                    d.cockpit_part == rbr_render::CockpitPartKind::SteeringWheel
+                        && d.is_car_wheel_shadow_receiver
+                })
+                .count();
+            assert_eq!(
+                bad_sw, 0,
+                "T4B-G-O1-4: 126P i_steeringwheel (bucket 0) must never be a pre-shadow wheel receiver"
+            );
+        }
+
+        // T4B-C-O1-1: `.sgs` animated Driver/CoDriver on shipped `xsara.sgc` MUST be post-shadow player car draws.
+        if root.join("Cars/xsara/xsara.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/xsara/xsara.sgc");
+            o.dynamic_car = true;
+            load_car_into_scene(&root, &o, &mut s).expect("load xsara with .sgs crew");
+            let crew_draws: Vec<_> = s.draws.iter().filter(|d| d.crew_role.is_some()).collect();
+            assert!(
+                !crew_draws.is_empty(),
+                "xsara.sgc must load animated .sgs crew draws"
+            );
+            assert!(
+                crew_draws
+                    .iter()
+                    .all(|d| d.is_player_car && !d.is_car_wheel_shadow_receiver),
+                "T4B-C-O1-1: all .sgs Driver/CoDriver draws must be post-shadow player car draws"
+            );
+        }
+    }
+
+    // --- Part B: Synthetic GPU regressions (T4B-G-O1-3 transparent wheel, T4B-G-O1-5 hidden panel,
+    //             T4B-C-O1-1 crew non-self-shadow, T4B-C-O1-2 whip antenna with ParticleQuality=Off) ---
+    let mut scene = SceneData::new();
+    scene.atmosphere.sun_to_dir = Vec3::Y;
+    scene.atmosphere.car_shadow_alpha = 0.50;
+    scene.atmosphere.car_deep_shadow_alpha = 0.0;
+    scene.car_antenna_chains = vec![[
+        Vec3::new(0.0, 0.2, 0.0),
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::new(0.0, 0.8, 0.0),
+        Vec3::new(0.0, 1.1, 0.0),
+    ]];
+
+    let push_quad = |sc: &mut SceneData, cx: f32, y: f32, cz: f32, hx: f32, hz: f32| -> (u32, u32) {
+        let vb = sc.vertices.len() as u32;
+        let ib = sc.indices.len() as u32;
+        for pos in [
+            [cx - hx, y, cz - hz],
+            [cx - hx, y, cz + hz],
+            [cx + hx, y, cz + hz],
+            [cx + hx, y, cz - hz],
+        ] {
+            sc.vertices.push(GpuVertex {
+                position: pos,
+                normal: [0.0, 1.0, 0.0],
+                color: [1.0; 4],
+                uv0: [0.0; 2],
+                uv1: [0.0; 2],
+                uv2: [0.0; 2],
+                uv3: [0.0; 2],
+                weights: [0.0; 2],
+            });
+        }
+        sc.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        (vb, ib)
+    };
+    let make_box_sv = |name: &str, slot: u32, cx: f32, y0: f32, y1: f32, h: f32| -> CarShadowVolumeMesh {
+        CarShadowVolumeMesh {
+            name: name.to_string(),
+            transform_slot: slot,
+            vertices: vec![
+                [cx - h, y1, -h],
+                [cx - h, y1, h],
+                [cx + h, y1, h],
+                [cx + h, y1, -h],
+                [cx - h, y0, -h],
+                [cx - h, y0, h],
+                [cx + h, y0, h],
+                [cx + h, y0, -h],
+            ],
+            faces: vec![
+                CarShadowFace { vertices: [0, 1, 2], normal: [0.0, 1.0, 0.0] },
+                CarShadowFace { vertices: [0, 2, 3], normal: [0.0, 1.0, 0.0] },
+            ],
+        }
+    };
+
+    // Bright ground plane covering [-10, 10]
+    let (gv, gi) = push_quad(&mut scene, 0.0, 0.0, 0.0, 10.0, 10.0);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::ZERO,
+        vertex_offset: gv,
+        first_index: gi,
+        index_count: 6,
+        tex0: 0,
+        lit: false,
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        transform_slot: 0,
+        ..DrawSurface::default()
+    });
+    // Left (-3.0): Transparent exterior `CarRim`/`CarTire` wheel receiver (must be darkened pre-shadow!)
+    let (wv, wi) = push_quad(&mut scene, -3.0, 0.4, 0.0, 0.9, 0.9);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Transparent,
+        lod: LodClass::Always,
+        bounds_center: Vec3::new(-3.0, 0.4, 0.0),
+        vertex_offset: wv,
+        first_index: wi,
+        index_count: 6,
+        tex0: 0,
+        lit: false,
+        base_color: [0.85, 0.85, 0.85, 0.90],
+        transform_slot: 1,
+        is_player_car: true,
+        is_car_wheel_shadow_receiver: true,
+        ..DrawSurface::default()
+    });
+    scene
+        .car_shadow_volumes
+        .push(make_box_sv("s_e_body", 1, -3.0, 2.0, 2.5, 1.2));
+
+    // Center (0.0): Post-shadow `.sgs` Driver crew quad (must NOT self-shadow!)
+    let (cv, ci) = push_quad(&mut scene, 0.0, 0.4, 0.0, 0.9, 0.9);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::new(0.0, 0.4, 0.0),
+        vertex_offset: cv,
+        first_index: ci,
+        index_count: 6,
+        tex0: 0,
+        lit: false,
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        transform_slot: 1,
+        crew_role: Some(CrewRole::Driver),
+        is_player_car: true,
+        is_car_wheel_shadow_receiver: false,
+        ..DrawSurface::default()
+    });
+    scene
+        .car_shadow_volumes
+        .push(make_box_sv("s_e_roof", 1, 0.0, 2.0, 2.5, 1.2));
+
+    // Right (+3.0): Detachable panel (slot 12 = panel 0) shadow volume
+    scene
+        .car_shadow_volumes
+        .push(make_box_sv("s_bonnet", 12, 3.0, 2.0, 2.5, 1.0));
+
+    let mut r = Renderer::new_headless(&scene).expect("audit renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 10.0, -0.01), Vec3::ZERO, 50.0);
+    let (w, h) = (256u32, 160u32);
+    let vp = cam.view_projection(w as f32 / h as f32);
+    let sample_world = |img: &[u8], x_world: f32, y_world: f32| -> f32 {
+        let clip = vp * glam::Vec4::new(x_world, y_world, 0.0, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        let px = ((ndc.x * 0.5 + 0.5) * w as f32).round() as isize;
+        let py = ((0.5 - ndc.y * 0.5) * h as f32).round() as isize;
+        let mut sum = 0.0f32;
+        let mut cnt = 0.0f32;
+        for dy in -2isize..=2 {
+            for dx in -2isize..=2 {
+                let ix = (px + dx).clamp(0, w as isize - 1) as usize;
+                let iy = (py + dy).clamp(0, h as isize - 1) as usize;
+                sum += f32::from(img[(iy * w as usize + ix) * 4]);
+                cnt += 1.0;
+            }
+        }
+        sum / cnt
+    };
+
+    // Hide detachable panel 0 (`detached: true, world_matrix: None`) -> visual hidden, retail shadow stays!
+    let mut panels = [DetachedPanelPose::default(); 7];
+    panels[0] = DetachedPanelPose {
+        detached: true,
+        world_matrix: None,
+        local_offset: None,
+    };
+    r.set_detached_panels(panels);
+
+    r.set_shadows_enabled(false);
+    let img_off = r.render_to_rgba8(w, h, &cam).expect("audit shadows off");
+    r.set_shadows_enabled(true);
+    let img_on = r.render_to_rgba8(w, h, &cam).expect("audit shadows on");
+
+    // T4B-G-O1-3 check: transparent CarRim/CarTire at x=-3.0 MUST be darkened by stencil shadow.
+    let wheel_off = sample_world(&img_off, -3.0, 0.4);
+    let wheel_on = sample_world(&img_on, -3.0, 0.4);
+    assert!(
+        wheel_on + 35.0 < wheel_off,
+        "T4B-G-O1-3: transparent exterior CarRim/CarTire must receive stencil shadow: off={wheel_off:.1}, on={wheel_on:.1}"
+    );
+
+    // T4B-C-O1-1 check: post-shadow Driver crew at x=0.0 MUST NOT self-shadow.
+    let crew_off = sample_world(&img_off, 0.0, 0.4);
+    let crew_on = sample_world(&img_on, 0.0, 0.4);
+    assert!(
+        (crew_on - crew_off).abs() <= 2.0,
+        "T4B-C-O1-1: Driver crew must not self-shadow under roof volume: off={crew_off:.1}, on={crew_on:.1}"
+    );
+
+    // T4B-G-O1-5 check (`STAGE-B-S6-15`): hidden detached panel at x=+3.0 retains retail 0x10015820 shadow.
+    let panel_off = sample_world(&img_off, 3.0, 0.0);
+    let panel_on = sample_world(&img_on, 3.0, 0.0);
+    assert!(
+        panel_on + 35.0 < panel_off,
+        "T4B-G-O1-5: hidden detached panel must preserve retail 0x10015820 chassis-bound shadow: off={panel_off:.1}, on={panel_on:.1}"
+    );
+
+    // T4B-C-O1-2 check: roof whip antennas MUST remain visible when ParticleQuality=Off AND VR render_particles=false.
+    let rq = RenderQualityConfig {
+        particle_quality: ParticleQualityPreset::Off,
+        ..RenderQualityConfig::default()
+    };
+    let mut vr = VrRenderState {
+        output_mode: VrOutputMode::LeftEyeMirror,
+        ..VrRenderState::default()
+    };
+    vr.config.render_particles = false;
+    let ant_cam = Camera::look_at(Vec3::new(0.0, 0.55, -0.75), Vec3::new(0.0, 0.55, 0.0), 35.0);
+    // White backdrop wall behind the antenna at z = +1.0
+    let mut ant_scene = SceneData::new();
+    ant_scene.car_antenna_chains = scene.car_antenna_chains.clone();
+    let vb = ant_scene.vertices.len() as u32;
+    let ib = ant_scene.indices.len() as u32;
+    for pos in [
+        [-3.0, -2.0, 1.0],
+        [-3.0, 3.0, 1.0],
+        [3.0, 3.0, 1.0],
+        [3.0, -2.0, 1.0],
+    ] {
+        ant_scene.vertices.push(GpuVertex {
+            position: pos,
+            normal: [0.0, 0.0, -1.0],
+            color: [1.0; 4],
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+            uv2: [0.0; 2],
+            uv3: [0.0; 2],
+            weights: [0.0; 2],
+        });
+    }
+    ant_scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    ant_scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::new(0.0, 0.5, 1.0),
+        vertex_offset: vb,
+        first_index: ib,
+        index_count: 6,
+        tex0: 0,
+        lit: false,
+        base_color: [0.95, 0.95, 0.95, 1.0],
+        transform_slot: 0,
+        ..DrawSurface::default()
+    });
+    let mut ar = Renderer::new_headless(&ant_scene).expect("antenna renderer");
+    ar.set_render_quality_config(rq);
+    ar.set_vr_state(vr);
+    ar.update_car_antennas(Mat4::IDENTITY, false, 1.0 / 60.0);
+    let ant_hidden = ar.render_to_rgba8(320, 240, &ant_cam).expect("ant hidden");
+    ar.update_car_antennas(Mat4::IDENTITY, true, 1.0 / 60.0);
+    let ant_shown = ar.render_to_rgba8(320, 240, &ant_cam).expect("ant shown");
+    let ant_diff_px = count_diff_pixels(&ant_hidden, &ant_shown, 20);
+    assert!(
+        ant_diff_px >= 10,
+        "T4B-C-O1-2: roof whip antenna must stay visible under ParticleQuality::Off & VR render_particles=false (diff_px={ant_diff_px})"
+    );
+}

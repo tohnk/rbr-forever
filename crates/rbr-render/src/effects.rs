@@ -15,8 +15,10 @@ use crate::particle_atlas::{PARTICLE_LAYER_SIZE, ShippedSpriteAtlases};
 
 const MAX_SKID_SEGMENTS: usize = 1600;
 const MAX_PARTICLES: usize = 1024;
-/// Extra quad headroom for up to 4 four-node dynamic roof whip antennas (12 segments).
-const MAX_PARTICLE_QUADS: usize = MAX_PARTICLES + 16;
+const MAX_PARTICLE_QUADS: usize = MAX_PARTICLES;
+/// Dedicated quad capacity for car roof whip antennas (`HedgeHog3D.dll!0x10019000`: 3 quads/chain,
+/// up to 21 chains = 63 quads), rendered independently of `ParticleQuality` and VR particle gates.
+const MAX_ANTENNA_QUADS: usize = 64;
 const MAX_PRECIP_PARTICLES: usize = 1200;
 /// Retail 8 twin-curtain 3D water-crossing splash ribbons (`4 wheels × 2 sides`, `RBR!0x005efa34`).
 const SPLASH_SHEET_COUNT: usize = 8;
@@ -586,6 +588,7 @@ pub(crate) struct EffectsRenderer {
     atlas_tex: wgpu::Texture,
     skid_vb: wgpu::Buffer,
     particle_vb: wgpu::Buffer,
+    antenna_vb: wgpu::Buffer,
     precip_vb: wgpu::Buffer,
     splash_vb: wgpu::Buffer,
     splash_ib: wgpu::Buffer,
@@ -601,6 +604,7 @@ pub(crate) struct EffectsRenderer {
     emit_accum: [f32; 4],
     particles: Vec<Particle>,
     active_particle_indices: u32,
+    active_antenna_indices: u32,
     active_additive_particle_start: u32,
     active_additive_particle_count: u32,
     active_precip_indices: u32,
@@ -655,6 +659,7 @@ pub(crate) struct EffectsRenderer {
 
     skid_verts_scratch: Vec<EffectVertex>,
     particle_verts_scratch: Vec<EffectVertex>,
+    antenna_verts_scratch: Vec<EffectVertex>,
     particle_order_scratch: Vec<(usize, f32)>,
     precip_verts_scratch: Vec<EffectVertex>,
     splash_verts_scratch: Vec<EffectVertex>,
@@ -820,6 +825,12 @@ impl EffectsRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let antenna_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("car_antenna_vb"),
+            size: (MAX_ANTENNA_QUADS * 4) as u64 * v_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let precip_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("precip_vb"),
             size: (MAX_PRECIP_PARTICLES * 4) as u64 * v_size,
@@ -867,6 +878,7 @@ impl EffectsRenderer {
             atlas_tex,
             skid_vb,
             particle_vb,
+            antenna_vb,
             precip_vb,
             splash_vb,
             splash_ib,
@@ -879,6 +891,7 @@ impl EffectsRenderer {
             emit_accum: [0.0; 4],
             particles: Vec::with_capacity(MAX_PARTICLES),
             active_particle_indices: 0,
+            active_antenna_indices: 0,
             active_additive_particle_start: 0,
             active_additive_particle_count: 0,
             active_precip_indices: 0,
@@ -918,6 +931,7 @@ impl EffectsRenderer {
             antenna_car_world: Mat4::IDENTITY,
             skid_verts_scratch: Vec::with_capacity(MAX_SKID_SEGMENTS * 4),
             particle_verts_scratch: Vec::with_capacity(MAX_PARTICLE_QUADS * 4),
+            antenna_verts_scratch: Vec::with_capacity(MAX_ANTENNA_QUADS * 4),
             particle_order_scratch: Vec::with_capacity(MAX_PARTICLES),
             precip_verts_scratch: Vec::with_capacity(MAX_PRECIP_PARTICLES * 4),
             splash_verts_scratch: Vec::with_capacity(MAX_SPLASH_VERTS / 4),
@@ -1121,6 +1135,7 @@ impl EffectsRenderer {
         self.wheel_signal_rates = [0.0; 4];
         self.particles.clear();
         self.active_particle_indices = 0;
+        self.active_antenna_indices = 0;
         self.active_additive_particle_start = 0;
         self.active_additive_particle_count = 0;
         for s in &mut self.splash_sheets {
@@ -1195,6 +1210,7 @@ impl EffectsRenderer {
         // pre-teleport dust/smoke/flames do not ghost across the discontinuity.
         self.particles.clear();
         self.active_particle_indices = 0;
+        self.active_antenna_indices = 0;
         self.active_additive_particle_start = 0;
         self.active_additive_particle_count = 0;
         for s in &mut self.splash_sheets {
@@ -2568,8 +2584,11 @@ impl EffectsRenderer {
         }
 
         // Dynamic roof whip antennas (`HedgeHog3D.dll!0x10019000`): rendered as tapered `#323232`
-        // camera-facing quads in the alpha-blended range of the particle buffer (`mode = 15.0`),
-        // with retail distance fade `clamp(1.0 - (d - 1.5) / 30.0, 0.0, 1.0)`.
+        // camera-facing quads in their own dedicated `antenna_vb` (`mode = 15.0`) inside post-shadow
+        // car rendering — never gated by `ParticleQuality` or VR particle settings — with retail
+        // distance fade `clamp(1.0 - (d - 1.5) / 30.0, 0.0, 1.0)`.
+        self.antenna_verts_scratch.clear();
+        self.active_antenna_indices = 0;
         if self.antenna_visible && !self.antennas.is_empty() {
             let car_pos = self.antenna_car_world.w_axis.truncate();
             let dist = (car_pos - camera.eye).length();
@@ -2581,7 +2600,7 @@ impl EffectsRenderer {
                 for a in &self.antennas {
                     let wp = a.pos.map(|p| self.antenna_car_world.transform_point3(p));
                     for seg in 0..3 {
-                        if self.particle_verts_scratch.len() + 4 > MAX_PARTICLE_QUADS * 4 {
+                        if self.antenna_verts_scratch.len() + 4 > MAX_ANTENNA_QUADS * 4 {
                             break;
                         }
                         let p0 = wp[seg];
@@ -2591,25 +2610,25 @@ impl EffectsRenderer {
                         let side = dir.cross(view).normalize_or(camera.right());
                         let r0 = side * HALF_RADII[seg];
                         let r1 = side * HALF_RADII[seg + 1];
-                        self.particle_verts_scratch.push(EffectVertex {
+                        self.antenna_verts_scratch.push(EffectVertex {
                             position: (p0 - r0).to_array(),
                             uv: [0.0, 0.0],
                             color: col,
                             params,
                         });
-                        self.particle_verts_scratch.push(EffectVertex {
+                        self.antenna_verts_scratch.push(EffectVertex {
                             position: (p0 + r0).to_array(),
                             uv: [1.0, 0.0],
                             color: col,
                             params,
                         });
-                        self.particle_verts_scratch.push(EffectVertex {
+                        self.antenna_verts_scratch.push(EffectVertex {
                             position: (p1 + r1).to_array(),
                             uv: [1.0, 1.0],
                             color: col,
                             params,
                         });
-                        self.particle_verts_scratch.push(EffectVertex {
+                        self.antenna_verts_scratch.push(EffectVertex {
                             position: (p1 - r1).to_array(),
                             uv: [0.0, 1.0],
                             color: col,
@@ -2618,6 +2637,14 @@ impl EffectsRenderer {
                     }
                 }
             }
+        }
+        self.active_antenna_indices = ((self.antenna_verts_scratch.len() / 4) * 6) as u32;
+        if !self.antenna_verts_scratch.is_empty() {
+            queue.write_buffer(
+                &self.antenna_vb,
+                0,
+                bytemuck::cast_slice(&self.antenna_verts_scratch),
+            );
         }
 
         self.active_particle_indices = ((self.particle_verts_scratch.len() / 4) * 6) as u32;
@@ -2975,6 +3002,25 @@ impl EffectsRenderer {
         pass.set_vertex_buffer(0, self.skid_vb.slice(..));
         pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.active_skid_indices, 0, 0..1);
+        true
+    }
+
+    /// Renders dynamic roof whip antennas (`HedgeHog3D.dll!0x10015772 -> 0x10019000`) inside the
+    /// post-shadow car pass, completely independent of `ParticleQuality` and VR particle gates.
+    pub(crate) fn draw_car_antennas<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        frame_bg: &'a wgpu::BindGroup,
+    ) -> bool {
+        if self.active_antenna_indices == 0 {
+            return false;
+        }
+        pass.set_pipeline(&self.particle_pipeline);
+        pass.set_bind_group(0, frame_bg, &[]);
+        pass.set_bind_group(1, &self.atlas_bg, &[]);
+        pass.set_vertex_buffer(0, self.antenna_vb.slice(..));
+        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.active_antenna_indices, 0, 0..1);
         true
     }
 

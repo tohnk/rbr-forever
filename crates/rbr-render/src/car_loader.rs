@@ -634,10 +634,6 @@ pub fn load_car_into_scene_with_cache(
         }
     }
 
-    // Track `(17, 0)` `CHH_ShadowGeometry` attachments so each shadow volume binds at most once
-    // to its first matching `'e'`-prefixed mesh (`HedgeHog3D.dll!0x1001fac0 -> 0x1001fb30`).
-    let mut attached_shadow_volumes = vec![false; car_scene.shadow_volumes.len()];
-
     // Emit GPU draws for every visible exterior (`e_*`) & interior (`i_*`) mesh & face block.
     for (mesh_idx, ((mesh, node_arr), world_arr)) in car_scene
         .meshes
@@ -1164,17 +1160,17 @@ pub fn load_car_into_scene_with_cache(
         }
 
         // Attach matching `(17, 0)` `CHH_ShadowGeometry` stencil shadow volumes (`HedgeHog3D.dll!0x1001fac0`,
-        // `0x1001fb30`, `0x1003ff50`). Ghost cars never load or cast stencil shadows (`0x1001f3f1`, `0x1006b090`).
+        // `0x1001fb30`, `0x1003ff50`). Retail `0x1001fb30` (`0x1001fc52..0x1001fc63`) attaches at
+        // most ONE `(17, 0)` per exterior `e_*` mesh (first-match wins, returning immediately while
+        // refcounting `[sv+0x150]`). Ghost cars never load or cast stencil shadows (`0x1001f3f1`).
         if !opts.as_ghost && mesh_view_scope != CarViewScope::InteriorOnly {
-            for (sv_idx, sv) in car_scene.shadow_volumes.iter().enumerate() {
-                if attached_shadow_volumes[sv_idx]
-                    || sv.vertices.is_empty()
+            for sv in &car_scene.shadow_volumes {
+                if sv.vertices.is_empty()
                     || sv.faces.is_empty()
                     || !sv.matches_exterior_geom_name(&mesh.name)
                 {
                     continue;
                 }
-                attached_shadow_volumes[sv_idx] = true;
                 let sv_local_rel = Mat4::from_cols_array_2d(&sv.node_matrix_col_major())
                     * Mat4::from_cols_array_2d(&sv.object_offset.to_col_major_mat4());
                 let inv_transpose_3 = |m: Mat4| -> Mat3 {
@@ -1247,6 +1243,8 @@ pub fn load_car_into_scene_with_cache(
                         vertices: baked_verts,
                         faces: baked_faces,
                     });
+                // Retail `0x1001fb30` (`0x1001fc63 ret 4`): first matching `(17, 0)` wins per `e_*` mesh.
+                break;
             }
         }
 
@@ -1362,9 +1360,9 @@ pub fn load_car_into_scene_with_cache(
                 detachable_panel,
                 crew_role: embedded_crew_role,
                 is_player_car: !opts.as_ghost,
-                is_car_wheel_shadow_receiver: !opts.as_ghost
-                    && mesh_view_scope != CarViewScope::InteriorOnly
-                    && wheel_slot.is_some(),
+                // Retail `0x1001e430`: only explicit `CarRim`/`CarTire` FaceBlocks enter `[car+0xf4]`
+                // (pre-shadow); empty-FaceBlock fallback meshes never enter `[car+0xf4]`.
+                is_car_wheel_shadow_receiver: false,
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
@@ -1463,6 +1461,8 @@ pub fn load_car_into_scene_with_cache(
             let is_car_transparent = !opts.as_ghost && !is_diffuse_shader && resolved.transparent;
             let is_car_plastic_opacity = is_car_transparent
                 && !is_glass
+                && ini_shader != "carrim"
+                && ini_shader != "cartire"
                 && (ini_shader.contains("plastic") || mat_name_low.contains("plastic"));
 
             let layer = if is_diffuse_shader {
@@ -1784,11 +1784,15 @@ pub fn load_car_into_scene_with_cache(
                 detachable_panel,
                 crew_role: embedded_crew_role,
                 is_player_car: !opts.as_ghost,
+                // Retail `HedgeHog3D.dll!0x1001e090` + `0x1001e430` (`0x1001e564..0x1001e648`):
+                // strictly explicit `CarRim`/`CarTire` shaders on exterior buckets `{1, 2, 3, 8}`
+                // (`e_*`, `pc*`, `ghost_*`, `*_wheel_*`, `*mudflap*`, excluding `i_*`, `d_*`, `k_*`,
+                // `*sparewheel*`, `pc_e_premove`) enter `[car+0xf4]` (pre-shadow at `0x1006ae01`),
+                // bypassing `IsTransparent` (`0x1001e5b8`). Empty/missing shaders fall through to
+                // `[car+0xb4]`/`[+0xc4]` (post-shadow).
                 is_car_wheel_shadow_receiver: !opts.as_ghost
-                    && mesh_view_scope != CarViewScope::InteriorOnly
-                    && (ini_shader == "carrim"
-                        || ini_shader == "cartire"
-                        || (ini_shader.is_empty() && wheel_slot.is_some())),
+                    && matches!(retail_hh_car_mesh_bucket(&mesh.name), 1 | 2 | 3 | 8)
+                    && (ini_shader == "carrim" || ini_shader == "cartire"),
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
@@ -2384,6 +2388,38 @@ fn is_cockpit_cluster_mesh(mesh_low: &str) -> bool {
         || trimmed.contains("budík")
         || trimmed.contains("dials")
         || trimmed.contains("displej")
+}
+
+/// Exact retail `HedgeHog3D.dll!0x1001e090` (`hh_classify_car_mesh_bucket`) classifier:
+/// `_stricmp` for exact literals (`"pc_e_premove"`, `"k_windscreen"`), case-sensitive `strstr`
+/// for substrings (`"sparewheel"`, `"mudflap"`, `"_wheel_"`), and `_strnicmp` for prefixes
+/// (`"e_"`, `"pc"`, `"i_"`, `"d_"`, `"ghost_"`, `"k_"`).
+fn retail_hh_car_mesh_bucket(name: &str) -> u8 {
+    let b = name.as_bytes();
+    if name.eq_ignore_ascii_case("pc_e_premove") {
+        10
+    } else if name.contains("sparewheel") {
+        9
+    } else if name.contains("mudflap") {
+        8
+    } else if name.contains("_wheel_") {
+        3
+    } else if b.len() >= 2 && (b[..2].eq_ignore_ascii_case(b"e_") || b[..2].eq_ignore_ascii_case(b"pc"))
+    {
+        1
+    } else if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"i_") {
+        0
+    } else if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"d_") {
+        4
+    } else if b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"ghost_") {
+        2
+    } else if name.eq_ignore_ascii_case("k_windscreen") {
+        5
+    } else if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"k_") {
+        6
+    } else {
+        7
+    }
 }
 
 impl CarPartPresence {

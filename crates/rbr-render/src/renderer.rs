@@ -574,6 +574,10 @@ struct SceneGpuResources {
     car_opaque_range: Range<usize>,
     car_cutout_solid_range: Range<usize>,
     car_cutout_alpha_range: Range<usize>,
+    /// Pre-shadow transparent exterior `CarRim`/`CarTire` FaceBlocks (`HedgeHog3D.dll!0x1001e430`
+    /// -> `[car+0xf4]`, bypassing `IsTransparent` at `0x1001e5b8`, drawn at `0x1006ae01` before
+    /// `2d-shadow`).
+    car_wheel_transparent_range: Range<usize>,
     instanced_groups: Vec<GpuInstancedGroup>,
     inst_opaque_range: Range<usize>,
     inst_cutout_solid_range: Range<usize>,
@@ -4813,11 +4817,22 @@ impl Renderer {
             && !self.bumper_camera_mode
             && !self.car_shadow_volumes.is_empty();
         if shadows_active {
+            // Retail `HedgeHog3D.dll!0x10015820` (`CHH_Car::RenderShadowVolumes`) iterates all
+            // `[car+0x98]` geometry objects without checking `[node+0xd1]` (`IsVisible`). When a
+            // detached panel is hidden/missing (`state.detached && state.world_matrix.is_none()`),
+            // retail leaves its shadow transform bound to the car chassis (`STAGE-B-S6-15`).
+            let mut shadow_models = self.models;
+            for pi in 0..7 {
+                let state = self.detached_panels[pi];
+                if state.detached && state.world_matrix.is_none() {
+                    shadow_models[DETACHABLE_PANEL_SLOT_BASE as usize + pi] = self.models[1];
+                }
+            }
             self.stencil_shadow_renderer.upload_frame(
                 &self.device,
                 &self.queue,
                 &self.car_shadow_volumes,
-                &self.models,
+                &shadow_models,
                 sun_dir,
             );
         } else {
@@ -6532,6 +6547,119 @@ impl Renderer {
                 need_geom_frame_bg = true;
             }
 
+            // 2d-wheel-trans. Pre-shadow transparent exterior `CarRim`/`CarTire` FaceBlocks
+            //                 (`HedgeHog3D.dll!0x1001e430` -> `[car+0xf4]`, `0x1006ae01`).
+            if !scene_gpu.car_wheel_transparent_range.is_empty() {
+                let mut wheel_trans_scratch: Vec<(usize, f32)> = Vec::new();
+                for draw_idx in scene_gpu.car_wheel_transparent_range.clone() {
+                    let d = &scene_gpu.draws[draw_idx];
+                    if eff_hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                        continue;
+                    }
+                    if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                        || (!cockpit_interior && d.car_view_scope == CarViewScope::InteriorOnly)
+                    {
+                        continue;
+                    }
+                    if d.default_hidden_in_cockpit {
+                        if !(eff_cockpit_interior_mode
+                            && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
+                        {
+                            continue;
+                        }
+                    } else if eff_cockpit_interior_mode
+                        && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
+                    {
+                        continue;
+                    }
+                    if !is_draw_light_switch_visible(
+                        car_lights,
+                        car_light_damage,
+                        headlight_damage,
+                        night_dusk,
+                        self.brake_disc_temps_k,
+                        d,
+                    ) {
+                        continue;
+                    }
+                    if d.transform_slot != 0
+                        && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                    {
+                        continue;
+                    }
+                    let world_c = if d.transform_slot == 0 {
+                        d.bounds_center
+                    } else {
+                        self.models[d.transform_slot as usize].transform_point3(d.bounds_center)
+                    };
+                    let d2 = (world_c - camera.eye).length_squared();
+                    wheel_trans_scratch.push((draw_idx, if d2.is_finite() { d2 } else { 0.0 }));
+                }
+                if !wheel_trans_scratch.is_empty() {
+                    wheel_trans_scratch.sort_by(|a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| {
+                            scene_gpu.draws[a.0]
+                                .cull_backface
+                                .cmp(&scene_gpu.draws[b.0].cull_backface)
+                        })
+                    });
+                    if need_geom_frame_bg {
+                        pass.set_bind_group(0, cur_frame_bg, &[]);
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        need_geom_frame_bg = false;
+                    }
+                    if !scene_vb_bound {
+                        pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            scene_gpu.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        scene_vb_bound = true;
+                    }
+                    let mut cur_cull_backface: Option<bool> = None;
+                    for (draw_idx, _) in wheel_trans_scratch {
+                        let d = &scene_gpu.draws[draw_idx];
+                        if cur_cull_backface != Some(d.cull_backface) {
+                            pass.set_pipeline(if d.cull_backface {
+                                &self.car_transparent_pipeline
+                            } else {
+                                &self.transparent_pipeline
+                            });
+                            stats.pipeline_switches += 1;
+                            cur_cull_backface = Some(d.cull_backface);
+                        }
+                        if cur_tex_set != Some(d.tex_set_idx) {
+                            pass.set_bind_group(
+                                1,
+                                &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                                &[],
+                            );
+                            stats.bind_group_switches += 1;
+                            stats.main_bind_group_switches += 1;
+                            cur_tex_set = Some(d.tex_set_idx);
+                        }
+                        if cur_uniform_offset != Some(d.uniform_offset) {
+                            pass.set_bind_group(
+                                2,
+                                &scene_gpu.draw_uniform_bind_group,
+                                &[d.uniform_offset],
+                            );
+                            stats.bind_group_switches += 1;
+                            stats.main_bind_group_switches += 1;
+                            cur_uniform_offset = Some(d.uniform_offset);
+                        }
+                        pass.draw_indexed(
+                            d.first_index..d.first_index + d.index_count,
+                            d.vertex_offset,
+                            0..1,
+                        );
+                        stats.main_draws_submitted += 1;
+                        stats.main_tris_submitted += u64::from(d.index_count / 3);
+                    }
+                }
+            }
+
             // 2d-shadow. Retail car 2-pass Z-pass stencil shadow volumes + fullscreen multiplicative
             //            shadow quad (`HedgeHog3D.dll!0x1006ada0`, `0x10040df0`, `0x10068a40`).
             //            Drawn strictly AFTER terrain, stage props, exterior wheels (`CarRim`/`CarTire`),
@@ -6726,6 +6854,22 @@ impl Renderer {
                     &mut cur_uniform_offset,
                     scene_gpu.car_plastic_range.clone(),
                 );
+            }
+
+            // 2d-antennas. Dynamic roof whip antennas (`HedgeHog3D.dll!0x10015772 -> 0x10019000`),
+            //              rendered inside the post-shadow car pass BEFORE water/ghost/`pc_e_premove`
+            //              and independent of `ParticleQuality` / VR particle gates.
+            if self
+                .effects_renderer
+                .draw_car_antennas(&mut pass, cur_shadow_frame_bg)
+            {
+                stats.pipeline_switches += 1;
+                stats.bind_group_switches += 2;
+                stats.main_bind_group_switches += 2;
+                scene_vb_bound = false;
+                cur_tex_set = None;
+                cur_uniform_offset = None;
+                need_geom_frame_bg = true;
             }
 
             // 2e. Back-to-front sorted `RenderLayer::Transparent` draws (car windows, ghost, decals,
@@ -7605,7 +7749,21 @@ const fn draw_bucket_index(
     car_plastic_opacity: bool,
     cull_backface: bool,
     is_post_shadow_car: bool,
+    is_car_wheel_shadow_receiver: bool,
 ) -> u8 {
+    if is_car_wheel_shadow_receiver {
+        return match (layer, alpha_cutout) {
+            (RenderLayer::Opaque, false) => 1,
+            (RenderLayer::Cutout, false) => 2,
+            (RenderLayer::Cutout | RenderLayer::Opaque, true) => 4,
+            (RenderLayer::Transparent, _) => 14, // pre-shadow transparent CarRim/CarTire ([car+0xf4])
+            (RenderLayer::Sky, false) => 0,
+            (RenderLayer::Sky, true) => 3,
+            (RenderLayer::Reflection, _) => 7,
+            (RenderLayer::ClipPlanes, _) => if cull_backface { 9 } else { 8 },
+            (RenderLayer::ParticleOcclusion, _) => 10,
+        };
+    }
     if car_plastic_opacity {
         return 6; // car_plastic_blend -> car_plastic_blend_pipeline (ZWrite=true, AlphaBlend, Cull=None)
     }
@@ -7892,6 +8050,7 @@ fn build_scene_gpu_resources(
             d.car_plastic_opacity,
             d.cull_backface,
             is_post_shadow_car,
+            d.is_car_wheel_shadow_receiver,
         );
         let hidden = d
             .animated_char_idx
@@ -7951,7 +8110,7 @@ fn build_scene_gpu_resources(
         }
     });
 
-    let mut bucket_counts = [0usize; 14];
+    let mut bucket_counts = [0usize; 15];
     for p in &pending_draws {
         bucket_counts[p.bucket as usize] += 1;
     }
@@ -7969,6 +8128,7 @@ fn build_scene_gpu_resources(
     let b11 = b10.end..b10.end + bucket_counts[11];
     let b12 = b11.end..b11.end + bucket_counts[12];
     let b13 = b12.end..b12.end + bucket_counts[13];
+    let b14 = b13.end..b13.end + bucket_counts[14];
 
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut orig_draw_to_sorted: Vec<Option<usize>> = vec![None; scene.draws.len()];
@@ -8250,6 +8410,7 @@ fn build_scene_gpu_resources(
         car_opaque_range: b11,
         car_cutout_solid_range: b12,
         car_cutout_alpha_range: b13,
+        car_wheel_transparent_range: b14,
         instanced_groups,
         inst_opaque_range: ib0,
         inst_cutout_solid_range: ib1,

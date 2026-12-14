@@ -401,7 +401,10 @@ fn load_character_cached(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: opts.crew_role,
-                is_player_car: false,
+                // Retail `HedgeHog3D.dll!0x10015530` (`0x10015616..0x10015633`): `Driver` and
+                // `CoDriver` render inside `CHH_Car::Render(car, 1)` AFTER `0x10068a40` shadow
+                // quad so the car roof never self-shadows the cabin crew.
+                is_player_car: opts.crew_role.is_some(),
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
@@ -478,7 +481,10 @@ fn load_character_cached(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: opts.crew_role,
-                is_player_car: false,
+                // Retail `HedgeHog3D.dll!0x10015530` (`0x10015616..0x10015633`): `Driver` and
+                // `CoDriver` render inside `CHH_Car::Render(car, 1)` AFTER `0x10068a40` shadow
+                // quad so the car roof never self-shadows the cabin crew.
+                is_player_car: opts.crew_role.is_some(),
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
