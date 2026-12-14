@@ -12,6 +12,7 @@ pub mod fence_cloth;
 pub mod gauger_hud;
 pub mod hud;
 pub mod hud_countdown;
+pub mod hud_directorscut;
 pub mod hud_font;
 pub mod hud_generic;
 pub mod hud_icons;
@@ -76,6 +77,10 @@ pub use hud::{
 pub use hud_countdown::{
     COUNTDOWN_ATLAS_HEIGHT, COUNTDOWN_ATLAS_WIDTH, CountdownLayout, HudCountdownAtlas,
     RbrCountdownConfig, compute_countdown_layout, sanitize_countdown_scale,
+};
+pub use hud_directorscut::{
+    DcHudDebugData, DcHudHelpPanel, DcHudMenuPanel, DcHudMenuRow, DcHudModeBadge,
+    DcHudTutorialPanel, DirectorsCutHudAtlas, DirectorsCutOverlay,
 };
 pub use post_process::{
     RETAIL_TRAIL_CRASH_IMPULSE_NS, RETAIL_TRAIL_DURATION_S, RetailImageFilter,

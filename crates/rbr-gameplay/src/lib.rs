@@ -6,6 +6,7 @@
 
 pub mod deterministic_replay;
 pub mod director;
+pub mod director_ui;
 pub mod driveline;
 pub mod pacenotes;
 pub mod rally;
@@ -26,10 +27,20 @@ pub use deterministic_replay::{
 };
 
 pub use director::{
-    DIRECTOR_FOCUS_MAX_M, DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOV_DEFAULT_DEG, DIRECTOR_FOV_MAX_DEG,
-    DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S, DIRECTOR_ROLL_MAX_DEG, DIRECTOR_SELECT_TOL_S,
-    DirectorCameraSample, DirectorKeyframe, DirectorTargetMode, MAX_DIRECTOR_KEYFRAMES,
-    ReplayDirectorTrack, rolled_up_vector,
+    DC_DEFAULT_CHASE_FOV_DEG, DC_FOV_NEAR_HUD_DURATION_S, DC_RECORDER_MAX_SAMPLES,
+    DC_RECORDER_SMOOTH_DURATIONS_S, DC_RECORDER_STEP_S, DC_RIP_RICHARD_SCENES, Dc360Mode,
+    DcAmbientSound, DcAutoFovMode, DcAutoStageCamPoint, DcAutoStageState, DcCamPose, DcCameraId,
+    DcCameraSettings, DcCarSample, DcChaseMode, DcCore, DcDebugTelemetry, DcDroneParams,
+    DcFrameContext, DcFreecamInput, DcMat3, DcMemorialScene, DcPerlin1D, DcPidParams, DcPidState,
+    DcRecorderState, DcRoadsideMode, DcRunMode, DcShakeMode, DcSmoothLevel, DcToast,
+    dc_camera_look_at, dc_euler_lerp_shortest_yaw, dc_vec_to_euler, rbr_to_render_vec3,
+    render_to_rbr_vec3, wrap_angle_pi,
+};
+pub use director_ui::{
+    DC_REPEAT_INITIAL_DELAY_S, DC_REPEAT_INTERVAL_S, DC_TUTORIAL_PAGE_COUNT, DcController,
+    DcHotkeyManager, DcInputGroup, DcMenuId, DcMenuItemKind, DcMenuRowSpec, DcOverlaySnapshot,
+    DcRenderHelpPanel, DcRenderMenuPanel, DcRenderMenuRow, DcRenderTutorialPanel, DcTutorialState,
+    dc_vk,
 };
 pub use driveline::{
     DrivelineProjection, DrivelineSample, DrivelineTrack, ReplayDrivelineCursor,

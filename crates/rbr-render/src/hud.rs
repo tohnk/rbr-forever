@@ -1748,6 +1748,9 @@ pub(crate) struct HudRenderer {
     generic_atlas: GenericHudAtlas,
     generic_tex: wgpu::Texture,
     generic_view: wgpu::TextureView,
+    dc_atlas: crate::hud_directorscut::DirectorsCutHudAtlas,
+    dc_tex: wgpu::Texture,
+    dc_view: wgpu::TextureView,
     menu_map3d_yaw_rad: f32,
     countdown_available: bool,
     countdown_config: RbrCountdownConfig,
@@ -1763,6 +1766,7 @@ pub(crate) struct HudRenderer {
     rbrhud_coverage: crate::rbrhud::RbrHudOverlayCoverage,
     attract_overlay: Option<AttractModeOverlay>,
     screenshot_toast: Option<String>,
+    directorscut_overlay: Option<crate::hud_directorscut::DirectorsCutOverlay>,
 }
 
 fn draw_clean_video_replay_overlays(
@@ -1988,6 +1992,16 @@ impl HudRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -2027,6 +2041,43 @@ impl HudRenderer {
             },
         );
         let generic_view = generic_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let dc_atlas = crate::hud_directorscut::DirectorsCutHudAtlas::load(game_root);
+        let dc_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud_directorscut_atlas"),
+            size: wgpu::Extent3d {
+                width: dc_atlas.width,
+                height: dc_atlas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dc_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &dc_atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(dc_atlas.width * 4),
+                rows_per_image: Some(dc_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: dc_atlas.width,
+                height: dc_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dc_view = dc_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let splash_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hud_loading_splash_tex"),
@@ -2104,6 +2155,10 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&generic_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&dc_view),
                 },
             ],
         });
@@ -2198,6 +2253,9 @@ impl HudRenderer {
             generic_atlas,
             generic_tex,
             generic_view,
+            dc_atlas,
+            dc_tex,
+            dc_view,
             menu_map3d_yaw_rad: 0.45,
             countdown_available: countdown_atlas.available,
             countdown_config: countdown_atlas.config,
@@ -2212,6 +2270,7 @@ impl HudRenderer {
             rbrhud_coverage: crate::rbrhud::RbrHudOverlayCoverage::default(),
             attract_overlay: None,
             screenshot_toast: None,
+            directorscut_overlay: None,
         }
     }
 
@@ -2247,6 +2306,10 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&self.generic_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.dc_view),
                 },
             ],
         });
@@ -2332,9 +2395,21 @@ impl HudRenderer {
         self.screenshot_toast = toast;
     }
 
+    pub(crate) fn set_directorscut_overlay(
+        &mut self,
+        overlay: Option<crate::hud_directorscut::DirectorsCutOverlay>,
+    ) {
+        self.directorscut_overlay = overlay;
+    }
+
     #[must_use]
-    pub(crate) const fn has_persistent_overlays(&self) -> bool {
-        self.attract_overlay.is_some() || self.screenshot_toast.is_some()
+    pub(crate) fn has_persistent_overlays(&self) -> bool {
+        self.attract_overlay.is_some()
+            || self.screenshot_toast.is_some()
+            || self
+                .directorscut_overlay
+                .as_ref()
+                .is_some_and(|o| o.active)
     }
 
     fn create_quad_buffers(device: &wgpu::Device, quad_capacity: usize) -> (wgpu::Buffer, wgpu::Buffer) {
@@ -2472,6 +2547,58 @@ impl HudRenderer {
             },
         );
         self.generic_atlas = atlas;
+    }
+
+    /// Refreshes the packed `Plugins/DirectorsCut/data/textures/*.dds` atlas when `game_root`
+    /// changes (`0` render pipeline rebuilds).
+    pub(crate) fn reload_directorscut_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        game_root: Option<&Path>,
+    ) {
+        let atlas = crate::hud_directorscut::DirectorsCutHudAtlas::load(game_root);
+        let dims_changed = atlas.width != self.dc_atlas.width || atlas.height != self.dc_atlas.height;
+        if dims_changed {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hud_directorscut_atlas"),
+                size: wgpu::Extent3d {
+                    width: atlas.width,
+                    height: atlas.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            self.dc_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.dc_tex = tex;
+            self.rebuild_bind_group(device);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.dc_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas.width * 4),
+                rows_per_image: Some(atlas.height),
+            },
+            wgpu::Extent3d {
+                width: atlas.width,
+                height: atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.dc_atlas = atlas;
     }
 
     pub(crate) const fn ngp_shift_delta_rpm(&self) -> f32 {
@@ -2748,6 +2875,22 @@ impl HudRenderer {
             }
         } else if let Some(cam_ed) = camera_editor {
             draw_camera_editor_overlay(&mut b, cam_ed, sw, sh, s);
+        }
+
+        // Retail `Plugins/DirectorsCut.dll` v1.0.0 overlay (Menu, Mode Badge, Compass, FOV/Near,
+        // Notifier, Debug Data, Help/Shortcuts, 10-page Tutorial, FrontEnd Memorial).
+        let suppress_dc = loading.is_some()
+            || setup.is_some()
+            || hud.is_some_and(|h| {
+                h.pause_menu.is_some()
+                    || h.stage_results.is_some()
+                    || h.replay_theater.as_ref().is_some_and(|rt| rt.clean_video)
+            });
+        if !suppress_dc
+            && let Some(dc) = &self.directorscut_overlay
+            && dc.active
+        {
+            crate::hud_directorscut::draw_directorscut_overlay(&mut b, dc, &self.dc_atlas, sw, sh);
         }
 
         // Retail `CAttractDaemon` pulsing demo banner (`RBR!0x00544ad0`: `A_DEMO` @ y=80/480,
@@ -3304,6 +3447,46 @@ impl<'a> HudBatch<'a> {
 
     fn splash_quad(&mut self, rect: [f32; 4], uv0: [f32; 2], uv1: [f32; 2], color: [f32; 4]) {
         self.push_quad(rect, uv0, uv1, color, [5.0, 0.0]);
+    }
+
+    pub(crate) fn dc_quad(
+        &mut self,
+        rect: [f32; 4],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        color: [f32; 4],
+    ) {
+        self.push_quad(rect, uv0, uv1, color, [7.0, 0.0]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dc_rotated_quad(
+        &mut self,
+        center: [f32; 2],
+        w: f32,
+        h: f32,
+        angle_rad: f32,
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        color: [f32; 4],
+    ) {
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let (s, c) = angle_rad.sin_cos();
+        let rot = |dx: f32, dy: f32| [center[0] + dx * c - dy * s, center[1] + dx * s + dy * c];
+        let pts = [
+            rot(-hw, -hh),
+            rot(hw, -hh),
+            rot(hw, hh),
+            rot(-hw, hh),
+        ];
+        let uvs = [
+            [uv0[0], uv0[1]],
+            [uv1[0], uv0[1]],
+            [uv1[0], uv1[1]],
+            [uv0[0], uv1[1]],
+        ];
+        self.push_poly4(pts, uvs, color, [7.0, 0.0]);
     }
 
     fn push_poly4(

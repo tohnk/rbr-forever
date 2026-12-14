@@ -66,6 +66,7 @@ ARTIFACTS_SPEC = [
     ("multiviewpatcher_dll", "dll", "out/rbr_game/Plugins/openRBRVR/multiviewpatcher.dll", "x86", 32, 0x10000000, None, "Bundled SPIRV-Tools VK_KHR_multiview shader patcher for openRBRVR"),
     ("obsmirror_layer_dll", "dll", "out/rbr_game/Plugins/openRBRVR/obsmirror/XR_APILAYER_NOVENDOR_OBSMirror_32.dll", "x86", 32, 0x10000000, "XR_APILAYER_NOVENDOR_OBSMirror_32.pdb", "32-bit OpenXR API layer mirroring swapchain output to OBS"),
     ("quad_views_foveated_dll", "dll", "out/rbr_game/Plugins/openRBRVR/quad-views-foveated/XR_APILAYER_MBUCCHIA_quad_views_foveated-32.dll", "x86", 32, 0x10000000, "XR_APILAYER_MBUCCHIA_quad_views_foveated-32.pdb", "32-bit OpenXR API layer emulating XR_VARJO_quad_views + foveated rendering"),
+    ("directorscut_dll", "dll", "out/rbr_game/Plugins/DirectorsCut.dll", "x86", 32, 0x10000000, None, "DirectorsCut v1.0.0 cinematic replay camera, recorder, freecam & memorial plugin"),
 ]
 
 NGP_PATCH_CALLERS: dict[int, str] = {
