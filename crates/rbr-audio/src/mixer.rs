@@ -2311,9 +2311,9 @@ impl MixerState {
         // Exact `RBRControls.dll!0x1000f65f`: fast ~10 ms attack, 150 ms release decay.
         let alpha_grind_att = (1.0 - (-1.0 / (0.010 * f64::from(sr))).exp()) as f32;
         let alpha_grind_rel = (1.0 - (-1.0 / (0.150 * f64::from(sr))).exp()) as f32;
-        // Exact `RBR!0x004ab070..0x004ab13a` (`A3a-O3-7`):
-        // - Live driving + interior (`bInsideCar != 0`): speed-only `clamp(speed * 0.1, 0.1, 1.0)`,
-        //   ignoring weather `wind_ambient`.
+        // Exact `RBR!0x004ab070..0x004ab13a` + `0x004ab371..0x004ab445` (`A3a-O3-7`, `R1-A3a-1`):
+        // - Live driving + interior (`bInsideCar != 0`): speed-only `clamp(speed * 0.1, 0.1, 1.0)`
+        //   when moving (`speed > 0.0`), stopped (`0.0`) when stationary (`0x4ab37f` `ucomiss` arg1 == 0).
         // - Live driving + exterior (`bInsideCar == 0`): `wind_loop(0.0, 0.0)` -> stopped (`0.0`).
         // - Replay + exterior (`0x00499900 != 0 && bInsideCar == 0`): weather `wind_ambient`
         //   (ducked by `smooth_replay_amb_duck`).
@@ -2324,7 +2324,7 @@ impl MixerState {
             } else {
                 0.0
             }
-        } else if p.interior_view {
+        } else if p.interior_view && p.speed_mps.abs() > 0.0 {
             (p.speed_mps.abs() * 0.1).clamp(0.1, 1.0) * 0.22 * amp.wind * wind_fmod_mute
         } else {
             0.0
@@ -4062,18 +4062,76 @@ mod tests {
             (e / (buf.len() - half) as f32).sqrt()
         };
 
-        // A3a-O3-3 (`RBR!0x004d7678`): broken driveshaft clicks obey `1..10 m` 3D rolloff.
+        // A3a-O3-3 + R1-A3a-2 (`RBR!0x004d7678`): broken driveshaft clicks obey `1..10 m` 3D rolloff
+        // end-to-end through `MixerState::mix_interleaved` (audible at 2 m, strictly silent at 15 m).
         let env = IngameDistanceEnvelopes::default();
         assert_eq!(env.driveshaft_broken.min_distance, 1.0);
         assert_eq!(env.driveshaft_broken.max_distance, 10.0);
-        assert_eq!(env.driveshaft_broken.eval(15.0, false), 0.0);
-        assert!(env.driveshaft_broken.eval(2.0, false) > 0.3);
+        let measure_driveshaft = |cam_dist_m: f32| -> f32 {
+            let mut mx = MixerState::new(
+                48_000.0,
+                EngineSynth::from_dc_pcm_for_test(0.0),
+                [None, None, None],
+                [None, None, None],
+            );
+            mx.prepare(48_000.0);
+            mx.driveshaft_clips = vec![Arc::clone(&dc_clip)];
+            mx.amp_sounds.driveshaft_broken = 1.0;
+            mx.car_extras.wheel_broken_omega = [200.0, 0.0, 0.0, 0.0];
+            mx.params = AudioVehicleParams {
+                engine_running: false,
+                interior_view: false,
+                camera_distance_m: cam_dist_m,
+                ..AudioVehicleParams::default()
+            };
+            let mut buf = vec![0.0f32; 4096 * 2];
+            mx.mix_interleaved(&mut buf, 2);
+            measure_rms(&buf)
+        };
+        let ds_near = measure_driveshaft(2.0);
+        let ds_far = measure_driveshaft(15.0);
+        assert!(
+            ds_near > 0.05 && ds_far == 0.0,
+            "A3a-O3-3 / R1-A3a-2: broken driveshaft in mix_interleaved must be audible at 2 m ({ds_near:.4}) and 0.0 at 15 m ({ds_far:.4})"
+        );
 
-        // A3a-O3-6 (`RBR!0x004d4644`): birdstrike impacts obey `3..5 m` 3D rolloff.
+        // A3a-O3-6 + R1-A3a-2 (`RBR!0x004b2ca2..0x004b2cb5`): `DistanceBus::Birdstrike` one-shots obey
+        // `3..5 m` 3D rolloff end-to-end through `MixerState::mix_interleaved` (audible at 3 m, 0 at 6 m).
         assert_eq!(env.birdstrike.min_distance, 3.0);
         assert_eq!(env.birdstrike.max_distance, 5.0);
-        assert_eq!(env.birdstrike.eval(6.0, false), 0.0);
-        assert!(env.birdstrike.eval(3.0, false) > 0.99);
+        let measure_birdstrike = |cam_dist_m: f32| -> f32 {
+            let mut mx = MixerState::new(
+                48_000.0,
+                EngineSynth::from_dc_pcm_for_test(0.0),
+                [None, None, None],
+                [None, None, None],
+            );
+            mx.prepare(48_000.0);
+            mx.params = AudioVehicleParams {
+                engine_running: false,
+                interior_view: false,
+                camera_distance_m: cam_dist_m,
+                ..AudioVehicleParams::default()
+            };
+            let _ = mx.try_play_one_shot_full(
+                Arc::clone(&dc_clip),
+                0.8,
+                1.0,
+                0.0,
+                VoiceBus::Stage,
+                false,
+                DistanceBus::Birdstrike,
+            );
+            let mut buf = vec![0.0f32; 2048 * 2];
+            mx.mix_interleaved(&mut buf, 2);
+            measure_rms(&buf)
+        };
+        let bs_near = measure_birdstrike(3.0);
+        let bs_far = measure_birdstrike(6.0);
+        assert!(
+            bs_near > 0.05 && bs_far == 0.0,
+            "A3a-O3-6 / R1-A3a-2: Birdstrike one-shot in mix_interleaved must be audible at 3 m ({bs_near:.4}) and 0.0 at 6 m ({bs_far:.4})"
+        );
 
         // A3a-O3-4 (`RBR!0x004d3040..0x004d3209`): `trans.wav` plays strictly inside cabin.
         let mut eng_int = EngineSynth::from_dc_pcm_for_test(0.0);
@@ -4149,6 +4207,11 @@ mod tests {
             measure_wind(false, false, 40.0, 1.0),
             0.0,
             "A3a-O3-7/9: live exterior wind AND crowd must both be silent"
+        );
+        assert_eq!(
+            measure_wind(true, false, 0.0, 1.0),
+            0.0,
+            "R1-A3a-1: stationary live interior wind (speed == 0.0) must stop (0.0)"
         );
         assert!(
             measure_wind(true, false, 20.0, 0.0) > 0.05,

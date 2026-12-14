@@ -1900,7 +1900,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         samples[loop_start + warm_frames + 1] = 1.0;
         samples[loop_start + warm_frames + 2] = 1.0;
 
-        // (a) Non-engine crowd impulse must produce ZERO reflection echo!
+        // (a) Active non-engine ambient impulse (replay exterior `wind.wav`) must produce ZERO reflection echo!
         {
             let imp_clip = Arc::new(AudioClip {
                 sample_rate: sr as u32,
@@ -1909,14 +1909,18 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             let engine = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
             let mut m = MixerState::new(sr, engine, [None, None, None], [None, None, None])
                 .with_ambient_clips(AmbientAudioClips {
-                    crowd: Some(imp_clip),
+                    wind: Some(imp_clip),
                     ..AmbientAudioClips::default()
                 });
             m.prepare(sr);
             m.set_params(AudioVehicleParams {
                 engine_rpm: 0.0,
                 engine_running: false,
-                crowd_level: 1.0,
+                in_replay: true,
+                interior_view: false,
+                speed_mps: 8.25, // `wp = 0.85 + 8.25 / 55.0 == 1.0` exact 1:1 playback rate
+                camera_distance_m: 120.0,
+                wind_ambient: 1.0,
                 wall_reflection_l: 1.0,
                 wall_reflection_r: 1.0,
                 ..AudioVehicleParams::default()
@@ -1925,12 +1929,17 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             m.mix_interleaved(&mut warm, 2);
             let mut out = vec![0.0f32; (exp_r + 128) * 2];
             m.mix_interleaved(&mut out, 2);
+            let direct_peak = out[..128 * 2].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+            assert!(
+                direct_peak > 1e-3,
+                "RA-7 precondition: non-engine wind impulse must actually fire @ {sr} Hz (peak={direct_peak:.6})"
+            );
             let refl_peak = out[(exp_l - 64) * 2..(exp_r + 64) * 2]
                 .iter()
                 .fold(0.0f32, |a, &x| a.max(x.abs()));
             assert!(
                 refl_peak < 1e-6,
-                "RA-7: crowd audio must NOT reflect off trackside walls @ {sr} Hz (got {refl_peak:.6})"
+                "RA-7: ambient wind audio must NOT reflect off trackside walls @ {sr} Hz (got {refl_peak:.6})"
             );
         }
 

@@ -3280,10 +3280,13 @@ fn classify_car_wear_binding(
     window_slot: Option<u32>,
     is_light: bool,
 ) -> (Option<usize>, Option<usize>, u32) {
-    // Retail `HedgeHog3D.dll!0x10018330` (`A5-O3-3`): `CHH_CarPartWindow` binds `WS_Broken.dds`
-    // to the exact 12 `[e,i]_window_{f,lf,lb,rf,rb,b}` meshes unconditionally (NO `is_glass` gate),
-    // covering all 163 shipped non-glass `CarTextureNoDirt`/`Texture` window FaceBlocks.
+    // Retail `HedgeHog3D.dll!0x10018330` (`A5-O3-3`, `R1-A5-1`): `CHH_CarPartWindow` binds
+    // `WS_Broken.dds` to the exact 12 `[e,i]_window_{f,lf,lb,rf,rb,b}` meshes across glass AND
+    // non-glass window shaders (`CarTextureNoDirt`, `Texture`, `CarPlastic`), while preserving
+    // `CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE` on opaque `CarPaint` trim FaceBlocks (`RENAULT_CLIO`,
+    // `TOYOTA_CELICA_TA64_GrpB`, `YARIS_WRC18`).
     if let Some(slot) = window_slot
+        && (is_glass || matches!(ini_shader, "CarTextureNoDirt" | "Texture" | "CarPlastic"))
         && let Some(ws) = wear.ws_broken
     {
         return (
@@ -4309,6 +4312,41 @@ mod tests {
                 CAR_WEAR_FLAG_GLASS | (3 << CAR_WEAR_WINDOW_SLOT_SHIFT)
             ),
             "A5-O3-3: non-glass CarTextureNoDirt on exact i_window_lf MUST bind WS_Broken.dds slot 3"
+        );
+        // `R1-A5-1`: opaque `CarPaint` FaceBlock on an exact-12 window mesh (`RENAULT_CLIO`
+        // `e_window_lb` `FB0=CarPaint, FB1=CarGlass`) MUST retain `MUD | SCRAPE` instead of
+        // being preempted by `WS_Broken.dds`!
+        assert_eq!(
+            classify_car_wear_binding(
+                &wear,
+                "CarPaint",
+                "e_window_lb",
+                "body",
+                false,
+                false,
+                Some(4),
+                false,
+            ),
+            (Some(1), Some(2), CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE),
+            "R1-A5-1: CarPaint FB0 on e_window_lb must retain MUD | SCRAPE (not WS_Broken.dds)"
+        );
+        assert_eq!(
+            classify_car_wear_binding(
+                &wear,
+                "CarGlass",
+                "e_window_lb",
+                "glass",
+                false,
+                true,
+                Some(4),
+                false,
+            ),
+            (
+                Some(5),
+                None,
+                CAR_WEAR_FLAG_GLASS | (4 << CAR_WEAR_WINDOW_SLOT_SHIFT)
+            ),
+            "R1-A5-1: CarGlass FB1 on e_window_lb must still bind WS_Broken.dds slot 4"
         );
     }
 

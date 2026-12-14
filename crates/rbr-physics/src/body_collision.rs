@@ -1431,7 +1431,9 @@ fn compute_resting_or_bendable_force(
         let t_hat = v_t / vt_len;
         let mu_avg = (0.5 * (coll_my_high + coll_my_low)).clamp(0.0, 5.0);
         let mut f_t = (dt * vt_len * k_n * 3.0).min(f_n * mu_avg);
-        if is_bendable && f_t < f_n {
+        // Retail `RBR!0x0052bd4f..0x0052bd5a` (`R1-A2-1`): foliage tangential drag floor
+        // `(vt_len * 0.2).clamp(0, 1)` runs ONLY when `eLow > 0.0` (`bend_stiffness_n_m > 0.0`).
+        if is_bendable && bend_stiffness_n_m > 0.0 && f_t < f_n {
             let drag_frac = (vt_len * 0.2).clamp(0.0, 1.0);
             f_t = f_t.max(f_n * drag_frac);
         }
@@ -2583,142 +2585,26 @@ fn step_chassis_collision_static_core(
         report,
     );
 
-    // Retail `CBody` caps per-step resting/bendable contact slots at `8` (`RBR!0x004fbf00`:
-    // `cmp eax, 0x8; jae 0x4fbf2b`, `A2-O3-1`) and runs `0x00525500 -> 0x0052be51 -> 0x004ec140`
-    // at `720 Hz` (`RBR!0x005274ca`, `NGP!0x1004e417` `dt = 1/720 s`; `A2-O3-3`).
-    const RETAIL_MAX_RESTING_CONTACTS: usize = 8;
-    const RETAIL_MAX_PENETRATION_PUSHES: usize = 8;
-    let resting_slice = &contacts[..contacts.len().min(RETAIL_MAX_RESTING_CONTACTS)];
-    let has_resting_contact = resting_slice.iter().any(|c| {
-        matches!(
-            c.hit.object_kind,
-            CollisionObjectKind::Terrain
-                | CollisionObjectKind::RigidProp
-                | CollisionObjectKind::BendableProp
-        )
-    });
-    let scrape_ticks: u32 = if has_resting_contact && dt.is_finite() && dt > 0.0 {
-        let total_ticks = damage.scrape_tick_accum + dt * 720.0;
-        let ticks = (total_ticks.floor() as u32).min(32);
-        damage.scrape_tick_accum = (total_ticks - ticks as f32).clamp(0.0, 1.0);
-        ticks
-    } else {
-        damage.scrape_tick_accum = 0.0;
-        0
-    };
-
-    // Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`) over up to `8` contacts,
-    // plus bendable foliage spring/drag forces (`BendableProp` or `SURFACE_FLAG_BENDABLE`),
-    // evaluated from post-impulse velocities.
-    for c in resting_slice {
-        let normal = c.normal_d.as_vec3();
-        let r = c.r_d.as_vec3();
-        let mat = &c.hit.surface.material;
-        let is_bendable = matches!(c.hit.object_kind, CollisionObjectKind::BendableProp)
-            || (mat.flags & SURFACE_FLAG_BENDABLE) != 0;
-        let f_contact = match c.hit.object_kind {
-            CollisionObjectKind::Terrain
-            | CollisionObjectKind::RigidProp
-            | CollisionObjectKind::BendableProp => {
-                if is_bendable {
-                    report.active_contacts += 1;
-                }
-                let v_c = *linear_vel + angular_vel.cross(r);
-                let (bend_k, bend_cap) = if is_bendable {
-                    (mat.restitution_low, mat.restitution_high)
-                } else {
-                    (0.0, 0.0)
-                };
-                let f_rest = compute_resting_or_bendable_force(
-                    c.pen,
-                    normal,
-                    v_c,
-                    safe_mass,
-                    dt,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    bend_k,
-                    bend_cap,
-                    is_bendable,
-                );
-                *total_force += f_rest;
-                *total_torque += r.cross(f_rest);
-                Some(f_rest)
-            }
-            _ => None,
-        };
-        // Exact `RBR!0x0052bb8a..0x0052bc45 -> 0x0052bdf5..0x0052be51 -> 0x004ec140` (`A2-O2-1`,
-        // `R1-A2-2`, `A2-O3-2`, `A2-O3-3`): both hard resting contacts AND `+BENDABLE` contacts feed
-        // `0.08 * |F_contact|` into `ApplyImpact` (`0x004f12a0`) at `720 Hz`, propagating
-        // `CSigCarDamage` impulse/deform/catastrophic flags and detached panels.
-        if let Some(f_c) = f_contact {
-            let f_mag = f_c.length();
-            if f_mag > 0.0
-                && f_mag.is_finite()
-                && scrape_ticks > 0
-                && let Some(hull) = chassis_hull
-            {
-                let (dmg_z, def_z) = if c.damage_zone_id != 0 || c.deform_zone_id != 0 {
-                    (c.damage_zone_id, c.deform_zone_id)
-                } else {
-                    hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
-                };
-                let scrape_imp = f_mag * crate::damage_graph::SCRAPE_IMPULSE_SCALE;
-                let mut contact_emitted_signal = false;
-                for _ in 0..scrape_ticks {
-                    let res = crate::damage_graph::apply_scrape_impact_64zone(
-                        damage, dmg_z, def_z, f_mag, safe_mass,
-                    );
-                    if res.did_deform {
-                        report.scrape_did_deform = true;
-                    }
-                    if res.catastrophic_kill {
-                        report.scrape_catastrophic_kill = true;
-                    }
-                    if res.emitted_signal {
-                        report.scrape_emitted_signal = true;
-                        report.peak_impulse_ns = report.peak_impulse_ns.max(scrape_imp);
-                        report.total_impulse_ns += scrape_imp;
-                        contact_emitted_signal = true;
-                    }
-                    for panel in res.newly_detached {
-                        let id = *next_dynamic_prop_id;
-                        *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
-                        push_dynamic_prop(
-                            dynamic_props,
-                            DynamicPropBody::new_detached_panel(
-                                id,
-                                panel,
-                                car_origin,
-                                cog_val,
-                                rot,
-                                *linear_vel,
-                                *angular_vel,
-                                bounds,
-                            ),
-                        );
-                    }
-                }
-                if contact_emitted_signal {
-                    let surf_id = if c.hit.surface.layer_blend < 0.5 {
-                        c.hit.surface.surface_id_0
-                    } else {
-                        c.hit.surface.surface_id_1
-                    };
-                    report.impact_events.push(ChassisImpactEvent {
-                        damage_zone_id: dmg_z,
-                        deform_zone_id: def_z,
-                        impulse_ns: scrape_imp,
-                        local_pos: c.local_pos_vf,
-                        normal: c.hit.surface.normal,
-                        world_pos: c.hit.surface.position,
-                        surface_material_id: surf_id,
-                        legacy_zone: c.zone,
-                    });
-                }
-            }
-        }
-    }
+    // Retail `CBody` resting contacts + `720 Hz` scrape cadence (`RBR!0x004fbf00`, `0x004fc730`,
+    // `0x005274ca`, `A2-O3-1..4`, `R1-A2-2`).
+    apply_resting_contacts_and_scrape_ticks(
+        chassis_hull,
+        bounds,
+        safe_mass,
+        car_origin,
+        cog_val,
+        rot,
+        dt,
+        &contacts,
+        *linear_vel,
+        *angular_vel,
+        damage,
+        dynamic_props,
+        next_dynamic_prop_id,
+        total_force,
+        total_torque,
+        report,
+    );
 
     // Phase 2c: Solid OBB/sphere damping and spectator volumes (`RBR!0x004f3950` -> `0x0052c220`).
     let car_box_center_vf = Vec3::new(
@@ -2752,23 +2638,7 @@ fn step_chassis_collision_static_core(
 
     // Pass 3: Multi-contact penetration projection (`RichardBurnsRally_SSE.exe!0x004fb890`,
     // capped at `8` pushes per `0x004fb863`: `cmp edx, 0x8; jae 0x4fb888`, `A2-O3-1`).
-    if !hard_pushes.is_empty() {
-        let pushes = &hard_pushes[..hard_pushes.len().min(RETAIL_MAX_PENETRATION_PUSHES)];
-        let mut sum = Vec3::ZERO;
-        for &p in pushes {
-            sum += p;
-        }
-        let len_sq = sum.length_squared();
-        if len_sq > 1.0e-5 {
-            let dir = sum / len_sq.sqrt();
-            let mut max_proj = 0.0f32;
-            for &p in pushes {
-                max_proj = max_proj.max(p.dot(dir));
-            }
-            let corr = max_proj.clamp(0.0, MAX_PENETRATION_CORRECTION_M);
-            *cog_pos += dir * corr;
-        }
-    }
+    apply_retail_penetration_pushes(&hard_pushes, cog_pos);
 
     // Pass 4: `.col` stage boundary brake-wall ribbon friction (`RBR!0x004e4570` / `0x004e7ad0`),
     // outward-velocity braking (`RBR!0x00529640`), and swept outer-edge crossing (`RBR!0x004e3a10`).
@@ -5099,6 +4969,183 @@ fn solve_poisson_breakable_impulses(
         .unwrap_or_else(|| run_poisson(None).unwrap_or_else(|| vec![0.0_f64; m]))
 }
 
+const RETAIL_MAX_RESTING_CONTACTS: usize = 8;
+const RETAIL_MAX_PENETRATION_PUSHES: usize = 8;
+
+/// Retail `RBR!0x004fb863` / `0x004fb890` (`A2-O3-1`): projects chassis position along the sum
+/// direction of at most `8` accumulated hard penetration pushes.
+fn apply_retail_penetration_pushes(hard_pushes: &[Vec3], cog_pos: &mut Vec3) {
+    if hard_pushes.is_empty() {
+        return;
+    }
+    let pushes = &hard_pushes[..hard_pushes.len().min(RETAIL_MAX_PENETRATION_PUSHES)];
+    let mut sum = Vec3::ZERO;
+    for &p in pushes {
+        sum += p;
+    }
+    let len_sq = sum.length_squared();
+    if len_sq > 1.0e-5 {
+        let dir = sum / len_sq.sqrt();
+        let mut max_proj = 0.0f32;
+        for &p in pushes {
+            max_proj = max_proj.max(p.dot(dir));
+        }
+        let corr = max_proj.clamp(0.0, MAX_PENETRATION_CORRECTION_M);
+        *cog_pos += dir * corr;
+    }
+}
+
+/// Retail `RBR!0x004fc730 -> 0x004fbd30` (`0x004fbf00` 8-slot resting contact cap on static-world
+/// contacts excluding dynamic `BreakableProp`s, `A2-O3-1`, `R1-A2-2`) + `0x005274ca -> 0x0052be51`
+/// `720 Hz` scrape damage cadence (`A2-O3-2`, `A2-O3-3`, `A2-O3-4`).
+#[allow(clippy::too_many_arguments)]
+fn apply_resting_contacts_and_scrape_ticks(
+    chassis_hull: Option<&ChassisHull>,
+    bounds: &ChassisBoundsConfig,
+    safe_mass: f32,
+    car_origin: Vec3,
+    cog_val: Vec3,
+    rot: Quat,
+    dt: f32,
+    contacts: &[GatheredWorldContact],
+    linear_vel: Vec3,
+    angular_vel: Vec3,
+    damage: &mut VehicleDamageState,
+    dynamic_props: &mut Vec<DynamicPropBody>,
+    next_dynamic_prop_id: &mut u32,
+    total_force: &mut Vec3,
+    total_torque: &mut Vec3,
+    report: &mut ChassisStepReport,
+) {
+    let mut resting_buf: [Option<&GatheredWorldContact>; RETAIL_MAX_RESTING_CONTACTS] =
+        [None; RETAIL_MAX_RESTING_CONTACTS];
+    let mut resting_len = 0usize;
+    for c in contacts {
+        if matches!(
+            c.hit.object_kind,
+            CollisionObjectKind::Terrain
+                | CollisionObjectKind::RigidProp
+                | CollisionObjectKind::BendableProp
+        ) {
+            resting_buf[resting_len] = Some(c);
+            resting_len += 1;
+            if resting_len == RETAIL_MAX_RESTING_CONTACTS {
+                break;
+            }
+        }
+    }
+    let scrape_ticks: u32 = if resting_len > 0 && dt.is_finite() && dt > 0.0 {
+        let total_ticks = damage.scrape_tick_accum + dt * 720.0;
+        let ticks = (total_ticks.floor() as u32).min(32);
+        damage.scrape_tick_accum = (total_ticks - ticks as f32).clamp(0.0, 1.0);
+        ticks
+    } else {
+        damage.scrape_tick_accum = 0.0;
+        0
+    };
+
+    for c in resting_buf[..resting_len].iter().flatten() {
+        let normal = c.normal_d.as_vec3();
+        let r = c.r_d.as_vec3();
+        let mat = &c.hit.surface.material;
+        let is_bendable = matches!(c.hit.object_kind, CollisionObjectKind::BendableProp)
+            || (mat.flags & SURFACE_FLAG_BENDABLE) != 0;
+        if is_bendable {
+            report.active_contacts += 1;
+        }
+        let v_c = linear_vel + angular_vel.cross(r);
+        let (bend_k, bend_cap) = if is_bendable {
+            (mat.restitution_low, mat.restitution_high)
+        } else {
+            (0.0, 0.0)
+        };
+        let f_rest = compute_resting_or_bendable_force(
+            c.pen,
+            normal,
+            v_c,
+            safe_mass,
+            dt,
+            mat.coll_my_low,
+            mat.coll_my_high,
+            bend_k,
+            bend_cap,
+            is_bendable,
+        );
+        *total_force += f_rest;
+        *total_torque += r.cross(f_rest);
+
+        // Exact `RBR!0x0052bb8a..0x0052bc45 -> 0x0052bdf5..0x0052be51 -> 0x004ec140`:
+        // both hard resting contacts AND `+BENDABLE` contacts feed `0.08 * |F_contact|`
+        // into `ApplyImpact` (`0x004f12a0`) at `720 Hz`, propagating `CSigCarDamage`
+        // impulse/deform/catastrophic flags and detached panels.
+        let f_mag = f_rest.length();
+        if f_mag > 0.0
+            && f_mag.is_finite()
+            && scrape_ticks > 0
+            && let Some(hull) = chassis_hull
+        {
+            let (dmg_z, def_z) = if c.damage_zone_id != 0 || c.deform_zone_id != 0 {
+                (c.damage_zone_id, c.deform_zone_id)
+            } else {
+                hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
+            };
+            let scrape_imp = f_mag * crate::damage_graph::SCRAPE_IMPULSE_SCALE;
+            let mut contact_emitted_signal = false;
+            for _ in 0..scrape_ticks {
+                let res = crate::damage_graph::apply_scrape_impact_64zone(
+                    damage, dmg_z, def_z, f_mag, safe_mass,
+                );
+                if res.did_deform {
+                    report.scrape_did_deform = true;
+                }
+                if res.catastrophic_kill {
+                    report.scrape_catastrophic_kill = true;
+                }
+                if res.emitted_signal {
+                    report.scrape_emitted_signal = true;
+                    report.peak_impulse_ns = report.peak_impulse_ns.max(scrape_imp);
+                    report.total_impulse_ns += scrape_imp;
+                    contact_emitted_signal = true;
+                }
+                for panel in res.newly_detached {
+                    let id = *next_dynamic_prop_id;
+                    *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
+                    push_dynamic_prop(
+                        dynamic_props,
+                        DynamicPropBody::new_detached_panel(
+                            id,
+                            panel,
+                            car_origin,
+                            cog_val,
+                            rot,
+                            linear_vel,
+                            angular_vel,
+                            bounds,
+                        ),
+                    );
+                }
+            }
+            if contact_emitted_signal {
+                let surf_id = if c.hit.surface.layer_blend < 0.5 {
+                    c.hit.surface.surface_id_0
+                } else {
+                    c.hit.surface.surface_id_1
+                };
+                report.impact_events.push(ChassisImpactEvent {
+                    damage_zone_id: dmg_z,
+                    deform_zone_id: def_z,
+                    impulse_ns: scrape_imp,
+                    local_pos: c.local_pos_vf,
+                    normal: c.hit.surface.normal,
+                    world_pos: c.hit.surface.position,
+                    surface_material_id: surf_id,
+                    legacy_zone: c.zone,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6704,15 +6751,16 @@ mod tests {
             "A2-O3-4: k=1000 * 0.05 must equal 50 N (no 5000/250 floor), got {}",
             f_small_bend.x
         );
-        // Zero-eHigh bendable (`eHigh == 0`) branches `RBR!0x0052bb88` (`jbe 0x52bbe3`) to hard resting spring.
+    // Zero-eHigh bendable (`eHigh == 0, eLow == 0`) branches `RBR!0x0052bb88` (`jbe 0x52bbe3`) to
+        // hard resting spring AND skips foliage drag floor at `RBR!0x0052bd4f` (`eLow <= 0.0`, `R1-A2-1`).
         let f_zero_ehigh = compute_resting_or_bendable_force(
             0.01,
             Vec3::X,
-            Vec3::ZERO,
+            Vec3::new(0.0, 5.0, 0.0),
             1200.0,
             1.0 / 300.0,
-            0.5,
-            0.5,
+            0.05,
+            0.05,
             0.0,
             0.0,
             true,
@@ -6722,6 +6770,198 @@ mod tests {
             (f_zero_ehigh.x - expected_hard).abs() < 1.0,
             "A2-O3-4: eHigh==0 must fall through to hard resting spring ({expected_hard} N), got {}",
             f_zero_ehigh.x
+        );
+        assert!(
+            f_zero_ehigh.y.abs() <= expected_hard * 0.05 + 1.0,
+            "R1-A2-1: eLow==0 must skip foliage drag floor (expected |fy| <= {:.1} N, got {:.1} N)",
+            expected_hard * 0.05,
+            f_zero_ehigh.y.abs()
+        );
+    }
+
+    #[test]
+    fn r1_a2_2_and_3_resting_cap_breakable_filter_720hz_scrape_and_push_cap_e2e() {
+        let mk_contact = |kind: CollisionObjectKind, pen: f32| -> GatheredWorldContact {
+            let mut mat = crate::surface::SurfaceMaterial::synthetic_tarmac();
+            mat.coll_my_low = 0.1;
+            mat.coll_my_high = 0.1;
+            GatheredWorldContact {
+                hit: crate::collision::ChassisHit {
+                    surface: crate::collision::SurfaceHit {
+                        position: Vec3::ZERO,
+                        normal: Vec3::X,
+                        t: 0.0,
+                        surface_id_0: 1,
+                        surface_id_1: 1,
+                        layer_blend: 0.0,
+                        primary_surface_id: 1,
+                        material: mat,
+                        bump_layers: [(0.0, 0.0); 2],
+                        shading_depth: 1.0,
+                        flags: (false, false),
+                    },
+                    object_kind: kind,
+                },
+                r_d: glam::DVec3::ZERO,
+                normal_d: glam::DVec3::X,
+                pen,
+                local_pos_vf: Vec3::new(0.0, -2.0, 0.5),
+                damage_zone_id: 1,
+                deform_zone_id: 1,
+                zone: DamageZone::FrontCenter,
+            }
+        };
+        let bounds = ChassisBoundsConfig::default();
+        let hull = ChassisHull {
+            vertices_vf: Vec::new(),
+            aabb_min_vf: Vec3::splat(-1.0),
+            aabb_max_vf: Vec3::splat(1.0),
+            center_vf: Vec3::ZERO,
+            half_extents_vf: Vec3::ONE,
+            faces: Vec::new(),
+            edges: Vec::new(),
+            uv_bytes: Vec::new(),
+            vertex_to_uv: Vec::new(),
+            damage_map_w: 0,
+            damage_map: Vec::new(),
+            deform_map_w: 0,
+            deform_map: Vec::new(),
+        };
+
+        // 1. `R1-A2-2`: 8 `BreakableProp` hits ahead of 2 `Terrain` contacts MUST NOT starve the
+        //    2 `Terrain` contacts out of the 8-slot resting contact array (`RBR!0x004fc730`).
+        let mut mixed = Vec::new();
+        for i in 0..8 {
+            mixed.push(mk_contact(
+                CollisionObjectKind::BreakableProp {
+                    prop_id: i,
+                    mass_kg: 10.0,
+                    very_soft: false,
+                },
+                0.02,
+            ));
+        }
+        mixed.push(mk_contact(CollisionObjectKind::Terrain, 0.02));
+        mixed.push(mk_contact(CollisionObjectKind::Terrain, 0.02));
+        let mut dmg = crate::drivetrain::VehicleDamageState::default();
+        let mut dyn_props = Vec::new();
+        let mut next_id = 1u32;
+        let mut f_mixed = Vec3::ZERO;
+        let mut t_mixed = Vec3::ZERO;
+        let mut rep_mixed = ChassisStepReport::default();
+        apply_resting_contacts_and_scrape_ticks(
+            Some(&hull),
+            &bounds,
+            1200.0,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            1.0 / 300.0,
+            &mixed,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &mut dmg,
+            &mut dyn_props,
+            &mut next_id,
+            &mut f_mixed,
+            &mut t_mixed,
+            &mut rep_mixed,
+        );
+        let one_hard = 0.02 * (1200.0 * 9.81 / 0.03);
+        assert!(
+            (f_mixed.x - 2.0 * one_hard).abs() < 2.0,
+            "R1-A2-2: 8 BreakableProp hits must not starve 2 Terrain contacts (expected {:.1}, got {:.1})",
+            2.0 * one_hard,
+            f_mixed.x
+        );
+        // `A2-O3-2` + `R1-A2-3`: high resting force (`0.08 * 7848 = 627.8 N > 500 N`) sets
+        // `scrape_emitted_signal`, `peak_impulse_ns`, `total_impulse_ns`, and `impact_events`!
+        assert!(
+            rep_mixed.scrape_emitted_signal
+                && rep_mixed.peak_impulse_ns > 500.0
+                && rep_mixed.total_impulse_ns >= rep_mixed.peak_impulse_ns
+                && !rep_mixed.impact_events.is_empty(),
+            "A2-O3-2 / R1-A2-3: scrape >500 N must populate signal, peak/total impulse, and impact_events ({rep_mixed:?})"
+        );
+
+        // 2. `A2-O3-1` + `R1-A2-3`: 10 `Terrain` contacts are capped strictly at 8 (`8 * one_hard`).
+        let ten_terrain: Vec<_> = (0..10)
+            .map(|_| mk_contact(CollisionObjectKind::Terrain, 0.02))
+            .collect();
+        let mut f_ten = Vec3::ZERO;
+        let mut t_ten = Vec3::ZERO;
+        let mut rep_ten = ChassisStepReport::default();
+        let mut dmg_ten = crate::drivetrain::VehicleDamageState::default();
+        apply_resting_contacts_and_scrape_ticks(
+            Some(&hull),
+            &bounds,
+            1200.0,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            1.0 / 300.0,
+            &ten_terrain,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &mut dmg_ten,
+            &mut dyn_props,
+            &mut next_id,
+            &mut f_ten,
+            &mut t_ten,
+            &mut rep_ten,
+        );
+        assert!(
+            (f_ten.x - 8.0 * one_hard).abs() < 4.0,
+            "A2-O3-1: 10 Terrain contacts must be capped at 8 (expected {:.1}, got {:.1})",
+            8.0 * one_hard,
+            f_ten.x
+        );
+
+        // 3. `A2-O3-3` + `R1-A2-3`: 5 `300 Hz` steps execute exactly `12` `720 Hz` scrape ticks
+        //    (`12 * scrape_imp` accumulated into `total_impulse_ns` on 1 contact!).
+        let one_terrain = [mk_contact(CollisionObjectKind::Terrain, 0.02)];
+        let mut dmg_720 = crate::drivetrain::VehicleDamageState::default();
+        let mut sum_imp = 0.0f32;
+        for _ in 0..5 {
+            let mut f = Vec3::ZERO;
+            let mut t = Vec3::ZERO;
+            let mut r = ChassisStepReport::default();
+            apply_resting_contacts_and_scrape_ticks(
+                Some(&hull),
+                &bounds,
+                1200.0,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                1.0 / 300.0,
+                &one_terrain,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                &mut dmg_720,
+                &mut dyn_props,
+                &mut next_id,
+                &mut f,
+                &mut t,
+                &mut r,
+            );
+            sum_imp += r.total_impulse_ns;
+        }
+        let expected_12 = 12.0 * (one_hard * crate::damage_graph::SCRAPE_IMPULSE_SCALE);
+        assert!(
+            (sum_imp - expected_12).abs() < 5.0,
+            "A2-O3-3: 5 steps at 300 Hz must execute exactly 12 720 Hz scrape ticks (expected {expected_12:.1}, got {sum_imp:.1})"
+        );
+
+        // 4. `A2-O3-1` + `R1-A2-3`: 10 penetration pushes (8 small + 2 large) cap strictly at 8.
+        let mut pushes = vec![Vec3::new(0.01, 0.0, 0.0); 8];
+        pushes.push(Vec3::new(0.10, 0.0, 0.0));
+        pushes.push(Vec3::new(0.10, 0.0, 0.0));
+        let mut cog = Vec3::ZERO;
+        apply_retail_penetration_pushes(&pushes, &mut cog);
+        assert!(
+            (cog.x - 0.01).abs() < 1e-5,
+            "A2-O3-1: 8-push cap must ignore pushes[8..10] (expected 0.01, got {})",
+            cog.x
         );
     }
 }

@@ -142,6 +142,68 @@ impl Biquad {
         )
     }
 
+    /// Exact `fmod.dll!0x1800f24f0` `ThreeEQ` lowpass (`R1-A3b-1`): clamps `f0` strictly to
+    /// `[10.0, min(0.49 * sr, 22_000.0)]` with zero identity bypasses.
+    #[must_use]
+    fn lowpass_three_eq(sample_rate: f32, cutoff_hz: f32, q: f32) -> Self {
+        let mut bq = Self::identity();
+        bq.set_lowpass_three_eq(sample_rate, cutoff_hz, q);
+        bq
+    }
+
+    fn set_lowpass_three_eq(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let max_fc = (sr * 0.49).clamp(10.0, 22_000.0);
+        let f0 = f64::from(sanitize_f32(cutoff_hz, 400.0)).clamp(10.0, max_fc);
+        let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 10.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        let sin_half = (0.5 * w0).sin();
+        let one_minus_cos = 2.0 * sin_half * sin_half;
+        let alpha = sin_w / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        self.set_coeffs_from_norm(
+            0.5 * one_minus_cos,
+            one_minus_cos,
+            0.5 * one_minus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        );
+    }
+
+    /// Exact `fmod.dll!0x1800f2400` `ThreeEQ` highpass (`R1-A3b-1`): clamps `f0` strictly to
+    /// `[10.0, min(0.49 * sr, 22_000.0)]` with zero identity bypasses.
+    #[must_use]
+    fn highpass_three_eq(sample_rate: f32, cutoff_hz: f32, q: f32) -> Self {
+        let mut bq = Self::identity();
+        bq.set_highpass_three_eq(sample_rate, cutoff_hz, q);
+        bq
+    }
+
+    fn set_highpass_three_eq(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let max_fc = (sr * 0.49).clamp(10.0, 22_000.0);
+        let f0 = f64::from(sanitize_f32(cutoff_hz, 4000.0)).clamp(10.0, max_fc);
+        let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 10.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        let cos_half = (0.5 * w0).cos();
+        let one_plus_cos = 2.0 * cos_half * cos_half;
+        let alpha = sin_w / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        self.set_coeffs_from_norm(
+            0.5 * one_plus_cos,
+            -one_plus_cos,
+            0.5 * one_plus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        );
+    }
+
     #[must_use]
     pub fn low_shelf(sample_rate: f32, freq_hz: f32, gain_db: f32) -> Self {
         let sr = f64::from(normalize_sample_rate(sample_rate));
@@ -527,10 +589,10 @@ impl ThreeEqCrossover {
             ThreeEqSlope::Slope48Db => 4,
         };
         for i in 0..stages {
-            low_lp[i] = Biquad::lowpass(sr, lo_hz, qs[i]);
-            low_hp[i] = Biquad::highpass(sr, lo_hz, qs[i]);
-            high_lp[i] = Biquad::lowpass(sr, hi_hz, qs[i]);
-            high_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
+            low_lp[i] = Biquad::lowpass_three_eq(sr, lo_hz, qs[i]);
+            low_hp[i] = Biquad::highpass_three_eq(sr, lo_hz, qs[i]);
+            high_lp[i] = Biquad::lowpass_three_eq(sr, hi_hz, qs[i]);
+            high_hp[i] = Biquad::highpass_three_eq(sr, hi_hz, qs[i]);
         }
         Self {
             sr,
@@ -580,15 +642,15 @@ impl ThreeEqCrossover {
         if lo_changed {
             self.lo_hz = lo_hz;
             for (i, &q) in qs.iter().enumerate().take(stages) {
-                self.low_lp[i].set_lowpass(self.sr, lo_hz, q);
-                self.low_hp[i].set_highpass(self.sr, lo_hz, q);
+                self.low_lp[i].set_lowpass_three_eq(self.sr, lo_hz, q);
+                self.low_hp[i].set_highpass_three_eq(self.sr, lo_hz, q);
             }
         }
         if hi_changed {
             self.hi_hz = hi_hz;
             for (i, &q) in qs.iter().enumerate().take(stages) {
-                self.high_lp[i].set_lowpass(self.sr, hi_hz, q);
-                self.high_hp[i].set_highpass(self.sr, hi_hz, q);
+                self.high_lp[i].set_lowpass_three_eq(self.sr, hi_hz, q);
+                self.high_hp[i].set_highpass_three_eq(self.sr, hi_hz, q);
             }
         }
     }
@@ -3299,23 +3361,42 @@ impl StereoBusDspChain {
                     xr *= total;
                 }
                 StereoDspSegment::Limiter(lim) => {
-                    // Exact `fmod.dll!0x180072050..0x180072107` (`A3b-O3-2`): linked stereo
-                    // envelope decays once per sample, tracks `max(|L|, |R|)`, and applies
-                    // identical `min(ceiling / env, max_gain)` to both channels.
-                    let mag = f64::from(xl.abs().max(xr.abs()));
+                    // Exact `fmod.dll!0x180072050..0x18007206b` + `0x180072287..0x1800722f8`
+                    // (`A3b-O3-2`, `R1-A3b-2`): when `linked == true`, FMOD decays `env[0]` once
+                    // per sample, then updates `env[0] = max(env[0], |in[ch]|)` and limits `ch`
+                    // sequentially (`L` then `R`) without lookahead from `R` onto `L`.
                     let dec = lim.env * lim.decay;
-                    let next_env = if dec.is_finite() { dec.max(mag) } else { mag };
-                    lim.env = if next_env >= 1e-25 { next_env } else { 0.0 };
-                    let gain = if lim.env > 1e-12 {
-                        (lim.ceiling / lim.env).min(lim.max_gain)
+                    let mut env = if dec.is_finite() && dec >= 1e-25 {
+                        dec
+                    } else {
+                        0.0
+                    };
+                    let mag_l = f64::from(xl.abs());
+                    if mag_l > env {
+                        env = mag_l;
+                    }
+                    let gain_l = if env > 1e-12 {
+                        (lim.ceiling / env).min(lim.max_gain)
                     } else {
                         lim.max_gain
                     };
-                    let red = ((1.0 - gain / lim.max_gain.max(1e-6)).abs() as f32) * 1e-2;
+                    xl *= gain_l as f32;
+
+                    let mag_r = f64::from(xr.abs());
+                    if mag_r > env {
+                        env = mag_r;
+                    }
+                    let gain_r = if env > 1e-12 {
+                        (lim.ceiling / env).min(lim.max_gain)
+                    } else {
+                        lim.max_gain
+                    };
+                    xr *= gain_r as f32;
+
+                    lim.env = if env >= 1e-25 { env } else { 0.0 };
+                    let min_g = gain_l.min(gain_r);
+                    let red = ((1.0 - min_g / lim.max_gain.max(1e-6)).abs() as f32) * 1e-2;
                     peak = peak.max(red);
-                    let gf = gain as f32;
-                    xl *= gf;
-                    xr *= gf;
                 }
                 StereoDspSegment::Convolution(conv) => {
                     let ((ol, or), wet_act) = conv.process_stereo_with_activity(xl, xr);
@@ -4670,9 +4751,43 @@ mod tests {
             db_100 > 3.5 && db_100 < 6.5,
             "A3b-O3-1: 306_maxi_B 0/0/0 dB @ 400/10 Hz at 100 Hz must boost ~+4.86 dB, got {db_100:.2} dB"
         );
+        // `R1-A3b-1`: `ThreeEqCrossover::update_params` at `<= 15 Hz` (no HP identity bypass -> DC
+        // rejected!) and `21 kHz` @ `48 kHz` (no LP identity bypass -> Nyquist does not double +6 dB!),
+        // and static construction at `44.1 kHz, 21.5 kHz` honors `0.49*sr` (not `0.45*sr`).
+        let mut teq_hi_upd = ThreeEqCrossover::new(48_000.0, 0.0, 0.0, 0.0, 400.0, 4000.0, ThreeEqSlope::Slope24Db);
+        teq_hi_upd.update_params(0.0, 0.0, 0.0, 400.0, 21_000.0);
+        let mut pk_nyq = 0.0f32;
+        for i in 0..2048 {
+            let x = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let y = teq_hi_upd.process(x);
+            if i >= 1024 {
+                pk_nyq = pk_nyq.max(y.abs());
+            }
+        }
+        assert!(
+            (pk_nyq - 1.0).abs() < 0.05,
+            "R1-A3b-1: ThreeEq update_params hi_hz=21000 @ 48 kHz must stay unity at Nyquist (not +6 dB 2.0), got {pk_nyq:.4}"
+        );
+        let mut teq_lo_upd = ThreeEqCrossover::new(48_000.0, -80.0, 0.0, 0.0, 400.0, 4000.0, ThreeEqSlope::Slope24Db);
+        teq_lo_upd.update_params(-80.0, 0.0, 0.0, 12.0, 4000.0);
+        let mut dc_out = 0.0f32;
+        for _ in 0..48_000 {
+            dc_out = teq_lo_upd.process(1.0);
+        }
+        assert!(
+            dc_out.abs() < 0.02,
+            "R1-A3b-1: ThreeEq update_params lo_hz=12 with low=-80 dB must block DC (no HP identity bypass), got {dc_out:.4}"
+        );
+        let teq_44k = ThreeEqCrossover::new(44_100.0, 0.0, 0.0, 0.0, 400.0, 21_500.0, ThreeEqSlope::Slope24Db);
+        let teq_44k_clamped = ThreeEqCrossover::new(44_100.0, 0.0, 0.0, 0.0, 400.0, 19_845.0, ThreeEqSlope::Slope24Db);
+        assert!(
+            (teq_44k.high_lp[0].b0 - teq_44k_clamped.high_lp[0].b0).abs() > 1e-4,
+            "R1-A3b-1: ThreeEq @ 44.1 kHz, 21.5 kHz must not clamp cutoff down to 0.45*sr (19845 Hz)"
+        );
 
-        // A3b-O3-2: Linked stereo Limiter (`linked = true`, 2/2 shipped Limiters in `306_maxi_B.bank`)
-        // attenuates both channels identically by `ceiling / max(|L|, |R|)`.
+        // A3b-O3-2 + R1-A3b-2: Linked stereo Limiter (`linked = true`, `fmod.dll!0x180072287..0x1800722f8`)
+        // updates shared `env[0]` sequentially `L -> R` (no lookahead from `R` onto `L`):
+        // `(2.0, 0.25) -> (1.0, 0.125)`, while `(0.25, 2.0) -> (0.25, 1.0)`!
         let lim_linked = mk_fx(
             11,
             FmodDspEffectKind::Limiter {
@@ -4683,11 +4798,17 @@ mod tests {
             },
             Vec::new(),
         );
-        let mut stereo_lim = StereoBusDspChain::from_effects_for_sr(&[lim_linked], sr);
-        let (ol, or) = stereo_lim.process_stereo(2.0, 0.25, sr);
+        let mut stereo_lim_a = StereoBusDspChain::from_effects_for_sr(std::slice::from_ref(&lim_linked), sr);
+        let (ol, or) = stereo_lim_a.process_stereo(2.0, 0.25, sr);
         assert!(
             (ol - 1.0).abs() < 1e-3 && (or - 0.125).abs() < 1e-3,
             "A3b-O3-2: linked Limiter must scale (2.0, 0.25) -> (1.0, 0.125), got ({ol:.4}, {or:.4})"
+        );
+        let mut stereo_lim_b = StereoBusDspChain::from_effects_for_sr(&[lim_linked], sr);
+        let (ol2, or2) = stereo_lim_b.process_stereo(0.25, 2.0, sr);
+        assert!(
+            (ol2 - 0.25).abs() < 1e-3 && (or2 - 1.0).abs() < 1e-3,
+            "R1-A3b-2: sequential L->R linked Limiter must scale (0.25, 2.0) -> (0.25, 1.0), got ({ol2:.4}, {or2:.4})"
         );
 
         // A3b-O3-3: HighpassSimple exact alpha at 10 Hz, linear taper in (sr/pi..22000), mute at 22000 Hz.

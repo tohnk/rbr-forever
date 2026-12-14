@@ -891,11 +891,15 @@ impl FmodVoiceLayer {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn next_stereo_sample_with_mods(
         &mut self,
         out_sample_rate: f32,
         alpha: f32,
         doppler_pitch: f32,
+        l_mod_gain: f32,
+        l_mod_pitch: f32,
+        gate_active: bool,
         mut modulators: Option<&mut EventModulatorRuntime>,
     ) -> (f32, f32) {
         self.smooth_gain += (self.target_gain - self.smooth_gain) * alpha;
@@ -906,6 +910,8 @@ impl FmodVoiceLayer {
         if !self.smooth_pitch.is_finite() {
             self.smooth_pitch = 1.0;
         }
+        let mut cur_mod_gain = l_mod_gain;
+        let mut cur_mod_pitch = l_mod_pitch;
 
         if self.loop_count >= 0 {
             let FinitePlaybackState::Playing { mut remaining_plays } = self.finite_state else {
@@ -927,6 +933,15 @@ impl FmodVoiceLayer {
                     };
                     let eval_p = self.last_eval_params;
                     self.recompute_variant_targets(&eval_p, true);
+                    if let Some(mods) = modulators.as_deref_mut() {
+                        let next_si = self.active_sample_idx();
+                        (cur_mod_gain, cur_mod_pitch) = mods.step_post_wrap_child_mod(
+                            self.instrument_index,
+                            next_si,
+                            gate_active,
+                            out_sample_rate,
+                        );
+                    }
                 } else {
                     self.finite_state = FinitePlaybackState::Exhausted;
                     self.target_gain = 0.0;
@@ -936,14 +951,20 @@ impl FmodVoiceLayer {
             }
             let pcm = &self.variants[self.active_variant].pcm;
             let inc = f64::from(
-                self.smooth_pitch * doppler_pitch * (pcm.sample_rate / out_sample_rate),
+                self.smooth_pitch
+                    * doppler_pitch
+                    * cur_mod_pitch
+                    * (pcm.sample_rate / out_sample_rate),
             );
             if !inc.is_finite() || inc <= 0.0 {
                 self.finite_state = FinitePlaybackState::Exhausted;
                 return (0.0, 0.0);
             }
             let (l, r) = pcm.sample_stereo(self.phase, inc);
-            let out = (l * self.smooth_gain, r * self.smooth_gain);
+            let out = (
+                l * self.smooth_gain * cur_mod_gain,
+                r * self.smooth_gain * cur_mod_gain,
+            );
             self.phase += inc;
             if self.phase >= pcm.samples.len() as f64 {
                 if remaining_plays > 1 {
@@ -980,7 +1001,12 @@ impl FmodVoiceLayer {
             let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
             (pcm.sample_rate, l0, l1)
         };
-        let inc = f64::from(self.smooth_pitch * doppler_pitch * (pcm_sr / out_sample_rate));
+        let inc = f64::from(
+            self.smooth_pitch
+                * doppler_pitch
+                * cur_mod_pitch
+                * (pcm_sr / out_sample_rate),
+        );
         if !inc.is_finite() || inc <= 0.0 {
             return (0.0, 0.0);
         }
@@ -993,13 +1019,15 @@ impl FmodVoiceLayer {
             if is_multi_variant {
                 // Looping `MUIT` playlist (`loop_count < 0`, `PLST` len >= 2): cycle weighted
                 // variant on loop wrap, re-instantiate child modulators (`A3b-O3-4` & `A3b-O3-5`),
-                // and update variant volume/pitch targets (zero RT allocs).
+                // snap newly rolled child gain/pitch immediately (`R1-A3b-4`, matching
+                // `fmodstudio.dll!0x18006e970`), and step sample 0 of the newly reset child AHDSR
+                // before rendering (`R1-A3b-3`).
                 let overflow = (self.phase - loop_end).max(0.0);
                 let prev_variant = self.active_variant;
                 let prev_rand_vol = self.mod_rand_vol_db;
                 let prev_rand_pitch = self.mod_rand_pitch_st;
                 self.active_variant = self.pick_weighted_variant();
-                let child_so_pct = self.retrigger_child_variant_mods(modulators);
+                let child_so_pct = self.retrigger_child_variant_mods(modulators.as_deref_mut());
                 let next_pcm = &self.variants[self.active_variant].pcm;
                 let (next_l0, next_l1) = next_pcm.effective_loop_bounds(true);
                 let next_span = (next_l1 - next_l0).max(1.0);
@@ -1014,8 +1042,16 @@ impl FmodVoiceLayer {
                     || (self.mod_rand_pitch_st - prev_rand_pitch).abs() > 1e-5
                 {
                     let eval_p = self.last_eval_params;
-                    self.recompute_variant_targets(&eval_p, false);
-                    self.smooth_pitch = self.target_pitch;
+                    self.recompute_variant_targets(&eval_p, true);
+                }
+                if let Some(mods) = modulators {
+                    let next_si = self.active_sample_idx();
+                    (cur_mod_gain, cur_mod_pitch) = mods.step_post_wrap_child_mod(
+                        self.instrument_index,
+                        next_si,
+                        gate_active,
+                        out_sample_rate,
+                    );
                 }
             } else {
                 self.phase = loop_start + (self.phase - loop_start).rem_euclid(span);
@@ -1025,7 +1061,10 @@ impl FmodVoiceLayer {
         let pcm = &self.variants[self.active_variant].pcm;
         let (cur_l0, cur_l1) = pcm.effective_loop_bounds(is_multi_variant);
         let eff_inc = f64::from(
-            self.smooth_pitch * doppler_pitch * (pcm.sample_rate / out_sample_rate),
+            self.smooth_pitch
+                * doppler_pitch
+                * cur_mod_pitch
+                * (pcm.sample_rate / out_sample_rate),
         );
         let (mut l, mut r) = pcm.sample_stereo(self.phase, eff_inc);
         let dist_to_end = (cur_l1 - self.phase).max(0.0);
@@ -1058,7 +1097,10 @@ impl FmodVoiceLayer {
             }
         }
 
-        (l * self.smooth_gain, r * self.smooth_gain)
+        (
+            l * self.smooth_gain * cur_mod_gain,
+            r * self.smooth_gain * cur_mod_gain,
+        )
     }
 }
 
@@ -2509,6 +2551,93 @@ impl EventModulatorRuntime {
         (gain, pitch)
     }
 
+    /// Evaluates sample 0 of newly re-instantiated child `WAIT` modulators (`sample_index == Some(sample_idx)`)
+    /// immediately after a `MUIT` playlist variant wrap (`R1-A3b-3`), reading parent (`sample_index == None`)
+    /// modulators' already-stepped values without double-advancing parent timers.
+    #[inline]
+    fn step_post_wrap_child_mod(
+        &mut self,
+        inst_idx: usize,
+        sample_idx: usize,
+        gate_open: bool,
+        sr: f32,
+    ) -> (f32, f32) {
+        if self.ahdsrs.is_empty() && self.lfos.is_empty() {
+            return (1.0, 1.0);
+        }
+        let dt = 1.0 / sr.max(1.0);
+        let mut vol_db = 0.0f32;
+        let mut pitch_st = 0.0f32;
+        let mut touched = false;
+        for a in &mut self.ahdsrs {
+            if a.instrument_index != Some(inst_idx) {
+                continue;
+            }
+            match a.sample_index {
+                None => {
+                    // Parent AHDSR already stepped for this output sample in `step_layer_mod`.
+                    touched = true;
+                    let v = a.last_db;
+                    match a.property_id {
+                        0 => vol_db += v,
+                        1 => pitch_st += v,
+                        _ => {}
+                    }
+                }
+                Some(si) if si == sample_idx => {
+                    touched = true;
+                    if gate_open {
+                        let v = a.eval_db(a.elapsed_s);
+                        a.last_db = v;
+                        a.was_active = true;
+                        a.releasing = false;
+                        a.finished_release = false;
+                        match a.property_id {
+                            0 => vol_db += v,
+                            1 => pitch_st += v,
+                            _ => {}
+                        }
+                        a.elapsed_s = (a.elapsed_s + dt).min(3600.0);
+                    } else if a.release_s > 1e-5 && (a.property_id == 0 || a.finished_release) {
+                        match a.property_id {
+                            0 => vol_db += a.final_db,
+                            1 => pitch_st += a.final_db,
+                            _ => {}
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for l in &self.lfos {
+            if l.instrument_index == Some(inst_idx)
+                && l.sample_index.is_none_or(|si| si == sample_idx)
+            {
+                touched = true;
+                let v = l.sample_value();
+                match l.property_id {
+                    0 => vol_db += v,
+                    1 => pitch_st += v,
+                    _ => {}
+                }
+            }
+        }
+        if !touched {
+            return (1.0, 1.0);
+        }
+        let gain = if vol_db <= -79.5 {
+            0.0
+        } else {
+            db_to_linear(vol_db.clamp(-80.0, 12.0))
+        };
+        let pitch = if pitch_st.abs() > 1e-4 {
+            2.0f32.powf(pitch_st.clamp(-24.0, 24.0) / 12.0)
+        } else {
+            1.0
+        };
+        (gain, pitch)
+    }
+
     /// Advances all discrete-event LFO phases by one output sample (`A3b-O1-2`).
     #[inline]
     fn step_discrete_lfos(&mut self, sr: f32) {
@@ -3019,11 +3148,12 @@ impl FmodContinuousEvent {
             let (l, r) = layer.next_stereo_sample_with_mods(
                 sr,
                 alpha,
-                eff_pitch * l_mod_pitch,
+                eff_pitch,
+                l_mod_gain,
+                l_mod_pitch,
+                gate_active,
                 Some(&mut self.modulators),
             );
-            let l = l * l_mod_gain;
-            let r = r * l_mod_gain;
             if let Some(ti) = layer.output_track {
                 self.track_acc[ti][0] += l;
                 self.track_acc[ti][1] += r;
@@ -9743,7 +9873,15 @@ mod unsorted_lookup_tests {
         let mut v1_pitch = 0.0f32;
         let mut v1_phase = 0.0f64;
         for _ in 0..80 {
-            let _ = layer.next_stereo_sample_with_mods(48_000.0, 1.0, 1.0, Some(&mut mods));
+            let _ = layer.next_stereo_sample_with_mods(
+                48_000.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                true,
+                Some(&mut mods),
+            );
             if layer.active_variant == 1 {
                 saw_v1 = true;
                 v1_pitch = layer.mod_rand_pitch_st;
@@ -9755,20 +9893,100 @@ mod unsorted_lookup_tests {
             saw_v1 && v1_pitch.abs() > 1e-4 && v1_phase > 0.0,
             "A3b-O3-4: variant wrap 0->1 under held gate must roll child pitch ({v1_pitch}) and StartOffset phase ({v1_phase})"
         );
-        // Continue stepping until variant 1 finishes -> wraps back to variant 0 (`A3b-O3-5`)!
+        // Continue stepping until variant 1 finishes -> wraps back to variant 0 (`A3b-O3-5` & `R1-A3b-3`)!
+        // Sample 0 of the wrapped variant 0 MUST apply `step_post_wrap_child_mod` immediately (`-80 dB`
+        // -> output `0.0`, NO 1-sample `0.5` spike from stale variant 1 gain!).
         let mut saw_v0_again = false;
+        let mut wrap_out_l = 1.0f32;
         for _ in 0..200 {
-            let _ = layer.next_stereo_sample_with_mods(48_000.0, 1.0, 1.0, Some(&mut mods));
+            let (ol, _) = layer.next_stereo_sample_with_mods(
+                48_000.0,
+                0.0052, // realistic 48 kHz 4 ms alpha (`R1-A3b-4`)
+                1.0,
+                1.0,
+                1.0,
+                true,
+                Some(&mut mods),
+            );
             if layer.active_variant == 0 {
                 saw_v0_again = true;
+                wrap_out_l = ol;
                 break;
             }
         }
         assert!(
-            saw_v0_again && mods.ahdsrs[0].last_db < -60.0 && mods.ahdsrs[0].elapsed_s == 0.0,
-            "A3b-O3-5: wrapping 1->0 under held gate must reset child AHDSR on sample 0 back to Attack (db={}, elapsed={})",
-            mods.ahdsrs[0].last_db,
-            mods.ahdsrs[0].elapsed_s
+            saw_v0_again && wrap_out_l.abs() < 1e-4 && mods.ahdsrs[0].last_db < -60.0,
+            "A3b-O3-5 / R1-A3b-3: wrapping 1->0 under held gate must reset child AHDSR AND emit 0.0 on sample 0 (out={wrap_out_l}, db={})",
+            mods.ahdsrs[0].last_db
+        );
+
+        // `R1-A3b-4`: Looping `MUIT` wrap with distinct per-variant `volume_db` (`-12 dB` -> `+6 dB`)
+        // at realistic `alpha = 0.0052` (48 kHz `tau = 4 ms`) MUST snap `smooth_gain` immediately
+        // to `target_gain` on wrap rather than slewing slowly from `-12 dB`!
+        let pcm_exp = Arc::new(FmodPcmLoop {
+            sample_rate: 48_000.0,
+            samples: vec![0.5; 64],
+            stereo: None,
+            loop_start: 0.0,
+            loop_end: 64.0,
+            fade_len: 0.0,
+            has_explicit_loop_points: true,
+        });
+        let mut pool_snap = HashMap::new();
+        pool_snap.insert((0, 0), Arc::clone(&pcm_exp));
+        pool_snap.insert((0, 1), pcm_exp);
+        let inst_snap = FmodLayerInstrument {
+            samples: vec![
+                FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "s0".to_string(),
+                    weight: 1.0,
+                    volume_db: -12.0,
+                    pitch_semitones: 0.0,
+                },
+                FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 1,
+                    sample_name: "s1".to_string(),
+                    weight: 1.0,
+                    volume_db: 6.0,
+                    pitch_semitones: 0.0,
+                },
+            ],
+            ..inst
+        };
+        let mut layer_snap = FmodVoiceLayer::from_instrument(
+            &inst_snap,
+            FmodPlaylistPlayMode::Sequential,
+            &[],
+            &pool_snap,
+            &HashMap::new(),
+            0,
+        )
+        .expect("snap layer");
+        let mut mods_empty = EventModulatorRuntime::default();
+        layer_snap.update_targets(&p, &mut mods_empty);
+        let mut snapped_out = 0.0f32;
+        for _ in 0..80 {
+            let (ol, _) = layer_snap.next_stereo_sample_with_mods(
+                48_000.0,
+                0.0052,
+                1.0,
+                1.0,
+                1.0,
+                true,
+                Some(&mut mods_empty),
+            );
+            if layer_snap.active_variant == 1 {
+                snapped_out = ol;
+                break;
+            }
+        }
+        let exp_s1 = 0.5 * db_to_linear(6.0);
+        assert!(
+            (snapped_out - exp_s1).abs() < 0.05,
+            "R1-A3b-4: looping MUIT wrap must snap smooth_gain immediately to +6 dB ({exp_s1:.4}), got {snapped_out:.4}"
         );
     }
 }

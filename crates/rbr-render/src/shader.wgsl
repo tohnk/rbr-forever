@@ -1503,7 +1503,13 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         s3 = textureSample(tex3, tex_sampler, in.uv0);
     }
 
-    if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
+    // `R1-A5-2`: preserve `WS_Broken.dds` crack pixels on transparent `CarPlastic` `[e,i]_window_*`
+    // meshes even where base diffuse texel `s0.a < 0.004`.
+    var cutout_alpha = alpha;
+    if ((wear_flags & 4u) != 0u && wear_glass.a > 0.001) {
+        cutout_alpha = max(cutout_alpha, wear_glass.a);
+    }
+    if (draw.flags.y > 0.5 && cutout_alpha < draw.flags.z) {
         discard;
     }
 

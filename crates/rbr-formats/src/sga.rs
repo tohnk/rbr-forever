@@ -202,13 +202,14 @@ pub fn eval_bezier_float_2d(
 ) -> f32 {
     let y0 = if y0.is_finite() { y0 } else { 0.0 };
     let y1 = if y1.is_finite() { y1 } else { 0.0 };
-    // Retail `LocoMotion.dll!0x1003a939`: `comiss 0.0, u; jb` enters the LUT scan for `u > 0.0`
-    // (including `+Inf`), exhausts `1..n-1`, and returns `y1` at `0x1003a982`. Only `NaN` or
-    // `u <= 0.0` (including `-Inf`) returns `y0`.
-    if u.is_nan() || u <= 0.0 {
+    // Retail `LocoMotion.dll!0x1003a939..0x1003a982` (`A1-O3-3`, `R1-A1-1`): `comiss 0.0, u; jb`
+    // takes `jb` (`CF=1`) on both `u > 0.0` (including `+Inf`) AND `u == NaN` (x86 unordered sets
+    // `CF=1, PF=1, ZF=1`), exhausting `1..31` and returning `LUT[31].y == y1`. Only `u <= 0.0`
+    // (including `-Inf`, `CF=0`) returns `y0`.
+    if u <= 0.0 {
         return y0;
     }
-    if u >= 1.0 {
+    if u.is_nan() || u >= 1.0 {
         return y1;
     }
     let u = u.clamp(0.0, 1.0);
@@ -1206,7 +1207,8 @@ mod tests {
 
     #[test]
     fn a1_o3_3_bezier_pos_inf_and_non_finite_key_sanitization() {
-        // LocoMotion.dll!0x1003a939..0x1003a982: +Inf -> y1, -Inf/NaN -> y0.
+        // LocoMotion.dll!0x1003a939..0x1003a982 (`R1-A1-1`): +Inf and NaN (`CF=1` unordered) -> y1,
+        // -Inf and u <= 0.0 -> y0.
         assert_eq!(
             eval_bezier_float_2d(1.0, 0.2, 0.0, -0.2, 0.0, 2.0, f32::INFINITY),
             2.0
@@ -1217,7 +1219,7 @@ mod tests {
         );
         assert_eq!(
             eval_bezier_float_2d(1.0, 0.2, 0.0, -0.2, 0.0, 2.0, f32::NAN),
-            1.0
+            2.0
         );
         // Non-finite key values / out_y / in_y must sanitize to finite floats across all paths.
         let tr = SgaFloatTrack {
