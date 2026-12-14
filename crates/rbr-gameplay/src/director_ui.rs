@@ -37,7 +37,10 @@ pub mod dc_vk {
     pub const UP: u32 = 0x26;
     pub const RIGHT: u32 = 0x27;
     pub const DOWN: u32 = 0x28;
+    pub const F1: u32 = 0x70;
+    pub const F2: u32 = 0x71;
     pub const F7: u32 = 0x76;
+    pub const F8: u32 = 0x77;
     pub const F9: u32 = 0x78;
 }
 
@@ -132,7 +135,6 @@ pub enum DcMenuItemKind {
     FreecamType,
     FreecamMode,
     FreecamRememberLastPos,
-    EsdfMoveSpeed,
     MouseSens,
     MouseRotSpeedSens,
     MouseRotPrec,
@@ -569,44 +571,48 @@ impl DcController {
         let group = self.current_input_group(in_frontend_dc_page);
         match group {
             DcInputGroup::Tutorial => {
-                let consumed = match vk {
-                    dc_vk::SPACE if !ctrl && !shift && !alt => {
-                        if self.tutorial.advance() {
-                            self.core.config.skip_tutorial = true;
-                            self.core.save_config();
-                            // Exact `0x1008e045`: completing page 10 activates DC camera (`delta = 0`).
-                            if is_replay && !self.core.active {
-                                self.core.change_camera_delta(0, car, driveline, is_replay);
-                                self.sync_root_menu();
+                let consumed = if !ctrl && !shift && !alt {
+                    match vk {
+                        dc_vk::SPACE => {
+                            if self.tutorial.advance() {
+                                self.core.config.skip_tutorial = true;
+                                self.core.save_config();
+                                // Exact `0x1008e045`: completing page 10 activates DC camera (`delta = 0`).
+                                if is_replay && !self.core.active {
+                                    self.core.change_camera_delta(0, car, driveline, is_replay);
+                                    self.sync_root_menu();
+                                }
                             }
+                            true
                         }
-                        true
+                        dc_vk::UP => {
+                            self.tutorial.nav_up();
+                            true
+                        }
+                        dc_vk::DOWN => {
+                            self.tutorial.nav_down();
+                            true
+                        }
+                        dc_vk::LEFT => {
+                            self.tutorial.adjust_example(-1);
+                            true
+                        }
+                        dc_vk::RIGHT => {
+                            self.tutorial.adjust_example(1);
+                            true
+                        }
+                        dc_vk::RETURN => {
+                            self.tutorial.activate_example();
+                            true
+                        }
+                        dc_vk::BACK => {
+                            self.tutorial.active = false;
+                            true
+                        }
+                        _ => false,
                     }
-                    dc_vk::UP => {
-                        self.tutorial.nav_up();
-                        true
-                    }
-                    dc_vk::DOWN => {
-                        self.tutorial.nav_down();
-                        true
-                    }
-                    dc_vk::LEFT => {
-                        self.tutorial.adjust_example(-1);
-                        true
-                    }
-                    dc_vk::RIGHT => {
-                        self.tutorial.adjust_example(1);
-                        true
-                    }
-                    dc_vk::RETURN => {
-                        self.tutorial.activate_example();
-                        true
-                    }
-                    dc_vk::BACK => {
-                        self.tutorial.active = false;
-                        true
-                    }
-                    _ => false,
+                } else {
+                    false
                 };
                 if consumed {
                     self.hotkeys_mgr
@@ -615,17 +621,21 @@ impl DcController {
                 return consumed;
             }
             DcInputGroup::FrontEndMemorial => {
-                let consumed = match vk {
-                    dc_vk::F9 if !ctrl && !shift && !alt => {
-                        self.core.toggle_memorial();
-                        true
+                let consumed = if !ctrl && !shift && !alt {
+                    match vk {
+                        dc_vk::F9 => {
+                            self.core.toggle_memorial();
+                            true
+                        }
+                        dc_vk::TAB if self.core.memorial_active => {
+                            self.core.cycle_memorial_scene();
+                            true
+                        }
+                        dc_vk::F7 => true,
+                        _ => false,
                     }
-                    dc_vk::TAB if !ctrl && !shift && !alt && self.core.memorial_active => {
-                        self.core.cycle_memorial_scene();
-                        true
-                    }
-                    dc_vk::F7 => true,
-                    _ => false,
+                } else {
+                    false
                 };
                 if consumed {
                     self.hotkeys_mgr
@@ -636,48 +646,50 @@ impl DcController {
             DcInputGroup::Normal => {}
         }
 
-        // 1. Check Group 0 fixed menu navigation keys when DC Menu is open
+        // 1. Check Group 0 fixed menu navigation keys when DC Menu is open (`0x1004f267` logs all triggers)
         if self.core.active && self.core.show_main_menu && !ctrl && !shift && !alt {
-            match vk {
+            let nav_handled = match vk {
                 dc_vk::UP => {
                     self.menu_move_selection(-1);
-                    return true;
+                    true
                 }
                 dc_vk::DOWN => {
                     self.menu_move_selection(1);
-                    return true;
+                    true
                 }
                 dc_vk::LEFT => {
-                    self.menu_adjust_selected(-1, car, driveline);
-                    return true;
+                    self.menu_adjust_selected(-1, car, driveline, is_replay);
+                    true
                 }
                 dc_vk::RIGHT => {
-                    self.menu_adjust_selected(1, car, driveline);
-                    return true;
+                    self.menu_adjust_selected(1, car, driveline, is_replay);
+                    true
                 }
                 dc_vk::RETURN => {
-                    self.menu_activate_selected(car, driveline);
-                    return true;
+                    self.menu_activate_selected(car, driveline, is_replay);
+                    true
                 }
                 dc_vk::BACK => {
                     self.menu_go_back();
-                    return true;
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if nav_handled {
+                self.hotkeys_mgr
+                    .record_log_if_enabled(self.core.config.log_key_press_action, vk);
+                return true;
             }
         }
 
-        // 2. Check all 19 triggered actions in `hotkeys.dc.toml` (`0x10035a60`)
-        if alt {
-            return false;
-        }
+        // 2. Check all 19 triggered actions in `hotkeys.dc.toml` (`0x10035a60`, exact shift/ctrl/alt match `0x1004f140`)
         let mut matched = None;
         for action in DcHotkeyAction::ALL {
             if action.is_continuous_key() {
                 continue;
             }
             let b = self.core.hotkeys.get(action);
-            if b.vk_code == vk && b.ctrl == ctrl && b.shift == shift {
+            if b.vk_code == vk && b.ctrl == ctrl && b.shift == shift && b.alt == alt {
                 matched = Some(action);
                 break;
             }
@@ -692,14 +704,7 @@ impl DcController {
                 self.sync_root_menu();
                 true
             }
-            DcHotkeyAction::ToggleFreecamMode => {
-                if self.core.active {
-                    self.core.toggle_freecam_mode();
-                    true
-                } else {
-                    false
-                }
-            }
+            DcHotkeyAction::ToggleFreecamMode => self.core.toggle_freecam_mode(),
             DcHotkeyAction::RunDbgFunction => self.core.active,
             DcHotkeyAction::ChangeCamNext => {
                 if is_replay {
@@ -793,8 +798,9 @@ impl DcController {
                 }
             }
             DcHotkeyAction::ToggleShowHelp => {
-                // Works even when DC is inactive (`0x10043650`), mutually exclusive with Hotkeys.
-                if is_replay || self.core.active {
+                // Retail `0x10043650`: aborts when `g_GameMode == 1` (Driving); Replay-only
+                // (works even when DC is inactive), mutually exclusive with Hotkeys.
+                if is_replay {
                     self.core.show_help = !self.core.show_help;
                     if self.core.show_help {
                         self.core.show_hotkeys = false;
@@ -836,7 +842,8 @@ impl DcController {
                 }
             }
             DcHotkeyAction::ToggleShowHotkeys => {
-                if is_replay || self.core.active {
+                // Retail `0x100435d0`: aborts when `g_GameMode == 1` (Driving); Replay-only.
+                if is_replay {
                     self.core.show_hotkeys = !self.core.show_hotkeys;
                     if self.core.show_hotkeys {
                         self.core.show_help = false;
@@ -859,18 +866,38 @@ impl DcController {
         handled
     }
 
+    /// Read-only query reporting whether `DirectorsCut` currently claims `vk` with the
+    /// active modifier state (used by `rbr-viewer` to avoid preempting DC hotkeys like `F7`/`F8`).
+    #[must_use]
+    pub fn wants_vk_now(&self, vk: u32, in_frontend_dc_page: bool, is_replay: bool) -> bool {
+        self.should_intercept_vk(vk, in_frontend_dc_page, is_replay)
+    }
+
     fn should_intercept_vk(&self, vk: u32, in_frontend_dc_page: bool, is_replay: bool) -> bool {
+        let no_mods = !self.hotkeys_mgr.ctrl_held
+            && !self.hotkeys_mgr.shift_held
+            && !self.hotkeys_mgr.alt_held;
         if self.tutorial.active {
-            return matches!(
-                vk,
-                dc_vk::SPACE | dc_vk::UP | dc_vk::DOWN | dc_vk::LEFT | dc_vk::RIGHT | dc_vk::RETURN | dc_vk::BACK
-            );
+            return no_mods
+                && matches!(
+                    vk,
+                    dc_vk::SPACE
+                        | dc_vk::UP
+                        | dc_vk::DOWN
+                        | dc_vk::LEFT
+                        | dc_vk::RIGHT
+                        | dc_vk::RETURN
+                        | dc_vk::BACK
+                );
         }
         if in_frontend_dc_page {
-            return vk == dc_vk::F9 || (vk == dc_vk::TAB && self.core.memorial_active);
+            return no_mods
+                && (vk == dc_vk::F9
+                    || (self.core.memorial_active && (vk == dc_vk::TAB || vk == dc_vk::F7)));
         }
         if self.core.active
             && self.core.show_main_menu
+            && no_mods
             && matches!(
                 vk,
                 dc_vk::UP | dc_vk::DOWN | dc_vk::LEFT | dc_vk::RIGHT | dc_vk::RETURN | dc_vk::BACK
@@ -880,14 +907,20 @@ impl DcController {
         }
         if self.core.active {
             for action in DcHotkeyAction::ALL {
-                if action == DcHotkeyAction::RunDbgFunction {
+                if !is_replay
+                    && matches!(
+                        action,
+                        DcHotkeyAction::ToggleShowHelp | DcHotkeyAction::ToggleShowHotkeys
+                    )
+                {
                     continue;
                 }
                 let b = self.core.hotkeys.get(action);
                 if b.vk_code == vk
                     && (action.is_continuous_key()
                         || (b.ctrl == self.hotkeys_mgr.ctrl_held
-                            && b.shift == self.hotkeys_mgr.shift_held))
+                            && b.shift == self.hotkeys_mgr.shift_held
+                            && b.alt == self.hotkeys_mgr.alt_held))
                 {
                     return true;
                 }
@@ -905,6 +938,7 @@ impl DcController {
                 if b.vk_code == vk
                     && b.ctrl == self.hotkeys_mgr.ctrl_held
                     && b.shift == self.hotkeys_mgr.shift_held
+                    && b.alt == self.hotkeys_mgr.alt_held
                 {
                     return true;
                 }
@@ -918,6 +952,7 @@ impl DcController {
                     if b.vk_code == vk
                         && b.ctrl == self.hotkeys_mgr.ctrl_held
                         && b.shift == self.hotkeys_mgr.shift_held
+                        && b.alt == self.hotkeys_mgr.alt_held
                     {
                         return true;
                     }
@@ -929,6 +964,7 @@ impl DcController {
             if b.vk_code == vk
                 && b.ctrl == self.hotkeys_mgr.ctrl_held
                 && b.shift == self.hotkeys_mgr.shift_held
+                && b.alt == self.hotkeys_mgr.alt_held
             {
                 return true;
             }
@@ -946,10 +982,15 @@ impl DcController {
         // Process hold-to-repeat pulses for Left/Right menu value sliders (`0x1004f5b0`)
         let repeats = self.hotkeys_mgr.tick_repeats(ctx.dt_s);
         for dir in repeats {
+            let vk = if dir < 0 { dc_vk::LEFT } else { dc_vk::RIGHT };
             if self.tutorial.active {
                 self.tutorial.adjust_example(dir);
+                self.hotkeys_mgr
+                    .record_log_if_enabled(self.core.config.log_key_press_action, vk);
             } else if self.core.active && self.core.show_main_menu {
-                self.menu_adjust_selected(dir, &ctx.car, driveline);
+                self.menu_adjust_selected(dir, &ctx.car, driveline, ctx.is_replay);
+                self.hotkeys_mgr
+                    .record_log_if_enabled(self.core.config.log_key_press_action, vk);
             }
         }
 
@@ -980,6 +1021,13 @@ impl DcController {
         freecam_input.shift_held |= self.hotkeys_mgr.shift_held;
 
         self.core.tick(ctx, &freecam_input);
+        // Retail `0x1008e187`: keep car compass projection live during Tutorial Page 8 even when DC is inactive.
+        if self.tutorial.active && !self.core.active && ctx.is_driving_or_replay {
+            let car_center = ctx.car.point_center_world(&self.core.car_data);
+            self.core
+                .pose
+                .update_car_projection(car_center, ctx.car.car_mat(), ctx.aspect);
+        }
     }
 
     // --- Menu Navigation & Live Mutation (`0x100570c0`) ---
@@ -1152,7 +1200,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::AutoStageInterval,
                     "Cam Interval [m]",
-                    format!("{:.0}", c.auto_stage.camera_interval_m),
+                    format!("{:.1}", c.auto_stage.camera_interval_m),
                     self.lang_tip("autoStageCamMenu", "cameraInterval", "Distance between cameras."),
                     true,
                 ),
@@ -1198,7 +1246,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::Cam360Duration,
                     "Duration [s]",
-                    format!("{:.0}", s.cam360_duration_s),
+                    format!("{:.1}", s.cam360_duration_s),
                     self.lang_tip("cam360Menu", "duration", "Full orbit duration."),
                     true,
                 ),
@@ -1244,7 +1292,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::ChaseHeight,
                     "Height [m]",
-                    format!("{:.2}", s.chase_height_m),
+                    format!("{:.1}", s.framing_pos.z),
                     self.lang_tip("chaseCamMenu", "height", "Chase mount height."),
                     true,
                 ),
@@ -1270,7 +1318,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::TransDuration,
                     "Duration [s]",
-                    format!("{:.1}", s.trans_duration_s),
+                    format!("{:.2}", s.trans_duration_s),
                     self.lang_tip("transitionCamMenu", "duration", "Transition duration."),
                     true,
                 ),
@@ -1376,7 +1424,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::HeadLookAhead,
                     "Look Ahead [s]",
-                    format!("{:.1}", s.look_ahead_time_s),
+                    format!("{:.2}", s.look_ahead_time_s),
                     self.lang_tip("headCamMenu", "lookAheadTime", "Turn anticipation time."),
                     true,
                 ),
@@ -1552,21 +1600,21 @@ impl DcController {
                 ),
                 row(
                     DcMenuItemKind::FramePosX,
-                    "Position Left/Right [m]",
+                    "Position Left / Right [m]",
                     format!("{:.1}", s.framing_pos.x),
                     self.lang_tip("framingMenu", "positionX", "Framing X offset."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::FramePosY,
-                    "Position Front/Back [m]",
+                    "Position Front / Back [m]",
                     format!("{:.1}", s.framing_pos.y),
                     self.lang_tip("framingMenu", "positionY", "Framing Y offset."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::FramePosZ,
-                    "Position Up/Down [m]",
+                    "Position Up / Down [m]",
                     format!("{:.1}", s.framing_pos.z),
                     self.lang_tip("framingMenu", "positionZ", "Framing Z offset."),
                     true,
@@ -1707,21 +1755,21 @@ impl DcController {
             DcMenuId::CarOffsets => vec![
                 row(
                     DcMenuItemKind::CarOffsetX,
-                    "Lateral [m]",
+                    "Lateral offset [m]",
                     format!("{:.2}", s.offset_car.x),
                     self.lang_tip("roadsideCamMenu", "offsetCarX", "Lateral focal offset."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::CarOffsetY,
-                    "Longitudinal [m]",
+                    "Longitudinal offset [m]",
                     format!("{:.2}", s.offset_car.y),
                     self.lang_tip("roadsideCamMenu", "offsetCarY", "Longitudinal focal offset."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::CarOffsetZ,
-                    "Vertical [m]",
+                    "Vertical offset [m]",
                     format!("{:.2}", s.offset_car.z),
                     self.lang_tip("roadsideCamMenu", "offsetCarZ", "Vertical focal offset."),
                     true,
@@ -1764,7 +1812,7 @@ impl DcController {
                 ),
                 back_row(),
             ],
-            DcMenuId::FreecamAdvanced | DcMenuId::FreecamAdjustments => vec![
+            DcMenuId::FreecamAdvanced => vec![
                 row(
                     DcMenuItemKind::FreecamRememberLastPos,
                     "Remember last position",
@@ -1775,13 +1823,6 @@ impl DcController {
                     }
                     .to_string(),
                     self.lang_tip("freecamMenu", "rememberLastPosition", "Remember freecam pose."),
-                    true,
-                ),
-                row(
-                    DcMenuItemKind::EsdfMoveSpeed,
-                    "ESDF Speed",
-                    format!("{:.1}", c.esdf_speed()),
-                    self.lang_tip("freecamMenu", "ESDFmovementSpeed", "ESDF movement speed."),
                     true,
                 ),
                 row(
@@ -1821,17 +1862,48 @@ impl DcController {
                 ),
                 back_row(),
             ],
+            DcMenuId::FreecamAdjustments => vec![
+                row(
+                    DcMenuItemKind::OpenSubmenu(DcMenuId::MouseSettings),
+                    "Mouse Settings",
+                    ">".to_string(),
+                    self.lang_tip("freecamMenu", "showMouseSettings", "Mouse settings."),
+                    true,
+                ),
+                row(
+                    DcMenuItemKind::OpenSubmenu(DcMenuId::FreecamLegacy),
+                    "Legacy Settings",
+                    ">".to_string(),
+                    self.lang_tip("freecamMenu", "showLegacyModeMenu", "Legacy mouse settings."),
+                    true,
+                ),
+                row(
+                    DcMenuItemKind::OpenSubmenu(DcMenuId::FreecamEsdf),
+                    "ESDF Settings",
+                    ">".to_string(),
+                    self.lang_tip("freecamMenu", "showESDFModeMenu", "ESDF settings."),
+                    true,
+                ),
+                row(
+                    DcMenuItemKind::OpenSubmenu(DcMenuId::FreecamXbox),
+                    "XBOX Settings",
+                    ">".to_string(),
+                    self.lang_tip("freecamMenu", "showXBoxModeMenu", "XBOX settings."),
+                    true,
+                ),
+                back_row(),
+            ],
             DcMenuId::MouseSettings => vec![
                 row(
                     DcMenuItemKind::MouseSens,
-                    "Sensitivity",
+                    "Sensitivity [%]",
                     format!("{:.2}", c.config.mouse_sensitivity),
                     self.lang_tip("freecamMenu", "mouseSensitivity", "Mouse sensitivity."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::MouseRotSpeedSens,
-                    "Speed Sensitivity",
+                    "Speed Sensitivity [%]",
                     format!("{:.2}", c.config.mouse_rotation_sensitivity_speed),
                     self.lang_tip("freecamMenu", "mouseRotationSensitivitySpeed", "Speed exponent."),
                     true,
@@ -1853,7 +1925,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::MouseFovPrec,
                     "Fov Precision",
-                    format!("{:.1}", c.config.mouse_fov_precision),
+                    format!("{:.2}", c.config.mouse_fov_precision),
                     self.lang_tip("freecamMenu", "fovPrecisionMouse", "Wheel FOV smoothing."),
                     true,
                 ),
@@ -1876,36 +1948,36 @@ impl DcController {
             DcMenuId::FreecamEsdf => vec![
                 row(
                     DcMenuItemKind::EsdfSensFb,
-                    "Sens F/B",
-                    format!("{:.2}", c.config.esdf_sensitivity_fb),
+                    "Sensitivity Front/Back",
+                    format!("{:.3}", c.config.esdf_sensitivity_fb),
                     self.lang_tip("freecamMenu", "ESDFSensitivityForwardBackward", "F/B accel."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::EsdfSensLr,
-                    "Sens L/R",
-                    format!("{:.2}", c.config.esdf_sensitivity_lr),
+                    "Sensitivity Left/Right",
+                    format!("{:.3}", c.config.esdf_sensitivity_lr),
                     self.lang_tip("freecamMenu", "ESDFSensitivityLeftRight", "L/R accel."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::EsdfSensUd,
-                    "Sens U/D",
-                    format!("{:.2}", c.config.esdf_sensitivity_ud),
+                    "Sensitivity Up/Down",
+                    format!("{:.3}", c.config.esdf_sensitivity_ud),
                     self.lang_tip("freecamMenu", "ESDFSensitivityUpDown", "U/D accel."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::EsdfMaxLr,
-                    "L/R Max Speed",
-                    format!("{:.0}", c.config.esdf_max_speed_lr),
+                    "Left/Right Max Speed [m/s]",
+                    format!("{:.2}", c.config.esdf_max_speed_lr),
                     self.lang_tip("freecamMenu", "ESDFMaxSpeedLeftRight", "Max L/R speed."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::EsdfMaxUd,
-                    "U/D Max Speed",
-                    format!("{:.0}", c.config.esdf_max_speed_ud),
+                    "Up/Down Max Speed [m/s]",
+                    format!("{:.2}", c.config.esdf_max_speed_ud),
                     self.lang_tip("freecamMenu", "ESDFMaxSpeedUpDown", "Max U/D speed."),
                     true,
                 ),
@@ -1936,7 +2008,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::LegacyWheelFast,
                     "Move Fast",
-                    format!("{:.2}", c.config.legacy_mouse_wheel_move_speed_fast),
+                    format!("{:.3}", c.config.legacy_mouse_wheel_move_speed_fast),
                     self.lang_tip("freecamMenu", "legacyMouseMoveSpeedFast", "Fast wheel speed."),
                     true,
                 ),
@@ -1980,14 +2052,14 @@ impl DcController {
                 ),
                 row(
                     DcMenuItemKind::XboxMaxRotFly,
-                    "Max. Rotation Speed",
+                    "Max. Rotation Speed [deg/s]",
                     format!("{:.2}", c.config.xbox_max_rotate_speed_fly_mode),
                     self.lang_tip("freecamMenu", "xboxMaxRotateSpeedFlyMode", "Max fly rot speed."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::XboxRotAccFly,
-                    "Rotation Acc.",
+                    "Rotation Acc. [deg/s^2]",
                     format!("{:.2}", c.config.xbox_rotate_acceleration_fly_mode),
                     self.lang_tip("freecamMenu", "xboxRotateAccelerationFlyMode", "Fly rot accel."),
                     true,
@@ -2042,21 +2114,21 @@ impl DcController {
             DcMenuId::HeadPosition => vec![
                 row(
                     DcMenuItemKind::HeadMoveLr,
-                    "Move Left/Right [m]",
+                    "Move left/right [m]",
                     format!("{:.2}", s.head_offset_lr),
                     self.lang_tip("headCamMenu", "moveLeftRight", "Lateral head offset."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::HeadMoveBf,
-                    "Move Back/Forward [m]",
+                    "Move backward/forward [m]",
                     format!("{:.2}", s.head_offset_bf),
                     self.lang_tip("headCamMenu", "moveBackwardForward", "Longitudinal head offset."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::HeadMoveDu,
-                    "Move Down/Up [m]",
+                    "Move down/up [m]",
                     format!("{:.2}", s.head_offset_du),
                     self.lang_tip("headCamMenu", "moveDownUp", "Vertical head offset."),
                     true,
@@ -2113,21 +2185,21 @@ impl DcController {
             DcMenuId::Smoothing | DcMenuId::ChaseSmoothing => vec![
                 row(
                     DcMenuItemKind::SmoothRot,
-                    "Rotation Smoothing",
+                    "Smoothing Rotation",
                     s.smooth_rot.label().to_string(),
                     self.lang_tip("recorderMenu", "smoothingRotation", "Smooth recorded rotation."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::SmoothPos,
-                    "Position Smoothing",
+                    "Smoothing Position",
                     s.smooth_pos.label().to_string(),
                     self.lang_tip("recorderMenu", "smoothingPosition", "Smooth recorded position."),
                     true,
                 ),
                 row(
                     DcMenuItemKind::SmoothFov,
-                    "FOV Smoothing",
+                    "Smoothing Fov",
                     s.smooth_fov.label().to_string(),
                     self.lang_tip("recorderMenu", "smoothingFov", "Smooth recorded FOV."),
                     true,
@@ -2145,7 +2217,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::DroneRollSens,
                     "Roll Sensitivity",
-                    format!("{:.1}", c.drone.roll_sensitivity),
+                    format!("{:.2}", c.drone.roll_sensitivity),
                     self.lang_tip("recorderMenu", "droneRollSensitivity", "Turn-to-roll ratio."),
                     true,
                 ),
@@ -2236,6 +2308,7 @@ impl DcController {
         &mut self,
         car: &DcCarSample,
         driveline: Option<&DrivelineTrack>,
+        is_replay: bool,
     ) {
         self.sync_root_menu();
         let rows = self.build_menu_rows(self.active_menu_id());
@@ -2252,9 +2325,11 @@ impl DcController {
             }
             DcMenuItemKind::Back => self.menu_go_back(),
             DcMenuItemKind::ToggleHelp => {
-                self.core.show_help = !self.core.show_help;
-                if self.core.show_help {
-                    self.core.show_hotkeys = false;
+                if is_replay {
+                    self.core.show_help = !self.core.show_help;
+                    if self.core.show_help {
+                        self.core.show_hotkeys = false;
+                    }
                 }
             }
             DcMenuItemKind::SaveSettings => self.core.save_config(),
@@ -2281,7 +2356,7 @@ impl DcController {
                 self.core.ambient_sound_playing = !self.core.ambient_sound_playing;
             }
             // Toggles/enums also respond to Enter cleanly
-            _ => self.menu_adjust_selected(1, car, driveline),
+            _ => self.menu_adjust_selected(1, car, driveline, is_replay),
         }
     }
 
@@ -2290,6 +2365,7 @@ impl DcController {
         dir: i32,
         car: &DcCarSample,
         driveline: Option<&DrivelineTrack>,
+        is_replay: bool,
     ) {
         self.sync_root_menu();
         let rows = self.build_menu_rows(self.active_menu_id());
@@ -2303,7 +2379,7 @@ impl DcController {
         let d = dir as f32;
         match item.kind {
             DcMenuItemKind::CameraSelect => {
-                self.core.change_camera_delta(dir, car, driveline, true);
+                self.core.change_camera_delta(dir, car, driveline, is_replay);
                 self.sync_root_menu();
             }
             DcMenuItemKind::FovDeg => {
@@ -2330,14 +2406,12 @@ impl DcController {
                 let next = (self.core.config.freecam_type.as_i32() + dir).rem_euclid(3);
                 self.core.config.freecam_type = DcFreecamType::from_i32(next);
             }
-            DcMenuItemKind::FreecamMode => self.core.toggle_freecam_mode(),
+            DcMenuItemKind::FreecamMode => {
+                let _ = self.core.toggle_freecam_mode();
+            }
             DcMenuItemKind::FreecamRememberLastPos => {
                 self.core.config.freecam_remember_last_position =
                     !self.core.config.freecam_remember_last_position;
-            }
-            DcMenuItemKind::EsdfMoveSpeed => {
-                let sp = (self.core.esdf_speed() + d * 1.0).clamp(0.2, 300.0);
-                self.core.set_esdf_speed(sp);
             }
             DcMenuItemKind::MouseSens => {
                 self.core.config.mouse_sensitivity =
@@ -2503,8 +2577,10 @@ impl DcController {
                 s.chase_delay_s = (s.chase_delay_s + d * 0.01).clamp(0.2, 5.0);
             }
             DcMenuItemKind::ChaseHeight => {
+                // Retail `0x1005ef76`: Chase "Height [m]" binds `g_Settings.framing_pos.z` (`0x1010117c`),
+                // step `0.05` (`0x100e51e8`), clamp `[-1.0, 10.0]` (`0xbf800000`, `0x41200000`).
                 let s = self.core.settings_mut();
-                s.chase_height_m = (s.chase_height_m + d * 0.05).clamp(-1.0, 10.0);
+                s.framing_pos.z = (s.framing_pos.z + d * 0.05).clamp(-1.0, 10.0);
             }
             DcMenuItemKind::ChaseSideslip => {
                 let s = self.core.settings_mut();
@@ -2775,6 +2851,8 @@ impl DcController {
         };
 
         let tutorial = self.tutorial.active.then(|| self.build_tutorial_panel());
+        let tut_fov_near = tutorial.as_ref().is_some_and(|t| t.show_fov_near_example);
+        let tut_compass = tutorial.as_ref().is_some_and(|t| t.show_compass_example);
 
         DcOverlaySnapshot {
             active: c.active || tutorial.is_some() || help_or_hotkeys.is_some() || c.toast.is_some() || in_frontend_dc_page,
@@ -2782,9 +2860,9 @@ impl DcController {
             mode_badge: c.mode_badge_visible().then(|| c.run_mode()),
             main_menu,
             shortcuts_footer,
-            fov_near_hud: (c.active && c.fov_near_hud_timer_s > 0.0)
+            fov_near_hud: ((c.active && c.fov_near_hud_timer_s > 0.0) || tut_fov_near)
                 .then_some((c.pose.fov_deg, c.pose.effective_near)),
-            compass: (c.active && c.show_compass && c.run_mode() == DcRunMode::Setup)
+            compass: ((c.active && c.show_compass && c.run_mode() == DcRunMode::Setup) || tut_compass)
                 .then_some((c.pose.compass_angle_deg, c.pose.car_distance_m)),
             toast: c.toast.as_ref().filter(|t| t.is_active()).map(|t| t.message.clone()),
             debug_data: (c.active && c.show_debug_data).then(|| c.debug_telemetry()),
@@ -2869,15 +2947,26 @@ impl DcController {
                 ),
             ),
             1 => (
-                "Important Notes",
-                t("pagePagenotePlugin3", "Pause the replay while completing this tutorial."),
+                "Important Notes on using RBR Directors Cut",
+                "No Modifications Allowed\n\
+                 Direct modification, decompilation, or reverse engineering of the software is strictly prohibited.\n\n\
+                 RallySimFans plugin compatibility note\n\
+                 This plugin should only be used with RallySimFans, where its compatibility has been tested and guaranteed.\n\n\
+                 No Unauthorized Distribution or Commercial Use\n\
+                 Redistribution, sale, or commercial exploitation of the software without prior written consent is not allowed.\n\n\
+                 Modding Etiquette\n\
+                 Do not use graphic mods that alter the original appearance of third-party stages or vehicles if the original creators do not want these modifications.\n\n\
+                 Proper Attribution\n\
+                 If your videos could imply that you or someone associated with you created third - party content, it's crucial to clearly attribute the original creators to avoid any confusion regarding authorship."
+                    .to_string(),
             ),
             2 => (
                 "Controlling the Replay (Pacenote Plugin)",
                 format!(
-                    "{}\n\n{}",
+                    "{}\n\n{}\n\n{}",
                     t("pagePagenotePlugin1", "Use Pacenote Plugin or Replay controls."),
-                    t("pagePagenotePlugin2", "Pause/scrub freely during replay.")
+                    t("pagePagenotePlugin2", "Pause/scrub freely during replay."),
+                    t("pagePagenotePlugin3", "Pause the replay while completing this tutorial.")
                 ),
             ),
             3 => (
@@ -2889,7 +2978,7 @@ impl DcController {
                 t("pageMainMenu1", "Use arrow keys to navigate menus and {TOGGLE_SHOW_MAIN_MENU} to toggle."),
             ),
             5 => (
-                "Camera Modes",
+                "Directors Cut Camera Modes",
                 t("pageCameraModes", "Toggle Setup and Action modes with {SET_CAM_MODE}."),
             ),
             6 => (
@@ -2904,8 +2993,17 @@ impl DcController {
                 "Car Compass HUD",
                 t("pageCarCompass", "Toggle Car Compass in Setup mode with {TOGGLE_SHOW_COMPASS}."),
             ),
-            8 => ("Help", t("pageHelp", "Press {TOGGLE_SHOW_HELP} anytime for camera help.")),
-            _ => ("Final", t("pageFinal", "Enjoy crafting your cinematic masterpieces!")),
+            8 => (
+                "Directors Cut Help Menu",
+                t("pageHelp", "Press {TOGGLE_SHOW_HELP} anytime for camera help."),
+            ),
+            _ => (
+                "Special thanks",
+                format!(
+                    "Congratulation! You've made it!\n\n{}\n\nMade by\nMister Arek\n\nSpecial Thanks\nmika-n\nWorkerBee\n\nThis software uses portions of RBR-PLUGIN-SDK application and other help\nand consultation from mika-n/www.RallySimFans.hu\nCopyright (c) 2024 Mister Arek - RBR Masterclass",
+                    t("pageFinal", "Enjoy crafting your cinematic masterpieces!")
+                ),
+            ),
         };
 
         let example_menu = (idx == 4).then(|| DcRenderMenuPanel {
@@ -3029,5 +3127,110 @@ mod tests {
         }
         assert!(ctl.tutorial.advance());
         assert!(!ctl.tutorial.active);
+    }
+
+    #[test]
+    fn t4c_checkpoint_l2_alt_matching_driving_gates_menus_and_tutorial_parity() {
+        let mut ctl = DcController::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_ui_t4c")));
+        let car = test_car();
+        ctl.core.config.skip_tutorial = true;
+        ctl.core.config.log_key_press_action = true;
+
+        // T4C-L2-3: Alt+* user-rebound hotkey must match `b.alt == alt`
+        ctl.core.hotkeys.set(
+            DcHotkeyAction::ToggleFreecam,
+            rbr_formats::directorscut::DcKeyBinding::with_alt(dc_vk::F9, false, false, true),
+        );
+        ctl.on_key_down(dc_vk::F9, false, false);
+        assert!(!ctl.on_key_up(dc_vk::F9, &car, None, 41, false, false), "bare F9 must not fire Alt+F9");
+        ctl.hotkeys_mgr.on_key_down(dc_vk::ALT);
+        assert!(ctl.on_key_down(dc_vk::F9, false, false));
+        assert!(ctl.on_key_up(dc_vk::F9, &car, None, 41, false, false), "Alt+F9 must fire");
+        ctl.hotkeys_mgr.on_key_up(dc_vk::ALT);
+        assert!(ctl.core.active);
+
+        // T4C-L2-3: Driving F9 Freecam must NOT allow F1/F2 Help/Hotkeys or CameraSelect switching
+        ctl.on_key_down(dc_vk::F1, false, false);
+        assert!(!ctl.on_key_up(dc_vk::F1, &car, None, 41, false, false));
+        assert!(!ctl.core.show_help);
+        ctl.on_key_down(dc_vk::F2, false, false);
+        assert!(!ctl.on_key_up(dc_vk::F2, &car, None, 41, false, false));
+        assert!(!ctl.core.show_hotkeys);
+        ctl.core.show_main_menu = true;
+        ctl.hotkeys_mgr.logged_actions.clear();
+        ctl.on_key_down(dc_vk::RIGHT, false, false);
+        assert!(ctl.on_key_up(dc_vk::RIGHT, &car, None, 41, false, false));
+        assert_eq!(ctl.core.active_cam, DcCameraId::Freecam, "CameraSelect in Driving must stay on Freecam");
+        assert_eq!(
+            ctl.hotkeys_mgr.logged_actions.last().map(String::as_str),
+            Some("Action on Key 39 press triggered!"),
+            "Group 0 menu nav must log"
+        );
+
+        // T4C-L2-5: FreecamAdvanced vs FreecamAdjustments split (no EsdfMoveSpeed row)
+        let fc_adv = ctl.build_menu_rows(DcMenuId::FreecamAdvanced);
+        assert_eq!(fc_adv.len(), 7);
+        assert!(fc_adv.iter().all(|r| r.label != "ESDF Speed"));
+        let fc_adj = ctl.build_menu_rows(DcMenuId::FreecamAdjustments);
+        assert_eq!(fc_adj.len(), 5);
+        assert_eq!(fc_adj[0].label, "Mouse Settings");
+        assert_eq!(fc_adj[1].label, "Legacy Settings");
+        assert_eq!(fc_adj[2].label, "ESDF Settings");
+        assert_eq!(fc_adj[3].label, "XBOX Settings");
+        assert_eq!(fc_adj[4].label, "Back");
+
+        // T4C-L2-6: Spot-check exact submenu labels & precisions + Chase Height -> framing_pos.z
+        let esdf = ctl.build_menu_rows(DcMenuId::FreecamEsdf);
+        assert_eq!(esdf[0].label, "Sensitivity Front/Back");
+        assert_eq!(esdf[3].label, "Left/Right Max Speed [m/s]");
+        let mouse = ctl.build_menu_rows(DcMenuId::MouseSettings);
+        assert_eq!(mouse[0].label, "Sensitivity [%]");
+        assert_eq!(mouse[1].label, "Speed Sensitivity [%]");
+        let smooth = ctl.build_menu_rows(DcMenuId::Smoothing);
+        assert_eq!(smooth[0].label, "Smoothing Rotation");
+        let offsets = ctl.build_menu_rows(DcMenuId::CarOffsets);
+        assert_eq!(offsets[0].label, "Lateral offset [m]");
+        let framing = ctl.build_menu_rows(DcMenuId::FramingSettings);
+        assert_eq!(framing[3].label, "Position Left / Right [m]");
+        let head = ctl.build_menu_rows(DcMenuId::HeadPosition);
+        assert_eq!(head[0].label, "Move left/right [m]");
+        // Chase "Height [m]" (`0x1005ef76`) binds `framing_pos.z` with 1-decimal display & [-1, 10] clamp.
+        ctl.core.activate_camera(DcCameraId::Chase, &car, None, true);
+        ctl.sync_root_menu();
+        let chase_rows = ctl.build_menu_rows(DcMenuId::CameraRoot(DcCameraId::Chase));
+        let (h_idx, h_row) = chase_rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.kind == DcMenuItemKind::ChaseHeight)
+            .expect("chase height row");
+        assert_eq!(h_row.label, "Height [m]");
+        assert_eq!(h_row.value, "-0.2"); // -0.15 formatted to 1 decimal
+        ctl.menu_stack[0].1 = h_idx;
+        ctl.menu_adjust_selected(1, &car, None, true);
+        assert!((ctl.core.settings().framing_pos.z - (-0.10)).abs() < 1e-5);
+
+        // T4C-L2-7: Tutorial Page 2/3/6/7/8/9/10 titles, bodies, and live Page 7/8 HUD
+        ctl.core.deactivate();
+        ctl.core.pose.fov_deg = 47.3;
+        ctl.core.pose.effective_near = 0.25;
+        ctl.core.pose.compass_angle_deg = 19.5;
+        ctl.core.pose.car_distance_m = 63.0;
+        ctl.tutorial.start();
+        ctl.tutorial.page_idx = 1;
+        let snap2 = ctl.build_overlay_snapshot(false, false);
+        let t2 = snap2.tutorial.unwrap();
+        assert_eq!(t2.title, "Important Notes on using RBR Directors Cut");
+        assert!(t2.body.contains("No Modifications Allowed") && t2.body.contains("Proper Attribution"));
+        ctl.tutorial.page_idx = 6;
+        let snap7 = ctl.build_overlay_snapshot(false, false);
+        assert_eq!(snap7.fov_near_hud, Some((47.3, 0.25)));
+        ctl.tutorial.page_idx = 7;
+        let snap8 = ctl.build_overlay_snapshot(false, false);
+        assert_eq!(snap8.compass, Some((19.5, 63.0)));
+        ctl.tutorial.page_idx = 9;
+        let snap10 = ctl.build_overlay_snapshot(false, false);
+        let t10 = snap10.tutorial.unwrap();
+        assert_eq!(t10.title, "Special thanks");
+        assert!(t10.body.contains("Congratulation! You've made it!") && t10.body.contains("Mister Arek") && t10.body.contains("WorkerBee"));
     }
 }

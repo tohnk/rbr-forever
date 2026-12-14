@@ -3153,6 +3153,9 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.dc_ambient_slot = 0;
+        self.shared_params
+            .dc_ambient_slot
+            .store(0, Ordering::Relaxed);
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
@@ -3185,6 +3188,9 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.dc_ambient_slot = 0;
+        self.shared_params
+            .dc_ambient_slot
+            .store(0, Ordering::Relaxed);
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
@@ -6789,5 +6795,15 @@ OutsideVolume = 0.0
         assert!((parsed.engine - base.engine).abs() < 1e-6);
         assert!((parsed.tyres - base.tyres).abs() < 1e-6);
         assert!((parsed.codriver - base.codriver).abs() < 1e-6);
+
+        // T4C-L2-10: both stage audio resets must zero `shared_params.dc_ambient_slot`.
+        eng.shared_params.dc_ambient_slot.store(2, Ordering::Relaxed);
+        eng.dc_ambient_slot = 2;
+        eng.reset_stage_audio_with_gear(1);
+        assert_eq!(eng.shared_params.dc_ambient_slot.load(Ordering::Relaxed), 0);
+        eng.shared_params.dc_ambient_slot.store(3, Ordering::Relaxed);
+        eng.dc_ambient_slot = 3;
+        eng.reset_stage_audio_for_state(&st);
+        assert_eq!(eng.shared_params.dc_ambient_slot.load(Ordering::Relaxed), 0);
     }
 }

@@ -9326,6 +9326,8 @@ fn dc_overlay_from_snapshot(snap: &DcOverlaySnapshot) -> DirectorsCutOverlay {
             car_rel_yaw_deg: d.car_rel_yaw_deg,
             on_screen_ndc: d.on_screen_ndc,
             chase_blend: d.chase_blend,
+            helmet_yaw_deg: d.helmet_yaw_deg,
+            helmet_pitch_deg: d.helmet_pitch_deg,
             helmet_blend: d.helmet_blend,
             main_loop_id: d.main_loop_id,
             replay_loop_id: d.replay_loop_id,
@@ -17163,6 +17165,47 @@ impl ViewerApp {
                 rig.last_tv_frame = None;
                 None
             };
+            // Tick `DirectorsCut` BEFORE resolving Driving `live_cam_view` (`T4C-L2-9`) so
+            // `interior_shell`, `hide_driver`, `show_windscreen`, and `audio_interior` never lag by 1 frame
+            // and `hotkeys_mgr` / loop counters advance unconditionally in Driving mode.
+            {
+                let dc_car_now = dc_car_sample_from_driving_rig(rig);
+                let dc_stage_id = rbr_formats::splash::track_id_from_stage_spec(&rig.stage_spec)
+                    .unwrap_or(rig.session.stage_index as u32);
+                let dc_is_btb = rig.stage_spec.to_ascii_lowercase().contains("rx_content");
+                let dc_car_slot =
+                    resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc).unwrap_or(0)
+                        as u32;
+                let (mdx, mdy) = std::mem::take(&mut self.dc_pending_mouse_delta);
+                let wheel = std::mem::take(&mut self.dc_pending_wheel);
+                let dc_ctx = DcFrameContext {
+                    dt_s: drive_dt,
+                    replay_time_s: rig.session.total_time_s(),
+                    replay_speed: 1.0,
+                    replay_paused: false,
+                    is_replay: false,
+                    is_driving_or_replay: true,
+                    is_btb_stage: dc_is_btb,
+                    stage_id: dc_stage_id,
+                    car_slot: dc_car_slot,
+                    aspect: self.width as f32 / self.height.max(1) as f32,
+                    window_focused: self.window_focused,
+                    car: dc_car_now,
+                    car_chase_offset: None,
+                    car_helmet_ahead: None,
+                    car_autofov_ahead: None,
+                };
+                let dc_input = DcFreecamInput {
+                    lmb_held: self.dc_lmb_held,
+                    rmb_held: self.dc_rmb_held,
+                    mouse_dx: mdx,
+                    mouse_dy: mdy,
+                    wheel_steps: wheel,
+                    ..Default::default()
+                };
+                self.directors_cut
+                    .tick(&dc_ctx, dc_input, Some(&rig.session.driveline));
+            }
             let dc_active_drive = self.directors_cut.core.active;
             let eff_live_cam_mode = effective_drive_camera_mode(
                 rig.cam_mode,
@@ -17647,44 +17690,6 @@ impl ViewerApp {
                 .effective_car_ini
                 .as_ref()
                 .or(self.scene.car_ini.as_ref());
-            if self.directors_cut.core.active || self.directors_cut.core.toast.is_some() {
-                let dc_car_now = dc_car_sample_from_driving_rig(rig);
-                let dc_stage_id = rbr_formats::splash::track_id_from_stage_spec(&rig.stage_spec)
-                    .unwrap_or(rig.session.stage_index as u32);
-                let dc_is_btb = rig.stage_spec.to_ascii_lowercase().contains("rx_content");
-                let dc_car_slot =
-                    resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc).unwrap_or(0)
-                        as u32;
-                let (mdx, mdy) = std::mem::take(&mut self.dc_pending_mouse_delta);
-                let wheel = std::mem::take(&mut self.dc_pending_wheel);
-                let dc_ctx = DcFrameContext {
-                    dt_s: drive_dt,
-                    replay_time_s: rig.session.total_time_s(),
-                    replay_speed: 1.0,
-                    replay_paused: false,
-                    is_replay: false,
-                    is_driving_or_replay: true,
-                    is_btb_stage: dc_is_btb,
-                    stage_id: dc_stage_id,
-                    car_slot: dc_car_slot,
-                    aspect: self.width as f32 / self.height.max(1) as f32,
-                    window_focused: self.window_focused,
-                    car: dc_car_now,
-                    car_chase_offset: None,
-                    car_helmet_ahead: None,
-                    car_autofov_ahead: None,
-                };
-                let dc_input = DcFreecamInput {
-                    lmb_held: self.dc_lmb_held,
-                    rmb_held: self.dc_rmb_held,
-                    mouse_dx: mdx,
-                    mouse_dy: mdy,
-                    wheel_steps: wheel,
-                    ..Default::default()
-                };
-                self.directors_cut
-                    .tick(&dc_ctx, dc_input, Some(&rig.session.driveline));
-            }
             if self.directors_cut.core.active {
                 let (eye, right, up, fwd) = self.directors_cut.core.pose.to_render_basis();
                 self.camera = Camera::from_basis(
@@ -18581,14 +18586,30 @@ impl ViewerApp {
                     self.triples_tuning_overlay.open = false;
                 }
                 if !display_hotkeys_blocked {
-                    if !repeat && code == KeyCode::F7 {
+                    let in_fe_dc = self.is_in_frontend_dc_page();
+                    let dc_in_stage = !self.menu.open
+                        && !self.pause_menu_open
+                        && !self.is_stage_results_open()
+                        && !self.attract_daemon.active
+                        && (self.replay_rig.is_some() || self.rig.is_some());
+                    let is_replay_dc = self.replay_rig.is_some() && !in_fe_dc;
+                    let dc_no_mods = !self.directors_cut.hotkeys_mgr.ctrl_held
+                        && !self.directors_cut.hotkeys_mgr.shift_held
+                        && !self.directors_cut.hotkeys_mgr.alt_held;
+                    let dc_claims_f7 = (in_fe_dc || dc_in_stage)
+                        && self.directors_cut.wants_vk_now(dc_vk::F7, in_fe_dc, is_replay_dc);
+                    let dc_claims_f8 = (in_fe_dc || dc_in_stage)
+                        && self.directors_cut.wants_vk_now(dc_vk::F8, in_fe_dc, is_replay_dc);
+                    if !repeat && code == KeyCode::F7 && !dc_claims_f7 {
                         self.cycle_gauger_hotkey();
                         return false;
                     }
                     if !repeat
                         && code == KeyCode::F8
+                        && dc_no_mods
                         && !f8_modal_blocked
                         && !self.directors_cut.core.active
+                        && !dc_claims_f8
                     {
                         self.triples_tuning_overlay.open = !self.triples_tuning_overlay.open;
                         if self.triples_tuning_overlay.open {
@@ -18716,6 +18737,12 @@ impl ViewerApp {
                                             | KeyCode::KeyR
                                     )))
                         {
+                            return false;
+                        }
+                        // Retail `T4C-L2-1`: while RIP Richard Memorial is active, the hidden
+                        // FrontEnd menu must NEVER receive `Enter`/`Space`/nav keys (which would
+                        // pop `PluginHost` out of Memorial).
+                        if self.directors_cut.core.memorial_active {
                             return false;
                         }
                     }
@@ -19900,7 +19927,10 @@ impl ApplicationHandler for ViewerApp {
                     }
                     let (raw_mx, raw_my) = self.mouse_pos;
                     let (ui_vp, (mx, my)) = self.ui_hit_viewport_and_cursor(raw_mx, raw_my);
-                    if self.menu.open {
+                    if self.menu.open
+                        && !(self.is_in_frontend_dc_page()
+                            && self.directors_cut.core.memorial_active)
+                    {
                         let can_resume = self.rig.is_some() || self.replay_rig.is_some();
                         let generic = self.renderer.as_ref().and_then(|r| r.generic_hud_atlas());
                         let (cmd, hit) = self.menu.handle_mouse_click_with_atlas(
@@ -31329,6 +31359,33 @@ mod tests {
         assert_eq!(app.directors_cut.core.memorial_scene_idx, 0);
         press_and_release(&mut app, KeyCode::Tab);
         assert_eq!(app.directors_cut.core.memorial_scene_idx, 1);
+
+        // `T4C-L2-1`: Enter / Space during RIP Richard Memorial must NOT pop the FE plugin page.
+        press_and_release(&mut app, KeyCode::Enter);
+        press_and_release(&mut app, KeyCode::Space);
+        assert!(app.is_in_frontend_dc_page());
+        assert!(app.directors_cut.core.memorial_active);
+
+        // `T4C-L2-2`: F7 in Memorial goes to DC Group 2 (not Gauger) and logs when logKeyPressAction=true.
+        app.directors_cut.core.config.log_key_press_action = true;
+        app.directors_cut.hotkeys_mgr.logged_actions.clear();
+        let gauger_before = app.menu.display_plugins.gauger_enabled;
+        press_and_release(&mut app, KeyCode::F7);
+        assert_eq!(app.menu.display_plugins.gauger_enabled, gauger_before);
+        assert_eq!(
+            app.directors_cut.hotkeys_mgr.logged_actions.last().map(String::as_str),
+            Some("Action on Key 118 press triggered!")
+        );
+
+        // `T4C-L2-2`: Shift+F8 must NOT toggle openRBRTriples when DC is inactive.
+        press_and_release(&mut app, KeyCode::Escape);
+        assert!(!app.directors_cut.core.memorial_active);
+        app.menu.open = false;
+        assert!(!app.triples_tuning_overlay.open);
+        let _ = app.handle_key_input_headless(KeyCode::ShiftLeft, ElementState::Pressed, false);
+        press_and_release(&mut app, KeyCode::F8);
+        let _ = app.handle_key_input_headless(KeyCode::ShiftLeft, ElementState::Released, false);
+        assert!(!app.triples_tuning_overlay.open);
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

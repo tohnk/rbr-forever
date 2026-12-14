@@ -255,37 +255,58 @@ impl Default for DcConfig {
     }
 }
 
-fn parse_ini_bool(raw: &str, default: bool) -> bool {
-    let t = raw.trim();
-    if t.eq_ignore_ascii_case("true") || t == "1" {
-        true
-    } else if t.eq_ignore_ascii_case("false") || t == "0" {
-        false
-    } else {
-        default
+fn parse_semver_3(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
     }
+    Some((major, minor, patch))
 }
 
-fn parse_ini_f32_clamped(raw: &str, min: f32, max: f32, default: f32) -> f32 {
+/// Retail `0x10096d9e..0x10096db1`: `atoi(val) != 0` (so `"1"` is true, `"true"`/`"0"` is false).
+fn parse_ini_bool(raw: &str) -> bool {
+    let bytes = raw.trim_start().as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i).is_some_and(|&b| b == b'+' || b == b'-') {
+        i += 1;
+    }
+    let mut val: i64 = 0;
+    while let Some(&b) = bytes.get(i) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        val = val.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+        i += 1;
+    }
+    val != 0
+}
+
+/// Retail `0x100972a3..0x100973a8`: out-of-range floats log an error and restore `default`.
+fn parse_ini_f32_in_range(raw: &str, min: f32, max: f32, default: f32) -> f32 {
     raw.trim()
         .parse::<f32>()
         .ok()
-        .filter(|v| v.is_finite())
-        .map_or(default, |v| v.clamp(min, max))
+        .filter(|v| v.is_finite() && (min..=max).contains(v))
+        .unwrap_or(default)
 }
 
-fn parse_ini_i32_clamped(raw: &str, min: i32, max: i32, default: i32) -> i32 {
+/// Retail `0x10096b94..0x10096c48`: out-of-range ints log an error and restore `default`.
+fn parse_ini_i32_in_range(raw: &str, min: i32, max: i32, default: i32) -> i32 {
     raw.trim()
         .parse::<i32>()
         .ok()
-        .map_or(default, |v| v.clamp(min, max))
+        .filter(|v| (min..=max).contains(v))
+        .unwrap_or(default)
 }
 
 impl DcConfig {
     /// Parses `config.dc.ini` matching `0x10023fc0` + `0x100973c0`.
     ///
-    /// If `[General] configVersion` is missing or differs from `"1.0.4"`, returns factory defaults
-    /// (mirroring `0x10023fc0` migration reset) and reports `migrated = true`.
+    /// If `[General] configVersion` is missing, malformed, or `< 1.0.4` (`0x1002405e`),
+    /// returns factory defaults and reports `migrated = true`.
     #[must_use]
     pub fn parse_ini(text: &str) -> (Self, bool) {
         let doc = IniDoc::parse_str(text);
@@ -293,34 +314,33 @@ impl DcConfig {
             .get("General", "configVersion")
             .map(str::trim)
             .unwrap_or("");
-        if ver != DC_CONFIG_VERSION {
+        if parse_semver_3(ver).is_none_or(|v| v < (1, 0, 4)) {
             return (Self::default(), true);
         }
 
         let mut cfg = Self::default();
         if let Some(v) = doc.get("General", "isEnabled") {
-            cfg.is_enabled = parse_ini_bool(v, cfg.is_enabled);
+            cfg.is_enabled = parse_ini_bool(v);
         }
         if let Some(v) = doc.get("General", "skipTutorial") {
-            cfg.skip_tutorial = parse_ini_bool(v, cfg.skip_tutorial);
+            cfg.skip_tutorial = parse_ini_bool(v);
         }
         if let Some(v) = doc.get("General", "defaultChaseCamFov") {
             cfg.default_chase_cam_fov =
-                parse_ini_f32_clamped(v, 10.0, 145.0, cfg.default_chase_cam_fov);
+                parse_ini_f32_in_range(v, 10.0, 145.0, cfg.default_chase_cam_fov);
         }
         if let Some(v) = doc.get("General", "logKeyPressAction") {
-            cfg.log_key_press_action = parse_ini_bool(v, cfg.log_key_press_action);
+            cfg.log_key_press_action = parse_ini_bool(v);
         }
 
         if let Some(v) = doc.get("Freecam", "type") {
-            cfg.freecam_type = DcFreecamType::from_i32(parse_ini_i32_clamped(v, 0, 2, 0));
+            cfg.freecam_type = DcFreecamType::from_i32(parse_ini_i32_in_range(v, 0, 2, 0));
         }
         if let Some(v) = doc.get("Freecam", "mode") {
-            cfg.freecam_mode = DcFreecamMode::from_i32(parse_ini_i32_clamped(v, 0, 1, 0));
+            cfg.freecam_mode = DcFreecamMode::from_i32(parse_ini_i32_in_range(v, 0, 1, 0));
         }
         if let Some(v) = doc.get("Freecam", "rememberLastPosition") {
-            cfg.freecam_remember_last_position =
-                parse_ini_bool(v, cfg.freecam_remember_last_position);
+            cfg.freecam_remember_last_position = parse_ini_bool(v);
         }
         // Faithful 1:1 retail quirk (`STAGE-B-S6-16`, `0x100982df` & `0x100985ac`):
         // `mouseSensitivity` binds `0x101010f0` (`mouse_fov_sensitivity`) and
@@ -328,108 +348,113 @@ impl DcConfig {
         // `mouseFovSensitivity` / `mouseFovPrecision` bind the same globals in order.
         if let Some(v) = doc.get("Freecam", "mouseSensitivity") {
             cfg.mouse_fov_sensitivity =
-                parse_ini_f32_clamped(v, 0.001, 4.0, cfg.mouse_fov_sensitivity);
+                parse_ini_f32_in_range(v, 0.001, 4.0, cfg.mouse_fov_sensitivity);
         }
         if let Some(v) = doc.get("Freecam", "mouseRotationSensitivitySpeed") {
             cfg.mouse_rotation_sensitivity_speed =
-                parse_ini_f32_clamped(v, 0.05, 1.0, cfg.mouse_rotation_sensitivity_speed);
+                parse_ini_f32_in_range(v, 0.05, 1.0, cfg.mouse_rotation_sensitivity_speed);
         }
         if let Some(v) = doc.get("Freecam", "mouseRotationPrecision") {
             cfg.mouse_fov_precision =
-                parse_ini_f32_clamped(v, 0.5, 20.0, cfg.mouse_fov_precision);
+                parse_ini_f32_in_range(v, 0.5, 20.0, cfg.mouse_fov_precision);
         }
         if let Some(v) = doc.get("Freecam", "mouseFovSensitivity") {
             cfg.mouse_fov_sensitivity =
-                parse_ini_f32_clamped(v, 0.001, 0.1, cfg.mouse_fov_sensitivity);
+                parse_ini_f32_in_range(v, 0.001, 0.1, cfg.mouse_fov_sensitivity);
         }
         if let Some(v) = doc.get("Freecam", "mouseFovPrecision") {
             cfg.mouse_fov_precision =
-                parse_ini_f32_clamped(v, 0.1, 10.0, cfg.mouse_fov_precision);
+                parse_ini_f32_in_range(v, 0.1, 10.0, cfg.mouse_fov_precision);
         }
         if let Some(v) = doc.get("Freecam", "mouseInvertPitchRotation") {
-            cfg.mouse_invert_pitch_rotation = parse_ini_bool(v, cfg.mouse_invert_pitch_rotation);
+            cfg.mouse_invert_pitch_rotation = parse_ini_bool(v);
         }
         if let Some(v) = doc.get("Freecam", "mouseInvertPitchPanning") {
-            cfg.mouse_invert_pitch_panning = parse_ini_bool(v, cfg.mouse_invert_pitch_panning);
+            cfg.mouse_invert_pitch_panning = parse_ini_bool(v);
         }
 
         if let Some(v) = doc.get("FreecamESDF", "sensitivityForwardBackward") {
-            cfg.esdf_sensitivity_fb = parse_ini_f32_clamped(v, 0.01, 1.0, cfg.esdf_sensitivity_fb);
+            cfg.esdf_sensitivity_fb =
+                parse_ini_f32_in_range(v, 0.01, 1.0, cfg.esdf_sensitivity_fb);
         }
         if let Some(v) = doc.get("FreecamESDF", "sensitivityLeftRight") {
-            cfg.esdf_sensitivity_lr = parse_ini_f32_clamped(v, 0.01, 1.0, cfg.esdf_sensitivity_lr);
+            cfg.esdf_sensitivity_lr =
+                parse_ini_f32_in_range(v, 0.01, 1.0, cfg.esdf_sensitivity_lr);
         }
         if let Some(v) = doc.get("FreecamESDF", "sensitivityUpDown") {
-            cfg.esdf_sensitivity_ud = parse_ini_f32_clamped(v, 0.01, 1.0, cfg.esdf_sensitivity_ud);
+            cfg.esdf_sensitivity_ud =
+                parse_ini_f32_in_range(v, 0.01, 1.0, cfg.esdf_sensitivity_ud);
         }
         if let Some(v) = doc.get("FreecamESDF", "maxSpeedLeftRight") {
-            cfg.esdf_max_speed_lr = parse_ini_f32_clamped(v, 0.2, 300.0, cfg.esdf_max_speed_lr);
+            cfg.esdf_max_speed_lr = parse_ini_f32_in_range(v, 0.2, 300.0, cfg.esdf_max_speed_lr);
         }
         if let Some(v) = doc.get("FreecamESDF", "maxSpeedUpDown") {
-            cfg.esdf_max_speed_ud = parse_ini_f32_clamped(v, 0.2, 300.0, cfg.esdf_max_speed_ud);
+            cfg.esdf_max_speed_ud = parse_ini_f32_in_range(v, 0.2, 300.0, cfg.esdf_max_speed_ud);
         }
         if let Some(v) = doc.get("FreecamESDF", "leftRightFlyModeIsEnabled") {
-            cfg.esdf_lr_fly_enabled = parse_ini_bool(v, cfg.esdf_lr_fly_enabled);
+            cfg.esdf_lr_fly_enabled = parse_ini_bool(v);
         }
         if let Some(v) = doc.get("FreecamESDF", "upDownFlyModeIsEnabled") {
-            cfg.esdf_ud_fly_enabled = parse_ini_bool(v, cfg.esdf_ud_fly_enabled);
+            cfg.esdf_ud_fly_enabled = parse_ini_bool(v);
         }
 
         if let Some(v) = doc.get("FreecamLegacy", "mouseWheelMoveSpeedSlow") {
             cfg.legacy_mouse_wheel_move_speed_slow =
-                parse_ini_f32_clamped(v, 0.001, 1.0, cfg.legacy_mouse_wheel_move_speed_slow);
+                parse_ini_f32_in_range(v, 0.001, 1.0, cfg.legacy_mouse_wheel_move_speed_slow);
         }
         if let Some(v) = doc.get("FreecamLegacy", "mouseWheelMoveSpeedFast") {
             cfg.legacy_mouse_wheel_move_speed_fast =
-                parse_ini_f32_clamped(v, 0.01, 1.0, cfg.legacy_mouse_wheel_move_speed_fast);
+                parse_ini_f32_in_range(v, 0.01, 1.0, cfg.legacy_mouse_wheel_move_speed_fast);
         }
 
         if let Some(v) = doc.get("FreecamXBOX", "deviceID") {
-            cfg.xbox_device_id = parse_ini_i32_clamped(v, 0, 3, cfg.xbox_device_id);
+            cfg.xbox_device_id = parse_ini_i32_in_range(v, 0, 3, cfg.xbox_device_id);
         }
         if let Some(v) = doc.get("FreecamXBOX", "menuNavigationIsEnabled") {
-            cfg.xbox_menu_navigation_enabled = parse_ini_bool(v, cfg.xbox_menu_navigation_enabled);
+            cfg.xbox_menu_navigation_enabled = parse_ini_bool(v);
         }
         if let Some(v) = doc.get("FreecamXBOX", "deadzoneThumbs") {
             cfg.xbox_deadzone_thumbs =
-                parse_ini_f32_clamped(v, 0.0, 1.0, cfg.xbox_deadzone_thumbs);
+                parse_ini_f32_in_range(v, 0.0, 1.0, cfg.xbox_deadzone_thumbs);
         }
         if let Some(v) = doc.get("FreecamXBOX", "speedSensitivity") {
             cfg.xbox_speed_sensitivity =
-                parse_ini_f32_clamped(v, 0.05, 1.0, cfg.xbox_speed_sensitivity);
+                parse_ini_f32_in_range(v, 0.05, 1.0, cfg.xbox_speed_sensitivity);
         }
         if let Some(v) = doc.get("FreecamXBOX", "mouseFovSensitivity") {
-            cfg.xbox_fov_sensitivity = parse_ini_f32_clamped(v, 0.05, 1.0, cfg.xbox_fov_sensitivity);
+            cfg.xbox_fov_sensitivity =
+                parse_ini_f32_in_range(v, 0.05, 1.0, cfg.xbox_fov_sensitivity);
         }
         if let Some(v) = doc.get("FreecamXBOX", "maxRotateSpeedFlyMode") {
             cfg.xbox_max_rotate_speed_fly_mode =
-                parse_ini_f32_clamped(v, 0.2, 20.0, cfg.xbox_max_rotate_speed_fly_mode);
+                parse_ini_f32_in_range(v, 0.2, 20.0, cfg.xbox_max_rotate_speed_fly_mode);
         }
         if let Some(v) = doc.get("FreecamXBOX", "rotateAccelerationFlyMode") {
             cfg.xbox_rotate_acceleration_fly_mode =
-                parse_ini_f32_clamped(v, 0.02, 4.0, cfg.xbox_rotate_acceleration_fly_mode);
+                parse_ini_f32_in_range(v, 0.02, 4.0, cfg.xbox_rotate_acceleration_fly_mode);
         }
         if let Some(v) = doc.get("FreecamXBOX", "pitchFlyModeIsEnabled") {
-            cfg.xbox_pitch_fly_mode_enabled = parse_ini_bool(v, cfg.xbox_pitch_fly_mode_enabled);
+            cfg.xbox_pitch_fly_mode_enabled = parse_ini_bool(v);
         }
 
         if let Some(v) = doc.get("RoadsideCam", "rememberLastPosition") {
-            cfg.roadside_remember_last_position =
-                parse_ini_bool(v, cfg.roadside_remember_last_position);
+            cfg.roadside_remember_last_position = parse_ini_bool(v);
         }
 
         if let Some(v) = doc.get("Style", "menuBackgroundOpacity") {
             cfg.menu_background_opacity =
-                parse_ini_i32_clamped(v, 0, 255, i32::from(cfg.menu_background_opacity)) as u8;
+                parse_ini_i32_in_range(v, 0, 255, i32::from(cfg.menu_background_opacity)) as u8;
         }
 
         (cfg, false)
     }
 
     /// Serializes `config.dc.ini` matching `DirectorsCut.dll!0x100973c0` / SimpleINI format.
+    ///
+    /// Retail writes bools as `"1"` / `"0"` (`0x100e1384` / `0x100e1380`).
     #[must_use]
     pub fn to_ini_string(&self) -> String {
-        let b = |v: bool| if v { "true" } else { "false" };
+        let b = |v: bool| if v { "1" } else { "0" };
         format!(
             "[General]\n\
 configVersion = {ver}\n\
@@ -682,6 +707,7 @@ pub struct DcKeyBinding {
     pub vk_code: u32,
     pub ctrl: bool,
     pub shift: bool,
+    pub alt: bool,
 }
 
 impl DcKeyBinding {
@@ -691,10 +717,21 @@ impl DcKeyBinding {
             vk_code,
             ctrl,
             shift,
+            alt: false,
         }
     }
 
-    /// Formats the binding matching `0x1003bdc0` (`"Ctrl + "` + `"Shift + "` + VK display name).
+    #[must_use]
+    pub const fn with_alt(vk_code: u32, ctrl: bool, shift: bool, alt: bool) -> Self {
+        Self {
+            vk_code,
+            ctrl,
+            shift,
+            alt,
+        }
+    }
+
+    /// Formats the binding matching `0x1003bdc0` (`"Ctrl + "` + `"Shift + "` + `"Alt + "` + VK name).
     #[must_use]
     pub fn display_string(&self) -> String {
         let mut out = String::new();
@@ -704,56 +741,166 @@ impl DcKeyBinding {
         if self.shift {
             out.push_str("Shift + ");
         }
+        if self.alt {
+            out.push_str("Alt + ");
+        }
         out.push_str(&vk_display_name(self.vk_code));
         out
     }
 }
 
-/// Human-readable key label for a Win32 Virtual-Key code (`0x10001000` / `GetKeyNameTextA`).
+/// Human-readable key label for a Win32 Virtual-Key code matching `0x1000fb20..0x100117fc`,
+/// `.rdata 0x100e1288..0x100e1708`, and `GetKeyNameTextA` (`0x1003a106..0x1003a240`).
 #[must_use]
 pub fn vk_display_name(vk: u32) -> String {
     match vk {
-        0x08 => "BACKSPACE".to_string(),
+        0x01 => "LBUTTON".to_string(),
+        0x02 => "RBUTTON".to_string(),
+        0x03 => "CANCEL".to_string(),
+        0x04 => "MBUTTON".to_string(),
+        0x08 => "Backspace".to_string(),
         0x09 => "TAB".to_string(),
+        0x0C => "CLEAR".to_string(),
         0x0D => "ENTER".to_string(),
         0x10 => "SHIFT".to_string(),
         0x11 => "CTRL".to_string(),
         0x12 => "ALT".to_string(),
+        0x13 => "PAUSE".to_string(),
+        0x15 => "KANA/HANGUL".to_string(),
+        0x16 => "IME ON".to_string(),
+        0x17 => "JUNJA".to_string(),
+        0x18 => "FINAL".to_string(),
+        0x19 => "HANJA/KANJI".to_string(),
+        0x1A => "IME OFF".to_string(),
         0x1B => "ESC".to_string(),
+        0x1C => "CONVERT".to_string(),
+        0x1D => "NONCONVERT".to_string(),
+        0x1E => "ACCEPT".to_string(),
+        0x1F => "MODECHANGE".to_string(),
         0x20 => "SPACE".to_string(),
-        0x21 => "PAGE UP".to_string(),
-        0x22 => "PAGE DOWN".to_string(),
+        0x21 => "Page Up".to_string(),
+        0x22 => "Page Down".to_string(),
         0x23 => "END".to_string(),
-        0x24 => "HOME".to_string(),
-        0x25 => "LEFT".to_string(),
-        0x26 => "UP".to_string(),
+        0x24 => "Home".to_string(),
+        0x25 => "Left".to_string(),
+        0x26 => "Up".to_string(),
         0x27 => "RIGHT".to_string(),
         0x28 => "DOWN".to_string(),
-        0x2D => "INSERT".to_string(),
-        0x2E => "DELETE".to_string(),
+        0x29 => "SELECT".to_string(),
+        0x2A => "PRINT".to_string(),
+        0x2B => "EXECUTE".to_string(),
+        0x2C => "PRTSC".to_string(),
+        0x2D => "INS".to_string(),
+        0x2E => "DEL".to_string(),
+        0x2F => "HELP".to_string(),
         0x30..=0x39 => ((vk as u8) as char).to_string(),
         0x41..=0x5A => ((vk as u8) as char).to_string(),
-        0x60..=0x69 => format!("NUM {}", vk - 0x60),
-        0x6A => "NUM *".to_string(),
-        0x6B => "NUM +".to_string(),
-        0x6D => "NUM -".to_string(),
-        0x6E => "NUM .".to_string(),
-        0x6F => "NUM /".to_string(),
-        0x70..=0x7B => format!("F{}", vk - 0x6F),
-        0xBA => ";".to_string(),
-        0xBB => "=".to_string(),
-        0xBC => ",".to_string(),
-        0xBD => "-".to_string(),
-        0xBE => ".".to_string(),
-        0xBF => "/".to_string(),
-        0xC0 => "`".to_string(),
-        0xDB => "[".to_string(),
-        0xDC => "\\".to_string(),
-        0xDD => "]".to_string(),
-        0xDE => "'".to_string(),
-        _ => format!("VK_{vk:02X}"),
+        0x5B => "LWIN".to_string(),
+        0x5C => "RWIN".to_string(),
+        0x5D => "APPS".to_string(),
+        0x5F => "SLEEP".to_string(),
+        0x60..=0x69 => format!("NUM{}", vk - 0x60),
+        0x6A => "MULTIPLY".to_string(),
+        0x6B => "ADD".to_string(),
+        0x6C => "SEPARATOR".to_string(),
+        0x6D => "SUBTRACT".to_string(),
+        0x6E => "DECIMAL".to_string(),
+        0x6F => "DIVIDE".to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x90 => "NUMLOCK".to_string(),
+        0x91 => "SCROLL".to_string(),
+        0xA0 => "LSHIFT".to_string(),
+        0xA1 => "RSHIFT".to_string(),
+        0xA2 => "LCTRL".to_string(),
+        0xA3 => "RCTRL".to_string(),
+        0xA4 => "LALT".to_string(),
+        0xA5 => "RALT".to_string(),
+        0xA6 => "BROWSER BACK".to_string(),
+        0xA7 => "BROWSER FORWARD".to_string(),
+        0xA8 => "BROWSER REFRESH".to_string(),
+        0xA9 => "BROWSER STOP".to_string(),
+        0xAA => "BROWSER SEARCH".to_string(),
+        0xAB => "BROWSER FAVORITES".to_string(),
+        0xAC => "BROWSER HOME".to_string(),
+        0xAD => "VOLUME MUTE".to_string(),
+        0xAE => "VOLUME DOWN".to_string(),
+        0xAF => "VOLUME UP".to_string(),
+        0xB0 => "MEDIA NEXT".to_string(),
+        0xB1 => "MEDIA PREV".to_string(),
+        0xB2 => "MEDIA STOP".to_string(),
+        0xB3 => "MEDIA PLAY".to_string(),
+        0xB4 => "LAUNCH MAIL".to_string(),
+        0xB5 => "LAUNCH MEDIA".to_string(),
+        0xB6 => "LAUNCH APP1".to_string(),
+        0xB7 => "LAUNCH APP2".to_string(),
+        0xBA => "OEM_1".to_string(),
+        0xBB => "OEM_PLUS".to_string(),
+        0xBC => "OEM_COMMA".to_string(),
+        0xBD => "OEM_MINUS".to_string(),
+        0xBE => "OEM_PERIOD".to_string(),
+        0xBF => "OEM_2".to_string(),
+        0xC0 => "OEM_3".to_string(),
+        0xDB => "OEM_4".to_string(),
+        0xDC => "OEM_5".to_string(),
+        0xDD => "OEM_6".to_string(),
+        0xDE => "OEM_7".to_string(),
+        0xDF => "OEM_8".to_string(),
+        0xE2 => "OEM_102".to_string(),
+        0xE5 => "PROCESSKEY".to_string(),
+        0xF6 => "ATTN".to_string(),
+        0xF7 => "CRSEL".to_string(),
+        0xF8 => "EXSEL".to_string(),
+        0xF9 => "EREOF".to_string(),
+        0xFA => "PLAY".to_string(),
+        0xFB => "ZOOM".to_string(),
+        0xFC => "PA1".to_string(),
+        0xFD => "OEM_CLEAR".to_string(),
+        _ => "Unknown".to_string(),
     }
 }
+
+/// Retail `hotkeys.dc.toml` comment header (`DirectorsCut.dll!0x100e54a0`).
+const DC_HOTKEYS_HEADER: &str = "\
+# ------------- RBR Directors Cut Hotkeys Configuration -------------\n\
+# \n\
+# UTF-8 Encoding\n\
+# \n\
+# \n\
+# Important: When setting your hotkeys, proceed with caution to avoid conflicts with built - in shortcuts.\n\
+# Modifying hotkeys may lead to unforeseen behavior in visualizations or other issues.\n\
+# To revert to default settings, you may restore the plugin to its factory configuration via the menu.\n\
+# \n\
+# You must restart RBR if you want to apply the changes in this config.\n\
+# \n\
+# \n\
+# \n\
+# -------------------- How to change hotkeys ---------------------\n\
+# \n\
+# Use the hex-values for the keyboard hotkey from:\n\
+# https://learn.microsoft.com/de-de/windows/win32/inputdev/virtual-key-codes\n\
+# \n\
+# \n\
+# You can either take the decimal or the hex values for 'vkCode'.\n\
+# Factory hotkey are shown in decimal values.\n\
+# \n\
+# Example: Change to the next cam with F4 using hex-values:\n\
+# \n\
+# [CHANGE_CAM_NEXT]\n\
+# vkCode = 0x73\n\
+# \n\
+# \n\
+# You can add modifiers by adding 'ctrl' and 'shift' flags, e.g.:\n\
+# \n\
+# [CHANGE_CAM_NEXT]\n\
+# vkCode = 0x73\n\
+# ctrl = true\n\
+# shift = true\n\
+# \n\
+# \n\
+# Freecam hotkeys do not support Ctrl or Shift modifiers.\n\
+# \n\
+# \n\
+# -------------------------------- END ------------------------------\n\n";
 
 /// Complete table of 26 `hotkeys.dc.toml` action bindings (`0x10035a60` / `0x1003cf60`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -785,6 +932,7 @@ impl DcHotkeys {
         if action.is_continuous_key() {
             binding.ctrl = false;
             binding.shift = false;
+            binding.alt = false;
         }
         self.bindings[action.index()] = binding;
     }
@@ -794,15 +942,22 @@ impl DcHotkeys {
         self.get(action).display_string()
     }
 
-    /// Parses `hotkeys.dc.toml` (`0x1003cf60`). If `version != "1.0.9"` or TOML is invalid,
-    /// falls back to factory defaults and returns `migrated = true`.
+    /// Parses `hotkeys.dc.toml` matching `0x1003cf60..0x1003d1db`:
+    /// - Missing/malformed or `< 1.0.8`: resets to factory defaults (`migrated = true`).
+    /// - `1.0.8 <= ver < 1.0.9`: preserves user bindings and migrates default keys for
+    ///   `ToggleFreecamMode` (`0x79 -> 0x77`), `CamSpecialA1/B1` (`0x31 -> 0x32`), and
+    ///   `CamSpecialA2/B2` (`0x32 -> 0x33`), returning `migrated = true`.
+    /// - `ver >= 1.0.9`: preserves user bindings (`migrated = false`).
     #[must_use]
     pub fn parse_toml(text: &str) -> (Self, bool) {
         let Ok(root) = parse_toml_document("hotkeys.dc.toml", text) else {
             return (Self::default(), true);
         };
         let ver = root.get("version").and_then(TomlValue::as_str).unwrap_or("");
-        if ver != DC_HOTKEYS_VERSION {
+        let Some(semver) = parse_semver_3(ver) else {
+            return (Self::default(), true);
+        };
+        if semver < (1, 0, 8) {
             return (Self::default(), true);
         }
         let mut out = Self::default();
@@ -829,23 +984,53 @@ impl DcHotkeys {
                         .and_then(TomlValue::as_bool)
                         .unwrap_or(false)
                 };
-                out.bindings[action.index()] = DcKeyBinding::new(vk as u32, ctrl, shift);
+                let alt = if action.is_continuous_key() {
+                    false
+                } else {
+                    tbl.get("alt")
+                        .and_then(TomlValue::as_bool)
+                        .unwrap_or(false)
+                };
+                out.bindings[action.index()] = DcKeyBinding::with_alt(vk as u32, ctrl, shift, alt);
             }
+        }
+        if semver < (1, 0, 9) {
+            // Exact `0x1003d11e..0x1003d1db` migration table (`1.0.8 -> 1.0.9`).
+            if out.bindings[DcHotkeyAction::ToggleFreecamMode.index()].vk_code == 0x79 {
+                out.bindings[DcHotkeyAction::ToggleFreecamMode.index()].vk_code = 0x77;
+            }
+            if out.bindings[DcHotkeyAction::CamSpecialA1.index()].vk_code == 0x31 {
+                out.bindings[DcHotkeyAction::CamSpecialA1.index()].vk_code = 0x32;
+            }
+            if out.bindings[DcHotkeyAction::CamSpecialB1.index()].vk_code == 0x31 {
+                out.bindings[DcHotkeyAction::CamSpecialB1.index()].vk_code = 0x32;
+            }
+            if out.bindings[DcHotkeyAction::CamSpecialA2.index()].vk_code == 0x32 {
+                out.bindings[DcHotkeyAction::CamSpecialA2.index()].vk_code = 0x33;
+            }
+            if out.bindings[DcHotkeyAction::CamSpecialB2.index()].vk_code == 0x32 {
+                out.bindings[DcHotkeyAction::CamSpecialB2.index()].vk_code = 0x33;
+            }
+            out.version = DC_HOTKEYS_VERSION.to_string();
+            return (out, true);
         }
         (out, false)
     }
 
-    /// Serializes `hotkeys.dc.toml` matching `0x1003aa00`.
+    /// Serializes `hotkeys.dc.toml` matching `0x1003ad80..0x1003ae99` (retail header + decimal `vkCode`).
     #[must_use]
     pub fn to_toml_string(&self) -> String {
-        let mut out = format!("version = \"{DC_HOTKEYS_VERSION}\"\n\n");
+        let mut out = format!("{DC_HOTKEYS_HEADER}version = \"{DC_HOTKEYS_VERSION}\"\n\n");
         for action in DcHotkeyAction::ALL {
             let b = self.get(action);
             out.push_str(&format!("[{}]\n", action.toml_section()));
-            out.push_str(&format!("vkCode = 0x{:02x}\n", b.vk_code));
+            out.push_str(&format!("vkCode = {}\n", b.vk_code));
             if !action.is_continuous_key() {
                 out.push_str(&format!("ctrl = {}\n", b.ctrl));
                 out.push_str(&format!("shift = {}\n", b.shift));
+                if b.alt {
+                    out.push_str("alt = true\n");
+                }
             }
             out.push('\n');
         }
@@ -986,9 +1171,9 @@ impl Default for DcSavedView {
     fn default() -> Self {
         Self {
             pos: [0.0; 3],
-            rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            fov: 75.0,
-            near: 0.5,
+            rot: [0.0; 9],
+            fov: 0.0,
+            near: 0.0,
             is_valid: false,
         }
     }
@@ -1123,21 +1308,15 @@ fn fb_read_vec3(data: &[u8], table_pos: usize) -> [f32; 3] {
 }
 
 fn fb_read_mat3(data: &[u8], table_pos: usize) -> [f32; 9] {
-    let mut out = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    let mut any_present = false;
     let mut vals = [0.0f32; 9];
     for (i, slot) in vals.iter_mut().enumerate() {
         if let Some(fp) = fb_table_field_pos(data, table_pos, 4 + i * 2)
             && let Some(v) = fb_read_f32(data, fp)
         {
             *slot = v;
-            any_present = true;
         }
     }
-    if any_present {
-        out = vals;
-    }
-    out
+    vals
 }
 
 impl DcSavedViews {
@@ -1227,11 +1406,11 @@ impl DcSavedViews {
             b.push_u32(0);
             let rot_field = b.buf.len();
             b.push_u32(0);
-            b.push_f32(if view.fov.is_finite() { view.fov } else { 75.0 });
+            b.push_f32(if view.fov.is_finite() { view.fov } else { 0.0 });
             b.push_f32(if view.near.is_finite() {
                 view.near
             } else {
-                0.5
+                0.0
             });
             b.push_u8(u8::from(view.is_valid));
             b.align(4);
@@ -1282,12 +1461,6 @@ impl DcSavedViews {
             .and_then(|fp| fb_follow_uoffset(data, fp))
             .and_then(|sp| fb_read_string(data, sp))
             .unwrap_or_else(|| DC_VIEWS_VERSION.to_string());
-        if version != DC_VIEWS_VERSION {
-            return Err(FormatError::InvalidData {
-                context: "DirectorsCut views",
-                detail: format!("unsupported views version {version:?}"),
-            });
-        }
 
         let mut out = Self {
             version,
@@ -1310,15 +1483,13 @@ impl DcSavedViews {
                     .map_or([0.0; 3], |tp| fb_read_vec3(data, tp));
                 let rot = fb_table_field_pos(data, view_pos, 6)
                     .and_then(|fp| fb_follow_uoffset(data, fp))
-                    .map_or(DcSavedView::default().rot, |tp| fb_read_mat3(data, tp));
+                    .map_or([0.0; 9], |tp| fb_read_mat3(data, tp));
                 let fov = fb_table_field_pos(data, view_pos, 8)
                     .and_then(|fp| fb_read_f32(data, fp))
-                    .unwrap_or(75.0)
-                    .clamp(0.5, 180.0);
+                    .unwrap_or(0.0);
                 let near = fb_table_field_pos(data, view_pos, 10)
                     .and_then(|fp| fb_read_f32(data, fp))
-                    .unwrap_or(0.5)
-                    .clamp(0.01, 5.0);
+                    .unwrap_or(0.0);
                 let is_valid = fb_table_field_pos(data, view_pos, 12)
                     .and_then(|fp| data.get(fp).copied())
                     .is_some_and(|b| b != 0);
@@ -1396,29 +1567,30 @@ impl DcCarCameraData {
     pub fn parse_car_ini(text: &str) -> Self {
         let doc = IniDoc::parse_str(text);
         let mut out = Self::default();
+        // Retail `0x1001e21a..0x1001e233` & `0x1001e47a..0x1001e493`: swap Y <-> Z
+        // from LH Y-up car INI (`X, Y_up, Z_fwd`) into RH Z-up (`X, Z_fwd, Y_up`).
         if let Some(raw) = doc.get("Point_Center", "Pos")
             && let Some(v) = parse_car_ini_vec3(raw)
         {
-            out.point_center = v;
+            out.point_center = [v[0], v[2], v[1]];
         }
         if let Some(raw) = doc.get("Cam_internal", "Pos")
             && let Some(v) = parse_car_ini_vec3(raw)
         {
-            out.cam_internal_pos = v;
+            out.cam_internal_pos = [v[0], v[2], v[1]];
         }
+        // Retail `0x1001e6a7..0x1001e6bf` & `0x1001e8c7..0x1001e8df`: `atof(FOV) * 180 / PI` unclamped.
         if let Some(raw) = doc.get("Cam_internal", "FOV")
             && let Ok(rad) = raw.trim().parse::<f32>()
             && rad.is_finite()
-            && rad > 0.0
         {
-            out.cam_internal_fov_deg = rad.to_degrees().clamp(1.0, 179.0);
+            out.cam_internal_fov_deg = rad.to_degrees();
         }
         if let Some(raw) = doc.get("Cam_external", "FOV")
             && let Ok(rad) = raw.trim().parse::<f32>()
             && rad.is_finite()
-            && rad > 0.0
         {
-            out.cam_external_fov_deg = rad.to_degrees().clamp(1.0, 179.0);
+            out.cam_external_fov_deg = rad.to_degrees();
         }
         out
     }
@@ -1467,6 +1639,9 @@ mod tests {
         };
 
         let ini = cfg.to_ini_string();
+        // Retail `0x100e1384`/`0x100e1380` serializes bools as `1`/`0`.
+        assert!(ini.contains("skipTutorial = 1\n"));
+        assert!(ini.contains("logKeyPressAction = 0\n"));
         let (parsed, migrated) = DcConfig::parse_ini(&ini);
         assert!(!migrated);
         assert!(parsed.skip_tutorial);
@@ -1480,9 +1655,19 @@ mod tests {
         assert!((parsed.mouse_rotation_precision - 5.0).abs() < 1e-6);
         assert_eq!(parsed.menu_background_opacity, 180);
 
-        // Outdated version resets to defaults with migrated = true (`0x10023fc0`).
+        // Out-of-range float/int restores factory default instead of clamping (`0x100972a3`),
+        // and `atoi("true") == 0` reads as `false` (`0x10096d9e`).
+        let (oor, oor_mig) = DcConfig::parse_ini(
+            "[General]\nconfigVersion = 1.0.5\nskipTutorial = true\ndefaultChaseCamFov = 999.0\n[Style]\nmenuBackgroundOpacity = 999\n",
+        );
+        assert!(!oor_mig, "semver >= 1.0.4 must not reset");
+        assert!(!oor.skip_tutorial, "atoi(\"true\") == 0");
+        assert!((oor.default_chase_cam_fov - 75.0).abs() < 1e-6);
+        assert_eq!(oor.menu_background_opacity, 105);
+
+        // Outdated version (< 1.0.4) resets to defaults with migrated = true (`0x10023fc0`).
         let (old_parsed, old_migrated) =
-            DcConfig::parse_ini("[General]\nconfigVersion = 1.0.3\nskipTutorial = true\n");
+            DcConfig::parse_ini("[General]\nconfigVersion = 1.0.3\nskipTutorial = 1\n");
         assert!(old_migrated);
         assert!(!old_parsed.skip_tutorial);
     }
@@ -1495,24 +1680,53 @@ mod tests {
         assert_eq!(hk.display(DcHotkeyAction::ChangeCamPrevious), "Shift + TAB");
         assert_eq!(hk.display(DcHotkeyAction::CamSpecialA1), "Ctrl + 2");
         assert_eq!(hk.display(DcHotkeyAction::EsdfMoveForward), "E");
+        assert_eq!(vk_display_name(0x2D), "INS");
+        assert_eq!(vk_display_name(0x2E), "DEL");
+        assert_eq!(vk_display_name(0x2C), "PRTSC");
+        assert_eq!(vk_display_name(0x60), "NUM0");
+        assert_eq!(vk_display_name(0x6A), "MULTIPLY");
+        assert_eq!(vk_display_name(0x7C), "F13");
+        assert_eq!(vk_display_name(0xBA), "OEM_1");
+        assert_eq!(vk_display_name(0x08), "Backspace");
+        assert_eq!(vk_display_name(0x21), "Page Up");
+        assert_eq!(vk_display_name(0xFF), "Unknown");
 
         hk.set(
             DcHotkeyAction::ToggleFreecam,
-            DcKeyBinding::new(0x79, true, false),
+            DcKeyBinding::with_alt(0x79, true, false, true),
         );
         hk.set(
             DcHotkeyAction::EsdfMoveForward,
-            DcKeyBinding::new(0x57, true, true), // continuous key strips modifiers
+            DcKeyBinding::with_alt(0x57, true, true, true), // continuous key strips modifiers
         );
         assert!(!hk.get(DcHotkeyAction::EsdfMoveForward).ctrl);
         assert!(!hk.get(DcHotkeyAction::EsdfMoveForward).shift);
+        assert!(!hk.get(DcHotkeyAction::EsdfMoveForward).alt);
 
         let toml = hk.to_toml_string();
+        assert!(toml.contains("# Factory hotkey are shown in decimal values."));
+        assert!(toml.contains("vkCode = 121\n"));
+        assert!(toml.contains("alt = true\n"));
         let (parsed, migrated) = DcHotkeys::parse_toml(&toml);
         assert!(!migrated);
         assert_eq!(parsed, hk);
 
-        let (bad, bad_mig) = DcHotkeys::parse_toml("version = \"1.0.8\"\n[TOGGLE_FREECAM]\nvkCode = 0x41\n");
+        // 1.0.8 preserves custom binds while migrating default ToggleFreecamMode / CamSpecial* keys.
+        let (mig108, did_mig) = DcHotkeys::parse_toml(
+            "version = \"1.0.8\"\n\
+             [TOGGLE_FREECAM]\nvkCode = 65\n\
+             [TOGGLE_FREECAM_MODE]\nvkCode = 0x79\n\
+             [CAM_SPECIAL_A1]\nvkCode = 0x31\nctrl = true\n\
+             [CAM_SPECIAL_B2]\nvkCode = 0x32\nshift = true\n",
+        );
+        assert!(did_mig);
+        assert_eq!(mig108.get(DcHotkeyAction::ToggleFreecam).vk_code, 65);
+        assert_eq!(mig108.get(DcHotkeyAction::ToggleFreecamMode).vk_code, 0x77);
+        assert_eq!(mig108.get(DcHotkeyAction::CamSpecialA1).vk_code, 0x32);
+        assert_eq!(mig108.get(DcHotkeyAction::CamSpecialB2).vk_code, 0x33);
+
+        // < 1.0.8 resets to defaults.
+        let (bad, bad_mig) = DcHotkeys::parse_toml("version = \"1.0.7\"\n[TOGGLE_FREECAM]\nvkCode = 65\n");
         assert!(bad_mig);
         assert_eq!(bad, DcHotkeys::default());
     }
@@ -1538,8 +1752,19 @@ mod tests {
         let bytes = views.to_flatbuffers_bytes();
         let decoded = DcSavedViews::from_flatbuffers_bytes(&bytes).expect("decode FlatBuffers");
         assert_eq!(decoded, views);
+        // Empty slot defaults match retail `0x10026225` (zeroed rot/fov/near).
+        assert_eq!(decoded.slots[1].rot, [0.0; 9]);
+        assert_eq!(decoded.slots[1].fov, 0.0);
+        assert_eq!(decoded.slots[1].near, 0.0);
 
-        // Truncated / invalid version buffers must fail cleanly without panicking.
+        // Non-"1.0.0" version string must not hard-error (`0x10026590`).
+        let mut v2 = views.clone();
+        v2.version = "2.0.0".to_string();
+        let decoded_v2 =
+            DcSavedViews::from_flatbuffers_bytes(&v2.to_flatbuffers_bytes()).expect("v2 views");
+        assert_eq!(decoded_v2.version, "2.0.0");
+
+        // Truncated buffers must fail cleanly without panicking.
         assert!(DcSavedViews::from_flatbuffers_bytes(&[]).is_err());
         assert!(DcSavedViews::from_flatbuffers_bytes(&bytes[..6]).is_err());
     }
@@ -1574,11 +1799,26 @@ mod tests {
 
     #[test]
     fn dc_car_camera_data_parses_shipped_car_ini() {
+        let synthetic = "[Point_Center]\nPos = 0.000000 0.607334 -1.188537\n\
+                         [Cam_internal]\nPos = 0.339627 1.014271 -1.266099\nFOV = 1.2\n\
+                         [Cam_external]\nFOV = 3.5\n";
+        let s = DcCarCameraData::parse_car_ini(synthetic);
+        // Retail `0x1001e21a` & `0x1001e47a` swap Y <-> Z (`[f0, f2, f1]`).
+        assert!((s.point_center[0] - 0.0).abs() < 1e-6);
+        assert!((s.point_center[1] - (-1.188_537)).abs() < 1e-6);
+        assert!((s.point_center[2] - 0.607_334).abs() < 1e-6);
+        assert!((s.cam_internal_pos[0] - 0.339_627).abs() < 1e-6);
+        assert!((s.cam_internal_pos[1] - (-1.266_099)).abs() < 1e-6);
+        assert!((s.cam_internal_pos[2] - 1.014_271).abs() < 1e-6);
+        assert!((s.cam_external_fov_deg - 3.5f32.to_degrees()).abs() < 1e-4);
+
         let game_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
         if !game_root.join("Cars/impreza03/impreza03.ini").is_file() {
             return;
         }
         let data = DcCarCameraData::load_for_car_path(&game_root, "Cars/impreza03/impreza03.sgc");
+        assert!(data.point_center[2] > 0.0, "Z must be positive car height after Y<->Z swap");
+        assert!(data.point_center[1] < 0.0, "Y must be negative car forward after Y<->Z swap");
         assert!(data.cam_internal_fov_deg > 20.0 && data.cam_internal_fov_deg < 140.0);
         assert!(data.cam_external_fov_deg > 20.0 && data.cam_external_fov_deg < 140.0);
     }

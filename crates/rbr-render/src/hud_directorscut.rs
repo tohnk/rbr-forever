@@ -174,6 +174,8 @@ pub struct DcHudDebugData {
     pub car_rel_yaw_deg: f32,
     pub on_screen_ndc: [f32; 2],
     pub chase_blend: f32,
+    pub helmet_yaw_deg: f32,
+    pub helmet_pitch_deg: f32,
     pub helmet_blend: f32,
     pub main_loop_id: u32,
     pub replay_loop_id: u32,
@@ -272,12 +274,12 @@ pub(crate) fn draw_directorscut_overlay(
         );
     }
 
-    // 3. Mode Badge top-center/left (`0x10054e70`)
+    // 3. Mode Badge top-center/left (`0x10054e70`, `0x10062016` = "RECORDING")
     if let Some(badge) = dc.mode_badge {
         let (lbl, col) = match badge {
             DcHudModeBadge::Action => ("ACTION MODE", col_green),
             DcHudModeBadge::Setup => ("SETUP MODE", col_yellow),
-            DcHudModeBadge::Recording => ("REC", col_crimson),
+            DcHudModeBadge::Recording => ("RECORDING", col_crimson),
         };
         let bw = b.text_width(lbl, 1.45 * unit) + 22.0 * unit;
         let bh = 26.0 * unit;
@@ -320,9 +322,9 @@ pub(crate) fn draw_directorscut_overlay(
         b.text(fx + 12.0 * unit, fy + 6.5 * unit, &line, 1.05 * unit, col_white);
     }
 
-    // 5. 2.5 s FOV & Near On-Screen HUD (`0x1007bc30`)
+    // 5. 2.5 s FOV & Near On-Screen HUD (`0x1007bc30`, `'%.1f'` @ `0x1007c10d`/`0x1007c37d`)
     if let Some((fov, near)) = dc.fov_near_hud {
-        let txt = format!("FOV: {fov:.2} deg   NEAR: {near:.2} m");
+        let txt = format!("FOV: {fov:.1} deg   NEAR: {near:.1} m");
         let w = b.text_width(&txt, 1.3 * unit) + 24.0 * unit;
         let h = 28.0 * unit;
         let x = sw - w - 18.0 * unit;
@@ -369,30 +371,38 @@ pub(crate) fn draw_directorscut_overlay(
         }
     }
 
-    // 8. Debug Data Overlay (`Ctrl+H`, `0x100793b0`)
+    // 8. Debug Data Overlay (`Ctrl+H`, `0x10079634..0x1007bb6a`: exact 16 rows + header)
     if let Some(dbg) = &dc.debug_data {
-        let rows = [
-            format!("Cam X: {:.2}  Y: {:.2}  Z: {:.2}", dbg.cam_pos[0], dbg.cam_pos[1], dbg.cam_pos[2]),
-            format!("Cam Near: {:.3} (Raw {:.3})", dbg.cam_near, dbg.cam_near_raw),
-            format!("Cam FOV: {:.2} deg", dbg.cam_fov),
-            format!("Car Rel. Yaw: {:.1} deg", dbg.car_rel_yaw_deg),
-            format!("On Screen X: {:.2}  Y: {:.2}", dbg.on_screen_ndc[0], dbg.on_screen_ndc[1]),
-            format!("Chase Blend: {:.2}  Head Blend: {:.2}", dbg.chase_blend, dbg.helmet_blend),
-            format!("Main Loop: {}  Replay Loop: {}", dbg.main_loop_id, dbg.replay_loop_id),
+        let rows: [(&str, String); 16] = [
+            ("Cam X [m]", format!("{:.2}", dbg.cam_pos[0])),
+            ("Cam Y [m]", format!("{:.2}", dbg.cam_pos[1])),
+            ("Cam Z [m]", format!("{:.2}", dbg.cam_pos[2])),
+            ("Cam Near [m]", format!("{:.4}", dbg.cam_near)),
+            ("Cam Near Raw [m]", format!("{:.4}", dbg.cam_near_raw)),
+            ("Cam Fov [m]", format!("{:.2}", dbg.cam_fov)),
+            ("Car Rel. Yaw [deg]", format!("{:.2}", dbg.car_rel_yaw_deg)),
+            ("Car Rel. Yaw [deg]", format!("{:.2}", dbg.car_rel_yaw_deg)),
+            ("On Screen X [%]", format!("{:.2}", dbg.on_screen_ndc[0])),
+            ("On Screen Y [%]", format!("{:.2}", dbg.on_screen_ndc[1])),
+            ("Chase Blend [%]", format!("{:.3}", dbg.chase_blend)),
+            ("Main Loop ID [%]", format!("{:.0}", dbg.main_loop_id as f32)),
+            ("Replay Loop ID [%]", format!("{:.0}", dbg.replay_loop_id as f32)),
+            ("Yaw Head", format!("{:.2}", dbg.helmet_yaw_deg)),
+            ("Pitch Head", format!("{:.2}", dbg.helmet_pitch_deg)),
+            ("Blend Head", format!("{:.2}", dbg.helmet_blend)),
         ];
-        let w = 290.0 * unit;
-        let h = rows.len() as f32 * 18.0 * unit + 20.0 * unit;
+        let w = 260.0 * unit;
+        let row_h = 17.0 * unit;
+        let h = (rows.len() as f32 + 1.0) * row_h + 22.0 * unit;
         let x = sw - w - 18.0 * unit;
         let y = 56.0 * unit;
         b.rect(x, y, w, h, panel_bg);
-        for (i, line) in rows.iter().enumerate() {
-            b.text(
-                x + 10.0 * unit,
-                y + 10.0 * unit + i as f32 * 18.0 * unit,
-                line,
-                1.05 * unit,
-                col_lavender,
-            );
+        b.text(x + 10.0 * unit, y + 8.0 * unit, "Debug Data", 1.15 * unit, col_yellow);
+        for (i, (lbl, val)) in rows.iter().enumerate() {
+            let ry = y + 28.0 * unit + i as f32 * row_h;
+            b.text(x + 10.0 * unit, ry, lbl, 1.0 * unit, col_lavender);
+            let vw = b.text_width(val, 1.0 * unit);
+            b.text(x + w - vw - 10.0 * unit, ry, val, 1.0 * unit, col_white);
         }
     }
 
@@ -484,19 +494,17 @@ pub(crate) fn draw_directorscut_overlay(
                 b.text(nx + 10.0 * unit, ny + 8.0 * unit + i as f32 * 18.0 * unit, l, 1.1 * unit, col_green);
             }
         }
-        if tut.show_compass_example {
-            draw_dc_compass(b, atlas, 35.0, 42.0, sw, sh, unit, panel_bg, col_white, col_green);
-        }
-        if tut.show_fov_near_example {
-            let txt = "FOV: 50.00 deg   NEAR: 0.50 m";
-            let fw = b.text_width(txt, 1.2 * unit) + 20.0 * unit;
-            b.rect(sw - fw - 18.0 * unit, 18.0 * unit, fw, 26.0 * unit, panel_bg);
-            b.text(sw - fw - 8.0 * unit, 24.0 * unit, txt, 1.2 * unit, col_yellow);
-        }
+        // Page 7 (`0x1008e138`) activates live `dc.fov_near_hud` and Page 8 (`0x1008e187`) activates
+        // live `dc.compass` in `build_overlay_snapshot`, drawn in sections 5 & 6 above.
+        let footer = if tut.page_idx + 1 >= tut.page_count {
+            "Press Space to finish"
+        } else {
+            "Press Space to continue"
+        };
         b.text(
             x + 20.0 * unit,
             y + h - 28.0 * unit,
-            "Press [SPACE] to continue  |  [BACKSPACE] to close",
+            footer,
             1.1 * unit,
             col_lavender,
         );
@@ -605,7 +613,11 @@ fn draw_dc_compass(
     }
     let dist_txt = format!("{dist_m:.0}");
     let dw = b.text_width(&dist_txt, 1.4 * unit);
-    b.text(cx - dw * 0.5, cy - 8.0 * unit, &dist_txt, 1.4 * unit, col_green);
+    b.text(cx - dw * 0.5, cy - 11.0 * unit, &dist_txt, 1.4 * unit, col_green);
+    // Retail `0x10022847..0x100228d6`: separate `"m"` unit label in `0xdcffffff` below distance integer.
+    let unit_txt = "m";
+    let uw = b.text_width(unit_txt, 1.0 * unit);
+    b.text(cx - uw * 0.5, cy + 7.0 * unit, unit_txt, 1.0 * unit, col_white);
     let lbl = "Car Compass";
     let lw = b.text_width(lbl, 1.05 * unit);
     b.text(cx - lw * 0.5, cy + diam * 0.5 + 4.0 * unit, lbl, 1.05 * unit, col_white);
