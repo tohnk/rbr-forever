@@ -148,6 +148,7 @@ pub struct DxvkConfOverrides {
 impl DxvkConfOverrides {
     #[must_use]
     pub fn parse(input: &str) -> Self {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut out = Self::default();
         for raw_line in input.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();

@@ -9440,6 +9440,13 @@ fn configure_session_rules_for_menu(session: &mut StageSession, menu: &LauncherM
     session.mode_allows_outside_assistance = !(is_champ && season_tier >= 3);
     let is_school = matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. });
     session.is_rally_school = is_school;
+    if is_school {
+        session.rally_school_start_triggered = false;
+        if matches!(session.phase, rbr_gameplay::StagePhase::Countdown { .. }) {
+            session.phase = rbr_gameplay::StagePhase::Running;
+            session.banner = None;
+        }
+    }
     session.set_stop_control_enabled(!is_school);
 }
 
@@ -10559,6 +10566,13 @@ impl ViewerApp {
                 ed.wheel_accum = 0.0;
             }
             self.input_mgr.stop_ffb();
+            // `R1-A6-3`: Pause live vehicle audio immediately on focus loss so minimized/suspended
+            // windows (where `RedrawRequested` returns before `update_frame`) go silent right away.
+            if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                audio.set_vehicle_paused(true);
+            }
         } else {
             self.last_frame = Instant::now();
         }
@@ -38882,7 +38896,22 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         });
         assert!(app.rig.is_some());
         let steps_before = app.rig.as_ref().unwrap().sim.state.physics_steps;
+        if let Some(rig) = app.rig.as_mut() {
+            let audio = rig
+                .audio
+                .get_or_insert_with(|| rbr_audio::AudioEngine::new(std::path::Path::new(""), "test", true));
+            audio.set_vehicle_paused(false);
+        }
         app.handle_window_focus_headless(false);
+        // `R1-A6-3`: Even BEFORE `update_frame` runs (e.g. minimized/suspended window), focus loss
+        // pauses vehicle audio immediately on `self.rig`.
+        assert!(
+            app.rig
+                .as_ref()
+                .and_then(|r| r.audio.as_ref())
+                .is_some_and(rbr_audio::AudioEngine::vehicle_paused),
+            "R1-A6-3: focus loss must pause live vehicle audio immediately before update_frame"
+        );
         app.update_frame(0.05);
         assert_eq!(
             app.rig.as_ref().unwrap().sim.state.physics_steps,

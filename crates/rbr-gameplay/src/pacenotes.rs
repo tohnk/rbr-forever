@@ -1901,19 +1901,54 @@ mod tests {
             "A4-1: explicit DISTANCE_CALL (13) uses dl=1 and skips empty-link 0x0ff8 to measure 60 m (stock bucket 70)"
         );
 
-        // A4-O2-4 (`PaceNote.dll!0x10033f34`): `0x0feb` (`EMPTY_CALL`) suppresses implicit
-        // short-link (`dl=0`), whereas `0x0fea` (`CALLOUT_ADJUST`) is skipped by `find_link_target_after`!
-        let cat2 = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        // A4-O2-4 + R1-A4-3 (`PaceNote.dll!0x10033f34`): register BOTH `0x0fea` (`CALLOUT_ADJUST`)
+        // and `0x0feb` (`EMPTY_CALL`) with explicit `Suppress` `link_hint` in `cat2`, proving
+        // `CALLOUT_ADJUST_NOTE_ID` is explicitly skipped even when `format_callout(0x0fea, 0)` is
+        // `Some(...)`, while `EMPTY_CALL` suppresses `dl=0` implicit links and is skipped by
+        // `DISTANCE_CALL (13)` (`dl=1`)!
+        let mut cat2 = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        for (id, key) in [
+            (super::CALLOUT_ADJUST_NOTE_ID, "CALLOUT_ADJUST"),
+            (super::EMPTY_CALL_NOTE_ID, "EMPTY_CALL"),
+        ] {
+            cat2.insert_def(rbr_formats::pacenote::PaceNoteDef {
+                id,
+                key: key.to_string(),
+                label: key.to_string(),
+                short_code: key.to_string(),
+                sound_file: None,
+                sound_files: Vec::new(),
+                link_hint: rbr_formats::pacenote::PaceNoteLinkHint::Suppress,
+                severity: rbr_formats::pacenote::NoteSeverity::Info,
+                direction: rbr_formats::pacenote::NoteDirection::None,
+                category: rbr_formats::pacenote::PaceNoteCategory::Links,
+                standard_fallback_id: None,
+            });
+        }
+        assert!(
+            cat2.format_callout(super::CALLOUT_ADJUST_NOTE_ID, 0).is_some(),
+            "R1-A4-3: catalog must define CALLOUT_ADJUST (0x0fea) so skip test discriminates"
+        );
         let mut sched2 = PaceNoteScheduler::new(
             vec![
-                // Intervening `EMPTY_CALL (0x0feb)`: suppresses implicit short-link!
+                // Intervening `EMPTY_CALL (0x0feb)`: suppresses implicit short-link (`dl=0`),
+                // while explicit `DISTANCE_CALL (13)` (`dl=1`) skips it to measure `60 m` -> bucket 70.
                 DlsCalloutNote { distance_m: 100.0, note_id: 3, flags: 0 },
                 DlsCalloutNote { distance_m: 105.0, note_id: super::EMPTY_CALL_NOTE_ID, flags: 0 },
                 DlsCalloutNote { distance_m: 112.0, note_id: 9, flags: 0 },
-                // Intervening `CALLOUT_ADJUST (0x0fea)`: skipped, so `Into` links to FIVE LEFT!
+                DlsCalloutNote { distance_m: 200.0, note_id: 3, flags: 0 },
+                DlsCalloutNote { distance_m: 205.0, note_id: 13, flags: 0 },
+                DlsCalloutNote { distance_m: 207.0, note_id: super::EMPTY_CALL_NOTE_ID, flags: 0 },
+                DlsCalloutNote { distance_m: 265.0, note_id: 9, flags: 0 },
+                // Intervening `CALLOUT_ADJUST (0x0fea)`: skipped by `dl=0` (`Into` links across it)
+                // AND skipped by `dl=1` (`DISTANCE_CALL (13)` measures `60 m` -> bucket 70)!
                 DlsCalloutNote { distance_m: 300.0, note_id: 3, flags: 0 },
                 DlsCalloutNote { distance_m: 305.0, note_id: super::CALLOUT_ADJUST_NOTE_ID, flags: 0 },
                 DlsCalloutNote { distance_m: 312.0, note_id: 9, flags: 0 },
+                DlsCalloutNote { distance_m: 400.0, note_id: 3, flags: 0 },
+                DlsCalloutNote { distance_m: 405.0, note_id: 13, flags: 0 },
+                DlsCalloutNote { distance_m: 407.0, note_id: super::CALLOUT_ADJUST_NOTE_ID, flags: 0 },
+                DlsCalloutNote { distance_m: 465.0, note_id: 9, flags: 0 },
             ],
             cat2,
         );
@@ -1923,12 +1958,26 @@ mod tests {
             note_empty.hud_note.next_link, None,
             "A4-O2-4: intervening EMPTY_CALL (0x0feb) must suppress implicit short-link"
         );
+        let e_empty_dc = sched2.update(185.0, 15.0, 0.016);
+        let dc_empty = e_empty_dc.iter().find(|e| (e.hud_note.note_distance_m - 200.0).abs() < 0.1).unwrap();
+        assert_eq!(
+            dc_empty.hud_note.next_gap_m,
+            Some(70),
+            "R1-A4-3: DISTANCE_CALL (13) with dl=1 must skip EMPTY_CALL (0x0feb) to measure 60 m"
+        );
         let e_adj = sched2.update(285.0, 15.0, 0.016);
         let note_adj = e_adj.iter().find(|e| (e.hud_note.note_distance_m - 300.0).abs() < 0.1).unwrap();
         assert_eq!(
             note_adj.hud_note.next_link,
             Some(PaceNoteLink::Into),
-            "A4-O2-4: intervening CALLOUT_ADJUST (0x0fea) must be skipped so Into links across it"
+            "R1-A4-3: intervening CALLOUT_ADJUST (0x0fea) with Suppress def must still be skipped so Into links across it"
+        );
+        let e_adj_dc = sched2.update(385.0, 15.0, 0.016);
+        let dc_adj = e_adj_dc.iter().find(|e| (e.hud_note.note_distance_m - 400.0).abs() < 0.1).unwrap();
+        assert_eq!(
+            dc_adj.hud_note.next_gap_m,
+            Some(70),
+            "R1-A4-3: DISTANCE_CALL (13) with dl=1 must skip CALLOUT_ADJUST (0x0fea) to measure 60 m"
         );
     }
 }

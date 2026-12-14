@@ -545,6 +545,13 @@ pub struct StageSession {
     /// True during Rally School lessons (`[CGameflow] == 7`, `RBR!0x005662c0`): `OnRetireCar`
     /// aborts immediately (`0x00566314`) instead of running Rescue Helicopter / `1.0 s` OffStage countdowns.
     pub is_rally_school: bool,
+    /// Tracks whether the Rally School `.dls` `Start (21)` driveline trigger (`RBR!0x004785d9..0x004785f7`)
+    /// has fired (`[CHUD+0x144] = 0`). While `is_rally_school && !rally_school_start_triggered`,
+    /// `CHUD::UpdateTimer` (`0x00573ea3`) leaves `race_time_s` / `hud_clock_s` paused (`R1-A4-1`).
+    pub rally_school_start_triggered: bool,
+    /// Unpaused running-phase elapsed time (`CGameTimer` `[0x1659b70]+0x40`, `RBR!0x004a0290`),
+    /// independent of Rally School `[CHUD+0x144]` HUD timer pause (`0x004e9b1e` 5.0 s retirement guard).
+    stage_elapsed_s: f32,
     /// Prior jump-start count carried into this Championship stage (`0..=3`, `RBR!0x005d07a0`).
     pub rally_false_starts_prior: u32,
     /// Authored `.dls` Section-8 marshal StopControl sphere (`RBR!0x0047a419` / `0x00478b50`).
@@ -776,6 +783,8 @@ impl StageSession {
             last_car_forward_phys: Vec3::NEG_Y,
             is_championship_rally: false,
             is_rally_school: false,
+            rally_school_start_triggered: false,
+            stage_elapsed_s: 0.0,
             rally_false_starts_prior: 0,
             stop_control_sphere: None,
             stop_control_enabled: false,
@@ -852,8 +861,11 @@ impl StageSession {
         self.wrong_way_active = false;
         self.clear_outside_assistance_and_cinematics();
 
-        // Exact `RBR!0x00566240`, `0x00578e08..0x00578e16` (`A4-O2-3`): Rally School (`[ecx] == 7`)
-        // forces `[CHUD+0x144] = 0` and skips the READY countdown & false-start penalty.
+        // Exact `RBR!0x00566240`, `0x00577357`, `0x00569866`, `0x00578e08..0x00578e16` (`A4-O2-3`,
+        // `R1-A4-1`): Rally School (`[ecx] == 7`) skips the READY countdown & false-start penalty,
+        // while keeping `[CHUD+0x144] = 1` (clock paused) until crossing the `.dls` `Start (21)` trigger.
+        self.rally_school_start_triggered = false;
+        self.stage_elapsed_s = 0.0;
         if self.skip_countdown || self.is_rally_school {
             self.phase = StagePhase::Running;
             self.banner = None;
@@ -1473,13 +1485,15 @@ impl StageSession {
         }
 
         self.sync_clocks_before_write();
-        let was_running = matches!(self.phase, StagePhase::Running);
-        let mut jump_started_this_tick = false;
-        let mut jump_started_before_hud_tick = false;
+        // `A4-O2-3` + `R1-A4-2`: Promote Rally School out of `Countdown` BEFORE capturing
+        // `was_running` so tick 1 runs all `StagePhase::Running` triggers/splits/rollover checks.
         if self.is_rally_school && matches!(self.phase, StagePhase::Countdown { .. }) {
             self.phase = StagePhase::Running;
             self.banner = None;
         }
+        let was_running = matches!(self.phase, StagePhase::Running);
+        let mut jump_started_this_tick = false;
+        let mut jump_started_before_hud_tick = false;
         if let StagePhase::Countdown { remaining_s } = &mut self.phase {
             // `A4-O4-4`: `RBR!0x00579590` is subscribed to `CarMove` and checks `0.0 < rem < 4.0`
             // BEFORE `0x00482619 -> 0x00573d90(dt)` decrements `remaining_s` (and when it fires,
@@ -1560,6 +1574,7 @@ impl StageSession {
                 self.phase = StagePhase::Running;
                 self.race_time_s += dt;
                 self.hud_clock_s += dt;
+                self.stage_elapsed_s += dt;
                 self.record_clock_sync();
                 self.last_beep_sent = Some(0);
                 events.push(StageEvent::CountdownBeep(0));
@@ -1648,13 +1663,28 @@ impl StageSession {
                     }
                 }
             }
+            // Exact `RBR!0x00482619 -> 0x00573d90..0x00573ec3` (`R1-A4-1`): in Rally School,
+            // `[CHUD+0x144]` stays `1` (paused) until the `.dls` `Start (21)` driveline trigger
+            // (`0x00482625 -> 0x00478594..0x004785f7`, `dist > markers.start_m`) clears it.
+            // Meanwhile `CGameTimer` (`0x004a0290`, `stage_elapsed_s`) always advances in `Running`.
             if was_running || jump_started_before_hud_tick {
-                self.race_time_s += dt;
-                self.hud_clock_s += dt;
-                self.record_clock_sync();
+                self.stage_elapsed_s += dt;
+                let rally_school_timer_paused =
+                    self.is_rally_school && !self.rally_school_start_triggered;
+                if !rally_school_timer_paused {
+                    self.race_time_s += dt;
+                    self.hud_clock_s += dt;
+                    self.record_clock_sync();
+                }
             }
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
             let dist = self.projection.distance_m;
+            if self.is_rally_school
+                && !self.rally_school_start_triggered
+                && dist > self.markers.start_m
+            {
+                self.rally_school_start_triggered = true;
+            }
 
             // Check Split 1 & Split 2 crossings.
             if self.split1_s.is_none()
@@ -1889,7 +1919,7 @@ impl StageSession {
                         && vehicle.damage.is_engine_alive();
                     if sampled_this_tick
                         && self.stopped_ticks > 0
-                        && self.race_time_s >= STOPPED_MIN_STAGE_TIME_S
+                        && self.stage_elapsed_s.max(self.race_time_s) >= STOPPED_MIN_STAGE_TIME_S
                     {
                         if vehicle.fatal_acceleration_triggered {
                             // Retail `RBR!0x004e9b33..0x004e9bb9` -> `CGameflow::OnRetireCar` (`0x005662c0`):
@@ -3966,19 +3996,30 @@ mod tests {
             sess.race_time_s
         );
 
-        // A4-O2-3: Rally School (`is_rally_school == true`) skips countdown on `reset()` and never
-        // assesses false-start penalties even when `skip_countdown == false` (`RBR!0x00578e08`).
+        // A4-O2-3 + R1-A4-1 + R1-A4-2: Rally School (`is_rally_school == true`) skips countdown on
+        // `reset()`, never assesses false-start penalties, keeps the clock paused (`[CHUD+0x144]=1`)
+        // while `dist <= markers.start_m` (`0x00573ea3`), unlocks it upon crossing `dist > start_m`
+        // (`0x00478594..0x004785f7`), and executes tick-1 `Running` checks even if promoted from Countdown.
         let mut school = sess.clone();
         school.is_rally_school = true;
+        school.markers.start_m = 40.0;
         school.reset();
         assert_eq!(
             school.phase,
             StagePhase::Running,
             "A4-O2-3: Rally School reset() must enter StagePhase::Running directly"
         );
-        // Even if externally forced into Countdown, update() transitions straight to Running with 0 penalty.
+        assert!(!school.rally_school_start_triggered);
+        // Tick 1 promoted from Countdown while car is airborne (0 wheels grounded) at dist=10 < start_m=40:
+        // R1-A4-2: rollover_timer_s MUST tick on tick 1 (`was_running == true`);
+        // R1-A4-1: race_time_s & hud_clock_s MUST stay 0.0 before crossing Start (21) at 40 m!
         school.phase = StagePhase::Countdown { remaining_s: 3.0 };
-        let school_evs = school.update(&fast_car, &CarInputs::default(), dt);
+        let mut school_car = fast_car.clone();
+        school_car.cog_pos_phys = Vec3::new(0.0, -10.0, 0.5);
+        for w in &mut school_car.wheels {
+            w.grounded = false;
+        }
+        let school_evs = school.update(&school_car, &CarInputs::default(), dt);
         assert!(
             !school.false_start
                 && school.penalties_s == 0.0
@@ -3986,6 +4027,32 @@ mod tests {
                     .iter()
                     .any(|e| matches!(e, StageEvent::FalseStart { .. })),
             "A4-O2-3: Rally School must never trigger FalseStart penalty"
+        );
+        assert!(
+            school.rollover_timer_s > 0.0,
+            "R1-A4-2: tick 1 promoted from Countdown must execute Running updates (rollover_timer_s={})",
+            school.rollover_timer_s
+        );
+        assert_eq!(
+            school.race_time_s, 0.0,
+            "R1-A4-1: Rally School clock must stay paused before Start (21) marker (40 m)"
+        );
+        assert_eq!(school.hud_clock_s, 0.0);
+        // Crossing Start (21) (`dist = 42 m > 40 m` along `-Y`) clears pause on Driveline tick (after UpdateTimer),
+        // then subsequent ticks accrue `race_time_s` / `hud_clock_s`!
+        school_car.cog_pos_phys = Vec3::new(0.0, -42.0, 0.5);
+        let _ = school.update(&school_car, &CarInputs::default(), dt);
+        assert!(school.rally_school_start_triggered);
+        assert_eq!(
+            school.race_time_s, 0.0,
+            "R1-A4-1: crossing frame unlocks [CHUD+0x144] at 0x482625 AFTER 0x482619 UpdateTimer"
+        );
+        let _ = school.update(&school_car, &CarInputs::default(), dt);
+        assert!(
+            (school.race_time_s - dt).abs() < 1e-6 && (school.hud_clock_s - dt).abs() < 1e-6,
+            "R1-A4-1: clock must tick after crossing Start (21) (race={}, hud={})",
+            school.race_time_s,
+            school.hud_clock_s
         );
     }
 }

@@ -1832,5 +1832,71 @@ fn full_game_outer_r2_a2_collision_scrape_zero_zone_and_tyre_temp() {
             sim_zero.state.damage.engine_health, 1.0,
             "A2-O2-2: (0,0) UV-padding moderate impact must not fabricate synthetic 10-zone engine damage"
         );
+
+        // R1-A2-1: `apply_impact_64zone(0, 0)` still executes `catastrophic_engine_kill`
+        // (`zone[0].catastrophic_weight = 0.5`, `RBR!0x004f1390..0x004f13bc`) above
+        // `22_000 * mass_scale` N·s while `def_zone >= 64` remains OOB-guarded (`Clio_R3`).
+        let mut dmg_zero_cat = rbr_physics::VehicleDamageState {
+            damage_difficulty: 3, // Realistic
+            ..rbr_physics::VehicleDamageState::default()
+        };
+        let res_oob = rbr_physics::damage_graph::apply_impact_64zone(
+            &mut dmg_zero_cat,
+            0,
+            64,
+            25_000.0,
+            1_300.0,
+        );
+        assert!(
+            !res_oob.catastrophic_kill && dmg_zero_cat.engine_alive,
+            "R1-A2-1: def_zone >= 64 must remain OOB-guarded"
+        );
+        let res_zero_cat = rbr_physics::damage_graph::apply_impact_64zone(
+            &mut dmg_zero_cat,
+            0,
+            0,
+            25_000.0,
+            1_300.0,
+        );
+        assert!(
+            res_zero_cat.catastrophic_kill
+                && !dmg_zero_cat.engine_alive
+                && dmg_zero_cat.engine_health == 0.0
+                && !dmg_zero_cat.starter_intact
+                && !dmg_zero_cat.electrical_intact,
+            "R1-A2-1: (0,0) high-impulse impact must trigger catastrophic_engine_kill (weight=0.5)"
+        );
+
+        // R1-A2-2: `+BENDABLE` prop contact (`CollisionObjectKind::BendableProp`, e.g. `Metal_Barrier`
+        // id=64, `eHigh=25000`) routes through `apply_scrape_impact_64zone` (`0x0052bb8a -> 0x0052be51`).
+        let surfaces = rbr_physics::SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+        let mut bend_stage = rbr_physics::flat_test_stage_with_surfaces(17, surfaces);
+        bend_stage.add_synthetic_prop_box(
+            Vec3::new(-2.0, -3.5, -0.2),
+            Vec3::new(2.0, -1.8, 2.0),
+            64, // Metal_Barrier (+BENDABLE, eHigh=25000)
+            rbr_physics::CollisionObjectKind::BendableProp,
+        );
+        let mut cfg_bend = sim_scrape.config.clone();
+        cfg_bend.chassis_hull = sim_scrape.config.chassis_hull.clone();
+        let mut sim_bend = VehicleSim::new(
+            cfg_bend,
+            TyreCompound::default_for(StageSurface::Gravel),
+            &bend_stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim_bend.state.damage.damage_difficulty = 3;
+        sim_bend.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+        for _ in 0..16 {
+            sim_bend.step_fixed(&bend_stage, CarInputs::default(), 0.005);
+        }
+        let bend_any_deform = sim_bend.state.damage.deform_zones.iter().any(|&v| v > 0.0);
+        assert!(
+            bend_any_deform
+                || sim_bend.state.damage.windshield_damage > 0.0
+                || sim_bend.state.damage.radiator_damage > 0.0,
+            "R1-A2-2: BendableProp Metal_Barrier contact must inflict scrape damage via 0.08*|F_bend|"
+        );
     }
 }

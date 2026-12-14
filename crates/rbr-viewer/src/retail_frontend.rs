@@ -560,6 +560,7 @@ fn is_enter_confirm_row(menu: &LauncherMenu, page: RetailPageId, idx: usize) -> 
             if let Some(sp) = menu
                 .active_campaign
                 .as_ref()
+                .filter(|_| menu.in_service_park())
                 .and_then(|c| c.active_service_park.as_ref())
             {
                 sp.items.is_empty() || sp.repair_in_progress || idx >= sp.items.len()
@@ -1219,6 +1220,7 @@ pub fn build_retail_frontend_view(
                 && let Some(sp) = menu
                     .active_campaign
                     .as_ref()
+                    .filter(|_| menu.in_service_park())
                     .and_then(|c| c.active_service_park.as_ref())
                 && !sp.items.is_empty()
                 && !sp.repair_in_progress
@@ -3990,6 +3992,17 @@ fn handle_delegated_domain_key(
     can_resume: bool,
 ) -> MenuCommand {
     if matches!(code, KeyCode::Escape | KeyCode::Backspace) {
+        // `R1-A6-1`: Leaving `ServiceParkRepair` back to `RallySeasonHub` (which has `N + 1` rows
+        // without the appended `confirm_idx` row) must clamp `selected_service_item <= N`.
+        if page == RetailPageId::ServiceParkRepair
+            && let Some(sp) = menu
+                .active_campaign
+                .as_ref()
+                .filter(|_| menu.in_service_park())
+                .and_then(|c| c.active_service_park.as_ref())
+        {
+            menu.selected_service_item = menu.selected_service_item.min(sp.items.len());
+        }
         menu.retail_fe.pop_page();
         menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
         return MenuCommand::None;
@@ -4049,7 +4062,7 @@ fn handle_delegated_domain_key(
         {
             let confirm_idx = sp.items.len() + 1;
             if matches!(code, KeyCode::ArrowDown | KeyCode::KeyS)
-                && menu.selected_service_item == sp.items.len()
+                && menu.selected_service_item >= sp.items.len()
             {
                 menu.selected_service_item = confirm_idx;
                 menu.retail_fe.set_selected(page, confirm_idx);
@@ -4141,16 +4154,28 @@ fn dispatch_retail_menu_hit(
     match hit {
         RetailMenuHit::None => (MenuCommand::None, false),
         RetailMenuHit::OskKey(ki) => {
+            let prev = menu.retail_fe.current_page();
             if let Some(o) = menu.retail_fe.osk.as_mut() {
                 o.selected_key = ki;
             }
-            (handle_osk_key(menu, KeyCode::Enter), true)
+            let cmd = handle_osk_key(menu, KeyCode::Enter);
+            let cur = menu.retail_fe.current_page();
+            if cur != prev {
+                sync_page_cursor(menu, cur);
+            }
+            (cmd, true)
         }
         RetailMenuHit::ModalButton(bi) => {
+            let prev = menu.retail_fe.current_page();
             if let Some(m) = menu.retail_fe.modal.as_mut() {
                 m.selected_btn = bi;
             }
-            (handle_modal_key(menu, KeyCode::Enter), true)
+            let cmd = handle_modal_key(menu, KeyCode::Enter);
+            let cur = menu.retail_fe.current_page();
+            if cur != prev {
+                sync_page_cursor(menu, cur);
+            }
+            (cmd, true)
         }
         RetailMenuHit::BackPrompt => (
             handle_retail_key(menu, KeyCode::Escape, can_resume, false),
@@ -4884,6 +4909,13 @@ mod tests {
         let hs_view = build_retail_frontend_view(&menu, None);
         assert_eq!(hs_view.items[0].kind, RetailMenuItemKind::Button);
         assert_eq!(hs_view.items[1].kind, RetailMenuItemKind::Disabled);
+        assert!(
+            matches!(
+                dispatch_retail_menu_hit(&mut menu, &hs_view, RetailMenuHit::Item(1), false),
+                (MenuCommand::None, false)
+            ),
+            "R1-A6-1: clicking Disabled Hotseat row must be ignored"
+        );
 
         // (d) `R1-A6-9` + `A6-O2-2`: `KeyQ`/`KeyE` blocked on both `RallySeasonHub` and `TrophyRoom`,
         //     and returning to hub/root pages resets `active_tab` off `Controls`/`Rally`!
@@ -4972,6 +5004,109 @@ mod tests {
         let _ = dispatch_retail_menu_hit(&mut menu, &t_view, RetailMenuHit::Item(crate::menu::TELEM_ROW_UDP_HOST), false);
         assert!(menu.awaiting_text_edit.is_some(), "A6-O2-1: clicking selected UDP HOST row must open text editor");
         menu.cancel_active_capture();
+
+        // (f) `R1-A6-1` + `R1-A6-2`: Service Park `confirm_idx` stays at `N + 1` on repeated ArrowDown,
+        //     Escape -> RallySeasonHub clamps `selected_service_item <= N`, active Hotseat Disabled
+        //     rows ignore clicks, and mouse ModalButton page transitions call `sync_page_cursor`!
+        let dmg_sp = rbr_physics::VehicleDamageState {
+            radiator_damage: 0.5,
+            ..rbr_physics::VehicleDamageState::default()
+        };
+        let mut camp_sp = rbr_gameplay::RallyCampaign::from_season_rally(
+            &menu.season.rallies[0],
+            0,
+            menu.season.rallies.len(),
+            0,
+            &menu.catalog,
+            &menu.par_times,
+            rbr_formats::season::AiDriverRoster::default(),
+            menu.active_profile_name(),
+        );
+        camp_sp.active_service_park = Some(rbr_gameplay::ServiceParkSession::from_damage(
+            menu.season.rallies[0].name.clone(),
+            0,
+            None,
+            &dmg_sp,
+            45,
+            1,
+            0,
+        ));
+        let n_items = camp_sp.active_service_park.as_ref().unwrap().items.len();
+        assert!(n_items >= 1);
+        menu.active_campaign = Some(camp_sp);
+        menu.active_hotseat = None;
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::RallySeasonHub);
+        menu.retail_fe.push_page(RetailPageId::ServiceParkRepair);
+        sync_page_cursor(&mut menu, RetailPageId::ServiceParkRepair);
+        menu.selected_service_item = n_items;
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowDown, false, false);
+        assert_eq!(menu.selected_service_item, n_items + 1);
+        // Second ArrowDown while ALREADY on confirm_idx must NOT jump upward to n_items!
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowDown, false, false);
+        assert_eq!(
+            menu.selected_service_item,
+            n_items + 1,
+            "R1-A6-1: repeated ArrowDown at Service Park confirm_idx must stay at N+1"
+        );
+        // Escape back to RallySeasonHub must clamp selected_service_item to <= n_items!
+        let _ = handle_retail_key(&mut menu, KeyCode::Escape, false, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::RallySeasonHub);
+        assert!(
+            menu.selected_service_item <= n_items,
+            "R1-A6-1: Escape from ServiceParkRepair must clamp selected_service_item <= N"
+        );
+        // Re-enter ServiceParkRepair (damaged radiator item 0 is pre-selected by default),
+        // click confirm_idx -> starts 30x repairs, and let `tick_service_park` complete -> pops & syncs!
+        menu.retail_fe.push_page(RetailPageId::ServiceParkRepair);
+        sync_page_cursor(&mut menu, RetailPageId::ServiceParkRepair);
+        assert!(
+            menu.active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+                .is_some_and(|sp| sp.items[0].selected),
+            "damaged item 0 starts selected"
+        );
+        let sp_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(sp_view.items.len(), n_items + 2);
+        menu.selected_service_item = n_items + 1;
+        let _ = dispatch_retail_menu_hit(&mut menu, &sp_view, RetailMenuHit::Item(n_items + 1), false);
+        assert!(
+            menu.active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+                .is_some_and(|sp| sp.repair_in_progress),
+            "R1-A6-1: clicking confirm_idx on ServiceParkRepair must start 30x repairs"
+        );
+        // Fast-forward timed repair completion via `tick_service_park` -> must pop back and sync!
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::ServiceParkRepair);
+        menu.active_tab = MenuTab::Rally;
+        assert!(
+            (0..8).any(|_| menu.tick_service_park(1000.0)),
+            "R1-A6-2: ticking Service Park past repair + 1s hold must finish"
+        );
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::MainMenu);
+        assert_eq!(
+            menu.active_tab,
+            MenuTab::SingleStage,
+            "R1-A6-2: tick_service_park pop must invoke sync_page_cursor"
+        );
+        // Mouse ModalButton(0) confirming AbandonSeason from RallySeasonHub must reset active_tab!
+        menu.retail_fe.set_root(RetailPageId::RallySeasonHub);
+        menu.active_tab = MenuTab::Rally;
+        let _ = handle_retail_key(&mut menu, KeyCode::KeyN, false, false);
+        assert!(menu.retail_fe.modal.is_some());
+        let modal_view = build_retail_frontend_view(&menu, None);
+        let (_, m_handled) =
+            dispatch_retail_menu_hit(&mut menu, &modal_view, RetailMenuHit::ModalButton(0), false);
+        assert!(m_handled);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::MainMenu);
+        assert_eq!(
+            menu.active_tab,
+            MenuTab::SingleStage,
+            "R1-A6-2: mouse ModalButton page transition must invoke sync_page_cursor"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

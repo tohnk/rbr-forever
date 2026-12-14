@@ -1793,17 +1793,20 @@ impl BusDspChain {
                         *target_delay = new_target;
                         let ramp_samps = (0.02 * sr64).max(64.0);
                         *delay_step = (new_target - *cur_delay) / ramp_samps;
+                        last_vals[0] = cur[0];
                     }
                     if (cur[1] - last_vals[1]).abs() > 1e-3 {
                         *feedback = (fb_pct * 0.01).clamp(0.0, 1.0);
+                        last_vals[1] = cur[1];
                     }
                     if (cur[2] - last_vals[2]).abs() > 0.02 {
                         *dry = db_to_lin(dry_db);
+                        last_vals[2] = cur[2];
                     }
                     if (cur[3] - last_vals[3]).abs() > 0.02 {
                         *wet = db_to_lin(wet_db);
+                        last_vals[3] = cur[3];
                     }
-                    *last_vals = cur;
                 }
                 (
                     StageAutomKind::ChannelMix {
@@ -4601,6 +4604,33 @@ mod tests {
             echo_peak = echo_peak.max(ea_c.process(0.0, sr).abs());
         }
         assert!(echo_peak > 0.9, "A3b-O2-10: automated Echo wet_db=-80->0 must emit echo (peak={echo_peak:.4})");
+
+        // R1-A3b-1: Slow ramp moving `< 0.02 dB` per control block (`0.01 dB` / step across 8000 steps = 80 dB)
+        // must NOT freeze Echo wet gain via premature `last_vals` overwrite!
+        let echo_slow = mk_fx(
+            6,
+            FmodDspEffectKind::Echo {
+                delay_ms: 2.0,
+                feedback_pct: 0.0,
+                dry_db: -80.0,
+                wet_db: -80.0,
+            },
+            vec![(1003, mk_lin("wet", -80.0, 0.0))],
+        );
+        let mut es_c = BusDspChain::from_effects_for_sr(&[echo_slow], sr);
+        for step in 1..=8000 {
+            let p_val = step as f32 / 8000.0;
+            es_c.update_params(&|_| p_val);
+        }
+        let _ = es_c.process(1.0, sr);
+        let mut slow_peak = 0.0f32;
+        for _ in 0..120 {
+            slow_peak = slow_peak.max(es_c.process(0.0, sr).abs());
+        }
+        assert!(
+            slow_peak > 0.9,
+            "R1-A3b-1: slow 0.01 dB/block Echo wet ramp must reach 0 dB (peak={slow_peak:.4})"
+        );
 
         // A3b-O2-10: Automated Distortion (`level = 0 -> 0.5`) and stereo ChannelMix (`gain_db[0] = 0 -> -6 dB`).
         let dist_auto = mk_fx(

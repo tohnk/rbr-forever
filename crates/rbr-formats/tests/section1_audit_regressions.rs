@@ -1520,9 +1520,10 @@ fn full_game_outer_r2_a1_formats_parity_regressions() {
     let ptex = parse_particle_textures_ini(b"99999999999999\nsmoke.tga\n");
     assert_eq!(ptex.dds_names, vec!["smoke.dds"]);
 
-    // A1-O2-4: `PcFlaresConfig::from_ini` handles huge `Max Flares = 1e30` in O(sections) without DoS.
+    // A1-O2-4 + R1-A1-1: `PcFlaresConfig::from_ini` handles huge `Max Flares = 1e30` in O(sections)
+    // without DoS AND rejects non-canonical `[Flare+2]` sections matching `Flare%d` (`<= 1024` path).
     let flare_doc = IniDoc::parse_str(
-        "[Settings]\nMax Flares = 1e30\n[Flare2]\nSize = 32\nTexture = flare2.dds\n[Flare0]\nSize = 16\nTexture = flare0.dds\n",
+        "[Settings]\nMax Flares = 1e30\n[Flare+2]\nSize = 99\nTexture = bogus.dds\n[Flare2]\nSize = 32\nTexture = flare2.dds\n[Flare0]\nSize = 16\nTexture = flare0.dds\n",
     );
     let flares = PcFlaresConfig::from_ini(&flare_doc);
     assert_eq!(flares.flares.len(), 2);
@@ -1547,10 +1548,46 @@ fn full_game_outer_r2_a1_formats_parity_regressions() {
     assert_eq!(read_car_horizon_adjustment(bom_trip, 5), Some(0.125));
     let updated_trip = write_car_horizon_adjustment(bom_trip, 5, 0.25);
     assert_eq!(read_car_horizon_adjustment(&updated_trip, 5), Some(0.25));
+    assert!(
+        !updated_trip.contains("0.125"),
+        "A1-O2-6: write_car_horizon_adjustment must update BOM line 0 in place, not append a duplicate"
+    );
     let bom_vr = "\u{feff}[openRBRVR]\nseatPosition = 0.1 0.2 0.3\n";
     assert_eq!(read_car_vr_seat_pos(bom_vr), Some([0.1, 0.2, 0.3]));
     let updated_vr = write_car_vr_seat_pos(bom_vr, [0.4, 0.5, 0.6]);
     assert_eq!(read_car_vr_seat_pos(&updated_vr), Some([0.4, 0.5, 0.6]));
+    assert!(
+        !updated_vr.contains("0.1 0.2 0.3"),
+        "A1-O2-6: write_car_vr_seat_pos must update BOM line 0 in place, not append a duplicate"
+    );
+    // R1-A1-2: Sibling BOM-prefixed parsers in `openrbrvr.rs`, `ini.rs`, and `pacenote.rs`.
+    let dxvk = rbr_formats::openrbrvr::DxvkConfOverrides::parse(
+        "\u{feff}d3d9.forceSwapchainMSAA = 4\nd3d9.samplerAnisotropy = 16\n",
+    );
+    assert_eq!(dxvk.force_swapchain_msaa, Some(4));
+    assert_eq!(dxvk.sampler_anisotropy, Some(16));
+    let tfm_str = rbr_formats::ini::TextureFilenameMap::parse_str("\u{feff}a.dds\tb.dds\n");
+    assert_eq!(tfm_str.resolve("a.dds"), Some("b.dds"));
+    let tfm_bytes = rbr_formats::ini::TextureFilenameMap::parse_bytes(b"\xef\xbb\xbfa.dds\tb.dds\n");
+    assert_eq!(tfm_bytes.resolve("a.dds"), Some("b.dds"));
+    let carinfo = rbr_formats::ini::parse_retail_carinfo_ini(
+        "\u{feff}1\n1998\n300\n4\n4\n4\n6\n1230\n550\n4000\n5500\n0\nSTRUT\n",
+    );
+    assert_eq!(carinfo.expect("BOM carinfo").len(), 1);
+    let wpool = rbr_formats::ini::parse_weather_pool_ini(b"\xef\xbb\xbf1 2 123456\n");
+    assert_eq!(wpool.indices, vec![1, 2]);
+    let ptex_bom = parse_particle_textures_ini(b"\xef\xbb\xbf1\nsmoke.tga\n");
+    assert_eq!(ptex_bom.dds_names, vec!["smoke.dds"]);
+    let ps_bom = parse_particle_system_ini(
+        b"\xef\xbb\xbf; General Settings\n1 0 0 1\n0 1 0 1\n0 0 1 1\n1 1 1 1\n0.42\n",
+    );
+    assert!((ps_bom.air_friction - 0.42).abs() < 1e-5);
+    let tmp_pn = std::env::temp_dir().join(format!("rbr_r1_a1_2_bom_{}.ini", std::process::id()));
+    std::fs::write(&tmp_pn, b"\xef\xbb\xbf[META]\nstage_spec = caf\xe9\n[PACENOTES]\ncount = 0\n")
+        .expect("write BOM+Latin-1 pacenotes");
+    let loaded_pn = StagePaceNoteOverrides::load(&tmp_pn, "fallback").expect("load BOM+Latin-1");
+    let _ = std::fs::remove_file(&tmp_pn);
+    assert_eq!(loaded_pn.stage_spec, "caf\u{e9}");
 
     // A1-O2-7: `SgaAnimation::wrap_time`, `SgaTrack::sample_matrix`, `SgaFloatTrack::sample`, and
     // `eval_bezier_float_2d` guard non-finite playback clocks and malformed non-finite key times.

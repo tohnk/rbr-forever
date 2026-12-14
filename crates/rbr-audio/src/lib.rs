@@ -2096,6 +2096,12 @@ impl AudioEngine {
         self.shared_params.set_vehicle_paused(paused);
     }
 
+    /// Returns whether continuous vehicle/stage audio is currently paused.
+    #[must_use]
+    pub const fn vehicle_paused(&self) -> bool {
+        self.vehicle_paused
+    }
+
     /// Plays a crisp retail frontend UI navigation click (`Audio/Frontend/*.wav`) on the UI bus
     /// (unaffected by stage pause, stage restart, or co-driver ducking).
     pub fn play_ui_sfx(&self, kind: UiSfxKind) {

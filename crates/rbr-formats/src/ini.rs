@@ -505,6 +505,7 @@ impl RetailCarInfoSpec {
 ///
 /// Provenance: rbr_sse_non4gb:0x00545d00, rbr_sse_non4gb:0x00545f00
 pub fn parse_retail_carinfo_ini(text: &str) -> crate::Result<Vec<RetailCarInfoSpec>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = text.split('$').next().unwrap_or(text);
     let mut lines = Vec::new();
     for raw in body.lines() {
@@ -812,7 +813,8 @@ impl WeatherPoolIndices {
 /// Provenance: rbr_sse_non4gb:0x004aa970, rbr_sse_non4gb:0x004aa8c0
 #[must_use]
 pub fn parse_weather_pool_ini(bytes: &[u8]) -> WeatherPoolIndices {
-    let text = decode_latin1(bytes);
+    let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = decode_latin1(raw);
     let body = text.split('$').next().unwrap_or(&text);
     let mut indices = Vec::new();
     for raw in body.lines() {
@@ -849,7 +851,8 @@ pub struct ParticleTextureTable {
 /// Provenance: rbr_sse_non4gb:0x005ef450
 #[must_use]
 pub fn parse_particle_textures_ini(bytes: &[u8]) -> ParticleTextureTable {
-    let text = decode_latin1(bytes);
+    let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = decode_latin1(raw);
     let body = text.split('$').next().unwrap_or(&text);
     let mut lines = Vec::new();
     for raw in body.lines() {
@@ -1514,7 +1517,8 @@ impl ParticleSystemIni {
 /// Provenance: rbr_sse_non4gb:0x005dffd0, rbr_sse_non4gb:0x005dfb50
 #[must_use]
 pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
-    let text = decode_latin1(bytes);
+    let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = decode_latin1(raw);
     let body = text.split('$').next().unwrap_or(&text);
     let all_lines: Vec<&str> = body.lines().collect();
 
@@ -3403,7 +3407,8 @@ pub struct TextureFilenameMap {
 impl TextureFilenameMap {
     #[must_use]
     pub fn parse_bytes(bytes: &[u8]) -> Self {
-        let text = decode_latin1(bytes);
+        let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let text = decode_latin1(raw);
         Self::parse_str(&text)
     }
 
@@ -3454,6 +3459,7 @@ impl TextureFilenameMap {
 
     #[must_use]
     pub fn parse_str(input: &str) -> Self {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut mappings = BTreeMap::new();
         for raw_line in input.lines() {
             let line = raw_line.trim();
@@ -6087,7 +6093,10 @@ impl PcFlaresConfig {
                 .iter()
                 .filter_map(|(k, sec)| {
                     let rest = k.strip_prefix("flare")?;
-                    if rest.len() > 1 && rest.starts_with('0') {
+                    if rest.is_empty()
+                        || !rest.bytes().all(|b| b.is_ascii_digit())
+                        || (rest.len() > 1 && rest.starts_with('0'))
+                    {
                         return None;
                     }
                     let idx = rest.parse::<usize>().ok()?;

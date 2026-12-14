@@ -2580,7 +2580,7 @@ fn step_chassis_collision_static_core(
         let normal = c.normal_d.as_vec3();
         let r = c.r_d.as_vec3();
         let mat = &c.hit.surface.material;
-        match c.hit.object_kind {
+        let f_contact = match c.hit.object_kind {
             CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {
                 let v_c = *linear_vel + angular_vel.cross(r);
                 let f_rest = compute_resting_or_bendable_force(
@@ -2597,39 +2597,7 @@ fn step_chassis_collision_static_core(
                 );
                 *total_force += f_rest;
                 *total_torque += r.cross(f_rest);
-                // Exact `RBR!0x0052bdf5..0x0052be51 -> 0x004ec140` (`ScaleImpact0p08`, `A2-O2-1`):
-                // resting/wall-scrape contact feeds `0.08 * |F_rest|` into `ApplyImpact` (`0x004f12a0`).
-                let f_mag = f_rest.length();
-                if f_mag > 0.0
-                    && f_mag.is_finite()
-                    && let Some(hull) = chassis_hull
-                {
-                    let (dmg_z, def_z) = if c.damage_zone_id != 0 || c.deform_zone_id != 0 {
-                        (c.damage_zone_id, c.deform_zone_id)
-                    } else {
-                        hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
-                    };
-                    let res = crate::damage_graph::apply_scrape_impact_64zone(
-                        damage, dmg_z, def_z, f_mag, safe_mass,
-                    );
-                    for panel in res.newly_detached {
-                        let id = *next_dynamic_prop_id;
-                        *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
-                        push_dynamic_prop(
-                            dynamic_props,
-                            DynamicPropBody::new_detached_panel(
-                                id,
-                                panel,
-                                car_origin,
-                                cog_val,
-                                rot,
-                                *linear_vel,
-                                *angular_vel,
-                                bounds,
-                            ),
-                        );
-                    }
-                }
+                Some(f_rest)
             }
             CollisionObjectKind::BendableProp => {
                 report.active_contacts += 1;
@@ -2648,8 +2616,45 @@ fn step_chassis_collision_static_core(
                 );
                 *total_force += f_bend;
                 *total_torque += r.cross(f_bend);
+                Some(f_bend)
             }
-            _ => {}
+            _ => None,
+        };
+        // Exact `RBR!0x0052bb8a..0x0052bc45 -> 0x0052bdf5..0x0052be51 -> 0x004ec140` (`A2-O2-1`,
+        // `R1-A2-2`): both hard resting contacts AND `+BENDABLE` prop contacts feed
+        // `0.08 * |F_contact|` into `ApplyImpact` (`0x004f12a0`) and spawn detached panels.
+        if let Some(f_c) = f_contact {
+            let f_mag = f_c.length();
+            if f_mag > 0.0
+                && f_mag.is_finite()
+                && let Some(hull) = chassis_hull
+            {
+                let (dmg_z, def_z) = if c.damage_zone_id != 0 || c.deform_zone_id != 0 {
+                    (c.damage_zone_id, c.deform_zone_id)
+                } else {
+                    hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
+                };
+                let res = crate::damage_graph::apply_scrape_impact_64zone(
+                    damage, dmg_z, def_z, f_mag, safe_mass,
+                );
+                for panel in res.newly_detached {
+                    let id = *next_dynamic_prop_id;
+                    *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
+                    push_dynamic_prop(
+                        dynamic_props,
+                        DynamicPropBody::new_detached_panel(
+                            id,
+                            panel,
+                            car_origin,
+                            cog_val,
+                            rot,
+                            *linear_vel,
+                            *angular_vel,
+                            bounds,
+                        ),
+                    );
+                }
+            }
         }
     }
 

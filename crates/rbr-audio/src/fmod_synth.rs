@@ -5446,25 +5446,42 @@ pub enum DiscreteEventOutcome {
     EventMissing,
 }
 
-/// Lock-free, `Clone`-able playlist cursor for `FmodDiscreteEvent` (`A3b-O2-11`).
+/// Lock-free, `Clone`-able playlist state for `FmodDiscreteEvent` (`A3b-O2-11`, `R1-A3b-2`):
+/// tracks sequential cursor, 64-entry Shuffle bag bitmask without replacement, and last pick.
 #[derive(Debug, Default)]
-struct PlaylistCursor(std::sync::atomic::AtomicUsize);
+struct PlaylistCursor {
+    seq_cursor: std::sync::atomic::AtomicUsize,
+    shuffle_used_mask: std::sync::atomic::AtomicU64,
+    /// `0` = `None`, `i + 1` = `Some(i)`.
+    last_picked: std::sync::atomic::AtomicUsize,
+}
 
 impl Clone for PlaylistCursor {
     fn clone(&self) -> Self {
-        Self(std::sync::atomic::AtomicUsize::new(
-            self.0.load(std::sync::atomic::Ordering::Relaxed),
-        ))
+        Self {
+            seq_cursor: std::sync::atomic::AtomicUsize::new(
+                self.seq_cursor.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            shuffle_used_mask: std::sync::atomic::AtomicU64::new(
+                self.shuffle_used_mask
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            last_picked: std::sync::atomic::AtomicUsize::new(
+                self.last_picked.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 struct DiscreteSampleVariant {
+    raw_sample_idx: usize,
     sample_name: String,
     clip: Arc<AudioClip>,
     weight: f32,
     volume_db: f32,
     pitch_semitones: f32,
+    fade_curves: Vec<FmodBoundCurve>,
     volume_db_curves: Vec<FmodBoundCurve>,
     pitch_semitone_curves: Vec<FmodBoundCurve>,
 }
@@ -5528,6 +5545,7 @@ impl FmodDiscreteEvent {
                 } else {
                     continue;
                 };
+                let mut fade_curves = Vec::new();
                 let mut volume_db_curves = Vec::new();
                 let mut pitch_semitone_curves = Vec::new();
                 for sc in sample_prop_curves {
@@ -5535,16 +5553,19 @@ impl FmodDiscreteEvent {
                         match sc.property_id {
                             0 => volume_db_curves.push(sc.curve.clone()),
                             1 => pitch_semitone_curves.push(sc.curve.clone()),
+                            4 => fade_curves.push(sc.curve.clone()),
                             _ => {}
                         }
                     }
                 }
                 variants.push(DiscreteSampleVariant {
+                    raw_sample_idx: s_idx,
                     sample_name: sref.sample_name.clone(),
                     clip,
                     weight: sanitize_f32(sref.weight, 1.0).max(0.01),
                     volume_db: sanitize_f32(sref.volume_db, 0.0),
                     pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
+                    fade_curves,
                     volume_db_curves,
                     pitch_semitone_curves,
                 });
@@ -5565,10 +5586,13 @@ impl FmodDiscreteEvent {
                         (pname.clone(), *start, *end, has_upper_adjacent)
                     })
                     .collect();
-                let playlist_mode = playlist_modes
-                    .get(inst_idx)
-                    .copied()
-                    .unwrap_or(rbr_formats::fmod_studio::FmodPlaylistPlayMode::Random);
+                let playlist_mode = playlist_modes.get(inst_idx).copied().unwrap_or(
+                    if inst.is_playlist {
+                        rbr_formats::fmod_studio::FmodPlaylistPlayMode::Shuffle
+                    } else {
+                        rbr_formats::fmod_studio::FmodPlaylistPlayMode::Random
+                    },
+                );
                 let extra_curves: Vec<FmodExtraPropCurve> = extra_curves_all
                     .iter()
                     .filter(|ec| {
@@ -5646,32 +5670,87 @@ impl FmodDiscreteEvent {
         let n = inst.variants.len();
         let chosen_idx = match inst.playlist_mode {
             rbr_formats::fmod_studio::FmodPlaylistPlayMode::Sequential => {
-                inst.playlist_cursor
-                    .0
+                let pick = inst
+                    .playlist_cursor
+                    .seq_cursor
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    % n
+                    % n;
+                inst.playlist_cursor
+                    .last_picked
+                    .store(pick + 1, std::sync::atomic::Ordering::Relaxed);
+                pick
             }
             rbr_formats::fmod_studio::FmodPlaylistPlayMode::Shuffle if n > 1 => {
-                let prev = inst
-                    .playlist_cursor
-                    .0
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let total_w: f32 = inst.variants.iter().map(|v| v.weight).sum();
-                let mut rem = draw * total_w.max(1e-6);
-                let mut pick = n - 1;
-                for (i, v) in inst.variants.iter().enumerate() {
-                    rem -= v.weight;
-                    if rem <= 0.0 {
-                        pick = i;
-                        break;
+                let ord = std::sync::atomic::Ordering::Relaxed;
+                let prev_raw = inst.playlist_cursor.last_picked.load(ord);
+                let prev = prev_raw.checked_sub(1);
+                let pick = if n <= 64 {
+                    let full_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                    let mut used = inst.playlist_cursor.shuffle_used_mask.load(ord);
+                    if (used & full_mask) == full_mask {
+                        used = 0;
                     }
-                }
-                if prev > 0 && pick == prev - 1 {
-                    pick = (pick + 1) % n;
-                }
-                inst.playlist_cursor
-                    .0
-                    .store(pick + 1, std::sync::atomic::Ordering::Relaxed);
+                    let mut avail_mask = full_mask & !used;
+                    if used == 0
+                        && let Some(p_idx) = prev
+                        && p_idx < n
+                    {
+                        let without_prev = avail_mask & !(1u64 << p_idx);
+                        if without_prev != 0 {
+                            avail_mask = without_prev;
+                        }
+                    }
+                    let mut total = 0.0f32;
+                    for (i, v) in inst.variants.iter().enumerate() {
+                        if (avail_mask & (1u64 << i)) != 0 {
+                            total += v.weight;
+                        }
+                    }
+                    let chosen = if total.is_finite() && total > 0.0 {
+                        let mut rem = draw * total;
+                        let mut picked = avail_mask.trailing_zeros() as usize;
+                        for (i, v) in inst.variants.iter().enumerate() {
+                            if (avail_mask & (1u64 << i)) != 0 {
+                                picked = i;
+                                rem -= v.weight;
+                                if rem <= 0.0 {
+                                    break;
+                                }
+                            }
+                        }
+                        picked
+                    } else {
+                        avail_mask.trailing_zeros() as usize
+                    };
+                    used |= 1u64 << chosen;
+                    if (used & full_mask) == full_mask {
+                        used = 0;
+                    }
+                    inst.playlist_cursor.shuffle_used_mask.store(used, ord);
+                    chosen
+                } else {
+                    let total: f32 = inst
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| Some(*i) != prev)
+                        .map(|(_, v)| v.weight)
+                        .sum();
+                    let mut rem = draw * total.max(1e-6);
+                    let mut picked = 0usize;
+                    for (i, v) in inst.variants.iter().enumerate() {
+                        if Some(i) == prev {
+                            continue;
+                        }
+                        picked = i;
+                        rem -= v.weight;
+                        if rem <= 0.0 {
+                            break;
+                        }
+                    }
+                    picked
+                };
+                inst.playlist_cursor.last_picked.store(pick + 1, ord);
                 pick
             }
             _ => {
@@ -5691,7 +5770,7 @@ impl FmodDiscreteEvent {
         let chosen = &inst.variants[chosen_idx];
 
         let mut fade_gain = 1.0f32;
-        for fc in &inst.fade_curves {
+        for fc in inst.fade_curves.iter().chain(&chosen.fade_curves) {
             fade_gain *= sanitize_f32(fc.eval(p.get(&fc.param_name)), 0.0).clamp(0.0, 1.0);
         }
         if fade_gain <= 1e-5 {
@@ -5753,10 +5832,10 @@ impl FmodDiscreteEvent {
             let mut seed = draw
                 .to_bits()
                 .wrapping_add((inst_idx as u32).wrapping_mul(0x9E37_79B9))
-                .wrapping_add((chosen_idx as u32).wrapping_mul(0x85EB_CA6B))
+                .wrapping_add((chosen.raw_sample_idx as u32).wrapping_mul(0x85EB_CA6B))
                 | 1;
             for &(s_filter, prop_id, amount) in &inst.randomizers {
-                if s_filter.is_none_or(|si| si == chosen_idx) {
+                if s_filter.is_none_or(|si| si == chosen.raw_sample_idx) {
                     let u = xorshift32(&mut seed);
                     match prop_id {
                         0 => common_db += (u - 0.5) * amount,
@@ -9106,11 +9185,13 @@ mod unsorted_lookup_tests {
         let legacy_ev = FmodDiscreteEvent {
             instruments: vec![DiscreteInstrument {
                 variants: vec![DiscreteSampleVariant {
+                    raw_sample_idx: 0,
                     sample_name: "c09".into(),
                     clip: Arc::new(AudioClip { sample_rate: 48_000, samples: vec![0.9; 128] }),
                     weight: 1.0,
                     volume_db: 0.0,
                     pitch_semitones: 0.0,
+                    fade_curves: Vec::new(),
                     volume_db_curves: Vec::new(),
                     pitch_semitone_curves: Vec::new(),
                 }],
@@ -9233,20 +9314,24 @@ mod unsorted_lookup_tests {
             instruments: vec![DiscreteInstrument {
                 variants: vec![
                     DiscreteSampleVariant {
+                        raw_sample_idx: 0,
                         sample_name: "v0".into(),
-                        clip: clip_a,
+                        clip: Arc::clone(&clip_a),
                         weight: 1.0,
                         volume_db: 0.0,
                         pitch_semitones: 0.0,
+                        fade_curves: Vec::new(),
                         volume_db_curves: Vec::new(),
                         pitch_semitone_curves: Vec::new(),
                     },
                     DiscreteSampleVariant {
+                        raw_sample_idx: 1,
                         sample_name: "v1".into(),
-                        clip: clip_b,
+                        clip: Arc::clone(&clip_b),
                         weight: 1.0,
                         volume_db: 0.0,
                         pitch_semitones: 0.0,
+                        fade_curves: Vec::new(),
                         volume_db_curves: vec![curve_m6],
                         pitch_semitone_curves: Vec::new(),
                     },
@@ -9280,6 +9365,96 @@ mod unsorted_lookup_tests {
             "A3b-O2-11: Sequential + sample volume curve must yield (1.0, 0.5), got ({}, {})",
             t0[0].gain,
             t1[0].gain
+        );
+
+        // R1-A3b-2: `FmodDiscreteEvent` Shuffle bag draws all 3 items without replacement
+        // (even on repeated `draw = 0.0`), applies child `property_id == 4` fade curves, and
+        // matches `randomizers` against `raw_sample_idx` when earlier variants were skipped!
+        let fade_half = FmodBoundCurve {
+            param_name: "rpm".into(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 0.5, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: 0.5, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let shuf_ev = FmodDiscreteEvent {
+            instruments: vec![DiscreteInstrument {
+                variants: vec![
+                    DiscreteSampleVariant {
+                        raw_sample_idx: 1, // simulates raw index 0 skipped
+                        sample_name: "s1".into(),
+                        clip: Arc::clone(&clip_a),
+                        weight: 1.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                        fade_curves: vec![fade_half],
+                        volume_db_curves: Vec::new(),
+                        pitch_semitone_curves: Vec::new(),
+                    },
+                    DiscreteSampleVariant {
+                        raw_sample_idx: 2,
+                        sample_name: "s2".into(),
+                        clip: Arc::clone(&clip_b),
+                        weight: 1.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                        fade_curves: Vec::new(),
+                        volume_db_curves: Vec::new(),
+                        pitch_semitone_curves: Vec::new(),
+                    },
+                    DiscreteSampleVariant {
+                        raw_sample_idx: 3,
+                        sample_name: "s3".into(),
+                        clip: clip_a,
+                        weight: 1.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                        fade_curves: Vec::new(),
+                        volume_db_curves: Vec::new(),
+                        pitch_semitone_curves: Vec::new(),
+                    },
+                ],
+                range_gates: Vec::new(),
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+                playlist_mode: FmodPlaylistPlayMode::Shuffle,
+                playlist_cursor: PlaylistCursor::default(),
+                extra_curves: Vec::new(),
+                randomizers: vec![(Some(1), 1, 12.0)], // targets raw_sample_idx=1 (pitch +/-6 st)
+            }],
+        };
+        let DiscreteEventOutcome::Triggered(sh0) = shuf_ev.evaluate(&p, 0.0, 1.0) else {
+            panic!("sh0");
+        };
+        let DiscreteEventOutcome::Triggered(sh1) = shuf_ev.evaluate(&p, 0.0, 1.0) else {
+            panic!("sh1");
+        };
+        let DiscreteEventOutcome::Triggered(sh2) = shuf_ev.evaluate(&p, 0.0, 1.0) else {
+            panic!("sh2");
+        };
+        assert_eq!(
+            [sh0[0].sample_name.as_str(), sh1[0].sample_name.as_str(), sh2[0].sample_name.as_str()],
+            ["s1", "s2", "s3"],
+            "R1-A3b-2: Shuffle bag must exhaust all 3 variants without repeating s1 before s3"
+        );
+        assert!(
+            (sh0[0].gain - 0.5).abs() < 1e-3,
+            "R1-A3b-2: child fade_curves (pid=4) must scale s1 gain to 0.5, got {}",
+            sh0[0].gain
+        );
+        assert!(
+            (sh0[0].pitch - 1.0).abs() > 1e-3,
+            "R1-A3b-2: randomizer targeting raw_sample_idx=1 must match s1 at variants[0] (pitch={})",
+            sh0[0].pitch
         );
     }
 }

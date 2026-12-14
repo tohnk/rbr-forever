@@ -3525,6 +3525,7 @@ impl LauncherMenu {
             let pen = camp.commit_service_park();
             let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
             if self.retail_fe.enabled {
+                let mut popped = false;
                 while matches!(
                     self.retail_fe.current_page(),
                     crate::retail_frontend::RetailPageId::ServiceParkRepair
@@ -3533,6 +3534,11 @@ impl LauncherMenu {
                     if !self.retail_fe.pop_page() {
                         break;
                     }
+                    popped = true;
+                }
+                if popped {
+                    let cur = self.retail_fe.current_page();
+                    crate::retail_frontend::sync_page_cursor(self, cur);
                 }
             }
             self.status_message = Some(if timed_out_idle {
