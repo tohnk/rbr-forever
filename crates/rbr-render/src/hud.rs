@@ -3614,17 +3614,27 @@ impl<'a> HudBatch<'a> {
         measure_hud_text_width(text, px_scale)
     }
 
-    fn text_styled(
+    /// Unfloored width measurement matching [`Self::text_unfloored`] for tight fixed-height boxes
+    /// that must scale below the `0.75` readability floor rather than overflow (`R2-A5-1`).
+    pub(crate) fn text_width_unfloored(&self, text: &str, px_scale: f32) -> f32 {
+        let sc = if px_scale.is_finite() {
+            px_scale.clamp(0.15, 64.0)
+        } else {
+            0.75
+        };
+        hud_font_atlas().measure_width(text, sc)
+    }
+
+    fn text_styled_at_scale(
         &mut self,
         x: f32,
         y: f32,
         text: &str,
-        px_scale: f32,
+        sc: f32,
         color: [f32; 4],
         edge_bias: f32,
     ) {
         let atlas = hud_font_atlas();
-        let sc = Self::effective_text_scale(px_scale);
         let em = HUD_FONT_EM_UNIT * sc;
         let baseline_y = y + HUD_FONT_CAP_UNIT * sc;
         let mut cx = x;
@@ -3645,8 +3655,39 @@ impl<'a> HudBatch<'a> {
         }
     }
 
+    fn text_styled(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+        edge_bias: f32,
+    ) {
+        let sc = Self::effective_text_scale(px_scale);
+        self.text_styled_at_scale(x, y, text, sc, color, edge_bias);
+    }
+
     pub(crate) fn text(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
         self.text_styled(x, y, text, px_scale, color, SDF_BIAS_REGULAR);
+    }
+
+    /// Draws SDF text without the `0.75` readability floor so constrained overlay boxes (e.g.
+    /// `DirectorsCut` FOV/Near box at small or narrow viewports) never overflow or overlap rows (`R2-A5-1`).
+    pub(crate) fn text_unfloored(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        px_scale: f32,
+        color: [f32; 4],
+    ) {
+        let sc = if px_scale.is_finite() {
+            px_scale.clamp(0.15, 64.0)
+        } else {
+            0.75
+        };
+        self.text_styled_at_scale(x, y, text, sc, color, SDF_BIAS_REGULAR);
     }
 
     fn text_bold(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {

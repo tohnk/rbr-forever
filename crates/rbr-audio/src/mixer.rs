@@ -520,7 +520,8 @@ pub struct AudioVehicleParams {
     pub has_turbo_telemetry: bool,
     /// Turbocharger rotor angular speed (`rad/s`, `[esi+0x41950]`, `RBR!0x004b0f20`, `A3a-O4-6`).
     pub turbo_omega_rad_s: f32,
-    /// Normalized turbocharger load `[0.0, 1.0]` (`[esi+0x41954]`, `RBR!0x004b0f30`, `A3a-O4-6`).
+    /// Absolute intake pressure ratio in atm (`intake_pressure_pa / 101300.0`, unclamped `> 1.0`
+    /// under boost; `[esi+0x41954]`, `RBR!0x00517e51`, `0x004b0f30`, `A3a-O4-6`, `R2-A3a-2`).
     pub turbo_load: f32,
     /// True when `trans_*` fields carry explicit drivetrain telemetry (`A3a-O4-6`).
     pub has_trans_telemetry: bool,
@@ -3769,7 +3770,7 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.battery_health = sanitize_f32(p.battery_health, 1.0).clamp(0.0, 1.0);
     p.engine_cam_scale = sanitize_f32(p.engine_cam_scale, 0.0).clamp(0.0, 2.0);
     p.turbo_omega_rad_s = sanitize_f32(p.turbo_omega_rad_s, 0.0).clamp(0.0, 25_000.0);
-    p.turbo_load = sanitize_f32(p.turbo_load, 0.0).clamp(0.0, 1.0);
+    p.turbo_load = sanitize_f32(p.turbo_load, 0.0).max(0.0);
     p.trans_omega_in_rad_s = sanitize_f32(p.trans_omega_in_rad_s, 0.0).abs().clamp(0.0, 10_000.0);
     p.trans_omega_out_rad_s = sanitize_f32(p.trans_omega_out_rad_s, 0.0).abs().clamp(0.0, 10_000.0);
     p.trans_teeth_1 = p.trans_teeth_1.clamp(1, 256);
@@ -4807,7 +4808,9 @@ mod tests {
                 (t_boost - 0.65).abs() < 1e-4,
                 "R1-A3a-3: turbo_load=2.0 must multiply before [0,1] clamp -> 0.65, got {t_boost:.5}"
             );
-            // `R1-A3a-3`: Setting `ENG_VOL == 0.0` must mute `turbo.wav` in `MixerState` (`g_engine * g_effects`)!
+            // `R1-A3a-3` / `R2-A3a-2`: Through `MixerState::mix_interleaved` (including `sanitize_params`),
+            // `turbo_load = 2.0` must yield `2x` RMS vs `turbo_load = 1.0` at `turbo_omega = 6500`,
+            // AND setting `ENG_VOL == 0.0` must mute `turbo.wav` (`g_engine * g_effects`)!
             let mut mx_tb = MixerState::new(
                 sr,
                 eng_tb,
@@ -4815,7 +4818,30 @@ mod tests {
                 [None, None, None],
             );
             mx_tb.prepare(sr);
-            mx_tb.params = p_boost;
+            mx_tb.mixer_gains.engine = 1.0;
+            mx_tb.mixer_gains.effects = 1.0;
+            // Use `turbo_omega = 2600` (`raw = 0.20` at `load=1.0`, `0.40` at `load=2.0`) so both
+            // outputs stay in the strictly linear region below the master soft-clipper knee.
+            mx_tb.params = AudioVehicleParams {
+                turbo_omega_rad_s: 2600.0,
+                turbo_load: 1.0,
+                ..p_boost
+            };
+            let mut buf_1x = vec![0.0f32; 1024 * 2];
+            mx_tb.mix_interleaved(&mut buf_1x, 2);
+            let rms_1x = measure_rms(&buf_1x);
+            mx_tb.params = AudioVehicleParams {
+                turbo_omega_rad_s: 2600.0,
+                turbo_load: 2.0,
+                ..p_boost
+            };
+            let mut buf_2x = vec![0.0f32; 1024 * 2];
+            mx_tb.mix_interleaved(&mut buf_2x, 2);
+            let rms_2x = measure_rms(&buf_2x);
+            assert!(
+                rms_1x > 0.05 && (rms_2x / rms_1x - 2.0).abs() < 0.05,
+                "R2-A3a-2: MixerState::mix_interleaved must NOT clamp turbo_load=2.0 to 1.0 (rms_1x={rms_1x:.4}, rms_2x={rms_2x:.4})"
+            );
             mx_tb.mixer_gains.engine = 0.0;
             mx_tb.mixer_gains.effects = 1.0;
             let mut buf_mute = vec![0.0f32; 1024 * 2];

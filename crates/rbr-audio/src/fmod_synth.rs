@@ -10758,11 +10758,25 @@ mod unsorted_lookup_tests {
             m_st[0][0].abs() < 1e-5 && (m_st[1][1] - std::f32::consts::SQRT_2).abs() < 1e-5,
             "A3b-O4-4: Mode=1 StereoPos=+100 must yield [[0,0],[0,sqrt(2)]], got {m_st:?}"
         );
-        // Mode 2 Distributed (SSM=0, Dir=90, Ext=360, LFE=-12 -> BMW_M1_GrpB) must NOT be identity:
-        let m_dist = fmod_pan_2d_stereo_matrix(2, 0.0, 90.0, 360.0, 0.0, -12.0, 0, 60.0, 0.0, 0xFFF, 0.0, 0);
+        // `R2-A3b-1`: Shipped `BMW_M1_GrpB.bank` (`7.1 smode=7, mask=0xfff, ssm=0, dir=90, ext=360, rot=0, lfe=-12, blend=0`):
+        // exact `fmod.dll` `0x1800f81d0` + `0x180057be0` (`BL/BR = 0.596`, NO L2 clamp) -> `[[1.48671, 0.24772], [0.24772, 1.48671]]`!
+        let m_bmw = fmod_pan_2d_stereo_matrix(2, 0.0, 90.0, 360.0, 0.0, -12.0, 0, 60.0, 0.0, 0xFFF, 0.0, 7);
         assert!(
-            m_dist[0][1].abs() > 0.2 && m_dist[1][0].abs() > 0.2,
-            "A3b-O4-4: Mode=2 Distributed with LFE=-12 & Dir=90 must compute cross-panning matrix, got {m_dist:?}"
+            (m_bmw[0][0] - 1.486_71).abs() < 1e-4
+                && (m_bmw[0][1] - 0.247_72).abs() < 1e-4
+                && (m_bmw[1][0] - 0.247_72).abs() < 1e-4
+                && (m_bmw[1][1] - 1.486_71).abs() < 1e-4,
+            "R2-A3b-1: BMW_M1_GrpB 7.1 Distributed must yield [[1.48671,0.24772],[0.24772,1.48671]], got {m_bmw:?}"
+        );
+        // `R2-A3b-2`: Asymmetric `7.1` mask `0xFDF` (disabling bit 5 `SR +90°`, keeping `BR +150°` bit 7):
+        // exact `fmod.dll` -> `[[1.48671, 0.30451], [0.24772, 1.32203]]`!
+        let m_71_fdf = fmod_pan_2d_stereo_matrix(2, 0.0, 90.0, 360.0, 0.0, 0.0, 0, 60.0, 0.0, 0xFDF, 0.0, 7);
+        assert!(
+            (m_71_fdf[0][0] - 1.486_71).abs() < 1e-4
+                && (m_71_fdf[0][1] - 0.304_51).abs() < 1e-4
+                && (m_71_fdf[1][0] - 0.247_72).abs() < 1e-4
+                && (m_71_fdf[1][1] - 1.322_03).abs() < 1e-4,
+            "R2-A3b-2: 7.1 mask=0xFDF (SR ch5 off) must yield [[1.48671,0.30451],[0.24772,1.32203]], got {m_71_fdf:?}"
         );
         // `R1-A3b-1`: `306_maxi_B.bank` (`pid 20 = 4 (Quad)`, `mask = 0xfcb`, `ssm = 1`, `sep = 60`, `axis = 0`, `blend = 0`)
         // must pan `±30°` onto Quad `FL(-45°)/FR(+45°)` -> `[[0.96593, 0.25882], [0.25882, 0.96593]]`!
@@ -10774,21 +10788,45 @@ mod unsorted_lookup_tests {
                 && (m_quad_306[1][1] - 0.965_925_8).abs() < 1e-4,
             "R1-A3b-1: 306_maxi_B Quad (mode=4, mask=0xfcb, ssm=1) must yield [[0.96593,0.25882],[0.25882,0.96593]], got {m_quad_306:?}"
         );
-        // `R1-A3b-1`: `126p_Grp2.bank` (`7.1`, `mask = 0xff7`, `ssm = 0`, `dir = 0`, `ext = 360`, `rot = 0`, `lfe = -12`, `blend = 0`):
-        // LFE has zero effect on 2ch Stereo output, so it must stay exact identity `[[1,0],[0,1]]` (NO 30.2% crosstalk)!
-        let m_126p = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, -12.0, 0, 60.0, 0.0, 0xFF7, 0.0, 7);
-        assert_eq!(
-            m_126p,
-            [[1.0, 0.0], [0.0, 1.0]],
-            "R1-A3b-1: 126p_Grp2 7.1 (mask=0xff7, lfe=-12, dir=0, ext=360, rot=0) must stay Stereo identity"
+        // `R2-A3b-3`: (a) Virtual bridge + dead-zone edge snap on `Quad 0x003` (`FL=-45°, FR=+45°`, `270°` rear gap):
+        // Discrete `axis=+90°, sep=0°` snaps cleanly to `FR` (`[0.0, 1.0]` on both columns)!
+        let m_quad_dead = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, 0.0, 1, 0.0, 90.0, 0x003, 0.0, 4);
+        assert!(
+            m_quad_dead[0][0].abs() < 1e-5
+                && (m_quad_dead[1][0] - 1.0).abs() < 1e-5
+                && m_quad_dead[0][1].abs() < 1e-5
+                && (m_quad_dead[1][1] - 1.0).abs() < 1e-5,
+            "R2-A3b-3: Quad 0x003 at +90 deg dead zone must snap to pure FR [0, 1], got {m_quad_dead:?}"
         );
-        // `R1-A3b-1`: `7.1` with `mask = 0xfcb` (C/BL/BR disabled) and `ssm = 0` must NOT bypass to identity!
+        // `R2-A3b-3`: (b) `shouldIProcess` checks LFE bit 3 (`0xFF` on 7.1):
+        // - `126p_Grp2.bank` `(0xFFF, ssm=0, dir=0, ext=360, rot=0, lfe=-12)` -> identity `[[1,0],[0,1]]`!
+        // - `126p_Grp2.bank` `(0xFF7, ssm=1, sep=60, axis=0)` -> identity `[[1,0],[0,1]]` (via ±30° -> FL/FR)!
+        // - `(0xFF7, ssm=0, dir=0, ext=360, rot=0)` -> FAILS LFE bit 3 bypass -> runs `0x1800f81d0` (`[[1.48671, 0.24772], ...]`)!
+        let m_126p_full = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, -12.0, 0, 60.0, 0.0, 0xFFF, 0.0, 7);
+        assert_eq!(
+            m_126p_full,
+            [[1.0, 0.0], [0.0, 1.0]],
+            "R2-A3b-3: 126p_Grp2 7.1 (mask=0xfff, ssm=0, lfe=-12, dir=0, ext=360, rot=0) must stay Stereo identity"
+        );
+        let m_126p_disc = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, 0.0, 1, 60.0, 0.0, 0xFF7, 0.0, 7);
+        assert_eq!(
+            m_126p_disc,
+            [[1.0, 0.0], [0.0, 1.0]],
+            "R2-A3b-3: 126p_Grp2 7.1 (mask=0xff7, ssm=1, sep=60, axis=0) must map +-30 deg directly to FL/FR identity"
+        );
+        let m_71_ff7_dist = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, 0.0, 0, 60.0, 0.0, 0xFF7, 0.0, 7);
+        assert!(
+            (m_71_ff7_dist[0][0] - 1.486_71).abs() < 1e-4
+                && (m_71_ff7_dist[0][1] - 0.247_72).abs() < 1e-4,
+            "R2-A3b-3: 7.1 (mask=0xff7 LFE off, ssm=0) must NOT bypass shouldIProcess, got {m_71_ff7_dist:?}"
+        );
+        // `R1-A3b-1`: `7.1` with `mask = 0xfcb` (C/SL/SR disabled) and `ssm = 0` must NOT bypass to identity!
         let m_71_fcb = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, 0.0, 0, 60.0, 0.0, 0xFCB, 0.0, 7);
         assert!(
             m_71_fcb[0][1].abs() > 0.05 && m_71_fcb[1][0].abs() > 0.05,
-            "R1-A3b-1: 7.1 with C/BL/BR disabled (0xfcb) must NOT bypass to identity, got {m_71_fcb:?}"
+            "R1-A3b-1: 7.1 with C/SL/SR disabled (0xfcb) must NOT bypass to identity, got {m_71_fcb:?}"
         );
-        // `R1-A3b-2`: (a) Mono `BusDspChain` honors `Pan` distance rolloff & `enabled_speakers = 0`.
+        // `R1-A3b-2` + `R2-A3b-4`: (a) Mono `BusDspChain` honors `Pan` distance rolloff AND restores baseline gain on `reset()`!
         let pan_3d_off = FmodBusEffect {
             guid: FmodGuid::default(),
             dsp_type: 27,
@@ -10821,6 +10859,11 @@ mod unsorted_lookup_tests {
             mono_pan.process(1.0, sr),
             0.0,
             "R1-A3b-2: mono BusDspChain Pan at distance=25 > max_distance=20 must attenuate to 0.0"
+        );
+        mono_pan.reset();
+        assert!(
+            (mono_pan.process(1.0, sr) - 1.0).abs() < 1e-5,
+            "R2-A3b-4: mono BusDspChain::reset() must restore Pan gain to d=0.0 baseline (1.0)"
         );
         // (b) `StereoBusDspChain` initializes `width_3d = 0.0` for `extent_mode == 2` BEFORE `update_params`!
         let mut st_pan_ext2 = StereoBusDspChain::from_effects_for_sr(std::slice::from_ref(&pan_3d_off), sr);

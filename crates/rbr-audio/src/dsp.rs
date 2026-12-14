@@ -1567,6 +1567,15 @@ impl BusDspChain {
                 DspStage::Convolution(conv) => conv.reset(),
             }
         }
+        // `R2-A3b-4`: Restore mono `Pan` stage gains to their `d = 0.0` baseline on reset
+        // (matching `StereoBusDspChain::reset`).
+        for autom in &self.automations {
+            if let StageAutomKind::Pan(base) = &autom.kind
+                && let Some(DspStage::Gain(g)) = self.stages.get_mut(autom.stage_idx)
+            {
+                *g = base.eval_mono_gain(0.0);
+            }
+        }
     }
 
     /// Updates live automated DSP parameters (`Lowpass`, `Highpass`, `LowpassSimple`,
@@ -2990,9 +2999,10 @@ const fn fmod_remap_enabled_speakers(mask: i32, smode: i32) -> i32 {
     }
 }
 
-/// Zero-alloc N-speaker horizontal ring VBAP panner (`fmod.dll!0x1800f8ed0`, `0x1800f99e0`,
-/// `0x1800f7cf0`) for surround layouts (`Mono`, `Quad`, `5.0`, `5.1`, `7.1`, `7.1.4`), downmixed
-/// to 2ch Stereo (`fmod.dll!0x1800f7a10..0x1800f7cc5`, LFE dropped on Stereo output).
+/// Zero-alloc N-speaker horizontal ring VBAP panner (`fmod.dll!0x1800f74b6..0x1800f768c`,
+/// `0x1800f8ed0`, `0x1800f950b..0x1800f9577`, `0x1800f99e0`, `0x1800f7cf0`) for surround layouts
+/// (`Mono`, `Quad`, `5.0`, `5.1`, `7.1`, `7.1.4`), inserting virtual `±90°` bridging pairs and
+/// dead-zone edge snaps whenever an angular gap exceeds `180°` (`R2-A3b-3`).
 fn fmod_pan_mono_to_ring(
     ring: &[(f32, usize)],
     deg: f32,
@@ -3019,64 +3029,123 @@ fn fmod_pan_mono_to_ring(
         return out;
     }
 
-    let eval_pt = |a_raw: f32, w: f32, acc: &mut [f32; 8]| {
-        let a = wrap_deg_180(a_raw);
-        for p in 0..count {
-            let (a0, ch0) = ring[p];
-            let (a1_raw, ch1) = ring[(p + 1) % count];
-            let span = if p + 1 < count {
-                a1_raw - a0
-            } else {
-                (a1_raw + 360.0) - a0
-            };
-            let mut off = a - a0;
-            if off < 0.0 {
-                off += 360.0;
-            }
-            if off >= 360.0 {
-                off -= 360.0;
-            }
-            if off <= span + 1e-4 {
-                let (ga, gb) = if span < 179.999 {
-                    let ga = (span - off).max(0.0).to_radians().sin();
-                    let gb = off.max(0.0).to_radians().sin();
-                    let ln = ga.hypot(gb).max(1e-12);
-                    (ga / ln, gb / ln)
-                } else {
-                    let t = (off / span.max(1e-4)).clamp(0.0, 1.0);
-                    let dot = (t * std::f32::consts::PI).cos();
-                    let orth = (2.0 - dot * dot).max(0.0).sqrt();
-                    let ga = 0.5 * (orth + dot);
-                    let gb = 0.5 * (orth - dot);
-                    let ln = ga.hypot(gb).max(1e-12);
-                    (ga / ln, gb / ln)
-                };
-                acc[ch0] += ga * w;
-                acc[ch1] += gb * w;
-                return;
-            }
+    // Build active real + virtual `180°` bridging pairs and edge dead-zones on the stack (`0` allocs),
+    // matching `fmod.dll!0x1800f74b6..0x1800f768c` (`mid ± 90°` virtual pair when `span > 180°`).
+    let mut pairs = [(0.0f32, 0.0f32, 0usize, 0usize, false); 8];
+    let mut pair_len = 0usize;
+    let mut deads = [(0.0f32, 0.0f32, 0usize); 14];
+    let mut dead_len = 0usize;
+    for p in 0..count {
+        let (a0, ch0) = ring[p];
+        let (a1_raw, ch1) = ring[(p + 1) % count];
+        let span = if p + 1 < count {
+            a1_raw - a0
+        } else {
+            (a1_raw + 360.0) - a0
+        };
+        if span <= 180.0 + 1e-4 {
+            pairs[pair_len] = (a0, span, ch0, ch1, span >= 179.999);
+            pair_len += 1;
+        } else {
+            let dead_half = 0.5 * (span - 180.0);
+            let v0 = a0 + dead_half;
+            let v1 = v0 + 180.0;
+            deads[dead_len] = (a0, dead_half, ch0);
+            dead_len += 1;
+            pairs[pair_len] = (v0, 180.0, ch0, ch1, true);
+            pair_len += 1;
+            deads[dead_len] = (v1, dead_half, ch1);
+            dead_len += 1;
         }
+    }
+
+    let eval_pair_pt = |a0: f32,
+                        span: f32,
+                        ch0: usize,
+                        ch1: usize,
+                        is_180: bool,
+                        a_raw: f32,
+                        w: f32,
+                        acc: &mut [f32; 8]| {
+        let a = wrap_deg_180(a_raw);
+        let mut off = a - wrap_deg_180(a0);
+        if off < 0.0 {
+            off += 360.0;
+        }
+        if off >= 360.0 {
+            off -= 360.0;
+        }
+        let (ga, gb) = if !is_180 {
+            let ga = (span - off).max(0.0).to_radians().sin();
+            let gb = off.max(0.0).to_radians().sin();
+            (ga, gb)
+        } else {
+            let t = (off / 180.0).clamp(0.0, 1.0);
+            let dot = (t * std::f32::consts::PI).cos();
+            let orth = (2.0 - dot * dot).max(0.0).sqrt();
+            (0.5 * (orth + dot), 0.5 * (orth - dot))
+        };
+        let ln = ga.hypot(gb).max(1e-12);
+        acc[ch0] += (ga / ln) * w;
+        acc[ch1] += (gb / ln) * w;
     };
 
     if ext <= 0.0 {
-        eval_pt(deg, 1.0, &mut out);
+        let mut hit = false;
+        for &(a0, span, ch0, ch1, is_180) in &pairs[..pair_len] {
+            let mut off = deg - wrap_deg_180(a0);
+            if off < 0.0 {
+                off += 360.0;
+            }
+            if off <= span + 1e-4 {
+                eval_pair_pt(a0, span, ch0, ch1, is_180, deg, 1.0, &mut out);
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            for &(a0, span, ch) in &deads[..dead_len] {
+                let mut off = deg - wrap_deg_180(a0);
+                if off < 0.0 {
+                    off += 360.0;
+                }
+                if off <= span + 1e-4 {
+                    out[ch] += 1.0;
+                    break;
+                }
+            }
+        }
     } else {
         let arc_lo = deg - 0.5 * ext;
         let arc_hi = deg + 0.5 * ext;
-        for p in 0..count {
-            let a0 = ring[p].0;
-            let a1_raw = ring[(p + 1) % count].0;
-            let span = if p + 1 < count {
-                a1_raw - a0
-            } else {
-                (a1_raw + 360.0) - a0
-            };
+        let mut hit_pair = false;
+        for &(a0, span, ch0, ch1, is_180) in &pairs[..pair_len] {
             let a1 = a0 + span;
             for shift in [-360.0f32, 0.0, 360.0] {
                 let lo = (arc_lo + shift).max(a0);
                 let hi = (arc_hi + shift).min(a1);
                 if hi > lo {
-                    eval_pt(0.5 * (lo + hi), (hi - lo) / span.max(1e-4), &mut out);
+                    hit_pair = true;
+                    eval_pair_pt(
+                        a0,
+                        span,
+                        ch0,
+                        ch1,
+                        is_180,
+                        0.5 * (lo + hi),
+                        (hi - lo) / span.max(1e-4),
+                        &mut out,
+                    );
+                }
+            }
+        }
+        if !hit_pair {
+            for &(a0, span, ch) in &deads[..dead_len] {
+                let a1 = a0 + span;
+                for shift in [-360.0f32, 0.0, 360.0] {
+                    if (arc_hi + shift).min(a1) > (arc_lo + shift).max(a0) {
+                        out[ch] += 1.0;
+                    }
                 }
             }
         }
@@ -3101,10 +3170,11 @@ fn fmod_pan_mono_to_ring(
 }
 
 /// Downmixes a horizontal surround speaker gain vector `g[0..8]` into 2ch Stereo `[L, R]`
-/// (`fmod.dll!0x1800f7a10..0x1800f7cc5`: `FL/FR -> 1.0`, `C -> FRAC_1_SQRT_2`, `SL/SR/BL/BR -> FRAC_1_SQRT_2`,
-/// LFE dropped on Stereo output, unit-bounded equal-power L2 clamp).
+/// (`fmod.dll!0x180057be0..0x180057ed9`, `0x1800f5e50`, `.data!0x1801b3fc0`, `R2-A3b-1`):
+/// `FL/FR -> 1.0`, `C -> FRAC_1_SQRT_2`, `SL/SR (and Quad BL/BR) -> FRAC_1_SQRT_2`,
+/// `7.1/7.1.4 BL/BR (ch 6/7, ±150°) -> 0.596`, `LFE -> 0.0`, with NO post-downmix L2 clamp.
 #[inline]
-fn fmod_downmix_ring_to_stereo(ring: &[(f32, usize)], g: &[f32; 8]) -> [f32; 2] {
+fn fmod_downmix_ring_to_stereo(ring: &[(f32, usize)], g: &[f32; 8], smode: i32) -> [f32; 2] {
     let mut l = 0.0f32;
     let mut r = 0.0f32;
     for &(ang, ch) in ring {
@@ -3112,6 +3182,8 @@ fn fmod_downmix_ring_to_stereo(ring: &[(f32, usize)], g: &[f32; 8]) -> [f32; 2] 
         if ang < -1.0 {
             let w = if ang.abs() <= 50.0 {
                 1.0
+            } else if smode >= 7 && ang.abs() > 125.0 {
+                0.596
             } else {
                 std::f32::consts::FRAC_1_SQRT_2
             };
@@ -3119,6 +3191,8 @@ fn fmod_downmix_ring_to_stereo(ring: &[(f32, usize)], g: &[f32; 8]) -> [f32; 2] 
         } else if ang > 1.0 {
             let w = if ang.abs() <= 50.0 {
                 1.0
+            } else if smode >= 7 && ang.abs() > 125.0 {
+                0.596
             } else {
                 std::f32::consts::FRAC_1_SQRT_2
             };
@@ -3127,11 +3201,6 @@ fn fmod_downmix_ring_to_stereo(ring: &[(f32, usize)], g: &[f32; 8]) -> [f32; 2] 
             l += v * std::f32::consts::FRAC_1_SQRT_2;
             r += v * std::f32::consts::FRAC_1_SQRT_2;
         }
-    }
-    let norm = l.hypot(r);
-    if norm > 1.0 {
-        l /= norm;
-        r /= norm;
     }
     [l, r]
 }
@@ -3188,7 +3257,8 @@ pub(crate) fn fmod_pan_2d_stereo_matrix(
             };
             let remapped = fmod_remap_enabled_speakers(enabled_speakers, smode);
 
-            // Base speaker rings sorted ascending in `(-180°, +180°]` (LFE excluded for Stereo output).
+            // Base speaker rings sorted ascending in `(-180°, +180°]` (`fmod.dll!0x1801005a9..0x180100697`,
+            // `R2-A3b-2`: in FMOD 7.1, `ch 4/5 = SL/SR (±90°)` and `ch 6/7 = BL/BR (±150°)`).
             const RING_MONO: [(f32, usize); 1] = [(0.0, 0)];
             const RING_QUAD: [(f32, usize); 4] =
                 [(-135.0, 2), (-45.0, 0), (45.0, 1), (135.0, 3)];
@@ -3197,28 +3267,31 @@ pub(crate) fn fmod_pan_2d_stereo_matrix(
             const RING_5_1: [(f32, usize); 5] =
                 [(-110.0, 4), (-30.0, 0), (0.0, 2), (30.0, 1), (110.0, 5)];
             const RING_7_1: [(f32, usize); 7] = [
-                (-150.0, 4),
-                (-90.0, 6),
+                (-150.0, 6),
+                (-90.0, 4),
                 (-30.0, 0),
                 (0.0, 2),
                 (30.0, 1),
-                (90.0, 7),
-                (150.0, 5),
+                (90.0, 5),
+                (150.0, 7),
             ];
-            let (full_ring_mask, base_ring): (i32, &[(f32, usize)]) = match smode {
+            // Exact `fmod.dll!0x1800ea1a7..0x1800ea256` (`shouldIProcess`, `R2-A3b-3`) validates
+            // ALL speakers of `smode`, INCLUDING LFE bit 3 (`0x3F` for 5.1, `0xFF` for 7.1, `0xFFF` for 7.1.4).
+            let (full_bypass_mask, base_ring): (i32, &[(f32, usize)]) = match smode {
                 2 => (0x1, &RING_MONO),
                 3 => (0x3, &[]),
                 4 => (0xF, &RING_QUAD),
                 5 => (0x1F, &RING_5_0),
-                6 => (0x37, &RING_5_1),
-                _ => (0xF7, &RING_7_1),
+                6 => (0x3F, &RING_5_1),
+                7 => (0xFF, &RING_7_1),
+                _ => (0xFFF, &RING_7_1),
             };
 
-            // Exact `fmod.dll!0x1800ea17a..0x1800ea256` Stereo-output identity short-circuit:
-            // LFE (`pid 5` / bit 3) has zero effect on 2ch Stereo output (`0x1800f7b71..0x1800f7b90`),
-            // so `blend == 0` with all non-LFE ring speakers enabled is identity when Distributed has
-            // `dir=0, ext=360, rot=0`, OR Discrete has `sep=60, axis=0` on `±30°` layouts (NOT Quad `±45°`).
-            if blend == 0.0 && (remapped & full_ring_mask) == full_ring_mask {
+            // Exact `fmod.dll!0x1800ea17a..0x1800ea256` (`shouldIProcess`) identity short-circuit:
+            // requires ALL speakers of `smode` enabled (including LFE bit 3), `pan_blend == 0`,
+            // and either Distributed `(dir=0, ext=360, rot=0)` (LFE `pid 5` has zero Stereo output
+            // per `0x1800f7b71..0x1800f7b90`) OR Discrete `(sep=60, axis=0)` on `±30°` layouts.
+            if blend == 0.0 && (remapped & full_bypass_mask) == full_bypass_mask {
                 if stereo_surround_mode == 0
                     && dir.abs() < 1e-4
                     && (ext - 360.0).abs() < 1e-4
@@ -3427,8 +3500,8 @@ pub(crate) fn fmod_pan_2d_stereo_matrix(
                     (lv, rv)
                 }
             };
-            let l_col = fmod_downmix_ring_to_stereo(ring, &l_ring);
-            let r_col = fmod_downmix_ring_to_stereo(ring, &r_ring);
+            let l_col = fmod_downmix_ring_to_stereo(ring, &l_ring, smode);
+            let r_col = fmod_downmix_ring_to_stereo(ring, &r_ring, smode);
             [[l_col[0], r_col[0]], [l_col[1], r_col[1]]]
         }
     }

@@ -212,7 +212,14 @@ fn sanitize_f32(v: f32, default: f32) -> f32 {
 }
 
 /// Lock-free atomic bridge transferring continuous telemetry to the `cpal` callback.
+///
+/// Uses zero-`unsafe`, wait-free SPSC even/odd seqlocks (`params_seq`, `mixer_gains_seq`,
+/// `car_extras_seq`; Boehm 2012 §4 Release-fence/Acquire-fence atomic seqlock) so the RT audio
+/// thread never observes cross-field torn reads across concurrent main-thread telemetry writes.
 struct AtomicVehicleParams {
+    params_seq: AtomicU64,
+    mixer_gains_seq: AtomicU64,
+    car_extras_seq: AtomicU64,
     engine_rpm: AtomicU32,
     throttle: AtomicU32,
     brake: AtomicU32,
@@ -302,6 +309,9 @@ struct AtomicVehicleParams {
 impl AtomicVehicleParams {
     fn new(init: AudioVehicleParams) -> Self {
         Self {
+            params_seq: AtomicU64::new(0),
+            mixer_gains_seq: AtomicU64::new(0),
+            car_extras_seq: AtomicU64::new(0),
             engine_rpm: AtomicU32::new(init.engine_rpm.to_bits()),
             throttle: AtomicU32::new(init.throttle.to_bits()),
             brake: AtomicU32::new(init.brake.to_bits()),
@@ -396,9 +406,42 @@ impl AtomicVehicleParams {
         }
     }
 
+    /// Executes a single-producer write transaction under an even/odd atomic seqlock
+    /// (Boehm 2012 §4: odd `Relaxed` + `fence(Release)` before stores, even `Release` after).
+    #[inline]
+    fn write_seqlock(seq: &AtomicU64, write: impl FnOnce()) {
+        let s0 = seq.load(Ordering::Relaxed);
+        seq.store(s0.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        write();
+        seq.store(s0.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Wait-free bounded seqlock reader (`0` RT heap allocs, `0` blocking): returns `Some(T)`
+    /// strictly when `seq` is even and unchanged across all field reads (`fence(Acquire)`).
+    #[inline]
+    fn try_read_seqlock<T>(seq: &AtomicU64, max_attempts: usize, mut read: impl FnMut() -> T) -> Option<T> {
+        for _ in 0..max_attempts {
+            let s1 = seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let val = read();
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return Some(val);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
     fn store_with_gen(&self, p: AudioVehicleParams, gen_num: u64) {
-        self.engine_rpm
-            .store(sanitize_f32(p.engine_rpm, 1100.0).to_bits(), Ordering::Relaxed);
+        Self::write_seqlock(&self.params_seq, || {
+            self.engine_rpm
+                .store(sanitize_f32(p.engine_rpm, 1100.0).to_bits(), Ordering::Relaxed);
         self.throttle
             .store(sanitize_f32(p.throttle, 0.0).to_bits(), Ordering::Relaxed);
         self.brake
@@ -608,101 +651,158 @@ impl AtomicVehicleParams {
             sanitize_f32(p.trans_torque_nm, 0.0).to_bits(),
             Ordering::Relaxed,
         );
-        // `R1-A3a-1`: Publish the `Release` generation/gear token LAST so all preceding `Relaxed`
-        // telemetry stores happen-before any RT consumer `Acquire` load in `load_with_gen`.
+        // `R1-A3a-1` / `R2-A3a-1`: Publish `gear_token` inside the seqlock right before closing
+        // `params_seq` (`Release`) so RT readers observe a strictly tear-free snapshot.
         self.gear_token
             .store(pack_reset_token(gen_num, p.gear_idx), Ordering::Release);
+        });
     }
 
     fn set_master_volume(&self, vol: f32) {
-        self.master_volume
-            .store(sanitize_f32(vol, 0.0).to_bits(), Ordering::Relaxed);
+        Self::write_seqlock(&self.params_seq, || {
+            self.master_volume
+                .store(sanitize_f32(vol, 0.0).to_bits(), Ordering::Relaxed);
+        });
+    }
+
+    fn set_is_rally_school(&self, is_school: bool) {
+        Self::write_seqlock(&self.params_seq, || {
+            self.is_rally_school.store(is_school, Ordering::Relaxed);
+        });
+    }
+
+    fn set_dc_ambient_slot(&self, slot: u8) {
+        Self::write_seqlock(&self.params_seq, || {
+            self.dc_ambient_slot.store(slot, Ordering::Relaxed);
+        });
+    }
+
+    fn set_in_replay(&self, in_replay: bool) {
+        Self::write_seqlock(&self.params_seq, || {
+            self.in_replay.store(in_replay, Ordering::Relaxed);
+        });
     }
 
     fn set_mixer_gains(&self, gains: AudioMixerGains) {
         let g = gains.sanitized();
-        self.mixer_engine.store(g.engine.to_bits(), Ordering::Relaxed);
-        self.mixer_codriver.store(g.codriver.to_bits(), Ordering::Relaxed);
-        self.mixer_effects.store(g.effects.to_bits(), Ordering::Relaxed);
-        self.mixer_music.store(g.music.to_bits(), Ordering::Relaxed);
-        self.mixer_tyres.store(g.tyres.to_bits(), Ordering::Relaxed);
-        self.mixer_replay_music
-            .store(g.replay_music.to_bits(), Ordering::Relaxed);
-        self.force_in_car_sound
-            .store(g.force_in_car_sound, Ordering::Relaxed);
+        Self::write_seqlock(&self.mixer_gains_seq, || {
+            self.mixer_engine.store(g.engine.to_bits(), Ordering::Relaxed);
+            self.mixer_codriver.store(g.codriver.to_bits(), Ordering::Relaxed);
+            self.mixer_effects.store(g.effects.to_bits(), Ordering::Relaxed);
+            self.mixer_music.store(g.music.to_bits(), Ordering::Relaxed);
+            self.mixer_tyres.store(g.tyres.to_bits(), Ordering::Relaxed);
+            self.mixer_replay_music
+                .store(g.replay_music.to_bits(), Ordering::Relaxed);
+            self.force_in_car_sound
+                .store(g.force_in_car_sound, Ordering::Relaxed);
+        });
+    }
+
+    fn try_load_mixer_gains(&self) -> Option<AudioMixerGains> {
+        Self::try_read_seqlock(&self.mixer_gains_seq, 8, || {
+            AudioMixerGains {
+                engine: f32::from_bits(self.mixer_engine.load(Ordering::Relaxed)),
+                codriver: f32::from_bits(self.mixer_codriver.load(Ordering::Relaxed)),
+                effects: f32::from_bits(self.mixer_effects.load(Ordering::Relaxed)),
+                music: f32::from_bits(self.mixer_music.load(Ordering::Relaxed)),
+                tyres: f32::from_bits(self.mixer_tyres.load(Ordering::Relaxed)),
+                replay_music: f32::from_bits(self.mixer_replay_music.load(Ordering::Relaxed)),
+                force_in_car_sound: self.force_in_car_sound.load(Ordering::Relaxed),
+            }
+            .sanitized()
+        })
     }
 
     fn load_mixer_gains(&self) -> AudioMixerGains {
-        AudioMixerGains {
-            engine: f32::from_bits(self.mixer_engine.load(Ordering::Relaxed)),
-            codriver: f32::from_bits(self.mixer_codriver.load(Ordering::Relaxed)),
-            effects: f32::from_bits(self.mixer_effects.load(Ordering::Relaxed)),
-            music: f32::from_bits(self.mixer_music.load(Ordering::Relaxed)),
-            tyres: f32::from_bits(self.mixer_tyres.load(Ordering::Relaxed)),
-            replay_music: f32::from_bits(self.mixer_replay_music.load(Ordering::Relaxed)),
-            force_in_car_sound: self.force_in_car_sound.load(Ordering::Relaxed),
+        loop {
+            if let Some(g) = self.try_load_mixer_gains() {
+                return g;
+            }
         }
-        .sanitized()
     }
 
     fn set_car_extras(&self, extras: CarAudioExtras) {
         let e = extras.sanitized();
-        self.radiator_leak_01
-            .store(e.radiator_leak_01.to_bits(), Ordering::Relaxed);
-        for (i, w) in e.wheel_broken_omega.iter().enumerate() {
-            self.wheel_broken_omega[i].store(w.to_bits(), Ordering::Relaxed);
-        }
-        self.dogring_rattle_freq_hz
-            .store(e.dogring_rattle_freq_hz.to_bits(), Ordering::Relaxed);
-        self.dogring_rattle_vol
-            .store(e.dogring_rattle_vol.to_bits(), Ordering::Relaxed);
+        Self::write_seqlock(&self.car_extras_seq, || {
+            self.radiator_leak_01
+                .store(e.radiator_leak_01.to_bits(), Ordering::Relaxed);
+            for (i, w) in e.wheel_broken_omega.iter().enumerate() {
+                self.wheel_broken_omega[i].store(w.to_bits(), Ordering::Relaxed);
+            }
+            self.dogring_rattle_freq_hz
+                .store(e.dogring_rattle_freq_hz.to_bits(), Ordering::Relaxed);
+            self.dogring_rattle_vol
+                .store(e.dogring_rattle_vol.to_bits(), Ordering::Relaxed);
+        });
     }
 
+    fn try_load_car_extras(&self) -> Option<CarAudioExtras> {
+        Self::try_read_seqlock(&self.car_extras_seq, 8, || {
+            CarAudioExtras {
+                radiator_leak_01: f32::from_bits(self.radiator_leak_01.load(Ordering::Relaxed)),
+                wheel_broken_omega: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_broken_omega[i].load(Ordering::Relaxed))
+                }),
+                dogring_rattle_freq_hz: f32::from_bits(
+                    self.dogring_rattle_freq_hz.load(Ordering::Relaxed),
+                ),
+                dogring_rattle_vol: f32::from_bits(self.dogring_rattle_vol.load(Ordering::Relaxed)),
+            }
+            .sanitized()
+        })
+    }
+
+    #[cfg(test)]
     fn load_car_extras(&self) -> CarAudioExtras {
-        CarAudioExtras {
-            radiator_leak_01: f32::from_bits(self.radiator_leak_01.load(Ordering::Relaxed)),
-            wheel_broken_omega: std::array::from_fn(|i| {
-                f32::from_bits(self.wheel_broken_omega[i].load(Ordering::Relaxed))
-            }),
-            dogring_rattle_freq_hz: f32::from_bits(
-                self.dogring_rattle_freq_hz.load(Ordering::Relaxed),
-            ),
-            dogring_rattle_vol: f32::from_bits(self.dogring_rattle_vol.load(Ordering::Relaxed)),
+        loop {
+            if let Some(e) = self.try_load_car_extras() {
+                return e;
+            }
         }
-        .sanitized()
     }
 
     fn set_music_mode(&self, mode: MusicMode) {
-        self.music_mode.store(mode as u8, Ordering::Relaxed);
+        Self::write_seqlock(&self.params_seq, || {
+            self.music_mode.store(mode as u8, Ordering::Relaxed);
+        });
     }
 
     fn set_service_ambience_level(&self, level: f32) {
-        self.service_ambience_level.store(
-            sanitize_f32(level, 0.0).clamp(0.0, 1.0).to_bits(),
-            Ordering::Relaxed,
-        );
+        Self::write_seqlock(&self.params_seq, || {
+            self.service_ambience_level.store(
+                sanitize_f32(level, 0.0).clamp(0.0, 1.0).to_bits(),
+                Ordering::Relaxed,
+            );
+        });
     }
 
     fn set_replay_track_idx(&self, idx: u16) {
-        self.replay_track_idx.store(idx, Ordering::Relaxed);
+        Self::write_seqlock(&self.params_seq, || {
+            self.replay_track_idx.store(idx, Ordering::Relaxed);
+        });
     }
 
     fn set_vehicle_paused(&self, paused: bool) {
-        self.vehicle_paused.store(paused, Ordering::Relaxed);
+        Self::write_seqlock(&self.params_seq, || {
+            self.vehicle_paused.store(paused, Ordering::Relaxed);
+        });
+    }
+
+    fn store_gear_token(&self, tok: u64) {
+        Self::write_seqlock(&self.params_seq, || {
+            self.gear_token.store(tok, Ordering::Release);
+        });
     }
 
     fn store_gear_with_gen(&self, gen_num: u64, gear_idx: i32) {
-        self.gear_token
-            .store(pack_reset_token(gen_num, gear_idx), Ordering::Release);
+        self.store_gear_token(pack_reset_token(gen_num, gear_idx));
     }
 
     fn load_gear(&self) -> i32 {
         unpack_reset_token(self.gear_token.load(Ordering::Acquire)).1
     }
 
-    fn load_with_gen(&self) -> (AudioVehicleParams, u64) {
-        // `R1-A3a-1`: Load `gear_token` with `Acquire` FIRST so every `Relaxed` telemetry read
-        // below synchronizes-with `store_with_gen`'s trailing `Release` publication.
+    fn read_params_raw(&self) -> (AudioVehicleParams, u64) {
         let (param_gen, gear_idx) = unpack_reset_token(self.gear_token.load(Ordering::Acquire));
         let surface_class = SurfaceAudioClass::from_u8(self.surface_class.load(Ordering::Relaxed));
         let music_mode = match self.music_mode.load(Ordering::Relaxed) {
@@ -800,7 +900,7 @@ impl AtomicVehicleParams {
                 wheel_bump_vel_mps: std::array::from_fn(|i| {
                     f32::from_bits(self.wheel_bump_vel_mps[i].load(Ordering::Relaxed))
                 }),
-                is_rally_school: self.is_rally_school.load(Ordering::Acquire),
+                is_rally_school: self.is_rally_school.load(Ordering::Relaxed),
                 has_turbo_telemetry: self.has_turbo_telemetry.load(Ordering::Relaxed),
                 turbo_omega_rad_s: f32::from_bits(self.turbo_omega_rad_s.load(Ordering::Relaxed)),
                 turbo_load: f32::from_bits(self.turbo_load.load(Ordering::Relaxed)),
@@ -817,6 +917,19 @@ impl AtomicVehicleParams {
             },
             param_gen,
         )
+    }
+
+    fn try_load_with_gen(&self) -> Option<(AudioVehicleParams, u64)> {
+        Self::try_read_seqlock(&self.params_seq, 8, || self.read_params_raw())
+    }
+
+    #[cfg(test)]
+    fn load_with_gen(&self) -> (AudioVehicleParams, u64) {
+        loop {
+            if let Some(snap) = self.try_load_with_gen() {
+                return snap;
+            }
+        }
     }
 }
 
@@ -1098,7 +1211,7 @@ impl AudioMailbox {
             inner.queue = kept;
             let tok = pack_reset_token(next_gen, gear_idx);
             self.reset_token.store(tok, Ordering::Release);
-            shared_params.gear_token.store(tok, Ordering::Release);
+            shared_params.store_gear_token(tok);
         } else {
             // Poison fallback: advance generation & publish destination gear atomically.
             let (prev_gen, _) = unpack_reset_token(self.reset_token.load(Ordering::Acquire));
@@ -1108,7 +1221,7 @@ impl AudioMailbox {
             }
             let tok = pack_reset_token(next_gen, gear_idx);
             self.reset_token.store(tok, Ordering::Release);
-            shared_params.gear_token.store(tok, Ordering::Release);
+            shared_params.store_gear_token(tok);
         }
         drop(to_drop);
     }
@@ -1146,25 +1259,33 @@ pub(crate) fn sync_mixer_inputs(
     shared_params: &AtomicVehicleParams,
     mailbox: &AudioMailbox,
 ) {
-    // 1. Load generation-tagged `shared_params` (Acquire on `gear_token`) BEFORE `reset_token` (Acquire).
+    // 1. Load generation-tagged `shared_params` (wait-free seqlock) BEFORE `reset_token` (Acquire).
     //    Because `request_stage_reset_with_gear` writes `reset_token` BEFORE `shared_params.gear_token`
     //    (Release), any callback observing a post-reset `gear_token` observes `target_gen`, AND any
     //    number of callbacks running while the producer is paused between `reset_token` and
     //    `gear_token` see `param_gen != applied_gen` and hold `target_gear` with zero false shifts!
-    let (mut params, param_gen) = shared_params.load_with_gen();
-    mixer.mixer_gains = shared_params.load_mixer_gains();
-    mixer.car_extras = shared_params.load_car_extras();
+    //    If a concurrent write is in flight during all bounded seqlock attempts (`None`), retain
+    //    the previous tear-free `mixer.params`/`mixer_gains`/`car_extras` without blocking RT audio.
+    let maybe_params = shared_params.try_load_with_gen();
+    if let Some(gains) = shared_params.try_load_mixer_gains() {
+        mixer.mixer_gains = gains;
+    }
+    if let Some(extras) = shared_params.try_load_car_extras() {
+        mixer.car_extras = extras;
+    }
     let mut applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
     let (target_gen, target_gear) = unpack_reset_token(mailbox.reset_token.load(Ordering::Acquire));
     if target_gen != applied_gen {
-        params.gear_idx = target_gear;
-        mixer.set_params(params);
+        if let Some((mut params, _)) = maybe_params {
+            params.gear_idx = target_gear;
+            mixer.set_params(params);
+        }
         mixer.reset_stage_state_with_gear(target_gear);
         applied_gen = target_gen;
         mailbox
             .applied_reset_generation
             .store(applied_gen, Ordering::Release);
-    } else {
+    } else if let Some((mut params, param_gen)) = maybe_params {
         if param_gen != applied_gen {
             params.gear_idx = target_gear;
         }
@@ -1175,9 +1296,10 @@ pub(crate) fn sync_mixer_inputs(
     if let Ok(mut inner) = mailbox.inner.try_lock() {
         if inner.current_generation != applied_gen {
             let reset_gear = inner.reset_gear_idx;
-            let (mut fresh, _) = shared_params.load_with_gen();
-            fresh.gear_idx = reset_gear;
-            mixer.set_params(fresh);
+            if let Some((mut fresh, _)) = shared_params.try_load_with_gen() {
+                fresh.gear_idx = reset_gear;
+                mixer.set_params(fresh);
+            }
             mixer.reset_stage_state_with_gear(reset_gear);
             applied_gen = inner.current_generation;
             mailbox
@@ -2026,9 +2148,7 @@ impl AudioEngine {
     /// the sole condition that skips Replay ambient proximity ducking (`RBR!0x004aaf8d`).
     pub fn set_is_rally_school(&mut self, is_school: bool) {
         self.is_rally_school = is_school;
-        self.shared_params
-            .is_rally_school
-            .store(is_school, Ordering::Release);
+        self.shared_params.set_is_rally_school(is_school);
     }
 
     /// Sets the active `DirectorsCut.dll` looping ambient WAV (`0x10086b30` / `0x10086ec0`):
@@ -2036,8 +2156,7 @@ impl AudioEngine {
     pub fn set_dc_ambient_sound(&mut self, slot: Option<u8>) {
         self.dc_ambient_slot = slot.map_or(0, |s| s.min(2) + 1);
         self.shared_params
-            .dc_ambient_slot
-            .store(self.dc_ambient_slot, Ordering::Relaxed);
+            .set_dc_ambient_slot(self.dc_ambient_slot);
     }
 
     /// Number of loaded `[IMPACT::RANGED]` severity-graded impact clips (`01..20`, `RBR!0x004b2ed0`).
@@ -3382,13 +3501,11 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.dc_ambient_slot = 0;
-        self.shared_params
-            .dc_ambient_slot
-            .store(0, Ordering::Relaxed);
+        self.shared_params.set_dc_ambient_slot(0);
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
-        self.shared_params.in_replay.store(false, Ordering::Relaxed);
+        self.shared_params.set_in_replay(false);
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
@@ -3417,13 +3534,11 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.dc_ambient_slot = 0;
-        self.shared_params
-            .dc_ambient_slot
-            .store(0, Ordering::Relaxed);
+        self.shared_params.set_dc_ambient_slot(0);
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
-        self.shared_params.in_replay.store(false, Ordering::Relaxed);
+        self.shared_params.set_in_replay(false);
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
     }
@@ -7232,6 +7347,83 @@ OutsideVolume = 0.0
                 crate::mixer::DistanceBus::Birdstrike,
                 "A3a-O3-6: birdstrike must route through DistanceBus::Birdstrike"
             );
+        }
+
+        // R2-A3a-1: Concurrent writer/reader stress test verifying zero cross-field tears across
+        // `AtomicVehicleParams` seqlock (`store_with_gen` vs `try_load_with_gen`).
+        {
+            let snap_a = AudioVehicleParams {
+                gear_idx: 2,
+                in_replay: false,
+                interior_view: true,
+                has_turbo_telemetry: true,
+                turbo_load: 2.25,
+                trans_torque_nm: 420.0,
+                wheel_surface_ids: [17, 17, 17, 17],
+                is_rally_school: true,
+                ..AudioVehicleParams::default()
+            };
+            let snap_b = AudioVehicleParams {
+                gear_idx: 5,
+                in_replay: true,
+                interior_view: false,
+                has_turbo_telemetry: false,
+                turbo_load: 0.25,
+                trans_torque_nm: 55.0,
+                wheel_surface_ids: [97, 97, 97, 97],
+                is_rally_school: false,
+                ..AudioVehicleParams::default()
+            };
+            let shared = Arc::new(AtomicVehicleParams::new(snap_a));
+            let done = Arc::new(AtomicBool::new(false));
+            let w_shared = Arc::clone(&shared);
+            let w_done = Arc::clone(&done);
+            let writer = std::thread::spawn(move || {
+                for i in 0..25_000u64 {
+                    if (i & 1) == 0 {
+                        w_shared.store_with_gen(snap_b, 1);
+                    } else {
+                        w_shared.store_with_gen(snap_a, 2);
+                    }
+                }
+                w_done.store(true, Ordering::Release);
+            });
+            let mut consistent_reads = 0usize;
+            while !done.load(Ordering::Acquire) || consistent_reads < 64 {
+                if let Some((p, _)) = shared.try_load_with_gen() {
+                    let is_a = p.gear_idx == 2
+                        && !p.in_replay
+                        && p.interior_view
+                        && p.has_turbo_telemetry
+                        && (p.turbo_load - 2.25).abs() < 1e-5
+                        && (p.trans_torque_nm - 420.0).abs() < 1e-4
+                        && p.wheel_surface_ids == [17; 4]
+                        && p.is_rally_school;
+                    let is_b = p.gear_idx == 5
+                        && p.in_replay
+                        && !p.interior_view
+                        && !p.has_turbo_telemetry
+                        && (p.turbo_load - 0.25).abs() < 1e-5
+                        && (p.trans_torque_nm - 55.0).abs() < 1e-4
+                        && p.wheel_surface_ids == [97; 4]
+                        && !p.is_rally_school;
+                    assert!(
+                        is_a || is_b,
+                        "R2-A3a-1: observed cross-field torn read in AtomicVehicleParams: gear={} replay={} int={} turbo_tel={} turbo_load={} trans={} sids={:?} school={}",
+                        p.gear_idx,
+                        p.in_replay,
+                        p.interior_view,
+                        p.has_turbo_telemetry,
+                        p.turbo_load,
+                        p.trans_torque_nm,
+                        p.wheel_surface_ids,
+                        p.is_rally_school
+                    );
+                    consistent_reads += 1;
+                }
+            }
+            writer.join().expect("seqlock writer thread");
+            assert!(consistent_reads >= 64);
         }
     }
 }

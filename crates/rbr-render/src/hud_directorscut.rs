@@ -330,11 +330,21 @@ pub(crate) fn draw_directorscut_overlay(
     }
 
     // 5. 2.5 s FOV & Near On-Screen HUD (`0x1007bc30..0x1007be31`, `0x1007bf50..0x1007c49b`,
-    //    `A5-O4-1` / `R1-A5-1`: `left = (W/H)*100 - 30.0`, `w = 30.0% H`, `top = 18.0% H`,
-    //    `bottom = 26.9% H`, with `FOV` and `NEAR` on 2 stacked rows inside the box)
+    //    `A5-O4-1` / `R1-A5-1` / `R2-A5-1`: `left = (W/H)*100 - 30.0`, `w = 30.0% H`, `top = 18.0% H`,
+    //    `bottom = 26.9% H`, with sanitized `FOV` and `NEAR` on 2 non-overlapping stacked rows)
     if let Some((fov, near)) = dc.fov_near_hud {
-        let fov_line = format!("FOV: {fov:.1} deg");
-        let near_line = format!("NEAR: {near:.1} m");
+        let fov_s = if fov.is_finite() {
+            fov.clamp(-999.9, 999.9)
+        } else {
+            0.0
+        };
+        let near_s = if near.is_finite() {
+            near.clamp(-999.9, 999.9)
+        } else {
+            0.0
+        };
+        let fov_line = format!("FOV: {fov_s:.1} deg");
+        let near_line = format!("NEAR: {near_s:.1} m");
         let w = (0.30 * sh).min(sw);
         let h = (0.269 - 0.18) * sh;
         let x = (sw - 0.30 * sh).max(0.0);
@@ -342,22 +352,27 @@ pub(crate) fn draw_directorscut_overlay(
         b.rect(x, y, w, h, panel_bg);
         let pad_x = (10.0 * unit).min(w * 0.10);
         let avail_w = (w - 2.0 * pad_x).max(1.0);
-        let base_scale = (1.15 * unit).min(h * 0.028);
+        let row_h = (h * 0.5).max(1.0);
+        // Fit both row height (`11.0 * sc <= 0.80 * row_h` covering cap + descenders) and width
+        // without hitting the `0.75` readability floor (`R2-A5-1`).
+        let max_scale_h = (row_h * 0.80) / 11.0;
+        let base_scale = (1.15 * unit).min(max_scale_h);
         let max_lw = b
-            .text_width(&fov_line, base_scale)
-            .max(b.text_width(&near_line, base_scale));
+            .text_width_unfloored(&fov_line, base_scale)
+            .max(b.text_width_unfloored(&near_line, base_scale));
         let scale = if max_lw > avail_w && max_lw > 1e-3 {
             base_scale * (avail_w / max_lw)
         } else {
             base_scale
         };
-        let row_h = (h * 0.5).max(1.0);
-        let glyph_h = 11.0 * scale;
+        let eff_scale = scale.clamp(0.15, 64.0);
+        let glyph_h = 10.5 * eff_scale;
+        let pad_y = ((row_h - glyph_h) * 0.5).max(0.0);
         let tx = x + pad_x;
-        let ty1 = y + ((row_h - glyph_h) * 0.5).max(2.0);
-        let ty2 = y + row_h + ((row_h - glyph_h) * 0.5).max(2.0);
-        b.text(tx, ty1, &fov_line, scale, col_yellow);
-        b.text(tx, ty2, &near_line, scale, col_yellow);
+        let ty1 = y + pad_y;
+        let ty2 = y + row_h + pad_y;
+        b.text_unfloored(tx, ty1, &fov_line, eff_scale, col_yellow);
+        b.text_unfloored(tx, ty2, &near_line, eff_scale, col_yellow);
     }
 
     // 6. Rotated Car Compass (`0x10022b10`, `0x10055630`: right 26%*H, top 70%*H, diam 18%*H)
@@ -1056,9 +1071,21 @@ mod tests {
                 && (fh - 0.089 * 1080.0).abs() < 1.5,
             "A5-O4-1: FOV/Near rect mismatch ({fx:.1}, {fy:.1}, {fw:.1}, {fh:.1})"
         );
-        // R1-A5-1 (`DirectorsCut.dll!0x1007bf50..0x1007c49b`): 2 stacked FOV / NEAR rows stay
-        // strictly inside the `0.30*H x 0.089*H` box and viewport even at 640x480 & 800x600 with wide values!
-        for (sw, sh) in [(640.0_f32, 480.0_f32), (800.0, 600.0), (1920.0, 1080.0)] {
+        // R1-A5-1 + R2-A5-1 (`DirectorsCut.dll!0x1007bf50..0x1007c49b`): 2 stacked FOV / NEAR rows stay
+        // strictly inside the `0.30*H x 0.089*H` box without row overlap across standard, narrow, and
+        // sub-320x200 viewports as well as negative, NaN, and extreme finite values!
+        let cases = [
+            (640.0_f32, 480.0_f32, (120.0_f32, 10.0_f32)),
+            (800.0, 600.0, (120.0, 10.0)),
+            (1920.0, 1080.0, (120.0, 10.0)),
+            (640.0, 480.0, (f32::MAX, -50.0)),
+            (800.0, 600.0, (f32::NAN, f32::INFINITY)),
+            (320.0, 200.0, (120.0, 10.0)),
+            (240.0, 180.0, (120.0, 10.0)),
+            (200.0, 150.0, (120.0, 10.0)),
+            (60.0, 480.0, (120.0, 10.0)),
+        ];
+        for (sw, sh, vals) in cases {
             let mut vs = Vec::new();
             let mut is = Vec::new();
             let mut bt = HudBatch::new_for_test(sw, sh, &mut vs, &mut is);
@@ -1066,7 +1093,7 @@ mod tests {
                 &mut bt,
                 &DirectorsCutOverlay {
                     active: true,
-                    fov_near_hud: Some((120.0, 10.0)),
+                    fov_near_hud: Some(vals),
                     ..Default::default()
                 },
                 &atlas,
@@ -1077,17 +1104,39 @@ mod tests {
             let box_x1 = box_x0 + (0.30 * sh).min(sw);
             let box_y0 = 0.18 * sh;
             let box_y1 = 0.269 * sh;
-            let mut glyph_count = 0usize;
-            for v in vs.iter().filter(|v| v.params[0] >= 0.5) {
-                glyph_count += 1;
-                let px = (v.pos[0] + 1.0) * 0.5 * sw;
-                let py = (1.0 - v.pos[1]) * 0.5 * sh;
-                assert!(
-                    px >= box_x0 - 0.5 && px <= box_x1 + 0.5 && py >= box_y0 - 0.5 && py <= box_y1 + 0.5,
-                    "R1-A5-1: FOV/Near glyph vertex ({px:.1}, {py:.1}) escaped box [{box_x0:.1}..{box_x1:.1}, {box_y0:.1}..{box_y1:.1}] at {sw}x{sh}"
-                );
+            let mid_y = 0.5 * (box_y0 + box_y1);
+            let mut row1_max_y = f32::NEG_INFINITY;
+            let mut row2_min_y = f32::INFINITY;
+            let mut glyph_quads = 0usize;
+            for quad in vs.as_chunks::<4>().0 {
+                if quad[0].params[0] < 0.5 {
+                    continue;
+                }
+                glyph_quads += 1;
+                let mut q_min_y = f32::INFINITY;
+                let mut q_max_y = f32::NEG_INFINITY;
+                for v in quad {
+                    let px = (v.pos[0] + 1.0) * 0.5 * sw;
+                    let py = (1.0 - v.pos[1]) * 0.5 * sh;
+                    assert!(
+                        px >= box_x0 - 0.5 && px <= box_x1 + 0.5 && py >= box_y0 - 0.5 && py <= box_y1 + 0.5,
+                        "R2-A5-1: FOV/Near glyph vertex ({px:.2}, {py:.2}) escaped box [{box_x0:.2}..{box_x1:.2}, {box_y0:.2}..{box_y1:.2}] at {sw}x{sh} vals={vals:?}"
+                    );
+                    q_min_y = q_min_y.min(py);
+                    q_max_y = q_max_y.max(py);
+                }
+                let q_cy = 0.5 * (q_min_y + q_max_y);
+                if q_cy < mid_y {
+                    row1_max_y = row1_max_y.max(q_max_y);
+                } else {
+                    row2_min_y = row2_min_y.min(q_min_y);
+                }
             }
-            assert!(glyph_count > 40, "R1-A5-1: expected stacked FOV & NEAR glyph vertices");
+            assert!(glyph_quads >= 10, "R2-A5-1: expected stacked FOV & NEAR glyphs at {sw}x{sh}");
+            assert!(
+                row1_max_y < row2_min_y,
+                "R2-A5-1: Row 1 (max_y={row1_max_y:.2}) overlapped Row 2 (min_y={row2_min_y:.2}) at {sw}x{sh} vals={vals:?}"
+            );
         }
         let (dx, dy, dw, dh) = measure_bg_rect(&DirectorsCutOverlay {
             active: true,
