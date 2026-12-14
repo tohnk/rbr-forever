@@ -10039,3 +10039,150 @@ fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
         );
     }
 }
+
+#[test]
+fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
+    use rbr_audio::mixer::AudioMixerGains;
+
+    // A3a-O1-1: Negative `speed_mps` (reverse driving/replay) uses `.abs()` instead of clamping to 0.
+    let wind_clip = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: (0..9600)
+            .map(|i| 0.5 * ((i as f32 / 48_000.0) * 200.0 * std::f32::consts::TAU).sin())
+            .collect(),
+    });
+    let mk_wind_mixer = || {
+        let eng = EngineSynth::load_for_car(std::path::Path::new("nonexistent"), "synthetic");
+        MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]).with_ambient_clips(
+            AmbientAudioClips {
+                wind: Some(Arc::clone(&wind_clip)),
+                ..AmbientAudioClips::default()
+            },
+        )
+    };
+    let mut m_pos = mk_wind_mixer();
+    let mut m_neg = mk_wind_mixer();
+    m_pos.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        speed_mps: 25.0,
+        wind_ambient: 1.0,
+        ..AudioVehicleParams::default()
+    });
+    m_neg.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        speed_mps: -25.0,
+        wind_ambient: 1.0,
+        ..AudioVehicleParams::default()
+    });
+    let mut b_pos = vec![0.0f32; 4096 * 2];
+    let mut b_neg = vec![0.0f32; 4096 * 2];
+    m_pos.mix_interleaved(&mut b_pos, 2);
+    m_neg.mix_interleaved(&mut b_neg, 2);
+    let r_pos = rms(&b_pos);
+    let r_neg = rms(&b_neg);
+    assert!(
+        r_pos > 0.01 && (r_pos - r_neg).abs() < 1e-5,
+        "A3a-O1-1: reverse speed_mps=-25 must match +25 wind/rolling RMS ({r_neg:.5} vs {r_pos:.5})"
+    );
+
+    // A3a-O1-2: DC ambient preserves native stereo L/R, resets phase on switch, and bypasses `eff_vol = 0` & `vehicle_paused = true`.
+    let dc_stereo = Arc::new(StereoAudioClip {
+        sample_rate: 48_000,
+        frames: (0..4800)
+            .map(|i| {
+                let s = 0.6 * ((i as f32 / 48_000.0) * 440.0 * std::f32::consts::TAU).sin();
+                [s, 0.0] // Pure Left-channel signal!
+            })
+            .collect(),
+    });
+    let eng_dc = EngineSynth::load_for_car(std::path::Path::new("nonexistent"), "synthetic");
+    let mut m_dc = MixerState::new(48_000.0, eng_dc, [None, None, None], [None, None, None])
+        .with_dc_ambient_clips([Some(dc_stereo), None, None]);
+    m_dc.mixer_gains = AudioMixerGains {
+        engine: 0.0,
+        effects: 0.0,
+        tyres: 0.0,
+        codriver: 0.0,
+        music: 0.0,
+        replay_music: 0.0,
+        force_in_car_sound: false,
+    };
+    m_dc.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        vehicle_paused: true,
+        dc_ambient_slot: 1,
+        ..AudioVehicleParams::default()
+    });
+    let mut dc_buf = vec![0.0f32; 4096 * 2];
+    m_dc.mix_interleaved(&mut dc_buf, 2);
+    let dc_l = rms(&dc_buf[2048..].iter().step_by(2).copied().collect::<Vec<_>>());
+    let dc_r = rms(&dc_buf[2049..].iter().step_by(2).copied().collect::<Vec<_>>());
+    assert!(
+        dc_l > 0.15 && dc_r < 1e-5,
+        "A3a-O1-2: DC ambient must preserve native stereo L/R & remain audible with eff_vol=0, vehicle_paused=true (L={dc_l:.4}, R={dc_r:.6})"
+    );
+
+    // A3a-O1-3: `trigger_suspension_squeek` routes via `EFF_VOL` (`g_effects`), NOT `TIRE_VOL` (`g_tyres`).
+    let root = game_root();
+    if root.join("audio.dat").is_file() {
+        let measure_squeek = |effects: f32, tyres: f32| {
+            let mut ae = AudioEngine::new(&root, "Cars/IMPREZA03/IMPREZA03.sgc", true);
+            ae.set_mixer_gains(AudioMixerGains {
+                engine: 0.0,
+                effects,
+                tyres,
+                codriver: 0.0,
+                music: 0.0,
+                replay_music: 0.0,
+                force_in_car_sound: false,
+            });
+            // Mark interior view active via `update_vehicle_spatial` with silent/stopped car.
+            ae.update_vehicle_spatial(
+                &rbr_physics::VehicleState::default(),
+                &rbr_physics::CarInputs::default(),
+                [rbr_physics::surface::SurfaceType::Tarmac; 4],
+                true,
+                0.0,
+                0.0,
+                0.0,
+                [0.0; 4],
+            );
+            assert!(ae.trigger_suspension_squeek(0.0));
+            let out = ae.mix_offline(8192);
+            rms(&out)
+        };
+        let rms_eff_only = measure_squeek(1.0, 0.0);
+        let rms_tyre_only = measure_squeek(0.0, 1.0);
+        assert!(
+            rms_eff_only > 0.005 && rms_tyre_only < 1e-5,
+            "A3a-O1-3: suspension squeek must route via EFF_VOL (eff_only={rms_eff_only:.5}, tyre_only={rms_tyre_only:.6})"
+        );
+    }
+
+    // A3a-O1-4: `EngineSynth::load_for_car_with_slot` resolves `Audio/Cars/Cars.ini` `[CARS] Car%d` loose-first.
+    let tmp = std::env::temp_dir().join(format!("rbr_a3a_o1_4_carsini_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cars_dir = tmp.join("Audio/Cars");
+    std::fs::create_dir_all(&cars_dir).unwrap();
+    std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = CustomSlot3\n").unwrap();
+    let shipped_eng = root.join("Audio/Cars/subaru.eng");
+    if shipped_eng.is_file() {
+        let eng_bytes = std::fs::read(&shipped_eng).unwrap();
+        std::fs::write(cars_dir.join("CustomSlot3.eng"), &eng_bytes).unwrap();
+        let (loaded, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(3), "UnknownModCar");
+        assert!(
+            loaded.has_pcm_layers(),
+            "A3a-O1-4: slot 3 must resolve Audio/Cars/Cars.ini Car3 -> CustomSlot3.eng with live PCM layers"
+        );
+        // Without matching slot or subaru.eng, `UnknownModCar` falls back to synthetic (no PCM layers).
+        let (fallback, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(7), "UnknownModCar");
+        assert!(
+            !fallback.has_pcm_layers(),
+            "A3a-O1-4: unmapped slot 7 without loose eng must not load CustomSlot3.eng"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -522,7 +522,8 @@ pub fn parse_retail_carinfo_ini(text: &str) -> crate::Result<Vec<RetailCarInfoSp
         line: 1,
         detail: format!("invalid car count '{}'", lines[0]),
     })?;
-    let mut out = Vec::with_capacity(count);
+    // `A1-O1-9`: Bound preallocation by remaining lines so a malformed count cannot OOM-panic.
+    let mut out = Vec::with_capacity(count.min(lines.len().saturating_sub(1)));
     let mut idx = 1usize;
     let parse_u16 = |s: &str, line: usize| -> crate::Result<u16> {
         s.parse::<u16>().map_err(|_| FormatError::Syntax {
@@ -1697,7 +1698,9 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             let emitter_force_variance = ec_lines[idx + 2].parse::<f32>().unwrap_or(0.0);
             let n_pc = ec_lines[idx + 3].parse::<usize>().unwrap_or(0);
             idx += 4;
-            let mut particle_class_names = Vec::with_capacity(n_pc);
+            // `A1-O1-9`: Bound preallocation by remaining lines so a malformed `n_pc` cannot OOM-panic.
+            let mut particle_class_names =
+                Vec::with_capacity(n_pc.min(ec_lines.len().saturating_sub(idx)));
             for _ in 0..n_pc {
                 if idx >= ec_lines.len() {
                     break;
@@ -4262,9 +4265,6 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
     parse_ngp_shift_delta_rpm(&doc)
 }
 
-/// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`): skips leading
-/// whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits, stops at the first
-/// non-digit suffix, and returns `0` when empty or non-numeric.
 /// Exact C `sscanf(raw, "%d", &out)` decimal integer parse (`HedgeHog3D.dll!0x10092c70`):
 /// trims leading ASCII whitespace, reads optional `+`/`-` and one or more ASCII digits,
 /// returning `None` when no leading integer exists (so callers keep their retail default).
@@ -4298,36 +4298,11 @@ fn parse_c_sscanf_i32(raw: &str) -> Option<i32> {
     Some((sign.saturating_mul(acc)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
 }
 
+/// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`, `A1-O1-11`):
+/// skips leading whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits,
+/// stops at the first non-digit suffix, and returns `0` when empty or non-numeric.
 fn parse_c_atoi(raw: &str) -> i32 {
-    let s = raw.trim_start();
-    let mut chars = s.chars().peekable();
-    let sign = match chars.peek().copied() {
-        Some('-') => {
-            chars.next();
-            -1i64
-        }
-        Some('+') => {
-            chars.next();
-            1i64
-        }
-        _ => 1i64,
-    };
-    let mut acc: i64 = 0;
-    let mut has_digit = false;
-    while let Some(c) = chars.peek().copied() {
-        if let Some(d) = c.to_digit(10) {
-            has_digit = true;
-            acc = acc.saturating_mul(10).saturating_add(i64::from(d));
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    if !has_digit {
-        return 0;
-    }
-    sign.saturating_mul(acc)
-        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    parse_c_sscanf_i32(raw).unwrap_or(0)
 }
 
 /// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100735f0` `atoi`

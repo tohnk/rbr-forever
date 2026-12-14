@@ -1075,6 +1075,36 @@ pub struct FmodExtraPropCurve {
     pub curve: FmodBoundCurve,
 }
 
+/// FMOD Studio `PLST` multi-instrument playlist play mode (`fmodstudio.dll!0x1800ab762`, `A3b-O1-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FmodPlaylistPlayMode {
+    Sequential = 0,
+    Random = 1,
+    #[default]
+    Shuffle = 2,
+}
+
+impl FmodPlaylistPlayMode {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Sequential,
+            1 => Self::Random,
+            _ => Self::Shuffle,
+        }
+    }
+}
+
+/// Child `WAIT`/`MUIT` sample-entry property curve propagated during playlist flattening (`A3b-O1-8`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FmodSamplePropCurve {
+    pub instrument_index: usize,
+    pub sample_index: usize,
+    /// `0` = volume dB, `1` = pitch semitones, `4` = linear fade.
+    pub property_id: u32,
+    pub curve: FmodBoundCurve,
+}
+
 /// Complete parsed FMOD Studio bank (FSB5 sound headers + `RIFF/FEV` Studio project graph + strings).
 #[derive(Debug, Clone)]
 pub struct FmodStudioProject {
@@ -1091,6 +1121,10 @@ pub struct FmodStudioProject {
     pub event_modulators: HashMap<String, Vec<FmodEventModulatorBinding>>,
     /// Resolved extra `PROP` curves (`pid = 8, 10, 11`, etc.) keyed by event path (`A1-O1-4`).
     pub event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>>,
+    /// Per-instrument `PLST` play modes keyed by event path (`A3b-O1-8`).
+    pub event_playlist_modes: HashMap<String, Vec<FmodPlaylistPlayMode>>,
+    /// Per-playlist-entry child `WAIT`/`MUIT` curves (`pid = 0/1/4`) keyed by event path (`A3b-O1-8`).
+    pub event_sample_curves: HashMap<String, Vec<FmodSamplePropCurve>>,
 }
 
 impl FmodStudioProject {
@@ -1126,7 +1160,10 @@ impl FmodStudioProject {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"PARM") {
                     for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
                         if sub.id == *b"PRMB"
-                            && let Some(pdef) = parse_prmb(&bank_bytes[sub.body_start..sub.body_end])
+                            && let Some(pdef) = parse_prmb(
+                                &bank_bytes[sub.body_start..sub.body_end],
+                                bank.format_version,
+                            )
                         {
                             param_map.insert(pdef.guid, pdef.clone());
                             parameters.push(pdef);
@@ -1458,6 +1495,7 @@ impl FmodStudioProject {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"MUIT") {
                     let mut muit_g = None;
                     let mut entries = Vec::new();
+                    let mut play_mode = FmodPlaylistPlayMode::Shuffle;
                     let mut inst = RawInst::default();
                     let mut props = ParsedProps::default();
                     for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
@@ -1465,16 +1503,19 @@ impl FmodStudioProject {
                             muit_g = FmodGuid::from_slice(&bank_bytes[sub.body_start..sub.body_end]);
                         } else if sub.id == *b"PLST" {
                             let b = &bank_bytes[sub.body_start..sub.body_end];
-                            if b.len() >= 10
-                                && let Some((items, _)) = read_packed_fixed_array(b, 8)
-                            {
-                                for it in items {
-                                    if it.len() >= 20
-                                        && let Some(cg) = FmodGuid::from_slice(&it[0..16])
-                                    {
-                                        let weight =
-                                            f32::from_le_bytes(it[16..20].try_into().unwrap());
-                                        entries.push((cg, weight));
+                            if b.len() >= 10 {
+                                play_mode = FmodPlaylistPlayMode::from_raw(u32::from_le_bytes(
+                                    b[0..4].try_into().unwrap(),
+                                ));
+                                if let Some((items, _)) = read_packed_fixed_array(b, 8) {
+                                    for it in items {
+                                        if it.len() >= 20
+                                            && let Some(cg) = FmodGuid::from_slice(&it[0..16])
+                                        {
+                                            let weight =
+                                                f32::from_le_bytes(it[16..20].try_into().unwrap());
+                                            entries.push((cg, weight));
+                                        }
                                     }
                                 }
                             }
@@ -1503,6 +1544,7 @@ impl FmodStudioProject {
                             g,
                             RawMuit {
                                 entries,
+                                play_mode,
                                 inst,
                                 props,
                             },
@@ -1546,6 +1588,8 @@ impl FmodStudioProject {
         let mut events = HashMap::new();
         let mut event_modulators: HashMap<String, Vec<FmodEventModulatorBinding>> = HashMap::new();
         let mut event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>> = HashMap::new();
+        let mut event_playlist_modes: HashMap<String, Vec<FmodPlaylistPlayMode>> = HashMap::new();
+        let mut event_sample_curves: HashMap<String, Vec<FmodSamplePropCurve>> = HashMap::new();
         if let Some((s, e)) = list_ranges.get(b"EVTS") {
             for ch in iter_riff_chunks(bank_bytes, *s, *e) {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"EVNT") {
@@ -1567,7 +1611,7 @@ impl FmodStudioProject {
                         }
                     }
                     if let Some(evtb) = evtb_opt
-                        && let Some((ev, ev_mods, ev_extra)) = resolve_event(
+                        && let Some((ev, ev_mods, ev_extra, ev_modes, ev_scurves)) = resolve_event(
                             evtb,
                             &ev_props,
                             &bank,
@@ -1588,6 +1632,12 @@ impl FmodStudioProject {
                         if !ev_extra.is_empty() {
                             event_extra_prop_curves.insert(ev.path.clone(), ev_extra);
                         }
+                        if !ev_modes.is_empty() {
+                            event_playlist_modes.insert(ev.path.clone(), ev_modes);
+                        }
+                        if !ev_scurves.is_empty() {
+                            event_sample_curves.insert(ev.path.clone(), ev_scurves);
+                        }
                         events.insert(ev.path.clone(), ev);
                     }
                 }
@@ -1603,6 +1653,8 @@ impl FmodStudioProject {
             modulators,
             event_modulators,
             event_extra_prop_curves,
+            event_playlist_modes,
+            event_sample_curves,
         })
     }
 
@@ -2275,13 +2327,15 @@ fn read_packed_fixed_array(buf: &[u8], pos: usize) -> Option<(Vec<&[u8]>, usize)
     Some((items, end))
 }
 
-fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
+fn parse_prmb(b: &[u8], format_version: u32) -> Option<FmodParameterDef> {
     if b.len() < 26 {
         return None;
     }
     let guid = FmodGuid::from_slice(&b[0..16])?;
-    // Exact `fmodstudio.dll!0x1800aaf2b..0x1800ab387` & `0x18003bd74` (`A3-O2-3`):
-    // `@16` = flags (`bit 2 = 0x4` enables asymmetric `seekSpeedDescending`), `@20` = param_type.
+    // Exact `fmodstudio.dll!0x1800aaf2b..0x1800ab3ba` & `0x18003bd74` (`A3-O2-3`, `A3b-O1-9`):
+    // `@16` = flags (`bit 2 = 0x4` enables asymmetric `seekSpeedDescending`; `bit 3 = 0x8` marks
+    // discrete parameters whose stored `max` is decremented by `1.0` when `format_version < 0x87`),
+    // `@20` = param_type.
     let flags = u32::from_le_bytes(b[16..20].try_into().ok()?);
     let param_type = u32::from_le_bytes(b[20..24].try_into().ok()?);
     let name_len = usize::from(u16::from_le_bytes(b[24..26].try_into().ok()?));
@@ -2291,7 +2345,10 @@ fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
     }
     let name = String::from_utf8_lossy(&b[26..tail_off]).to_string();
     let min = f32::from_le_bytes(b[tail_off..tail_off + 4].try_into().ok()?);
-    let max = f32::from_le_bytes(b[tail_off + 4..tail_off + 8].try_into().ok()?);
+    let mut max = f32::from_le_bytes(b[tail_off + 4..tail_off + 8].try_into().ok()?);
+    if format_version < 0x87 && (flags & 0x8) != 0 {
+        max -= 1.0;
+    }
     let default_value = f32::from_le_bytes(b[tail_off + 8..tail_off + 12].try_into().ok()?);
     let seek_speed = if tail_off + 20 <= b.len() {
         let v = f32::from_le_bytes(b[tail_off + 16..tail_off + 20].try_into().ok()?);
@@ -2618,12 +2675,14 @@ struct RawWait {
 
 struct RawMuit {
     entries: Vec<(FmodGuid, f32)>,
+    play_mode: FmodPlaylistPlayMode,
     inst: RawInst,
     props: ParsedProps,
 }
 
 /// Recursively flattens a `MUIT` playlist (including nested `MUIT` sub-playlists such as
-/// `Escort_Cosworth_GrpA.bank` `event:/backfire_int`, `A1-O1-1`) with a cycle guard.
+/// `Escort_Cosworth_GrpA.bank` `event:/backfire_int`, `A1-O1-1`, `A3b-O1-8`) with cycle guard,
+/// exact parent draw-ratio weight normalization across nested siblings, and child curve propagation.
 #[allow(clippy::too_many_arguments)]
 fn flatten_muit_playlist(
     muit_guid: FmodGuid,
@@ -2637,6 +2696,9 @@ fn flatten_muit_playlist(
     visited: &mut Vec<FmodGuid>,
     out: &mut Vec<FmodSampleRef>,
     child_mods: &mut Vec<(usize, u32, FmodGuid)>,
+    child_curves: &mut Vec<(usize, u32, FmodBoundCurve)>,
+    child_extra_curves: &mut Vec<(u32, FmodBoundCurve)>,
+    fallback_gbus: &mut FmodGuid,
 ) {
     if visited.len() >= 16 || visited.contains(&muit_guid) {
         return;
@@ -2648,6 +2710,9 @@ fn flatten_muit_playlist(
     for &(child_g, raw_weight) in &m.entries {
         let w = raw_weight.max(1.0) * weight_scale;
         if let Some(cw) = waits.get(&child_g) {
+            if fallback_gbus.is_zero() && !cw.inst.output_gbus.is_zero() {
+                *fallback_gbus = cw.inst.output_gbus;
+            }
             if let Some(&(snd_idx, smp_idx)) = wavs.get(&cw.wav_g) {
                 let sname = bank
                     .fsb5_sections
@@ -2668,8 +2733,23 @@ fn flatten_muit_playlist(
                 for &(pid, mg) in &cw.props.modulator_guids {
                     child_mods.push((entry_idx, pid, mg));
                 }
+                for c in &cw.props.volume_db_curves {
+                    child_curves.push((entry_idx, 0, c.clone()));
+                }
+                for c in &cw.props.pitch_semitone_curves {
+                    child_curves.push((entry_idx, 1, c.clone()));
+                }
+                for c in &cw.props.fade_curves {
+                    child_curves.push((entry_idx, 4, c.clone()));
+                }
+                for (pid, c) in &cw.props.extra_curves {
+                    child_extra_curves.push((*pid, c.clone()));
+                }
             }
         } else if let Some(child_m) = muits.get(&child_g) {
+            if fallback_gbus.is_zero() && !child_m.inst.output_gbus.is_zero() {
+                *fallback_gbus = child_m.inst.output_gbus;
+            }
             let entry_start = out.len();
             flatten_muit_playlist(
                 child_g,
@@ -2677,18 +2757,42 @@ fn flatten_muit_playlist(
                 waits,
                 wavs,
                 bank,
-                w,
+                1.0,
                 vol_db_offset
                     + effective_automated_db(child_m.inst.volume_db, &child_m.props.volume_db_curves),
                 pitch_offset + child_m.inst.pitch_semitones,
                 visited,
                 out,
                 child_mods,
+                child_curves,
+                child_extra_curves,
+                fallback_gbus,
             );
+            // `A3b-O1-8`: Normalize child sub-playlist weights so its total draw mass equals `w`
+            // (preserving exact parent draw ratios across nested `MUIT` siblings).
+            let sub_sum: f32 = out[entry_start..].iter().map(|s| s.weight).sum();
+            if sub_sum > 0.0 {
+                let scale = w / sub_sum;
+                for s in &mut out[entry_start..] {
+                    s.weight *= scale;
+                }
+            }
             for entry_idx in entry_start..out.len() {
                 for &(pid, mg) in &child_m.props.modulator_guids {
                     child_mods.push((entry_idx, pid, mg));
                 }
+                for c in &child_m.props.volume_db_curves {
+                    child_curves.push((entry_idx, 0, c.clone()));
+                }
+                for c in &child_m.props.pitch_semitone_curves {
+                    child_curves.push((entry_idx, 1, c.clone()));
+                }
+                for c in &child_m.props.fade_curves {
+                    child_curves.push((entry_idx, 4, c.clone()));
+                }
+            }
+            for (pid, c) in &child_m.props.extra_curves {
+                child_extra_curves.push((*pid, c.clone()));
             }
         }
     }
@@ -2704,6 +2808,14 @@ fn effective_automated_db(static_db: f32, curves: &[FmodBoundCurve]) -> f32 {
     if curves.is_empty() { static_db } else { 0.0 }
 }
 
+type ResolvedFmodEvent = (
+    FmodEventGraph,
+    Vec<FmodEventModulatorBinding>,
+    Vec<FmodExtraPropCurve>,
+    Vec<FmodPlaylistPlayMode>,
+    Vec<FmodSamplePropCurve>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_event(
     evtb: &[u8],
@@ -2718,11 +2830,7 @@ fn resolve_event(
     waits: &HashMap<FmodGuid, RawWait>,
     muits: &HashMap<FmodGuid, RawMuit>,
     modulators: &HashMap<FmodGuid, FmodModulator>,
-) -> Option<(
-    FmodEventGraph,
-    Vec<FmodEventModulatorBinding>,
-    Vec<FmodExtraPropCurve>,
-)> {
+) -> Option<ResolvedFmodEvent> {
     if evtb.len() < 95 {
         return None;
     }
@@ -2834,6 +2942,8 @@ fn resolve_event(
 
     let mbus = buses.get(&mbus_g);
     let mut instruments = Vec::new();
+    let mut playlist_modes = Vec::new();
+    let mut ev_sample_curves = Vec::new();
     let mut ev_modulators: Vec<FmodEventModulatorBinding> = Vec::new();
     let mut ev_extra_curves: Vec<FmodExtraPropCurve> = Vec::new();
 
@@ -2918,9 +3028,13 @@ fn resolve_event(
                 mixer_bus_volume_db,
                 &mixer_bus_volume_curves,
             ));
+            playlist_modes.push(FmodPlaylistPlayMode::Random);
         } else if let Some(m) = muits.get(&ig) {
             let mut playlist = Vec::new();
             let mut child_mods = Vec::new();
+            let mut child_curves = Vec::new();
+            let mut child_extra = Vec::new();
+            let mut fallback_gbus = FmodGuid::default();
             let mut visited = Vec::with_capacity(4);
             flatten_muit_playlist(
                 ig,
@@ -2934,6 +3048,9 @@ fn resolve_event(
                 &mut visited,
                 &mut playlist,
                 &mut child_mods,
+                &mut child_curves,
+                &mut child_extra,
+                &mut fallback_gbus,
             );
             if !playlist.is_empty() {
                 let inst_idx = instruments.len();
@@ -2957,6 +3074,14 @@ fn resolve_event(
                         });
                     }
                 }
+                for (entry_idx, pid, c) in child_curves {
+                    ev_sample_curves.push(FmodSamplePropCurve {
+                        instrument_index: inst_idx,
+                        sample_index: entry_idx,
+                        property_id: pid,
+                        curve: c,
+                    });
+                }
                 for (pid, c) in &m.props.extra_curves {
                     ev_extra_curves.push(FmodExtraPropCurve {
                         instrument_index: Some(inst_idx),
@@ -2964,19 +3089,32 @@ fn resolve_event(
                         curve: c.clone(),
                     });
                 }
+                for (pid, c) in child_extra {
+                    ev_extra_curves.push(FmodExtraPropCurve {
+                        instrument_index: Some(inst_idx),
+                        property_id: pid,
+                        curve: c,
+                    });
+                }
+                let eff_gbus = if m.inst.output_gbus.is_zero() {
+                    fallback_gbus
+                } else {
+                    m.inst.output_gbus
+                };
                 instruments.push(build_layer_instrument(
                     playlist,
                     true,
                     range_gates,
                     &m.inst,
                     &m.props,
-                    m.inst.output_gbus,
+                    eff_gbus,
                     buses,
                     seffs,
                     mbus,
                     mixer_bus_volume_db,
                     &mixer_bus_volume_curves,
                 ));
+                playlist_modes.push(m.play_mode);
             }
         }
     }
@@ -3093,6 +3231,8 @@ fn resolve_event(
         },
         ev_modulators,
         ev_extra_curves,
+        playlist_modes,
+        ev_sample_curves,
     ))
 }
 
@@ -3375,7 +3515,8 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             pan_blend: f(17, 1.0).clamp(0.0, 1.0),
         },
         33 => FmodDspEffectKind::ChannelMix {
-            output_grouping: i(0, 0).clamp(0, 6),
+            // Exact `fmod.dll!0x1801064a0..0x180107335` (`A3b-O1-7`): `0..=7` (`7 = ALL7POINT1POINT4` 12 ch).
+            output_grouping: i(0, 0).clamp(0, 7),
             gain_db: std::array::from_fn(|ch| f(1 + ch, 0.0).clamp(-80.0, 10.0)),
             output_ch: [i(33, 0).clamp(0, 31), i(34, 1).clamp(0, 31)],
         },

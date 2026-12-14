@@ -43,7 +43,11 @@ pub(crate) fn pulse_buffer_bytes(sample_rate: u32, channels: u8, bytes_per_sampl
 /// Zero-allocation, zero-`unsafe` RT callback helper writing interleaved `Float32Le` stereo/multi-ch
 /// PCM directly into a raw byte slice (`pulseaudio` socket callback).
 pub fn mix_into_f32_le_bytes_zero_alloc(mixer: &mut MixerState, data: &mut [u8], channels: usize) {
-    if channels == 0 || data.is_empty() {
+    if data.is_empty() {
+        return;
+    }
+    if channels == 0 {
+        data.fill(0);
         return;
     }
     let frame_bytes = channels.saturating_mul(4);
@@ -758,5 +762,26 @@ mod timeout_slot_tests {
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
         cv.notify_all();
+    }
+
+    #[test]
+    fn full_game_outer_r1_a3a_7_zero_channel_zero_alloc_clears_buffer() {
+        let eng = crate::engine_synth::EngineSynth::load_for_car(
+            std::path::Path::new("nonexistent"),
+            "synthetic",
+        );
+        let mut mixer = crate::mixer::MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]);
+        let mut raw_bytes = vec![0xA5u8; 64];
+        super::mix_into_f32_le_bytes_zero_alloc(&mut mixer, &mut raw_bytes, 0);
+        assert!(
+            raw_bytes.iter().all(|&b| b == 0),
+            "channels==0 must silence raw f32 byte buffer instead of retaining stale bytes"
+        );
+        let mut raw_i32 = vec![0x5555_5555i32; 16];
+        crate::mix_into_i32_zero_alloc(&mut mixer, &mut raw_i32, 0);
+        assert!(
+            raw_i32.iter().all(|&s| s == 0),
+            "channels==0 must silence i32 PCM buffer instead of retaining stale samples"
+        );
     }
 }

@@ -2970,6 +2970,12 @@ impl Renderer {
         self.hud_state = hud;
     }
 
+    /// Returns the currently staged 2D rally HUD overlay state, if any.
+    #[must_use]
+    pub const fn hud_state(&self) -> Option<&HudState> {
+        self.hud_state.as_ref()
+    }
+
     /// Sets or clears the interactive native GPU Stage & Car Launcher menu overlay.
     pub fn set_menu(&mut self, menu: Option<MenuOverlayState>) {
         self.menu_state = menu;
@@ -4531,6 +4537,12 @@ impl Renderer {
     /// Updates live telemetry feeding `GaugerPlugin`.
     pub fn set_gauger_telemetry(&mut self, input: GaugerTelemetryInput) {
         self.gauger_telemetry = input;
+    }
+
+    /// Returns the most recently staged `GaugerPlugin` telemetry snapshot.
+    #[must_use]
+    pub const fn gauger_telemetry(&self) -> &GaugerTelemetryInput {
+        &self.gauger_telemetry
     }
 
     #[must_use]

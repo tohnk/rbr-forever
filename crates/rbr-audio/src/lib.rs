@@ -1781,12 +1781,15 @@ impl AudioEngine {
         let clip = Arc::clone(&self.sfx.squeeks[idx]);
         let gain = (0.65 * self.audio_ini.amp.squeeks).clamp(0.0, 1.5);
         if gain > 1e-4 {
+            // Exact `RBR!0x004d7735..0x004d7748` (`A3a-O1-3`): `Squeeks` multiplies `[0x1660e10]`
+            // (`EFF_VOL` via non-`DistanceBus::Tire` Stage voice), NOT `TIRE_VOL` (`[0x1660e18]`),
+            // and applies no `[SOUNDDEF::*]` min/max distance override (`DistanceBus::None`).
             self.play_exterior_one_shot_panned_bus(
                 clip,
                 gain,
                 0.5,
                 sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
-                DistanceBus::Tire,
+                DistanceBus::None,
             );
             return true;
         }
@@ -2845,7 +2848,9 @@ impl AudioEngine {
         interior_view: bool,
         paused: bool,
     ) {
-        let kmh = sanitize_f32(speed_mps, 0.0).clamp(0.0, 150.0) * 3.6;
+        // `A3a-O1-1`: Match `update_replay_frame` (`speed_mps.abs()`) so reverse speed does not
+        // zero `wheel_speeds_kmh` while `speed_mps` is `10.0` (which caused false locked-wheel skids).
+        let kmh = sanitize_f32(speed_mps, 0.0).abs().clamp(0.0, 150.0) * 3.6;
         self.update_replay_frame(&ReplayAudioFrame {
             engine_rpm,
             throttle,
@@ -3960,9 +3965,10 @@ fn load_ambient_clips(
     }
     let music_replay_stereo = music_replay_tracks.first().cloned();
 
-    let mut gravel_pings = load_dat_dir_clips(dat, "impact/grus", ".wav", 8);
+    // `A3a-O1-5`: Loose VFS priority before `audio.dat`, preserving all 21 `[IMPACT::GRUS]` `Snd0..Snd20` clips.
+    let mut gravel_pings = load_dir_wavs(&game_root.join("Audio/Impact/Grus"), 21);
     if gravel_pings.is_empty() {
-        gravel_pings = load_dir_wavs(&game_root.join("Audio/Impact/Grus"), 8);
+        gravel_pings = load_dat_dir_clips(dat, "impact/grus", ".wav", 21);
     }
 
     // Retail `RBR!0x004ace10` (all 7 `Audio/Impact/Offroad/01..07.wav` clips) &
@@ -4086,9 +4092,9 @@ fn load_ambient_clips(
     )
 }
 
-/// Loads shipped `Plugins/DirectorsCut/data/sounds/{heli1,heli2,crowd1}.wav` (`0x10086b30`)
-/// into mono `AudioClip`s for zero-allocation looping playback in `MixerState`.
-fn load_dc_ambient_clips(game_root: &Path) -> [Option<Arc<AudioClip>>; 3] {
+/// Loads shipped `Plugins/DirectorsCut/data/sounds/{heli1,heli2,crowd1}.wav` (`0x10086b30`,
+/// `A3a-O1-2`) in native stereo for zero-allocation full-file looping playback in `MixerState`.
+fn load_dc_ambient_clips(game_root: &Path) -> [Option<Arc<StereoAudioClip>>; 3] {
     const NAMES: [&str; 3] = ["heli1.wav", "heli2.wav", "crowd1.wav"];
     let Some(dir) = rbr_formats::vfs::resolve_path_ci(game_root, "Plugins/DirectorsCut/data/sounds")
     else {
@@ -4097,7 +4103,7 @@ fn load_dc_ambient_clips(game_root: &Path) -> [Option<Arc<AudioClip>>; 3] {
     NAMES.map(|name| {
         let p = rbr_formats::vfs::resolve_path_ci(&dir, name)?;
         let bytes = std::fs::read(&p).ok()?;
-        let clip = decoder::decode_wav(&bytes).ok()?;
+        let clip = decoder::decode_wav_stereo(&bytes).ok()?;
         Some(Arc::new(clip))
     })
 }
@@ -4121,11 +4127,16 @@ fn load_sound_effect_bank(
             .map(|d| ImpactSoundIni::from_ini(&d))
             .unwrap_or_default();
 
+    // `A3a-O1-5`: Loose `Audio/Game/*.wav` first, falling back to packed `audio.dat` (`game/*.wav`).
     let countdown = [
-        load_clip_opt(&game_root.join("Audio/Game/Go.wav")),
-        load_clip_opt(&game_root.join("Audio/Game/One.wav")),
-        load_clip_opt(&game_root.join("Audio/Game/Two.wav")),
-        load_clip_opt(&game_root.join("Audio/Game/Three.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/Go.wav"))
+            .or_else(|| load_dat_clip(dat, "game/go.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/One.wav"))
+            .or_else(|| load_dat_clip(dat, "game/one.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/Two.wav"))
+            .or_else(|| load_dat_clip(dat, "game/two.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/Three.wav"))
+            .or_else(|| load_dat_clip(dat, "game/three.wav")),
     ];
     let countdown_fallback = [
         Arc::new(AudioClip::synth_chime(sample_rate, &[880.0], 0.28)),
@@ -4580,7 +4591,11 @@ fn f32_to_i32(sample: f32) -> i32 {
 /// Zero-allocation RT callback helper for `SampleFormat::I32` (`S32_LE` Linux ALSA/PipeWire USB DACs
 /// and HDMI/DP audio sinks).
 pub fn mix_into_i32_zero_alloc(mixer: &mut MixerState, data: &mut [i32], channels: usize) {
-    if channels == 0 || data.is_empty() {
+    if data.is_empty() {
+        return;
+    }
+    if channels == 0 {
+        data.fill(0);
         return;
     }
     const STACK_SAMPLES: usize = 512;

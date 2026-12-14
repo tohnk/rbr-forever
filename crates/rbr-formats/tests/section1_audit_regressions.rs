@@ -1301,3 +1301,129 @@ fn heldout_rerbr_wave6_low_formats_rf11_rf13_rf15() {
         }
     }
 }
+
+#[test]
+fn full_game_outer_r1_a1_formats_parity_regressions() {
+    use rbr_formats::btb::BtbStage;
+    use rbr_formats::directorscut::DcConfig;
+    use rbr_formats::gauger::GaugerConfig;
+    use rbr_formats::generic_bnk::RetailMenuColors;
+    use rbr_formats::ini::{parse_particle_system_ini, parse_retail_carinfo_ini};
+    use rbr_formats::openrbrvr::OpenRbrVrConfig;
+    use rbr_formats::scripts::LuaScriptRuntime;
+    use rbr_formats::sim_rig::RbrControlsCarInfo;
+    use rbr_formats::triples::TriplesConfig;
+
+    // A1-O1-1: `openRBRVR.toml` root f32/f64 `toml++` range guards (exact 24-bit int & f32::MAX, 53-bit f64 int).
+    let vr_default = OpenRbrVrConfig::default();
+    let vr = OpenRbrVrConfig::parse_toml(
+        "menuSize = 1e40\n\
+         overlaySize = 20000000\n\
+         overlayTranslateX = 16777216\n\
+         horizonLockMultiplier = 9007199254740993\n",
+    )
+    .expect("openRBRVR parse");
+    assert!((vr.menu_size - vr_default.menu_size).abs() < 1e-6);
+    assert!((vr.overlay_size - vr_default.overlay_size).abs() < 1e-6);
+    assert!((vr.overlay_translate_x - 16_777_216.0).abs() < 1e-3);
+    assert!((vr.horizon_lock_multiplier - vr_default.horizon_lock_multiplier).abs() < 1e-9);
+
+    // A1-O1-2: `[gfx.<profile>].antiAliasing` presence sets `Some(0)` before integer check, blocking fallback.
+    let vr_aa = OpenRbrVrConfig::parse_toml(
+        "[gfx.default]\nantiAliasing = 4\n[gfx.stage]\nantiAliasing = \"invalid\"\n",
+    )
+    .expect("openRBRVR aa parse");
+    assert_eq!(vr_aa.gfx["stage"].anti_aliasing, Some(0));
+
+    // A1-O1-3: `openRBRTriples.toml` bool Int64 coercion, `cropx/cropy` exact i32 + Bool->1, `x/y/w/h` vcvttsd2si overflow.
+    let tri = TriplesConfig::parse_toml(
+        "side_monitors_half_hz = 0\n\
+         anti_alias_center_screen_only = 2\n\
+         [screen.center]\n\
+         x = 100\n\
+         y = 0\n\
+         w = 1e12\n\
+         h = 1080\n\
+         cropx = 10.5\n\
+         cropy = true\n\
+         angle = 9007199254740993\n",
+    )
+    .expect("openRBRTriples parse");
+    assert!(!tri.side_monitors_half_hz);
+    assert!(tri.anti_alias_center_screen_only);
+    assert_eq!(tri.center.w, i32::MIN);
+    assert_eq!(tri.center.cropx, 0);
+    assert_eq!(tri.center.cropy, 1);
+    assert_eq!(tri.center.angle, 0.0);
+
+    // A1-O1-4: `DirectorsCut.ini` C `atoi`/`atof` semantics on present keys (`"abc"` -> `0`/`0.0`, `"0.25px"` -> `0.25`).
+    let (dc, migrated) = DcConfig::parse_ini(
+        "[General]\nconfigVersion = 1.0.4\n\
+         [Style]\nmenuBackgroundOpacity = abc\n\
+         [FreecamXBOX]\ndeadzoneThumbs = 0.25px\n",
+    );
+    assert!(!migrated);
+    assert_eq!(dc.menu_background_opacity, 0);
+    assert!((dc.xbox_deadzone_thumbs - 0.25).abs() < 1e-5);
+    let (dc2, _) = DcConfig::parse_ini(
+        "[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = abc\n",
+    );
+    assert!((dc2.xbox_deadzone_thumbs - 0.0).abs() < 1e-6);
+
+    // A1-O1-5: BTB `objectlist.ini` requires CollisionModel/Visible/DrawInstanced/ShadowCaster & parses ShadowCaster.
+    let tmp = std::env::temp_dir().join(format!("rbr_a1_o1_5_btb_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("materials.ini"), "[MATERIALS]\ncount=0\n").unwrap();
+    std::fs::write(
+        tmp.join("objectlist.ini"),
+        "[OBJECTS]\ncount=2\n\
+         [Object_0]\nfile=a\nxform=a\nCollisionModel=0\nVisible=1\nDrawInstanced=0\n\
+         [Object_1]\nfile=b\nxform=b\nCollisionModel=0\nVisible=1\nDrawInstanced=1\nShadowCaster=1\n",
+    )
+    .unwrap();
+    let stage = BtbStage::load_metadata(&tmp).expect("load synthetic BTB stage");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(stage.objects.len(), 1);
+    assert_eq!(stage.objects[0].file_stem, "b");
+    assert!(stage.objects[0].shadow_caster);
+    assert!(stage.objects[0].draw_instanced);
+
+    // A1-O1-6: `GaugerPlugin.cfg` rejects subnormal floats and `i32::MAX`/`i32::MIN`, preserves FontName quotes.
+    assert!(GaugerConfig::parse_str("[Dimension]\nGaugerScale = 1e-40\n").is_err());
+    assert!(GaugerConfig::parse_str("[Misc]\nFontHeight = 2147483647\n").is_err());
+    assert!(GaugerConfig::parse_str("[Misc]\nFontHeight = -2147483648\n").is_err());
+    let g = GaugerConfig::parse_str("[Misc]\nFontName = \"Arial\"\n").expect("gauger font");
+    assert_eq!(g.font_name, "\"Arial\"");
+
+    // A1-O1-7: `Colors.ini` `sscanf("%f %f %f %f")` accepts attached suffix on 4th float.
+    let mut colors = RetailMenuColors::retail_default();
+    colors.apply_ini_bytes(b"[Color]\nMenuText = 0.1 0.2 0.3 0.4;comment\n");
+    assert!((colors.menu_text[0] - 0.1).abs() < 1e-5);
+    assert!((colors.menu_text[3] - 0.4).abs() < 1e-5);
+
+    // A1-O1-8: `RBRControls/CarInfo.ini` uses base-10 `stoi` (`"true"` -> default, `"2"` -> dogleg true).
+    let car_info = RbrControlsCarInfo::from_ini(&rbr_formats::ini::IniDoc::parse_str(
+        "[Car0]\ncar_name = TestCar\nh_pattern = true\ndogleg = 2\n",
+    ));
+    let entry = car_info
+        .lookup_slot_or_name(Some(0), "TestCar")
+        .expect("car entry");
+    assert_eq!(entry.h_pattern, None);
+    assert!(entry.dogleg);
+
+    // A1-O1-9: Unguarded `Vec::with_capacity` in `carinfo.ini` and particle `.ini` never OOM-panics.
+    assert!(parse_retail_carinfo_ini("9999999999999\n").is_err());
+    let ps = parse_particle_system_ini(
+        b"; Emittor Classes\n1\nmy_em\n0\n0\n0\n0\n9999999999999\ncls0\n",
+    );
+    assert_eq!(ps.emitter_classes.len(), 1);
+    assert_eq!(ps.emitter_classes[0].particle_class_names, vec!["cls0"]);
+
+    // A1-O1-10: Deeply nested Lua and TOML return `Err` instead of stack-overflowing.
+    let deep_lua = format!("local x = {}1{}", "(".repeat(300), ")".repeat(300));
+    let mut rt = LuaScriptRuntime::default();
+    assert!(rt.load_script(&deep_lua).is_err());
+    let deep_toml = format!("k = {}1{}", "[".repeat(300), "]".repeat(300));
+    assert!(OpenRbrVrConfig::parse_toml(&deep_toml).is_err());
+}

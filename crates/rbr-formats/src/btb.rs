@@ -135,7 +135,8 @@ pub struct BtbObjectDef {
     pub lod_out: f32,
     pub visible: bool,
     pub draw_instanced: bool,
-    pub moveable: bool,
+    /// Parsed from required `ShadowCaster` key (`rbr_rx.dll!0x100184bc..0x100184ea`, `[obj+0x60]`).
+    pub shadow_caster: bool,
     /// `0` = static collision mesh (`col.cpp!0x10022770`), `-1` = visual-only,
     /// `1` = dynamic/knockable KSH prop, `2` = static solid KSH obstacle (`WriteKSH` `0x1001dee0`).
     pub collision_model: i32,
@@ -1354,9 +1355,54 @@ fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
         .collect();
     indexed_objs.sort_by_key(|(i, _)| *i);
 
+    let parse_rx_atoi = |raw: &str| -> i32 {
+        let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let b = s.as_bytes();
+        let mut i = 0;
+        let mut neg = false;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            neg = b[i] == b'-';
+            i += 1;
+        }
+        let mut acc: i64 = 0;
+        let mut any = false;
+        while i < b.len() && b[i].is_ascii_digit() {
+            any = true;
+            acc = acc.saturating_mul(10).saturating_add(i64::from(b[i] - b'0'));
+            i += 1;
+        }
+        if !any {
+            return 0;
+        }
+        let signed = if neg { acc.saturating_neg() } else { acc };
+        signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+
     let mut out = Vec::with_capacity(indexed_objs.len());
     for (i, sec) in indexed_objs {
         let sec_name = format!("Object_{i}");
+        // Exact `rbr_rx.dll!0x10018434..0x10018622` (`A1-O1-5`): `CollisionModel`, `Visible`,
+        // `DrawInstanced`, `ShadowCaster`, `file`, and `xform` are ALL required (returning `false`
+        // and skipping the object entry if any is missing); integer fields parse via C `atoi`
+        // (`0x10008a40` -> `0x10033d28`). `Moveable` is absent from `rbr_rx.dll`.
+        let Some(collision_model) = sec.get_unquoted("CollisionModel").map(parse_rx_atoi) else {
+            continue;
+        };
+        let Some(visible) = sec.get_unquoted("Visible").map(|s| parse_rx_atoi(s) != 0) else {
+            continue;
+        };
+        let Some(draw_instanced) = sec
+            .get_unquoted("DrawInstanced")
+            .map(|s| parse_rx_atoi(s) != 0)
+        else {
+            continue;
+        };
+        let Some(shadow_caster) = sec
+            .get_unquoted("ShadowCaster")
+            .map(|s| parse_rx_atoi(s) != 0)
+        else {
+            continue;
+        };
         let Some(file_stem) = sec.get_unquoted("file").map(str::to_string) else {
             continue;
         };
@@ -1365,7 +1411,7 @@ fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
         };
         let clone_count = sec
             .get_unquoted("cloneCount")
-            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|s| parse_rx_atoi(s).max(0) as usize)
             .unwrap_or(1);
         let lod_in = sec.get_unquoted("LODIn").and_then(parse_btb_f32).unwrap_or(0.0);
         // `rbr_rx.dll!0x100183e0` (`0x10018573..0x1001859c`): missing `LODOut` defaults to
@@ -1374,25 +1420,6 @@ fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
             .get_unquoted("LODOut")
             .and_then(parse_btb_f32)
             .unwrap_or(1_000.0);
-        let visible = sec
-            .get_unquoted("Visible")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(1)
-            != 0;
-        let draw_instanced = sec
-            .get_unquoted("DrawInstanced")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(0)
-            != 0;
-        let moveable = sec
-            .get_unquoted("Moveable")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(0)
-            != 0;
-        let collision_model = sec
-            .get_unquoted("CollisionModel")
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .unwrap_or(-1);
         let col_box = sec.get_unquoted("colBox").and_then(parse_btb_vec3);
 
         out.push(BtbObjectDef {
@@ -1404,7 +1431,7 @@ fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
             lod_out,
             visible,
             draw_instanced,
-            moveable,
+            shadow_caster,
             collision_model,
             col_box,
         });
@@ -1760,7 +1787,7 @@ diffuseTexture=grass.dds
         fs::create_dir_all(&tmp).unwrap();
         fs::write(
             tmp.join("objectlist.ini"),
-            "[OBJECTS]\ncount = 1\n[Object_0]\nfile = tree\nxform = tree_xf\n",
+            "[OBJECTS]\ncount = 1\n[Object_0]\nfile = tree\nxform = tree_xf\nCollisionModel = -1\nVisible = 1\nDrawInstanced = 0\nShadowCaster = 0\n",
         )
         .unwrap();
         let objs = load_objectlist(&tmp).expect("load_objectlist");

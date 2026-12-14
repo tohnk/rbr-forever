@@ -2319,7 +2319,23 @@ impl VehicleSim {
         let mut cur_compressions = [0.0f32; 4];
         let eff_radii: [f32; 4] = std::array::from_fn(|i| {
             let wcfg = &self.config.wheels[i];
-            self.tyre_states[i].effective_radius(wcfg.radius, wcfg.tyre_pressure_pa)
+            let base_r = self.tyre_states[i].effective_radius(wcfg.radius, wcfg.tyre_pressure_pa);
+            // Exact `RBR!0x0053594f..0x00535a12` (`A2-O1-4`): worn tread depth reduces ground
+            // contact radius `worn_r_outer = carcass_radius + (1 - sector_wear[sec]) * tread_depth`
+            // (while rolling circumferential speed `rolling_r_for_tyre` keeps unworn `wcfg.radius`).
+            let active_sec = ((self.state.wheels[i]
+                .spin_angle
+                .rem_euclid(std::f32::consts::TAU)
+                / std::f32::consts::TAU)
+                * 8.0) as usize
+                % 8;
+            let tread_d = if self.wheel_tyres[i].tread_depth.is_finite() {
+                self.wheel_tyres[i].tread_depth.clamp(0.001, 0.25)
+            } else {
+                0.01
+            };
+            let wear = self.tyre_states[i].sector_wear[active_sec].clamp(0.0, 1.0);
+            (base_r - wear * tread_d).max(0.08)
         });
 
         for i in 0..4 {
@@ -2576,7 +2592,8 @@ impl VehicleSim {
                 // Stage A fidelity: keep `RBR!0x005394d0` (`800_000` N/m rigid rim impulse)
                 // faithfully inactive (verified unreachable dead code in retail RBR+NGP).
                 let tyre_defl = eff_r - dist_from_hubs[i];
-                if tyre_defl > 0.0 {
+                // Exact `RBR!0x00535a12..0x00535a25` (`A2-O1-4`): no contact if `pen < 1e-4`.
+                if tyre_defl >= 1e-4 {
                     let align_cos = strut_axis_world.dot(hit.normal).clamp(0.1, 1.0);
                     let r_arm = hit.position - self.state.cog_pos_phys;
                     let vel_body_patch =

@@ -8,8 +8,8 @@
 //!   `O(sr^2)` blowup at high device rates.
 //! - Pre-folded FMOD `7.1 -> Stereo` and `Mono -> Stereo` channel matrices (`fmod.dll!0x1800f5e50`)
 //!   evaluated at load/prepare time (`4x` lower RT CPU & RAM for 8-channel exterior IRs).
-//! - 16-tap Hann-windowed sinc IR resampling (`48_000 Hz -> sr`, scaled by `48_000 / sr` for exact
-//!   frequency-response parity across 44.1 / 48 / 96 / 192 kHz).
+//! - 24-tap (`half_taps = 12`) Blackman-windowed sinc IR resampling (`48_000 Hz -> sr`, scaled by
+//!   `48_000 / sr` for exact frequency-response parity across 44.1 / 48 / 96 / 192 kHz).
 //! - Smooth 128-sample linear wet-gain ramp (`fmod.dll!0x1800f5b68`) driven by `BEFF/LIST[PRPS]`
 //!   `pid == 1001` (`Wet Level`) automation (`Distance`, `Event Cone Angle`) at control-block rate.
 //! - Strict NaN/Inf input sanitization prior to FFT/FDL, denormal flushing (`< 1e-25 -> 0.0`), and
@@ -877,7 +877,8 @@ pub(crate) struct StereoPartitionedConvolver {
     ifft_time: Box<[f32]>,
     pos: usize,
     fdl_head: usize,
-    dry_gain: f32,
+    dry_gain_l: f32,
+    dry_gain_r: f32,
     static_wet_gain: f32,
     wet_gain: f32,
     wet_target: f32,
@@ -1028,7 +1029,13 @@ impl StereoPartitionedConvolver {
             };
 
         let static_wet_gain = conv_db_to_lin(wet_db);
-        let dry_gain = conv_db_to_lin(dry_db);
+        let base_dry_gain = conv_db_to_lin(dry_db);
+        // `A3b-O1-7`: When folding a trailing surround `ChannelMix` (`ch_gains`) while dry > -79.5 dB,
+        // apply its L/R trim gains `ch_gains[0..2]` to the dry stereo path too.
+        let (dry_gain_l, dry_gain_r) = match ch_gains {
+            Some(g) => (base_dry_gain * g[0], base_dry_gain * g[1]),
+            None => (base_dry_gain, base_dry_gain),
+        };
         let has_auto = !wet_curves.is_empty();
 
         Some(Self {
@@ -1069,7 +1076,8 @@ impl StereoPartitionedConvolver {
             ifft_time: vec![0.0; b * 2].into_boxed_slice(),
             pos: 0,
             fdl_head: 0,
-            dry_gain,
+            dry_gain_l,
+            dry_gain_r,
             static_wet_gain,
             wet_gain: if has_auto { 0.0 } else { static_wet_gain },
             wet_target: if has_auto { 0.0 } else { static_wet_gain },
@@ -1358,8 +1366,8 @@ impl StereoPartitionedConvolver {
             self.process_block_fft();
         }
 
-        let ol = dry_l * self.dry_gain + wet_l * self.wet_gain;
-        let or = dry_r * self.dry_gain + wet_r * self.wet_gain;
+        let ol = dry_l * self.dry_gain_l + wet_l * self.wet_gain;
+        let or = dry_r * self.dry_gain_r + wet_r * self.wet_gain;
         let ol_clean = if ol.is_finite() && ol.abs() >= 1e-25 {
             ol
         } else {

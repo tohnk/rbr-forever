@@ -5093,6 +5093,20 @@ fn parse_wheel(
                 .or_else(|| drive_surf.and_then(|b| b.field_f64("FlexHeatFtr_NGP")))
                 .or_else(|| drive_common.and_then(|b| b.field_f64("FlexHeatFtr_NGP"))),
         ),
+        sidewall_cooling_ftr: {
+            let key = if is_front {
+                "FrontTyreCoolingFtr_NGP"
+            } else {
+                "RearTyreCoolingFtr_NGP"
+            };
+            finite_f32_opt(
+                tyre_def
+                    .and_then(|b| b.field_f64(key))
+                    .or_else(|| drive_surf.and_then(|b| b.field_f64(key)))
+                    .or_else(|| drive_common.and_then(|b| b.field_f64(key))),
+            )
+            .filter(|&v| v > 0.0)
+        },
     };
     let raw_pressure = finite_f32_opt(tyre_setup.and_then(|b| b.field_f64("Pressure")))
         .unwrap_or(200_000.0);

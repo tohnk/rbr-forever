@@ -1254,24 +1254,31 @@ fn validate_vorbis_setup_packet(pkt: &[u8], _channels: u8) -> Result<()> {
                 }
             }
         } else {
-            if !br.skip_bits(5) {
-                return Err(AudioError::Decode(
-                    "truncated Vorbis ordered start length".to_string(),
-                ));
-            }
+            // Exact Xiph Vorbis I §3.2.1 (`A3a-O1-6`): ordered codebook starts at
+            // `current_length = read_bits(5) + 1` (1..=32) and allows `num == 0` when no
+            // symbols have `current_length` before advancing `current_length += 1`.
+            let mut current_length = br.read_bits(5).ok_or_else(|| {
+                AudioError::Decode("truncated Vorbis ordered start length".to_string())
+            })? + 1;
             let mut cur = 0usize;
             while cur < entries {
+                if current_length > 32 {
+                    return Err(AudioError::Decode(
+                        "Vorbis ordered codebook length exceeded 32 bits".to_string(),
+                    ));
+                }
                 let rem = (entries - cur) as u32;
                 let bits = ilog_u32(rem);
                 let num = br.read_bits(bits).ok_or_else(|| {
                     AudioError::Decode("truncated Vorbis ordered run length".to_string())
                 })? as usize;
-                if num == 0 || cur + num > entries {
+                if cur + num > entries {
                     return Err(AudioError::Decode(
                         "invalid Vorbis ordered codebook run length".to_string(),
                     ));
                 }
                 cur += num;
+                current_length += 1;
             }
         }
 
@@ -1460,5 +1467,67 @@ mod tests {
                 assert_eq!(parsed.artist.as_deref(), exp_artist, "{entry_name} artist");
             }
         }
+    }
+
+    #[test]
+    fn full_game_outer_r1_a3a_6_vorbis_ordered_codebook_validation() {
+        // Minimal synthetic Vorbis setup packet (type 5 + "vorbis") with 1 ordered codebook (`A3a-O1-6`).
+        let build_setup_pkt = |start_len_minus_1: u8, num_zero_count: bool| -> Vec<u8> {
+            let mut bits: Vec<u8> = Vec::new();
+            let push_bits = |b: &mut Vec<u8>, val: u32, n: usize| {
+                for i in 0..n {
+                    b.push(((val >> i) & 1) as u8);
+                }
+            };
+            // Packet header: type=5, "vorbis"
+            push_bits(&mut bits, 5, 8);
+            for &ch in b"vorbis" {
+                push_bits(&mut bits, u32::from(ch), 8);
+            }
+            // vorbis_codebook_count - 1 = 0 (1 codebook)
+            push_bits(&mut bits, 0, 8);
+            // sync pattern 0x564342 (24 bits)
+            push_bits(&mut bits, 0x564342, 24);
+            // dimensions = 1 (16 bits), entries = 2 (24 bits)
+            push_bits(&mut bits, 1, 16);
+            push_bits(&mut bits, 2, 24);
+            // ordered = 1 (1 bit)
+            push_bits(&mut bits, 1, 1);
+            // current_length = read(5) + 1
+            push_bits(&mut bits, u32::from(start_len_minus_1 & 0x1f), 5);
+            // entries = 2: first ilog(2 - 0) = 2 bits
+            if num_zero_count {
+                // num = 0 (valid per Vorbis I §3.2.1; advances current_length += 1)
+                push_bits(&mut bits, 0, 2);
+                // second run: ilog(2 - 0) = 2 bits -> num = 2 (fills all 2 entries)
+                push_bits(&mut bits, 2, 2);
+            } else {
+                // fill all 2 entries immediately
+                push_bits(&mut bits, 2, 2);
+            }
+            // lookup_type = 0 (4 bits)
+            push_bits(&mut bits, 0, 4);
+            let mut out = vec![0u8; bits.len().div_ceil(8)];
+            for (i, &bit) in bits.iter().enumerate() {
+                if bit != 0 {
+                    out[i / 8] |= 1u8 << (i % 8);
+                }
+            }
+            out
+        };
+
+        // 1. `num == 0` at `current_length = 1 -> 2` is valid per Vorbis I §3.2.1.
+        let valid_zero_run = build_setup_pkt(0, true);
+        assert!(
+            validate_vorbis_setup_packet(&valid_zero_run, 2).is_ok(),
+            "ordered codebook with num==0 at valid length must pass"
+        );
+
+        // 2. `start_len_minus_1 = 31` (`current_length = 32`) + `num == 0` increments `current_length` to 33 > 32 -> rejected!
+        let overflow_len = build_setup_pkt(31, true);
+        assert!(
+            validate_vorbis_setup_packet(&overflow_len, 2).is_err(),
+            "ordered codebook exceeding current_length > 32 must be rejected"
+        );
     }
 }

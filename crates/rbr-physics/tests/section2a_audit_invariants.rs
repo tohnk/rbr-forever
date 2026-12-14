@@ -1412,3 +1412,125 @@ fn r2_zero_hs_bump_thermal_overflow_range_keys_asymmetric_rebound_and_handbrake(
     assert!(c3_zero_hs.wheels[0].hs_rebound_enabled && c3_zero_hs.wheels[0].damp_rebound_hs == 0.0);
     assert!((c3_zero_hs.wheels[0].evaluate_suspension(0.20, 1.0, 0.0).damper_force_n + 1_737.0).abs() < 1.0);
 }
+
+#[test]
+fn full_game_outer_r1_a2_tyre_thermal_conductance_wear_radius_and_wet_wear() {
+    use rbr_physics::surface::{TyreCompound, WheelTyreOverride};
+    use rbr_physics::tyre::{
+        TyreDynamicState, TyreStepInput, contact_conductance_with_knots, step_tyre_forces,
+        step_tyre_thermal_full,
+    };
+
+    let base = TyreCompound::ngp75_compound(0); // tarmac_dry: r_carc=0.305, tread_d=0.01, w_tread=0.20, w_carc=0.225
+
+    // A2-O1-2: `NGP.dll!0x1005b060..0x1005b19e` scales conductance P_KNOTS by `(0.06615 / (w_avg * r_out)) * mass_scale`.
+    let light = base.with_car_ngp_overrides(1_200.0, &WheelTyreOverride::default());
+    let expected_scale = (f32::from_bits(0x3d87_78e6) / (0.2125 * 0.315)) * (1_200.0 * 0.000_714);
+    assert!(
+        (light.conductance_pressure_knots_pa[0] - 50_000.0 * expected_scale).abs() < 5.0,
+        "expected scaled knot0 {}, got {}",
+        50_000.0 * expected_scale,
+        light.conductance_pressure_knots_pa[0]
+    );
+    let c_unscaled = rbr_physics::contact_conductance(60_000.0);
+    let c_scaled = contact_conductance_with_knots(60_000.0, &light.conductance_pressure_knots_pa);
+    assert!(
+        (c_scaled - c_unscaled).abs() > 0.05,
+        "scaled conductance knots must change conductance lookup at 60 kPa"
+    );
+
+    // A2-O1-3: `NGP!0x1004d480` sidewall cooling uses `carcass_radius` & per-axle cooling factor (`Front/RearTyreCoolingFtr_NGP`).
+    let cool_default = base.with_car_ngp_overrides(1_400.0, &WheelTyreOverride::default());
+    let cool_high = base.with_car_ngp_overrides(
+        1_400.0,
+        &WheelTyreOverride {
+            sidewall_cooling_ftr: Some(12.0),
+            ..WheelTyreOverride::default()
+        },
+    );
+    let mut st_def = TyreDynamicState::new(370.0);
+    let mut st_hi = TyreDynamicState::new(370.0);
+    for _ in 0..300 {
+        step_tyre_thermal_full(&cool_default, &mut st_def, 0, 0.315, 0.0, 0.0, 0.0, 0.0, 30.0, 95.0, 0.0, 0.0, 293.15, 1.0, 0.02);
+        step_tyre_thermal_full(&cool_high, &mut st_hi, 0, 0.315, 0.0, 0.0, 0.0, 0.0, 30.0, 95.0, 0.0, 0.0, 293.15, 1.0, 0.02);
+    }
+    assert!(
+        st_hi.carcass_temp_k < st_def.carcass_temp_k - 0.5,
+        "sidewall_cooling_ftr=12.0 must cool carcass faster than default 6.0 ({} vs {})",
+        st_hi.carcass_temp_k,
+        st_def.carcass_temp_k
+    );
+    // Exact geometry check: `area_sidewall = TAU * (r_carc^2 - r_rim^2)` uses `r_carc` (0.305), NOT `r_outer` (0.315).
+    // Verify analytical cooling rate on 1 step with equal tread/gas/carcass temp at 350 K -> only sidewall cooling cools carcass!
+    let mut st_geo = TyreDynamicState::new(350.0);
+    st_geo.gas_temp_k = 350.0;
+    st_geo.tread_temp_k = 350.0;
+    st_geo.carcass_temp_k = 350.0;
+    step_tyre_thermal_full(&cool_default, &mut st_geo, 0, 0.315, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 293.15, 1.0, 0.05);
+    let t_air_surf = 298.15 - 293.14 + 293.15;
+    let r_rim = 0.305f32 + 0.01 - 0.09;
+    let area_sw_retail = std::f32::consts::TAU * (0.305f32 * 0.305 - r_rim * r_rim);
+    let expected_dt = -((350.0 - t_air_surf) * 20.0 * area_sw_retail / (cool_default.mass_carcass_kg * 2000.0)) * 0.05;
+    let actual_dt = st_geo.carcass_temp_k - 350.0;
+    assert!(
+        (actual_dt - expected_dt).abs() < 2e-5,
+        "sidewall cooling delta must match carcass_radius geometry: expected {expected_dt}, got {actual_dt}"
+    );
+
+    // A2-O1-4: Worn tread sector shrinks `worn_r_outer` and contact patch `half_len` (shortening pneumatic trail).
+    let surf = rbr_physics::surface::SurfaceMaterial::synthetic_tarmac();
+    let mut st_fresh = TyreDynamicState::new(338.15);
+    let mut st_worn = TyreDynamicState::new(338.15);
+    st_worn.sector_wear[0] = 1.0;
+    let inp = TyreStepInput {
+        tyre: &base,
+        surface: &surf,
+        normal_load_n: 3_500.0,
+        v_long: 15.0,
+        v_lat: 2.0,
+        wheel_omega: 15.0 / 0.315,
+        spin_angle: 0.0,
+        spin_inertia: 1.1,
+        drive_torque_nm: 0.0,
+        brake_torque_max_nm: 0.0,
+        radius: 0.315,
+        pressure_pa: 200_000.0,
+        ambient_temp_k: 293.15,
+        weather_wetness: 0.0,
+        tyre_heat_scale: 1.0,
+        camber_sin_left: 0.0,
+        inclination_sin_outward: 0.0,
+        dt: 0.005,
+    };
+    let f_fresh = step_tyre_forces(&inp, &mut st_fresh);
+    let f_worn = step_tyre_forces(&inp, &mut st_worn);
+    assert!(
+        f_worn.pneumatic_trail_m < f_fresh.pneumatic_trail_m * 0.99,
+        "worn tread must shrink contact patch half-length & pneumatic trail ({} vs {})",
+        f_worn.pneumatic_trail_m,
+        f_fresh.pneumatic_trail_m
+    );
+
+    // A2-O1-5: `wet_wear_mult` (`RBR!0x0053655f`) is unclamped for modded `WetnessWearFtr` outside `[0.50, 1.10]`.
+    let mut hi_ww = base.clone();
+    hi_ww.wet_wear_factor = 1.40;
+    let mut lo_ww = base.clone();
+    lo_ww.wet_wear_factor = 1.10;
+    let mut st_hi_w = TyreDynamicState::new(338.15);
+    let mut st_lo_w = TyreDynamicState::new(338.15);
+    st_hi_w.sector_wear[0] = 1.0;
+    st_lo_w.sector_wear[0] = 1.0;
+    let wet_inp = TyreStepInput {
+        weather_wetness: 1.0,
+        v_lat: 4.0,
+        ..inp
+    };
+    let fh = step_tyre_forces(&TyreStepInput { tyre: &hi_ww, ..wet_inp }, &mut st_hi_w);
+    let fl = step_tyre_forces(&TyreStepInput { tyre: &lo_ww, ..wet_inp }, &mut st_lo_w);
+    assert!(
+        fh.force_lat.abs() > fl.force_lat.abs() * 1.05,
+        "unclamped wet_wear_factor=1.40 must exceed 1.10 ({} vs {})",
+        fh.force_lat,
+        fl.force_lat
+    );
+}

@@ -598,9 +598,8 @@ impl Drop for ConstantForceController {
 }
 
 /// Ranks an FFB hardware device name against an optional preferred steering device name
-/// (`sim_rig.steer.device`, `A6-O1-1`): `3` = exact case-insensitive match, `2` = substring
+/// (`sim_rig.steer.device`, `A6-O1-1`, `A6-O1-9`): `3` = exact case-insensitive match, `2` = substring
 /// match, `1` = fallback / no preference, `0` = empty.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn rank_ffb_device_match(device_name: &str, preferred_name: Option<&str>) -> u8 {
     let dev = device_name.trim().to_ascii_lowercase();
@@ -1989,13 +1988,9 @@ mod linux {
             }
             paths.sort_by_key(|(num, _, _)| *num);
 
-            let pref_low = preferred_name
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-
             // Collect all `FF_CONSTANT`-capable candidates (`O_WRONLY` so we never allocate an
-            // unread kernel input event ring buffer, `AX5-4`), prioritizing any device matching
-            // `preferred_name`.
+            // unread kernel input event ring buffer, `AX5-4`), prioritizing exact then substring
+            // matches via shared `rank_ffb_device_match` (`A6-O1-9`).
             let mut candidates: Vec<(u8, String, File, bool)> = Vec::new();
             for (_, fname, path) in paths {
                 let Ok(file) = OpenOptions::new().write(true).open(&path) else {
@@ -2021,15 +2016,7 @@ mod linux {
                 let supports_gain =
                     gain_bit / 8 < ff_bits.len() && (ff_bits[gain_bit / 8] & (1u8 << (gain_bit % 8))) != 0;
                 let dev_name = read_evdev_name(file.as_raw_fd(), &fname);
-                let name_low = dev_name.to_ascii_lowercase();
-                let rank = if pref_low
-                    .as_deref()
-                    .is_some_and(|p| name_low == p || name_low.contains(p) || p.contains(&name_low))
-                {
-                    0u8
-                } else {
-                    1u8
-                };
+                let rank = 3u8.saturating_sub(super::rank_ffb_device_match(&dev_name, preferred_name));
                 candidates.push((rank, dev_name, file, supports_gain));
             }
             candidates.sort_by_key(|(rank, _, _, _)| *rank);

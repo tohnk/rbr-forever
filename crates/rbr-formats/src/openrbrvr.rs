@@ -307,13 +307,27 @@ fn toml_value_as_i32(v: &TomlValue) -> Option<i32> {
     }
 }
 
-/// Matches `toml++` `node::value<float>()` (`openRBRVR.dll!0x100907b0..0x100908e0`):
-/// accepts finite floats within `[-f32::MAX, +f32::MAX]` (rejecting `f32` overflow to default)
-/// AND integers in exact 24-bit `f32` range `[-16_777_216, +16_777_216]`.
+/// Matches `toml++` `node::value<float>()` (`openRBRVR.dll!0x100788b1..0x1007917d`,
+/// `0x100907b0..0x100908e0`): accepts finite floats within `[-f32::MAX, +f32::MAX]`
+/// (rejecting `f32` overflow to default) AND integers in exact 24-bit `f32` range
+/// `[-16_777_216, +16_777_216]`.
 fn toml_value_as_f32(v: &TomlValue) -> Option<f32> {
     match v {
         TomlValue::Float(f) if f.is_finite() && f.abs() <= f64::from(f32::MAX) => Some(*f as f32),
         TomlValue::Int(i) if (-16_777_216..=16_777_216).contains(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+/// Matches `toml++` `node::value<double>()` (`openRBRVR.dll!0x100792ab..0x100792ca`):
+/// accepts finite floats AND integers in exact 53-bit `f64` range `[-(1<<53), +(1<<53)]`.
+fn toml_value_as_f64(v: &TomlValue) -> Option<f64> {
+    const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
+    match v {
+        TomlValue::Float(f) if f.is_finite() => Some(*f),
+        TomlValue::Int(i) if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(i) => {
+            Some(*i as f64)
+        }
         _ => None,
     }
 }
@@ -324,38 +338,38 @@ impl OpenRbrVrConfig {
         let root = parse_toml_document("openRBRVR.toml", input)?;
         let mut cfg = Self::default();
 
-        if let Some(v) = root.get("menuSize").and_then(TomlValue::as_f64) {
-            cfg.menu_size = v as f32;
+        if let Some(v) = root.get("menuSize").and_then(toml_value_as_f32) {
+            cfg.menu_size = v;
         }
         if let Some(v) = root.get("menuScene").and_then(TomlValue::as_bool) {
             cfg.menu_scene = v;
         }
-        if let Some(v) = root.get("overlaySize").and_then(TomlValue::as_f64) {
-            cfg.overlay_size = v as f32;
+        if let Some(v) = root.get("overlaySize").and_then(toml_value_as_f32) {
+            cfg.overlay_size = v;
         }
-        if let Some(v) = root.get("overlayTranslateX").and_then(TomlValue::as_f64) {
-            cfg.overlay_translate_x = v as f32;
+        if let Some(v) = root.get("overlayTranslateX").and_then(toml_value_as_f32) {
+            cfg.overlay_translate_x = v;
         }
-        if let Some(v) = root.get("overlayTranslateY").and_then(TomlValue::as_f64) {
-            cfg.overlay_translate_y = v as f32;
+        if let Some(v) = root.get("overlayTranslateY").and_then(toml_value_as_f32) {
+            cfg.overlay_translate_y = v;
         }
-        if let Some(v) = root.get("overlayTranslateZ").and_then(TomlValue::as_f64) {
-            cfg.overlay_translate_z = v as f32;
+        if let Some(v) = root.get("overlayTranslateZ").and_then(toml_value_as_f32) {
+            cfg.overlay_translate_z = v;
         }
         if let Some(v) = root.get("lockToHorizon").and_then(toml_value_as_i32) {
             cfg.lock_to_horizon = v as u8;
         }
-        if let Some(v) = root.get("horizonLockMultiplier").and_then(TomlValue::as_f64) {
+        if let Some(v) = root.get("horizonLockMultiplier").and_then(toml_value_as_f64) {
             cfg.horizon_lock_multiplier = v;
         }
-        if let Some(v) = root.get("lowpassRollFilter").and_then(TomlValue::as_f64) {
-            cfg.lowpass_roll_filter = v as f32;
+        if let Some(v) = root.get("lowpassRollFilter").and_then(toml_value_as_f32) {
+            cfg.lowpass_roll_filter = v;
         }
-        if let Some(v) = root.get("lowpassPitchFilter").and_then(TomlValue::as_f64) {
-            cfg.lowpass_pitch_filter = v as f32;
+        if let Some(v) = root.get("lowpassPitchFilter").and_then(toml_value_as_f32) {
+            cfg.lowpass_pitch_filter = v;
         }
-        if let Some(v) = root.get("lowpassYawFilter").and_then(TomlValue::as_f64) {
-            cfg.lowpass_yaw_filter = v as f32;
+        if let Some(v) = root.get("lowpassYawFilter").and_then(toml_value_as_f32) {
+            cfg.lowpass_yaw_filter = v;
         }
         if let Some(v) = root.get("horizonLockFlip").and_then(TomlValue::as_bool) {
             cfg.horizon_lock_flip = v;
@@ -470,8 +484,11 @@ impl OpenRbrVrConfig {
                 if let Some(ss) = prof_tbl.get("superSampling").and_then(toml_value_as_f32) {
                     prof.super_sampling = ss;
                 }
-                if let Some(aa) = prof_tbl.get("antiAliasing").and_then(toml_value_as_i32) {
-                    prof.anti_aliasing = Some(aa);
+                // Exact `openRBRVR.dll!0x10090816..0x10090962` (`A1-O1-2`): key presence sets
+                // `has_anti_aliasing = true` with initial `0` BEFORE validating the integer value,
+                // blocking fallback to `[gfx.default].antiAliasing` on invalid/out-of-range values.
+                if let Some(aa_val) = prof_tbl.get("antiAliasing") {
+                    prof.anti_aliasing = Some(toml_value_as_i32(aa_val).unwrap_or(0));
                 }
                 // Exact `openRBRVR.dll!0x10090962..0x10090a38` (`stages`): checks `node_type == 4`
                 // (TOML integer ONLY — skips floats & bools) and reads low 32 bits (`i as i32`).

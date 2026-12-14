@@ -1005,12 +1005,27 @@ enum LuaStmt {
     Expr(LuaExpr),
 }
 
+/// Maximum nesting depth for Lua blocks, statements, and expressions (`A1-O1-10`).
+const MAX_LUA_PARSE_DEPTH: usize = 128;
+
 struct LuaParser {
     toks: Vec<LuaTok>,
     pos: usize,
+    depth: usize,
 }
 
 impl LuaParser {
+    fn enter_depth(&mut self) -> std::result::Result<(), String> {
+        if self.depth >= MAX_LUA_PARSE_DEPTH {
+            return Err("Lua nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> &LuaTok {
         self.toks.get(self.pos).unwrap_or(&LuaTok::Eof)
     }
@@ -1037,18 +1052,23 @@ impl LuaParser {
     }
 
     fn parse_block(&mut self) -> std::result::Result<Vec<LuaStmt>, String> {
-        let mut stmts = Vec::new();
-        while !matches!(
-            self.peek(),
-            LuaTok::Eof | LuaTok::End | LuaTok::Else | LuaTok::ElseIf
-        ) {
-            if matches!(self.peek(), LuaTok::Semi) {
-                self.bump();
-                continue;
+        self.enter_depth()?;
+        let res = (|| {
+            let mut stmts = Vec::new();
+            while !matches!(
+                self.peek(),
+                LuaTok::Eof | LuaTok::End | LuaTok::Else | LuaTok::ElseIf
+            ) {
+                if matches!(self.peek(), LuaTok::Semi) {
+                    self.bump();
+                    continue;
+                }
+                stmts.push(self.parse_stmt()?);
             }
-            stmts.push(self.parse_stmt()?);
-        }
-        Ok(stmts)
+            Ok(stmts)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_stmt(&mut self) -> std::result::Result<LuaStmt, String> {
@@ -1177,7 +1197,10 @@ impl LuaParser {
     }
 
     fn parse_expr(&mut self) -> std::result::Result<LuaExpr, String> {
-        self.parse_or()
+        self.enter_depth()?;
+        let res = self.parse_or();
+        self.leave_depth();
+        res
     }
 
     fn parse_or(&mut self) -> std::result::Result<LuaExpr, String> {
@@ -1260,7 +1283,8 @@ impl LuaParser {
     }
 
     fn parse_unary(&mut self) -> std::result::Result<LuaExpr, String> {
-        match self.peek() {
+        self.enter_depth()?;
+        let res = match self.peek() {
             LuaTok::Minus => {
                 self.bump();
                 Ok(LuaExpr::UnaryNeg(Box::new(self.parse_unary()?)))
@@ -1270,7 +1294,9 @@ impl LuaParser {
                 Ok(LuaExpr::UnaryNot(Box::new(self.parse_unary()?)))
             }
             _ => self.parse_primary(),
-        }
+        };
+        self.leave_depth();
+        res
     }
 
     fn parse_primary(&mut self) -> std::result::Result<LuaExpr, String> {
@@ -1372,7 +1398,11 @@ impl LuaScriptRuntime {
         host: &mut dyn RbrLuaHost,
     ) -> std::result::Result<(), String> {
         let toks = lex_lua(source)?;
-        let mut parser = LuaParser { toks, pos: 0 };
+        let mut parser = LuaParser {
+            toks,
+            pos: 0,
+            depth: 0,
+        };
         let stmts = parser.parse_block()?;
         if !matches!(parser.peek(), LuaTok::Eof) {
             return Err(format!("trailing Lua token {:?}", parser.peek()));

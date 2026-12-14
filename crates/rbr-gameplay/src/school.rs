@@ -1440,17 +1440,8 @@ impl SchoolTriggerSession {
                     ));
                     break;
                 }
-                if z.min_speed_kmh > 0.0
-                    && !self.zone_visited[zi]
-                    && self.peak_speed_kmh < z.min_speed_kmh
-                {
-                    grade = 0;
-                    fail_reason = Some(format!(
-                        "BELOW AUTHORED SPEED WINDOW ({:.0} KM/H)",
-                        z.min_speed_kmh
-                    ));
-                    break;
-                }
+                // Retail `RBR!0x004983c0..0x004983d2` (`A4-O1-9`): fails a speed zone ONLY when
+                // `zone_status == 1 || zone_status == -1` (never a synthetic unvisited peak-speed floor).
             }
 
             // Retail `RBR!0x004982e0` starts at grade 4 and applies ONLY authored gates,
@@ -2380,6 +2371,34 @@ mod tests {
         assert_eq!(
             tr.speed_zone_score_rows(Some(150.0), 95.0)[0].status,
             SchoolCriterionStatus::Failed
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r1_a4_9_school_unvisited_speed_zone_with_status_zero_passes() {
+        let school = RallySchoolCurriculum::build(None);
+        let mut tr = SchoolTriggerSession::for_lesson(&school.lessons[0]);
+        tr.exercise = Some(rbr_formats::dls::DlsSchoolExercise {
+            time_thresholds_s: [0.0; 3],
+            gates: Vec::new(),
+            speed_zones: vec![rbr_formats::dls::DlsSchoolSpeedZone {
+                start_m: 500.0,
+                end_m: 600.0,
+                target_speed_kmh: 90.0,
+                min_speed_kmh: 70.0,
+                max_speed_kmh: 110.0,
+                fail_key: None,
+            }],
+            instructor_cues: Vec::new(),
+        });
+        tr.zone_status = vec![0];
+        tr.zone_visited = vec![false];
+        tr.saw_driveline_distance = true;
+        tr.peak_speed_kmh = 30.0; // Below min_speed_kmh, but zone_status == 0 (retail RBR!0x004983c0 passes!)
+        let res = tr.evaluate_pass();
+        assert!(
+            res.is_ok(),
+            "A4-O1-9: retail RBR!0x004983c0 only fails speed zones on zone_status != 0, got {res:?}"
         );
     }
 }

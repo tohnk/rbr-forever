@@ -274,12 +274,12 @@ pub(crate) fn draw_directorscut_overlay(
         );
     }
 
-    // 3. Mode Badge top-center/left (`0x10054e70`, `0x10062016` = "RECORDING")
+    // 3. Mode Badge top-center/left (`0x10054e70`, `0x100551f6` = "REC", `A5-O1-2`)
     if let Some(badge) = dc.mode_badge {
         let (lbl, col) = match badge {
             DcHudModeBadge::Action => ("ACTION MODE", col_green),
             DcHudModeBadge::Setup => ("SETUP MODE", col_yellow),
-            DcHudModeBadge::Recording => ("RECORDING", col_crimson),
+            DcHudModeBadge::Recording => ("REC", col_crimson),
         };
         let bw = b.text_width(lbl, 1.45 * unit) + 22.0 * unit;
         let bh = 26.0 * unit;
@@ -426,12 +426,15 @@ pub(crate) fn draw_directorscut_overlay(
         }
     }
 
-    // 10. 10-Page Tutorial Overlay (`0x10087960`, `0x1008e1f0`, `DT_WORDBREAK` `0x1000ee50`)
+    // 10. 10-Page Tutorial Overlay (`0x10087960`, `0x1008798c..0x10087ab4`, `0x1008e1f0`, `A5-O1-1`):
+    // Retail sizes the centered modal as `76% * sh` wide by `68% * sh` tall (`x = 0.5*sw - 0.38*sh`,
+    // `y = 0.16*sh`), clearing both the left Example Menu and the right Page 8 Car Compass across
+    // all widescreen resolutions (clamped to `sw - 16` only as a narrow/portrait safety floor).
     if let Some(tut) = &dc.tutorial {
-        let w = (sw * 0.62).clamp(440.0 * unit, 820.0 * unit);
-        let h = (sh * 0.78).clamp(400.0 * unit, 640.0 * unit);
+        let w = (sh * 0.76).min((sw - 16.0).max(160.0));
+        let h = sh * 0.68;
         let x = (sw - w) * 0.5;
-        let y = (sh - h) * 0.5;
+        let y = sh * 0.16;
         b.rect(x, y, w, h, dc_rgba(0, 0, 0, 210));
         let mut cy = y + 14.0 * unit;
         if atlas.has_logos {
@@ -767,11 +770,11 @@ mod tests {
             (1920.0, 1080.0),
         ] {
             let unit = (sh / 720.0).max(0.5) * dc_res_scale(sh);
-            let w = (sw * 0.62).clamp(440.0 * unit, 820.0 * unit);
-            let h = (sh * 0.78).clamp(400.0 * unit, 640.0 * unit);
+            let w = (sh * 0.76).min((sw - 16.0).max(160.0));
+            let h = sh * 0.68;
             let modal_left = (sw - w) * 0.5;
             let modal_right = modal_left + w;
-            let modal_top = (sh - h) * 0.5;
+            let modal_top = sh * 0.16;
             let modal_bottom = modal_top + h;
             let footer_y = modal_top + h - 28.0 * unit;
 
@@ -868,5 +871,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_game_outer_r1_a5_1_and_2_tutorial_retail_clearance_and_rec_badge() {
+        // A5-O1-1: Retail Tutorial modal `0.76 * sh` wide clears BOTH left `example_menu` AND right Page 8 compass
+        // across `1280x720`, `1920x1080`, and `2560x1440` (`0x1008798c..0x10087ab4`).
+        for (sw, sh) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let unit = (sh / 720.0).max(0.5) * dc_res_scale(sh);
+            let modal_w = (sh * 0.76).min((sw - 16.0).max(160.0));
+            let modal_left = (sw - modal_w) * 0.5;
+            let modal_right = modal_left + modal_w;
+            let example_menu_right = 18.0 * unit + 260.0 * unit;
+            let compass_left = sw - sh * 0.26 - sh * 0.09;
+            assert!(
+                modal_left > example_menu_right + 16.0,
+                "A5-O1-1: Tutorial left {modal_left} must clear example_menu right {example_menu_right} at {sw}x{sh}"
+            );
+            assert!(
+                modal_right < compass_left - 16.0,
+                "A5-O1-1: Tutorial right {modal_right} must clear Page 8 compass left {compass_left} at {sw}x{sh}"
+            );
+        }
+
+        // A5-O1-2: Recording mode badge renders exact 3-glyph retail `"REC"` (`0x100551f6`), NOT 9-glyph `"RECORDING"`.
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        let mut batch = HudBatch::new_for_test(1280.0, 720.0, &mut verts, &mut inds);
+        let atlas = DirectorsCutHudAtlas::empty();
+        let dc = DirectorsCutOverlay {
+            active: true,
+            mode_badge: Some(DcHudModeBadge::Recording),
+            ..Default::default()
+        };
+        draw_directorscut_overlay(&mut batch, &dc, &atlas, 1280.0, 720.0);
+        // Each text glyph emits 4 vertices with `params[0] == 1.0`. `"REC"` = 3 glyphs = 12 verts (`"RECORDING"` = 36 verts).
+        let text_verts = verts.iter().filter(|v| (v.params[0] - 1.0).abs() < 0.1).count();
+        assert_eq!(
+            text_verts, 12,
+            "A5-O1-2: Recording badge must emit 3-glyph 'REC' (12 verts), got {text_verts}"
+        );
     }
 }

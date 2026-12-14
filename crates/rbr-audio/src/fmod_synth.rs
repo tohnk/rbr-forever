@@ -29,8 +29,8 @@ use rbr_formats::bnk::{DecodedFsb5Sample, FmodVorbisCodebookTable, Fsb5Mode};
 use rbr_formats::fmod_studio::{
     FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodBusOp, FmodEventGraph,
     FmodEventModulatorBinding, FmodExtraPropCurve, FmodGainPath, FmodGuid, FmodLayerInstrument,
-    FmodModulatorKind, FmodSendRoute, FmodStudioProject, ResolvedFmodBank,
-    topological_sort_returns,
+    FmodModulatorKind, FmodPlaylistPlayMode, FmodSamplePropCurve, FmodSendRoute, FmodStudioProject,
+    ResolvedFmodBank, topological_sort_returns,
 };
 
 use crate::decoder::{AudioClip, blackman_sinc_weight};
@@ -76,7 +76,7 @@ impl FmodEvalParams {
             "fluctuation" => self.fluctuation,
             "boost" => self.boost,
             "wheel_speed" => self.wheel_speed_kmh,
-            // `NgpFmodDaemon.exe!0x140011e10..0x140011ec0` (`A3-O4-3`): daemon updates strictly
+            // `NgpFmodDaemon.exe!0x140011e20..0x140011ea8` (`A3-O4-3`): daemon updates strictly
             // `"car_speed"` (never `"speed"`, leaving `"Speed"` dead at 0.0 in retail banks).
             "car_speed" => self.car_speed_kmh,
             "gear" => self.gear,
@@ -240,6 +240,124 @@ struct FmodPlaylistVariant {
     weight: f32,
     volume_db: f32,
     pitch_semitones: f32,
+    fade_curves: Vec<CompiledBoundCurve>,
+    volume_db_curves: Vec<CompiledBoundCurve>,
+    pitch_semitone_curves: Vec<CompiledBoundCurve>,
+}
+
+/// Zero-RT-allocation FMOD `PLST` play-mode selector (`0=Sequential, 1=Random, 2=Shuffle`,
+/// `fmodstudio.dll!0x1800ab762`, `A3b-O1-8`).
+#[inline]
+fn pick_playlist_variant(
+    play_mode: FmodPlaylistPlayMode,
+    variants: &[FmodPlaylistVariant],
+    seq_cursor: &mut usize,
+    shuffle_used_mask: &mut u64,
+    last_picked: &mut Option<usize>,
+    draw_01: f32,
+) -> usize {
+    let n = variants.len();
+    if n <= 1 {
+        *last_picked = Some(0);
+        return 0;
+    }
+    let draw = sanitize_f32(draw_01, 0.0).clamp(0.0, 0.999_999);
+    match play_mode {
+        FmodPlaylistPlayMode::Sequential => {
+            let idx = *seq_cursor % n;
+            *seq_cursor = (idx + 1) % n;
+            *last_picked = Some(idx);
+            idx
+        }
+        FmodPlaylistPlayMode::Random => {
+            let total: f32 = variants.iter().map(|v| v.weight).sum();
+            if !total.is_finite() || total <= 0.0 {
+                *last_picked = Some(0);
+                return 0;
+            }
+            let mut r = draw * total;
+            for (i, v) in variants.iter().enumerate() {
+                r -= v.weight;
+                if r <= 0.0 {
+                    *last_picked = Some(i);
+                    return i;
+                }
+            }
+            let last = n - 1;
+            *last_picked = Some(last);
+            last
+        }
+        FmodPlaylistPlayMode::Shuffle => {
+            if n <= 64 {
+                let full_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                if (*shuffle_used_mask & full_mask) == full_mask {
+                    *shuffle_used_mask = 0;
+                }
+                // Avoid immediate repeat across bag refill when >= 2 variants exist.
+                let mut avail_mask = full_mask & !*shuffle_used_mask;
+                if *shuffle_used_mask == 0
+                    && let Some(prev) = *last_picked
+                    && prev < n
+                {
+                    let without_prev = avail_mask & !(1u64 << prev);
+                    if without_prev != 0 {
+                        avail_mask = without_prev;
+                    }
+                }
+                let mut total = 0.0f32;
+                for (i, v) in variants.iter().enumerate() {
+                    if (avail_mask & (1u64 << i)) != 0 {
+                        total += v.weight;
+                    }
+                }
+                let chosen = if total.is_finite() && total > 0.0 {
+                    let mut r = draw * total;
+                    let mut picked = avail_mask.trailing_zeros() as usize;
+                    for (i, v) in variants.iter().enumerate() {
+                        if (avail_mask & (1u64 << i)) != 0 {
+                            picked = i;
+                            r -= v.weight;
+                            if r <= 0.0 {
+                                break;
+                            }
+                        }
+                    }
+                    picked
+                } else {
+                    avail_mask.trailing_zeros() as usize
+                };
+                *shuffle_used_mask |= 1u64 << chosen;
+                if (*shuffle_used_mask & full_mask) == full_mask {
+                    *shuffle_used_mask = 0;
+                }
+                *last_picked = Some(chosen);
+                chosen
+            } else {
+                // > 64 entries fallback: weighted draw avoiding immediate repeat.
+                let prev = *last_picked;
+                let total: f32 = variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| Some(*i) != prev)
+                    .map(|(_, v)| v.weight)
+                    .sum();
+                let mut r = draw * total.max(1e-6);
+                let mut picked = 0usize;
+                for (i, v) in variants.iter().enumerate() {
+                    if Some(i) == prev {
+                        continue;
+                    }
+                    picked = i;
+                    r -= v.weight;
+                    if r <= 0.0 {
+                        break;
+                    }
+                }
+                *last_picked = Some(picked);
+                picked
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +388,10 @@ fn xorshift32(state: &mut u32) -> f32 {
 struct FmodVoiceLayer {
     instrument_index: usize,
     variants: Vec<FmodPlaylistVariant>,
+    play_mode: FmodPlaylistPlayMode,
+    seq_cursor: usize,
+    shuffle_used_mask: u64,
+    last_picked: Option<usize>,
     initial_variant: usize,
     active_variant: usize,
     range_gates: Vec<(String, f32, f32)>,
@@ -306,6 +428,8 @@ struct FmodVoiceLayer {
 impl FmodVoiceLayer {
     fn from_instrument(
         inst: &FmodLayerInstrument,
+        play_mode: FmodPlaylistPlayMode,
+        sample_curves: &[FmodSamplePropCurve],
         pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
         track_index: &HashMap<FmodGuid, usize>,
         layer_idx: usize,
@@ -313,12 +437,29 @@ impl FmodVoiceLayer {
         let mut variants = Vec::with_capacity(inst.samples.len());
         for (sample_idx, sref) in inst.samples.iter().enumerate() {
             if let Some(pcm) = pool.get(&(sref.snd_index, sref.sample_index)) {
+                let mut v_fade = Vec::new();
+                let mut v_vol = Vec::new();
+                let mut v_pitch = Vec::new();
+                for sc in sample_curves {
+                    if sc.instrument_index == layer_idx && sc.sample_index == sample_idx {
+                        let compiled = CompiledBoundCurve::from_bound(sc.curve.clone());
+                        match sc.property_id {
+                            0 => v_vol.push(compiled),
+                            1 => v_pitch.push(compiled),
+                            4 => v_fade.push(compiled),
+                            _ => {}
+                        }
+                    }
+                }
                 variants.push(FmodPlaylistVariant {
                     sample_idx,
                     pcm: Arc::clone(pcm),
                     weight: sanitize_f32(sref.weight, 1.0).max(0.01),
                     volume_db: sanitize_f32(sref.volume_db, 0.0),
                     pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
+                    fade_curves: v_fade,
+                    volume_db_curves: v_vol,
+                    pitch_semitone_curves: v_pitch,
                 });
             }
         }
@@ -358,6 +499,10 @@ impl FmodVoiceLayer {
         Some(Self {
             instrument_index: layer_idx,
             variants,
+            play_mode,
+            seq_cursor: 0,
+            shuffle_used_mask: 0,
+            last_picked: None,
             initial_variant,
             active_variant: initial_variant,
             range_gates: inst.range_gates.clone(),
@@ -416,6 +561,9 @@ impl FmodVoiceLayer {
 
     fn reset(&mut self) {
         self.active_variant = self.initial_variant;
+        self.seq_cursor = 0;
+        self.shuffle_used_mask = 0;
+        self.last_picked = None;
         self.rng = self.initial_rng;
         self.last_eval_params = FmodEvalParams::default();
         self.mod_rand_vol_db = 0.0;
@@ -443,29 +591,23 @@ impl FmodVoiceLayer {
     }
 
     fn pick_weighted_variant(&mut self) -> usize {
-        if self.variants.len() <= 1 {
-            return 0;
-        }
-        let total: f32 = self.variants.iter().map(|v| v.weight).sum();
-        if !total.is_finite() || total <= 0.0 {
-            return 0;
-        }
-        let mut r = xorshift32(&mut self.rng) * total;
-        for (i, v) in self.variants.iter().enumerate() {
-            r -= v.weight;
-            if r <= 0.0 {
-                return i;
-            }
-        }
-        self.variants.len() - 1
+        let draw = xorshift32(&mut self.rng);
+        pick_playlist_variant(
+            self.play_mode,
+            &self.variants,
+            &mut self.seq_cursor,
+            &mut self.shuffle_used_mask,
+            &mut self.last_picked,
+            draw,
+        )
     }
 
     fn recompute_variant_targets(&mut self, p: &FmodEvalParams, snap: bool) {
         let variant = &self.variants[self.active_variant];
 
-        // 2. Fade curves (`PROP pid == 4`, linear 0..1 multiplied).
+        // 2. Fade curves (`PROP pid == 4`, linear 0..1 multiplied, including child sample curves).
         let mut fade_gain = 1.0f32;
-        for fc in &self.fade_curves {
+        for fc in self.fade_curves.iter().chain(&variant.fade_curves) {
             let fv = sanitize_f32(fc.eval(p.get(fc.param_name())), 0.0).clamp(0.0, 1.0);
             fade_gain *= fv;
             if fade_gain <= 1e-5 {
@@ -477,9 +619,9 @@ impl FmodVoiceLayer {
             }
         }
 
-        // 3. Instrument + event master volume curves (`PROP pid == 0`) + trigger-drawn randomizer dB.
+        // 3. Instrument + child sample + event master volume curves (`PROP pid == 0`) + randomizer dB.
         let mut common_db = self.base_volume_db + variant.volume_db + self.mod_rand_vol_db;
-        for vc in &self.volume_db_curves {
+        for vc in self.volume_db_curves.iter().chain(&variant.volume_db_curves) {
             let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
             if db <= -79.5 {
                 self.target_gain = 0.0;
@@ -549,7 +691,11 @@ impl FmodVoiceLayer {
         };
         let mut semitones =
             self.base_pitch_semitones + variant.pitch_semitones + self.mod_rand_pitch_st;
-        for pc in &self.pitch_semitone_curves {
+        for pc in self
+            .pitch_semitone_curves
+            .iter()
+            .chain(&variant.pitch_semitone_curves)
+        {
             semitones += sanitize_f32(pc.eval(p.get(pc.param_name())), 0.0);
         }
         let ratio = ap_ratio * 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0);
@@ -577,18 +723,27 @@ impl FmodVoiceLayer {
         }
 
         if !gate_open {
+            let was_open = self.prev_gate_open;
             self.prev_gate_open = false;
             self.prob_passed = false;
-            self.mod_rand_vol_db = 0.0;
-            self.mod_rand_pitch_st = 0.0;
-            self.target_gain = 0.0;
-            // `A3-R2-3`: reset all AHDSRs on this layer (across all `sample_index` variants)
-            // immediately on gate close so zero-sample re-entry always restarts envelopes cleanly.
-            modulators.reset_layer_ahdsrs(self.instrument_index);
-            if self.loop_count >= 0 {
-                // Re-arm finite instrument whenever gate closes so next open fires one fresh attack.
-                self.finite_state = FinitePlaybackState::Armed;
-                self.phase = 0.0;
+            // Exact `fmodstudio.dll!0x180013f40..0x180014115` (`A3b-O1-3`): when a volume AHDSR with
+            // `release_time_ms > 0` is active on this layer, enter the AHDSR release ramp from the
+            // current envelope level to `final_value` instead of resetting immediately to `0 dB`!
+            let in_ahdsr_release = if was_open {
+                modulators.trigger_layer_ahdsr_release(self.instrument_index)
+            } else {
+                modulators.has_active_layer_release(self.instrument_index)
+            };
+            if !in_ahdsr_release {
+                self.mod_rand_vol_db = 0.0;
+                self.mod_rand_pitch_st = 0.0;
+                self.target_gain = 0.0;
+                modulators.reset_layer_ahdsrs(self.instrument_index);
+                if self.loop_count >= 0 {
+                    // Re-arm finite instrument whenever gate closes so next open fires one fresh attack.
+                    self.finite_state = FinitePlaybackState::Armed;
+                    self.phase = 0.0;
+                }
             }
             return;
         }
@@ -1516,16 +1671,25 @@ struct CompiledAhdsrMod {
     initial_db: f32,
     peak_db: f32,
     sustain_db: f32,
+    final_db: f32,
     base_attack_s: f32,
     attack_s: f32,
     hold_s: f32,
     decay_s: f32,
+    release_s: f32,
     attack_k: f32,
     attack_inv: f32,
     decay_k: f32,
     decay_inv: f32,
+    release_k: f32,
+    release_inv: f32,
     attack_curves: Vec<CompiledBoundCurve>,
     elapsed_s: f32,
+    was_active: bool,
+    releasing: bool,
+    release_elapsed_s: f32,
+    release_start_db: f32,
+    last_db: f32,
 }
 
 impl CompiledAhdsrMod {
@@ -1674,16 +1838,20 @@ impl EventModulatorRuntime {
                     initial_value,
                     peak_value,
                     sustain_value,
+                    final_value,
                     attack_time_ms,
                     hold_time_ms,
                     decay_time_ms,
+                    release_time_ms,
                     attack_shape,
                     decay_shape,
-                    ..
+                    release_shape,
                 } => {
                     let (attack_k, attack_inv) = CompiledAhdsrMod::precompute_shape(attack_shape);
                     let (decay_k, decay_inv) = CompiledAhdsrMod::precompute_shape(decay_shape);
+                    let (release_k, release_inv) = CompiledAhdsrMod::precompute_shape(release_shape);
                     let base_attack_s = (sanitize_f32(attack_time_ms, 0.0).max(0.0)) * 0.001;
+                    let init_db = sanitize_f32(initial_value, -80.0).clamp(-80.0, 20.0);
                     // `A3-R1-2` (`fmodstudio.dll!0x1800139d8`): `MODU/PRPS pid=23` automates AHDSR
                     // attack time in milliseconds (`* 0.001` seconds).
                     let attack_curves: Vec<CompiledBoundCurve> = b
@@ -1697,19 +1865,28 @@ impl EventModulatorRuntime {
                         instrument_index: b.instrument_index,
                         sample_index: b.sample_index,
                         property_id: pid,
-                        initial_db: sanitize_f32(initial_value, -80.0).clamp(-80.0, 20.0),
+                        initial_db: init_db,
                         peak_db: sanitize_f32(peak_value, 0.0).clamp(-80.0, 20.0),
                         sustain_db: sanitize_f32(sustain_value, 0.0).clamp(-80.0, 20.0),
+                        final_db: sanitize_f32(final_value, -80.0).clamp(-80.0, 20.0),
                         base_attack_s,
                         attack_s: base_attack_s,
                         hold_s: (sanitize_f32(hold_time_ms, 0.0).max(0.0)) * 0.001,
                         decay_s: (sanitize_f32(decay_time_ms, 0.0).max(0.0)) * 0.001,
+                        release_s: (sanitize_f32(release_time_ms, 0.0).max(0.0)) * 0.001,
                         attack_k,
                         attack_inv,
                         decay_k,
                         decay_inv,
+                        release_k,
+                        release_inv,
                         attack_curves,
                         elapsed_s: 0.0,
+                        was_active: false,
+                        releasing: false,
+                        release_elapsed_s: 0.0,
+                        release_start_db: init_db,
+                        last_db: init_db,
                     });
                 }
                 FmodModulatorKind::Randomizer { amount } => {
@@ -1792,6 +1969,11 @@ impl EventModulatorRuntime {
         for a in &mut self.ahdsrs {
             a.elapsed_s = 0.0;
             a.attack_s = a.base_attack_s;
+            a.was_active = false;
+            a.releasing = false;
+            a.release_elapsed_s = 0.0;
+            a.release_start_db = a.initial_db;
+            a.last_db = a.initial_db;
         }
         for l in &mut self.lfos {
             l.phase = l.initial_phase;
@@ -1889,8 +2071,51 @@ impl EventModulatorRuntime {
         for a in &mut self.ahdsrs {
             if a.instrument_index == Some(inst_idx) {
                 a.elapsed_s = 0.0;
+                a.was_active = false;
+                a.releasing = false;
+                a.release_elapsed_s = 0.0;
+                a.release_start_db = a.initial_db;
+                a.last_db = a.initial_db;
             }
         }
+    }
+
+    /// Transitions active layer AHDSR modulators into release phase (`fmodstudio.dll!0x180013f40`,
+    /// `A3b-O1-3`). Returns `true` iff any volume AHDSR on `inst_idx` has a nonzero release tail.
+    fn trigger_layer_ahdsr_release(&mut self, inst_idx: usize) -> bool {
+        let mut any_releasing = false;
+        for a in &mut self.ahdsrs {
+            if a.instrument_index == Some(inst_idx) {
+                if a.was_active && a.release_s > 1e-5 {
+                    if !a.releasing {
+                        a.releasing = true;
+                        a.release_start_db = a.last_db;
+                        a.release_elapsed_s = 0.0;
+                    }
+                    if a.property_id == 0 {
+                        any_releasing = true;
+                    }
+                } else {
+                    a.elapsed_s = 0.0;
+                    a.was_active = false;
+                    a.releasing = false;
+                    a.release_elapsed_s = 0.0;
+                    a.last_db = a.final_db;
+                }
+            }
+        }
+        any_releasing
+    }
+
+    #[inline]
+    fn has_active_layer_release(&self, inst_idx: usize) -> bool {
+        self.ahdsrs.iter().any(|a| {
+            a.instrument_index == Some(inst_idx)
+                && a.property_id == 0
+                && a.releasing
+                && a.release_s > 1e-5
+                && a.release_elapsed_s < a.release_s
+        })
     }
 
     fn sample_layer_trigger(
@@ -1998,12 +2223,55 @@ impl EventModulatorRuntime {
             {
                 touched = true;
                 if gate_open {
-                    if a.property_id == 0 {
-                        vol_db += a.eval_db(a.elapsed_s);
+                    let v = a.eval_db(a.elapsed_s);
+                    a.last_db = v;
+                    a.was_active = true;
+                    a.releasing = false;
+                    match a.property_id {
+                        0 => vol_db += v,
+                        1 => pitch_st += v,
+                        _ => {}
                     }
                     a.elapsed_s = (a.elapsed_s + dt).min(3600.0);
+                } else if a.releasing && a.release_s > 1e-5 {
+                    let u = CompiledAhdsrMod::eval_shaped(
+                        a.release_elapsed_s / a.release_s,
+                        a.release_k,
+                        a.release_inv,
+                    );
+                    let v = a.release_start_db + (a.final_db - a.release_start_db) * u;
+                    a.last_db = v;
+                    match a.property_id {
+                        0 => vol_db += v,
+                        1 => pitch_st += v,
+                        _ => {}
+                    }
+                    a.release_elapsed_s += dt;
+                    if a.release_elapsed_s >= a.release_s {
+                        a.releasing = false;
+                        a.was_active = false;
+                        a.elapsed_s = 0.0;
+                        a.last_db = a.final_db;
+                    }
+                } else if a.was_active && a.release_s > 1e-5 {
+                    // Gate closed directly (e.g., unit test calling `step_layer_mod(..., false, sr)`).
+                    a.releasing = true;
+                    a.release_start_db = a.last_db;
+                    a.release_elapsed_s = 0.0;
+                    let v = a.release_start_db;
+                    match a.property_id {
+                        0 => vol_db += v,
+                        1 => pitch_st += v,
+                        _ => {}
+                    }
+                    a.release_elapsed_s += dt;
                 } else {
                     a.elapsed_s = 0.0;
+                    a.was_active = false;
+                    a.releasing = false;
+                    if a.release_s > 1e-5 && a.property_id == 0 {
+                        vol_db += a.final_db;
+                    }
                 }
             }
         }
@@ -2036,25 +2304,66 @@ impl EventModulatorRuntime {
         (gain, pitch)
     }
 
+    /// Advances all discrete-event LFO phases by one output sample (`A3b-O1-2`).
     #[inline]
-    fn eval_discrete_ahdsr_gain(&self, inst_idx: usize, sample_idx: usize, elapsed_s: f32) -> f32 {
-        if self.ahdsrs.is_empty() {
-            return 1.0;
+    fn step_discrete_lfos(&mut self, sr: f32) {
+        if self.lfos.is_empty() {
+            return;
         }
-        let mut db = 0.0f32;
+        let dt = 1.0 / sr.max(1.0);
+        for l in &mut self.lfos {
+            l.phase = (l.phase + l.live_rate_hz * dt).rem_euclid(1.0);
+        }
+    }
+
+    /// Evaluates active discrete-voice AHDSR (`pid=0,1`) and LFO (`pid=0,1`) modulators (`A3b-O1-2`).
+    #[inline]
+    fn eval_discrete_mod_gain_pitch(
+        &self,
+        inst_idx: usize,
+        sample_idx: usize,
+        elapsed_s: f32,
+    ) -> (f32, f32) {
+        if self.ahdsrs.is_empty() && self.lfos.is_empty() {
+            return (1.0, 1.0);
+        }
+        let mut vol_db = 0.0f32;
+        let mut pitch_st = 0.0f32;
         for a in &self.ahdsrs {
-            if a.property_id == 0
-                && (a.instrument_index.is_none() || a.instrument_index == Some(inst_idx))
+            if (a.instrument_index.is_none() || a.instrument_index == Some(inst_idx))
                 && a.sample_index.is_none_or(|si| si == sample_idx)
             {
-                db += a.eval_db(elapsed_s);
+                let v = a.eval_db(elapsed_s);
+                match a.property_id {
+                    0 => vol_db += v,
+                    1 => pitch_st += v,
+                    _ => {}
+                }
             }
         }
-        if db <= -79.5 {
+        for l in &self.lfos {
+            if (l.instrument_index.is_none() || l.instrument_index == Some(inst_idx))
+                && l.sample_index.is_none_or(|si| si == sample_idx)
+            {
+                let v = l.sample_value();
+                match l.property_id {
+                    0 => vol_db += v,
+                    1 => pitch_st += v,
+                    _ => {}
+                }
+            }
+        }
+        let gain = if vol_db <= -79.5 {
             0.0
         } else {
-            db_to_linear(db.clamp(-80.0, 12.0))
-        }
+            db_to_linear(vol_db.clamp(-80.0, 12.0))
+        };
+        let pitch = if pitch_st.abs() > 1e-4 {
+            2.0f32.powf(pitch_st.clamp(-24.0, 24.0) / 12.0)
+        } else {
+            1.0
+        };
+        (gain, pitch)
     }
 }
 
@@ -2288,6 +2597,21 @@ impl FmodContinuousEvent {
         pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
         sample_rate: f32,
     ) -> Option<Self> {
+        Self::from_graph_with_extras(ev, mod_bindings, extra_curves, &[], &[], pool, sample_rate)
+    }
+
+    /// Compiles an `FmodEventGraph` together with modulators, extra curves, `PLST` play modes,
+    /// and child sample curves (`A3b-O1-8`).
+    #[must_use]
+    pub fn from_graph_with_extras(
+        ev: &FmodEventGraph,
+        mod_bindings: &[FmodEventModulatorBinding],
+        extra_curves: &[FmodExtraPropCurve],
+        playlist_modes: &[FmodPlaylistPlayMode],
+        sample_curves: &[FmodSamplePropCurve],
+        pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
+        sample_rate: f32,
+    ) -> Option<Self> {
         let sr = normalize_sample_rate(sample_rate);
         // Always sort returns topologically so synthetic or bank-parsed acyclic return chains (`A -> B`)
         // execute upstream producers strictly before downstream targets.
@@ -2306,7 +2630,17 @@ impl FmodContinuousEvent {
 
         let mut layers = Vec::new();
         for (idx, inst) in ev.instruments.iter().enumerate() {
-            if let Some(layer) = FmodVoiceLayer::from_instrument(inst, pool, &track_index, idx) {
+            let mode = playlist_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(if inst.is_playlist {
+                    FmodPlaylistPlayMode::Shuffle
+                } else {
+                    FmodPlaylistPlayMode::Random
+                });
+            if let Some(layer) =
+                FmodVoiceLayer::from_instrument(inst, mode, sample_curves, pool, &track_index, idx)
+            {
                 layers.push(layer);
             }
         }
@@ -2455,6 +2789,9 @@ impl FmodContinuousEvent {
                 layer.prev_gate_open,
                 sr,
             );
+            if !layer.prev_gate_open && !self.modulators.has_active_layer_release(layer.instrument_index) {
+                layer.target_gain = 0.0;
+            }
             let (l, r) = layer.next_stereo_sample(sr, alpha, eff_pitch * l_mod_pitch);
             let l = l * l_mod_gain;
             let r = r * l_mod_gain;
@@ -3160,6 +3497,10 @@ struct DiscreteRuntimeInstrument {
     /// bindings remain aligned even if an earlier instrument had no decoded PCM in `pool`.
     instrument_index: usize,
     variants: Vec<FmodPlaylistVariant>,
+    play_mode: FmodPlaylistPlayMode,
+    seq_cursor: usize,
+    shuffle_used_mask: u64,
+    last_picked: Option<usize>,
     range_gates: Vec<(String, f32, f32, bool)>,
     probability_pct: f32,
     base_volume_db: f32,
@@ -3206,7 +3547,8 @@ impl LiveParam {
         match param_name_lower {
             "distance" => Some(Self::Distance),
             "event cone angle" => Some(Self::ConeAngle),
-            "car_speed" | "speed" => Some(Self::CarSpeed),
+            // `A3b-O1-9`: `NgpFmodDaemon.exe` only feeds `"car_speed"` (`"speed"` is dead at `0.0`).
+            "car_speed" => Some(Self::CarSpeed),
             "rpms" | "rpm" => Some(Self::Rpms),
             _ => None,
         }
@@ -3922,14 +4264,14 @@ impl DiscreteRuntimeInstrument {
             return 0.0;
         }
         let mut fade_gain = 1.0f32;
-        for fc in &self.fade_curves {
+        for fc in self.fade_curves.iter().chain(&chosen.fade_curves) {
             fade_gain *= sanitize_f32(fc.eval(p.get(fc.param_name())), 0.0).clamp(0.0, 1.0);
         }
         if fade_gain <= 1e-5 {
             return 0.0;
         }
         let mut common_db = self.base_volume_db + chosen.volume_db;
-        for vc in &self.volume_db_curves {
+        for vc in self.volume_db_curves.iter().chain(&chosen.volume_db_curves) {
             let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
             if db <= -79.5 {
                 return 0.0;
@@ -3987,6 +4329,9 @@ struct DiscreteActiveVoice {
     elapsed_s: f32,
     gain: f32,
     extra_gain: f32,
+    /// Per-voice trigger-time modulator volume multiplier (`db_to_linear(mod_vol_db)`, `A3b-O1-2`)
+    /// preserved across `update_listener_bus_gains_with_dt` recomputations.
+    mod_vol_gain: f32,
     pitch: f32,
     output_track: Option<usize>,
     trigger_params: FmodEvalParams,
@@ -4072,6 +4417,19 @@ impl FmodDiscreteRuntime {
         pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
         sample_rate: f32,
     ) -> Option<Self> {
+        Self::from_graph_with_extras(ev, mod_bindings, extra_curves, &[], &[], pool, sample_rate)
+    }
+
+    #[must_use]
+    pub fn from_graph_with_extras(
+        ev: &FmodEventGraph,
+        mod_bindings: &[FmodEventModulatorBinding],
+        extra_curves: &[FmodExtraPropCurve],
+        playlist_modes: &[FmodPlaylistPlayMode],
+        sample_curves: &[FmodSamplePropCurve],
+        pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
+        sample_rate: f32,
+    ) -> Option<Self> {
         let sr = normalize_sample_rate(sample_rate);
         let sorted_returns = topological_sort_returns(ev.return_buses.clone());
         let return_index: HashMap<FmodGuid, usize> = sorted_returns
@@ -4091,12 +4449,29 @@ impl FmodDiscreteRuntime {
             let mut variants = Vec::with_capacity(inst.samples.len());
             for (sample_idx, sref) in inst.samples.iter().enumerate() {
                 if let Some(pcm) = pool.get(&(sref.snd_index, sref.sample_index)) {
+                    let mut v_fade = Vec::new();
+                    let mut v_vol = Vec::new();
+                    let mut v_pitch = Vec::new();
+                    for sc in sample_curves {
+                        if sc.instrument_index == orig_inst_idx && sc.sample_index == sample_idx {
+                            let compiled = CompiledBoundCurve::from_bound(sc.curve.clone());
+                            match sc.property_id {
+                                0 => v_vol.push(compiled),
+                                1 => v_pitch.push(compiled),
+                                4 => v_fade.push(compiled),
+                                _ => {}
+                            }
+                        }
+                    }
                     variants.push(FmodPlaylistVariant {
                         sample_idx,
                         pcm: Arc::clone(pcm),
                         weight: sanitize_f32(sref.weight, 1.0).max(0.01),
                         volume_db: sanitize_f32(sref.volume_db, 0.0),
                         pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
+                        fade_curves: v_fade,
+                        volume_db_curves: v_vol,
+                        pitch_semitone_curves: v_pitch,
                     });
                 }
             }
@@ -4153,9 +4528,21 @@ impl FmodDiscreteRuntime {
                 output_track,
                 inst.has_authored_routing,
             );
+            let play_mode = playlist_modes
+                .get(orig_inst_idx)
+                .copied()
+                .unwrap_or(if inst.is_playlist {
+                    FmodPlaylistPlayMode::Shuffle
+                } else {
+                    FmodPlaylistPlayMode::Random
+                });
             instruments.push(DiscreteRuntimeInstrument {
                 instrument_index: orig_inst_idx,
                 variants,
+                play_mode,
+                seq_cursor: 0,
+                shuffle_used_mask: 0,
+                last_picked: None,
                 range_gates: gates,
                 probability_pct: sanitize_f32(inst.probability_pct, 100.0).clamp(0.0, 100.0),
                 base_volume_db: sanitize_f32(inst.base_volume_db, 0.0),
@@ -4466,6 +4853,12 @@ impl FmodDiscreteRuntime {
         self.tail_active = false;
         self.quiet_samples = 0;
         self.param_slewer.reset();
+        self.modulators.reset();
+        for inst in &mut self.instruments {
+            inst.seq_cursor = 0;
+            inst.shuffle_used_mask = 0;
+            inst.last_picked = None;
+        }
         self.reset_dsp_only();
         self.refresh_bus_ringout_windows();
     }
@@ -4489,6 +4882,7 @@ impl FmodDiscreteRuntime {
         let mut newest_promoted: Option<(u64, FmodEvalParams)> = None;
         let mut newest_audible: Option<(u64, FmodEvalParams)> = None;
         let mut owner_voice_audible = false;
+        self.modulators.update_params(live);
         for v in self.active_voices.iter_mut().flatten() {
             let was_audible = v.gain > 1e-5;
             let mut vp = v.trigger_params;
@@ -4497,7 +4891,9 @@ impl FmodDiscreteRuntime {
             vp.car_speed_kmh = live.car_speed_kmh;
             vp.rpms = live.rpms;
             self.param_slewer.apply_current_slots(&mut vp);
-            v.gain = self.instruments[v.inst_idx].eval_gain(v.variant_idx, &vp, v.extra_gain);
+            // `A3b-O1-2`: preserve per-voice trigger-time randomizer volume (`v.mod_vol_gain`).
+            v.gain =
+                self.instruments[v.inst_idx].eval_gain(v.variant_idx, &vp, v.extra_gain) * v.mod_vol_gain;
             if v.gain > 1e-5 {
                 if v.trigger_gen == self.bus_owner_gen {
                     owner_voice_audible = true;
@@ -4616,7 +5012,10 @@ impl FmodDiscreteRuntime {
             modulators,
             ..
         } = self;
-        for (inst_idx, inst) in instruments.iter().enumerate() {
+        if !had_audible_or_tail {
+            modulators.update_params(p);
+        }
+        for (inst_idx, inst) in instruments.iter_mut().enumerate() {
             let mut eligible = true;
             for (pname, start, end, half_open_end) in &inst.range_gates {
                 let v = p.get(pname);
@@ -4633,18 +5032,15 @@ impl FmodDiscreteRuntime {
             if !eligible {
                 continue;
             }
-            let total_w: f32 = inst.variants.iter().map(|v| v.weight).sum();
-            let mut rem = draw * total_w.max(1e-6);
-            let mut variant_idx = inst.variants.len() - 1;
-            for (vi, v) in inst.variants.iter().enumerate() {
-                rem -= v.weight;
-                if rem <= 0.0 {
-                    variant_idx = vi;
-                    break;
-                }
-            }
+            let variant_idx = pick_playlist_variant(
+                inst.play_mode,
+                &inst.variants,
+                &mut inst.seq_cursor,
+                &mut inst.shuffle_used_mask,
+                &mut inst.last_picked,
+                draw,
+            );
             let sample_idx = inst.variants[variant_idx].sample_idx;
-            modulators.update_params(p);
             let (eff_prob_pct, mod_vol_db, mod_pitch_st, start_offset_pct) = modulators
                 .sample_discrete_trigger(
                     inst.instrument_index,
@@ -4658,8 +5054,11 @@ impl FmodDiscreteRuntime {
                     continue;
                 }
             }
-            let gain = inst.eval_gain(variant_idx, p, eg) * db_to_linear(mod_vol_db);
-            if gain <= 1e-5 && !inst.can_become_audible_on_listener_update(variant_idx, p, eg) {
+            let mod_vol_gain = db_to_linear(mod_vol_db);
+            let gain = inst.eval_gain(variant_idx, p, eg) * mod_vol_gain;
+            if gain <= 1e-5
+                && !inst.can_become_audible_on_listener_update(variant_idx, p, eg * mod_vol_gain)
+            {
                 continue;
             }
             let oldest_silent = || {
@@ -4696,7 +5095,11 @@ impl FmodDiscreteRuntime {
             };
             let chosen = &inst.variants[variant_idx];
             let mut semitones = inst.base_pitch_semitones + chosen.pitch_semitones + mod_pitch_st;
-            for pc in &inst.pitch_semitone_curves {
+            for pc in inst
+                .pitch_semitone_curves
+                .iter()
+                .chain(&chosen.pitch_semitone_curves)
+            {
                 semitones += sanitize_f32(pc.eval(p.get(pc.param_name())), 0.0);
             }
             let pitch = 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0).clamp(0.25, 4.0);
@@ -4713,6 +5116,7 @@ impl FmodDiscreteRuntime {
                 elapsed_s: 0.0,
                 gain,
                 extra_gain: eg,
+                mod_vol_gain,
                 pitch,
                 output_track: inst.output_track,
                 trigger_params: *p,
@@ -4780,23 +5184,25 @@ impl FmodDiscreteRuntime {
         let mut pending_feeds: [(u64, FmodEvalParams, usize, Option<usize>); MAX_DISCRETE_ACTIVE_VOICES] =
             [(0, FmodEvalParams::default(), 0, None); MAX_DISCRETE_ACTIVE_VOICES];
         let mut pending_feed_count = 0usize;
+        // `A3b-O1-2`: Step discrete-event LFOs once per sample alongside AHDSRs.
+        self.modulators.step_discrete_lfos(sr);
         for slot in &mut self.active_voices {
             let Some(mut v) = *slot else {
                 continue;
             };
-            let pcm = &self.instruments[v.inst_idx].variants[v.variant_idx].pcm;
-            let inc = f64::from(v.pitch * doppler_pitch * (pcm.sample_rate / sr));
-            if !inc.is_finite() || inc <= 0.0 || v.phase >= pcm.samples.len() as f64 {
-                *slot = None;
-                continue;
-            }
             let chosen_inst = &self.instruments[v.inst_idx];
             let chosen_sample_idx = chosen_inst.variants[v.variant_idx].sample_idx;
-            let env_gain = self.modulators.eval_discrete_ahdsr_gain(
+            let (env_gain, env_pitch) = self.modulators.eval_discrete_mod_gain_pitch(
                 chosen_inst.instrument_index,
                 chosen_sample_idx,
                 v.elapsed_s,
             );
+            let pcm = &chosen_inst.variants[v.variant_idx].pcm;
+            let inc = f64::from(v.pitch * env_pitch * doppler_pitch * (pcm.sample_rate / sr));
+            if !inc.is_finite() || inc <= 0.0 || v.phase >= pcm.samples.len() as f64 {
+                *slot = None;
+                continue;
+            }
             let eff_gain = v.gain * env_gain;
             if eff_gain > 1e-5 {
                 let (l, r) = pcm.sample_stereo(v.phase, inc);
@@ -5154,7 +5560,6 @@ impl FmodDiscreteEvent {
             let gain = db_to_linear(common_db.clamp(-80.0, 12.0))
                 * route_lin.min(4.0)
                 * fade_gain
-                * 0.55
                 * mv;
             if gain > 1e-5 && gain.is_finite() {
                 out.push(FmodTriggeredClip {
@@ -5275,7 +5680,6 @@ impl FmodDiscreteEvent {
             let gain = db_to_linear(common_db.clamp(-80.0, 12.0))
                 * route_lin.min(4.0)
                 * fade_gain
-                * 0.55
                 * mv;
             if gain > 1e-5 && gain.is_finite() {
                 out[written] = Some(RtTriggeredClip {
@@ -5584,12 +5988,26 @@ impl FmodBankSynth {
                 .get(path)
                 .map_or(&[], Vec::as_slice)
         };
+        let modes_for = |path: &str| -> &[FmodPlaylistPlayMode] {
+            project
+                .event_playlist_modes
+                .get(path)
+                .map_or(&[], Vec::as_slice)
+        };
+        let scurves_for = |path: &str| -> &[FmodSamplePropCurve] {
+            project
+                .event_sample_curves
+                .get(path)
+                .map_or(&[], Vec::as_slice)
+        };
         let build_cont = |path: &str| {
             project.event(path).and_then(|e| {
-                FmodContinuousEvent::from_graph_with_modulators(
+                FmodContinuousEvent::from_graph_with_extras(
                     e,
                     mods_for(path),
                     extra_for(path),
+                    modes_for(path),
+                    scurves_for(path),
                     &loop_pool,
                     INIT_SR,
                 )
@@ -5597,10 +6015,12 @@ impl FmodBankSynth {
         };
         let build_disc = |path: &str| {
             project.event(path).and_then(|e| {
-                FmodDiscreteRuntime::from_graph_with_modulators(
+                FmodDiscreteRuntime::from_graph_with_extras(
                     e,
                     mods_for(path),
                     extra_for(path),
+                    modes_for(path),
+                    scurves_for(path),
                     &loop_pool,
                     INIT_SR,
                 )
@@ -5858,7 +6278,8 @@ impl FmodBankSynth {
         };
         p.gear = (new_gear_idx - 1) as f32;
         p.state = state;
-        rt.trigger(&p, draw, 0.85)
+        // Exact `NgpFmodDaemon.exe` (`A3b-O1-1`): zero `EventInstance::setVolume` attenuation.
+        rt.trigger(&p, draw, 1.0)
     }
 
     /// Triggers authored `event:/backfire_int` / `event:/backfire_ext` (`0x14000aa00`: `< 0.9 -> 0.0`),
@@ -5887,7 +6308,8 @@ impl FmodBankSynth {
         };
         p.exhaustpop = exhaustpop;
         p.throttle = sanitize_f32(throttle, 0.0).clamp(0.0, 1.0);
-        rt.trigger(&p, random_draw_01, 0.85)
+        // Exact `NgpFmodDaemon.exe` (`A3b-O1-1`): zero `EventInstance::setVolume` attenuation.
+        rt.trigger(&p, random_draw_01, 1.0)
     }
 
     /// Triggers authored `event:/blowoff_int` / `event:/blowoff_ext` in the stereo DSP runtime,
@@ -5909,7 +6331,9 @@ impl FmodBankSynth {
         };
         let inten = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
         p.valve = inten;
-        rt.trigger(&p, random_draw_01, 0.85 * inten.clamp(0.3, 1.0))
+        // Exact `NgpFmodDaemon.exe!0x14000b26f..0x14000b2d1` (`A3b-O1-1`): blowoff drives `"valve"`
+        // parameter curves with unity instance gain (no extra `0.85 * inten.clamp(0.3, 1.0)`).
+        rt.trigger(&p, random_draw_01, 1.0)
     }
 
     #[must_use]
@@ -8005,5 +8429,303 @@ mod unsorted_lookup_tests {
             (dph0 - 120.0).abs() < 0.25 && (dph180 - 133.0).abs() < 0.25,
             "A3-O4-9: scaled_doppler must advance phase by 120.0 at cone=0 vs 133.0 at cone=180 (got dph0={dph0:.3}, dph180={dph180:.3})"
         );
+    }
+
+    #[test]
+    fn full_game_outer_r1_a3b_1_2_3_8_9_fmod_unity_mod_release_playlist_liveparam() {
+        use rbr_formats::fmod_studio::{
+            FmodCurve, FmodCurvePoint, FmodEventModulatorBinding, FmodGuid, FmodLayerInstrument,
+            FmodModulator, FmodModulatorKind, FmodPlaylistPlayMode, FmodSamplePropCurve,
+            FmodSampleRef,
+        };
+        let sr = 48_000.0f32;
+
+        // A3b-O1-9: `LiveParam::from_name("speed")` is rejected (only `"car_speed"` matches `NgpFmodDaemon`).
+        assert_eq!(LiveParam::from_name("speed"), None);
+        assert!(LiveParam::from_name("car_speed").is_some());
+
+        // Shared sample pool: 3 distinct constant-level clips (0.2, 0.5, 0.9) so variant order is observable.
+        let mut pool = HashMap::new();
+        pool.insert((0usize, 0usize), Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.2; 4800]).unwrap()));
+        pool.insert((0usize, 1usize), Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.5; 4800]).unwrap()));
+        pool.insert((0usize, 2usize), Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.9; 4800]).unwrap()));
+
+        // A3b-O1-3: AHDSR release tail ramps down smoothly when a continuous layer's range gate closes!
+        let ahdsr_rel = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: None,
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([0x12; 16]),
+                owner_guid: FmodGuid([0x11; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Ahdsr {
+                    initial_value: 0.0,
+                    peak_value: 0.0,
+                    sustain_value: 0.0,
+                    final_value: -80.0,
+                    attack_time_ms: 0.0,
+                    hold_time_ms: 0.0,
+                    decay_time_ms: 0.0,
+                    release_time_ms: 50.0,
+                    attack_shape: 0.0,
+                    decay_shape: 0.0,
+                    release_shape: 0.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let ev_rel = FmodEventGraph {
+            guid: FmodGuid([0x21; 16]),
+            path: "event:/test_ahdsr_release".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 1,
+                    sample_name: "c05".into(),
+                    weight: 1.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: vec![("rpm".into(), 1000.0, 5000.0)],
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                looping: true,
+                loop_count: -1,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            bus_effects: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+        let mut cev = FmodContinuousEvent::from_graph_with_modulators(&ev_rel, &[ahdsr_rel], &[], &pool, sr).unwrap();
+        let p_in = FmodEvalParams { rpms: 3000.0, ..Default::default() };
+        let p_out = FmodEvalParams { rpms: 500.0, ..Default::default() };
+        cev.update_targets(p_in);
+        for _ in 0..512 {
+            let _ = cev.next_stereo_sample(sr, 1.0, 1.0);
+        }
+        let (steady_l, _) = cev.next_stereo_sample(sr, 1.0, 1.0);
+        assert!(steady_l > 0.45, "in-gate steady output should be ~0.5, got {steady_l:.4}");
+        cev.update_targets(p_out);
+        for _ in 0..600 {
+            let _ = cev.next_stereo_sample(sr, 1.0, 1.0);
+        }
+        let (mid_rel_l, _) = cev.next_stereo_sample(sr, 1.0, 1.0);
+        for _ in 0..3000 {
+            let _ = cev.next_stereo_sample(sr, 1.0, 1.0);
+        }
+        let (end_rel_l, _) = cev.next_stereo_sample(sr, 1.0, 1.0);
+        assert!(
+            mid_rel_l > 0.01 && mid_rel_l < steady_l * 0.9 && end_rel_l < 0.002,
+            "A3b-O1-3: AHDSR release must decay smoothly (steady={steady_l:.4}, mid={mid_rel_l:.4}, end={end_rel_l:.5})"
+        );
+
+        // A3b-O1-2: Discrete voice AHDSR `mod_vol_gain` is NOT clobbered to `1.0` by `update_listener_bus_gains_with_dt`.
+        let ahdsr_disc = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: None,
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([0x32; 16]),
+                owner_guid: FmodGuid([0x31; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Ahdsr {
+                    initial_value: -20.0,
+                    peak_value: -20.0,
+                    sustain_value: -20.0,
+                    final_value: -20.0,
+                    attack_time_ms: 0.0,
+                    hold_time_ms: 500.0,
+                    decay_time_ms: 0.0,
+                    release_time_ms: 0.0,
+                    attack_shape: 0.0,
+                    decay_shape: 0.0,
+                    release_shape: 0.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let ev_disc = FmodEventGraph {
+            guid: FmodGuid([0x30; 16]),
+            path: "event:/test_disc_mod".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 2, // 0.9
+                    sample_name: "c09".into(),
+                    weight: 1.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                looping: false,
+                loop_count: 1,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            bus_effects: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+        let mut drt = FmodDiscreteRuntime::from_graph_with_extras(
+            &ev_disc,
+            &[ahdsr_disc],
+            &[],
+            &[],
+            &[],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        assert!(drt.trigger(&p_in, 0.0, 1.0));
+        drt.update_listener_bus_gains_with_dt(&p_in, 0.01);
+        let mut max_disc = 0.0f32;
+        for _ in 0..128 {
+            let (l, _) = drt.next_stereo_sample(sr, 1.0);
+            max_disc = max_disc.max(l.abs());
+        }
+        assert!(
+            max_disc > 0.05 && max_disc < 0.15,
+            "A3b-O1-2: discrete AHDSR -20 dB mod_vol_gain must survive update_listener_bus_gains (peak={max_disc:.4})"
+        );
+
+        // A3b-O1-8: `Sequential` playlist walks variants `0 -> 1 -> 2` regardless of `random_draw`,
+        // and `FmodSamplePropCurve` scales child variant volume.
+        let ev_seq = FmodEventGraph {
+            guid: FmodGuid([0x40; 16]),
+            path: "event:/test_seq_plst".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![
+                    FmodSampleRef { snd_index: 0, sample_index: 0, sample_name: "v0".into(), weight: 1.0, volume_db: 0.0, pitch_semitones: 0.0 },
+                    FmodSampleRef { snd_index: 0, sample_index: 1, sample_name: "v1".into(), weight: 1.0, volume_db: 0.0, pitch_semitones: 0.0 },
+                    FmodSampleRef { snd_index: 0, sample_index: 2, sample_name: "v2".into(), weight: 1.0, volume_db: 0.0, pitch_semitones: 0.0 },
+                ],
+                is_playlist: true,
+                range_gates: Vec::new(),
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                looping: false,
+                loop_count: 1,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            bus_effects: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+        let child_curve = FmodSamplePropCurve {
+            instrument_index: 0,
+            sample_index: 0,
+            property_id: 0, // volume_db = -6.0206 dB (~0.5x on v0 -> 0.1 instead of 0.2)
+            curve: FmodBoundCurve {
+                param_name: "rpm".into(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 0.0, y: -6.0206, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 10000.0, y: -6.0206, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        };
+        let mut seq_rt = FmodDiscreteRuntime::from_graph_with_extras(
+            &ev_seq,
+            &[],
+            &[],
+            &[FmodPlaylistPlayMode::Sequential],
+            &[child_curve],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        let mut trig_levels = [0.0f32; 3];
+        for slot in &mut trig_levels {
+            assert!(seq_rt.trigger(&p_in, 0.99, 1.0));
+            let mut pk = 0.0f32;
+            for f in 0..5000 {
+                let (l, _) = seq_rt.next_stereo_sample(sr, 1.0);
+                if f < 32 {
+                    pk = pk.max(l.abs());
+                }
+            }
+            *slot = pk;
+        }
+        assert!(
+            (trig_levels[0] - 0.1).abs() < 0.02
+                && (trig_levels[1] - 0.5).abs() < 0.02
+                && (trig_levels[2] - 0.9).abs() < 0.02,
+            "A3b-O1-8: Sequential playlist + child sample curve must play ~0.1, 0.5, 0.9 in order, got {trig_levels:?}"
+        );
+
+        // A3b-O1-1: Legacy `FmodDiscreteEvent::evaluate` no longer multiplies by synthetic `0.55`.
+        let legacy_ev = FmodDiscreteEvent {
+            instruments: vec![DiscreteInstrument {
+                variants: vec![DiscreteSampleVariant {
+                    sample_name: "c09".into(),
+                    clip: Arc::new(AudioClip { sample_rate: 48_000, samples: vec![0.9; 128] }),
+                    weight: 1.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                range_gates: Vec::new(),
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+        };
+        match legacy_ev.evaluate(&p_in, 0.0, 1.0) {
+            DiscreteEventOutcome::Triggered(clips) => {
+                assert!(
+                    (clips[0].gain - 1.0).abs() < 1e-4,
+                    "A3b-O1-1: legacy FmodDiscreteEvent gain must be unity 1.0 (not 0.55), got {}",
+                    clips[0].gain
+                );
+            }
+            other => panic!("expected Triggered, got {other:?}"),
+        }
     }
 }

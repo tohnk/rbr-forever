@@ -764,6 +764,22 @@ impl StereoLoopingVoice {
         })
     }
 
+    /// Full-file stereo loop (`[0..len)`, zero trim, zero crossfade) matching `WINMM.dll!PlaySoundA`
+    /// (`SND_ASYNC | SND_LOOP`, `DirectorsCut.dll!0x10086ec0`, `A3a-O1-2`).
+    fn from_stereo_full(clip: Arc<StereoAudioClip>) -> Option<Self> {
+        if clip.sample_rate == 0 || clip.frames.is_empty() {
+            return None;
+        }
+        let n = clip.frames.len();
+        Some(Self {
+            clip,
+            phase: 0.0,
+            loop_start: 0.0,
+            loop_end: (n as f64).max(1.0),
+            fade_len: 0.0,
+        })
+    }
+
     fn from_mono(clip: Arc<AudioClip>) -> Option<Self> {
         if clip.sample_rate == 0 || clip.samples.is_empty() {
             return None;
@@ -1323,7 +1339,9 @@ pub struct MixerState {
     ambient_crowd: Option<LoopingVoice>,
     heli_interior: Option<LoopingVoice>,
     heli_exterior: Option<LoopingVoice>,
-    dc_ambient_voices: [Option<LoopingVoice>; 3],
+    dc_ambient_voices: [Option<StereoLoopingVoice>; 3],
+    dc_ambient_last_slot: u8,
+    smooth_dc_ambient_gains: [f32; 3],
     service_bg: Option<LoopingVoice>,
     music_frontend: Option<StereoLoopingVoice>,
     music_service_park: Option<StereoLoopingVoice>,
@@ -1469,6 +1487,8 @@ impl MixerState {
             heli_interior: None,
             heli_exterior: None,
             dc_ambient_voices: [None, None, None],
+            dc_ambient_last_slot: 0,
+            smooth_dc_ambient_gains: [0.0; 3],
             service_bg: None,
             music_frontend: None,
             music_service_park: None,
@@ -1617,10 +1637,11 @@ impl MixerState {
     }
 
     /// Attaches shipped `Plugins/DirectorsCut/data/sounds/{heli1,heli2,crowd1}.wav` loops
-    /// (`DirectorsCut.dll!0x10086b30`) for lock-free zero-allocation ambient playback.
+    /// (`DirectorsCut.dll!0x10086b30`, `A3a-O1-2`) in native full-length stereo for lock-free
+    /// zero-allocation ambient playback.
     #[must_use]
-    pub fn with_dc_ambient_clips(mut self, clips: [Option<Arc<AudioClip>>; 3]) -> Self {
-        self.dc_ambient_voices = clips.map(|c| c.and_then(LoopingVoice::new));
+    pub fn with_dc_ambient_clips(mut self, clips: [Option<Arc<StereoAudioClip>>; 3]) -> Self {
+        self.dc_ambient_voices = clips.map(|c| c.and_then(StereoLoopingVoice::from_stereo_full));
         self
     }
 
@@ -2152,6 +2173,8 @@ impl MixerState {
         for v in self.dc_ambient_voices.iter_mut().flatten() {
             v.reset();
         }
+        self.dc_ambient_last_slot = 0;
+        self.smooth_dc_ambient_gains = [0.0; 3];
         self.rain_synth.reset();
         self.gravel_ping_countdown = 2400;
         self.gravel_rng = 0xA341_316C;
@@ -2729,12 +2752,6 @@ impl MixerState {
                     if let Some(v) = heli_voice {
                         env_mono += v.next_sample(sr, 1.0) * self.smooth_heli_gain * g_effects;
                     }
-                }
-                // `DirectorsCut.dll` ambient WAV bed (`0x10086b30` / `0x10086ec0`: `heli1/heli2/crowd1.wav`)
-                if let Some(slot_idx) = p.dc_ambient_slot.checked_sub(1)
-                    && let Some(Some(v)) = self.dc_ambient_voices.get_mut(slot_idx as usize)
-                {
-                    env_mono += v.next_sample(sr, 1.0) * 0.65 * g_effects;
                 }
                 // Advance exact retail 2-pole impulse resonator rain (`RBR!0x004b76a0`/`0x004d17e0`).
                 if p.rain_intensity > 1e-4 || self.rain_synth.is_active() {
@@ -3369,9 +3386,41 @@ impl MixerState {
                 self.service_fx_voices = [None; MAX_AMBIENT_POINT_VOICES];
             }
 
-            // 6. Combine Stage (ducked) + Co-Driver + Music + UI, then soft-limit & master gain.
-            let raw_l = veh_l * self.smooth_duck + codriver_sample + music_l + ui_l;
-            let raw_r = veh_r * self.smooth_duck + codriver_sample + music_r + ui_r;
+            // 5c. `DirectorsCut.dll` ambient WAV bed (`0x10086b30` / `0x10086ec0`, `A3a-O1-2`):
+            //     `WINMM.dll!PlaySoundA(path, NULL, SND_ASYNC|SND_LOOP)` plays native full-length
+            //     stereo from sample `0` on each start/switch, independent of RBR `Effects` volume,
+            //     with fast anti-pop gain smoothing.
+            if p.dc_ambient_slot != self.dc_ambient_last_slot {
+                if let Some(slot_idx) = p.dc_ambient_slot.checked_sub(1)
+                    && let Some(Some(v)) = self.dc_ambient_voices.get_mut(slot_idx as usize)
+                {
+                    v.reset();
+                }
+                self.dc_ambient_last_slot = p.dc_ambient_slot;
+            }
+            let mut dc_l = 0.0f32;
+            let mut dc_r = 0.0f32;
+            for idx in 0..3 {
+                let target = if p.dc_ambient_slot == (idx + 1) as u8 {
+                    1.0
+                } else {
+                    0.0
+                };
+                self.smooth_dc_ambient_gains[idx] =
+                    smooth_finite(self.smooth_dc_ambient_gains[idx], target, alpha_fast, 0.0);
+                let g = self.smooth_dc_ambient_gains[idx];
+                if g > 1e-4
+                    && let Some(v) = self.dc_ambient_voices[idx].as_mut()
+                {
+                    let (dl, dr) = v.next_stereo(sr);
+                    dc_l += dl * g;
+                    dc_r += dr * g;
+                }
+            }
+
+            // 6. Combine Stage (ducked) + Co-Driver + Music + UI + DC Ambient, then soft-limit & master gain.
+            let raw_l = veh_l * self.smooth_duck + codriver_sample + music_l + ui_l + dc_l;
+            let raw_r = veh_r * self.smooth_duck + codriver_sample + music_r + ui_r + dc_r;
             let out_l = soft_limit(raw_l * self.smooth_master_vol);
             let out_r = soft_limit(raw_r * self.smooth_master_vol);
 
@@ -3477,7 +3526,7 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.engine_rpm = sanitize_f32(p.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
     p.throttle = sanitize_f32(p.throttle, 0.0).clamp(0.0, 1.0);
     p.brake = sanitize_f32(p.brake, 0.0).clamp(0.0, 1.0);
-    p.speed_mps = sanitize_f32(p.speed_mps, 0.0).clamp(0.0, 150.0);
+    p.speed_mps = sanitize_f32(p.speed_mps, 0.0).abs().clamp(0.0, 150.0);
     p.boost_norm = sanitize_f32(p.boost_norm, 0.0).clamp(0.0, 1.0);
     p.fmod_boost_norm = sanitize_f32(p.fmod_boost_norm, 0.0).clamp(0.0, 1.0);
     p.wheel_speed_kmh = sanitize_f32(p.wheel_speed_kmh, 0.0).abs().clamp(0.0, 350.0);

@@ -4162,7 +4162,11 @@ impl InputManager {
                             let gp = gilrs.gamepad(ev.id);
                             let name = gp.name().to_string();
                             if !is_dedicated_shifter_name(&name) {
-                                connected_name = Some(name);
+                                connected_name = Some(name.clone());
+                                if self.primary_pad_id.is_none() {
+                                    self.primary_pad_id = Some(ev.id);
+                                    self.active_pad_name = Some(name);
+                                }
                             }
                         }
                         EventType::Disconnected => {
@@ -4170,8 +4174,30 @@ impl InputManager {
                             self.deferred_raw_axes.retain(|&(gid, _), _| gid != ev.id);
                             self.raw_buttons.retain(|&(gid, _), _| gid != ev.id);
                             let disconnected_name = gilrs.gamepad(ev.id).name().to_string();
-                            if !is_dedicated_shifter_name(&disconnected_name) {
+                            if is_dedicated_shifter_name(&disconnected_name) {
+                                self.hshifter.reset();
+                            } else {
                                 disconnected_names.push(disconnected_name);
+                            }
+                            if self.primary_pad_id == Some(ev.id) {
+                                self.pad_steer_state = 0.0;
+                                self.primary_pad_id = None;
+                            }
+                            if self.ff_state.as_ref().is_some_and(|st| st.device_id == ev.id)
+                                && let Some(mut old) = self.ff_state.take()
+                            {
+                                old.stop_motors();
+                            }
+                            let next_primary = select_primary_device(
+                                gilrs
+                                    .gamepads()
+                                    .filter(|(_, gp)| gp.is_connected())
+                                    .map(|(id, gp)| (id, gp.name().to_string())),
+                            );
+                            self.primary_pad_id = next_primary.as_ref().map(|(id, _)| *id);
+                            self.active_pad_name = next_primary.map(|(_, name)| name);
+                            if self.primary_pad_id.is_none() {
+                                self.pad_steer_state = 0.0;
                             }
                         }
                         EventType::ButtonPressed(_, code) => {
@@ -4194,12 +4220,20 @@ impl InputManager {
                             }
                         }
                         EventType::AxisChanged(_, val, code) if val.is_finite() => {
-                            let prev = self
-                                .raw_axes
-                                .insert((ev.id, code.into_u32()), val)
-                                .unwrap_or(0.0);
-                            if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
-                                active = true;
+                            // `A6-O1-1`: Match `drain_events_inner`: record first-seen axis resting
+                            // baseline (e.g. unpressed `-1.0` pedal/trigger) silently without
+                            // falsely reporting user activity.
+                            match self.raw_axes.entry((ev.id, code.into_u32())) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(val);
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                    let prev = *e.get();
+                                    e.insert(val);
+                                    if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
+                                        active = true;
+                                    }
+                                }
                             }
                         }
                         _ => {}

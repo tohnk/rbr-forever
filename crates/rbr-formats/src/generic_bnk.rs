@@ -416,16 +416,55 @@ impl RetailMenuColors {
         let text = String::from_utf8_lossy(bytes);
         let mut in_color_section = false;
         const TRIM_CHARS: &[char] = &[' ', '\t', '\r', '\n', '"'];
+        // Exact `RichardBurnsRally_SSE.exe!0x004119cb` (`A1-O1-7`): `sscanf(raw, "%f %f %f %f", ...)`
+        // parses 4 sequential float prefixes separated by optional ASCII whitespace, accepting attached
+        // suffixes after the 4th float (e.g. `0.1 0.2 0.3 0.4;comment`) while failing if any of the
+        // first 3 floats is followed by non-numeric text (e.g. `0.1 0.2abc 0.3 0.4`).
         let parse_strict_c4 = |raw: &str| -> Option<[f32; 4]> {
-            let mut it = raw.split_ascii_whitespace();
+            let mut rest = raw;
             let mut vals = [0.0f32; 4];
             for slot in &mut vals {
-                let tok = it.next()?;
-                let v = tok.parse::<f32>().ok()?;
+                rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                let b = rest.as_bytes();
+                let mut i = 0;
+                if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+                    i += 1;
+                }
+                let mut has_digits = false;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    has_digits = true;
+                    i += 1;
+                }
+                if i < b.len() && b[i] == b'.' {
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        has_digits = true;
+                        i += 1;
+                    }
+                }
+                if !has_digits {
+                    return None;
+                }
+                let mut end = i;
+                if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+                    let mut j = i + 1;
+                    if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                        j += 1;
+                    }
+                    let exp_start = j;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > exp_start {
+                        end = j;
+                    }
+                }
+                let v = rest[..end].parse::<f32>().ok()?;
                 if !v.is_finite() {
                     return None;
                 }
                 *slot = v;
+                rest = &rest[end..];
             }
             Some(vals)
         };

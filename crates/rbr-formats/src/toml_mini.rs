@@ -40,14 +40,6 @@ impl TomlValue {
         }
     }
 
-    pub(crate) fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Float(f) if f.is_finite() => Some(*f),
-            Self::Int(i) => Some(*i as f64),
-            _ => None,
-        }
-    }
-
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
@@ -292,7 +284,7 @@ pub(crate) fn parse_toml_document(
                 detail: "empty key".to_string(),
             });
         };
-        let val = parse_value(format, start_line_no, val_part)?;
+        let val = parse_value(format, start_line_no, val_part, 0)?;
 
         let mut full_path = current_path.clone();
         for seg in &key_segments {
@@ -766,7 +758,22 @@ fn validate_toml_float(s: &str) -> bool {
     }
 }
 
-fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue> {
+/// Maximum nesting depth for TOML arrays and inline tables (`A1-O1-10`).
+const MAX_TOML_VALUE_DEPTH: usize = 128;
+
+fn parse_value(
+    format: &'static str,
+    line: usize,
+    raw: &str,
+    depth: usize,
+) -> Result<TomlValue> {
+    if depth >= MAX_TOML_VALUE_DEPTH {
+        return Err(FormatError::Syntax {
+            format,
+            line,
+            detail: "TOML nesting depth limit exceeded".to_string(),
+        });
+    }
     let s = raw.trim();
     if s.is_empty() {
         return Err(FormatError::Syntax {
@@ -805,7 +812,7 @@ fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue
                     detail: format!("empty element in TOML array '{s}'"),
                 });
             }
-            items.push(parse_value(format, line, p)?);
+            items.push(parse_value(format, line, p, depth + 1)?);
         }
         return Ok(TomlValue::Array(items));
     }
@@ -835,7 +842,7 @@ fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue
                     line,
                     detail: "empty inline table key".to_string(),
                 })?;
-                let v = parse_value(format, line, p[eq + 1..].trim())?;
+                let v = parse_value(format, line, p[eq + 1..].trim(), depth + 1)?;
                 let dst = ensure_table_path(format, line, &mut map, &segs)?;
                 if dst.contains_key(&leaf) {
                     return Err(FormatError::Syntax {

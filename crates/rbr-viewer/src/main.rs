@@ -1085,6 +1085,9 @@ struct ReplayRig<A = Option<AudioEngine>> {
     car_name: String,
     /// Active `(voice_pack_id, pacenote_style)` applied to replay pacenotes (`A6-O2-5`).
     active_pacenote_voice: Option<(String, String)>,
+    /// True ONLY when this replay was launched from an active Hotseat session (`GM[26]`, `A6-O1-6`),
+    /// preventing a parked `active_hotseat` from hijacking Free Replay / Rally School demo pause menus.
+    is_hotseat_replay: bool,
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -1144,6 +1147,7 @@ impl<A> ReplayRig<A> {
             hgmd_panel_states: self.hgmd_panel_states,
             car_name: self.car_name,
             active_pacenote_voice: self.active_pacenote_voice,
+            is_hotseat_replay: self.is_hotseat_replay,
         }
     }
 }
@@ -4037,6 +4041,7 @@ fn build_replay_scene_from_recording_prepared(
             car_name: replay_car_name,
             active_pacenote_voice: pacenote_opts
                 .map(|(voice, style, _)| (voice.to_string(), style.to_string())),
+            is_hotseat_replay: false,
             replay_just_seeked: true,
             show_hud: replay_show_hud,
             dash_mode: if replay_show_hud {
@@ -9673,11 +9678,9 @@ impl ViewerApp {
                 .zip(labels)
                 .collect();
         }
-        if self.replay_rig.is_some() {
-            let is_hotseat_replay = self.menu.active_run_mode == ActiveRunMode::Hotseat
-                || self.menu.active_hotseat.is_some();
-            if is_hotseat_replay {
-                // Retail `GM[26]` Hotseat Replay Pause (`T4A-V-1`): `CH_CAM`, `RESREPLAY`,
+        if let Some(rrig) = self.replay_rig.as_ref() {
+            if rrig.is_hotseat_replay {
+                // Retail `GM[26]` Hotseat Replay Pause (`T4A-V-1`, `A6-O1-6`): `CH_CAM`, `RESREPLAY`,
                 // `OPTIONS`, `CONTRALLY` (no `QuitDesktop`).
                 return vec![
                     (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME REPLAY")),
@@ -10178,6 +10181,16 @@ impl ViewerApp {
             Some(&rig.session.driveline),
             rig.session.projection.distance_m,
         );
+    }
+
+    fn deactivate_directorscut_on_exit(&mut self) {
+        self.directors_cut.core.deactivate();
+        self.directors_cut.tutorial.active = false;
+        self.directors_cut.on_focus_lost();
+        self.dc_lmb_held = false;
+        self.dc_rmb_held = false;
+        self.dc_pending_mouse_delta = (0.0, 0.0);
+        self.dc_pending_wheel = 0.0;
     }
 
     fn apply_directorscut_camera_pose(&mut self) {
@@ -11045,6 +11058,11 @@ impl ViewerApp {
         self.keys_down.clear();
         self.reset_mouse_drag();
         self.reset_replay_scrub_drag();
+        // `A6-O1-8`: Deactivate DC camera & clear held DC hotkeys when entering `[O]` Pacenote Editor.
+        self.directors_cut.core.deactivate();
+        self.directors_cut.on_focus_lost();
+        self.dc_lmb_held = false;
+        self.dc_rmb_held = false;
 
         let Some(rig) = self.rig.as_ref() else {
             return false;
@@ -11766,15 +11784,17 @@ impl ViewerApp {
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
                 self.reset_replay_scrub_drag();
+                self.deactivate_directorscut_on_exit();
                 self.flush_active_telemetry_recorder("Exited to Menu");
                 if self.menu.retail_fe.enabled {
                     // Retail `0x00570f50` (`EXIT2MM` / `GM[25/26]` exit): tear down active stage
                     // or replay rig cleanly so returning to Main Menu does not leave a stale car
                     // resumable via `Tab`/`Esc` (`T4A-F-1`, `T4A-V-1`, `T4A-R1-F1-FINISHED-AND-RETIRE-PAUSE`).
-                    // Capture `was_replay` before clearing `replay_rig` so a parked `active_hotseat`
-                    // from an earlier menu visit cannot hijack Quick Rally / Rally School exits
-                    // (`T4A-R2-F1-HOTSEAT-EXIT-HIJACK`).
-                    let was_replay = self.replay_rig.is_some();
+                    // Capture `was_hotseat_replay` before clearing `replay_rig` so a parked `active_hotseat`
+                    // from an earlier menu visit cannot hijack Quick Rally, Free Replay, or Rally School exits
+                    // (`T4A-R2-F1-HOTSEAT-EXIT-HIJACK`, `A6-O1-6`).
+                    let was_hotseat_replay =
+                        self.replay_rig.as_ref().is_some_and(|r| r.is_hotseat_replay);
                     self.rig = None;
                     self.replay_rig = None;
                     self.school_tracker = None;
@@ -11785,9 +11805,7 @@ impl ViewerApp {
                     }
                     self.gauger_trip.reset();
                     self.restore_menu_audio_if_idle();
-                    if self.menu.active_run_mode == ActiveRunMode::Hotseat
-                        || (was_replay && self.menu.active_hotseat.is_some())
-                    {
+                    if self.menu.active_run_mode == ActiveRunMode::Hotseat || was_hotseat_replay {
                         // `T4A-R1-F1-HOTSEAT-REPLAY-EXIT`: Match `active_pause_actions` (`GM[26]` `CONTRALLY`)
                         // even when replay launch overwrote `active_run_mode` to `SingleStage`.
                         self.menu
@@ -11854,6 +11872,7 @@ impl ViewerApp {
                     self.close_pacenote_editor();
                     self.input_mgr.stop_ffb();
                     self.reset_mouse_drag();
+                    self.deactivate_directorscut_on_exit();
                     self.flush_active_telemetry_recorder("Retired (Player)");
                     self.rig = None;
                     self.school_tracker = None;
@@ -11878,6 +11897,9 @@ impl ViewerApp {
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
+                self.directors_cut.on_focus_lost();
+                self.dc_lmb_held = false;
+                self.dc_rmb_held = false;
                 self.menu.active_tab = MenuTab::Controls;
                 self.menu.hovered_row = None;
                 self.menu.open = true;
@@ -11889,6 +11911,9 @@ impl ViewerApp {
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
+                self.directors_cut.on_focus_lost();
+                self.dc_lmb_held = false;
+                self.dc_rmb_held = false;
                 self.menu.active_tab = MenuTab::SingleStage;
                 self.menu.hovered_row = None;
                 self.menu.open = true;
@@ -13310,6 +13335,7 @@ impl ViewerApp {
 
     fn abort_attract_demo_to_menu(&mut self) {
         self.attract_daemon.stop();
+        self.deactivate_directorscut_on_exit();
         self.replay_rig = None;
         self.gauger_trip.reset();
         self.triples_active_horizon_adj = None;
@@ -13960,8 +13986,12 @@ impl ViewerApp {
                 initial_title,
             } => {
                 let scene = *scene;
-                let new_rrig =
+                let mut new_rrig =
                     replay_rig.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                new_rrig.is_hotseat_replay = self.menu.active_run_mode == ActiveRunMode::Hotseat
+                    || (self.menu.active_hotseat.is_some()
+                        && self.menu.retail_fe.current_page()
+                            == crate::retail_frontend::RetailPageId::MultiplayerHub);
                 if new_rrig.player.recording.frames.is_empty() {
                     self.menu.status_message =
                         Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
@@ -14654,8 +14684,12 @@ impl ViewerApp {
                         if let Some(prev) = self.replay_rig.as_mut() {
                             prev.audio = None;
                         }
-                        let new_rrig = prepared_rrig
+                        let mut new_rrig = prepared_rrig
                             .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                        new_rrig.is_hotseat_replay = self.menu.active_run_mode == ActiveRunMode::Hotseat
+                            || (self.menu.active_hotseat.is_some()
+                                && self.menu.retail_fe.current_page()
+                                    == crate::retail_frontend::RetailPageId::MultiplayerHub);
                         let initial_title = format_replay_window_title(
                             &new_rrig,
                             new_rrig.player.sample_at(0.0).as_ref(),
@@ -14788,6 +14822,11 @@ impl ViewerApp {
                         }
                         let mut new_rrig = prepared_rrig
                             .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                        new_rrig.is_hotseat_replay = !force_bonnet_demo
+                            && (self.menu.active_run_mode == ActiveRunMode::Hotseat
+                                || (self.menu.active_hotseat.is_some()
+                                    && self.menu.retail_fe.current_page()
+                                        == crate::retail_frontend::RetailPageId::MultiplayerHub));
                         if force_bonnet_demo {
                             new_rrig.cam_mode = DriveCameraMode::Bonnet;
                         }
@@ -15112,9 +15151,14 @@ impl ViewerApp {
                                     if let Some(prev) = self.replay_rig.as_mut() {
                                         prev.audio = None;
                                     }
-                                    let new_rrig = prepared_rrig.map_audio(|spec| {
+                                    let mut new_rrig = prepared_rrig.map_audio(|spec| {
                                         spec.map(DeferredStageAudioSpec::instantiate)
                                     });
+                                    new_rrig.is_hotseat_replay = self.menu.active_run_mode
+                                        == ActiveRunMode::Hotseat
+                                        || (self.menu.active_hotseat.is_some()
+                                            && self.menu.retail_fe.current_page()
+                                                == crate::retail_frontend::RetailPageId::MultiplayerHub);
                                     let initial_title = format_replay_window_title(
                                         &new_rrig,
                                         new_rrig.player.sample_at(0.0).as_ref(),
@@ -15413,7 +15457,10 @@ impl ViewerApp {
                         if let Some(renderer) = self.renderer.as_mut() {
                             renderer.set_menu(None);
                         }
+                        self.keys_down.clear();
                         self.input_mgr.stop_ffb();
+                        self.input_mgr.reset_steering_state();
+                        self.last_frame = Instant::now();
                         return;
                     }
                 }
@@ -15527,9 +15574,24 @@ impl ViewerApp {
             let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Pause, dt);
             self.input_mgr.stop_ffb();
             if joy.pause {
+                // `A6-O1-5`: Match keyboard `Esc` (`18781-18809`): transition Clean Freeze -> visible
+                // Pause overlay instead of unpausing, and clean up pause options/keys/steering/clock.
+                if self.is_pause_clean_freeze() {
+                    self.play_ui_sfx(UiSfxKind::Confirm);
+                    self.pause_menu_force_overlay = true;
+                    self.pause_menu_selected = 0;
+                    self.pause_menu_hovered = None;
+                    return;
+                }
+                self.play_ui_sfx(UiSfxKind::Back);
                 self.pause_menu_open = false;
                 self.pause_menu_force_overlay = false;
                 self.pause_menu_hovered = None;
+                self.pause_options_page = None;
+                self.pause_options_hovered = None;
+                self.keys_down.clear();
+                self.input_mgr.reset_steering_state();
+                self.last_frame = Instant::now();
                 return;
             }
             if joy.restart && !self.is_pause_clean_freeze() {
@@ -15632,21 +15694,32 @@ impl ViewerApp {
                         MusicMode::Frontend
                     });
                 }
-                if let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
-                    && let Some(renderer) = self.renderer.as_mut()
-                {
-                    sync_renderer_to_replay_pose_with_dc(
-                        renderer,
-                        rrig,
-                        &pose,
-                        Vec3::ZERO,
-                        0.0,
-                        Some(&self.menu),
-                        replay_cam_view,
-                        self.active_custom_camera.as_deref(),
-                        pause_overlay,
-                        Some(&self.directors_cut.core),
-                    );
+                if let Some(renderer) = self.renderer.as_mut() {
+                    if let Some(pose) = rrig.player.sample_at(rrig.player.time_s) {
+                        sync_renderer_to_replay_pose_with_dc(
+                            renderer,
+                            rrig,
+                            &pose,
+                            Vec3::ZERO,
+                            0.0,
+                            Some(&self.menu),
+                            replay_cam_view,
+                            self.active_custom_camera.as_deref(),
+                            pause_overlay,
+                            Some(&self.directors_cut.core),
+                        );
+                    } else if !clean_freeze {
+                        // `A6-O1-7`: 0-frame empty replay paused still pushes `pause_overlay` onto the HUD!
+                        let dc_active = self.directors_cut.core.active;
+                        let mut empty_hud = build_empty_replay_hud_state(rrig, dc_active);
+                        if !dc_active
+                            && let Some(custom) = self.active_custom_camera.as_deref()
+                        {
+                            empty_hud.camera_label = custom.to_ascii_uppercase();
+                        }
+                        empty_hud.pause_menu = pause_overlay;
+                        renderer.set_hud(Some(empty_hud));
+                    }
                     if clean_freeze {
                         renderer.set_hud(None);
                         renderer.set_rbrhud_telemetry(
@@ -15724,7 +15797,8 @@ impl ViewerApp {
                 if let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
                     && let Some(renderer) = self.renderer.as_mut()
                 {
-                    sync_renderer_to_replay_pose_with_cam(
+                    // `A6-O1-8`: Pass `directors_cut.core` so camera editor in replay preserves DC state.
+                    sync_renderer_to_replay_pose_with_dc(
                         renderer,
                         rrig,
                         &pose,
@@ -15733,6 +15807,8 @@ impl ViewerApp {
                         Some(&self.menu),
                         replay_cam_view,
                         self.active_custom_camera.as_deref(),
+                        None,
+                        Some(&self.directors_cut.core),
                     );
                 }
             } else {
@@ -15811,8 +15887,9 @@ impl ViewerApp {
                 self.pacenote_editor = None;
             }
             // Enforce canonical `showExterior` & active custom recce camera (`CamBird`/`CamHeli`)
-            // in `[O]` Pacenote Editor modal too (`D1-6`).
+            // in `[O]` Pacenote Editor modal too (`D1-6`), and clear any active DC overlay (`A6-O1-8`).
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_directorscut_overlay_to_renderer();
             self.sync_display_plugins_to_renderer(0.0);
             return;
         }
@@ -15827,10 +15904,14 @@ impl ViewerApp {
                     return;
                 }
                 if self.menu.retail_fe.enabled {
-                    // `R1-A6-1`: Gamepad/wheel pause button opens retail `GM[25/26]` Replay Pause overlay!
+                    // `R1-A6-1` + `A6-O1-3`: Gamepad/wheel pause opens retail `GM[25/26]` Replay Pause
+                    // and releases any held DirectorsCut keys.
                     self.play_ui_sfx(UiSfxKind::Back);
                     self.reset_mouse_drag();
                     self.reset_replay_scrub_drag();
+                    self.directors_cut.on_focus_lost();
+                    self.dc_lmb_held = false;
+                    self.dc_rmb_held = false;
                     self.pause_menu_open = true;
                     self.pause_menu_force_overlay = false;
                     self.pause_menu_selected = 0;
@@ -16566,6 +16647,9 @@ impl ViewerApp {
             self.pause_options_page = None;
             self.pause_options_hovered = None;
             self.keys_down.clear();
+            self.directors_cut.on_focus_lost();
+            self.dc_lmb_held = false;
+            self.dc_rmb_held = false;
             self.input_mgr.stop_ffb();
             self.input_mgr.reset_steering_state();
             return;
@@ -16615,6 +16699,9 @@ impl ViewerApp {
                 rig.sim.set_headlights(!rig.sim.state.headlights_on);
             }
             if pad_actions.cycle_cam {
+                // `A6-O1-2`: Switching native camera via gamepad/wheel deactivates DirectorsCut
+                // (`DirectorsCut.dll!0x1001a810(1)`), matching keyboard `C` & replay `cycle_cam`.
+                self.directors_cut.core.deactivate();
                 cycle_drive_camera_mode(
                     rig,
                     &mut self.active_custom_camera,
@@ -18414,7 +18501,8 @@ impl ViewerApp {
         let modal_blocks_gauger = self.menu.open
             || self.pause_menu_open
             || stage_results_open
-            || self.pacenote_editor.is_some();
+            || self.pacenote_editor.is_some()
+            || self.camera_editor.is_some();
         let clean_video_replay = self.replay_rig.as_ref().is_some_and(|r| r.clean_video);
         let in_race = self.rig.is_some() && !modal_blocks_gauger;
         let gauger_is_replay = self.replay_rig.is_some()
@@ -18600,6 +18688,10 @@ impl ViewerApp {
                         && self.directors_cut.wants_vk_now(dc_vk::F7, in_fe_dc, is_replay_dc);
                     let dc_claims_f8 = (in_fe_dc || dc_in_stage)
                         && self.directors_cut.wants_vk_now(dc_vk::F8, in_fe_dc, is_replay_dc);
+                    let dc_claims_f10 = (in_fe_dc || dc_in_stage)
+                        && self.directors_cut.wants_vk_now(dc_vk::F10, in_fe_dc, is_replay_dc);
+                    let dc_claims_f12 = (in_fe_dc || dc_in_stage)
+                        && self.directors_cut.wants_vk_now(dc_vk::F12, in_fe_dc, is_replay_dc);
                     if !repeat && code == KeyCode::F7 && !dc_claims_f7 {
                         self.cycle_gauger_hotkey();
                         return false;
@@ -18620,7 +18712,7 @@ impl ViewerApp {
                         self.sync_display_plugins_to_renderer(0.0);
                         return false;
                     }
-                    if !repeat && code == KeyCode::F10 {
+                    if !repeat && code == KeyCode::F10 && dc_no_mods && !dc_claims_f10 {
                         let next = self.menu.display_plugins.vr_output_mode.next();
                         self.menu.display_plugins.vr_output_mode = next;
                         if next.is_active() {
@@ -18632,7 +18724,7 @@ impl ViewerApp {
                         self.sync_display_plugins_to_renderer(0.0);
                         return false;
                     }
-                    if !repeat && code == KeyCode::F12 {
+                    if !repeat && code == KeyCode::F12 && dc_no_mods && !dc_claims_f12 {
                         self.recenter_vr_view();
                         self.sync_display_plugins_to_renderer(0.0);
                         return false;
@@ -18860,6 +18952,7 @@ impl ViewerApp {
                             self.stage_results_dismissed = true;
                             self.input_mgr.stop_ffb();
                             self.reset_mouse_drag();
+                            self.deactivate_directorscut_on_exit();
                             self.flush_active_telemetry_recorder("Stage Finished");
                             self.rig = None;
                             self.school_tracker = None;
@@ -25047,7 +25140,9 @@ mod tests {
         let run_b3_in_viewer = |zone_speed_kmh: f32| {
             let (mut app, b3_idx) = build_school_app("Maps/track-83_M", "B3");
             let dl = app.rig.as_ref().unwrap().session.driveline.clone();
-            let (p_zone, tan_zone) = dl.sample_at_distance(114.5).unwrap();
+            // Spawn car origin at 113.0 m so CoG (`car_origin + rot * cog_vf`, ~1.1 m forward on
+            // Xsara) steps squarely inside B3's authored `[113.3143..115.9143]` speed zone.
+            let (p_zone, tan_zone) = dl.sample_at_distance(113.0).unwrap();
             let (p_stop, tan_stop) = dl.sample_at_distance(162.0).unwrap();
 
             // Place car at speed zone [113.31..115.91] moving at `zone_speed_kmh` and step
@@ -25060,12 +25155,18 @@ mod tests {
                 rig.sim.state.linear_vel_phys = vel;
                 rig.sim.state.speed_kmh = zone_speed_kmh;
                 rig.sim.state.forward_speed_mps = zone_speed_kmh / 3.6;
-                rig.session.projection = dl.project_near_distance(p_zone, 114.5, 15.0);
+                rig.session.projection =
+                    dl.project_near_distance(rig.sim.state.cog_pos_phys, 114.5, 15.0);
                 rig.session.race_time_s = 5.0;
             }
             app.keys_down.insert(winit::keyboard::KeyCode::KeyW);
             app.update_frame(1.0 / 60.0);
             app.keys_down.clear();
+            let zone_d = app.rig.as_ref().unwrap().session.projection.distance_m;
+            assert!(
+                (113.3143..=115.9143).contains(&zone_d),
+                "B3 speed-zone tick must project inside [113.3143..115.9143], got {zone_d:.4}"
+            );
             assert!(matches!(
                 app.rig.as_ref().unwrap().session.phase,
                 rbr_gameplay::StagePhase::Running
@@ -25220,6 +25321,7 @@ mod tests {
                 hgmd_panel_states: [0; 7],
                 car_name: "Car".to_string(),
                 active_pacenote_voice: None,
+                is_hotseat_replay: false,
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -30943,6 +31045,7 @@ mod tests {
             hgmd_panel_states: [0; 7],
             car_name: "Car".to_string(),
             active_pacenote_voice: None,
+            is_hotseat_replay: false,
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -31227,6 +31330,7 @@ mod tests {
             hgmd_panel_states: [0; 7],
             car_name: "Car".to_string(),
             active_pacenote_voice: None,
+            is_hotseat_replay: false,
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -34736,6 +34840,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             hgmd_panel_states: [0; 7],
             car_name: "Car".to_string(),
             active_pacenote_voice: None,
+            is_hotseat_replay: false,
         };
         let pose = rrig.player.sample_at(0.0).expect("sample replay pose");
         let (rep, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -36424,6 +36529,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             hgmd_panel_states: [0; 7],
             car_name: "subaru03".into(),
             active_pacenote_voice: Some(("janne".into(), "numeric".into())),
+            is_hotseat_replay: false,
         };
         let pose = rrig.player.sample_at(0.0).unwrap();
         let (snap, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -37969,10 +38075,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                     );
                     app_rpl.pause_menu_open = true;
 
-                    // `GM[26]` Hotseat Replay Pause (`T4A-R1-F1-HOTSEAT-REPLAY-EXIT`): even when replay
-                    // launch sets `active_run_mode = SingleStage`, `active_hotseat.is_some()` routes
-                    // `CONTRALLY` (`ExitToMainMenu`) cleanly back to `MultiplayerHub`!
+                    // `GM[26]` Hotseat Replay Pause (`T4A-R1-F1-HOTSEAT-REPLAY-EXIT`, `A6-O1-6`): explicit
+                    // `is_hotseat_replay` flag routes `CONTRALLY` (`ExitToMainMenu`) cleanly back to `MultiplayerHub`!
                     app_rpl.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+                    app_rpl.replay_rig.as_mut().unwrap().is_hotseat_replay = true;
                     app_rpl.menu.active_hotseat = Some(rbr_gameplay::HotseatSession::new_hotseat(
                         "TRACK 41".to_string(),
                         "Maps/track-41_M".to_string(),
@@ -38180,6 +38286,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             hgmd_panel_states: [0; 7],
             car_name: "XSARA".to_string(),
             active_pacenote_voice: None,
+            is_hotseat_replay: false,
             replay_just_seeked: true,
             show_hud: false,
             dash_mode: super::HudDashMode::Off,
@@ -38208,6 +38315,229 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             app.renderer.as_ref().unwrap().bumper_camera_mode(),
             "T4B-C-O1-3: 0-frame replay Bumper must set bumper_camera_mode"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn full_game_outer_r1_a6_viewer_dc_pause_replay_and_modal_regressions() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        let stage = "Maps/track-41_O";
+        if !root.join(format!("{stage}.lbs")).is_file() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_viewer_outer_r1_a6");
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let mut launch_cli = test_cli_args(root.clone());
+        launch_cli.stage = Some(stage.to_string());
+        launch_cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        launch_cli.drive = true;
+        launch_cli.no_audio = true;
+        launch_cli.no_countdown = true;
+        launch_cli.saves_dir = tmp_saves.clone();
+
+        let (_scene, rig) = super::build_scene_and_rig(&launch_cli, None).expect("build test stage");
+        let dl_for_replay = rig.as_ref().expect("rig").session.driveline.clone();
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), launch_cli, rig, None);
+        app.renderer = Some(
+            rbr_render::Renderer::new_headless(&rbr_render::SceneData::new()).expect("renderer"),
+        );
+        app.menu.open = false;
+
+        // A6-O1-2: Gamepad `pad_actions.cycle_cam` in live drive deactivates DirectorsCut (`0x1001a810(1)`).
+        app.directors_cut.core.active = true;
+        let pad = crate::input::PadActions {
+            cycle_cam: true,
+            ..Default::default()
+        };
+        app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), pad, true);
+        assert!(
+            !app.directors_cut.core.active,
+            "A6-O1-2: gamepad cycle_cam in live drive must deactivate DirectorsCut"
+        );
+
+        // A6-O1-4: Rebinding a DirectorsCut hotkey to `F10` prevents VR `F10` preemption.
+        app.directors_cut.core.config.is_enabled = true;
+        app.directors_cut.core.active = true;
+        app.directors_cut.core.hotkeys.set(
+            rbr_formats::directorscut::DcHotkeyAction::ToggleFreecam,
+            rbr_formats::directorscut::DcKeyBinding::new(
+                rbr_gameplay::dc_vk::F10,
+                false,
+                false,
+            ),
+        );
+        let vr_before = app.menu.display_plugins.vr_output_mode;
+        app.handle_key_input_headless(
+            winit::keyboard::KeyCode::F10,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert_eq!(
+            app.menu.display_plugins.vr_output_mode, vr_before,
+            "A6-O1-4: F10 claimed by DirectorsCut must not toggle VR output mode"
+        );
+        app.directors_cut.core.hotkeys.set(
+            rbr_formats::directorscut::DcHotkeyAction::ToggleFreecam,
+            rbr_formats::directorscut::DcHotkeyAction::ToggleFreecam.default_binding(),
+        );
+
+        // A6-O1-8: Opening `[O]` Pacenote Editor deactivates DC and releases held DC keys,
+        // and `camera_editor.is_some()` blocks GaugerPlugin HUD.
+        app.directors_cut.core.active = true;
+        app.directors_cut
+            .hotkeys_mgr
+            .on_key_down(rbr_gameplay::dc_vk::F9);
+        assert!(app.open_pacenote_editor());
+        assert!(
+            !app.directors_cut.core.active,
+            "A6-O1-8: open_pacenote_editor must deactivate DirectorsCut"
+        );
+        assert!(
+            !app.directors_cut
+                .hotkeys_mgr
+                .is_key_down(rbr_gameplay::dc_vk::F9),
+            "A6-O1-8: open_pacenote_editor must release held DirectorsCut keys"
+        );
+        app.close_pacenote_editor();
+        app.menu.display_plugins.gauger_enabled = true;
+        assert!(app.open_camera_editor());
+        app.sync_display_plugins_to_renderer(0.0);
+        assert!(
+            !app.renderer.as_ref().unwrap().gauger_telemetry().in_race,
+            "A6-O1-8: camera_editor modal must hide GaugerPlugin HUD (in_race=false)"
+        );
+        app.camera_editor = None;
+
+        // A6-O1-3: `ExitToMainMenu` deactivates DC & tutorial and clears held DC keys.
+        app.menu.retail_fe.enabled = true;
+        app.directors_cut.core.active = true;
+        app.directors_cut.tutorial.active = true;
+        app.directors_cut
+            .hotkeys_mgr
+            .on_key_down(rbr_gameplay::dc_vk::TAB);
+        app.pause_menu_open = true;
+        let exit_idx = app
+            .active_pause_actions()
+            .iter()
+            .position(|(a, _)| *a == super::PauseAction::ExitToMainMenu)
+            .expect("ExitToMainMenu action");
+        assert!(!app.activate_pause_menu_choice_headless(exit_idx));
+        assert!(
+            !app.directors_cut.core.active && !app.directors_cut.tutorial.active,
+            "A6-O1-3: ExitToMainMenu must deactivate DirectorsCut core and tutorial"
+        );
+        assert!(
+            !app.directors_cut
+                .hotkeys_mgr
+                .is_key_down(rbr_gameplay::dc_vk::TAB),
+            "A6-O1-3: ExitToMainMenu must release held DirectorsCut keys"
+        );
+
+        // A6-O1-6: Parked `active_hotseat` must NOT hijack Free Replay pause menu (`GM[25]` vs `GM[26]`).
+        app.menu.open = false;
+        app.menu.retail_fe.enabled = true;
+        app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+        app.menu.active_hotseat = Some(rbr_gameplay::HotseatSession::new_hotseat(
+            "TRACK 41".to_string(),
+            stage.to_string(),
+            "dry".to_string(),
+            vec!["P1".to_string(), "P2".to_string()],
+        ));
+        let empty_rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: stage.to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                sample_hz: 50.0,
+                ..rbr_formats::replay::ReplayHeader::default()
+            },
+            frames: Vec::new(),
+        };
+        let tv_cam =
+            rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(None, &dl_for_replay);
+        app.replay_rig = Some(super::ReplayRig {
+            stage_name: stage.to_string(),
+            stage_condition: "dry".to_string(),
+            stage_wear: super::StageWear::Normal,
+            player: rbr_gameplay::ReplayPlayer::new(empty_rec, false),
+            driveline: dl_for_replay,
+            tv_driveline_proj: None,
+            tv_driveline_cursor: rbr_gameplay::ReplayDrivelineCursor::default(),
+            tv_cam,
+            dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
+            dls_siren_spheres: Vec::new(),
+            dls_stage_markers: None,
+            siren_state: super::SpectatorSirenState::default(),
+            audio: None,
+            surface_db: rbr_physics::SurfaceDatabase::default(),
+            stage_collision: None,
+            prev_replay_time_s: 0.0,
+            prev_replay_pos_r: None,
+            prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_gear: 2,
+            gear_shift_timer_s: 0.0,
+            prev_world_vel_render: None,
+            filtered_shake_g: [0.0; 3],
+            weather_preset: rbr_formats::ini::TrackWeatherPreset::default_for(
+                rbr_formats::ini::WeatherPresetKind::Clear,
+                0.0,
+            ),
+            night_dusk: 0.0,
+            headlights_on: false,
+            redline_rpm: 7800.0,
+            upshift_rpm: [0.0; 8],
+            max_gear_idx: 7,
+            has_turbo: false,
+            wheel_radii_m: [0.315; 4],
+            replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
+            pacenotes: None,
+            mute_replay_pacenotes: true,
+            hgmd_panel_states: [0; 7],
+            car_name: "XSARA".to_string(),
+            active_pacenote_voice: None,
+            is_hotseat_replay: false, // Free Replay (NOT Hotseat!)
+            replay_just_seeked: true,
+            show_hud: false,
+            dash_mode: super::HudDashMode::Off,
+            clean_video: false,
+            show_restore_pill: false,
+            scrub_dragging: false,
+            scrub_was_paused: false,
+            theater_hovered: None,
+            timeline: super::ReplayTimelineSummary::default(),
+            last_tv_frame: None,
+            digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
+            minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
+            audio_muted: true,
+            cam_mode: super::DriveCameraMode::Chase,
+            smooth_cam_eye: glam::Vec3::ZERO,
+            smooth_cam_target: glam::Vec3::ZERO,
+        });
+        let free_actions = app.active_pause_actions();
+        let exit_label = &free_actions
+            .iter()
+            .find(|(a, _)| *a == super::PauseAction::ExitToMainMenu)
+            .expect("ExitToMainMenu")
+            .1;
+        assert!(
+            !exit_label.to_ascii_uppercase().contains("CONTINUE RALLY"),
+            "A6-O1-6: parked active_hotseat must not hijack Free Replay pause label ('{exit_label}')"
+        );
+
+        // A6-O1-7: Pausing a 0-frame empty replay still pushes `pause_menu` onto the renderer HUD!
+        app.pause_menu_open = true;
+        app.menu.cockpit_config.pause_freeze_clean = false;
+        app.update_frame(0.016);
+        assert!(
+            app.renderer
+                .as_ref()
+                .unwrap()
+                .hud_state()
+                .and_then(|h| h.pause_menu.as_ref())
+                .is_some(),
+            "A6-O1-7: paused 0-frame empty replay must push pause_menu overlay to renderer HUD"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

@@ -43,6 +43,9 @@ pub mod dc_vk {
     pub const F7: u32 = 0x76;
     pub const F8: u32 = 0x77;
     pub const F9: u32 = 0x78;
+    pub const F10: u32 = 0x79;
+    pub const F11: u32 = 0x7A;
+    pub const F12: u32 = 0x7B;
 }
 
 /// Active input group (`0 = Normal/Replay`, `1 = Tutorial`, `2 = FrontEnd Plugins->DC`).
@@ -546,6 +549,11 @@ impl DcController {
 
     /// Processes a Win32 VK KeyDown event; returns `true` if `DirectorsCut` consumed it.
     pub fn on_key_down(&mut self, vk: u32, in_frontend_dc_page: bool, is_replay: bool) -> bool {
+        // Retail `DirectorsCut.dll!0x10019570..0x10019590` (`A4-O1-6`): when plugin `isEnabled == 0`,
+        // DC installs no keyboard/mouse hooks and consumes zero input.
+        if !self.core.config.is_enabled {
+            return false;
+        }
         self.hotkeys_mgr.on_key_down(vk);
         self.should_intercept_vk(vk, in_frontend_dc_page, is_replay)
     }
@@ -561,6 +569,10 @@ impl DcController {
         is_replay: bool,
         in_frontend_dc_page: bool,
     ) -> bool {
+        if !self.core.config.is_enabled {
+            self.hotkeys_mgr.release_all_keys();
+            return false;
+        }
         let was_down = self.hotkeys_mgr.on_key_up(vk);
         if !was_down {
             return false;
@@ -876,6 +888,9 @@ impl DcController {
     }
 
     fn should_intercept_vk(&self, vk: u32, in_frontend_dc_page: bool, is_replay: bool) -> bool {
+        if !self.core.config.is_enabled {
+            return false;
+        }
         let no_mods = !self.hotkeys_mgr.ctrl_held
             && !self.hotkeys_mgr.shift_held
             && !self.hotkeys_mgr.alt_held;
@@ -988,6 +1003,13 @@ impl DcController {
         mut freecam_input: DcFreecamInput,
         driveline: Option<&DrivelineTrack>,
     ) {
+        if !self.core.config.is_enabled {
+            self.hotkeys_mgr.release_all_keys();
+            self.tutorial.active = false;
+            self.core.memorial_active = false;
+            self.core.deactivate();
+            return;
+        }
         // Process hold-to-repeat pulses for Left/Right menu value sliders (`0x1004f5b0`)
         let repeats = self.hotkeys_mgr.tick_repeats(ctx.dt_s);
         for dir in repeats {
@@ -3282,5 +3304,26 @@ mod tests {
         let t10 = snap10.tutorial.unwrap();
         assert_eq!(t10.title, "Special thanks");
         assert!(t10.body.contains("Congratulation! You've made it!") && t10.body.contains("Mister Arek") && t10.body.contains("WorkerBee"));
+    }
+
+    #[test]
+    fn full_game_outer_r1_a4_6_disabled_plugin_consumes_zero_input_and_ticks() {
+        let mut ctl = DcController::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_ui_a4_o1_6")));
+        ctl.core.config.is_enabled = false;
+        ctl.core.config.skip_tutorial = false;
+        let car = DcCarSample {
+            origin_phys: Vec3::ZERO,
+            orientation_phys: glam::Quat::IDENTITY,
+            stage_dist_m: 0.0,
+        };
+        assert!(!ctl.wants_vk_now(dc_vk::F9, false, true));
+        assert!(!ctl.wants_vk_now(dc_vk::TAB, false, true));
+        assert!(!ctl.on_key_down(dc_vk::F9, false, true));
+        assert!(!ctl.on_key_up(dc_vk::F9, &car, None, 41, true, false));
+        assert!(!ctl.on_key_down(dc_vk::F9, true, false));
+        assert!(!ctl.on_key_up(dc_vk::F9, &car, None, 0, false, true));
+        assert!(!ctl.core.active);
+        assert!(!ctl.tutorial.active);
+        assert!(!ctl.core.memorial_active);
     }
 }

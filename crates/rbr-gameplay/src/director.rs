@@ -1475,8 +1475,9 @@ impl DcRecorderState {
         if drone.enabled {
             let max_r = drone.max_roll_angle_rad.abs();
             let roll_target = (s.yaw_rate * drone.roll_sensitivity).clamp(-max_r, max_r);
+            // Retail `DirectorsCut.dll!0x10084b2e..0x10084b4b` (`A4-O1-8`): unclamped `dt_s * roll_precision`.
             let roll = if dt_s > 0.0 && dt_s <= 0.4 {
-                let step = (dt_s * drone.roll_precision).clamp(0.0, 1.0);
+                let step = dt_s * drone.roll_precision;
                 self.drone_prev_roll + (roll_target - self.drone_prev_roll) * step
             } else {
                 roll_target
@@ -1488,6 +1489,26 @@ impl DcRecorderState {
         pose.set_euler(euler);
         if settings.rec_use_recorded_fov {
             pose.fov_deg = s.fov.clamp(0.5, 180.0);
+        }
+        true
+    }
+
+    /// Evaluates smoothed recorded position only (`DirectorsCut.dll!0x10019dd0..0x10019e27`, `A4-O1-4`),
+    /// used during `recordRotationOnly` in BOTH Setup preview and active re-recording.
+    pub fn evaluate_playback_pos_only(
+        &self,
+        t_s: f32,
+        car_slot: u32,
+        settings: &DcCameraSettings,
+        pose: &mut DcCamPose,
+    ) -> bool {
+        if !self.is_playback_ready || self.smoothed.is_empty() || self.recorded_car_slot != car_slot
+        {
+            return false;
+        }
+        let s = sample_play_linear(&self.smoothed, t_s);
+        if settings.rec_pos_enabled {
+            pose.pos = s.pos;
         }
         true
     }
@@ -1719,36 +1740,48 @@ impl DcAutoStageState {
 // Freecam Dynamics State (`0x10028d70..0x1002b100`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct DcFlyAxis {
     vel: f32,
-    zero_latched: bool,
+    was_idle: bool,
+    dir_pos: bool,
+}
+
+impl Default for DcFlyAxis {
+    fn default() -> Self {
+        Self {
+            vel: 0.0,
+            was_idle: true,
+            dir_pos: true,
+        }
+    }
 }
 
 impl DcFlyAxis {
     fn reset(&mut self) {
         self.vel = 0.0;
-        self.zero_latched = false;
+        self.was_idle = true;
+        self.dir_pos = true;
     }
 
-    /// Flying-mode integrator with retail zero-crossing stop latch (`0x10028d70`).
+    /// Flying-mode integrator with retail idle-latch + direction flag (`DirectorsCut.dll!0x10028d70..0x10028e35`, `A4-O1-1`):
+    /// braking from positive velocity holds at `0.0` until both keys are released for at least one
+    /// idle tick (`was_idle`), after which pressing `neg` flips `dir_pos = false` (`[-max_v, 0]`).
     fn step_flying(&mut self, pos: bool, neg: bool, accel: f32, max_v: f32, dt: f32) -> f32 {
-        if !pos && !neg {
-            self.zero_latched = false;
-            return self.vel;
+        if self.was_idle && neg && self.vel == 0.0 {
+            self.dir_pos = false;
         }
-        if self.zero_latched {
-            return 0.0;
+        if self.was_idle && pos && self.vel == 0.0 {
+            self.dir_pos = true;
         }
+        self.was_idle = !pos && !neg && self.vel == 0.0;
         let dir = (i32::from(pos) - i32::from(neg)) as f32;
-        let prev = self.vel;
-        let next = (prev + dir * accel * dt * 60.0).clamp(-max_v, max_v);
-        if (prev > 0.0 && next <= 0.0) || (prev < 0.0 && next >= 0.0) {
-            self.vel = 0.0;
-            self.zero_latched = true;
+        self.vel += dir * accel * (dt / (1.0 / 60.0));
+        self.vel = if self.dir_pos {
+            self.vel.clamp(0.0, max_v)
         } else {
-            self.vel = next;
-        }
+            self.vel.clamp(-max_v, 0.0)
+        };
         self.vel
     }
 }
@@ -2751,22 +2784,26 @@ impl DcCore {
 
         // If Recorder is actively recording, capture on current Setup camera.
         if self.active_cam == DcCameraId::Recorder && self.recorder.is_recording {
-            self.recorder.recorded_car_slot = ctx.car_slot;
-            if self.settings().rec_rotation_only
+            let s = self.settings().clone();
+            let rot_only = s.rec_rotation_only;
+            let locked_by_playback = rot_only
+                && self
+                    .recorder
+                    .evaluate_playback_pos_only(ctx.replay_time_s, ctx.car_slot, &s, &mut self.pose);
+            if rot_only && !locked_by_playback
                 && let Some(rec_pos) = self.recorder.sample_recorded_pos(ctx.replay_time_s)
             {
                 self.pose.pos = rec_pos;
             }
+            self.recorder.recorded_car_slot = ctx.car_slot;
             if ctx.window_focused {
-                self.step_freecam(dt, input, self.settings().rec_rotation_only);
+                self.step_freecam(dt, input, rot_only);
             }
-            let rot_only = self.settings().rec_rotation_only;
             if !ctx.replay_paused
                 && self
                     .recorder
                     .capture_sample(ctx.replay_time_s, ctx.car.stage_dist_m, &self.pose, rot_only)
             {
-                let s = self.settings().clone();
                 self.recorder.stop_and_finalize(&s);
                 self.push_toast("Max recording limit reached (12,000 samples).", 4.0);
             }
@@ -2778,8 +2815,21 @@ impl DcCore {
         // Action Mode vs Setup Mode dispatch (`0x10019a30` -> `0x1009c420`)
         let in_action = self.is_action_mode || !self.active_cam.supports_setup_mode();
         if !in_action || self.active_cam == DcCameraId::Freecam {
+            // Retail `DirectorsCut.dll!0x10019dd0..0x10019e27` (`A4-O1-4`): in Recorder Setup mode
+            // with `recordRotationOnly` enabled and a finalized recording, track the smoothed
+            // flight path position while allowing free mouse/keyboard rotation preview.
+            let rot_only_preview = self.active_cam == DcCameraId::Recorder
+                && self.settings().rec_rotation_only
+                && self.recorder.is_playback_ready;
+            let lock_pos = if rot_only_preview {
+                let s = self.settings().clone();
+                self.recorder
+                    .evaluate_playback_pos_only(ctx.replay_time_s, ctx.car_slot, &s, &mut self.pose)
+            } else {
+                false
+            };
             if ctx.window_focused {
-                self.step_freecam(dt, input, false);
+                self.step_freecam(dt, input, lock_pos);
             }
             if self.active_cam == DcCameraId::Roadside {
                 self.fx.roadside_setup_pose = self.pose;
@@ -3027,7 +3077,8 @@ impl DcCore {
                 )
             } else if input.move_fwd ^ input.move_back {
                 let dir = if input.move_fwd { 1.0 } else { -1.0 };
-                let accel = (1.0 - self.freecam.fly_fb.vel.abs() / v_max_fb.max(0.2)).max(0.1)
+                // Retail `DirectorsCut.dll!0x10028ea3..0x10028ee9` (`A4-O1-7`): signed `vel / v_max_fb` (no `.abs()`).
+                let accel = (1.0 - self.freecam.fly_fb.vel / v_max_fb.max(0.2)).max(0.1)
                     * 92.592_6;
                 self.freecam.fly_fb.vel =
                     (self.freecam.fly_fb.vel + dir * accel * dt).clamp(-v_max_fb, v_max_fb);
@@ -3253,6 +3304,9 @@ impl DcCore {
         // Retail `0x1009d499..0x1009d6cb`: both `pid_pos_drift` and `LinearPID` are skipped when
         // `!s.pid_pos_enabled`; `0x1009d6d1..0x1009daf1`: both `pid_rot_drift` and `AnglePID`
         // are skipped when `cam360_mode == Static` or `!s.pid_rot_enabled`.
+        // When `!s.pid_start_from_target` (`0x1009d4bc..0x1009d62e` & `0x1009d761..0x1009d8d5`,
+        // `A4-O1-5`), seed uninitialized PIDs from live `pose.pos` / `pose.rot` instead of snapping.
+        let prev_euler = self.pose.rot.to_euler();
         self.pose.pos = if s.pid_pos_enabled {
             if s.pid_pos_drift {
                 let pids = [&s.pid_pos_x, &s.pid_pos_y, &s.pid_pos_z];
@@ -3265,6 +3319,17 @@ impl DcCore {
                         * pids[i].drift_amp;
                 }
                 ideal_pos += Vec3::from(offsets);
+            }
+            if !s.pid_start_from_target {
+                if !self.fx.pid_pos_x.initialized {
+                    self.fx.pid_pos_x.reset(self.pose.pos.x);
+                }
+                if !self.fx.pid_pos_y.initialized {
+                    self.fx.pid_pos_y.reset(self.pose.pos.y);
+                }
+                if !self.fx.pid_pos_z.initialized {
+                    self.fx.pid_pos_z.reset(self.pose.pos.z);
+                }
             }
             Vec3::new(
                 self.fx.pid_pos_x.step_linear(ideal_pos.x, dt, &s.pid_pos_x),
@@ -3288,6 +3353,14 @@ impl DcCore {
                 }
                 target_euler.x += rot_off[0];
                 target_euler.z = wrap_angle_pi(target_euler.z + rot_off[1]);
+            }
+            if !s.pid_start_from_target {
+                if !self.fx.pid_rot_x.initialized {
+                    self.fx.pid_rot_x.reset(prev_euler.x);
+                }
+                if !self.fx.pid_rot_z.initialized {
+                    self.fx.pid_rot_z.reset(prev_euler.z);
+                }
             }
             Vec3::new(
                 self.fx
@@ -3587,21 +3660,28 @@ impl DcCore {
                 let d_ahead = (ahead_pos - self.pose.pos).length().max(0.1);
                 let w_cur = 2.0 * d_ahead * (self.pose.fov_deg.to_radians() * 0.5).tan();
                 let fov_ideal = (2.0 * (range / (2.0 * d_ahead)).atan()).to_degrees();
+                let mut triggered_this_tick = false;
                 if !self.fx.autofov_hyst_active {
                     if range - w_cur > 2.0 {
-                        self.fx.autofov_hyst_target_fov =
-                            (fov_ideal * if d_ahead > 10.0 { 1.2 } else { 1.0 }).clamp(min_f, max_f);
+                        // Retail `0x1009f8fc..0x1009f909` (`A4-O1-2`): `d_ahead >= 10.0` (inclusive).
+                        self.fx.autofov_hyst_target_fov = (fov_ideal
+                            * if d_ahead >= 10.0 { 1.2 } else { 1.0 })
+                        .clamp(min_f, max_f);
                         self.fx.autofov_hyst_elapsed = 0.0;
                         self.fx.autofov_hyst_active = true;
+                        triggered_this_tick = true;
                     } else if range - w_cur < 2.0 {
                         self.fx.autofov_hyst_target_fov = (fov_ideal * 0.8).clamp(min_f, max_f);
                         self.fx.autofov_hyst_elapsed = 0.0;
                         self.fx.autofov_hyst_active = true;
+                        triggered_this_tick = true;
                     }
                 }
                 self.fx.autofov_hyst_target_fov =
                     self.fx.autofov_hyst_target_fov.clamp(min_f, max_f);
-                if self.fx.autofov_hyst_active && dt > 0.0 {
+                // Retail `0x1009f947..0x1009f983` (`A4-O1-2`): trigger tick evaluates at `elapsed = 0.0`
+                // (`u = 0.0`) without adding `dt` until the subsequent frame.
+                if self.fx.autofov_hyst_active && dt > 0.0 && !triggered_this_tick {
                     self.fx.autofov_hyst_elapsed += dt;
                     if self.fx.autofov_hyst_elapsed >= 7.0 {
                         // Retail `0x1009f96e..0x1009f999`: immediately snap to `target_fov` and
@@ -3618,18 +3698,21 @@ impl DcCore {
                 }
             }
             DcAutoFovMode::Pid => {
-                // Retail `0x1009fb30..0x1009fc2d`: pass unclamped `fov_ideal` into `LinearPID`,
-                // clamping only the returned pose FOV.
+                // Retail `0x1009fb30..0x1009fc2d` (`A4-O1-3`): pass unclamped `fov_ideal` into
+                // `LinearPID` and write the clamped FOV back into `autofov_pid.value` (`0x1009fc25`)
+                // so PID state never winds up beyond `[min_f, max_f]`.
                 let ahead_pos = ctx
                     .car_autofov_ahead
                     .map_or(car_center, |c| c.point_center_world(&self.car_data));
                 let d_ahead = (ahead_pos - self.pose.pos).length().max(0.1);
                 let fov_ideal = (2.0 * (range / (2.0 * d_ahead)).atan()).to_degrees();
-                self.pose.fov_deg = self
+                let clamped = self
                     .fx
                     .autofov_pid
                     .step_linear(fov_ideal, dt, &s.pid_autofov)
                     .clamp(min_f, max_f);
+                self.fx.autofov_pid.value = clamped;
+                self.pose.fov_deg = clamped;
             }
         }
     }
@@ -4311,11 +4394,18 @@ mod tests {
         };
         c_esdf.tick(&af_ctx, &DcFreecamInput::default());
         assert!(c_esdf.fx.autofov_hyst_active);
+        // Retail `0x1009f947..0x1009f983` (`A4-O1-2`): trigger tick leaves `elapsed == 0.0` (`u == 0.0`).
+        assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
+        assert_eq!(c_esdf.pose.fov_deg, 70.0);
+        // Second tick advances elapsed to 0.25 s, easing out from 70.0 toward 10.0.
+        af_ctx.replay_time_s = 1.25;
+        c_esdf.tick(&af_ctx, &DcFreecamInput::default());
+        assert!(c_esdf.fx.autofov_hyst_active);
         let fov_step1 = c_esdf.pose.fov_deg;
         let el_step1 = c_esdf.fx.autofov_hyst_elapsed;
         assert!(fov_step1 < 70.0 && fov_step1 > 10.0);
-        // Second tick while active advances elapsed without retriggering, easing out from fov_step1
-        af_ctx.replay_time_s = 1.25;
+        // Third tick while active advances elapsed without retriggering, easing out from fov_step1
+        af_ctx.replay_time_s = 1.50;
         c_esdf.tick(&af_ctx, &DcFreecamInput::default());
         assert!(c_esdf.fx.autofov_hyst_active);
         assert!(
@@ -4328,7 +4418,7 @@ mod tests {
         // Advance elapsed to 6.75 while pose.fov_deg != target_fov: one 0.25 s tick hits exact 7.0 s
         // where DLL (`0x1009f96e..0x1009f999`) snaps to target_fov and clears active + elapsed immediately.
         c_esdf.fx.autofov_hyst_elapsed = 6.75;
-        af_ctx.replay_time_s = 1.5;
+        af_ctx.replay_time_s = 1.75;
         c_esdf.tick(&af_ctx, &DcFreecamInput::default());
         assert_eq!(c_esdf.pose.fov_deg, c_esdf.fx.autofov_hyst_target_fov);
         assert!(
@@ -4336,10 +4426,10 @@ mod tests {
             "hysteresis must clear immediately at elapsed >= 7.0 (`0x1009f98f`)"
         );
         assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
-        // Fast-forward replay_dt = 7.0 f32 rounding case (`REG2-L1-1` / `REG3-L1-1`):
+        // Fast-forward replay_dt = 7.0 f32 rounding case (`REG2-L1-1` / `REG3-L1-1` + `A4-O1-2`):
         // `pose.fov_deg = 150.0, d_ahead = 20.0, range = 5.0` -> `target_fov ≈ 11.400027`, where
         // `150.0_f32 + (target_fov - 150.0_f32) * 1.0_f32 != target_fov` (`|diff| > 1e-6`),
-        // proving direct `pose.fov_deg = target_fov` snap (`0x1009f999`) vs `u = 1.0` lerp.
+        // proving direct `pose.fov_deg = target_fov` snap (`0x1009f999`) on the tick following trigger!
         c_esdf.settings_mut().auto_fov_min = 10.0;
         c_esdf.settings_mut().auto_fov_max = 180.0;
         c_esdf.settings_mut().auto_fov_range = 5.0;
@@ -4352,7 +4442,15 @@ mod tests {
             car: sample_car(Vec3::new(0.0, 20.0, 0.0), 0.0, 20.0),
             ..ctx60
         };
+        // Tick 1 triggers hysteresis at elapsed=0 (pose stays 150.0); Tick 2 advances elapsed by 7.0 s and snaps!
         c_esdf.tick(&af_ff, &DcFreecamInput::default());
+        assert_eq!(c_esdf.pose.fov_deg, 150.0);
+        assert!(c_esdf.fx.autofov_hyst_active);
+        let af_ff2 = DcFrameContext {
+            replay_time_s: 16.0,
+            ..af_ff
+        };
+        c_esdf.tick(&af_ff2, &DcFreecamInput::default());
         let tgt = c_esdf.fx.autofov_hyst_target_fov;
         assert!(tgt > 10.5 && tgt < 12.5, "expected ~11.4 deg target, got {tgt}");
         assert_ne!(
@@ -4363,5 +4461,189 @@ mod tests {
         assert_eq!(c_esdf.pose.fov_deg, tgt);
         assert!(!c_esdf.fx.autofov_hyst_active);
         assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
+    }
+
+    #[test]
+    fn full_game_outer_r1_a4_director_parity_regressions() {
+        // A4-O1-1: `DcFlyAxis::step_flying` idle-latch + direction flag (`0x10028d70..0x10028e35`).
+        let mut ax = DcFlyAxis::default();
+        // Accelerate forward -> brake to 0 while holding neg -> MUST stay at 0 until released!
+        let v1 = ax.step_flying(true, false, 10.0, 100.0, 1.0 / 60.0);
+        assert!((v1 - 10.0).abs() < 1e-4);
+        let v_stop1 = ax.step_flying(false, true, 10.0, 100.0, 1.0 / 60.0);
+        assert_eq!(v_stop1, 0.0);
+        // Holding neg without releasing stays clamped to [0, max_v] -> 0.0!
+        let v_hold = ax.step_flying(false, true, 10.0, 100.0, 1.0 / 60.0);
+        assert_eq!(v_hold, 0.0);
+        // Release both keys for one idle tick -> sets was_idle = true.
+        assert_eq!(ax.step_flying(false, false, 10.0, 100.0, 1.0 / 60.0), 0.0);
+        // Now pressing neg flips dir_pos = false and moves negative!
+        let v_rev = ax.step_flying(false, true, 10.0, 100.0, 1.0 / 60.0);
+        assert!((v_rev - (-10.0)).abs() < 1e-4, "expected -10.0 after idle release, got {v_rev}");
+        // Releasing keys while moving preserves momentum AND does not invert direction if same key re-pressed!
+        assert!((ax.step_flying(false, false, 10.0, 100.0, 1.0 / 60.0) - (-10.0)).abs() < 1e-4);
+
+        // A4-O1-2: AutoFOV Hysteresis `d_ahead >= 10.0` inclusive boundary gets 1.2x multiplier.
+        let mut c = DcCore::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_a4_o1_2")));
+        let car_10m = sample_car(Vec3::new(0.0, 10.0, 0.0), 0.0, 10.0);
+        c.activate_camera(DcCameraId::Roadside, &car_10m, None, true);
+        c.set_cam_mode(true, &car_10m);
+        c.settings_mut().auto_fov_mode = DcAutoFovMode::Hysteresis;
+        c.settings_mut().auto_fov_range = 6.0;
+        c.settings_mut().auto_fov_min = 1.0;
+        c.settings_mut().auto_fov_max = 90.0;
+        let car_center_10m = car_10m.point_center_world(&c.car_data);
+        c.pose.pos = car_center_10m - Vec3::new(0.0, 10.0, 0.0);
+        c.fx.roadside_setup_pose.pos = c.pose.pos;
+        c.pose.fov_deg = 5.0; // narrow -> range - w_cur > 2.0 triggers widen at exact d_ahead == 10.0
+        let ctx_10m = DcFrameContext {
+            dt_s: 0.1,
+            replay_time_s: 1.0,
+            replay_speed: 1.0,
+            replay_paused: false,
+            is_replay: true,
+            is_driving_or_replay: true,
+            is_btb_stage: false,
+            stage_id: 41,
+            car_slot: 1,
+            aspect: 16.0 / 9.0,
+            window_focused: true,
+            car: car_10m,
+            car_chase_offset: None,
+            car_helmet_ahead: None,
+            car_autofov_ahead: None,
+        };
+        c.tick(&ctx_10m, &DcFreecamInput::default());
+        let expected_ideal = (2.0 * (6.0f32 / 20.0).atan()).to_degrees();
+        assert!(
+            (c.fx.autofov_hyst_target_fov - expected_ideal * 1.2).abs() < 1e-3,
+            "A4-O1-2: d_ahead == 10.0 must apply 1.2x widen factor (got {}, expected {})",
+            c.fx.autofov_hyst_target_fov,
+            expected_ideal * 1.2
+        );
+
+        // A4-O1-3: AutoFOV PID clamps `autofov_pid.value` back into `[min_f, max_f]` (no windup).
+        c.settings_mut().auto_fov_mode = DcAutoFovMode::Pid;
+        c.settings_mut().auto_fov_min = 20.0;
+        c.settings_mut().auto_fov_max = 40.0;
+        c.fx.autofov_pid.reset(39.0);
+        let close_ctx = DcFrameContext {
+            car: sample_car(Vec3::new(0.0, 1.0, 0.0), 0.0, 1.0), // fov_ideal >> 40 deg
+            ..ctx_10m.clone()
+        };
+        for step in 0..20 {
+            let mut sc = close_ctx.clone();
+            sc.replay_time_s = 2.0 + step as f32 * 0.05;
+            c.tick(&sc, &DcFreecamInput::default());
+            assert!(
+                c.fx.autofov_pid.value <= 40.0 + 1e-5,
+                "A4-O1-3: autofov_pid.value must clamp to max_f=40.0, got {}",
+                c.fx.autofov_pid.value
+            );
+        }
+
+        // A4-O1-4: Recorder Setup preview with `rec_rotation_only` evaluates smoothed flight path.
+        let mut c_rec = DcCore::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_a4_o1_4")));
+        c_rec.activate_camera(DcCameraId::Recorder, &car_10m, None, true);
+        c_rec.recorder.start_recording(1, false);
+        for i in 0..10 {
+            let p = DcCamPose {
+                pos: Vec3::new(i as f32 * 2.0, 0.0, 5.0),
+                ..Default::default()
+            };
+            c_rec.recorder.capture_sample(i as f32 * 0.05, i as f32, &p, false);
+        }
+        let s_rec = c_rec.settings().clone();
+        c_rec.recorder.stop_and_finalize(&s_rec);
+        assert!(c_rec.recorder.is_playback_ready);
+        c_rec.settings_mut().rec_rotation_only = true;
+        c_rec.is_action_mode = false; // Setup mode, NOT recording!
+        c_rec.pose.pos = Vec3::new(999.0, 999.0, 999.0);
+        let setup_ctx = DcFrameContext {
+            replay_time_s: 0.20,
+            car_slot: 1,
+            ..ctx_10m.clone()
+        };
+        c_rec.tick(&setup_ctx, &DcFreecamInput::default());
+        assert!(
+            (c_rec.pose.pos.x - 8.0).abs() < 1.5 && (c_rec.pose.pos.z - 5.0).abs() < 0.1,
+            "A4-O1-4: Recorder Setup with rec_rotation_only must ride smoothed path, got {:?}",
+            c_rec.pose.pos
+        );
+
+        // A4-O1-5: Cam360 `pid_start_from_target = false` seeds PIDs from live pose instead of snapping.
+        let mut c360 = DcCore::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_a4_o1_5")));
+        c360.activate_camera(DcCameraId::Cam360, &car_10m, None, true);
+        c360.set_cam_mode(true, &car_10m);
+        c360.settings_mut().pid_pos_enabled = true;
+        c360.settings_mut().pid_rot_enabled = true;
+        c360.settings_mut().pid_start_from_target = false;
+        c360.fx.pid_pos_x.initialized = false;
+        c360.fx.pid_pos_y.initialized = false;
+        c360.fx.pid_pos_z.initialized = false;
+        c360.fx.pid_rot_x.initialized = false;
+        c360.fx.pid_rot_z.initialized = false;
+        c360.pose.pos = Vec3::new(50.0, 50.0, 20.0);
+        c360.tick(&ctx_10m, &DcFreecamInput::default());
+        assert!(
+            (c360.pose.pos - Vec3::new(50.0, 50.0, 20.0)).length() < 5.0,
+            "A4-O1-5: pid_start_from_target=false must start near current pose (50,50,20), got {:?}",
+            c360.pose.pos
+        );
+
+        // A4-O1-7: Static ESDF backward acceleration uses signed `vel / v_max_fb` (not `.abs()`),
+        // giving faster backward acceleration than forward when `vel < 0`.
+        let mut c_fwd = DcCore::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_a4_o1_7")));
+        c_fwd.config.freecam_type = DcFreecamType::Esdf;
+        c_fwd.config.freecam_mode = DcFreecamMode::Static;
+        c_fwd.activate_camera(DcCameraId::Freecam, &car_10m, None, true);
+        let mut c_bwd = c_fwd.clone();
+        c_fwd.freecam.fly_fb.vel = 10.0;
+        c_bwd.freecam.fly_fb.vel = -10.0;
+        c_fwd.step_freecam(0.02, &DcFreecamInput { move_fwd: true, ..Default::default() }, false);
+        c_bwd.step_freecam(0.02, &DcFreecamInput { move_back: true, ..Default::default() }, false);
+        let dv_fwd = c_fwd.freecam.fly_fb.vel - 10.0;
+        let dv_bwd = (-10.0) - c_bwd.freecam.fly_fb.vel;
+        assert!(
+            dv_bwd > dv_fwd * 2.5,
+            "A4-O1-7: signed vel/v_max gives 1.5x accel at -10 vs 0.5x at +10 (dv_bwd={dv_bwd:.4}, dv_fwd={dv_fwd:.4})"
+        );
+
+        // A4-O1-8: FPV Drone roll step is unclamped `dt_s * roll_precision` (`0x10084b2e..0x10084b4b`).
+        let mut rec_drone = DcRecorderState::default();
+        rec_drone.start_recording(1, false);
+        for i in 0..=40 {
+            let t = i as f32 * 0.05;
+            let mut p = DcCamPose {
+                pos: Vec3::new(t * 10.0, 50.0, 5.0),
+                ..Default::default()
+            };
+            p.set_euler(Vec3::new(0.0, 0.0, -t));
+            rec_drone.capture_sample(t, t * 10.0, &p, false);
+        }
+        let rec_settings = DcCameraSettings::for_camera(DcCameraId::Recorder, &DcCarCameraData::default());
+        rec_drone.stop_and_finalize(&rec_settings);
+        let mut drone_pose = DcCamPose::default();
+        let drone = DcDroneParams {
+            enabled: true,
+            roll_sensitivity: 1.0,
+            roll_precision: 10.0, // dt_s=0.2 -> step = 2.0 > 1.0 (unclamped overshoot!)
+            max_roll_angle_rad: 0.5,
+            pitch_angle_rad: 0.0,
+        };
+        assert!(rec_drone.evaluate_playback(
+            1.0,
+            0.2,
+            1,
+            Vec3::ZERO,
+            &rec_settings,
+            &drone,
+            &mut drone_pose,
+        ));
+        assert!(
+            drone_pose.euler.y.abs() > 0.5 + 0.1,
+            "A4-O1-8: unclamped step=2.0 must overshoot max_roll_angle_rad=0.5, got {}",
+            drone_pose.euler.y
+        );
     }
 }

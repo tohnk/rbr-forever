@@ -410,20 +410,71 @@ impl EngineSynth {
             "cars/effects/trans.wav",
         );
 
-        if let Some((bytes, archive)) = dat_ctx {
-            let eng_name = select_eng_filename(car_name);
-            let entry = archive
-                .find_by_path_suffix(eng_name)
-                .or_else(|| archive.find_by_path_suffix("subaru.eng"));
-            if let Some(e) = entry
-                && let Some(raw) = archive.entry_bytes(bytes, e)
-                && let Ok(eng) = EngSound::parse(raw)
-            {
-                let mut synth = Self::from_eng(e.name.clone(), &eng, None);
-                synth.turbo_loop = turbo_loop;
-                synth.trans_loop = trans_loop;
-                return (synth, None);
+        // Exact `RBR!0x004b1aa8..0x004b1af3` -> `0x004acdc0` (`A3a-O1-4`): resolve `Audio/Cars/Cars.ini`
+        // `[CARS] Car%d` stem first, checking loose `Audio/Cars/<stem>.eng` before `audio.dat`,
+        // then falling back to car-name heuristic and `subaru.eng` (loose-first as well).
+        let cars_ini_doc = rbr_formats::vfs::resolve_path_ci(game_root, "Audio/Cars/Cars.ini")
+            .and_then(|p| std::fs::read(p).ok())
+            .or_else(|| {
+                dat_ctx.and_then(|(bytes, archive)| {
+                    archive
+                        .find_by_path_suffix("cars/cars.ini")
+                        .and_then(|e| archive.entry_bytes(bytes, e))
+                        .map(|b| b.to_vec())
+                })
+            })
+            .map(|b| rbr_formats::ini::IniDoc::parse_bytes(&b));
+        let cars_ini = cars_ini_doc
+            .as_ref()
+            .map(rbr_formats::ini::CarsAudioIni::from_ini);
+        let slot_stem = cars_ini
+            .as_ref()
+            .and_then(|ci| car_slot.and_then(|s| ci.car_eng_stems.get(s)).and_then(|o| o.as_deref()));
+
+        let try_load_eng = |stem_or_file: &str| -> Option<(String, EngSound)> {
+            let trimmed = stem_or_file.trim();
+            if trimmed.is_empty() {
+                return None;
             }
+            let file_name = if trimmed.to_ascii_lowercase().ends_with(".eng") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.eng")
+            };
+            let rel = format!("Audio/Cars/{file_name}");
+            if let Some(p) = rbr_formats::vfs::resolve_path_ci(game_root, &rel)
+                && let Ok(raw) = std::fs::read(&p)
+                && let Ok(eng) = EngSound::parse(&raw)
+            {
+                return Some((rel, eng));
+            }
+            if let Some((bytes, archive)) = dat_ctx {
+                let dat_suffix = format!("cars/{}", file_name.to_ascii_lowercase());
+                let entry = archive
+                    .find_by_path_suffix(&dat_suffix)
+                    .or_else(|| archive.find_by_path_suffix(&file_name));
+                if let Some(e) = entry
+                    && let Some(raw) = archive.entry_bytes(bytes, e)
+                    && let Ok(eng) = EngSound::parse(raw)
+                {
+                    return Some((e.name.clone(), eng));
+                }
+            }
+            None
+        };
+
+        let loaded_eng = slot_stem
+            .and_then(try_load_eng)
+            .or_else(|| try_load_eng(select_eng_filename(car_name)))
+            .or_else(|| try_load_eng("subaru.eng"));
+        if let Some((label, eng)) = loaded_eng {
+            let mut synth = Self::from_eng(label, &eng, None);
+            if let Some(ci) = cars_ini.as_ref() {
+                synth.set_low_shelf_freq_hz(ci.low_shelf_freq_for_slot(car_slot));
+            }
+            synth.turbo_loop = turbo_loop;
+            synth.trans_loop = trans_loop;
+            return (synth, None);
         }
 
         (
