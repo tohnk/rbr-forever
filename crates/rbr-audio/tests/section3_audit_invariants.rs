@@ -10133,11 +10133,15 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
     });
     let mk_wind_mixer = || {
         let eng = EngineSynth::load_for_car(std::path::Path::new("nonexistent"), "synthetic");
-        MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]).with_ambient_clips(
-            AmbientAudioClips {
-                wind: Some(Arc::clone(&wind_clip)),
-                ..AmbientAudioClips::default()
-            },
+        MixerState::new(
+            48_000.0,
+            eng,
+            [
+                Some(Arc::clone(&wind_clip)),
+                Some(Arc::clone(&wind_clip)),
+                Some(Arc::clone(&wind_clip)),
+            ],
+            [None, None, None],
         )
     };
     let mut m_pos = mk_wind_mixer();
@@ -10146,16 +10150,18 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         engine_rpm: 0.0,
         engine_running: false,
         speed_mps: 25.0,
-        wind_ambient: 1.0,
-        interior_view: true,
+        wheel_speed_kmh: 90.0,
+        wind_ambient: 0.0,
+        interior_view: false,
         ..AudioVehicleParams::default()
     });
     m_neg.set_params(AudioVehicleParams {
         engine_rpm: 0.0,
         engine_running: false,
         speed_mps: -25.0,
-        wind_ambient: 1.0,
-        interior_view: true,
+        wheel_speed_kmh: 90.0,
+        wind_ambient: 0.0,
+        interior_view: false,
         ..AudioVehicleParams::default()
     });
     let mut b_pos = vec![0.0f32; 4096 * 2];
@@ -10166,7 +10172,7 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
     let r_neg = rms(&b_neg);
     assert!(
         r_pos > 0.01 && (r_pos - r_neg).abs() < 1e-5,
-        "A3a-O1-1: reverse speed_mps=-25 must match +25 wind/rolling RMS ({r_neg:.5} vs {r_pos:.5})"
+        "A3a-O1-1: reverse speed_mps=-25 must match +25 tyre rolling RMS ({r_neg:.5} vs {r_pos:.5})"
     );
 
     // A3a-O1-2 + REG-A3a-4: DC ambient preserves native stereo L/R, loops full `[0..len)` without

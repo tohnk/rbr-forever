@@ -2877,8 +2877,11 @@ impl PowertrainState {
                 self.shift_timer_s = 0.0;
                 self.torque_cut_timer_s = cut_s;
             } else if self.gear_engaged {
+                // Exact `RBR!0x00537a80..0x00537b5f`, `0x00508570..0x00508584` (`R1-A2-1`):
+                // cancelling an in-flight shift before disengagement (`target_gear != self.target_gear`)
+                // still arms `[CDrive+0x64] = ShiftLatency_NGP` without clearing `torque_cut_timer_s`.
                 self.shift_timer_s = 0.0;
-                self.torque_cut_timer_s = 0.0;
+                self.torque_cut_timer_s = cut_s;
             } else {
                 // Exact `RBR!0x00537a80..0x00537b5f` (`A2-O4-3`): cancelling an in-flight
                 // disengaged shift back to `current_gear` still arms `[CDrive+0x64] = ShiftLatency_NGP`.
@@ -3051,6 +3054,10 @@ pub struct DrivetrainOutput {
     pub engine_omega: f32,
     pub engine_rpm: f32,
     pub engine_torque_nm: f32,
+    /// Transmitted clutch/gearbox input torque (N·m; `0.0` in Neutral, disengaged clutch, or
+    /// popped-out gear; exact `RBR!0x005093b9..0x005095f1` / `NGP!0x100473d9..0x10047408` for
+    /// `CDXTransmission`, `R1-A3a-2`).
+    pub transmitted_clutch_torque_nm: f32,
     pub boost_bar: f32,
     /// Net drive torque delivered to each wheel spin axis (N·m; positive = forward wheel spin).
     pub wheel_drive_torque: [f32; 4],
@@ -4577,6 +4584,7 @@ pub fn step_powertrain(
             engine_omega: state.engine_omega,
             engine_rpm: state.engine_omega * RPM_PER_RAD_PER_SEC,
             engine_torque_nm: 0.0,
+            transmitted_clutch_torque_nm: 0.0,
             boost_bar: state.boost_bar,
             wheel_drive_torque: [0.0; 4],
             wheel_brake_torque_max: [0.0; 4],
@@ -5143,6 +5151,7 @@ pub fn step_powertrain(
     let i_in = cfg.drive.gearbox_inertia_in.max(0.005);
     let i_eng_total = i_eng + i_in;
     let mut gearbox_out_torque = 0.0f32;
+    let mut transmitted_clutch_torque_nm = 0.0f32;
     let engaged = state.gear_engaged && ratio.abs() > 1e-4 && clutch_engage > 0.01;
 
     let mut clutch_slip_power_w = 0.0f32;
@@ -5202,6 +5211,7 @@ pub fn step_powertrain(
 
         let popped_out = check_gear_torque_overload_popout(cfg, state, damage, clutch_torque);
         let eff_clutch_torque = if popped_out { 0.0 } else { clutch_torque };
+        transmitted_clutch_torque_nm = eff_clutch_torque;
 
         let alpha_eng = (engine_torque_nm - eff_clutch_torque) / i_eng_total;
         // In manual-clutch mode (`!auto_clutch`), allow the clutch load to lug engine RPM down to
@@ -5304,9 +5314,16 @@ pub fn step_powertrain(
         rear_diff_eff.kind = DiffType::Open;
         rear_diff_eff.preload_torque = 0.0;
     }
-    // Exact `RBR!0x00537b70..0x00537c8c` & `0x00504540` (`.rdata!0x0072afcc = 0.3f`, `A2-O4-5`):
-    // VCU active diff speed maps take signed `omega_driven * 0.3` (NOT chassis `forward_speed_mps`).
-    let vcu_speed_mps = omega_driven * 0.3;
+    // Exact `RBR!0x00537b70..0x00537c8c`, `0x00504540` (`.rdata!0x0072afcc = 0.3f`), and
+    // `NGP.dll!0x100462ec..0x1004636d` (`A2-O4-5` / `R1-A2-2`): `[CDriveState+0x384]` uses
+    // symmetric `0.5 * (omega_front + omega_rear)` for AWD (never `TorqueSplit_NGP`-weighted),
+    // `omega_front` for FWD, and `omega_rear` for RWD, multiplied by `0.3`.
+    let vcu_omega = match cfg.drive.drivetrain {
+        DrivetrainType::Fwd => omega_front,
+        DrivetrainType::Rwd => omega_rear,
+        DrivetrainType::Awd => 0.5 * (omega_front + omega_rear),
+    };
+    let vcu_speed_mps = vcu_omega * 0.3;
     let center_active_lock_nm = if !center_diff_broken
         && damage.hydraulics_intact
         && center_diff_eff.kind == DiffType::Active
@@ -5541,6 +5558,7 @@ pub fn step_powertrain(
         engine_omega: state.engine_omega,
         engine_rpm: state.engine_omega * RPM_PER_RAD_PER_SEC,
         engine_torque_nm,
+        transmitted_clutch_torque_nm,
         boost_bar: state.boost_bar,
         wheel_drive_torque,
         wheel_brake_torque_max,

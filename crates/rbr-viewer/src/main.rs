@@ -1045,6 +1045,7 @@ struct ReplayRig<A = Option<AudioEngine>> {
     prev_replay_time_s: f32,
     prev_replay_pos_r: Option<Vec3>,
     prev_replay_wheel_spin: [f32; 4],
+    prev_replay_wheel_jounce: [f32; 4],
     prev_replay_gear: u8,
     gear_shift_timer_s: f32,
     prev_world_vel_render: Option<Vec3>,
@@ -1116,6 +1117,7 @@ impl<A> ReplayRig<A> {
             prev_replay_time_s: self.prev_replay_time_s,
             prev_replay_pos_r: self.prev_replay_pos_r,
             prev_replay_wheel_spin: self.prev_replay_wheel_spin,
+            prev_replay_wheel_jounce: self.prev_replay_wheel_jounce,
             prev_replay_gear: self.prev_replay_gear,
             gear_shift_timer_s: self.gear_shift_timer_s,
             prev_world_vel_render: self.prev_world_vel_render,
@@ -2480,8 +2482,10 @@ fn resolve_car_slot_from_cars_ini(game_root: &Path, car_sgc: &str) -> Option<usi
 }
 
 /// Resolves the `[Car<N>]` section key for `Plugins/RBRControls/CarInfo.ini`
-/// (`RBRControls.dll!0x1001a539..0x1001a5cb`, `0x1001a048`): reads `RSFCarID` from the
-/// matching `[Car0N]` section in `Cars/Cars.ini` when present, falling back to `s.slot`.
+/// (`RBRControls.dll!0x1001a4f0..0x1001a6e5`, `0x1001a000`, `R1-A6-1`):
+/// strictly requires `Cars/Cars.ini` slot `<= 7` (`cmp ecx, 7; ja`) and returns `RSFCarID`
+/// (`>= 0`) only when explicitly authored — never falling back to raw `Cars.ini` slot `0..=7`
+/// (returning `None` lets `RbrControlsCarInfo::lookup_slot_or_name` fall back to `car_name`).
 fn resolve_rbrcontrols_car_id(game_root: &Path, car_sgc: &str) -> Option<u32> {
     let cars_ini = rbr_formats::vfs::resolve_path_ci(game_root, "Cars/Cars.ini")?;
     let raw = fs::read(cars_ini).ok()?;
@@ -2490,7 +2494,7 @@ fn resolve_rbrcontrols_car_id(game_root: &Path, car_sgc: &str) -> Option<u32> {
     for s in slots {
         let mf = s.model_file.replace('\\', "/").to_ascii_lowercase();
         if mf == needle || (!mf.is_empty() && needle.ends_with(&mf)) {
-            return Some(s.rsf_car_id.unwrap_or(s.slot));
+            return if s.slot <= 7 { s.rsf_car_id } else { None };
         }
     }
     None
@@ -4043,6 +4047,7 @@ fn build_replay_scene_from_recording_prepared(
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_wheel_jounce: [0.0; 4],
             prev_replay_gear: init_gear,
             gear_shift_timer_s: 0.0,
             prev_world_vel_render: None,
@@ -9662,12 +9667,14 @@ impl ViewerApp {
             && self.input_mgr.window_focused()
             && !self.menu.open
             && !self.pause_menu_open
+            && !self.is_stage_results_open()
             && self.pacenote_editor.is_none()
             && self.camera_editor.is_none()
-            && self
-                .rig
-                .as_ref()
-                .is_some_and(|r| r.cam_mode != DriveCameraMode::FreeFly)
+            && self.rig.as_ref().is_some_and(|r| {
+                r.cam_mode != DriveCameraMode::FreeFly
+                    && r.session.control_lock_remaining_s <= 0.0
+                    && !matches!(r.session.phase, StagePhase::Finished(_))
+            })
     }
 
     fn play_ui_sfx(&mut self, kind: UiSfxKind) {
@@ -13679,6 +13686,7 @@ impl ViewerApp {
                         rrig.prev_replay_pos_r = Some(pose.render_cog_pos);
                         rrig.prev_replay_time_s = pose.frame.time_s;
                         rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
+                        rrig.prev_replay_wheel_jounce = pose.frame.wheel_jounce;
                         rrig.prev_replay_gear = pose.frame.gear_idx;
                     } else {
                         renderer.set_hud(Some(build_empty_replay_hud_state(
@@ -16161,6 +16169,7 @@ impl ViewerApp {
                     rrig.smooth_cam_target = Vec3::NAN;
                     rrig.prev_replay_pos_r = None;
                     rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
+                    rrig.prev_replay_wheel_jounce = pose.frame.wheel_jounce;
                     rrig.prev_replay_gear = pose.frame.gear_idx;
                     rrig.gear_shift_timer_s = 0.0;
                     rrig.prev_world_vel_render = None;
@@ -16561,10 +16570,21 @@ impl ViewerApp {
                         .material(pose.frame.surface_id)
                         .surface_type,
                 );
+                // Derive positive per-wheel suspension bump velocity (`[0.0, 0.2] m/s`,
+                // `RBR!0x005fd794..0x005fd8fa`, `R1-A3a-5`) before updating `prev_replay_wheel_jounce`.
+                let wheel_bump_vel_mps = if !discontinuity && frame_dt > 1e-4 {
+                    std::array::from_fn(|i| {
+                        ((pose.frame.wheel_jounce[i] - rrig.prev_replay_wheel_jounce[i]) / frame_dt)
+                            .clamp(0.0, 0.2)
+                    })
+                } else {
+                    [0.0; 4]
+                };
                 let old_gear = rrig.prev_replay_gear;
                 let new_gear = pose.frame.gear_idx;
                 rrig.prev_replay_time_s = pose.frame.time_s;
                 rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
+                rrig.prev_replay_wheel_jounce = pose.frame.wheel_jounce;
                 rrig.prev_replay_gear = new_gear;
                 let shift_total_dur_s = self
                     .renderer
@@ -16645,6 +16665,8 @@ impl ViewerApp {
                         all_wheels_offroad: replay_all_wheels_offroad,
                         door_open_l: false,
                         door_open_r: false,
+                        wheel_surface_ids: [pose.frame.surface_id; 4],
+                        wheel_bump_vel_mps,
                     });
                     // `A6-O3-8`: trigger spectator siren AFTER `update_replay_frame` so audio
                     // `last_interior_view`/`last_in_replay` match the newly active camera cut!
@@ -16857,7 +16879,17 @@ impl ViewerApp {
             self.input_mgr.reset_steering_state();
             return;
         }
-        if pad_actions.call_for_help {
+        // Retail outside-assistance (`4.0 s`, `0x004e8df0`), Rescue Helicopter (`30.0 s`, `0x004e8fe7`),
+        // and Stage Finished control lockout (`RBR!0x004e91f0..0x004e926c`, `A6-O4-3`, `R1-A6-2`)
+        // gates ALL driving gamepad actions & steering/throttle/shift inputs before dispatch.
+        let controls_locked = self.rig.as_ref().is_some_and(|r| {
+            r.session.control_lock_remaining_s > 0.0
+                || matches!(r.session.phase, StagePhase::Finished(_))
+        });
+        if controls_locked {
+            self.input_mgr.reset_steering_state();
+        }
+        if !controls_locked && pad_actions.call_for_help {
             self.trigger_call_for_help();
         }
         // `R1-A6-2`: Enforce retail `GM[2]` Season/Hotseat restart ban on unpaused gamepad restart too!
@@ -16873,16 +16905,18 @@ impl ViewerApp {
                 ..CarInputs::default()
             };
         }
-        if pad_actions.neutral && inputs.direct_gear.is_none() {
+        if !controls_locked && pad_actions.neutral && inputs.direct_gear.is_none() {
             inputs.direct_gear = Some(1);
         }
-        if pad_actions.ignition_held {
+        if !controls_locked && pad_actions.ignition_held {
             inputs.ignition_starter = true;
         }
-        self.apply_pacenote_lead_hotkey_delta(
-            pad_actions.pacenote_earlier,
-            pad_actions.pacenote_later,
-        );
+        if !controls_locked {
+            self.apply_pacenote_lead_hotkey_delta(
+                pad_actions.pacenote_earlier,
+                pad_actions.pacenote_later,
+            );
+        }
 
         if self.replay_rig.is_none() && self.music_banner.active {
             self.music_banner.clear();
@@ -16893,38 +16927,35 @@ impl ViewerApp {
         let bindings = self.input_mgr.bindings().clone();
         let mut finish_flush_status: Option<String> = None;
         if let Some(rig) = self.rig.as_mut() {
-            if pad_actions.wipers {
-                rig.sim.set_wipers(!rig.sim.state.wiper_active);
+            if !controls_locked {
+                if pad_actions.wipers {
+                    rig.sim.set_wipers(!rig.sim.state.wiper_active);
+                }
+                if pad_actions.headlights {
+                    rig.headlights_auto_night = false;
+                    rig.headlights_auto_weather = false;
+                    rig.sim.set_headlights(!rig.sim.state.headlights_on);
+                }
+                if pad_actions.cycle_cam {
+                    // `A6-O1-2` + `REG-A6-2`: Switching native camera via gamepad/wheel deactivates
+                    // DirectorsCut (`DirectorsCut.dll!0x1001a810(1)`) AND clears `Camera::explicit_basis`
+                    // so cycling into `FreeFly` does not stay stuck on DC's rolled/rotated basis.
+                    self.directors_cut.core.deactivate();
+                    self.camera.up = Vec3::Y;
+                    self.camera.clear_explicit_basis();
+                    cycle_drive_camera_mode(
+                        rig,
+                        &mut self.active_custom_camera,
+                        &mut self.prev_cam_eye,
+                        &mut self.menu,
+                        false,
+                    );
+                }
+                if pad_actions.toggle_auto_shift {
+                    rig.auto_shift = !rig.auto_shift;
+                    inputs.auto_shift = rig.auto_shift;
+                }
             }
-            if pad_actions.headlights {
-                rig.headlights_auto_night = false;
-                rig.headlights_auto_weather = false;
-                rig.sim.set_headlights(!rig.sim.state.headlights_on);
-            }
-            if pad_actions.cycle_cam {
-                // `A6-O1-2` + `REG-A6-2`: Switching native camera via gamepad/wheel deactivates
-                // DirectorsCut (`DirectorsCut.dll!0x1001a810(1)`) AND clears `Camera::explicit_basis`
-                // so cycling into `FreeFly` does not stay stuck on DC's rolled/rotated basis.
-                self.directors_cut.core.deactivate();
-                self.camera.up = Vec3::Y;
-                self.camera.clear_explicit_basis();
-                cycle_drive_camera_mode(
-                    rig,
-                    &mut self.active_custom_camera,
-                    &mut self.prev_cam_eye,
-                    &mut self.menu,
-                    false,
-                );
-            }
-            if pad_actions.toggle_auto_shift {
-                rig.auto_shift = !rig.auto_shift;
-                inputs.auto_shift = rig.auto_shift;
-            }
-            // Retail outside-assistance (`4.0 s`, `0x004e8df0`) and Rescue Helicopter (`30.0 s`,
-            // `0x004e8fe7`) control lockout (`RBR!0x004e91f0..0x004e9248`, `A6-O4-3`) clears all
-            // steering, throttle, handbrake, clutch, ignition, and gear-shift inputs and holds brake.
-            let controls_locked = rig.session.control_lock_remaining_s > 0.0
-                || matches!(rig.session.phase, StagePhase::Finished(_));
             if !restarted_this_frame && !controls_locked {
                 if pad_actions.shift_up && rig.cam_mode != DriveCameraMode::FreeFly {
                     rig.sim.shift_up();
@@ -19473,13 +19504,22 @@ impl ViewerApp {
                     }
 
                     if !repeat {
+                        let rig_controls_locked = self.rig.as_ref().is_some_and(|r| {
+                            r.session.control_lock_remaining_s > 0.0
+                                || matches!(r.session.phase, StagePhase::Finished(_))
+                        });
                         // Explicit user-rebindable discrete driving actions (`keybindings.ini`)
                         // take precedence over hardcoded fallback aliases and toggles.
                         if self.input_mgr.matches_action(BindAction::CallForHelp, code) {
-                            self.trigger_call_for_help();
+                            if !rig_controls_locked {
+                                self.trigger_call_for_help();
+                            }
                             return false;
                         }
                         if self.input_mgr.matches_action(BindAction::CycleCamera, code) {
+                            if rig_controls_locked {
+                                return false;
+                            }
                             if self.directors_cut.core.active {
                                 self.directors_cut.core.deactivate();
                                 self.camera.up = Vec3::Y;
@@ -19504,7 +19544,9 @@ impl ViewerApp {
                             return false;
                         }
                         if self.input_mgr.matches_action(BindAction::Headlights, code) {
-                            if let Some(rig) = self.rig.as_mut() {
+                            if !rig_controls_locked
+                                && let Some(rig) = self.rig.as_mut()
+                            {
                                 rig.sim.toggle_headlights();
                                 rig.headlights_auto_night = false;
                                 rig.headlights_auto_weather = false;
@@ -19512,13 +19554,16 @@ impl ViewerApp {
                             return false;
                         }
                         if self.input_mgr.matches_action(BindAction::Wipers, code) {
-                            if let Some(rig) = self.rig.as_mut() {
+                            if !rig_controls_locked
+                                && let Some(rig) = self.rig.as_mut()
+                            {
                                 rig.sim.toggle_wipers();
                             }
                             return false;
                         }
                         if self.input_mgr.matches_action(BindAction::SpareTyre, code) {
-                            if let Some(rig) = self.rig.as_mut()
+                            if !rig_controls_locked
+                                && let Some(rig) = self.rig.as_mut()
                                 && matches!(rig.session.phase, StagePhase::Running)
                             {
                                 match rig.sim.change_punctured_wheels() {
@@ -19539,10 +19584,6 @@ impl ViewerApp {
                             }
                             return false;
                         }
-                        let rig_controls_locked = self.rig.as_ref().is_some_and(|r| {
-                            r.session.control_lock_remaining_s > 0.0
-                                || matches!(r.session.phase, StagePhase::Finished(_))
-                        });
                         if self.input_mgr.matches_action(BindAction::ShiftUp, code)
                             && !rig_controls_locked
                             && let Some(rig) = self.rig.as_mut()
@@ -19563,7 +19604,9 @@ impl ViewerApp {
                         // Secondary fallback discrete aliases (skipped if explicitly bound elsewhere).
                         if !self.input_mgr.is_any_bound_action(code) {
                             if code == KeyCode::Backspace {
-                                self.trigger_call_for_help();
+                                if !rig_controls_locked {
+                                    self.trigger_call_for_help();
+                                }
                                 return false;
                             }
                             if code == KeyCode::PageUp
@@ -19607,7 +19650,9 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::KeyM => {
-                                if let Some(rig) = self.rig.as_mut() {
+                                if !rig_controls_locked
+                                    && let Some(rig) = self.rig.as_mut()
+                                {
                                     rig.auto_shift = !rig.auto_shift;
                                 }
                                 return false;
@@ -19677,7 +19722,9 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::KeyH => {
-                                if let Some(rig) = self.rig.as_mut() {
+                                if !rig_controls_locked
+                                    && let Some(rig) = self.rig.as_mut()
+                                {
                                     if !self.menu.hud_config.show_dash {
                                         self.menu.hud_config.show_dash = true;
                                         self.prev_applied_hud_config.show_dash = true;
@@ -19689,7 +19736,9 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::KeyT => {
-                                if let Some(rig) = self.rig.as_mut() {
+                                if !rig_controls_locked
+                                    && let Some(rig) = self.rig.as_mut()
+                                {
                                     let (next_night, mut next_lights, next_auto) =
                                         cycle_time_of_day(
                                             rig.night_dusk,
@@ -19712,7 +19761,9 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::KeyB => {
-                                if let Some(rig) = self.rig.as_mut() {
+                                if !rig_controls_locked
+                                    && let Some(rig) = self.rig.as_mut()
+                                {
                                     let prev_kind = rig.weather_preset.kind;
                                     let next_kind = next_weather_preset_kind(prev_kind);
                                     // Use the chosen weather preset's own natural surface wetness
@@ -19752,27 +19803,29 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::KeyK => {
-                                let clutch_key = short_key_label(
-                                    self.input_mgr.binding_name(BindAction::Clutch),
-                                );
-                                let ign_key = short_key_label(
-                                    self.input_mgr.binding_name(BindAction::IgnitionStarter),
-                                );
-                                if let Some(rig) = self.rig.as_mut() {
-                                    rig.manual_clutch = !rig.manual_clutch;
-                                    let title = if rig.manual_clutch {
-                                        "MANUAL CLUTCH ON"
-                                    } else {
-                                        "AUTO CLUTCH ON"
-                                    };
-                                    if matches!(rig.session.phase, StagePhase::Running) {
-                                        rig.session.show_notice(
-                                            title,
-                                            format!(
-                                                "[{clutch_key}] CLUTCH  [{ign_key}] IGNITION  [1-6/0/`] H-SHIFTER"
-                                            ),
-                                            BannerKind::Split,
-                                        );
+                                if !rig_controls_locked {
+                                    let clutch_key = short_key_label(
+                                        self.input_mgr.binding_name(BindAction::Clutch),
+                                    );
+                                    let ign_key = short_key_label(
+                                        self.input_mgr.binding_name(BindAction::IgnitionStarter),
+                                    );
+                                    if let Some(rig) = self.rig.as_mut() {
+                                        rig.manual_clutch = !rig.manual_clutch;
+                                        let title = if rig.manual_clutch {
+                                            "MANUAL CLUTCH ON"
+                                        } else {
+                                            "AUTO CLUTCH ON"
+                                        };
+                                        if matches!(rig.session.phase, StagePhase::Running) {
+                                            rig.session.show_notice(
+                                                title,
+                                                format!(
+                                                    "[{clutch_key}] CLUTCH  [{ign_key}] IGNITION  [1-6/0/`] H-SHIFTER"
+                                                ),
+                                                BannerKind::Split,
+                                            );
+                                        }
                                     }
                                 }
                                 return false;
@@ -25534,6 +25587,7 @@ mod tests {
                 prev_replay_time_s: 0.0,
                 prev_replay_pos_r: None,
                 prev_replay_wheel_spin: [0.0; 4],
+                prev_replay_wheel_jounce: [0.0; 4],
                 prev_replay_gear: 2,
                 gear_shift_timer_s: 0.0,
                 prev_world_vel_render: None,
@@ -31266,6 +31320,7 @@ mod tests {
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_wheel_jounce: [0.0; 4],
             prev_replay_gear: 4,
             gear_shift_timer_s: 0.0,
             prev_world_vel_render: None,
@@ -31552,6 +31607,7 @@ mod tests {
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_wheel_jounce: [0.0; 4],
             prev_replay_gear: 4,
             gear_shift_timer_s: 0.0,
             prev_world_vel_render: None,
@@ -35047,6 +35103,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_wheel_jounce: [0.0; 4],
             prev_replay_gear: 3,
             gear_shift_timer_s: 0.0,
             prev_world_vel_render: None,
@@ -36737,6 +36794,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_wheel_jounce: [0.0; 4],
             prev_replay_gear: 3,
             gear_shift_timer_s: 0.0,
             prev_world_vel_render: None,
@@ -37754,6 +37812,8 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
 
         // 5. `A6-O4-SIBLING-TESTS` (live drive hotkey `0.05` clamp + profile disk persistence):
         {
+            // Expire step 4's 4.0 s retail CFH lockout (`R1-A6-2`) so live driving hotkeys are active.
+            app.rig.as_mut().unwrap().session.control_lock_remaining_s = 0.0;
             let mut p_live = rbr_formats::profile::DriverProfile::new("HotkeyProf");
             p_live.pacenote_lead_s = 1.5;
             std::fs::create_dir_all(tmp_saves.join("profiles")).unwrap();
@@ -38511,6 +38571,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_wheel_jounce: [0.0; 4],
             prev_replay_gear: 2,
             gear_shift_timer_s: 0.0,
             prev_world_vel_render: None,
@@ -38823,6 +38884,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_wheel_jounce: [0.0; 4],
             prev_replay_gear: 2,
             gear_shift_timer_s: 0.0,
             prev_world_vel_render: None,
@@ -39188,26 +39250,48 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         let (_scene, rig_opt) =
             super::build_scene_and_rig(&launch_cli, None).expect("build test stage");
 
-        // A6-O4-1 (`RBRControls.dll!0x1001a539..0x1001a5cb`, `0x1001a048`):
-        // `sync_rig_sim_rig_and_telemetry` resolves `[Car<N>]` by `Cars.ini` `RSFCarID` / slot
-        // even when `car_name` is absent or differs from `config.name`!
-        {
-            let tmp_rsf_root = tmp_saves.join("fake_rsf_root");
-            std::fs::create_dir_all(tmp_rsf_root.join("Cars")).unwrap();
-            std::fs::write(
-                tmp_rsf_root.join("Cars/Cars.ini"),
+        // A6-O4-1 + R1-A6-1 (`RBRControls.dll!0x1001a4f0..0x1001a6e5`, `0x1001a000`):
+        // strictly requires `slot <= 7`, returns `RSFCarID` (`>= 0`) only when authored (never falling
+        // back to raw `Cars.ini` slot `0..=7`), maps `RSFCarID = -1` -> `None`, and resolves `[Car53]`
+        // end-to-end through `sync_rig_sim_rig_and_telemetry`!
+        let tmp_rsf_root = tmp_saves.join("fake_rsf_root");
+        std::fs::create_dir_all(tmp_rsf_root.join("Cars")).unwrap();
+        std::fs::write(
+            tmp_rsf_root.join("Cars/Cars.ini"),
+            concat!(
                 "[Car00]\nFileName = \"Cars\\xsara\\xsara.sgc\"\nRSFCarID = 53\n",
-            )
-            .unwrap();
-            assert_eq!(
-                super::resolve_rbrcontrols_car_id(&tmp_rsf_root, "Cars/XSARA/XSARA.sgc"),
-                Some(53),
-                "A6-O4-1: Cars.ini RSFCarID must take precedence over raw slot 0"
-            );
-        }
+                "[Car01]\nFileName = \"Cars\\impreza03\\impreza03.sgc\"\nRSFCarID = -1\n",
+                "[Car02]\nFileName = \"Cars\\evo7\\evo7.sgc\"\n",
+                "[Car08]\nFileName = \"Cars\\fabia\\fabia.sgc\"\nRSFCarID = 77\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolve_rbrcontrols_car_id(&tmp_rsf_root, "Cars/XSARA/XSARA.sgc"),
+            Some(53),
+            "A6-O4-1: Cars.ini RSFCarID must resolve Some(53)"
+        );
+        assert_eq!(
+            super::resolve_rbrcontrols_car_id(&tmp_rsf_root, "Cars/impreza03/impreza03.sgc"),
+            None,
+            "R1-A6-1: RSFCarID = -1 must resolve None (no slot fallback)"
+        );
+        assert_eq!(
+            super::resolve_rbrcontrols_car_id(&tmp_rsf_root, "Cars/evo7/evo7.sgc"),
+            None,
+            "R1-A6-1: missing RSFCarID must resolve None (never fallback to raw slot 2)"
+        );
+        assert_eq!(
+            super::resolve_rbrcontrols_car_id(&tmp_rsf_root, "Cars/fabia/fabia.sgc"),
+            None,
+            "R1-A6-1: Cars.ini slot > 7 ([Car08]) must be rejected -> None"
+        );
+        assert_eq!(
+            super::resolve_rbrcontrols_car_id(&root, "Cars/XSARA/XSARA.sgc"),
+            None,
+            "R1-A6-1: stock Cars.ini without RSFCarID must return None, allowing car_name fallback"
+        );
         if let Some(rig) = rig_opt {
-            let car_id = super::resolve_rbrcontrols_car_id(&root, &rig.car_sgc)
-                .expect("XSARA must resolve a Cars.ini slot/RSFCarID");
             let mut app = make_headless_viewer_app(
                 &root,
                 tmp_saves.clone(),
@@ -39216,9 +39300,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 None,
             );
             app.menu.enable_retail_frontend(false, None);
-            // Slot-only `[Car<id>]` entry with NO `car_name`, `h_pattern = 1`, `engagement = 0` (`Synchro`).
-            // Without slot lookup, `AutoDetect` defaults to `Dogbox`; with slot lookup it resolves `Synchro`!
-            let ini_txt = format!("[Car{car_id}]\nh_pattern = 1\nengagement = 0\ndogleg = 1\n");
+            // Point `cli.game_root` at `tmp_rsf_root` (`[Car00] RSFCarID = 53`) and provide a
+            // slot-only `[Car53]` `CarInfo.ini` entry (NO `car_name`, `engagement = 0` -> `Synchro`):
+            app.cli.game_root = tmp_rsf_root.clone();
+            let ini_txt = "[Car53]\nh_pattern = 1\nengagement = 0\ndogleg = 1\n";
             app.car_info_db = RbrControlsCarInfo::from_ini(&IniDoc::parse_bytes(ini_txt.as_bytes()));
             app.menu.sim_rig_config.hshifter.enabled = true;
             app.menu.sim_rig_config.hshifter.mode = HShifterMode::AutoDetect;
@@ -39230,27 +39315,69 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             assert_eq!(
                 bite_mode,
                 ClutchBiteMode::Synchro,
-                "A6-O4-1: slot-only [Car{car_id}] engagement=0 must resolve Synchro via lookup_slot_or_name"
+                "A6-O4-1 + R1-A6-1: RSFCarID=53 must resolve [Car53] engagement=0 -> Synchro"
             );
+            app.cli.game_root = root.clone();
 
-            // A6-O4-3 (`RBR!0x004e91f0..0x004e9248`): gear shifts blocked during `control_lock_remaining_s`
-            // AND during `StagePhase::Finished(_)` Results overlay!
+            // A6-O4-3 + R1-A6-2 (`RBR!0x004e91f0..0x004e926c`): gear shifts, driving hotkeys,
+            // `is_driving_controls_active()`, AND gamepad `pad_actions` blocked during
+            // `control_lock_remaining_s > 0.0` AND `StagePhase::Finished(_)`!
             app.menu.open = false;
             {
                 let rig_mut = app.rig.as_mut().unwrap();
                 rig_mut.auto_shift = false;
                 rig_mut.sim.select_gear(2); // 1st gear
+                rig_mut.sim.set_wipers(false);
+                rig_mut.sim.set_headlights(false);
                 rig_mut.session.control_lock_remaining_s = 4.0;
             }
+            assert!(
+                !app.is_driving_controls_active(),
+                "R1-A6-2: is_driving_controls_active() must be false while control_lock_remaining_s > 0"
+            );
             let gear_before = app.rig.as_ref().unwrap().sim.state.gear_idx;
+            let cam_before = app.rig.as_ref().unwrap().cam_mode;
+            let lead_before = app.menu.pacenote_lead_s;
             app.handle_key_input_headless(KeyCode::PageUp, ElementState::Pressed, false);
             app.handle_key_input_headless(KeyCode::Digit4, ElementState::Pressed, false);
-            assert_eq!(
-                app.rig.as_ref().unwrap().sim.state.gear_idx,
-                gear_before,
-                "A6-O4-3: PageUp/Digit4 shifts must be blocked while control_lock_remaining_s > 0"
+            app.handle_key_input_headless(KeyCode::KeyM, ElementState::Pressed, false);
+            app.handle_key_input_headless(KeyCode::KeyK, ElementState::Pressed, false);
+            app.handle_key_input_headless(KeyCode::KeyC, ElementState::Pressed, false);
+            // Gamepad `pad_actions` must ALSO be blocked during `control_lock_remaining_s > 0.0`!
+            let locked_pad = crate::input::PadActions {
+                wipers: true,
+                headlights: true,
+                cycle_cam: true,
+                toggle_auto_shift: true,
+                pacenote_earlier: true,
+                shift_up: true,
+                ..Default::default()
+            };
+            app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), locked_pad, true);
+            {
+                let rig_ref = app.rig.as_ref().unwrap();
+                assert_eq!(
+                    rig_ref.sim.state.gear_idx, gear_before,
+                    "A6-O4-3: shifts must be blocked while control_lock_remaining_s > 0"
+                );
+                assert!(
+                    !rig_ref.auto_shift && !rig_ref.manual_clutch,
+                    "R1-A6-2: KeyM/KeyK/gamepad toggle_auto_shift must be blocked during control lockout"
+                );
+                assert!(
+                    !rig_ref.sim.state.wiper_active && !rig_ref.sim.state.headlights_on,
+                    "R1-A6-2: gamepad wipers/headlights must be blocked during control lockout"
+                );
+                assert_eq!(
+                    rig_ref.cam_mode, cam_before,
+                    "R1-A6-2: camera cycle (keyboard & gamepad) must be blocked during control lockout"
+                );
+            }
+            assert!(
+                (app.menu.pacenote_lead_s - lead_before).abs() < 1e-6,
+                "R1-A6-2: gamepad pacenote_earlier must be blocked during control lockout"
             );
-            // Also verify Finished overlay blocks shifts & driving toggles (`KeyM`/`PageUp`/`Digit4`):
+            // Also verify Finished overlay blocks shifts, driving toggles, AND gamepad `pad_actions`:
             {
                 let rig_mut = app.rig.as_mut().unwrap();
                 rig_mut.session.control_lock_remaining_s = 0.0;
@@ -39269,17 +39396,24 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 });
             }
             app.stage_results_dismissed = false;
+            assert!(
+                !app.is_driving_controls_active(),
+                "R1-A6-2: is_driving_controls_active() must be false on StagePhase::Finished"
+            );
             app.handle_key_input_headless(KeyCode::PageUp, ElementState::Pressed, false);
             app.handle_key_input_headless(KeyCode::Digit4, ElementState::Pressed, false);
             app.handle_key_input_headless(KeyCode::KeyM, ElementState::Pressed, false);
+            app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), locked_pad, true);
             assert_eq!(
                 app.rig.as_ref().unwrap().sim.state.gear_idx,
                 gear_before,
                 "A6-O4-3: shifts must be blocked while StagePhase::Finished Results modal is shown"
             );
             assert!(
-                !app.rig.as_ref().unwrap().auto_shift,
-                "A6-O4-3: KeyM toggle must be blocked while StagePhase::Finished Results modal is shown"
+                !app.rig.as_ref().unwrap().auto_shift
+                    && !app.rig.as_ref().unwrap().sim.state.wiper_active
+                    && !app.rig.as_ref().unwrap().sim.state.headlights_on,
+                "R1-A6-2: KeyM and gamepad toggles must be blocked while StagePhase::Finished Results modal is shown"
             );
         }
 
@@ -39326,8 +39460,18 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             strength_row.bar_01
         );
 
-        // A6-O4-5: `ConfirmResetDefaults` resets `input_filter`, `hud_config`, `pacenote_lead_s`,
-        // `camera_settings`, and seeds `ffb_settings` from `[NGP]`!
+        // A6-O4-5 + R1-A6-3: `ConfirmResetDefaults` resets `rbr_ini_settings` (syncing `hud_config.show_fps`),
+        // `input_filter`, `hud_config`, `pacenote_lead_s`, `camera_settings`, and seeds `ffb_settings` from `[NGP]`!
+        let baseline_rbr_ini = rbr_formats::ini::load_rbr_ini_settings(&root);
+        app.menu.rbr_ini_settings.render_quality = if baseline_rbr_ini.render_quality
+            == rbr_formats::ini::RenderQualityPreset::Low
+        {
+            rbr_formats::ini::RenderQualityPreset::High
+        } else {
+            rbr_formats::ini::RenderQualityPreset::Low
+        };
+        app.menu.rbr_ini_settings.use_cubic_env_maps = !baseline_rbr_ini.use_cubic_env_maps;
+        app.menu.rbr_ini_settings.show_fps = !baseline_rbr_ini.show_fps;
         app.menu.pacenote_lead_s = 6.5;
         app.menu.hud_config.metric_units = false;
         app.menu.camera_settings.fov_deg = 99.0;
@@ -39343,6 +39487,18 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         });
         let _ =
             crate::retail_frontend::handle_retail_key(&mut app.menu, KeyCode::Enter, false, false);
+        assert_eq!(
+            app.menu.rbr_ini_settings.render_quality, baseline_rbr_ini.render_quality,
+            "R1-A6-3: ConfirmResetDefaults must reset rbr_ini_settings.render_quality"
+        );
+        assert_eq!(
+            app.menu.rbr_ini_settings.use_cubic_env_maps, baseline_rbr_ini.use_cubic_env_maps,
+            "R1-A6-3: ConfirmResetDefaults must reset rbr_ini_settings.use_cubic_env_maps"
+        );
+        assert_eq!(
+            app.menu.hud_config.show_fps, baseline_rbr_ini.show_fps,
+            "R1-A6-3: ConfirmResetDefaults must sync hud_config.show_fps to baseline rbr_ini_settings"
+        );
         assert!(
             (app.menu.pacenote_lead_s - rbr_gameplay::DEFAULT_CALLOUT_LEAD_S).abs() < 1e-4,
             "A6-O4-5: ConfirmResetDefaults must reset pacenote_lead_s"

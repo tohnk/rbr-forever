@@ -72,13 +72,14 @@ pub const fn retail_surface_gravel_base_pitch(surface_id: u8) -> f32 {
 }
 
 /// Returns retail `RBR!0x00735c80[surface_id].d3 / 65536.0` tyre rolling/skid base pitch factor
-/// (`RBR!0x004d6453..0x004d6486`). ID `116` (`d3 == 0`) maps to `1.0` (`DSBFREQUENCY_ORIGINAL`).
+/// (`RBR!0x004d6453..0x004d6486`, `R1-A3a-6`). ID `116` (`d3 == 0`) yields `0.0` (freezing the
+/// retail resampler step at `0.0` via `RBR!0x004db040..0x004db053` / `0x004da4ea`).
 #[inline]
 #[must_use]
 pub fn retail_surface_tyre_pitch_factor(surface_id: u8) -> f32 {
     let sixteenths = RETAIL_SURFACE_AUDIO_D3_SIXTEENTHS[surface_id as usize];
     if sixteenths == 0 {
-        1.0
+        0.0
     } else {
         f32::from(sixteenths) * 0.0625
     }
@@ -818,7 +819,11 @@ impl LoopingVoice {
             return 0.0;
         }
         let sr = normalize_sample_rate(out_rate);
-        let p = sanitize_f32(pitch, 1.0).clamp(0.01, 4.0);
+        let raw_p = sanitize_f32(pitch, 1.0);
+        if raw_p <= 0.0 {
+            return 0.0;
+        }
+        let p = raw_p.clamp(0.01, 4.0);
         let inc = f64::from(p * (self.clip.sample_rate as f32 / sr));
         if !inc.is_finite() || inc <= 0.0 {
             return 0.0;
@@ -2420,21 +2425,14 @@ impl MixerState {
         // Exact `RBRControls.dll!0x1000f65f`: fast ~10 ms attack, 150 ms release decay.
         let alpha_grind_att = (1.0 - (-1.0 / (0.010 * f64::from(sr))).exp()) as f32;
         let alpha_grind_rel = (1.0 - (-1.0 / (0.150 * f64::from(sr))).exp()) as f32;
-        // Exact `RBR!0x004ab070..0x004ab13a` + `0x004ab371..0x004ab445` (`A3a-O3-7`, `R1-A3a-1`):
-        // - Live driving + interior (`bInsideCar != 0`): speed-only `clamp(speed * 0.1, 0.1, 1.0)`
-        //   when moving (`speed > 0.0`), stopped (`0.0`) when stationary (`0x4ab37f` `ucomiss` arg1 == 0).
-        // - Live driving + exterior (`bInsideCar == 0`): `wind_loop(0.0, 0.0)` -> stopped (`0.0`).
-        // - Replay + exterior (`0x00499900 != 0 && bInsideCar == 0`): weather `wind_ambient`
+        // Exact `RBR!0x004aaf50..0x004ab1a0` (`cmpl $0x8, 0x728(%eax); jne 0x4ab19d`, `R1-A3a-4`):
+        // `CAmbientSounds::Update` (sole `wind.wav` driver) runs ONLY in Replay (`game_mode == 8`).
+        // - Live driving (`!in_replay`): ALWAYS silent (`0.0`, both interior and exterior).
+        // - Replay + exterior (`in_replay && !interior_view`): weather `wind_ambient`
         //   (ducked by `smooth_replay_amb_duck`).
-        // - Replay + interior: silenced (`0.0`).
-        let target_wind = if in_replay {
-            if !p.interior_view {
-                p.wind_ambient * 0.22 * amp.wind * wind_fmod_mute
-            } else {
-                0.0
-            }
-        } else if p.interior_view && p.speed_mps.abs() > 0.0 {
-            (p.speed_mps.abs() * 0.1).clamp(0.1, 1.0) * 0.22 * amp.wind * wind_fmod_mute
+        // - Replay + interior (`in_replay && interior_view`): silent during active playback (`0x00499900 != 0`).
+        let target_wind = if in_replay && !p.interior_view {
+            p.wind_ambient * 0.22 * amp.wind * wind_fmod_mute
         } else {
             0.0
         };
@@ -2803,10 +2801,11 @@ impl MixerState {
                 (0.0, 0.0, 0.0, 0.0)
             };
 
-            // Retail `0x01660e08` (`ENG_VOL`) drives engine + `trans.wav` whine;
-            // `0x01660e10` (`SFX_VOL`, `RBR!0x004d394d`) drives legacy `turbo.wav`.
-            let mut stage_l = eng_l * g_engine + turbo_l * g_effects;
-            let mut stage_r = eng_r * g_engine + turbo_r * g_effects;
+            // Retail `0x01660e08` (`ENG_VOL`) drives engine + `trans.wav` whine AND folds into
+            // `[esi+0x1d8]` (`RBR!0x004ac912..0x004ac922`), which `CDXTurbo` (`0x004b0f65`) then
+            // multiplies by `SFX_VOL` (`0x01660e10`, `0x004d394d`, `R1-A3a-3`).
+            let mut stage_l = eng_l * g_engine + turbo_l * g_engine * g_effects;
+            let mut stage_r = eng_r * g_engine + turbo_r * g_engine * g_effects;
 
             // 2. Per-wheel road rolling (`RBR!0x004d4870` -> `1000 Hz` cabin LP inside),
             //    unfiltered tyre skid (`RBR!0x004d4870` arg2 == 1 bypasses cabin LP, `A3a-O4-2`),
@@ -2906,15 +2905,9 @@ impl MixerState {
                 if self.smooth_wind_gain > 1e-4
                     && let Some(v) = &mut self.ambient_wind
                 {
-                    // Exact `RBR!0x004ab0a8..0x004ab13a` -> `0x004ab419..0x004ab42e` (`A3a-O4-4`):
-                    // `SetFreqFactor = arg0 * 0.25`: live interior uses `speed_mps * 0.1 * 0.25`
-                    // (`speed_mps * 0.025`), while Replay exterior uses weather wind enum `* 0.25`
-                    // (strictly independent of car speed).
-                    let wp = if in_replay {
-                        (p.wind_ambient * 4.0).round().clamp(1.0, 4.0) * 0.25
-                    } else {
-                        (p.speed_mps.abs() * 0.025).max(0.01)
-                    };
+                    // Exact `RBR!0x004ab122..0x004ab42e` (`A3a-O4-4`, `R1-A3a-4`): Replay exterior
+                    // `wind.wav` uses weather wind enum `* 0.25` (strictly independent of car speed).
+                    let wp = (p.wind_ambient * 4.0).round().clamp(1.0, 4.0) * 0.25;
                     env_mono += v.next_sample(sr, wp)
                         * self.smooth_wind_gain
                         * self.smooth_replay_amb_duck
@@ -4385,9 +4378,10 @@ mod tests {
             0.0,
             "R1-A3a-1: stationary live interior wind (speed == 0.0) must stop (0.0)"
         );
-        assert!(
-            measure_wind(true, false, 20.0, 0.0) > 0.05,
-            "A3a-O3-7: live interior wind must follow speed even when wind_ambient == 0"
+        assert_eq!(
+            measure_wind(true, false, 20.0, 1.0),
+            0.0,
+            "R1-A3a-4: live interior wind must be silent (CAmbientSounds::Update gated on game_mode == 8 Replay)"
         );
         assert!(
             measure_wind(false, true, 0.0, 1.0) > 0.05,
@@ -4504,10 +4498,25 @@ mod tests {
             skid_int > skid_ext * 0.90,
             "A3a-O4-2: skidding 6 kHz tyre must BYPASS 1 kHz cabin LP (ext={skid_ext:.4}, int={skid_int:.4})"
         );
-        // (b) Retail `0x735c80[sid].d3 / 65536.0` tyre pitch lookup:
+        // (b) Retail `0x735c80[sid].d3 / 65536.0` tyre pitch lookup (`R1-A3a-6`: ID 116 freezes at 0.0):
         assert!((retail_surface_tyre_pitch_factor(17) - 1.25).abs() < 1e-6);
         assert!((retail_surface_tyre_pitch_factor(97) - 0.50).abs() < 1e-6);
         assert!((retail_surface_tyre_pitch_factor(113) - 0.125).abs() < 1e-6);
+        assert_eq!(
+            retail_surface_tyre_pitch_factor(116),
+            0.0,
+            "R1-A3a-6: surface_id 116 (d3 == 0) must return 0.0, not 1.0"
+        );
+        {
+            let mut v116 = LoopingVoice::new(Arc::clone(&ramp_clip)).expect("ramp_clip voice");
+            let ph0 = v116.phase;
+            let s0 = v116.next_sample(sr, retail_surface_tyre_pitch_factor(116));
+            assert_eq!(s0, 0.0, "R1-A3a-6: pitch == 0.0 must output 0.0");
+            assert_eq!(
+                v116.phase, ph0,
+                "R1-A3a-6: pitch == 0.0 must freeze resampler phase instead of clamping to 0.01"
+            );
+        }
 
         // A3a-O4-3 (`RBR!0x004d6750..0x004d685f`): CAR::RUMBLE treats Snow == Gravel identically,
         // saturates speed_term at 10 m/s, scales with bump_vel & Fz, and ignores Doppler on pitch!
@@ -4590,7 +4599,8 @@ mod tests {
             w_tv_ducked < w_school_full * 0.25,
             "A3a-O4-4: Replay TV cam at 10 m must duck ambient wind ({w_tv_ducked:.4}), skipped only in Rally School ({w_school_full:.4})"
         );
-        // (b) Live interior `wind.wav` pitch scales as `speed_mps * 0.025`; Replay exterior uses `wind_ambient` enum (speed-independent).
+        // (b) `R1-A3a-4`: `wind.wav` is strictly silent during Live Driving (`!in_replay`);
+        //     Replay exterior uses `wind_ambient` enum `* 0.25` (speed-independent).
         let measure_wind_phase_advance = |in_replay: bool, interior: bool, spd: f32, wind_amb: f32| -> f64 {
             let mut mx = MixerState::new(
                 sr,
@@ -4619,11 +4629,10 @@ mod tests {
             mx.mix_interleaved(&mut step, 2);
             mx.ambient_wind.as_ref().unwrap().phase - ph0
         };
-        let adv_int_20 = measure_wind_phase_advance(false, true, 20.0, 0.0);
-        let adv_int_40 = measure_wind_phase_advance(false, true, 40.0, 0.0);
-        assert!(
-            (adv_int_20 - 100.0).abs() < 1e-3 && (adv_int_40 - 200.0).abs() < 1e-3,
-            "A3a-O4-4: live interior wind pitch must equal `speed * 0.025` (20 m/s->100, 40 m/s->200; got {adv_int_20:.3}, {adv_int_40:.3})"
+        let adv_live_int = measure_wind_phase_advance(false, true, 40.0, 1.0);
+        assert_eq!(
+            adv_live_int, 0.0,
+            "R1-A3a-4: live interior wind must NOT advance or play (game_mode != 8 Replay), got {adv_live_int:.3}"
         );
         let adv_rep_0 = measure_wind_phase_advance(true, false, 0.0, 1.0);
         let adv_rep_50 = measure_wind_phase_advance(true, false, 50.0, 1.0);
@@ -4674,17 +4683,18 @@ mod tests {
             );
         }
 
-        // A3a-O4-6 (`RBR!0x004ae58e`, `0x004b0f20..0x004b103d`):
-        // (a) CDXTransmission: 2 independent channels, NO Neutral/standstill mute, `< 0.001` mute.
+        // A3a-O4-6 + R1-A3a-2 + R1-A3a-3 (`RBR!0x004ae58e`, `0x004b0f20..0x004b103d`, `0x00517e51`):
+        // (a) CDXTransmission: 2 independent channels with `< 0.001` mute; live & replay producers
+        //     transmit `0.0` torque in Neutral (`gear_idx == 1`) / disengaged clutch!
         {
             let mut eng_ch1 = EngineSynth::from_dc_pcm_for_test(0.0);
             eng_ch1.attach_trans_loop_for_test((*dc_clip).clone());
             let mut eng_ch2 = eng_ch1.clone();
-            let p_neutral_idle = AudioVehicleParams {
+            let p_in_gear = AudioVehicleParams {
                 engine_running: true,
                 engine_rpm: 4000.0,
-                gear_idx: 1, // Neutral!
-                speed_mps: 0.0, // Standstill!
+                gear_idx: 2, // 1st gear
+                speed_mps: 0.0, // Standstill slipping clutch (transmitted torque > 0)
                 interior_view: true,
                 has_trans_telemetry: true,
                 trans_omega_in_rad_s: 400.0,
@@ -4695,23 +4705,80 @@ mod tests {
                 ..AudioVehicleParams::default()
             };
             let (l_only_ch1, _, _) = eng_ch1.next_stereo_sample_attenuated(
-                &p_neutral_idle, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.8, 0.0,
+                &p_in_gear, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.8, 0.0,
             );
             let (l_only_ch2, _, _) = eng_ch2.next_stereo_sample_attenuated(
-                &p_neutral_idle, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.4,
+                &p_in_gear, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.4,
             );
             assert!(
                 (l_only_ch1 - 0.4).abs() < 1e-4 && (l_only_ch2 - 0.2).abs() < 1e-4,
-                "A3a-O4-6: Neutral standstill trans must stay audible with independent Ch1/Ch2 amps (got ch1={l_only_ch1:.5}, ch2={l_only_ch2:.5})"
+                "A3a-O4-6: in-gear trans must stay audible with independent Ch1/Ch2 amps (got ch1={l_only_ch1:.5}, ch2={l_only_ch2:.5})"
             );
             // `< 0.001` gain threshold mutes to exact 0.0!
-            let p_tiny = AudioVehicleParams { trans_torque_nm: 0.5, ..p_neutral_idle };
+            let p_tiny = AudioVehicleParams { trans_torque_nm: 0.5, ..p_in_gear };
             let (l_muted, _, _) = eng_ch1.next_stereo_sample_attenuated(
                 &p_tiny, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
             );
             assert_eq!(l_muted, 0.0, "A3a-O4-6: norm_torque * amp < 0.001 must mute to 0.0");
+            // `R1-A3a-2`: Live & Replay producers emit `trans_torque_nm == 0.0` in Neutral / disengaged clutch!
+            let mut ae = crate::AudioEngine::new(std::path::Path::new("/nonexistent_rbr"), "synthetic", true);
+            let st_neutral = rbr_physics::vehicle::VehicleState {
+                engine_rpm: 5000.0,
+                gear_idx: 1,
+                engine_torque_nm: 380.0,
+                transmitted_clutch_torque_nm: 0.0,
+                has_turbo: true,
+                turbo_rpm: 62_070.0,
+                turbo_spool: 0.44,
+                intake_pressure_pa: 202_600.0,
+                ..Default::default()
+            };
+            ae.update_vehicle_spatial(
+                &st_neutral,
+                &rbr_physics::CarInputs::default(),
+                [SurfaceType::Tarmac; 4],
+                true,
+                0.0,
+                0.0,
+                0.0,
+                [0.0; 4],
+            );
+            let p_live = ae.shared_params.load_with_gen().0;
+            assert_eq!(
+                p_live.trans_torque_nm, 0.0,
+                "R1-A3a-2: live Neutral / disengaged clutch must publish trans_torque_nm == 0.0"
+            );
+            assert!(
+                (p_live.turbo_load - 2.0).abs() < 1e-4,
+                "R1-A3a-3: live turbo_load must equal intake_pressure_pa / 101300.0 (2.0), got {}",
+                p_live.turbo_load
+            );
+            ae.update_replay_frame(&crate::ReplayAudioFrame {
+                engine_rpm: 5000.0,
+                throttle: 1.0,
+                speed_mps: 20.0,
+                gear_idx: 1, // Neutral!
+                wheel_surface_ids: [17, 17, 97, 97],
+                wheel_bump_vel_mps: [0.15; 4],
+                ..Default::default()
+            });
+            let p_rep = ae.shared_params.load_with_gen().0;
+            assert_eq!(
+                p_rep.trans_torque_nm, 0.0,
+                "R1-A3a-2: replay Neutral (gear_idx == 1) must publish trans_torque_nm == 0.0"
+            );
+            assert_eq!(
+                p_rep.wheel_surface_ids,
+                [17, 17, 97, 97],
+                "R1-A3a-5: replay must forward wheel_surface_ids"
+            );
+            assert!(
+                (p_rep.wheel_bump_vel_mps[0] - 0.15).abs() < 1e-5,
+                "R1-A3a-5: replay must forward wheel_bump_vel_mps"
+            );
         }
-        // (b) CDXTurbo: exact `turbo_omega / 13000 * load` with `< 0.01 -> 0.0` floor!
+        // (b) CDXTurbo: exact `(turbo_omega / 13000) * (intake_pa / 101300)` (`> 1.0 -> 1.0`, `< 0.01 -> 0.0`)
+        //     AND mixer multiplies BOTH `ENG_VOL` (`g_engine`) and `SFX_VOL` (`g_effects`) (`R1-A3a-3`)!
         {
             let mut eng_tb = EngineSynth::from_dc_pcm_for_test(0.0);
             eng_tb.attach_turbo_loop_for_test((*dc_clip).clone());
@@ -4726,17 +4793,37 @@ mod tests {
                 &p_below, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
             );
             assert_eq!(t_lo, 0.0, "A3a-O4-6: turbo raw gain < 0.01 must mute to 0.0");
-            let p_hi = AudioVehicleParams {
-                turbo_omega_rad_s: 6500.0, // 6500/13000 * 0.8 = 0.40 * 0.65 (cam_scale) = 0.26
-                turbo_load: 0.8,
+            // `R1-A3a-3`: Under 1 bar boost (`turbo_load = 2.0`), `6500/13000 * 2.0 = 1.0`,
+            // yielding full `1.0 * cam_scale (0.65) = 0.65` (NOT clamped `turbo_load = 1.0 -> 0.325`)!
+            let p_boost = AudioVehicleParams {
+                turbo_omega_rad_s: 6500.0,
+                turbo_load: 2.0,
                 ..p_below
             };
-            let (_, _, t_hi) = eng_tb.next_stereo_sample_attenuated(
-                &p_hi, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
+            let (_, _, t_boost) = eng_tb.next_stereo_sample_attenuated(
+                &p_boost, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
             );
             assert!(
-                (t_hi - 0.26).abs() < 1e-4,
-                "A3a-O4-6: interior turbo gain must equal (omega/13000*load)*cam_scale = 0.26, got {t_hi:.5}"
+                (t_boost - 0.65).abs() < 1e-4,
+                "R1-A3a-3: turbo_load=2.0 must multiply before [0,1] clamp -> 0.65, got {t_boost:.5}"
+            );
+            // `R1-A3a-3`: Setting `ENG_VOL == 0.0` must mute `turbo.wav` in `MixerState` (`g_engine * g_effects`)!
+            let mut mx_tb = MixerState::new(
+                sr,
+                eng_tb,
+                [None, None, None],
+                [None, None, None],
+            );
+            mx_tb.prepare(sr);
+            mx_tb.params = p_boost;
+            mx_tb.mixer_gains.engine = 0.0;
+            mx_tb.mixer_gains.effects = 1.0;
+            let mut buf_mute = vec![0.0f32; 1024 * 2];
+            mx_tb.mix_interleaved(&mut buf_mute, 2);
+            assert_eq!(
+                measure_rms(&buf_mute),
+                0.0,
+                "R1-A3a-3: ENG_VOL == 0.0 must mute legacy turbo.wav"
             );
         }
 
@@ -4755,6 +4842,7 @@ mod tests {
             )
             .with_ambient_clips(AmbientAudioClips {
                 music_frontend_stereo: Some(Arc::clone(&fe_clip)),
+                music_service_park: Some(Arc::clone(&ramp_clip)),
                 music_replay_tracks: vec![Arc::clone(&fe_clip)],
                 ..AmbientAudioClips::default()
             });
@@ -4775,6 +4863,19 @@ mod tests {
                 "A3a-O4-7: re-entering Frontend must restart music from sample 0 (phase={})",
                 mx.music_frontend.as_ref().unwrap().phase
             );
+            // ServicePark re-entry:
+            mx.params.music_mode = MusicMode::ServicePark;
+            mx.mix_interleaved(&mut buf, 2);
+            assert!(mx.music_service_park.as_ref().unwrap().phase > 1000.0);
+            mx.params.music_mode = MusicMode::Off;
+            mx.mix_interleaved(&mut buf[..64], 2);
+            mx.params.music_mode = MusicMode::ServicePark;
+            mx.mix_interleaved(&mut buf[..16], 2);
+            assert!(
+                mx.music_service_park.as_ref().unwrap().phase < 64.0,
+                "A3a-O4-7: re-entering ServicePark must restart music from sample 0 (phase={})",
+                mx.music_service_park.as_ref().unwrap().phase
+            );
             // Same-index Replay re-entry (single track index 0):
             mx.params.music_mode = MusicMode::Replay;
             mx.params.replay_track_idx = 0;
@@ -4792,15 +4893,45 @@ mod tests {
             );
         }
 
-        // A3a-O4-8 (`RBR!0x004d69a0`): only `SkidWater` exists (no `water_normal` / `normwater.wav`);
-        // when `water_skid` is None, water immersion emits strictly 0.0!
+        // A3a-O4-8 + R1-A3a-7 (`RBR!0x004d69a0`): only `SkidWater` exists (no `normwater.wav`);
+        // even when `Audio/Surfaces/Normal/normwater.wav` is present on disk, `load_ambient_clips`
+        // MUST ignore it and `MixerState` water immersion emits strictly 0.0!
         {
+            let tmp_root = std::env::temp_dir()
+                .join(format!("rbr_a3a_o4_8_normwater_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            let norm_dir = tmp_root.join("Audio/Surfaces/Normal");
+            std::fs::create_dir_all(&norm_dir).unwrap();
+            // Write a valid 16-bit mono 44.1 kHz PCM WAV filled with non-zero DC samples.
+            let num_samples: u32 = 256;
+            let data_bytes: u32 = num_samples * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+            wav.extend_from_slice(&44_100u32.to_le_bytes());
+            wav.extend_from_slice(&88_200u32.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for _ in 0..num_samples {
+                wav.extend_from_slice(&16_000i16.to_le_bytes());
+            }
+            std::fs::write(norm_dir.join("normwater.wav"), &wav).unwrap();
+            let (amb, _, _, _) = crate::load_ambient_clips(&tmp_root, None, None);
+            let _ = std::fs::remove_dir_all(&tmp_root);
+
             let mut mx = MixerState::new(
                 sr,
                 EngineSynth::from_dc_pcm_for_test(0.0),
                 [None, None, None],
                 [None, None, None],
-            );
+            )
+            .with_ambient_clips(amb);
             mx.prepare(sr);
             mx.params = AudioVehicleParams {
                 engine_running: false,
@@ -4812,7 +4943,11 @@ mod tests {
             };
             let mut buf = vec![0.0f32; 1024 * 2];
             mx.mix_interleaved(&mut buf, 2);
-            assert_eq!(measure_rms(&buf), 0.0);
+            assert_eq!(
+                measure_rms(&buf),
+                0.0,
+                "R1-A3a-7: normwater.wav on disk must NOT be loaded or played"
+            );
         }
     }
 }

@@ -991,6 +991,9 @@ pub enum FmodDspEffectKind {
         sound_size: f32,
         min_extent: f32,
         pan_blend: f32,
+        /// `pid 20` (`FMOD_DSP_PAN_SURROUND_SPEAKER_MODE`, `fmod.dll!0x1800eadcd`: `0=Default`,
+        /// `2=Mono`, `3=Stereo`, `4=Quad`, `5=5.0`, `6=5.1`, `7=7.1`, `8=7.1.4`).
+        surround_speaker_mode: i32,
     },
     /// Send (`30`) or other unhandled routing DSP type.
     Other { dsp_type: u32 },
@@ -3543,10 +3546,11 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             surround_extent: f(3, 360.0).clamp(0.0, 360.0),
             surround_rotation: f(4, 0.0).clamp(-180.0, 180.0),
             surround_lfe_level: f(5, 0.0).clamp(-80.0, 20.0),
-            stereo_surround_mode: i(6, 0).clamp(0, 1),
+            // Exact `fmod.dll!0x1800e976c` / `.rdata!0x180171c90` (`R1-A1-2`): default `1` (`Discrete`).
+            stereo_surround_mode: i(6, 1).clamp(0, 1),
             stereo_separation: f(7, 60.0).clamp(-180.0, 180.0),
             stereo_axis: f(8, 0.0).clamp(-180.0, 180.0),
-            enabled_speakers: i(9, 0xFFF),
+            enabled_speakers: i(9, 0xFFF).clamp(0, 0xFFF),
             rolloff: i(11, 0).clamp(0, 4),
             min_distance: f(12, 1.0).max(0.0),
             max_distance: f(13, 20.0).max(0.0),
@@ -3554,6 +3558,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             sound_size: f(15, 0.0).max(0.0),
             min_extent: f(16, 0.0).clamp(0.0, 360.0),
             pan_blend: f(17, 1.0).clamp(0.0, 1.0),
+            surround_speaker_mode: i(20, 0).clamp(0, 8),
         },
         33 => FmodDspEffectKind::ChannelMix {
             // Exact `fmod.dll!0x1801064a0..0x180107335` (`A3b-O1-7`): `0..=7` (`7 = ALL7POINT1POINT4` 12 ch).
@@ -4612,6 +4617,20 @@ mod tests {
                 proj.bus_effects.values().any(|eff| matches!(
                     eff.kind,
                     FmodDspEffectKind::Pan {
+                        mode: 2,
+                        surround_speaker_mode: 4,
+                        enabled_speakers: 0xfcb,
+                        stereo_surround_mode: 1,
+                        pan_blend,
+                        ..
+                    } if pan_blend == 0.0
+                )),
+                "R1-A3b-1: 306_maxi_B.bank must decode pid 20 surround_speaker_mode=4 (Quad) & enabled_speakers=0xfcb"
+            );
+            assert!(
+                proj.bus_effects.values().any(|eff| matches!(
+                    eff.kind,
+                    FmodDspEffectKind::Pan {
                         mode: 0,
                         pan_blend,
                         ..
@@ -4619,6 +4638,82 @@ mod tests {
                 )),
                 "A3b-O4-4: 306_maxi_B.bank must decode 2D Mono Pan (mode=0) with pan_blend=0"
             );
+        }
+
+        // R1-A1-2: short Pan BEFF payload (< 7 params) defaults `stereo_surround_mode = 1` (Discrete),
+        // and out-of-range `enabled_speakers` is clamped to `0..=0xFFF`.
+        let mut befb = Vec::with_capacity(21);
+        befb.extend_from_slice(&[0x55u8; 16]); // guid
+        befb.extend_from_slice(&27u32.to_le_bytes()); // dsp_type = Pan
+        befb.push(0u8); // bypassed = false
+        let empty_props = ParsedProps::default();
+
+        // 6-param PMEF (`pid 6` and `pid 9` omitted -> defaults `1` and `0xFFF`).
+        let mut pmef_short = Vec::new();
+        pmef_short.extend_from_slice(&6u32.to_le_bytes());
+        for idx in 0..6u32 {
+            if idx == 0 {
+                pmef_short.extend_from_slice(&1u32.to_le_bytes()); // Int
+                pmef_short.extend_from_slice(&2i32.to_le_bytes());
+            } else {
+                pmef_short.extend_from_slice(&0u32.to_le_bytes()); // Float
+                pmef_short.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+        }
+        let eff_short =
+            parse_beff_effect(&befb, &pmef_short, &empty_props).expect("short Pan BEFF parses");
+        match eff_short.kind {
+            FmodDspEffectKind::Pan {
+                stereo_surround_mode,
+                enabled_speakers,
+                surround_speaker_mode,
+                ..
+            } => {
+                assert_eq!(
+                    stereo_surround_mode, 1,
+                    "R1-A1-2: missing pid 6 must default to 1 (Discrete)"
+                );
+                assert_eq!(
+                    enabled_speakers, 0xFFF,
+                    "R1-A1-2: missing pid 9 must default to 0xFFF"
+                );
+                assert_eq!(surround_speaker_mode, 0);
+            }
+            other => panic!("expected Pan, got {other:?}"),
+        }
+
+        // 10-param PMEF with out-of-range `pid 9` (`0x1_FFFF` -> clamped `0xFFF`).
+        let mut pmef_clamp = Vec::new();
+        pmef_clamp.extend_from_slice(&10u32.to_le_bytes());
+        for idx in 0..10u32 {
+            match idx {
+                0 | 6 | 9 => {
+                    let val: i32 = match idx {
+                        0 => 2,
+                        6 => 1,
+                        _ => 0x1_FFFF,
+                    };
+                    pmef_clamp.extend_from_slice(&1u32.to_le_bytes()); // Int
+                    pmef_clamp.extend_from_slice(&val.to_le_bytes());
+                }
+                _ => {
+                    pmef_clamp.extend_from_slice(&0u32.to_le_bytes()); // Float
+                    pmef_clamp.extend_from_slice(&0.0f32.to_le_bytes());
+                }
+            }
+        }
+        let eff_clamp =
+            parse_beff_effect(&befb, &pmef_clamp, &empty_props).expect("clamped Pan BEFF parses");
+        match eff_clamp.kind {
+            FmodDspEffectKind::Pan {
+                enabled_speakers, ..
+            } => {
+                assert_eq!(
+                    enabled_speakers, 0xFFF,
+                    "R1-A1-2: enabled_speakers > 0xFFF must clamp to 0xFFF"
+                );
+            }
+            other => panic!("expected Pan, got {other:?}"),
         }
     }
 }

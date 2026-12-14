@@ -892,14 +892,16 @@ impl EngineSynth {
             0.0
         };
 
-        // 3. Authentic `Audio/Cars/Effects/turbo.wav` loop (`RBR!0x004b0f20..0x004b0faa`, `A3a-O4-6`):
-        //    `raw = turbo_omega * (1 / 13000.0) * turbo_load` (`> 1.0 -> 1.0`, `< 0.01 -> 0.0`),
-        //    `gain = raw * cam_scale * (interior ? 1.0 : 1/3) * amp.turbo * SFX_VOL`,
+        // 3. Authentic `Audio/Cars/Effects/turbo.wav` loop (`RBR!0x004b0f20..0x004b0faa`, `A3a-O4-6`,
+        //    `R1-A3a-3`): `raw = turbo_omega * (1 / 13000.0) * turbo_load` where `turbo_load` is
+        //    absolute intake pressure in atm (`intake_pressure_pa / 101300.0`, unclamped > 1.0 under
+        //    boost; only the product is clamped `> 1.0 -> 1.0`, `< 0.01 -> 0.0`),
+        //    `gain = raw * cam_scale * (interior ? 1.0 : 1/3) * amp.turbo * ENG_VOL * SFX_VOL`,
         //    `pitch = turbo_omega * 0.0004` (DS3D applies Doppler externally in exterior views).
         let (turbo_omega, turbo_load) = if params.has_turbo_telemetry {
             (
                 sanitize_f32(params.turbo_omega_rad_s, 0.0).clamp(0.0, 25_000.0),
-                sanitize_f32(params.turbo_load, 0.0).clamp(0.0, 1.0),
+                sanitize_f32(params.turbo_load, 0.0).max(0.0),
             )
         } else if eng_active {
             let b = sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0);

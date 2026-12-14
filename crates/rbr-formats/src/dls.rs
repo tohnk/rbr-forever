@@ -3842,17 +3842,17 @@ mod tests {
 
     #[test]
     fn a1_o4_3_rejects_truncated_and_oversized_dls_sections() {
-        // Build a minimal valid DLS file, then test each of the 7 formerly-silently-skipped
-        // section/table truncation & cap failure paths (`A1-O4-3`).
+        // Build a valid minimal DLS v18 file (`DLS_MAGIC = b"MINAATAD"`, major=18, minor=0,
+        // 10 section offsets = 56-byte header, empty string pool at offset 56, section at offset 60),
+        // then test every formerly-silently-skipped truncation and oversized-count path (`A1-O4-3` / `R1-A1-1`).
         let base_dls = |section_idx: usize, payload: &[u8]| -> Vec<u8> {
-            // Header: major(4), minor(4), section_offsets[10](40) = 48 bytes.
             let mut buf = Vec::new();
-            buf.extend_from_slice(&1u32.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(DLS_MAGIC);
+            buf.extend_from_slice(&18u32.to_le_bytes()); // major_version == 18
+            buf.extend_from_slice(&0u32.to_le_bytes()); // minor_version == 0
             let mut offs = [-1i32; 10];
-            // Put empty string pool at offset 48 (4-byte length = 0).
-            offs[7] = 48;
-            offs[section_idx] = 52;
+            offs[7] = 56; // empty string pool (4-byte length = 0)
+            offs[section_idx] = 60;
             for o in offs {
                 buf.extend_from_slice(&o.to_le_bytes());
             }
@@ -3861,48 +3861,103 @@ mod tests {
             buf
         };
 
-        // 1. Section 1 (camera_splines): count=5 with only 4 bytes left -> Err.
-        assert!(DlsFile::parse(&base_dls(1, &5u32.to_le_bytes())).is_err());
-        // 2. Section 2 (camera_nodes): count=2 with 0 bytes left -> Err.
-        assert!(DlsFile::parse(&base_dls(2, &2u32.to_le_bytes())).is_err());
-        // 3. Section 3 (camera_descriptors): count=2 with 0 bytes left -> Err.
-        assert!(DlsFile::parse(&base_dls(3, &2u32.to_le_bytes())).is_err());
-        // 4. Section 5 (sound_emitters): count=2 with 0 bytes left -> Err.
-        assert!(DlsFile::parse(&base_dls(5, &2u32.to_le_bytes())).is_err());
-        // 5. Section 9 (named_nodes): count=2 with 0 bytes left -> Err.
-        assert!(DlsFile::parse(&base_dls(9, &2u32.to_le_bytes())).is_err());
-
-        // 6. Section 0 (`anim_sets`) with `hdr[1] = 2` (`anim_ids`) pointing at EOF (`hdr[9] == data.len()`):
-        let mut s0_anim_oob = Vec::new();
-        s0_anim_oob.extend_from_slice(&1u32.to_le_bytes()); // 1 animation set
-        let mut hdr = [0u32; 15];
-        hdr[1] = 2;
-        hdr[9] = 52 + 4 + 60; // exact EOF
-        for h in hdr {
-            s0_anim_oob.extend_from_slice(&h.to_le_bytes());
-        }
+        // Sanity check: empty valid section MUST parse `Ok` (proves header/magic/version are valid!).
         assert!(
-            DlsFile::parse(&base_dls(0, &s0_anim_oob)).is_err(),
-            "A1-O4-3: hdr[1] > 0 with hdr[9] >= data.len() must return Err"
+            DlsFile::parse(&base_dls(1, &0u32.to_le_bytes())).is_ok(),
+            "R1-A1-1: valid minimal DLS v18 baseline must parse Ok"
         );
 
-        // 7. Section 0 (`anim_sets`) with `hdr[5] = 1` (`property_channels`) truncated mid-channel:
-        let mut s0_prop_trunc = Vec::new();
-        s0_prop_trunc.extend_from_slice(&1u32.to_le_bytes());
-        let mut hdr5 = [0u32; 15];
-        hdr5[5] = 1;
-        hdr5[13] = 52 + 4 + 60;
-        for h in hdr5 {
-            s0_prop_trunc.extend_from_slice(&h.to_le_bytes());
-        }
-        // Channel claims 4 keys (4 * 28 = 112 B) with 0 key bytes following:
-        s0_prop_trunc.extend_from_slice(&1u32.to_le_bytes()); // target_id
-        s0_prop_trunc.extend_from_slice(&21u32.to_le_bytes()); // prop_kind
-        s0_prop_trunc.extend_from_slice(&4u32.to_le_bytes()); // n_keys
-        s0_prop_trunc.extend_from_slice(&0u32.to_le_bytes()); // flags
+        let assert_eof_or_invalid = |label: &str, res: crate::Result<DlsFile>| {
+            let err = res.expect_err(label);
+            assert!(
+                matches!(
+                    err,
+                    FormatError::UnexpectedEof { .. } | FormatError::InvalidData { .. }
+                ),
+                "{label}: expected UnexpectedEof/InvalidData, got {err:?}"
+            );
+        };
+
+        // 1..5. Truncated counts in Sections 1, 2, 3, 5, 9:
+        assert_eof_or_invalid("sec1 trunc", DlsFile::parse(&base_dls(1, &5u32.to_le_bytes())));
+        assert_eof_or_invalid("sec2 trunc", DlsFile::parse(&base_dls(2, &2u32.to_le_bytes())));
+        assert_eof_or_invalid("sec3 trunc", DlsFile::parse(&base_dls(3, &2u32.to_le_bytes())));
+        assert_eof_or_invalid("sec5 trunc", DlsFile::parse(&base_dls(5, &2u32.to_le_bytes())));
+        assert_eof_or_invalid("sec9 trunc", DlsFile::parse(&base_dls(9, &2u32.to_le_bytes())));
+
+        // Oversized count caps in Sections 0 (> 4096), 1 (> 4096), 2/3 (> 16_384), 5/9 (> 4096):
+        assert!(matches!(
+            DlsFile::parse(&base_dls(0, &5000u32.to_le_bytes())),
+            Err(FormatError::InvalidData { context: "dls.sets", .. })
+        ));
+        assert!(matches!(
+            DlsFile::parse(&base_dls(1, &5000u32.to_le_bytes())),
+            Err(FormatError::InvalidData { context: "dls.splines", .. })
+        ));
+        assert!(matches!(
+            DlsFile::parse(&base_dls(2, &20_000u32.to_le_bytes())),
+            Err(FormatError::InvalidData { context: "dls.cam_nodes", .. })
+        ));
+        assert!(matches!(
+            DlsFile::parse(&base_dls(3, &20_000u32.to_le_bytes())),
+            Err(FormatError::InvalidData { context: "dls.cam_descs", .. })
+        ));
+        assert!(matches!(
+            DlsFile::parse(&base_dls(5, &5000u32.to_le_bytes())),
+            Err(FormatError::InvalidData { context: "dls.sound_emitters", .. })
+        ));
+        assert!(matches!(
+            DlsFile::parse(&base_dls(9, &5000u32.to_le_bytes())),
+            Err(FormatError::InvalidData { context: "dls.named_nodes", .. })
+        ));
+
+        // 6. Section 0 (`anim_sets`): valid dir entry `(set_off = 72, unk = 0)` + 17-u32 `hdr` (68 B -> ends at 140),
+        //    with `hdr[1] = 2` (`anim_ids`) pointing at EOF (`hdr[9] == 140`):
+        let build_sec0 = |hdr: [u32; 17], tail: &[u8]| -> Vec<u8> {
+            let mut s0 = Vec::new();
+            s0.extend_from_slice(&1u32.to_le_bytes()); // set_count = 1 (at offset 60..64)
+            s0.extend_from_slice(&72u32.to_le_bytes()); // set_off = 72 (at offset 64..68)
+            s0.extend_from_slice(&0u32.to_le_bytes()); // unk = 0 (at offset 68..72)
+            for h in hdr {
+                s0.extend_from_slice(&h.to_le_bytes()); // 17 * 4 = 68 B (offset 72..140)
+            }
+            s0.extend_from_slice(tail); // starts at offset 140
+            base_dls(0, &s0)
+        };
+        // Sanity check: empty valid animation set parses Ok!
         assert!(
-            DlsFile::parse(&base_dls(0, &s0_prop_trunc)).is_err(),
-            "A1-O4-3: truncated hdr[5] property channel must return Err"
+            DlsFile::parse(&build_sec0([0u32; 17], &[])).is_ok(),
+            "R1-A1-1: valid empty Section 0 animation set must parse Ok"
         );
+
+        let mut hdr_anim_eof = [0u32; 17];
+        hdr_anim_eof[1] = 2;
+        hdr_anim_eof[9] = 140; // exact EOF, 0 bytes for 2*8 = 16 B
+        assert!(matches!(
+            DlsFile::parse(&build_sec0(hdr_anim_eof, &[])),
+            Err(FormatError::UnexpectedEof { needed: 16, available: 0, .. })
+        ));
+
+        // 7. Section 0 (`anim_sets`) with `hdr[5]` (`property_channels`): cap (> 16_384) & mid-channel truncation:
+        let mut hdr_prop_cap = [0u32; 17];
+        hdr_prop_cap[5] = 20_000;
+        hdr_prop_cap[13] = 140;
+        assert!(matches!(
+            DlsFile::parse(&build_sec0(hdr_prop_cap, &[])),
+            Err(FormatError::InvalidData { context: "dls.prop_channels", .. })
+        ));
+
+        let mut hdr_prop_trunc = [0u32; 17];
+        hdr_prop_trunc[5] = 1;
+        hdr_prop_trunc[13] = 140;
+        let mut ch_tail = Vec::new();
+        ch_tail.extend_from_slice(&1u32.to_le_bytes()); // target_id
+        ch_tail.extend_from_slice(&21u32.to_le_bytes()); // prop_kind
+        ch_tail.extend_from_slice(&4u32.to_le_bytes()); // n_keys (4 * 28 = 112 B missing)
+        ch_tail.extend_from_slice(&0u32.to_le_bytes()); // flags
+        assert!(matches!(
+            DlsFile::parse(&build_sec0(hdr_prop_trunc, &ch_tail)),
+            Err(FormatError::UnexpectedEof { needed: 112, available: 0, .. })
+        ));
     }
 }

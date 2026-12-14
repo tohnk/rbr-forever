@@ -1682,14 +1682,14 @@ impl Default for AttractModeOverlay {
     }
 }
 
-/// Formats retail Digidash driven/remaining trip distances (`RBR!0x0055c0f4`, `0x0055c158`,
-/// `0x00576d4e`, `0x00576d9b`, `0x007456ac = 0x3a2380b6`):
+/// Formats Digidash stage trip distances (`dist1`, `dist2`) using retail `RBR!0x0055b750`
+/// floored mod-100.0 `XX.X` formatting (`"00.0"`..`"99.9"`, `A5-O4-2` / `R1-A5-2`):
 ///
-/// - Metric (`metric_units == true`): driven `* 0.001` (`"KM"`), remaining `* 0.001`.
-/// - Imperial (`STAGE-B-S4-7`): driven preserves retail `* 0.001` (`"MI"`), remaining uses retail
-///   `f32::from_bits(0x3a23_80b6)` (`0.000_623_713_6`).
+/// - Metric (`metric_units == true`): `driven * 0.001` (`"KM"`), `remaining * 0.001` (`"-XX.X"`).
+/// - Imperial (`STAGE-B-S4-7`, `0x0055c0f4` / `0x0055c158`): driven preserves retail `* 0.001`
+///   quirk (`"MI"`), remaining uses retail `f32::from_bits(0x3a23_80b6)` (`0.000_623_713_6`).
 ///
-/// Provenance: rbr_sse_non4gb:0x0055baf0, rbr_sse_non4gb:0x005768d0
+/// Provenance: rbr_sse_non4gb:0x0055b750, rbr_sse_non4gb:0x0055baf0, rbr_sse_non4gb:0x005768d0
 #[must_use]
 pub fn format_digidash_trip_distances(
     driven_m: f32,
@@ -1698,16 +1698,15 @@ pub fn format_digidash_trip_distances(
 ) -> (String, String) {
     let d_m = finite_clamp(driven_m, 0.0, 999_999.0, 0.0);
     let r_m = finite_clamp(remaining_m, 0.0, 999_999.0, 0.0);
+    let d_str = format_retail_xx_x_floor(d_m * 0.001);
     if metric_units {
-        let driven_km = (d_m * 0.001).clamp(0.0, 999.99);
-        let rem_km = (r_m * 0.001).clamp(0.0, 999.99);
-        (format!("{driven_km:4.2}KM"), format!("-{rem_km:4.2}"))
+        let r_str = format_retail_xx_x_floor(r_m * 0.001);
+        (format!("{d_str}KM"), format!("-{r_str}"))
     } else {
         // Retail parity (`0x0055c0f4` / `0x0055c158`, `0x007456ac = 0x3a2380b6`):
         // driven `* 0.001`, rem `* f32::from_bits(0x3a23_80b6)` (`0.000_623_713_6`).
-        let driven_retail = (d_m * 0.001).clamp(0.0, 999.99);
-        let rem_retail = (r_m * f32::from_bits(0x3a23_80b6)).clamp(0.0, 999.99);
-        (format!("{driven_retail:4.2}MI"), format!("-{rem_retail:4.2}"))
+        let r_str = format_retail_xx_x_floor(r_m * f32::from_bits(0x3a23_80b6));
+        (format!("{d_str}MI"), format!("-{r_str}"))
     }
 }
 
@@ -13654,17 +13653,17 @@ mod tests {
     #[test]
     fn stage1d_b4_imperial_trip_distances_retail_parity() {
         use super::{format_digidash_trip_distances, format_stage_remaining_label};
-        // Metric: 1609.344 m -> 1.61 KM
+        // Metric: 1609.344 m -> retail floored XX.X `01.6KM` / `-01.6` (`RBR!0x0055b750`, `R1-A5-2`)
         let (d1_km, d2_km) = format_digidash_trip_distances(1609.344, 1609.344, true);
-        assert_eq!(d1_km, "1.61KM");
-        assert_eq!(d2_km, "-1.61");
+        assert_eq!(d1_km, "01.6KM");
+        assert_eq!(d2_km, "-01.6");
         assert_eq!(format_stage_remaining_label(1609.344, true), "1.61 KM LEFT");
 
         // Retail Imperial (`0x0055c0f4` / `0x0055c158`, `0x007456ac = 0x3a2380b6`):
-        // driven preserves retail 0.001 quirk (`10.00MI`), remaining uses 0.000623714 (`-6.24`).
+        // driven preserves retail 0.001 quirk (`10.0MI`), remaining uses 0.000623714 (`-06.2`).
         let (d1_a, d2_a) = format_digidash_trip_distances(10_000.0, 10_000.0, false);
-        assert_eq!(d1_a, "10.00MI");
-        assert_eq!(d2_a, "-6.24"); // 10000 * 0.000623714 = 6.23714 -> 6.24
+        assert_eq!(d1_a, "10.0MI");
+        assert_eq!(d2_a, "-06.2"); // floor(10000 * 0.000623714 * 10) / 10 = 6.2
         assert_eq!(format_stage_remaining_label(10_000.0, false), "6.24 MI LEFT");
         assert_eq!(format_stage_remaining_label(100.0, false), "109 YD LEFT");
     }
@@ -14554,5 +14553,86 @@ mod tests {
         assert_eq!(super::format_retail_xx_x_floor(105.78), "05.7");
         assert_eq!(super::format_retail_xx_x_floor(-1.5), "00.0");
         assert_eq!(super::format_retail_xx_x_floor(f32::INFINITY), "00.0");
+
+        // R1-A5-2: `format_digidash_trip_distances` & vector fallback `draw_digidash_cluster`
+        // must also use floored mod-100 `XX.X` (`609 m -> 00.6KM`, `105_780 m -> 05.7KM`).
+        assert_eq!(
+            super::format_digidash_trip_distances(609.0, 105_780.0, true),
+            ("00.6KM".to_string(), "-05.7".to_string())
+        );
+        let mut vs_short = Vec::new();
+        let mut is_short = Vec::new();
+        let mut vs_wrap = Vec::new();
+        let mut is_wrap = Vec::new();
+        let hud_a = super::HudState {
+            stage_name: "TEST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:10.00".to_string(),
+            penalty_text: None,
+            progress_01: 0.25,
+            distance_remaining_m: 609.0, // "-00.6" (5 chars)
+            distance_driven_m: 5_780.0,  // "05.7KM" (6 chars)
+            speed_kmh: 100.0,
+            engine_rpm: 4000.0,
+            redline_rpm: 8000.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
+            turbo_boost_01: 0.0,
+            turbo_pressure_pa: None,
+            engine_temp_c: 85.0,
+            gear_label: "3".to_string(),
+            auto_shift: false,
+            throttle: 0.5,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.0,
+            ffb_output: 0.0,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "INT".to_string(),
+            input_label: "WHEEL".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: super::HudDashMode::Digidash,
+            warnings: super::HudWarnings::default(),
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            hud_config: super::HudCustomization::default(),
+            countdown_overlay: None,
+        };
+        let mut hud_b = hud_a.clone();
+        hud_b.distance_driven_m = 105_780.0; // mod-100 -> identical "05.7KM" (NOT 8-char "105.78KM"!)
+        {
+            let mut ba = super::HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut vs_short,
+                inds: &mut is_short,
+                generic: None,
+            };
+            super::draw_digidash_cluster(&mut ba, &hud_a, 0.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        {
+            let mut bb = super::HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut vs_wrap,
+                inds: &mut is_wrap,
+                generic: None,
+            };
+            super::draw_digidash_cluster(&mut bb, &hud_b, 0.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        assert_eq!(
+            vs_short.len(),
+            vs_wrap.len(),
+            "R1-A5-2: vector fallback draw_digidash_cluster must wrap 105.78 km mod-100 to identical glyph count as 5.78 km"
+        );
     }
 }

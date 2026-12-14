@@ -170,6 +170,12 @@ pub struct ReplayAudioFrame {
     /// `true` when the right cabin door is open/dangling (`state == 1`) or detached (`state == 2`)
     /// per `RBR!0x004ac220` / `0x004ac260`.
     pub door_open_r: bool,
+    /// Per-wheel authored surface material IDs (`0..=255`) from `ReplayFrame::surface_id`
+    /// (`RBR!0x004d6453`, `0x004d73d4`, `R1-A3a-5`).
+    pub wheel_surface_ids: [u8; 4],
+    /// Per-wheel positive suspension bump velocity in `m/s` (`[0.0, 0.2]` in retail replays,
+    /// `RBR!0x005fd794..0x005fd8fa`, `R1-A3a-5`).
+    pub wheel_bump_vel_mps: [f32; 4],
 }
 
 impl Default for ReplayAudioFrame {
@@ -194,6 +200,8 @@ impl Default for ReplayAudioFrame {
             all_wheels_offroad: false,
             door_open_l: false,
             door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
         }
     }
 }
@@ -405,8 +413,6 @@ impl AtomicVehicleParams {
             .store(sanitize_f32(p.fmod_boost_norm, 0.0).to_bits(), Ordering::Relaxed);
         self.wheel_speed_kmh
             .store(sanitize_f32(p.wheel_speed_kmh, 0.0).to_bits(), Ordering::Relaxed);
-        self.gear_token
-            .store(pack_reset_token(gen_num, p.gear_idx), Ordering::Release);
         self.camera_distance_m.store(
             sanitize_f32(p.camera_distance_m, 4.5).to_bits(),
             Ordering::Relaxed,
@@ -602,6 +608,10 @@ impl AtomicVehicleParams {
             sanitize_f32(p.trans_torque_nm, 0.0).to_bits(),
             Ordering::Relaxed,
         );
+        // `R1-A3a-1`: Publish the `Release` generation/gear token LAST so all preceding `Relaxed`
+        // telemetry stores happen-before any RT consumer `Acquire` load in `load_with_gen`.
+        self.gear_token
+            .store(pack_reset_token(gen_num, p.gear_idx), Ordering::Release);
     }
 
     fn set_master_volume(&self, vol: f32) {
@@ -691,6 +701,9 @@ impl AtomicVehicleParams {
     }
 
     fn load_with_gen(&self) -> (AudioVehicleParams, u64) {
+        // `R1-A3a-1`: Load `gear_token` with `Acquire` FIRST so every `Relaxed` telemetry read
+        // below synchronizes-with `store_with_gen`'s trailing `Release` publication.
+        let (param_gen, gear_idx) = unpack_reset_token(self.gear_token.load(Ordering::Acquire));
         let surface_class = SurfaceAudioClass::from_u8(self.surface_class.load(Ordering::Relaxed));
         let music_mode = match self.music_mode.load(Ordering::Relaxed) {
             1 => MusicMode::Frontend,
@@ -698,7 +711,6 @@ impl AtomicVehicleParams {
             3 => MusicMode::Replay,
             _ => MusicMode::Off,
         };
-        let (param_gen, gear_idx) = unpack_reset_token(self.gear_token.load(Ordering::Acquire));
         (
             AudioVehicleParams {
                 engine_rpm: f32::from_bits(self.engine_rpm.load(Ordering::Relaxed)),
@@ -788,7 +800,7 @@ impl AtomicVehicleParams {
                 wheel_bump_vel_mps: std::array::from_fn(|i| {
                     f32::from_bits(self.wheel_bump_vel_mps[i].load(Ordering::Relaxed))
                 }),
-                is_rally_school: self.is_rally_school.load(Ordering::Relaxed),
+                is_rally_school: self.is_rally_school.load(Ordering::Acquire),
                 has_turbo_telemetry: self.has_turbo_telemetry.load(Ordering::Relaxed),
                 turbo_omega_rad_s: f32::from_bits(self.turbo_omega_rad_s.load(Ordering::Relaxed)),
                 turbo_load: f32::from_bits(self.turbo_load.load(Ordering::Relaxed)),
@@ -2016,7 +2028,7 @@ impl AudioEngine {
         self.is_rally_school = is_school;
         self.shared_params
             .is_rally_school
-            .store(is_school, Ordering::Relaxed);
+            .store(is_school, Ordering::Release);
     }
 
     /// Sets the active `DirectorsCut.dll` looping ambient WAV (`0x10086b30` / `0x10086ec0`):
@@ -2851,8 +2863,11 @@ impl AudioEngine {
                 } else {
                     0.0
                 },
+                // Exact `RBR!0x00517e51..0x00517e5e` (`R1-A3a-3`): `[0x41954] turbo_load` is
+                // absolute intake pressure in atmospheres (`intake_pressure_pa / 101_300.0`),
+                // NOT pre-clamped `turbo_spool` — `CDXTurbo` clamps only the final product.
                 turbo_load: if vehicle.has_turbo {
-                    sanitize_f32(vehicle.turbo_spool, 0.0).clamp(0.0, 1.0)
+                    sanitize_f32(vehicle.intake_pressure_pa, 101_300.0).max(0.0) / 101_300.0
                 } else {
                     0.0
                 },
@@ -2862,7 +2877,9 @@ impl AudioEngine {
                 trans_omega_out_rad_s: (wheel_omega_sum * 0.25) * 4.1,
                 trans_teeth_1: 24,
                 trans_teeth_2: 13,
-                trans_torque_nm: sanitize_f32(vehicle.engine_torque_nm, 0.0).abs(),
+                // Exact `RBR!0x005093b9..0x005095f1` / `NGP!0x100473b0..0x1004755d` (`R1-A3a-2`):
+                // transmitted clutch torque (`0.0` in Neutral or disengaged clutch), NOT flywheel torque.
+                trans_torque_nm: sanitize_f32(vehicle.transmitted_clutch_torque_nm, 0.0).abs(),
             },
             cur_gen,
         );
@@ -3007,8 +3024,10 @@ impl AudioEngine {
                 battery_health: 1.0,
                 engine_cam_scale: self.engine_cam_scale,
                 in_replay: true,
-                wheel_surface_ids: [0; 4],
-                wheel_bump_vel_mps: [0.0; 4],
+                wheel_surface_ids: frame.wheel_surface_ids,
+                wheel_bump_vel_mps: frame
+                    .wheel_bump_vel_mps
+                    .map(|v| sanitize_f32(v, 0.0).clamp(0.0, 20.0)),
                 is_rally_school: self.is_rally_school,
                 has_turbo_telemetry: true,
                 turbo_omega_rad_s: if frame.has_turbo {
@@ -3017,7 +3036,8 @@ impl AudioEngine {
                     0.0
                 },
                 turbo_load: if frame.has_turbo {
-                    (((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle).clamp(0.0, 1.0)
+                    let gauge = ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle;
+                    (101_300.0 + gauge * 200_000.0) / 101_300.0
                 } else {
                     0.0
                 },
@@ -3026,7 +3046,8 @@ impl AudioEngine {
                 trans_omega_out_rad_s: (speed_mps / 0.315) * 4.1,
                 trans_teeth_1: 24,
                 trans_teeth_2: 13,
-                trans_torque_nm: if speed_mps > 0.0 || throttle > 0.0 {
+                // `R1-A3a-2`: Neutral (`gear_idx == 1`) transmits zero torque through the gearbox.
+                trans_torque_nm: if frame.gear_idx != 1 && (speed_mps > 0.0 || throttle > 0.0) {
                     (0.15 + 0.85 * throttle) * 450.0
                 } else {
                     0.0
@@ -3069,6 +3090,8 @@ impl AudioEngine {
             all_wheels_offroad: false,
             door_open_l: false,
             door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
         });
     }
 
@@ -5783,6 +5806,8 @@ mod tests {
             all_wheels_offroad: false,
             door_open_l: false,
             door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
         });
         let (loaded, _) = ae.shared_params.load_with_gen();
         assert!(!loaded.engine_running, "replay engine must mute below engine_min_rpm");

@@ -2610,14 +2610,19 @@ fn execute_modal_button(
         }
         RetailModalAction::ConfirmResetDefaults => {
             if btn_idx == 0 {
-                // Retail `RBR!0x005938e7 -> 0x00586150` (`A6-O4-5`): reset all option subsystems
-                // including input filters, `[NGP]` FFB baseline, HUD, pacenote lead, and camera.
+                // Retail `RBR!0x005938e7 -> 0x00586150` (`A6-O4-5`, `R1-A6-3`): reset all option
+                // subsystems including `rbr_ini_settings` (reloaded from baseline `RichardBurnsRally.ini`),
+                // input filters, `[NGP]` FFB baseline, HUD (with `show_fps` synced to `rbr_ini_settings`),
+                // pacenote lead, and camera.
                 menu.gear_settings = Default::default();
                 menu.audio_mixer = rbr_audio::AudioMixerGains::retail_default();
+                menu.rbr_ini_settings =
+                    rbr_formats::ini::load_rbr_ini_settings(&menu.game_root);
                 menu.ffb_settings = crate::menu::seed_ffb_from_ngp_ini(&menu.game_root);
                 menu.input_filter =
                     crate::input::load_rbr_input_filter_baseline(&menu.game_root);
                 menu.hud_config = Default::default();
+                menu.hud_config.show_fps = menu.rbr_ini_settings.show_fps;
                 menu.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
                 menu.camera_settings = Default::default();
                 let _ = menu.persist_controls_ini();

@@ -2152,7 +2152,11 @@ impl RallyCampaign {
                         is_player: false,
                         last_stage_time_s: 0.0,
                         total_time_s: 0.0,
-                        championship_points: 0,
+                        championship_points: self
+                            .championship_points
+                            .get(&drv.name)
+                            .copied()
+                            .unwrap_or(0),
                         retired: false,
                         stage_times_s: vec![0.0; stage_count],
                         stage_splits_s: vec![[0.0; 3]; stage_count],
@@ -5741,7 +5745,7 @@ mod tests {
             1,
             &rbr_formats::catalog::GameCatalog::default(),
             &rbr_formats::season::StageParTimes::default(),
-            roster,
+            roster.clone(),
             "Player",
         );
         c.ai_runtime.insert(
@@ -5904,7 +5908,7 @@ mod tests {
             1,
             &rbr_formats::catalog::GameCatalog::default(),
             &rbr_formats::season::StageParTimes::default(),
-            roster,
+            roster.clone(),
             "Player",
         );
         c.ai_runtime.insert(
@@ -5958,7 +5962,7 @@ mod tests {
             1,
             &rbr_formats::catalog::GameCatalog::default(),
             &rbr_formats::season::StageParTimes::default(),
-            roster,
+            roster.clone(),
             "Player",
         );
         let player_team = |camp: &RallyCampaign| {
@@ -6029,7 +6033,7 @@ mod tests {
             1,
             &rbr_formats::catalog::GameCatalog::default(),
             &rbr_formats::season::StageParTimes::default(),
-            roster,
+            roster.clone(),
             "Player",
         );
         assert_eq!(camp.standings.len(), 14, "A4-O4-1: retail roster must have 14 entrants (1 player + 13 AI)");
@@ -6047,6 +6051,48 @@ mod tests {
                 "A4-O4-1: Team{ti} must have strictly 2 drivers"
             );
         }
+
+        // R1-A4-1: Restoring seat-0 `AI_0` in `set_player_team` after seeding carried-over
+        // `championship_points` must populate `StandingEntry::championship_points` from
+        // `self.championship_points` (not `0`), keeping `manufacturer_points()` synchronized!
+        let mut prior = std::collections::BTreeMap::new();
+        prior.insert("AI_0".to_string(), 10u32);
+        prior.insert("AI_1".to_string(), 6u32);
+        let mut camp2 = RallyCampaign::from_season_rally(
+            &rbr_formats::season::SeasonRally {
+                name: "Rally".into(),
+                setup: Default::default(),
+                stages: vec![],
+            },
+            1,
+            2,
+            0,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster,
+            "PLAYER",
+        )
+        .with_prior_championship_points(&prior);
+        assert!(camp2.set_player_team(2));
+        let ai0 = camp2
+            .standings
+            .iter()
+            .find(|e| e.driver_name == "AI_0")
+            .expect("AI_0 restored");
+        assert_eq!(
+            ai0.championship_points, 10,
+            "R1-A4-1: restored AI_0 must retain carried-over championship_points (got {})",
+            ai0.championship_points
+        );
+        let team0_pts = camp2
+            .manufacturer_points()
+            .into_iter()
+            .find(|(t, _)| t == "Team0")
+            .map_or(0, |(_, pts)| pts);
+        assert_eq!(
+            team0_pts, 16,
+            "R1-A4-1: Team0 manufacturer_points must include restored AI_0's 10 pts + AI_1's 6 pts"
+        );
 
         // A4-O4-3: Hotseat `record_active_driver_run` with stage time >= 1800.0 s must NOT announce a winner.
         let mut hs = HotseatSession::new_hotseat(

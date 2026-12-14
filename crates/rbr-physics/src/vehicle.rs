@@ -423,6 +423,8 @@ pub struct VehicleState {
     pub speed_kmh: f32,
     pub engine_rpm: f32,
     pub engine_torque_nm: f32,
+    /// Transmitted clutch/gearbox input torque (N·m; `0.0` in Neutral or disengaged clutch, `R1-A3a-2`).
+    pub transmitted_clutch_torque_nm: f32,
     /// Live turbocharger rotor spool (`0..1`), shaft speed (RPM), gauge boost (bar),
     /// turbocharger presence flag, and absolute intake-chamber pressure (Pa; `RBR!0x517e4e`).
     pub turbo_spool: f32,
@@ -568,6 +570,7 @@ impl Default for VehicleState {
             speed_kmh: 0.0,
             engine_rpm: 0.0,
             engine_torque_nm: 0.0,
+            transmitted_clutch_torque_nm: 0.0,
             turbo_spool: 0.0,
             turbo_rpm: 0.0,
             boost_bar: 0.0,
@@ -3367,6 +3370,7 @@ impl VehicleSim {
         self.state.speed_kmh = self.state.linear_vel_phys.length() * 3.6;
         self.state.engine_rpm = drv_out.engine_rpm;
         self.state.engine_torque_nm = drv_out.engine_torque_nm;
+        self.state.transmitted_clutch_torque_nm = drv_out.transmitted_clutch_torque_nm;
         self.state.turbo_spool = self.powertrain.turbo_spool;
         self.state.turbo_rpm = self.powertrain.turbo_rpm;
         self.state.boost_bar = self.powertrain.boost_bar;

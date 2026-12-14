@@ -2043,6 +2043,19 @@ fn a2_o4_1_3_5_6_shift_latency_cancel_and_vcu_omega_signed_speed() {
         "A2-O4-3: cancelling disengaged shift back to current_gear must arm torque_cut_timer_s = 1.5 s, got {}",
         pt.torque_cut_timer_s
     );
+    // R1-A2-1: cancelling an in-flight shift BEFORE disengagement (`gear_engaged == true`,
+    // `target_gear != current_gear`) MUST ALSO arm `torque_cut_timer_s = shift_latency_s` (not zero it!).
+    pt.current_gear = 4;
+    pt.target_gear = 3;
+    pt.gear_engaged = true;
+    pt.gear_popped_out = false;
+    pt.torque_cut_timer_s = 0.0;
+    pt.request_shift(4);
+    assert!(
+        (pt.torque_cut_timer_s - 1.5).abs() < 1e-5,
+        "R1-A2-1: cancelling engaged in-flight shift back to current_gear must arm torque_cut_timer_s = 1.5 s, got {}",
+        pt.torque_cut_timer_s
+    );
 
     // A2-O4-6: `ActiveDiffMap::evaluate` uses signed speed (NO `.abs()`): negative speed clamps to `speed_lock[0]`.
     let map = ActiveDiffMap {
@@ -2110,5 +2123,52 @@ fn a2_o4_1_3_5_6_shift_latency_cancel_and_vcu_omega_signed_speed() {
     assert!(
         diff_spin > 500.0 && diff_lockup < 50.0,
         "A2-O4-5: VCU active diff must follow omega_driven*0.3 (spin={diff_spin:.1} Nm vs lockup={diff_lockup:.1} Nm)"
+    );
+
+    // R1-A2-2 (`NGP!0x100462ec..0x1004636d`, `RBR!0x00537b78..0x00537b95`):
+    // AWD `vcu_speed_mps` uses symmetric `0.5 * (omega_front + omega_rear) * 0.3` regardless of
+    // asymmetric `center_torque_split_rear` (`TorqueSplit_NGP = 60%`)!
+    let mut cfg_split50 = cfg.clone();
+    cfg_split50.drive.drivetrain = rbr_physics::DrivetrainType::Awd;
+    cfg_split50.drive.center_torque_split_rear = 0.50;
+    let mut cfg_split60 = cfg_split50.clone();
+    cfg_split60.drive.center_torque_split_rear = 0.60;
+    let mut d50 = VehicleDamageState::default();
+    let mut p50 = PowertrainState::new(&cfg_split50);
+    p50.current_gear = 1;
+    p50.target_gear = 1;
+    let o50 = step_powertrain(
+        &cfg_split50,
+        &mut p50,
+        &mut d50,
+        PowertrainStepInput {
+            // Front avg = 100 rad/s, rear avg = 20 rad/s -> symmetric avg = 60 -> vcu = 18.0 m/s
+            // (vs 60%-rear weighted 52 -> 15.6 m/s!).
+            wheel_omega: [102.0, 98.0, 20.0, 20.0],
+            car_speed_mps: 0.0,
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let mut d60 = VehicleDamageState::default();
+    let mut p60 = PowertrainState::new(&cfg_split60);
+    p60.current_gear = 1;
+    p60.target_gear = 1;
+    let o60 = step_powertrain(
+        &cfg_split60,
+        &mut p60,
+        &mut d60,
+        PowertrainStepInput {
+            wheel_omega: [102.0, 98.0, 20.0, 20.0],
+            car_speed_mps: 0.0,
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let lock_50 = (o50.wheel_drive_torque[1] - o50.wheel_drive_torque[0]).abs();
+    let lock_60 = (o60.wheel_drive_torque[1] - o60.wheel_drive_torque[0]).abs();
+    assert!(
+        (lock_50 - lock_60).abs() < 1e-3 && lock_50 > 800.0,
+        "R1-A2-2: AWD VCU active diff lock must be invariant to TorqueSplit_NGP (50%={lock_50:.2} vs 60%={lock_60:.2})"
     );
 }
