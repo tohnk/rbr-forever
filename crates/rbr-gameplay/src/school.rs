@@ -265,16 +265,23 @@ pub struct RallySchoolLesson {
 }
 
 impl RallySchoolLesson {
-    /// Pure retail medal evaluator matching `RBR!0x00498387` (`A4-O4-5` / `A4-O4-5-REV`):
-    /// untimed lessons (`gold == 0 && silver == 0`) award Gold; timed lessons award Gold (`<= t0`),
-    /// Silver (`<= t1`), and Fail (`> t1`, never awarding Bronze for `t1 < t <= t2`).
-    /// Returns [`SchoolMedal::None`] for non-finite or non-positive (`<= 0.0`) times.
+    /// Returns `true` for untimed Rally School exercises (`B1`, `B6`, `A5`, where `[t0, t1, t2] == [0, 0, 0]`
+    /// and `RBR!0x00498354..0x004983a6` skips time comparison completely).
+    #[must_use]
+    pub fn is_untimed(&self) -> bool {
+        self.gold_time_s <= 0.0 && self.silver_time_s <= 0.0
+    }
+
+    /// Pure retail medal evaluator matching `RBR!0x00498387` (`A4-O4-5` / `A4-O4-5-REV`, `R2-A4-1`):
+    /// untimed lessons (`gold == 0 && silver == 0`) award Gold (including `time_s == 0.0` when
+    /// `[CHUD+0x144]` stays paused on `B1`/`A5`); timed lessons award Gold (`<= t0`), Silver
+    /// (`<= t1`), and Fail (`> t1`, never awarding Bronze for `t1 < t <= t2`), rejecting `<= 0.0`.
     #[must_use]
     pub fn grade_for_time(&self, time_s: f32) -> SchoolMedal {
-        if !time_s.is_finite() || time_s <= 0.0 {
+        if !time_s.is_finite() || time_s < 0.0 || (!self.is_untimed() && time_s == 0.0) {
             return SchoolMedal::None;
         }
-        if (self.gold_time_s <= 0.0 && self.silver_time_s <= 0.0) || time_s <= self.gold_time_s {
+        if self.is_untimed() || time_s <= self.gold_time_s {
             SchoolMedal::Gold
         } else if time_s <= self.silver_time_s {
             SchoolMedal::Silver
@@ -284,15 +291,14 @@ impl RallySchoolLesson {
     }
 
     /// Evaluates medal grade for a completed run time `time_s` matching retail `RBR!0x00498387`
-    /// (`A4-O4-5`): untimed lessons (`gold == 0 && silver == 0`) award Gold; timed lessons award
-    /// Gold (`<= t0`), Silver (`<= t1`), and Fail (`> t1`, never awarding Bronze for `t1 < t <= t2`).
-    /// Rejects non-finite or non-positive (`<= 0.0`) times without mutating `best_time_s` or `medal`.
+    /// (`A4-O4-5`, `R2-A4-1`): untimed lessons accept `time_s == 0.0` (leaving `best_time_s`
+    /// unchanged when `time_s == 0.0`); timed lessons reject non-positive (`<= 0.0`) times.
     pub fn record_attempt(&mut self, time_s: f32) -> SchoolMedal {
-        if !time_s.is_finite() || time_s <= 0.0 {
+        if !time_s.is_finite() || time_s < 0.0 || (!self.is_untimed() && time_s == 0.0) {
             return SchoolMedal::None;
         }
         let earned = self.grade_for_time(time_s);
-        if self.best_time_s.is_none_or(|b| time_s < b) {
+        if time_s > 0.0 && self.best_time_s.is_none_or(|b| time_s < b) {
             self.best_time_s = Some(time_s);
         }
         if earned > self.medal {
@@ -303,13 +309,18 @@ impl RallySchoolLesson {
 
     /// Records a pre-judged Rally School attempt whose [`SchoolMedal`] was computed by the
     /// retail exercise judge ([`SchoolTriggerSession::evaluate_exercise_grade`], `RBR!0x004982e0`).
-    /// Rejects non-finite, non-positive (`<= 0.0`), or failing (`SchoolMedal::None`) attempts
-    /// without mutating `best_time_s` or `medal`.
+    /// Accepts `time_s == 0.0` for untimed lessons (`B1`/`B6`/`A5` where `[CHUD+0x140]` remains
+    /// `0.0`, `R2-A4-1`, leaving `best_time_s` unset when `0.0`), while rejecting negative,
+    /// non-finite, zero-time timed attempts, or failing (`SchoolMedal::None`) attempts.
     pub fn record_graded_attempt(&mut self, time_s: f32, earned: SchoolMedal) -> SchoolMedal {
-        if !time_s.is_finite() || time_s <= 0.0 || earned == SchoolMedal::None {
+        if !time_s.is_finite()
+            || time_s < 0.0
+            || (!self.is_untimed() && time_s == 0.0)
+            || earned == SchoolMedal::None
+        {
             return SchoolMedal::None;
         }
-        if self.best_time_s.is_none_or(|b| time_s < b) {
+        if time_s > 0.0 && self.best_time_s.is_none_or(|b| time_s < b) {
             self.best_time_s = Some(time_s);
         }
         if earned > self.medal {
@@ -621,10 +632,18 @@ impl RallySchoolCurriculum {
         time_s: f32,
         earned: SchoolMedal,
     ) -> SchoolPassOutcome {
-        let Some(old_medal) = self.lessons.get(lesson_idx).map(|l| l.medal) else {
+        let Some((old_medal, is_untimed)) = self
+            .lessons
+            .get(lesson_idx)
+            .map(|l| (l.medal, l.is_untimed()))
+        else {
             return SchoolPassOutcome::default();
         };
-        if earned == SchoolMedal::None || !time_s.is_finite() || time_s <= 0.0 {
+        if earned == SchoolMedal::None
+            || !time_s.is_finite()
+            || time_s < 0.0
+            || (!is_untimed && time_s == 0.0)
+        {
             return SchoolPassOutcome {
                 old_medal,
                 new_medal: SchoolMedal::None,
@@ -1308,7 +1327,19 @@ impl SchoolTriggerSession {
         elapsed_time_s: f32,
         lesson: &RallySchoolLesson,
     ) -> Result<SchoolMedal, String> {
-        if !elapsed_time_s.is_finite() || elapsed_time_s <= 0.0 {
+        // Exact `RBR!0x00498354..0x004983a9` (`R2-A4-1`): untimed exercises (`B1`, `B6`, `A5`,
+        // where `[t0, t1, t2] == [0, 0, 0]`) skip time comparison completely, allowing
+        // `elapsed_time_s == 0.0` when `[CHUD+0x144]` stays paused on `B1` (`track-81_M`) /
+        // `A5` (`track-85_M`). Timed exercises still reject `<= 0.0`, and all reject `< 0.0`/NaN.
+        let untimed_exercise = lesson.code == "B6"
+            || self.exercise.as_ref().map_or_else(
+                || lesson.is_untimed(),
+                |ex| !ex.time_thresholds_s.iter().all(|&t| t.is_finite() && t > 0.0),
+            );
+        if !elapsed_time_s.is_finite()
+            || elapsed_time_s < 0.0
+            || (!untimed_exercise && elapsed_time_s == 0.0)
+        {
             return Err("INVALID RUN TIME".to_string());
         }
         // Retail `RBR!0x0056999e..0x005699ac` (`CGameModeExt::AdvanceSchoolLessonStateMachine`):
@@ -2400,5 +2431,75 @@ mod tests {
             res.is_ok(),
             "A4-O1-9: retail RBR!0x004983c0 only fails speed zones on zone_status != 0, got {res:?}"
         );
+    }
+
+    #[test]
+    fn full_game_outer_r2_r2_a4_1_untimed_school_zero_time_completion_grades_and_persists() {
+        // R2-A4-1 (`RBR!0x00498354..0x004983a9`, `track-81_M` B1 & `track-85_M` A5):
+        // Untimed Rally School lessons (`B1`, `B6`, `A5`) complete with `elapsed_time_s == 0.0`
+        // when `[CHUD+0x144]` stays paused (spawn faces away from `Start (21)` on `B1`/`A5`).
+        // Grading, progression unlock, and `school.ini` save/load MUST all succeed at `0.0 s`
+        // (while negative/NaN times and `0.0 s` on timed lessons such as `B3` still fail!).
+        let mut school = RallySchoolCurriculum::build(None);
+
+        // 1. B1 (lesson 0, untimed): stop cleanly at yard gate `25.0 m` with `elapsed_time_s = 0.0`.
+        let b1 = school.lessons[0].clone();
+        assert!(b1.is_untimed());
+        assert_eq!(b1.grade_for_time(0.0), SchoolMedal::Gold);
+        assert_eq!(b1.grade_for_time(-0.1), SchoolMedal::None);
+        assert_eq!(b1.grade_for_time(f32::NAN), SchoolMedal::None);
+        let mut tr_b1 = SchoolTriggerSession::for_lesson(&b1);
+        tr_b1.update_with_pose_inputs(30.0, 0.0, 0.2, 0.0, 0.0, Some(60.0), Some([0.0; 3]), false, 0.5);
+        tr_b1.update_with_pose_inputs(0.2, 0.0, 0.0, 1.0, 0.0, Some(25.0), Some([0.0; 3]), false, 0.5);
+        let b1_grade = tr_b1
+            .evaluate_exercise_grade(0.0, &b1)
+            .expect("R2-A4-1: B1 untimed completion with 0.0s must pass");
+        assert_eq!(b1_grade, SchoolMedal::Gold);
+        assert!(
+            tr_b1.evaluate_exercise_grade(-0.5, &b1).is_err(),
+            "R2-A4-1: negative time must still fail even on untimed lesson"
+        );
+        let b1_out = school.record_lesson_pass(0, 0.0, b1_grade);
+        assert_eq!(b1_out.new_medal, SchoolMedal::Gold);
+        assert_eq!(b1_out.unlocked_lesson_idx, Some(1));
+        assert_eq!(school.lessons[0].medal, SchoolMedal::Gold);
+        assert_eq!(school.lessons[0].best_time_s, None);
+
+        // 2. A5 (lesson 10, untimed): yard stop at `27.5 m` with `elapsed_time_s = 0.0` unlocks
+        //    `A6` (lesson 11) and stage `11` (Chirdonhead)!
+        let a5 = school.lessons[10].clone();
+        assert!(a5.is_untimed());
+        let mut tr_a5 = SchoolTriggerSession::for_lesson(&a5);
+        tr_a5.update_with_pose_inputs(40.0, 0.0, 0.2, 0.0, 0.0, Some(70.0), Some([0.0; 3]), false, 0.5);
+        tr_a5.update_with_pose_inputs(0.2, 0.0, 0.0, 1.0, 0.0, Some(27.5), Some([0.0; 3]), false, 0.5);
+        let a5_grade = tr_a5
+            .evaluate_exercise_grade(0.0, &a5)
+            .expect("R2-A4-1: A5 untimed completion with 0.0s must pass");
+        assert_eq!(a5_grade, SchoolMedal::Gold);
+        let a5_out = school.record_lesson_pass(10, 0.0, a5_grade);
+        assert_eq!(a5_out.new_medal, SchoolMedal::Gold);
+        assert_eq!(a5_out.unlocked_lesson_idx, Some(11));
+        assert_eq!(a5_out.unlocked_stage_id, Some(11));
+        assert_eq!(school.lessons[10].best_time_s, None);
+
+        // 3. `school.ini` save/reload preserves medal without bogus `best_time_s = 0.000`.
+        let tmp_ini = std::env::temp_dir().join(format!("rbr_r2_a4_1_school_{}.ini", std::process::id()));
+        school.save_progress(&tmp_ini).expect("save school.ini");
+        let mut reloaded = RallySchoolCurriculum::build(None);
+        reloaded.load_progress(&tmp_ini);
+        let _ = std::fs::remove_file(&tmp_ini);
+        assert_eq!(reloaded.lessons[0].medal, SchoolMedal::Gold);
+        assert_eq!(reloaded.lessons[0].best_time_s, None);
+        assert_eq!(reloaded.lessons[10].medal, SchoolMedal::Gold);
+        assert_eq!(reloaded.lessons[10].best_time_s, None);
+
+        // 4. Timed lesson `B3` (lesson 2) MUST STILL reject `0.0 s` across every entry point!
+        let b3 = school.lessons[2].clone();
+        assert!(!b3.is_untimed());
+        assert_eq!(b3.grade_for_time(0.0), SchoolMedal::None);
+        let tr_b3 = SchoolTriggerSession::for_lesson(&b3);
+        assert!(tr_b3.evaluate_exercise_grade(0.0, &b3).is_err());
+        let b3_out = school.record_lesson_pass(2, 0.0, SchoolMedal::Gold);
+        assert_eq!(b3_out.new_medal, SchoolMedal::None);
     }
 }
