@@ -410,7 +410,7 @@ impl EngineSynth {
             "cars/effects/trans.wav",
         );
 
-        // Exact `RBR!0x004b1aa8..0x004b1af3` -> `0x004acdc0` (`A3a-O1-4`): resolve `Audio/Cars/Cars.ini`
+        // Exact `RBR!0x004b1aa8..0x004b1af3` -> `0x004acd10` (`A3a-O1-4`, `REG-A3a-5`): resolve `Audio/Cars/Cars.ini`
         // `[CARS] Car%d` stem first, checking loose `Audio/Cars/<stem>.eng` before `audio.dat`,
         // then falling back to car-name heuristic and `subaru.eng` (loose-first as well).
         let cars_ini_doc = rbr_formats::vfs::resolve_path_ci(game_root, "Audio/Cars/Cars.ini")

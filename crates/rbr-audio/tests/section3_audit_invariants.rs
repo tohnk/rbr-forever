@@ -10087,15 +10087,19 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         "A3a-O1-1: reverse speed_mps=-25 must match +25 wind/rolling RMS ({r_neg:.5} vs {r_pos:.5})"
     );
 
-    // A3a-O1-2: DC ambient preserves native stereo L/R, resets phase on switch, and bypasses `eff_vol = 0` & `vehicle_paused = true`.
+    // A3a-O1-2 + REG-A3a-4: DC ambient preserves native stereo L/R, loops full `[0..len)` without
+    // `[0.02..0.98]` trim, resets phase to `0` on slot switch, and bypasses `eff_vol = 0` & `vehicle_paused = true`.
+    let dc_frames: Vec<[f32; 2]> = (0..512)
+        .map(|i| {
+            // Distinct positive marker at head (`0..8`) and negative body (`8..512`) so both
+            // full-file wrap at frame 512 and phase reset on slot switch are directly observable!
+            let s = if i < 8 { 0.8 } else { -0.4 };
+            [s, 0.0] // Pure Left-channel signal!
+        })
+        .collect();
     let dc_stereo = Arc::new(StereoAudioClip {
         sample_rate: 48_000,
-        frames: (0..4800)
-            .map(|i| {
-                let s = 0.6 * ((i as f32 / 48_000.0) * 440.0 * std::f32::consts::TAU).sin();
-                [s, 0.0] // Pure Left-channel signal!
-            })
-            .collect(),
+        frames: dc_frames,
     });
     let eng_dc = EngineSynth::load_for_car(std::path::Path::new("nonexistent"), "synthetic");
     let mut m_dc = MixerState::new(48_000.0, eng_dc, [None, None, None], [None, None, None])
@@ -10116,13 +10120,48 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         dc_ambient_slot: 1,
         ..AudioVehicleParams::default()
     });
-    let mut dc_buf = vec![0.0f32; 4096 * 2];
+    // Mix 1024 frames (> 512 clip length): sample 512..520 must see the wrapped `+0.8` head marker
+    // (trimmed `from_stereo` `[0.02..0.98]` starts at frame 10 and never plays `0..8` at all!).
+    let mut dc_buf = vec![0.0f32; 1024 * 2];
     m_dc.mix_interleaved(&mut dc_buf, 2);
-    let dc_l = rms(&dc_buf[2048..].iter().step_by(2).copied().collect::<Vec<_>>());
-    let dc_r = rms(&dc_buf[2049..].iter().step_by(2).copied().collect::<Vec<_>>());
+    let dc_l = rms(&dc_buf[512 * 2..].iter().step_by(2).copied().collect::<Vec<_>>());
+    let dc_r = rms(&dc_buf[512 * 2 + 1..].iter().step_by(2).copied().collect::<Vec<_>>());
     assert!(
         dc_l > 0.15 && dc_r < 1e-5,
         "A3a-O1-2: DC ambient must preserve native stereo L/R & remain audible with eff_vol=0, vehicle_paused=true (L={dc_l:.4}, R={dc_r:.6})"
+    );
+    let wrap_head_peak = (512..520).map(|f| dc_buf[f * 2]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        wrap_head_peak > 0.15,
+        "REG-A3a-4: full-file loop must wrap onto frame 0..8 (+0.8 marker), got peak={wrap_head_peak:.4}"
+    );
+    // Advance mid-clip (to frame ~200, inside `-0.4` body), then switch `1 -> 0` and back `0 -> 1`:
+    // phase must reset to `0` so the very first samples after re-entering slot 1 are POSITIVE (`+0.8`),
+    // NOT negative (`-0.4` from stale mid-clip phase)!
+    let mut mid_buf = vec![0.0f32; 200 * 2];
+    m_dc.mix_interleaved(&mut mid_buf, 2);
+    m_dc.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        vehicle_paused: true,
+        dc_ambient_slot: 0,
+        ..AudioVehicleParams::default()
+    });
+    let mut off_buf = vec![0.0f32; 512 * 2];
+    m_dc.mix_interleaved(&mut off_buf, 2);
+    m_dc.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        vehicle_paused: true,
+        dc_ambient_slot: 1,
+        ..AudioVehicleParams::default()
+    });
+    let mut restart_buf = vec![0.0f32; 8 * 2];
+    m_dc.mix_interleaved(&mut restart_buf, 2);
+    let restart_peak = (0..8).map(|f| restart_buf[f * 2]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        restart_peak > 0.01,
+        "REG-A3a-4: re-entering dc_ambient_slot=1 must reset phase to 0 (+0.8 head marker, > 0), got {restart_peak:.5}"
     );
 
     // A3a-O1-3: `trigger_suspension_squeek` routes via `EFF_VOL` (`g_effects`), NOT `TIRE_VOL` (`g_tyres`).
@@ -10162,27 +10201,76 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         );
     }
 
-    // A3a-O1-4: `EngineSynth::load_for_car_with_slot` resolves `Audio/Cars/Cars.ini` `[CARS] Car%d` loose-first.
-    let tmp = std::env::temp_dir().join(format!("rbr_a3a_o1_4_carsini_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let cars_dir = tmp.join("Audio/Cars");
-    std::fs::create_dir_all(&cars_dir).unwrap();
-    std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = CustomSlot3\n").unwrap();
-    let shipped_eng = root.join("Audio/Cars/subaru.eng");
-    if shipped_eng.is_file() {
-        let eng_bytes = std::fs::read(&shipped_eng).unwrap();
-        std::fs::write(cars_dir.join("CustomSlot3.eng"), &eng_bytes).unwrap();
-        let (loaded, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(3), "UnknownModCar");
+    // A3a-O1-4 + REG-A3a-1: `EngineSynth::load_for_car_with_slot` resolves `Audio/Cars/Cars.ini`
+    // `[CARS] Car%d` loose-first (extracting real `subaru.eng` from shipped `audio.dat`, since
+    // `out/rbr_game/Audio/Cars/` has no loose `.eng` file on disk).
+    if root.join("audio.dat").is_file() {
+        let dat_bytes = std::fs::read(root.join("audio.dat")).expect("read audio.dat");
+        let archive = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+        let subaru_entry = archive
+            .find_by_path_suffix("cars/subaru.eng")
+            .expect("cars/subaru.eng in audio.dat");
+        let eng_bytes = archive
+            .entry_bytes(&dat_bytes, subaru_entry)
+            .expect("subaru.eng bytes");
+
+        let tmp = std::env::temp_dir().join(format!("rbr_a3a_o1_4_carsini_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cars_dir = tmp.join("Audio/Cars");
+        std::fs::create_dir_all(&cars_dir).unwrap();
+        std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = CustomSlot3\n").unwrap();
+        std::fs::write(cars_dir.join("CustomSlot3.eng"), eng_bytes).unwrap();
+        // Pass a `car_name` that matches `select_eng_filename` ("Mitsubishi Lancer" -> `mitsu.eng`),
+        // proving `Cars.ini` `[CARS] Car3` takes precedence over the name heuristic!
+        let (loaded, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Mitsubishi Lancer");
         assert!(
             loaded.has_pcm_layers(),
-            "A3a-O1-4: slot 3 must resolve Audio/Cars/Cars.ini Car3 -> CustomSlot3.eng with live PCM layers"
+            "REG-A3a-1: slot 3 must resolve Audio/Cars/Cars.ini Car3 -> CustomSlot3.eng even when car_name matches select_eng_filename"
         );
-        // Without matching slot or subaru.eng, `UnknownModCar` falls back to synthetic (no PCM layers).
-        let (fallback, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(7), "UnknownModCar");
+        // Without matching slot or loose `.eng`, slot 7 falls back to synthetic (no PCM layers).
+        let (fallback, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(7), "Mitsubishi Lancer");
         assert!(
             !fallback.has_pcm_layers(),
-            "A3a-O1-4: unmapped slot 7 without loose eng must not load CustomSlot3.eng"
+            "REG-A3a-1: unmapped slot 7 without loose eng must not load CustomSlot3.eng"
         );
+        // Also verify loose `Audio/Cars/subaru.eng` takes priority over `audio.dat`'s `cars/subaru.eng`:
+        // place `mitsu.eng` bytes at loose `Audio/Cars/subaru.eng` alongside `audio.dat` and verify
+        // its synthesized engine output differs from loading `audio.dat`'s stock `subaru.eng` directly.
+        if let Some(mitsu_entry) = archive.find_by_path_suffix("cars/mitsu.eng")
+            && let Some(mitsu_bytes) = archive.entry_bytes(&dat_bytes, mitsu_entry)
+        {
+            let _ = std::fs::copy(root.join("audio.dat"), tmp.join("audio.dat"));
+            std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = subaru\n").unwrap();
+            let (from_dat, _) =
+                EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Subaru Impreza");
+            std::fs::write(cars_dir.join("subaru.eng"), mitsu_bytes).unwrap();
+            let (from_loose, _) =
+                EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Subaru Impreza");
+            assert!(from_dat.has_pcm_layers() && from_loose.has_pcm_layers());
+            let mut m_dat = MixerState::new(48_000.0, from_dat, [None, None, None], [None, None, None]);
+            let mut m_loose = MixerState::new(48_000.0, from_loose, [None, None, None], [None, None, None]);
+            let p_eng = AudioVehicleParams {
+                engine_rpm: 4_500.0,
+                throttle: 0.9,
+                engine_running: true,
+                ..AudioVehicleParams::default()
+            };
+            m_dat.set_params(p_eng);
+            m_loose.set_params(p_eng);
+            let mut b_dat = vec![0.0f32; 2048 * 2];
+            let mut b_loose = vec![0.0f32; 2048 * 2];
+            m_dat.mix_interleaved(&mut b_dat, 2);
+            m_loose.mix_interleaved(&mut b_loose, 2);
+            let diff = b_dat
+                .iter()
+                .zip(&b_loose)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff > 0.01,
+                "REG-A3a-1: loose Audio/Cars/subaru.eng (mitsu.eng bytes) must override audio.dat cars/subaru.eng (max diff={diff:.6})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
-    let _ = std::fs::remove_dir_all(&tmp);
 }

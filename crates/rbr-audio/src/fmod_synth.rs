@@ -744,6 +744,10 @@ impl FmodVoiceLayer {
                     self.finite_state = FinitePlaybackState::Armed;
                     self.phase = 0.0;
                 }
+            } else {
+                // `REG-A3b-2`: keep updating live distance/cone/volume/autopitch curves during
+                // AHDSR release tail instead of freezing targets at the gate-close block.
+                self.recompute_variant_targets(p, false);
             }
             return;
         }
@@ -756,7 +760,15 @@ impl FmodVoiceLayer {
         if rising_edge {
             self.prev_gate_open = true;
             modulators.reset_layer_ahdsrs(self.instrument_index);
+            // `REG-A3b-2`: always re-arm finite instruments on a fresh rising gate edge
+            // (including re-triggers during or right after an AHDSR release tail).
             if self.loop_count >= 0 {
+                self.finite_state = FinitePlaybackState::Armed;
+                self.phase = 0.0;
+            }
+            // `REG-A3b-4`: select initial playlist variant on rising edge for both finite and
+            // looping multi-variant playlists (`Sequential`/`Shuffle`/`Random`).
+            if self.loop_count >= 0 || self.variants.len() > 1 {
                 self.active_variant = self.pick_weighted_variant();
             }
             let sample_idx = self.active_sample_idx();
@@ -818,12 +830,16 @@ impl FmodVoiceLayer {
                     return;
                 }
             }
-        } else if rising_edge && start_offset_pct > 1e-3 {
+        } else if rising_edge && (start_offset_pct > 1e-3 || self.variants.len() > 1) {
             let is_multi_variant = self.variants.len() > 1;
             let pcm = &self.variants[self.active_variant].pcm;
             let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
             let span = (l1 - l0).max(1.0);
-            self.phase = l0 + (f64::from(start_offset_pct) * 0.01).clamp(0.0, 0.99) * span;
+            self.phase = if start_offset_pct > 1e-3 {
+                l0 + (f64::from(start_offset_pct) * 0.01).clamp(0.0, 0.99) * span
+            } else {
+                l0
+            };
         }
         self.recompute_variant_targets(p, snap);
     }
@@ -1266,18 +1282,25 @@ struct FmodRuntimeBus {
 }
 
 fn is_foldable_8ch_conv_reverb(eff: &FmodBusEffect) -> bool {
+    // `REG-A3b-1`: mirrors `StereoBusDspChain::rebuild_for_sr` (`dsp.rs:2415-2446`) — allows
+    // active `dry_db > -79.5` whenever `wet_possible` and `ir_data.channels > 2`.
     !eff.bypassed
         && matches!(
             &eff.kind,
             rbr_formats::fmod_studio::FmodDspEffectKind::ConvolutionReverb {
                 ir: Some(ir_data),
-                dry_db,
+                wet_db,
+                wet_db_curves,
                 ..
-            } if ir_data.channels > 2 && sanitize_f32(*dry_db, -80.0).clamp(-80.0, 10.0) <= -79.5
+            } if ir_data.channels > 2
+                && (sanitize_f32(*wet_db, 0.0).clamp(-80.0, 10.0) > -79.5
+                    || !wet_db_curves.is_empty())
         )
 }
 
 fn is_foldable_surround_channel_mix(eff: &FmodBusEffect) -> bool {
+    // `REG-A3b-1`: includes `output_grouping = 7` (`ALL7POINT1POINT4`) and L/R-only trims
+    // (`gain_db[0..8]`) so cross-fader folding matches `StereoBusDspChain::rebuild_for_sr`.
     !eff.bypassed
         && matches!(
             &eff.kind,
@@ -1285,9 +1308,9 @@ fn is_foldable_surround_channel_mix(eff: &FmodBusEffect) -> bool {
                 output_grouping,
                 gain_db,
                 output_ch,
-            } if matches!(*output_grouping, 0 | 3 | 4 | 5 | 6)
+            } if matches!(*output_grouping, 0 | 3 | 4 | 5 | 6 | 7)
                 && *output_ch == [0, 1]
-                && gain_db[2..].iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
+                && gain_db.iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
         )
 }
 
@@ -1687,6 +1710,7 @@ struct CompiledAhdsrMod {
     elapsed_s: f32,
     was_active: bool,
     releasing: bool,
+    finished_release: bool,
     release_elapsed_s: f32,
     release_start_db: f32,
     last_db: f32,
@@ -1884,6 +1908,7 @@ impl EventModulatorRuntime {
                         elapsed_s: 0.0,
                         was_active: false,
                         releasing: false,
+                        finished_release: false,
                         release_elapsed_s: 0.0,
                         release_start_db: init_db,
                         last_db: init_db,
@@ -1971,6 +1996,7 @@ impl EventModulatorRuntime {
             a.attack_s = a.base_attack_s;
             a.was_active = false;
             a.releasing = false;
+            a.finished_release = false;
             a.release_elapsed_s = 0.0;
             a.release_start_db = a.initial_db;
             a.last_db = a.initial_db;
@@ -2073,6 +2099,7 @@ impl EventModulatorRuntime {
                 a.elapsed_s = 0.0;
                 a.was_active = false;
                 a.releasing = false;
+                a.finished_release = false;
                 a.release_elapsed_s = 0.0;
                 a.release_start_db = a.initial_db;
                 a.last_db = a.initial_db;
@@ -2089,6 +2116,7 @@ impl EventModulatorRuntime {
                 if a.was_active && a.release_s > 1e-5 {
                     if !a.releasing {
                         a.releasing = true;
+                        a.finished_release = false;
                         a.release_start_db = a.last_db;
                         a.release_elapsed_s = 0.0;
                     }
@@ -2099,6 +2127,7 @@ impl EventModulatorRuntime {
                     a.elapsed_s = 0.0;
                     a.was_active = false;
                     a.releasing = false;
+                    a.finished_release = false;
                     a.release_elapsed_s = 0.0;
                     a.last_db = a.final_db;
                 }
@@ -2227,6 +2256,7 @@ impl EventModulatorRuntime {
                     a.last_db = v;
                     a.was_active = true;
                     a.releasing = false;
+                    a.finished_release = false;
                     match a.property_id {
                         0 => vol_db += v,
                         1 => pitch_st += v,
@@ -2250,12 +2280,14 @@ impl EventModulatorRuntime {
                     if a.release_elapsed_s >= a.release_s {
                         a.releasing = false;
                         a.was_active = false;
+                        a.finished_release = true;
                         a.elapsed_s = 0.0;
                         a.last_db = a.final_db;
                     }
                 } else if a.was_active && a.release_s > 1e-5 {
                     // Gate closed directly (e.g., unit test calling `step_layer_mod(..., false, sr)`).
                     a.releasing = true;
+                    a.finished_release = false;
                     a.release_start_db = a.last_db;
                     a.release_elapsed_s = 0.0;
                     let v = a.release_start_db;
@@ -2269,8 +2301,12 @@ impl EventModulatorRuntime {
                     a.elapsed_s = 0.0;
                     a.was_active = false;
                     a.releasing = false;
-                    if a.release_s > 1e-5 && a.property_id == 0 {
-                        vol_db += a.final_db;
+                    if a.release_s > 1e-5 && (a.property_id == 0 || a.finished_release) {
+                        match a.property_id {
+                            0 => vol_db += a.final_db,
+                            1 => pitch_st += a.final_db,
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -2398,7 +2434,8 @@ impl SlewParamSlot {
             "fluctuation" => Some(Self::Fluctuation),
             "boost" => Some(Self::Boost),
             "wheel_speed" => Some(Self::WheelSpeedKmh),
-            "car_speed" | "speed" => Some(Self::CarSpeedKmh),
+            // `REG-A3b-6`: `NgpFmodDaemon.exe` only drives `car_speed` (never dead `speed`).
+            "car_speed" => Some(Self::CarSpeedKmh),
             "gear" => Some(Self::Gear),
             "distance" => Some(Self::DistanceM),
             "event cone angle" => Some(Self::ConeAngleDeg),
@@ -2783,14 +2820,26 @@ impl FmodContinuousEvent {
         let mut master = [0.0f32; 2];
 
         for layer in &mut self.layers {
+            let was_releasing = !layer.prev_gate_open
+                && self.modulators.has_active_layer_release(layer.instrument_index);
             let (l_mod_gain, l_mod_pitch) = self.modulators.step_layer_mod(
                 layer.instrument_index,
                 layer.active_sample_idx(),
                 layer.prev_gate_open,
                 sr,
             );
-            if !layer.prev_gate_open && !self.modulators.has_active_layer_release(layer.instrument_index) {
+            let still_releasing = self.modulators.has_active_layer_release(layer.instrument_index);
+            if !layer.prev_gate_open && !still_releasing {
                 layer.target_gain = 0.0;
+                // `REG-A3b-2`: cut layer cleanly when AHDSR release finishes (even if `final_db > -79.5`)
+                // and immediately re-arm finite instruments for the next rising edge.
+                if was_releasing {
+                    layer.smooth_gain = 0.0;
+                    if layer.loop_count >= 0 {
+                        layer.finite_state = FinitePlaybackState::Armed;
+                        layer.phase = 0.0;
+                    }
+                }
             }
             let (l, r) = layer.next_stereo_sample(sr, alpha, eff_pitch * l_mod_pitch);
             let l = l * l_mod_gain;
@@ -3847,8 +3896,9 @@ impl Default for LiveParamBound {
 #[derive(Debug, Clone, Default)]
 struct LiveUpperBounds {
     has_any_live_param: bool,
-    /// `None` iff no reachable coordinate on `lp` can pass all instrument-level `lp` curves.
-    inst_bounds: [Option<LiveParamBound>; 4],
+    /// Per-variant combined `(instrument + variant)` live parameter bounds (`REG-A3b-4`):
+    /// `None` iff no reachable coordinate on `lp` can pass all curves for that variant.
+    variant_inst_bounds: Vec<[Option<LiveParamBound>; 4]>,
     /// For each `gain_paths[pi]`: `Some((sum_lp max_live_db, sum_lp max_live_abs_db))` (never
     /// rejecting finite subtotals `<= -79.5` because fixed curves/base may lift the combined route
     /// above `-79.5`), or `None` iff `base_volume_db <= -79.5` or some live parameter has no
@@ -3904,6 +3954,7 @@ fn prod_db_f64(fade: f64, db: f64) -> f64 {
 
 impl DiscreteRuntimeInstrument {
     fn build_live_upper_bounds(
+        variants: &[FmodPlaylistVariant],
         fade_curves: &[CompiledBoundCurve],
         volume_db_curves: &[CompiledBoundCurve],
         gain_paths: &[CompiledGainPath],
@@ -3912,7 +3963,7 @@ impl DiscreteRuntimeInstrument {
     ) -> LiveUpperBounds {
         let mut bounds = LiveUpperBounds {
             has_any_live_param: false,
-            inst_bounds: [Some(LiveParamBound::default()); 4],
+            variant_inst_bounds: vec![[Some(LiveParamBound::default()); 4]; variants.len()],
             path_live_ub: Vec::new(),
         };
         if output_track.is_none() && gain_paths.is_empty() && has_authored_routing {
@@ -3923,6 +3974,12 @@ impl DiscreteRuntimeInstrument {
                 .iter()
                 .chain(volume_db_curves)
                 .any(|c| LiveParam::from_name(c.param_name()) == Some(lp))
+                || variants.iter().any(|v| {
+                    v.fade_curves
+                        .iter()
+                        .chain(&v.volume_db_curves)
+                        .any(|c| LiveParam::from_name(c.param_name()) == Some(lp))
+                })
                 || gain_paths.iter().any(|gp| {
                     gp.volume_db_curves
                         .iter()
@@ -3936,165 +3993,170 @@ impl DiscreteRuntimeInstrument {
             return bounds;
         }
 
-        // 1. Instrument-level `O(K log M)` sound upper bounds per live parameter.
-        for lp in LiveParam::ALL {
-            let fades: Vec<&CompiledBoundCurve> = fade_curves
-                .iter()
-                .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                .collect();
-            let vols: Vec<&CompiledBoundCurve> = volume_db_curves
-                .iter()
-                .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                .collect();
-            if fades.is_empty() && vols.is_empty() {
-                continue;
-            }
-            let mut all_c: Vec<&CompiledBoundCurve> = Vec::with_capacity(fades.len() + vols.len());
-            all_c.extend_from_slice(&fades);
-            all_c.extend_from_slice(&vols);
-            let bps = collect_live_breakpoints(lp, &all_c);
-            let fade_rmqs: Vec<Option<MapRangeMax<'_>>> = fades
-                .iter()
-                .map(|c| {
-                    c.inner
-                        .map
-                        .as_ref()
-                        .map(|m| MapRangeMax::new(m, c.map_sorted, c.map_unsorted.as_ref()))
-                })
-                .collect();
-            let vol_rmqs: Vec<Option<MapRangeMax<'_>>> = vols
-                .iter()
-                .map(|c| {
-                    c.inner
-                        .map
-                        .as_ref()
-                        .map(|m| MapRangeMax::new(m, c.map_sorted, c.map_unsorted.as_ref()))
-                })
-                .collect();
-            let lp_fade_guard = f32_mul_guard(fades.len());
-
-            let mut any_alive = false;
-            let mut max_fade = 0.0f64;
-            let mut max_db = f64::NEG_INFINITY;
-            let mut max_abs_db = 0.0f64;
-            let mut max_prod_db = f64::NEG_INFINITY;
-
-            for &bp in &bps {
-                let mut f = 1.0f64;
-                let mut dead = false;
-                for fc in &fades {
-                    let fv = f64::from(sanitize_f32(fc.eval(bp), 0.0).clamp(0.0, 1.0));
-                    if fv <= AUDIBLE_FLOOR_F64 {
-                        dead = true;
-                        break;
-                    }
-                    f *= fv;
-                }
-                if dead || f * lp_fade_guard <= AUDIBLE_FLOOR_F64 {
+        // 1. Per-variant combined `(instrument + variant)` `O(K log M)` sound upper bounds (`REG-A3b-4`).
+        for (vi, variant) in variants.iter().enumerate() {
+            for lp in LiveParam::ALL {
+                let fades: Vec<&CompiledBoundCurve> = fade_curves
+                    .iter()
+                    .chain(&variant.fade_curves)
+                    .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
+                    .collect();
+                let vols: Vec<&CompiledBoundCurve> = volume_db_curves
+                    .iter()
+                    .chain(&variant.volume_db_curves)
+                    .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
+                    .collect();
+                if fades.is_empty() && vols.is_empty() {
                     continue;
                 }
-                let mut db = 0.0f64;
-                let mut abs_db = 0.0f64;
-                for vc in &vols {
-                    let v = f64::from(sanitize_f32(vc.eval(bp), -80.0));
-                    if v <= -79.5 {
-                        dead = true;
-                        break;
+                let mut all_c: Vec<&CompiledBoundCurve> = Vec::with_capacity(fades.len() + vols.len());
+                all_c.extend_from_slice(&fades);
+                all_c.extend_from_slice(&vols);
+                let bps = collect_live_breakpoints(lp, &all_c);
+                let fade_rmqs: Vec<Option<MapRangeMax<'_>>> = fades
+                    .iter()
+                    .map(|c| {
+                        c.inner
+                            .map
+                            .as_ref()
+                            .map(|m| MapRangeMax::new(m, c.map_sorted, c.map_unsorted.as_ref()))
+                    })
+                    .collect();
+                let vol_rmqs: Vec<Option<MapRangeMax<'_>>> = vols
+                    .iter()
+                    .map(|c| {
+                        c.inner
+                            .map
+                            .as_ref()
+                            .map(|m| MapRangeMax::new(m, c.map_sorted, c.map_unsorted.as_ref()))
+                    })
+                    .collect();
+                let lp_fade_guard = f32_mul_guard(fades.len());
+
+                let mut any_alive = false;
+                let mut max_fade = 0.0f64;
+                let mut max_db = f64::NEG_INFINITY;
+                let mut max_abs_db = 0.0f64;
+                let mut max_prod_db = f64::NEG_INFINITY;
+
+                for &bp in &bps {
+                    let mut f = 1.0f64;
+                    let mut dead = false;
+                    for fc in &fades {
+                        let fv = f64::from(sanitize_f32(fc.eval(bp), 0.0).clamp(0.0, 1.0));
+                        if fv <= AUDIBLE_FLOOR_F64 {
+                            dead = true;
+                            break;
+                        }
+                        f *= fv;
                     }
-                    db += v;
-                    abs_db += v.abs();
+                    if dead || f * lp_fade_guard <= AUDIBLE_FLOOR_F64 {
+                        continue;
+                    }
+                    let mut db = 0.0f64;
+                    let mut abs_db = 0.0f64;
+                    for vc in &vols {
+                        let v = f64::from(sanitize_f32(vc.eval(bp), -80.0));
+                        if v <= -79.5 {
+                            dead = true;
+                            break;
+                        }
+                        db += v;
+                        abs_db += v.abs();
+                    }
+                    if !dead {
+                        any_alive = true;
+                        max_fade = max_fade.max(f);
+                        max_db = max_db.max(db);
+                        max_abs_db = max_abs_db.max(abs_db);
+                        max_prod_db = max_prod_db.max(prod_db_f64(f, db));
+                    }
                 }
-                if !dead {
+
+                let single_unmapped_pair = fades.len() == 1
+                    && vols.len() == 1
+                    && fades[0].inner.map.is_none()
+                    && vols[0].inner.map.is_none()
+                    && fades[0].curve_sorted
+                    && vols[0].curve_sorted;
+
+                for win in bps.windows(2) {
+                    let x_lo = next_up_f32(win[0]);
+                    let x_hi = next_down_f32(win[1]);
+                    if x_lo > x_hi {
+                        continue;
+                    }
+                    let mut seg_fade_ub = 1.0f64;
+                    let mut seg_db_ub = 0.0f64;
+                    let mut seg_abs_db = 0.0f64;
+                    let mut dead = false;
+                    for (ci, fc) in fades.iter().enumerate() {
+                        let ub = curve_segment_ub(fc, fade_rmqs[ci].as_ref(), x_lo, x_hi, 0.0);
+                        let fv = f64::from(sanitize_f32(ub, 0.0).clamp(0.0, 1.0));
+                        if fv <= AUDIBLE_FLOOR_F64 {
+                            dead = true;
+                            break;
+                        }
+                        seg_fade_ub *= fv;
+                    }
+                    if dead || seg_fade_ub * lp_fade_guard <= AUDIBLE_FLOOR_F64 {
+                        continue;
+                    }
+                    for (ci, vc) in vols.iter().enumerate() {
+                        let ub = curve_segment_ub(vc, vol_rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
+                        let ubc = f64::from(sanitize_f32(ub, -80.0));
+                        if ubc <= -79.5 {
+                            dead = true;
+                            break;
+                        }
+                        seg_db_ub += ubc;
+                        // Every non-muting curve evaluation satisfies `-79.5 < db <= ubc`.
+                        seg_abs_db += 79.5f64.max(ubc.max(0.0));
+                    }
+                    if dead {
+                        continue;
+                    }
                     any_alive = true;
-                    max_fade = max_fade.max(f);
-                    max_db = max_db.max(db);
-                    max_abs_db = max_abs_db.max(abs_db);
-                    max_prod_db = max_prod_db.max(prod_db_f64(f, db));
+                    max_fade = max_fade.max(seg_fade_ub);
+                    max_db = max_db.max(seg_db_ub);
+                    max_abs_db = max_abs_db.max(seg_abs_db);
+
+                    // Exact closed-form log-space product bound for a single linear unmapped `(fade, db)`
+                    // pair enclosing worst-case IEEE-754 `f32` linear-interpolation rounding directly.
+                    let seg_prod_db = if single_unmapped_pair
+                        && let Some((f0_ex, f1_ex, f_err)) = fades[0].linear_segment_f64(x_lo, x_hi)
+                        && let Some((d0_ex, d1_ex, d_err)) = vols[0].linear_segment_f64(x_lo, x_hi)
+                        && (0.0..=1.0).contains(&f0_ex)
+                        && (0.0..=1.0).contains(&f1_ex)
+                        && (d0_ex + d_err).is_finite()
+                        && (d1_ex + d_err).is_finite()
+                    {
+                        let a0 = (f0_ex + f_err).min(1.0 + f_err);
+                        let a1 = (f1_ex + f_err).min(1.0 + f_err);
+                        let b0 = d0_ex + d_err;
+                        let b1 = d1_ex + d_err;
+                        let df = a1 - a0;
+                        let dd = b1 - b0;
+                        let mut pmax_db = prod_db_f64(a0, b0).max(prod_db_f64(a1, b1));
+                        if df.abs() > 1e-12 && dd.abs() > 1e-12 {
+                            let u =
+                                (-20.0 / (std::f64::consts::LN_10 * dd) - a0 / df).clamp(0.0, 1.0);
+                            pmax_db = pmax_db.max(prod_db_f64(a0 + df * u, b0 + dd * u));
+                        }
+                        pmax_db + 1.0e-9
+                    } else {
+                        prod_db_f64(seg_fade_ub, seg_db_ub)
+                    };
+                    max_prod_db = max_prod_db.max(seg_prod_db);
                 }
+
+                bounds.variant_inst_bounds[vi][lp.index()] = any_alive.then_some(LiveParamBound {
+                    max_fade,
+                    max_db,
+                    max_abs_db,
+                    max_prod_db,
+                });
             }
-
-            let single_unmapped_pair = fades.len() == 1
-                && vols.len() == 1
-                && fades[0].inner.map.is_none()
-                && vols[0].inner.map.is_none()
-                && fades[0].curve_sorted
-                && vols[0].curve_sorted;
-
-            for win in bps.windows(2) {
-                let x_lo = next_up_f32(win[0]);
-                let x_hi = next_down_f32(win[1]);
-                if x_lo > x_hi {
-                    continue;
-                }
-                let mut seg_fade_ub = 1.0f64;
-                let mut seg_db_ub = 0.0f64;
-                let mut seg_abs_db = 0.0f64;
-                let mut dead = false;
-                for (ci, fc) in fades.iter().enumerate() {
-                    let ub = curve_segment_ub(fc, fade_rmqs[ci].as_ref(), x_lo, x_hi, 0.0);
-                    let fv = f64::from(sanitize_f32(ub, 0.0).clamp(0.0, 1.0));
-                    if fv <= AUDIBLE_FLOOR_F64 {
-                        dead = true;
-                        break;
-                    }
-                    seg_fade_ub *= fv;
-                }
-                if dead || seg_fade_ub * lp_fade_guard <= AUDIBLE_FLOOR_F64 {
-                    continue;
-                }
-                for (ci, vc) in vols.iter().enumerate() {
-                    let ub = curve_segment_ub(vc, vol_rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
-                    let ubc = f64::from(sanitize_f32(ub, -80.0));
-                    if ubc <= -79.5 {
-                        dead = true;
-                        break;
-                    }
-                    seg_db_ub += ubc;
-                    // Every non-muting curve evaluation satisfies `-79.5 < db <= ubc`.
-                    seg_abs_db += 79.5f64.max(ubc.max(0.0));
-                }
-                if dead {
-                    continue;
-                }
-                any_alive = true;
-                max_fade = max_fade.max(seg_fade_ub);
-                max_db = max_db.max(seg_db_ub);
-                max_abs_db = max_abs_db.max(seg_abs_db);
-
-                // Exact closed-form log-space product bound for a single linear unmapped `(fade, db)`
-                // pair enclosing worst-case IEEE-754 `f32` linear-interpolation rounding directly.
-                let seg_prod_db = if single_unmapped_pair
-                    && let Some((f0_ex, f1_ex, f_err)) = fades[0].linear_segment_f64(x_lo, x_hi)
-                    && let Some((d0_ex, d1_ex, d_err)) = vols[0].linear_segment_f64(x_lo, x_hi)
-                    && (0.0..=1.0).contains(&f0_ex)
-                    && (0.0..=1.0).contains(&f1_ex)
-                    && (d0_ex + d_err).is_finite()
-                    && (d1_ex + d_err).is_finite()
-                {
-                    let a0 = (f0_ex + f_err).min(1.0 + f_err);
-                    let a1 = (f1_ex + f_err).min(1.0 + f_err);
-                    let b0 = d0_ex + d_err;
-                    let b1 = d1_ex + d_err;
-                    let df = a1 - a0;
-                    let dd = b1 - b0;
-                    let mut pmax_db = prod_db_f64(a0, b0).max(prod_db_f64(a1, b1));
-                    if df.abs() > 1e-12 && dd.abs() > 1e-12 {
-                        let u = (-20.0 / (std::f64::consts::LN_10 * dd) - a0 / df).clamp(0.0, 1.0);
-                        pmax_db = pmax_db.max(prod_db_f64(a0 + df * u, b0 + dd * u));
-                    }
-                    pmax_db + 1.0e-9
-                } else {
-                    prod_db_f64(seg_fade_ub, seg_db_ub)
-                };
-                max_prod_db = max_prod_db.max(seg_prod_db);
-            }
-
-            bounds.inst_bounds[lp.index()] = any_alive.then_some(LiveParamBound {
-                max_fade,
-                max_db,
-                max_abs_db,
-                max_prod_db,
-            });
         }
 
         // 2. Per-`gain_path` `O(K log M)` sound live dB upper bounds (only when unattached).
@@ -4130,9 +4192,9 @@ impl DiscreteRuntimeInstrument {
         if self.base_volume_db <= -79.5 || chosen.volume_db <= -79.5 {
             return false;
         }
-        let fade_guard = f32_mul_guard(self.fade_curves.len());
+        let fade_guard = f32_mul_guard(self.fade_curves.len() + chosen.fade_curves.len());
         let mut fixed_fade = 1.0f64;
-        for fc in &self.fade_curves {
+        for fc in self.fade_curves.iter().chain(&chosen.fade_curves) {
             if LiveParam::from_name(fc.param_name()).is_none() {
                 let fv = f64::from(sanitize_f32(fc.eval(p.get(fc.param_name())), 0.0).clamp(0.0, 1.0));
                 if fv <= AUDIBLE_FLOOR_F64 {
@@ -4146,7 +4208,7 @@ impl DiscreteRuntimeInstrument {
         }
         let mut fixed_db = f64::from(self.base_volume_db) + f64::from(chosen.volume_db);
         let mut abs_db_sum = f64::from(self.base_volume_db).abs() + f64::from(chosen.volume_db).abs();
-        for vc in &self.volume_db_curves {
+        for vc in self.volume_db_curves.iter().chain(&chosen.volume_db_curves) {
             if LiveParam::from_name(vc.param_name()).is_none() {
                 let db = f64::from(sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0));
                 if db <= -79.5 {
@@ -4160,7 +4222,10 @@ impl DiscreteRuntimeInstrument {
         let mut max_db = fixed_db;
         let mut max_fade = fixed_fade;
         let mut max_prod_db = prod_db_f64(fixed_fade, fixed_db);
-        for bound_opt in self.live_bounds.inst_bounds {
+        let Some(v_bounds) = self.live_bounds.variant_inst_bounds.get(variant_idx).copied() else {
+            return false;
+        };
+        for bound_opt in v_bounds {
             let Some(b) = bound_opt else {
                 return false;
             };
@@ -4176,9 +4241,12 @@ impl DiscreteRuntimeInstrument {
         if !abs_db_sum.is_finite() || abs_db_sum > 1.0e30 {
             return true;
         }
-        // Higham `f32` summation reassociation bound across all `2 + volume_db_curves.len()` terms
+        // Higham `f32` summation reassociation bound across all `2 + inst + variant` dB terms
         // (encloses any authored vs grouped evaluation order at `-79.5 dB` and in linear gain).
-        let inst_db_err = f32_sum_err(2 + self.volume_db_curves.len(), abs_db_sum);
+        let inst_db_err = f32_sum_err(
+            2 + self.volume_db_curves.len() + chosen.volume_db_curves.len(),
+            abs_db_sum,
+        );
         let max_db_ub = max_db + inst_db_err;
         let max_fade_ub = (max_fade * fade_guard).min(1.0);
         if max_db_ub <= -79.5 || max_fade_ub <= AUDIBLE_FLOOR_F64 {
@@ -4522,6 +4590,7 @@ impl FmodDiscreteRuntime {
                 .map(CompiledBoundCurve::from_bound)
                 .collect();
             let live_bounds = DiscreteRuntimeInstrument::build_live_upper_bounds(
+                &variants,
                 &fade_curves,
                 &volume_db_curves,
                 &gain_paths,
@@ -4882,7 +4951,6 @@ impl FmodDiscreteRuntime {
         let mut newest_promoted: Option<(u64, FmodEvalParams)> = None;
         let mut newest_audible: Option<(u64, FmodEvalParams)> = None;
         let mut owner_voice_audible = false;
-        self.modulators.update_params(live);
         for v in self.active_voices.iter_mut().flatten() {
             let was_audible = v.gain > 1e-5;
             let mut vp = v.trigger_params;
@@ -4944,6 +5012,9 @@ impl FmodDiscreteRuntime {
         p.car_speed_kmh = live.car_speed_kmh;
         p.rpms = live.rpms;
         self.param_slewer.apply_current_slots(&mut p);
+        // `REG-A3b-5`: feed merged `(last_trigger_params + 4 live params + slewer)` into discrete
+        // modulators so trigger-time parameters (`state`, `exhaustpop`, `valve`) are not clobbered to `0.0`.
+        self.modulators.update_params(&p);
         for t in &mut self.tracks {
             t.update_gains(&p);
         }
@@ -5012,9 +5083,6 @@ impl FmodDiscreteRuntime {
             modulators,
             ..
         } = self;
-        if !had_audible_or_tail {
-            modulators.update_params(p);
-        }
         for (inst_idx, inst) in instruments.iter_mut().enumerate() {
             let mut eligible = true;
             for (pname, start, end, half_open_end) in &inst.range_gates {
@@ -5131,6 +5199,9 @@ impl FmodDiscreteRuntime {
             // Never let silent virtual voices stomp shared bus faders of actively audible voices
             // or any still-draining ringout tail from an earlier generation.
             if triggered_audible || !had_audible_or_tail {
+                // `REG-A3b-5`: update discrete modulator curves for overlapping audible triggers
+                // (while still preventing silent virtual voices from stomping active bus/modulator state).
+                self.modulators.update_params(p);
                 for t in &mut self.tracks {
                     t.update_gains(p);
                 }
@@ -7848,15 +7919,18 @@ mod unsorted_lookup_tests {
                 param_curves: Vec::new(),
             },
         };
-        // With `sample_index: Some(1)` on AHDSR, Randomizer, and LFO while active `sample_idx == 0`:
+        // With `sample_index: Some(1)` on AHDSR, Randomizer, and LFO while active `sample_idx == 0`
+        // (selected deterministically via `Sequential` playlist mode after `REG-A3b-4`):
         // `mod_rand_vol_db` must stay 0.0 AND `step_layer_mod` must return `(1.0, 1.0)` (no mute/attenuation)!
-        let mut cont_muit_miss = FmodContinuousEvent::from_graph_with_modulators(
+        let mut cont_muit_miss = FmodContinuousEvent::from_graph_with_extras(
             &ev_muit_cont,
             &[
                 sample1_only_ahdsr.clone(),
                 sample1_rand_vol.clone(),
                 sample1_lfo_att.clone(),
             ],
+            &[],
+            &[FmodPlaylistPlayMode::Sequential],
             &[],
             &pool2,
             48_000.0,
@@ -8511,7 +8585,7 @@ mod unsorted_lookup_tests {
             master_post_effects: Vec::new(),
             param_seek_speeds: Vec::new(),
         };
-        let mut cev = FmodContinuousEvent::from_graph_with_modulators(&ev_rel, &[ahdsr_rel], &[], &pool, sr).unwrap();
+        let mut cev = FmodContinuousEvent::from_graph_with_modulators(&ev_rel, std::slice::from_ref(&ahdsr_rel), &[], &pool, sr).unwrap();
         let p_in = FmodEvalParams { rpms: 3000.0, ..Default::default() };
         let p_out = FmodEvalParams { rpms: 500.0, ..Default::default() };
         cev.update_targets(p_in);
@@ -8534,8 +8608,11 @@ mod unsorted_lookup_tests {
             "A3b-O1-3: AHDSR release must decay smoothly (steady={steady_l:.4}, mid={mid_rel_l:.4}, end={end_rel_l:.5})"
         );
 
-        // A3b-O1-2: Discrete voice AHDSR `mod_vol_gain` is NOT clobbered to `1.0` by `update_listener_bus_gains_with_dt`.
-        let ahdsr_disc = FmodEventModulatorBinding {
+        // A3b-O1-2 + REG-A3b-5: Discrete voice `Randomizer` `mod_vol_gain` is NOT clobbered back
+        // to `1.0` by `update_listener_bus_gains_with_dt`, discrete LFO (`pid=0`) steps during
+        // `next_stereo_sample`, and `update_listener_bus_gains_with_dt` preserves trigger-time
+        // discrete params (`exhaustpop`) instead of clobbering LFO rate curves to `0.0`.
+        let rand_disc = FmodEventModulatorBinding {
             instrument_index: Some(0),
             sample_index: None,
             property_id: 0,
@@ -8543,20 +8620,38 @@ mod unsorted_lookup_tests {
                 guid: FmodGuid([0x32; 16]),
                 owner_guid: FmodGuid([0x31; 16]),
                 property_id: 0,
-                kind: FmodModulatorKind::Ahdsr {
-                    initial_value: -20.0,
-                    peak_value: -20.0,
-                    sustain_value: -20.0,
-                    final_value: -20.0,
-                    attack_time_ms: 0.0,
-                    hold_time_ms: 500.0,
-                    decay_time_ms: 0.0,
-                    release_time_ms: 0.0,
-                    attack_shape: 0.0,
-                    decay_shape: 0.0,
-                    release_shape: 0.0,
-                },
+                kind: FmodModulatorKind::Randomizer { amount: 24.0 },
                 param_curves: Vec::new(),
+            },
+        };
+        let lfo_disc = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: None,
+            property_id: 0,
+            modulator: FmodModulator {
+                guid: FmodGuid([0x33; 16]),
+                owner_guid: FmodGuid([0x31; 16]),
+                property_id: 0,
+                kind: FmodModulatorKind::Lfo {
+                    shape: 0,
+                    rate_hz: 0.0,
+                    depth: 12.0,
+                    phase_deg: 0.0,
+                    direction: 0.0,
+                },
+                param_curves: vec![(
+                    27,
+                    FmodBoundCurve {
+                        param_name: "exhaustpop".into(),
+                        curve: FmodCurve {
+                            points: vec![
+                                FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                                FmodCurvePoint { x: 1.0, y: 20.0, shape: 0.0, point_type: 0 },
+                            ],
+                        },
+                        map: None,
+                    },
+                )],
             },
         };
         let ev_disc = FmodEventGraph {
@@ -8595,9 +8690,11 @@ mod unsorted_lookup_tests {
             master_post_effects: Vec::new(),
             param_seek_speeds: Vec::new(),
         };
-        let mut drt = FmodDiscreteRuntime::from_graph_with_extras(
+        // 1) Pure Randomizer test: draw `mod_vol_gain != 1.0`, call `update_listener_bus_gains_with_dt`,
+        //    and verify active voice keeps `mod_vol_gain` (fails on `e52162e` where gain resets to `1.0`).
+        let mut drt_rand = FmodDiscreteRuntime::from_graph_with_extras(
             &ev_disc,
-            &[ahdsr_disc],
+            &[rand_disc],
             &[],
             &[],
             &[],
@@ -8605,16 +8702,211 @@ mod unsorted_lookup_tests {
             sr,
         )
         .unwrap();
-        assert!(drt.trigger(&p_in, 0.0, 1.0));
-        drt.update_listener_bus_gains_with_dt(&p_in, 0.01);
-        let mut max_disc = 0.0f32;
-        for _ in 0..128 {
-            let (l, _) = drt.next_stereo_sample(sr, 1.0);
-            max_disc = max_disc.max(l.abs());
+        assert!(drt_rand.trigger(&p_in, 0.0, 1.0));
+        let pre_gain = drt_rand.active_voices[0].as_ref().unwrap().gain;
+        let mod_vol_gain = drt_rand.active_voices[0].as_ref().unwrap().mod_vol_gain;
+        assert!(
+            (mod_vol_gain - 1.0).abs() > 0.05,
+            "REG-A3b-5: randomizer must produce non-unity mod_vol_gain, got {mod_vol_gain}"
+        );
+        drt_rand.update_listener_bus_gains_with_dt(&p_in, 0.01);
+        let post_gain = drt_rand.active_voices[0].as_ref().unwrap().gain;
+        assert!(
+            (post_gain - pre_gain).abs() < 1e-4,
+            "REG-A3b-5: update_listener_bus_gains must preserve randomizer mod_vol_gain ({post_gain} vs {pre_gain})"
+        );
+        // 2) Discrete LFO + merged trigger param (`exhaustpop = 1.0` -> rate 20 Hz, NOT clobbered to 0 Hz).
+        let mut drt_lfo = FmodDiscreteRuntime::from_graph_with_extras(
+            &ev_disc,
+            &[lfo_disc],
+            &[],
+            &[],
+            &[],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        let p_pop = FmodEvalParams { exhaustpop: 1.0, ..p_in };
+        let p_live_zero_pop = FmodEvalParams { exhaustpop: 0.0, ..p_in };
+        assert!(drt_lfo.trigger(&p_pop, 0.0, 1.0));
+        drt_lfo.update_listener_bus_gains_with_dt(&p_live_zero_pop, 0.01);
+        let (mut lfo_min, mut lfo_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for _ in 0..2400 {
+            let (l, _) = drt_lfo.next_stereo_sample(sr, 1.0);
+            lfo_min = lfo_min.min(l);
+            lfo_max = lfo_max.max(l);
         }
         assert!(
-            max_disc > 0.05 && max_disc < 0.15,
-            "A3b-O1-2: discrete AHDSR -20 dB mod_vol_gain must survive update_listener_bus_gains (peak={max_disc:.4})"
+            lfo_max - lfo_min > 0.5,
+            "REG-A3b-5: discrete LFO driven by trigger-time exhaustpop=1 must modulate gain even after live update with exhaustpop=0 (range={lfo_min:.3}..{lfo_max:.3})"
+        );
+
+        // REG-A3b-1: Cross-fader folding in `FmodRuntimeBus::from_node` commutes `ChannelMix`
+        // (`output_grouping = 7`) from `post_effects` into `pre_effects` multi-ch `ConvolutionReverb`
+        // even when `dry_db = 0.0` (active dry).
+        let mut ir4_pcm = vec![0i16; 4 * 64];
+        ir4_pcm[2] = i16::MAX;
+        ir4_pcm[3] = i16::MAX;
+        let conv_fx_node = rbr_formats::fmod_studio::FmodBusEffect {
+            guid: FmodGuid([0x51; 16]),
+            dsp_type: 32,
+            bypassed: false,
+            kind: rbr_formats::fmod_studio::FmodDspEffectKind::ConvolutionReverb {
+                wet_db: 0.0,
+                dry_db: 0.0,
+                linked: false,
+                ir_bytes_len: 2 + 4 * 64 * 2,
+                ir: Some(Arc::new(rbr_formats::fmod_studio::FmodConvolutionIr {
+                    channels: 4,
+                    pcm_i16: ir4_pcm,
+                })),
+                wet_db_curves: Vec::new(),
+            },
+            param_curves: Vec::new(),
+        };
+        let cm_fx_node = rbr_formats::fmod_studio::FmodBusEffect {
+            guid: FmodGuid([0x52; 16]),
+            dsp_type: 33,
+            bypassed: false,
+            kind: rbr_formats::fmod_studio::FmodDspEffectKind::ChannelMix {
+                output_grouping: 7,
+                gain_db: [0.0, -6.0206, -80.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                output_ch: [0, 1],
+            },
+            param_curves: Vec::new(),
+        };
+        let bus_node = rbr_formats::fmod_studio::FmodBusNode {
+            guid: FmodGuid([0x50; 16]),
+            pre_ops: vec![rbr_formats::fmod_studio::FmodBusOp::Dsp(conv_fx_node.clone())],
+            pre_effects: vec![conv_fx_node],
+            pre_sends: Vec::new(),
+            volume_db: 0.0,
+            volume_db_curves: Vec::new(),
+            post_ops: vec![rbr_formats::fmod_studio::FmodBusOp::Dsp(cm_fx_node.clone())],
+            post_effects: vec![cm_fx_node],
+            post_sends: Vec::new(),
+        };
+        let ret_map: HashMap<FmodGuid, usize> = HashMap::new();
+        let mut rbus = FmodRuntimeBus::from_node(&bus_node, &ret_map, sr);
+        assert!(
+            rbus.post_ops.is_empty(),
+            "REG-A3b-1: post_effects ChannelMix (grouping=7) must commute across fader into pre_effects active-dry ConvolutionReverb"
+        );
+        let mut ret_acc: Vec<[f32; 2]> = Vec::new();
+        let (bl, br) = rbus.process_stereo(1.0, 1.0, sr, &mut ret_acc, None);
+        assert!(
+            (bl - 1.0).abs() < 0.02 && (br - 0.5).abs() < 0.02,
+            "REG-A3b-1: commuted bus must trim dry L/R on sample 0 (bl={bl:.4}, br={br:.4})"
+        );
+        let (mut bus_wet_l, mut bus_wet_r) = (0.0f32, 0.0f32);
+        for _ in 0..1024 {
+            let (wl, wr) = rbus.process_stereo(0.0, 0.0, sr, &mut ret_acc, None);
+            bus_wet_l = bus_wet_l.max(wl.abs());
+            bus_wet_r = bus_wet_r.max(wr.abs());
+        }
+        assert!(
+            bus_wet_l < 0.01 && (bus_wet_r - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.04,
+            "REG-A3b-1: commuted bus must mute ch2 wet L ({bus_wet_l:.4}) and preserve ch3 wet R ({bus_wet_r:.4})"
+        );
+
+        // REG-A3b-2: Finite `loop_count = 0` instrument with volume AHDSR release re-arms and
+        // re-triggers cleanly after release finishes (instead of staying `Exhausted`).
+        let mut ev_fin_rel = ev_rel.clone();
+        ev_fin_rel.instruments[0].looping = false;
+        ev_fin_rel.instruments[0].loop_count = 0;
+        let mut rt_fin_rel = FmodContinuousEvent::from_graph_with_extras(
+            &ev_fin_rel,
+            &[ahdsr_rel],
+            &[],
+            &[],
+            &[],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        rt_fin_rel.update_targets(p_in);
+        for _ in 0..256 {
+            let _ = rt_fin_rel.next_stereo_sample(sr, 0.05, 1.0);
+        }
+        rt_fin_rel.update_targets(p_out); // Enter release while finite_state == Exhausted (after 128-sample clip finished)
+        for _ in 0..6_000 {
+            let _ = rt_fin_rel.next_stereo_sample(sr, 0.05, 1.0); // Release finishes completely
+        }
+        // Re-open gate immediately on the next control block: must re-arm & re-trigger audibly!
+        rt_fin_rel.update_targets(p_in);
+        let mut retrigger_peak = 0.0f32;
+        for _ in 0..128 {
+            let (l, _) = rt_fin_rel.next_stereo_sample(sr, 0.05, 1.0);
+            retrigger_peak = retrigger_peak.max(l.abs());
+        }
+        assert!(
+            retrigger_peak > 0.25,
+            "REG-A3b-2: finite instrument must re-arm & re-trigger after AHDSR release completes (peak={retrigger_peak:.4})"
+        );
+
+        // REG-A3b-4: Virtual-voice admission sees child variant `Distance` curve (admitting a
+        // silent-at-far-distance voice that becomes audible when listener moves closer), and
+        // `SlewParamSlot::from_name_lower(\"speed\")` returns `None` (`REG-A3b-6`).
+        assert_eq!(SlewParamSlot::from_name_lower("speed"), None);
+        assert_eq!(SlewParamSlot::from_name_lower("car_speed"), Some(SlewParamSlot::CarSpeedKmh));
+        let child_dist_curve = FmodSamplePropCurve {
+            instrument_index: 0,
+            sample_index: 2,
+            property_id: 0,
+            curve: FmodBoundCurve {
+                param_name: "Distance".into(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                        FmodCurvePoint { x: 50.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        };
+        let mut drt_child = FmodDiscreteRuntime::from_graph_with_extras(
+            &ev_disc,
+            &[],
+            &[],
+            &[],
+            &[child_dist_curve],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        let p_far = FmodEvalParams { distance_m: 100.0, ..p_in };
+        assert!(
+            drt_child.trigger(&p_far, 0.0, 1.0),
+            "REG-A3b-4: discrete voice whose sole live Distance curve is on child variant must be virtually admitted at distance=100"
+        );
+        let p_near = FmodEvalParams { distance_m: 0.0, ..p_in };
+        drt_child.update_listener_bus_gains_with_dt(&p_near, 0.01);
+        assert!(
+            drt_child.active_voices[0].as_ref().is_some_and(|v| v.gain > 0.5),
+            "REG-A3b-4: virtually admitted child-curve voice must promote when listener moves to distance=0"
+        );
+        // REG-A3b-4 (part 2): Continuous looping `Sequential` playlist (`loop_count == -1`) starts on
+        // variant `0` on rising edge even when variant `1` has higher weight (99.0 vs 1.0).
+        let mut ev_cont_seq = ev_rel.clone();
+        ev_cont_seq.instruments[0].is_playlist = true;
+        ev_cont_seq.instruments[0].samples = vec![
+            FmodSampleRef { snd_index: 0, sample_index: 0, sample_name: "v0".into(), weight: 1.0, volume_db: 0.0, pitch_semitones: 0.0 },
+            FmodSampleRef { snd_index: 0, sample_index: 2, sample_name: "v2".into(), weight: 99.0, volume_db: 0.0, pitch_semitones: 0.0 },
+        ];
+        let mut rt_cont_seq = FmodContinuousEvent::from_graph_with_extras(
+            &ev_cont_seq,
+            &[],
+            &[],
+            &[FmodPlaylistPlayMode::Sequential],
+            &[],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        rt_cont_seq.update_targets(p_in);
+        assert_eq!(
+            rt_cont_seq.layers[0].active_variant, 0,
+            "REG-A3b-4: continuous looping Sequential playlist must pick variant 0 on rising edge (not max-weight variant 1)"
         );
 
         // A3b-O1-8: `Sequential` playlist walks variants `0 -> 1 -> 2` regardless of `random_draw`,

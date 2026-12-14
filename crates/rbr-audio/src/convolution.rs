@@ -395,28 +395,61 @@ fn fold_fmod_ir_to_stereo_with_gains(
                 (c0 + FRAC_1_SQRT_2 * c2, c1 + FRAC_1_SQRT_2 * c3)
             }
             5 => {
-                // FMOD 5.0 (FL, FR, C, RL, RR) -> Stereo:
+                // FMOD 5.0 (FL, FR, C, RL, RR) -> Stereo (`REG-A3b-1`: applies per-channel trims `g[0..5]`):
                 // `L = FL + 0.7071*C + 0.7071*RL`, `R = FR + 0.7071*C + 0.7071*RR`.
-                let c0 = f32::from(frame[0]) * SCALE_I16;
-                let c1 = f32::from(frame[1]) * SCALE_I16;
-                let c2 = f32::from(frame[2]) * SCALE_I16;
-                let c3 = f32::from(frame[3]) * SCALE_I16;
-                let c4 = f32::from(frame[4]) * SCALE_I16;
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c3 = f32::from(frame[3]) * SCALE_I16 * g[3];
+                let c4 = f32::from(frame[4]) * SCALE_I16 * g[4];
                 (
                     c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c3,
                     c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4,
                 )
             }
+            6 => {
+                // FMOD 5.1 (FL, FR, C, LFE, RL, RR) -> Stereo (drops LFE ch3, applies `g[0..6]`):
+                // `L = FL + 0.7071*C + 0.7071*RL`, `R = FR + 0.7071*C + 0.7071*RR`.
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c4 = f32::from(frame[4]) * SCALE_I16 * g[4];
+                let c5 = f32::from(frame[5]) * SCALE_I16 * g[5];
+                (
+                    c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4,
+                    c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c5,
+                )
+            }
+            12 => {
+                // FMOD 7.1.4 (FL, FR, C, LFE, RL, RR, SL, SR, TFL, TFR, TRL, TRR) -> Stereo:
+                // Bed matches 7.1 matrix with `g[0..8]`; height pairs (8..12) fold at `0.7071`.
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c4 = f32::from(frame[4]) * SCALE_I16 * g[4];
+                let c5 = f32::from(frame[5]) * SCALE_I16 * g[5];
+                let c6 = f32::from(frame[6]) * SCALE_I16 * g[6];
+                let c7 = f32::from(frame[7]) * SCALE_I16 * g[7];
+                let c8 = f32::from(frame[8]) * SCALE_I16;
+                let c9 = f32::from(frame[9]) * SCALE_I16;
+                let c10 = f32::from(frame[10]) * SCALE_I16;
+                let c11 = f32::from(frame[11]) * SCALE_I16;
+                (
+                    c0 + FRAC_1_SQRT_2 * (c2 + c4 + c8 + c10) + 0.596 * c6,
+                    c1 + FRAC_1_SQRT_2 * (c2 + c5 + c9 + c11) + 0.596 * c7,
+                )
+            }
             _ => {
-                let mut l_acc = f32::from(frame[0]) * SCALE_I16;
-                let mut r_acc = f32::from(frame[1]) * SCALE_I16;
+                let mut l_acc = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let mut r_acc = f32::from(frame[1]) * SCALE_I16 * g[1];
                 if ch >= 3 {
-                    let c = f32::from(frame[2]) * SCALE_I16 * FRAC_1_SQRT_2;
+                    let c = f32::from(frame[2]) * SCALE_I16 * g[2] * FRAC_1_SQRT_2;
                     l_acc += c;
                     r_acc += c;
                 }
                 for (ci, &sample) in frame.iter().enumerate().skip(4) {
-                    let v = f32::from(sample) * SCALE_I16 * FRAC_1_SQRT_2;
+                    let gi = g.get(ci).copied().unwrap_or(1.0);
+                    let v = f32::from(sample) * SCALE_I16 * gi * FRAC_1_SQRT_2;
                     if ci.is_multiple_of(2) {
                         l_acc += v;
                     } else {

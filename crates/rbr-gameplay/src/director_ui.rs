@@ -1008,6 +1008,9 @@ impl DcController {
             self.tutorial.active = false;
             self.core.memorial_active = false;
             self.core.deactivate();
+            // `REG-A4-3` (`0x10024cd8..0x10024d37`): clear any residual toast (including the one
+            // `deactivate()` pushes) so disabled plugin never freezes a permanent toast overlay.
+            self.core.toast = None;
             return;
         }
         // Process hold-to-repeat pulses for Left/Right menu value sliders (`0x1004f5b0`)
@@ -2833,6 +2836,17 @@ impl DcController {
             return DcOverlaySnapshot::default();
         }
         let c = &self.core;
+        // Exact `DirectorsCut.dll!0x10024673..0x1002467a` (`DrawOverlay`, `REG-A4-3`): when
+        // `!is_enabled`, suppress all in-stage overlays (including any residual toast/tutorial/help)
+        // while keeping the FrontEnd Plugins->Directors Cut backdrop (`0x10028520`) intact.
+        if !c.config.is_enabled {
+            return DcOverlaySnapshot {
+                active: in_frontend_dc_page,
+                menu_background_opacity: c.config.menu_background_opacity,
+                frontend_plugin_backdrop: in_frontend_dc_page,
+                ..DcOverlaySnapshot::default()
+            };
+        }
         let hk = &c.hotkeys;
 
         let shortcuts_footer = if c.active && c.show_main_menu {
@@ -3309,21 +3323,62 @@ mod tests {
     #[test]
     fn full_game_outer_r1_a4_6_disabled_plugin_consumes_zero_input_and_ticks() {
         let mut ctl = DcController::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_ui_a4_o1_6")));
-        ctl.core.config.is_enabled = false;
         ctl.core.config.skip_tutorial = false;
         let car = DcCarSample {
             origin_phys: Vec3::ZERO,
             orientation_phys: glam::Quat::IDENTITY,
             stage_dist_m: 0.0,
         };
+        // Pre-activate every overlay/runtime state and hold a hotkey before disabling (`REG-A4-3`/`REG-A4-4`).
+        ctl.core.activate_camera(DcCameraId::Freecam, &car, None, true);
+        assert!(ctl.on_key_down(dc_vk::F9, false, true));
+        assert!(ctl.hotkeys_mgr.is_key_down(dc_vk::F9));
+        ctl.tutorial.active = true;
+        ctl.core.memorial_active = true;
+        ctl.core.push_toast("Pre-existing toast", 5.0);
+
+        // Disable plugin: before tick, `build_overlay_snapshot` must already suppress in-stage overlays
+        // (`REG-A4-3`), while preserving the FrontEnd plugin backdrop (`0x10028520`).
+        ctl.core.config.is_enabled = false;
+        assert!(!ctl.build_overlay_snapshot(false, false).active);
+        let fe_snap = ctl.build_overlay_snapshot(true, false);
+        assert!(fe_snap.active && fe_snap.frontend_plugin_backdrop && fe_snap.toast.is_none());
+
         assert!(!ctl.wants_vk_now(dc_vk::F9, false, true));
         assert!(!ctl.wants_vk_now(dc_vk::TAB, false, true));
         assert!(!ctl.on_key_down(dc_vk::F9, false, true));
         assert!(!ctl.on_key_up(dc_vk::F9, &car, None, 41, true, false));
         assert!(!ctl.on_key_down(dc_vk::F9, true, false));
         assert!(!ctl.on_key_up(dc_vk::F9, &car, None, 0, false, true));
-        assert!(!ctl.core.active);
-        assert!(!ctl.tutorial.active);
-        assert!(!ctl.core.memorial_active);
+
+        // Actually run `ctl.tick(...)` (`REG-A4-4`): must deactivate core, tutorial, memorial,
+        // release held keys, and clear toast!
+        let ctx = DcFrameContext {
+            dt_s: 1.0 / 60.0,
+            replay_time_s: 1.0,
+            replay_speed: 1.0,
+            replay_paused: false,
+            is_replay: true,
+            is_driving_or_replay: true,
+            is_btb_stage: false,
+            stage_id: 41,
+            car_slot: 0,
+            aspect: 16.0 / 9.0,
+            window_focused: true,
+            car,
+            car_chase_offset: None,
+            car_helmet_ahead: None,
+            car_autofov_ahead: None,
+        };
+        ctl.tick(&ctx, DcFreecamInput::default(), None);
+        assert!(!ctl.core.active, "REG-A4-4: tick with !is_enabled must deactivate core");
+        assert!(!ctl.tutorial.active, "REG-A4-4: tick with !is_enabled must close tutorial");
+        assert!(!ctl.core.memorial_active, "REG-A4-4: tick with !is_enabled must clear memorial_active");
+        assert!(
+            !ctl.hotkeys_mgr.is_key_down(dc_vk::F9),
+            "REG-A4-4: tick with !is_enabled must release held DC hotkeys"
+        );
+        assert!(ctl.core.toast.is_none(), "REG-A4-3: tick with !is_enabled must clear residual toast");
+        assert!(!ctl.build_overlay_snapshot(false, false).active);
     }
 }

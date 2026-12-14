@@ -6820,5 +6820,74 @@ OutsideVolume = 0.0
         eng.dc_ambient_slot = 3;
         eng.reset_stage_audio_for_state(&st);
         assert_eq!(eng.shared_params.dc_ambient_slot.load(Ordering::Relaxed), 0);
+
+        // REG-A3a-3 (`A3a-O1-1`): `AudioEngine::update_replay` uses `speed_mps.abs()` for
+        // `wheel_speeds_kmh` so reversing (`-10.0 m/s`) does not create false locked-wheel slip.
+        eng.update_replay(2000.0, 0.2, -10.0, false, false);
+        let (snap, _) = eng.shared_params.load_with_gen();
+        assert!(
+            (snap.speed_mps - 10.0).abs() < 1e-4,
+            "REG-A3a-3: update_replay(-10 m/s) must publish speed_mps=10.0, got {}",
+            snap.speed_mps
+        );
+        assert!(
+            snap.wheel_speeds_kmh.iter().all(|&w| (w - 36.0).abs() < 1e-3),
+            "REG-A3a-3: update_replay(-10 m/s) must publish wheel_speeds_kmh=[36.0; 4], got {:?}",
+            snap.wheel_speeds_kmh
+        );
+        assert!(
+            snap.wheel_slips.iter().all(|&s| s.abs() < 1e-3),
+            "REG-A3a-3: update_replay(-10 m/s) must publish zero wheel_slips, got {:?}",
+            snap.wheel_slips
+        );
+
+        // REG-A3a-2 (`A3a-O1-5`): `gravel_pings` loads loose-first up to 21 clips (falling back to
+        // all 21 in `audio.dat`), and `countdown` falls back to `audio.dat` (`game/{go,one,two,three}.wav`)
+        // when loose `Audio/Game/*.wav` files are absent.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let dat_path = root.join("audio.dat");
+        if dat_path.is_file() {
+            let dat_bytes = std::fs::read(&dat_path).expect("read audio.dat");
+            let archive = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+            let tmp_empty = std::env::temp_dir().join(format!(
+                "rbr_reg_a3a_2_empty_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_empty);
+            std::fs::create_dir_all(&tmp_empty).unwrap();
+
+            let (amb_dat, _, _, _) =
+                load_ambient_clips(&tmp_empty, Some((&dat_bytes, &archive)), None);
+            assert_eq!(
+                amb_dat.gravel_pings.len(),
+                21,
+                "REG-A3a-2: audio.dat fallback must load all 21 gravel_pings (not capped at 8)"
+            );
+            let sfx_dat = load_sound_effect_bank(&tmp_empty, Some((&dat_bytes, &archive)), 48_000, "E");
+            assert!(
+                sfx_dat.countdown.iter().all(Option::is_some),
+                "REG-A3a-2: countdown must load Go/One/Two/Three.wav from audio.dat when loose files are absent"
+            );
+
+            // Loose `Audio/Impact/Grus/*.wav` (12 clips > old cap 8) must take precedence over `audio.dat`.
+            let grus_dir = tmp_empty.join("Audio/Impact/Grus");
+            std::fs::create_dir_all(&grus_dir).unwrap();
+            let sample_wav = archive
+                .find_by_path_suffix("impact/grus/01.wav")
+                .or_else(|| archive.find_by_path_suffix("game/go.wav"))
+                .and_then(|e| archive.entry_bytes(&dat_bytes, e))
+                .expect("sample wav in audio.dat");
+            for idx in 1..=12u32 {
+                std::fs::write(grus_dir.join(format!("{idx:02}.wav")), sample_wav).unwrap();
+            }
+            let (amb_loose, _, _, _) =
+                load_ambient_clips(&tmp_empty, Some((&dat_bytes, &archive)), None);
+            assert_eq!(
+                amb_loose.gravel_pings.len(),
+                12,
+                "REG-A3a-2: loose Audio/Impact/Grus (12 clips) must override audio.dat (21) and exceed cap 8"
+            );
+            let _ = std::fs::remove_dir_all(&tmp_empty);
+        }
     }
 }

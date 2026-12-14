@@ -875,22 +875,80 @@ mod tests {
 
     #[test]
     fn full_game_outer_r1_a5_1_and_2_tutorial_retail_clearance_and_rec_badge() {
-        // A5-O1-1: Retail Tutorial modal `0.76 * sh` wide clears BOTH left `example_menu` AND right Page 8 compass
-        // across `1280x720`, `1920x1080`, and `2560x1440` (`0x1008798c..0x10087ab4`).
+        // A5-O1-1 + A5-O1-1-R1: Invoke real `draw_directorscut_overlay` on Page 5 (example menu +
+        // action note) and Page 8 (Car Compass) across `1280x720`, `1920x1080`, `2560x1440`, and
+        // assert emitted pixel quad bounds clear both left `example_menu`/`action_note` AND right compass!
+        let mut atlas_full = DirectorsCutHudAtlas::empty();
+        atlas_full.has_compass = true;
+        let modal_bg_col = dc_rgba(0, 0, 0, 210);
+        let ex_menu_bg_col = dc_rgba(0, 0, 0, 160);
+        let ex_note_bg_col = dc_rgba(20, 40, 20, 220);
+        let color_eq = |a: [f32; 4], b: [f32; 4]| {
+            (0..4).all(|i| (a[i] - b[i]).abs() < 1e-3)
+        };
         for (sw, sh) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0), (2560.0, 1440.0)] {
-            let unit = (sh / 720.0).max(0.5) * dc_res_scale(sh);
-            let modal_w = (sh * 0.76).min((sw - 16.0).max(160.0));
-            let modal_left = (sw - modal_w) * 0.5;
-            let modal_right = modal_left + modal_w;
-            let example_menu_right = 18.0 * unit + 260.0 * unit;
-            let compass_left = sw - sh * 0.26 - sh * 0.09;
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let mut batch = HudBatch::new_for_test(sw, sh, &mut verts, &mut inds);
+            let dc = DirectorsCutOverlay {
+                active: true,
+                menu_background_opacity: 160,
+                compass: Some((0.0, 10.0)),
+                tutorial: Some(DcHudTutorialPanel {
+                    page_idx: 4,
+                    page_count: 10,
+                    title: "Example Menu & Compass".to_string(),
+                    body: "Tutorial body".to_string(),
+                    show_pacenote_illustration: false,
+                    show_compass_example: true,
+                    show_fov_near_example: false,
+                    example_menu: Some(DcHudMenuPanel {
+                        title: "Example Menu".to_string(),
+                        rows: vec![DcHudMenuRow {
+                            label: "Item 1".to_string(),
+                            value: "42".to_string(),
+                            enabled: true,
+                            selected: true,
+                        }],
+                        tooltip: "Tooltip".to_string(),
+                    }),
+                    example_action_note: Some("Press Left/Right".to_string()),
+                }),
+                ..Default::default()
+            };
+            draw_directorscut_overlay(&mut batch, &dc, &atlas_full, sw, sh);
+
+            let mut modal_left = f32::INFINITY;
+            let mut modal_right = f32::NEG_INFINITY;
+            let mut ex_right = f32::NEG_INFINITY;
+            let mut compass_left = f32::INFINITY;
+            for v in &verts {
+                let px = (v.pos[0] + 1.0) * 0.5 * sw;
+                if v.params[0].abs() < 0.1 {
+                    if color_eq(v.color, modal_bg_col) {
+                        modal_left = modal_left.min(px);
+                        modal_right = modal_right.max(px);
+                    } else if color_eq(v.color, ex_menu_bg_col) || color_eq(v.color, ex_note_bg_col)
+                    {
+                        ex_right = ex_right.max(px);
+                    }
+                } else if (v.params[0] - 7.0).abs() < 0.1
+                    && v.uv[0] >= dc_uv::COMPASS.0[0] - 1e-4
+                {
+                    compass_left = compass_left.min(px);
+                }
+            }
             assert!(
-                modal_left > example_menu_right + 16.0,
-                "A5-O1-1: Tutorial left {modal_left} must clear example_menu right {example_menu_right} at {sw}x{sh}"
+                modal_left.is_finite() && ex_right.is_finite() && compass_left.is_finite(),
+                "A5-O1-1-R1: expected emitted modal, example_menu, and compass quads at {sw}x{sh}"
+            );
+            assert!(
+                modal_left > ex_right + 16.0,
+                "A5-O1-1: emitted Tutorial left {modal_left:.1} must clear example_menu right {ex_right:.1} at {sw}x{sh}"
             );
             assert!(
                 modal_right < compass_left - 16.0,
-                "A5-O1-1: Tutorial right {modal_right} must clear Page 8 compass left {compass_left} at {sw}x{sh}"
+                "A5-O1-1: emitted Tutorial right {modal_right:.1} must clear Page 8 compass left {compass_left:.1} at {sw}x{sh}"
             );
         }
 

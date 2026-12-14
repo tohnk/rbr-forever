@@ -318,8 +318,23 @@ fn parse_c_atof_dc(raw: &str) -> f32 {
     let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let b = s.as_bytes();
     let mut i = 0;
+    let mut neg = false;
     if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
         i += 1;
+    }
+    // UCRT `atof` (`DirectorsCut.dll!0x100970e6`, `REG-A1-3`): recognizes case-insensitive
+    // `inf`/`infinity` -> `+/-inf` and `nan` -> `NaN` so range/finite checks restore `default`.
+    let rest = &s[i..];
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("inf") {
+        return if neg {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+    }
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("nan") {
+        return f32::NAN;
     }
     let mut has_digits = false;
     while i < b.len() && b[i].is_ascii_digit() {

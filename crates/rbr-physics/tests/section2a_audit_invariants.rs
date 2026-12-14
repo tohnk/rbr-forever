@@ -1423,12 +1423,13 @@ fn full_game_outer_r1_a2_tyre_thermal_conductance_wear_radius_and_wet_wear() {
 
     let base = TyreCompound::ngp75_compound(0); // tarmac_dry: r_carc=0.305, tread_d=0.01, w_tread=0.20, w_carc=0.225
 
-    // A2-O1-2: `NGP.dll!0x1005b060..0x1005b19e` scales conductance P_KNOTS by `(0.06615 / (w_avg * r_out)) * mass_scale`.
+    // A2-O1-2 + REG-A2-3: `NGP.dll!0x1005b060..0x1005b19e` scales conductance P_KNOTS by
+    // `(0x3d8779a6 [0.066149995] / (w_avg * r_out)) * mass_scale`.
     let light = base.with_car_ngp_overrides(1_200.0, &WheelTyreOverride::default());
-    let expected_scale = (f32::from_bits(0x3d87_78e6) / (0.2125 * 0.315)) * (1_200.0 * 0.000_714);
+    let expected_scale = (f32::from_bits(0x3d87_79a6) / (0.2125 * 0.315)) * (1_200.0 * 0.000_714);
     assert!(
-        (light.conductance_pressure_knots_pa[0] - 50_000.0 * expected_scale).abs() < 5.0,
-        "expected scaled knot0 {}, got {}",
+        (light.conductance_pressure_knots_pa[0] - 50_000.0 * expected_scale).abs() < 0.05,
+        "REG-A2-3: expected exact 0x3d8779a6 scaled knot0 {}, got {}",
         50_000.0 * expected_scale,
         light.conductance_pressure_knots_pa[0]
     );
@@ -1533,4 +1534,84 @@ fn full_game_outer_r1_a2_tyre_thermal_conductance_wear_radius_and_wet_wear() {
         fh.force_lat,
         fl.force_lat
     );
+
+    // REG-A2-1: `CarPhysicsConfig::from_documents` parses `FrontTyreCoolingFtr_NGP`,
+    // `RearTyreCoolingFtr_NGP`, and `TyreHeatFlowFtr_NGP` from `DriveOptions` (`r_*.lsp`, `NGP!0x100498d8`).
+    let empty_doc = LspDocument::parse_str("((\"(null)\"))").expect("parse empty car doc");
+    let ranges_doc = LspDocument::parse_str(
+        "((\"(null)\"\n\
+           DriveOptions\n\
+           (\"(null)\"\n\
+             FrontTyreCoolingFtr_NGP 12\n\
+             RearTyreCoolingFtr_NGP 9.7\n\
+             TyreHeatFlowFtr_NGP 650\n\
+           )\n\
+         ))\n",
+    )
+    .expect("parse synthetic DriveOptions");
+    let cfg = CarPhysicsConfig::from_documents(
+        "TestCar".to_string(),
+        StageSurface::Tarmac,
+        &empty_doc,
+        &empty_doc,
+        Some(&ranges_doc),
+        None,
+    )
+    .expect("parse CarPhysicsConfig");
+    assert_eq!(cfg.wheels[0].tyre_override.sidewall_cooling_ftr, Some(12.0));
+    assert_eq!(cfg.wheels[1].tyre_override.sidewall_cooling_ftr, Some(12.0));
+    assert_eq!(cfg.wheels[2].tyre_override.sidewall_cooling_ftr, Some(9.0));
+    assert_eq!(cfg.wheels[3].tyre_override.sidewall_cooling_ftr, Some(9.0));
+    assert_eq!(cfg.wheels[0].tyre_override.heat_flow_ftr, Some(650.0));
+    assert_eq!(cfg.wheels[2].tyre_override.heat_flow_ftr, Some(650.0));
+
+    // REG-A2-2: Worn sector (`sector_wear = 1.0`) in `VehicleSim::step_fixed` keeps wheel
+    // longitudinal reaction torque consistent with unworn `rolling_r_for_tyre` (`RBR!0x00532e1c`).
+    let root = game_root();
+    if root.join("physics.rbz").is_file() {
+        let vfs = RbrVfs::open_game_root(root).unwrap();
+        let (_, src) = resolve_physics_for_car(root, None, Some("VW Polo GTI R5")).unwrap();
+        let cfg_sim =
+            CarPhysicsConfig::load(&vfs, "VW Polo GTI R5", &src, StageSurface::Tarmac).unwrap();
+        let flat_stage = flat_test_stage(0);
+        let mut sim_fresh = VehicleSim::new(
+            cfg_sim.clone(),
+            base.clone(),
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        let mut sim_worn =
+            VehicleSim::new(cfg_sim, base.clone(), &flat_stage, Vec3::ZERO, Vec3::NEG_Y);
+        let settled = CarInputs {
+            brake: 1.0,
+            ..CarInputs::default()
+        };
+        for _ in 0..80 {
+            sim_fresh.step_fixed(&flat_stage, settled, 0.005);
+            sim_worn.step_fixed(&flat_stage, settled, 0.005);
+        }
+        sim_fresh.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+        sim_worn.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+        let r_unworn = base.outer_radius();
+        for i in 0..4 {
+            sim_fresh.state.wheels[i].angular_velocity = 15.0 / r_unworn;
+            sim_worn.state.wheels[i].angular_velocity = 15.0 / r_unworn;
+        }
+        sim_worn.set_tyre_sector_wear([[1.0; 8]; 4]);
+        let drive_in = CarInputs {
+            throttle: 0.8,
+            ..CarInputs::default()
+        };
+        sim_fresh.step_fixed(&flat_stage, drive_in, 0.005);
+        sim_worn.step_fixed(&flat_stage, drive_in, 0.005);
+        // With `rolling_r_for_tyre` used in `base_rx`, worn and fresh reaction torque differ by < 1.5%
+        // (only from contact-patch half-length change), NOT by the 3.2% worn-radius lever mismatch.
+        let rx_f = sim_fresh.state.wheels[0].long_reaction_torque_nm;
+        let rx_w = sim_worn.state.wheels[0].long_reaction_torque_nm;
+        assert!(
+            rx_f.abs() > 10.0 && ((rx_w - rx_f) / rx_f).abs() < 0.02,
+            "REG-A2-2: worn reaction torque must use unworn rolling radius (fresh={rx_f}, worn={rx_w})"
+        );
+    }
 }

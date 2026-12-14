@@ -2698,15 +2698,16 @@ impl VehicleSim {
                 // manifests in `tf.force_long`, so it is NOT added a second time here.
                 let f_tyre_tan = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
                 let f_tyre_world = hit.normal * normal_load + f_tyre_tan;
-                // Exact `rbr_sse:0x00532de2..0x00532e16` (`CTyre::SolveForces`, `RP2-1`):
+                // Exact `rbr_sse:0x00532de2..0x00532e48` (`CTyre::SolveForces`, `RP2-1`, `REG-A2-2`):
                 // hub-referenced tyre moment `M_tyre` transfers lateral/normal contact offset by
-                // `eff_r`, applies upright longitudinal reaction `-F_long * eff_r` (never adding
-                // `+wheel_drive_torque`), and adds pneumatic aligning torque `M_z`.
+                // `eff_r`, applies upright longitudinal reaction `-F_long * rolling_r_for_tyre`
+                // (unworn `[TyreState+0x4c]`, matching `T_road / rolling_r_for_tyre` in `step_tyre_forces`),
+                // and adds pneumatic aligning torque `M_z`.
                 let inclination_cos = (1.0 - camber_sin_left * camber_sin_left).max(0.25).sqrt();
                 let m_tyre_world = wheel_fwd
                     * (eff_r * inclination_cos * tf.force_lat
                         + eff_r * camber_sin_left * normal_load)
-                    + wheel_left * (-tf.force_long * eff_r)
+                    + wheel_left * (-tf.force_long * rolling_r_for_tyre)
                     + hit.normal * tf.aligning_torque_mz;
                 (hit, r_arm, v_long, normal_load, f_tyre_tan, f_tyre_world, tf, m_tyre_world)
             });
@@ -2924,9 +2925,11 @@ impl VehicleSim {
 
                 wstate.grounded = true;
                 wstate.normal_load = normal_load;
-                // Signed wheel reaction base `T_rr - T_road - I_w * alpha` (`NGP.dll!0x10049060`),
+                // Signed wheel reaction base `T_rr - T_road - I_w * alpha` (`NGP.dll!0x10049060`,
+                // `REG-A2-2`: uses unworn `rolling_r_for_tyre` matching `step_tyre_forces`),
                 // combined with current-tick brake caliper torque inside `step_powertrain`.
-                let base_rx = tf.rolling_resistance_torque - tf.force_long * eff_r - i_w * alpha_w;
+                let base_rx =
+                    tf.rolling_resistance_torque - tf.force_long * rolling_r_for_tyre - i_w * alpha_w;
                 wstate.long_reaction_torque_nm = if base_rx.is_finite() { base_rx } else { 0.0 };
                 wstate.spring_force_n = f_spring;
                 wstate.damper_force_n = f_damper_imp;
@@ -2956,7 +2959,7 @@ impl VehicleSim {
                 // `flow_lps = |v_slip_long| * sink_depth_m * tread_width * 1000.0`,
                 // `mud += flow_lps * 1e-5 * (dt * 100.0)` capped at `0.9` (`0.0` on dry tarmac).
                 if tf.sink_depth_m > 0.0 && tf.sink_depth_m.is_finite() {
-                    let v_slip_long = wstate.angular_velocity * eff_r - v_long;
+                    let v_slip_long = wstate.angular_velocity * rolling_r_for_tyre - v_long;
                     if v_slip_long.is_finite()
                         && (v_slip_long * v_long > 0.0 || v_slip_long.abs() > 0.5)
                     {

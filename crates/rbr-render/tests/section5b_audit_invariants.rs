@@ -2674,7 +2674,7 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
         "A5-R4-2: multi-texture flare batching must render white left (r={left_r},g={left_g}) and cyan right (r={right_r},g={right_g})"
     );
 
-    // 7. Parked Triples multi-view flare visibility & spherical billboard basis (`renderer.rs:5197`,
+    // 7. Parked Triples multi-view flare visibility & spherical billboard basis (`renderer.rs:5028-5055`,
     //    `live_world.rs:2450,2636-2639`): in LH Y-up (`center_fwd = -Z`, `left = +X`), a flare at
     //    `(+3.0, 0.6, -1.732)` with normal `(-0.98, 0, -0.2)` viewed from `(0, 0.6, 0)` has
     //    `dot(-center_fwd, normal) = -0.2 < 0` so single-screen culls it (`0` quads), whereas Triples

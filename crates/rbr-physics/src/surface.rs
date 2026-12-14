@@ -554,7 +554,7 @@ impl TyreCompound {
         let w_avg = 0.5
             * (sanitize_geom(out.tread_width, 0.20, 0.05, 2.0)
                 + sanitize_geom(out.carcass_width, 0.22, 0.05, 2.0));
-        let cond_p_scale = (f32::from_bits(0x3d87_78e6) / (w_avg * r_out).max(1e-4)) * mass_scale;
+        let cond_p_scale = (f32::from_bits(0x3d87_79a6) / (w_avg * r_out).max(1e-4)) * mass_scale;
         for p in &mut out.conductance_pressure_knots_pa {
             *p *= cond_p_scale;
         }

@@ -3140,27 +3140,16 @@ impl InputManager {
                         }
                     }
                     EventType::AxisChanged(_, val, code) => {
-                        if val.is_finite() {
-                            let key = (ev.id, code.into_u32());
-                            match self.raw_axes.entry(key) {
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    e.insert(val);
-                                    newly_seen_axes.insert(key);
-                                }
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    if newly_seen_axes.contains(&key) {
-                                        // Preserve the very first sample for Frame-0 capture baseline
-                                        // and defer later burst samples to next frame (`AX5-6`).
-                                        self.deferred_raw_axes.insert(key, val);
-                                    } else {
-                                        let prev = *e.get();
-                                        if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
-                                            self.pending_gamepad_activity = true;
-                                        }
-                                        e.insert(val);
-                                    }
-                                }
-                            }
+                        if val.is_finite()
+                            && record_axis_activity_sample(
+                                &mut self.raw_axes,
+                                &mut self.deferred_raw_axes,
+                                &mut newly_seen_axes,
+                                (ev.id, code.into_u32()),
+                                val,
+                            )
+                        {
+                            self.pending_gamepad_activity = true;
                         }
                     }
                     EventType::ButtonPressed(btn, code) => {
@@ -4129,7 +4118,9 @@ impl InputManager {
         {
             let delta = self.linux_evdev.poll(false);
             for name in &delta.removed_names {
-                if !is_dedicated_shifter_name(name) {
+                if is_dedicated_shifter_name(name) {
+                    self.hshifter.reset();
+                } else {
                     self.maybe_disconnect_constant_force(name);
                 }
             }
@@ -4147,14 +4138,31 @@ impl InputManager {
                     self.try_reprobe_constant_force(Some(name));
                 }
             }
+            // `REG-A6-4`: mirror `drain_events_inner` hotplug sync (`active_pad_name`, `pad_steer_state`).
+            if !delta.removed_names.is_empty() || !delta.added_names.is_empty() {
+                let live = self.linux_evdev.live_devices();
+                self.active_pad_name = select_primary_device(
+                    live.iter()
+                        .enumerate()
+                        .map(|(idx, d)| (idx, d.key.name.as_str())),
+                )
+                .map(|(_, name)| name.to_string());
+                if self.active_pad_name.is_none() {
+                    self.pad_steer_state = 0.0;
+                }
+            }
             if delta.activity {
                 active = true;
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
+            for (k, v) in self.deferred_raw_axes.drain() {
+                self.raw_axes.insert(k, v);
+            }
             let mut connected_name: Option<String> = None;
             let mut disconnected_names: Vec<String> = Vec::new();
+            let mut newly_seen_axes: HashSet<(GamepadId, u32)> = HashSet::new();
             if let Some(gilrs) = self.gilrs.as_mut() {
                 while let Some(ev) = next_gilrs_event_filtered(gilrs) {
                     match ev.event {
@@ -4219,22 +4227,17 @@ impl InputManager {
                                 active = true;
                             }
                         }
-                        EventType::AxisChanged(_, val, code) if val.is_finite() => {
-                            // `A6-O1-1`: Match `drain_events_inner`: record first-seen axis resting
-                            // baseline (e.g. unpressed `-1.0` pedal/trigger) silently without
-                            // falsely reporting user activity.
-                            match self.raw_axes.entry((ev.id, code.into_u32())) {
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    e.insert(val);
-                                }
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    let prev = *e.get();
-                                    e.insert(val);
-                                    if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
-                                        active = true;
-                                    }
-                                }
-                            }
+                        EventType::AxisChanged(_, val, code) => {
+                            // `A6-O1-1` + `REG-A6-4`: Match `drain_events_inner`: silently seed
+                            // first-seen axis resting baseline and defer same-frame burst samples.
+                            active |= val.is_finite()
+                                && record_axis_activity_sample(
+                                    &mut self.raw_axes,
+                                    &mut self.deferred_raw_axes,
+                                    &mut newly_seen_axes,
+                                    (ev.id, code.into_u32()),
+                                    val,
+                                );
                         }
                         _ => {}
                     }
@@ -4248,6 +4251,38 @@ impl InputManager {
             }
         }
         active
+    }
+}
+
+/// Shared non-Linux axis-activity baseline/burst tracker (`A6-O1-1`, `REG-A6-4`):
+/// - First-seen axis (`Entry::Vacant`) seeds its resting baseline silently (`false`).
+/// - Same-frame burst on a newly-seen axis (`newly_seen_axes.contains(&key)`) defers to
+///   `deferred_raw_axes` without falsely firing user activity (`false`).
+/// - Subsequent frames trigger activity (`true`) iff `|val - prev| > 0.25 && |val| > 0.45`.
+#[cfg(any(not(target_os = "linux"), test))]
+fn record_axis_activity_sample<K: Eq + std::hash::Hash + Copy>(
+    raw_axes: &mut HashMap<K, f32>,
+    deferred_raw_axes: &mut HashMap<K, f32>,
+    newly_seen_axes: &mut HashSet<K>,
+    key: K,
+    val: f32,
+) -> bool {
+    match raw_axes.entry(key) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(val);
+            newly_seen_axes.insert(key);
+            false
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            if newly_seen_axes.contains(&key) {
+                deferred_raw_axes.insert(key, val);
+                false
+            } else {
+                let prev = *e.get();
+                e.insert(val);
+                (val - prev).abs() > 0.25 && val.abs() > 0.45
+            }
+        }
     }
 }
 
@@ -5778,6 +5813,30 @@ mod tests {
             sent,
             vec![2500, 0],
             "A6-O4-10: ConstantForce must send exact ffb_di_magnitude without synthetic impact jolt"
+        );
+
+        // 5. `A6-O1-1` + `REG-A6-4`: Initial resting axis (`-1.0`) and same-frame burst (`0.0 -> -1.0`)
+        //    must NOT falsely report gamepad activity; genuine next-frame movement MUST report true.
+        let mut raw_axes: HashMap<u32, f32> = HashMap::new();
+        let mut deferred_raw_axes: HashMap<u32, f32> = HashMap::new();
+        let mut newly_seen: HashSet<u32> = HashSet::new();
+        assert!(
+            !record_axis_activity_sample(&mut raw_axes, &mut deferred_raw_axes, &mut newly_seen, 1, 0.0),
+            "A6-O1-1: first-seen axis baseline must not report activity"
+        );
+        assert!(
+            !record_axis_activity_sample(&mut raw_axes, &mut deferred_raw_axes, &mut newly_seen, 1, -1.0),
+            "REG-A6-4: same-frame burst on newly-seen axis must defer silently without activity"
+        );
+        assert_eq!(deferred_raw_axes.get(&1), Some(&-1.0));
+        // Frame 2: drain deferred resting value `-1.0` -> real pedal press to `+0.8` reports activity!
+        for (k, v) in deferred_raw_axes.drain() {
+            raw_axes.insert(k, v);
+        }
+        newly_seen.clear();
+        assert!(
+            record_axis_activity_sample(&mut raw_axes, &mut deferred_raw_axes, &mut newly_seen, 1, 0.8),
+            "A6-O1-1: genuine next-frame deflection from -1.0 to +0.8 must report activity"
         );
     }
 }

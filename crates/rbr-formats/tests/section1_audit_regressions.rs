@@ -1369,6 +1369,17 @@ fn full_game_outer_r1_a1_formats_parity_regressions() {
         "[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = abc\n",
     );
     assert!((dc2.xbox_deadzone_thumbs - 0.0).abs() < 1e-6);
+    // REG-A1-3: UCRT `atof("inf"/"-inf"/"infinity"/"nan")` -> non-finite -> restores default `0.15`.
+    for tok in ["inf", "-inf", "INFINITY", "+Inf", "nan"] {
+        let (dc_inf, _) = DcConfig::parse_ini(&format!(
+            "[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = {tok}\n"
+        ));
+        assert!(
+            (dc_inf.xbox_deadzone_thumbs - 0.15).abs() < 1e-6,
+            "REG-A1-3: deadzoneThumbs={tok} must restore default 0.15, got {}",
+            dc_inf.xbox_deadzone_thumbs
+        );
+    }
 
     // A1-O1-5: BTB `objectlist.ini` requires CollisionModel/Visible/DrawInstanced/ShadowCaster & parses ShadowCaster.
     let tmp = std::env::temp_dir().join(format!("rbr_a1_o1_5_btb_{}", std::process::id()));
@@ -1389,10 +1400,32 @@ fn full_game_outer_r1_a1_formats_parity_regressions() {
     assert!(stage.objects[0].shadow_caster);
     assert!(stage.objects[0].draw_instanced);
 
-    // A1-O1-6: `GaugerPlugin.cfg` rejects subnormal floats and `i32::MAX`/`i32::MIN`, preserves FontName quotes.
+    // A1-O1-6 + REG-A1-1/2: `GaugerPlugin.cfg` rejects subnormal/exact-endpoint floats (`|v| >= FLT_MAX`,
+    // `|v| <= FLT_MIN`), `i32::MAX`/`i32::MIN`, and empty `FontName`; preserves quotes on non-empty `FontName`.
     assert!(GaugerConfig::parse_str("[Dimension]\nGaugerScale = 1e-40\n").is_err());
+    assert!(
+        GaugerConfig::parse_str(&format!("[Dimension]\nGaugerScale = {:e}\n", f64::from(f32::MAX)))
+            .is_err(),
+        "REG-A1-1: exact FLT_MAX must fail strict |v| < FLT_MAX"
+    );
+    assert!(
+        GaugerConfig::parse_str(&format!(
+            "[Dimension]\nGaugerScale = {:e}\n",
+            f64::from(f32::MIN_POSITIVE)
+        ))
+        .is_err(),
+        "REG-A1-1: exact FLT_MIN must fail strict |v| > FLT_MIN"
+    );
     assert!(GaugerConfig::parse_str("[Misc]\nFontHeight = 2147483647\n").is_err());
     assert!(GaugerConfig::parse_str("[Misc]\nFontHeight = -2147483648\n").is_err());
+    assert!(
+        GaugerConfig::parse_str("[Misc]\nFontName = \n").is_err(),
+        "REG-A1-2: empty FontName must return Err"
+    );
+    assert!(
+        GaugerConfig::parse_str("[Misc]\nFontName =    ; comment\n").is_err(),
+        "REG-A1-2: whitespace/comment-only FontName must return Err"
+    );
     let g = GaugerConfig::parse_str("[Misc]\nFontName = \"Arial\"\n").expect("gauger font");
     assert_eq!(g.font_name, "\"Arial\"");
 

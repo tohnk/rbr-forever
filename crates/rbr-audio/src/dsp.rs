@@ -245,6 +245,43 @@ impl Biquad {
         }
     }
 
+    /// Dedicated FMOD `BEFB 3` 4th-order lowpass stage (`fmod.dll!0x180072645..0x180074305`,
+    /// `REG-A3b-3`): permits cutoff up to `0.5 * sr - 10 Hz` and stage-0 `Q = res / 0.76536685`
+    /// (up to `13.0656` at `res = 10.0`) without `Biquad::lowpass`'s `Q <= 10` or `20.5 kHz` clamps.
+    #[must_use]
+    fn lowpass_fmod24(sample_rate: f32, cutoff_hz: f32, q: f32) -> Self {
+        let mut bq = Self::identity();
+        bq.set_lowpass_fmod24(sample_rate, cutoff_hz, q);
+        bq
+    }
+
+    fn set_lowpass_fmod24(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let max_fc = (0.5 * sr - 10.0).max(10.0);
+        let raw_hz = f64::from(sanitize_f32(cutoff_hz, 5000.0));
+        let f0 = if raw_hz > 0.5 * sr {
+            max_fc
+        } else {
+            raw_hz.clamp(10.0, max_fc)
+        };
+        let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 13.5);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        let sin_half = (0.5 * w0).sin();
+        let one_minus_cos = 2.0 * sin_half * sin_half;
+        let alpha = sin_w / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        self.set_coeffs_from_norm(
+            0.5 * one_minus_cos,
+            one_minus_cos,
+            0.5 * one_minus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        );
+    }
+
     /// Updates lowpass coefficients in-place while preserving internal delay states (`z1`, `z2`).
     pub fn set_lowpass(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
         let sr_f = normalize_sample_rate(sample_rate);
@@ -930,28 +967,18 @@ const FMOD_LP24_D1: f32 = f32::from_bits(0x3fec_835e);
 
 #[inline]
 fn fmod_lowpass24_pair(sr: f32, hz: f32, resonance: f32) -> [Biquad; 2] {
-    let fc = if hz > 0.5 * sr {
-        (0.5 * sr - 10.0).max(1.0)
-    } else {
-        hz.max(1.0)
-    };
     let res = resonance.clamp(1.0, 10.0);
     [
-        Biquad::lowpass(sr, fc, res / FMOD_LP24_D0),
-        Biquad::lowpass(sr, fc, res / FMOD_LP24_D1),
+        Biquad::lowpass_fmod24(sr, hz, res / FMOD_LP24_D0),
+        Biquad::lowpass_fmod24(sr, hz, res / FMOD_LP24_D1),
     ]
 }
 
 #[inline]
 fn set_fmod_lowpass24_pair(bqs: &mut [Biquad; 2], sr: f32, hz: f32, resonance: f32) {
-    let fc = if hz > 0.5 * sr {
-        (0.5 * sr - 10.0).max(1.0)
-    } else {
-        hz.max(1.0)
-    };
     let res = resonance.clamp(1.0, 10.0);
-    bqs[0].set_lowpass(sr, fc, res / FMOD_LP24_D0);
-    bqs[1].set_lowpass(sr, fc, res / FMOD_LP24_D1);
+    bqs[0].set_lowpass_fmod24(sr, hz, res / FMOD_LP24_D0);
+    bqs[1].set_lowpass_fmod24(sr, hz, res / FMOD_LP24_D1);
 }
 
 #[derive(Debug, Clone)]
@@ -1593,7 +1620,9 @@ impl BusDspChain {
                 } => {
                     let hz = sanitize_f32(cutoff_hz, 5000.0);
                     let res = sanitize_f32(resonance, 1.0).clamp(1.0, 10.0);
-                    let active_static = hz < (sr * 0.45).min(20_500.0);
+                    // Exact `fmod.dll!0x1800741b0` (`REG-A3b-3`): active up to `0.5 * sr - 10 Hz`
+                    // (and whenever `res > 1.0`) without premature `20.5 kHz` / `0.45 * sr` bypass.
+                    let active_static = hz < (0.5 * sr - 10.0) || res > 1.0;
                     if active_static || has_autom {
                         let bqs = if active_static {
                             fmod_lowpass24_pair(sr, hz, res)
@@ -2432,7 +2461,7 @@ impl StereoBusDspChain {
                             } = &next_eff.kind
                                 && matches!(*output_grouping, 0 | 3 | 4 | 5 | 6 | 7)
                                 && *output_ch == [0, 1]
-                                && gain_db[2..].iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
+                                && gain_db.iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
                             {
                                 let mut g = [1.0f32; 8];
                                 for k in 0..8 {
@@ -3718,16 +3747,21 @@ mod tests {
             "A3b-O1-6: SfxReverb high_cut_hz=20 Hz must attenuate 250 Hz far below 500 Hz clamp (e20={e20:.4}, e500={e500:.4})"
         );
 
-        // A3b-O1-7: Surround `ChannelMix` after `ConvolutionReverb` with active dry (`dry_db = 0.0`)
-        // folds into the convolver and applies L/R dry trims (`ch0 = 0 dB`, `ch1 = -6 dB`).
+        // A3b-O1-7 + REG-A3b-1: Surround `ChannelMix` (`output_grouping = 7` / 7.1.4) after
+        // active-wet + active-dry multi-channel `ConvolutionReverb` folds into the convolver:
+        // ch2 muted (`-80 dB`) cancels wet Left while ch3 (`0 dB`) passes `+0.7071` into wet Right,
+        // and dry stereo gets independent `[0 dB, -6 dB]` (`1.0, 0.5`) trims -> `(1.0, 0.5 + 0.7071)`.
+        let mut ir_pcm = vec![0i16; 4 * 64];
+        ir_pcm[2] = i16::MAX; // RL -> L wet (+0.7071 unless muted by ChannelMix gain_db[2])
+        ir_pcm[3] = i16::MAX; // RR -> R wet (+0.7071)
         let ir = FmodConvolutionIr {
             channels: 4,
-            pcm_i16: vec![0i16; 4 * 64],
+            pcm_i16: ir_pcm,
         };
         let conv_fx = mk_fx(
             32,
             FmodDspEffectKind::ConvolutionReverb {
-                wet_db: -80.0,
+                wet_db: 0.0,
                 dry_db: 0.0,
                 linked: false,
                 ir_bytes_len: 2 + 4 * 64 * 2,
@@ -3738,16 +3772,62 @@ mod tests {
         let cm_fx = mk_fx(
             33,
             FmodDspEffectKind::ChannelMix {
-                output_grouping: 5,
-                gain_db: [0.0, -6.0206, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                output_grouping: 7,
+                gain_db: [0.0, -6.0206, -80.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 output_ch: [0, 1],
             },
         );
         let mut cc_chain = StereoBusDspChain::from_effects_for_sr(&[conv_fx, cm_fx], sr);
+        assert_eq!(
+            cc_chain.stage_count(),
+            1,
+            "REG-A3b-1: ChannelMix (grouping=7) after active dry+wet multi-ch ConvolutionReverb must fold into 1 segment"
+        );
         let (dl, dr) = cc_chain.process_stereo(1.0, 1.0, sr);
         assert!(
-            (dl - 1.0).abs() < 1e-3 && (dr - 0.5).abs() < 2e-2,
-            "A3b-O1-7: folded ChannelMix must trim dry L/R path independently (dl={dl:.4}, dr={dr:.4})"
+            (dl - 1.0).abs() < 0.02 && (dr - 0.5).abs() < 0.02,
+            "REG-A3b-1: folded ChannelMix must trim dry stereo independently on sample 0 (dl={dl:.4}, dr={dr:.4})"
+        );
+        // Drain one UPOLS partition (`<= 1024` samples): ch2 (`-80 dB`) must silence wet L while
+        // ch3 (`0 dB`) emits `~0.7071` on wet R!
+        let (mut wet_l_peak, mut wet_r_peak) = (0.0f32, 0.0f32);
+        for _ in 0..1024 {
+            let (wl, wr) = cc_chain.process_stereo(0.0, 0.0, sr);
+            wet_l_peak = wet_l_peak.max(wl.abs());
+            wet_r_peak = wet_r_peak.max(wr.abs());
+        }
+        assert!(
+            wet_l_peak < 0.01 && (wet_r_peak - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.04,
+            "REG-A3b-1: folded ChannelMix must mute wet ch2 (L={wet_l_peak:.4}) and preserve wet ch3 (R={wet_r_peak:.4})"
+        );
+
+        // REG-A3b-3: `Lowpass24` allows stage-0 `Q = res / 0.76536685 > 10.0` (`res = 10.0` vs `7.65`)
+        // and stays active at `cutoff = 21_500 Hz` (`< 24_000 - 10` at 48 kHz) without bypassing to unity!
+        let lp_res10 = mk_fx(34, FmodDspEffectKind::Lowpass { cutoff_hz: 1_000.0, resonance: 10.0 });
+        let lp_res76 = mk_fx(35, FmodDspEffectKind::Lowpass { cutoff_hz: 1_000.0, resonance: 7.65 });
+        let mut c_r10 = BusDspChain::from_effects_for_sr(&[lp_res10], sr);
+        let mut c_r76 = BusDspChain::from_effects_for_sr(&[lp_res76], sr);
+        let (mut p10, mut p76) = (0.0f32, 0.0f32);
+        for i in 0..2048 {
+            let x = (std::f32::consts::TAU * 1_000.0 * i as f32 / sr).sin();
+            let y10 = c_r10.process(x, sr);
+            let y76 = c_r76.process(x, sr);
+            if i >= 1024 {
+                p10 = p10.max(y10.abs());
+                p76 = p76.max(y76.abs());
+            }
+        }
+        assert!(
+            p10 > p76 * 1.45,
+            "REG-A3b-3: Lowpass24 res=10.0 (Q0=13.07) must peak significantly higher than res=7.65 (Q0=10.0) (p10={p10:.3}, p76={p76:.3})"
+        );
+        let lp_hi = mk_fx(36, FmodDspEffectKind::Lowpass { cutoff_hz: 21_500.0, resonance: 4.0 });
+        let mut c_hi = BusDspChain::from_effects_for_sr(&[lp_hi], sr);
+        assert_eq!(c_hi.stage_count(), 1, "REG-A3b-3: Lowpass24 at 21.5 kHz/48 kHz must not prematurely bypass");
+        let y_hi = c_hi.process(1.0, sr);
+        assert!(
+            (y_hi - 1.0).abs() > 0.05,
+            "REG-A3b-3: Lowpass24 at 21.5 kHz must filter, not pass unity (y_hi={y_hi:.4})"
         );
     }
 }

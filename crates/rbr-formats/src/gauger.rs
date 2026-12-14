@@ -367,7 +367,15 @@ impl GaugerConfig {
                 "visibleinraces" => self.visible_in_races = parse_gauger_bool(val, line)?,
                 "visibleinreplays" => self.visible_in_replays = parse_gauger_bool(val, line)?,
                 "fontname" => {
-                    // Exact `GaugerPlugin.dll!0x1000214f..0x100021c2` (`A1-O1-6`): copies string verbatim.
+                    // Exact `GaugerPlugin.dll!0x1000214f..0x100021fb` (`A1-O1-6`, `REG-A1-2`):
+                    // trims whitespace, rejects empty string with `E_ABORT`, otherwise copies verbatim.
+                    if val.is_empty() {
+                        return Err(FormatError::Syntax {
+                            format: "GaugerPlugin.cfg",
+                            line,
+                            detail: "empty string value for FontName".to_string(),
+                        });
+                    }
                     self.font_name = val.to_string();
                 }
                 "fontheight" => self.font_height = parse_gauger_i32(val, line)?,
@@ -628,8 +636,9 @@ fn parse_gauger_i32(val: &str, line: usize) -> Result<i32> {
     Ok(v)
 }
 
-/// Exact `GaugerPlugin.dll!0x10002096..0x100020f9` (`A1-O1-6`): `strtod` requiring finite `|v| <= FLT_MAX`
-/// and (`v == 0.0 || |v| >= FLT_MIN`), rejecting non-zero `f32` subnormals with `E_ABORT`.
+/// Exact `GaugerPlugin.dll!0x10002096..0x100020f9` (`A1-O1-6`, `REG-A1-1`): `strtod` requiring
+/// finite strict `|v| < FLT_MAX` (`fcom [FLT_MAX]`, `C0 == 1`) and (`v == 0.0 || |v| > FLT_MIN`,
+/// `fcomp [FLT_MIN]`, `C3|C0 == 0`), rejecting exact endpoints and non-zero `f32` subnormals with `E_ABORT`.
 fn parse_gauger_f32(val: &str, line: usize) -> Result<f32> {
     let d = val.parse::<f64>().map_err(|_| FormatError::Syntax {
         format: "GaugerPlugin.cfg",
@@ -638,8 +647,8 @@ fn parse_gauger_f32(val: &str, line: usize) -> Result<f32> {
     })?;
     let abs_d = d.abs();
     if !d.is_finite()
-        || abs_d > f64::from(f32::MAX)
-        || (d != 0.0 && abs_d < f64::from(f32::MIN_POSITIVE))
+        || abs_d >= f64::from(f32::MAX)
+        || (d != 0.0 && abs_d <= f64::from(f32::MIN_POSITIVE))
     {
         return Err(FormatError::Syntax {
             format: "GaugerPlugin.cfg",

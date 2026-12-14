@@ -5081,12 +5081,21 @@ fn parse_wheel(
             tyre_def.and_then(|b| b.field_f64("CarcassStiffnessVertical_NGP")),
         ),
         hub_offset: Some(hub_offset),
-        heat_flow_ftr: finite_f32_opt(
-            tyre_def
-                .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
-                .or_else(|| drive_surf.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP")))
-                .or_else(|| drive_common.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))),
-        ),
+        // Exact `NGP.dll!0x100498d8..0x10049906` & `0x100455ca..0x10045648` (`REG-A2-1`):
+        // `FrontTyreCoolingFtr_NGP`, `RearTyreCoolingFtr_NGP`, and `TyreHeatFlowFtr_NGP` live in
+        // `DriveOptions` as non-zero unsigned integer overrides (`cvtdq2pd` -> `f32`).
+        heat_flow_ftr: drive_opts
+            .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
+            .filter(|v| v.is_finite() && *v >= 1.0 && *v <= f64::from(u32::MAX))
+            .map(|v| (v.trunc() as u32) as f32)
+            .or_else(|| {
+                finite_f32_opt(
+                    tyre_def
+                        .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
+                        .or_else(|| drive_surf.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP")))
+                        .or_else(|| drive_common.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))),
+                )
+            }),
         flex_heat_ftr: finite_f32_opt(
             tyre_def
                 .and_then(|b| b.field_f64("FlexHeatFtr_NGP"))
@@ -5099,13 +5108,19 @@ fn parse_wheel(
             } else {
                 "RearTyreCoolingFtr_NGP"
             };
-            finite_f32_opt(
-                tyre_def
-                    .and_then(|b| b.field_f64(key))
-                    .or_else(|| drive_surf.and_then(|b| b.field_f64(key)))
-                    .or_else(|| drive_common.and_then(|b| b.field_f64(key))),
-            )
-            .filter(|&v| v > 0.0)
+            drive_opts
+                .and_then(|b| b.field_f64(key))
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= f64::from(u32::MAX))
+                .map(|v| (v.trunc() as u32) as f32)
+                .or_else(|| {
+                    finite_f32_opt(
+                        tyre_def
+                            .and_then(|b| b.field_f64(key))
+                            .or_else(|| drive_surf.and_then(|b| b.field_f64(key)))
+                            .or_else(|| drive_common.and_then(|b| b.field_f64(key))),
+                    )
+                    .filter(|&v| v > 0.0)
+                })
         },
     };
     let raw_pressure = finite_f32_opt(tyre_setup.and_then(|b| b.field_f64("Pressure")))
