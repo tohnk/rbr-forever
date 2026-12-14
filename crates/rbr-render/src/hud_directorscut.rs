@@ -741,15 +741,19 @@ mod tests {
             Do not use graphic mods that alter the original appearance of third-party stages or vehicles if the original creators do not want these modifications.\n\n\
             Proper Attribution\n\
             If your videos could imply that you or someone associated with you created third - party content, it's crucial to clearly attribute the original creators to avoid any confusion regarding authorship.";
-        let page3 = "To control the replay, it is recommended to use the Pacenote Plugin, which allows you to jump back and forth, adjust replay speed, or pause the replay.\n\n\
-            To activate the Pacenote Plugin's replay controls, simply double-click with the right mouse button. A user interface will appear, providing convenient options for navigating the replay.\n\n\
-            While this tutorial is active, please pause the replay so you have enough time to read through all the pages and explore the Directors Cut features comfortably.";
+        // Exact verbatim shipped `eng.toml:314-322` (`pagePagenotePlugin1..3`) joined with `\n\n`
+        // including TOML multiline trailing `\n`s (matching `DcLanguage::parse_toml` + `director_ui.rs`).
+        let page3 = "Control your replay with the ever-great Pacenote Plugin by WorkerBee. Try a double click, left or right, to access the plugin's UI. Play / Pause the replay and set your car's position on the stage to move forward or backward, and modify the replay speed for great slow motion captures. For more details, refer to the Pacenote Plugin documentation.\n\n\n\
+            An alternative for play/pause functionality is the Freeze Frame feature in the RSF plugin. With Freeze Frame activated in RSF Launcher, the PAUSE hotkey from RBR allows you to stop the replay. For the best experience, it is recommended to use the 'Freeze only' mode.\n\n\n\
+            Before you continue, make sure you pause the replay as instructed to complete this tutorial before the replay ends. To disable camera shake, switch to the RBR onboard cameras by pressing the RBR Change Camera hotkey.\n";
         let page10 = "Congratulation! You've made it!\n\n\
+            Go ahead and unleash the full potential of this tool to elevate RBR even further.\n\
             Enjoy crafting your cinematic masterpieces!\n\n\
             Made by\nMister Arek\n\n\
             Special Thanks\nmika-n\nWorkerBee\n\n\
             This software uses portions of RBR-PLUGIN-SDK application and other help\nand consultation from mika-n/www.RallySimFans.hu\nCopyright (c) 2024 Mister Arek - RBR Masterclass";
         let long_token = "https://www.rallysimfans.hu/rbr/directorscut/super_long_unbroken_token_without_any_spaces_at_all_1234567890_extended_extra_segment_end";
+        let long_header = "Important Notes on using RBR Directors Cut — Extended Long Title Beyond Modal Width";
 
         let mut atlas_with_logos = DirectorsCutHudAtlas::empty();
         atlas_with_logos.has_logos = true;
@@ -780,7 +784,7 @@ mod tests {
                 assert!(measure(ln) <= max_w + 1e-3);
             }
 
-            // End-to-end HudBatch X+Y bounds & Page 3 illustration/footer clearance with real font metrics:
+            // End-to-end HudBatch X+Y bounds, header fit, & Page 3 illustration/body/footer separation:
             for (page_idx, title, body, show_illus, atlas) in [
                 (
                     1usize,
@@ -797,6 +801,7 @@ mod tests {
                     &atlas_with_logos,
                 ),
                 (9usize, "Special thanks", page10, false, &atlas_with_logos),
+                (0usize, long_header, long_token, false, &atlas_with_logos),
             ] {
                 let mut verts = Vec::new();
                 let mut inds = Vec::new();
@@ -819,6 +824,8 @@ mod tests {
                 draw_directorscut_overlay(&mut batch, &dc, atlas, sw, sh);
                 assert!(!verts.is_empty());
                 let mut saw_illus_vert = false;
+                let mut body_max_py = f32::NEG_INFINITY;
+                let mut illus_min_py = f32::INFINITY;
                 for v in &verts {
                     let px = (v.pos[0] + 1.0) * 0.5 * sw;
                     let py = (1.0 - v.pos[1]) * 0.5 * sh;
@@ -832,14 +839,20 @@ mod tests {
                         "Page {} clipped vertically [{modal_top}, {modal_bottom}] at {sw}x{sh}: py={py}",
                         page_idx + 1
                     );
+                    // Body text glyphs (`params[0] == 1.0` SDF text in neutral `col_white`,
+                    // distinct from yellow header & lavender footer).
+                    if (v.params[0] - 1.0).abs() < 0.1 && (v.color[0] - v.color[2]).abs() < 1e-3 {
+                        body_max_py = body_max_py.max(py);
+                    }
                     // On Page 3, every PACENOTE_ILLUS quad vertex (`params[0] == 7.0` with PACENOTE_ILLUS UV)
-                    // must stay strictly above the footer baseline (`footer_y - 4.0 * unit`).
+                    // must stay strictly below body text and strictly above the footer baseline.
                     if show_illus
                         && (v.params[0] - 7.0).abs() < 0.1
                         && v.uv[0] >= dc_uv::PACENOTE_ILLUS.0[0] - 1e-4
                         && v.uv[1] >= dc_uv::PACENOTE_ILLUS.0[1] - 1e-4
                     {
                         saw_illus_vert = true;
+                        illus_min_py = illus_min_py.min(py);
                         assert!(
                             py <= footer_y - 4.0 * unit,
                             "Page 3 PACENOTE_ILLUS overlapped footer at {sw}x{sh}: py={py}, footer_y={footer_y}"
@@ -848,6 +861,10 @@ mod tests {
                 }
                 if show_illus {
                     assert!(saw_illus_vert, "expected PACENOTE_ILLUS quad on Page 3 at {sw}x{sh}");
+                    assert!(
+                        illus_min_py > body_max_py - 1.0,
+                        "Page 3 PACENOTE_ILLUS overlapped body text at {sw}x{sh}: illus_min_py={illus_min_py}, body_max_py={body_max_py}"
+                    );
                 }
             }
         }

@@ -4300,6 +4300,7 @@ mod tests {
         c_esdf.settings_mut().auto_fov_min = 10.0;
         c_esdf.settings_mut().auto_fov_max = 80.0;
         c_esdf.pose.pos = Vec3::ZERO;
+        c_esdf.fx.roadside_setup_pose.pos = Vec3::ZERO;
         c_esdf.pose.fov_deg = 70.0;
         let mut af_ctx = DcFrameContext {
             dt_s: 0.25,
@@ -4335,21 +4336,31 @@ mod tests {
             "hysteresis must clear immediately at elapsed >= 7.0 (`0x1009f98f`)"
         );
         assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
-        // Fast-forward replay_dt = 7.0 f32 rounding case (`REG2-L1-1`): exact target_fov snap & clear
+        // Fast-forward replay_dt = 7.0 f32 rounding case (`REG2-L1-1` / `REG3-L1-1`):
+        // `pose.fov_deg = 150.0, d_ahead = 20.0, range = 5.0` -> `target_fov ≈ 11.400027`, where
+        // `150.0_f32 + (target_fov - 150.0_f32) * 1.0_f32 != target_fov` (`|diff| > 1e-6`),
+        // proving direct `pose.fov_deg = target_fov` snap (`0x1009f999`) vs `u = 1.0` lerp.
         c_esdf.settings_mut().auto_fov_min = 10.0;
         c_esdf.settings_mut().auto_fov_max = 180.0;
         c_esdf.settings_mut().auto_fov_range = 5.0;
-        c_esdf.pose.fov_deg = 10.0;
+        c_esdf.pose.fov_deg = 150.0;
         let af_ff = DcFrameContext {
             dt_s: 0.25,
             replay_speed: 28.0, // replay_dt = 7.0 s
             replay_time_s: 9.0,
             replay_paused: false,
-            car: sample_car(Vec3::new(0.0, 2.0, 0.0), 0.0, 2.0),
+            car: sample_car(Vec3::new(0.0, 20.0, 0.0), 0.0, 20.0),
             ..ctx60
         };
         c_esdf.tick(&af_ff, &DcFreecamInput::default());
-        assert_eq!(c_esdf.pose.fov_deg, c_esdf.fx.autofov_hyst_target_fov);
+        let tgt = c_esdf.fx.autofov_hyst_target_fov;
+        assert!(tgt > 10.5 && tgt < 12.5, "expected ~11.4 deg target, got {tgt}");
+        assert_ne!(
+            150.0_f32 + (tgt - 150.0_f32) * 1.0_f32,
+            tgt,
+            "chosen f32 pair must distinguish direct snap from u=1.0 lerp"
+        );
+        assert_eq!(c_esdf.pose.fov_deg, tgt);
         assert!(!c_esdf.fx.autofov_hyst_active);
         assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
     }
