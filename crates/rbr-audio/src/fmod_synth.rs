@@ -931,8 +931,10 @@ impl FmodVoiceLayer {
                     } else {
                         (self.phase - len).max(0.0)
                     };
-                    let eval_p = self.last_eval_params;
-                    self.recompute_variant_targets(&eval_p, true);
+                    if gate_active || self.target_gain > 1e-5 {
+                        let eval_p = self.last_eval_params;
+                        self.recompute_variant_targets(&eval_p, true);
+                    }
                     if let Some(mods) = modulators.as_deref_mut() {
                         let next_si = self.active_sample_idx();
                         (cur_mod_gain, cur_mod_pitch) = mods.step_post_wrap_child_mod(
@@ -981,8 +983,10 @@ impl FmodVoiceLayer {
                         0.0
                     };
                     // Immediately apply new repeat variant's authored volume & pitch before sample 0!
-                    let eval_p = self.last_eval_params;
-                    self.recompute_variant_targets(&eval_p, true);
+                    if gate_active || self.target_gain > 1e-5 {
+                        let eval_p = self.last_eval_params;
+                        self.recompute_variant_targets(&eval_p, true);
+                    }
                 } else {
                     self.finite_state = FinitePlaybackState::Exhausted;
                     self.target_gain = 0.0;
@@ -1016,12 +1020,13 @@ impl FmodVoiceLayer {
             self.phase = loop_start;
         }
         if self.phase >= loop_end {
-            if is_multi_variant {
+            if is_multi_variant && (gate_active || self.target_gain > 1e-5) {
                 // Looping `MUIT` playlist (`loop_count < 0`, `PLST` len >= 2): cycle weighted
-                // variant on loop wrap, re-instantiate child modulators (`A3b-O3-4` & `A3b-O3-5`),
-                // snap newly rolled child gain/pitch immediately (`R1-A3b-4`, matching
-                // `fmodstudio.dll!0x18006e970`), and step sample 0 of the newly reset child AHDSR
-                // before rendering (`R1-A3b-3`).
+                // variant on loop wrap while active or in AHDSR release tail (never revive a
+                // closed `target_gain == 0.0` voice during its anti-click fade-out, `R2-A3b-1`),
+                // re-instantiate child modulators (`A3b-O3-4` & `A3b-O3-5`), snap newly rolled
+                // child gain/pitch immediately (`R1-A3b-4`, matching `fmodstudio.dll!0x18006e970`),
+                // and step sample 0 of the newly reset child AHDSR before rendering (`R1-A3b-3`).
                 let overflow = (self.phase - loop_end).max(0.0);
                 let prev_variant = self.active_variant;
                 let prev_rand_vol = self.mod_rand_vol_db;
@@ -1830,6 +1835,10 @@ struct CompiledAhdsrMod {
     release_elapsed_s: f32,
     release_start_db: f32,
     last_db: f32,
+    /// Exact dB/semitone contribution applied by `step_layer_mod` on the current output sample
+    /// (`R2-A3b-2`: preserves exact parent contribution, including `0.0` for inactive `release_s <= 1e-5`
+    /// or un-finished pitch AHDSRs, during `step_post_wrap_child_mod`).
+    last_step_db: Option<f32>,
 }
 
 impl CompiledAhdsrMod {
@@ -2028,6 +2037,7 @@ impl EventModulatorRuntime {
                         release_elapsed_s: 0.0,
                         release_start_db: init_db,
                         last_db: init_db,
+                        last_step_db: None,
                     });
                 }
                 FmodModulatorKind::Randomizer { amount } => {
@@ -2116,6 +2126,7 @@ impl EventModulatorRuntime {
             a.release_elapsed_s = 0.0;
             a.release_start_db = a.initial_db;
             a.last_db = a.initial_db;
+            a.last_step_db = None;
         }
         for l in &mut self.lfos {
             l.phase = l.initial_phase;
@@ -2219,6 +2230,7 @@ impl EventModulatorRuntime {
                 a.release_elapsed_s = 0.0;
                 a.release_start_db = a.initial_db;
                 a.last_db = a.initial_db;
+                a.last_step_db = None;
             }
         }
     }
@@ -2236,6 +2248,7 @@ impl EventModulatorRuntime {
                 a.release_elapsed_s = 0.0;
                 a.release_start_db = a.initial_db;
                 a.last_db = a.initial_db;
+                a.last_step_db = None;
             }
         }
     }
@@ -2289,6 +2302,7 @@ impl EventModulatorRuntime {
                     a.finished_release = false;
                     a.release_elapsed_s = 0.0;
                     a.last_db = a.final_db;
+                    a.last_step_db = None;
                 }
             }
         }
@@ -2465,6 +2479,7 @@ impl EventModulatorRuntime {
                 if gate_open {
                     let v = a.eval_db(a.elapsed_s);
                     a.last_db = v;
+                    a.last_step_db = Some(v);
                     a.was_active = true;
                     a.releasing = false;
                     a.finished_release = false;
@@ -2482,6 +2497,7 @@ impl EventModulatorRuntime {
                     );
                     let v = a.release_start_db + (a.final_db - a.release_start_db) * u;
                     a.last_db = v;
+                    a.last_step_db = Some(v);
                     match a.property_id {
                         0 => vol_db += v,
                         1 => pitch_st += v,
@@ -2502,6 +2518,7 @@ impl EventModulatorRuntime {
                     a.release_start_db = a.last_db;
                     a.release_elapsed_s = 0.0;
                     let v = a.release_start_db;
+                    a.last_step_db = Some(v);
                     match a.property_id {
                         0 => vol_db += v,
                         1 => pitch_st += v,
@@ -2513,11 +2530,14 @@ impl EventModulatorRuntime {
                     a.was_active = false;
                     a.releasing = false;
                     if a.release_s > 1e-5 && (a.property_id == 0 || a.finished_release) {
+                        a.last_step_db = Some(a.final_db);
                         match a.property_id {
                             0 => vol_db += a.final_db,
                             1 => pitch_st += a.final_db,
                             _ => {}
                         }
+                    } else {
+                        a.last_step_db = Some(0.0);
                     }
                 }
             }
@@ -2576,8 +2596,18 @@ impl EventModulatorRuntime {
             match a.sample_index {
                 None => {
                     // Parent AHDSR already stepped for this output sample in `step_layer_mod`.
+                    // Reuse its exact applied contribution (`last_step_db`) so inactive
+                    // `release_s <= 1e-5` or un-finished pitch AHDSRs add `0.0` (`R2-A3b-2`).
                     touched = true;
-                    let v = a.last_db;
+                    let v = if let Some(stepped) = a.last_step_db {
+                        stepped
+                    } else if gate_open || a.releasing {
+                        a.last_db
+                    } else if a.release_s > 1e-5 && (a.property_id == 0 || a.finished_release) {
+                        a.final_db
+                    } else {
+                        0.0
+                    };
                     match a.property_id {
                         0 => vol_db += v,
                         1 => pitch_st += v,
@@ -2589,6 +2619,7 @@ impl EventModulatorRuntime {
                     if gate_open {
                         let v = a.eval_db(a.elapsed_s);
                         a.last_db = v;
+                        a.last_step_db = Some(v);
                         a.was_active = true;
                         a.releasing = false;
                         a.finished_release = false;
@@ -2599,11 +2630,14 @@ impl EventModulatorRuntime {
                         }
                         a.elapsed_s = (a.elapsed_s + dt).min(3600.0);
                     } else if a.release_s > 1e-5 && (a.property_id == 0 || a.finished_release) {
+                        a.last_step_db = Some(a.final_db);
                         match a.property_id {
                             0 => vol_db += a.final_db,
                             1 => pitch_st += a.final_db,
                             _ => {}
                         }
+                    } else {
+                        a.last_step_db = Some(0.0);
                     }
                 }
                 Some(_) => {}
@@ -9988,5 +10022,515 @@ mod unsorted_lookup_tests {
             (snapped_out - exp_s1).abs() < 0.05,
             "R1-A3b-4: looping MUIT wrap must snap smooth_gain immediately to +6 dB ({exp_s1:.4}), got {snapped_out:.4}"
         );
+    }
+
+    #[test]
+    fn r2_a3b_1_2_3_continuous_event_muit_wrap_e2e_parent_mods_pitch_snap_and_closed_fadeout() {
+        use rbr_formats::fmod_studio::{
+            FmodEventGraph, FmodEventModulatorBinding, FmodLayerInstrument, FmodModulator,
+            FmodModulatorKind, FmodPlaylistPlayMode, FmodSampleRef,
+        };
+        let sr = 48_000.0f32;
+        let alpha = 0.0052f32; // realistic 48 kHz 4 ms voice smoother
+
+        // Build explicit-loop DC clips for clean deterministic amplitude & phase checks.
+        let mk_pcm = |len: usize, val: f32| {
+            Arc::new(FmodPcmLoop {
+                sample_rate: sr,
+                samples: vec![val; len],
+                stereo: None,
+                loop_start: 0.0,
+                loop_end: len as f64,
+                fade_len: 0.0,
+                has_explicit_loop_points: true,
+            })
+        };
+        let mk_graph = |inst: FmodLayerInstrument| FmodEventGraph {
+            guid: FmodGuid([0xA3; 16]),
+            path: "event:/test_muit_wrap".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![inst],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+
+        // ------------------------------------------------------------------------
+        // Part A (`R2-A3b-3`): E2E `FmodContinuousEvent::next_stereo_sample` covering:
+        //   - Parent AHDSR (never double-stepped on wrap) + Parent LFO (applied, never omitted)
+        //   - Child AHDSR on variant 0 (sample 0 emits `0.0`, no stale variant 1 gain)
+        //   - Distinct per-variant `volume_db` (`-12 dB -> +6 dB`) AND `pitch_semitones`
+        //     (`0 st -> +12 st` = 2.0x pitch) snapped immediately at sample 0 on wrap!
+        // ------------------------------------------------------------------------
+        {
+            let mut pool = HashMap::new();
+            pool.insert((0, 0), mk_pcm(64, 0.5));
+            pool.insert((0, 1), mk_pcm(64, 0.5));
+            let inst = FmodLayerInstrument {
+                output_bus: FmodGuid::default(),
+                samples: vec![
+                    FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "s0".into(),
+                        weight: 1.0,
+                        volume_db: -12.0,
+                        pitch_semitones: 0.0,
+                    },
+                    FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 1,
+                        sample_name: "s1".into(),
+                        weight: 1.0,
+                        volume_db: 6.0,
+                        pitch_semitones: 12.0, // 2.0x playback pitch on s1
+                    },
+                ],
+                range_gates: Vec::new(),
+                is_playlist: true,
+                looping: true,
+                loop_count: -1,
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            };
+            let bindings = vec![
+                // Parent Volume AHDSR (`sample_index: None`): 10 ms attack `-12 -> 0 dB`, steady 0 dB after.
+                FmodEventModulatorBinding {
+                    instrument_index: Some(0),
+                    sample_index: None,
+                    property_id: 0,
+                    modulator: FmodModulator {
+                        guid: FmodGuid::default(),
+                        owner_guid: FmodGuid::default(),
+                        property_id: 0,
+                        kind: FmodModulatorKind::Ahdsr {
+                            initial_value: -12.0,
+                            peak_value: 0.0,
+                            sustain_value: 0.0,
+                            final_value: -80.0,
+                            attack_time_ms: 10.0,
+                            hold_time_ms: 0.0,
+                            decay_time_ms: 0.0,
+                            release_time_ms: 500.0,
+                            attack_shape: 0.0,
+                            decay_shape: 0.0,
+                            release_shape: 0.0,
+                        },
+                        param_curves: Vec::new(),
+                    },
+                },
+                // Parent Volume LFO (`sample_index: None`): constant `+6 dB` (`shape=0`, `rate=0 Hz`, `phase=90 deg`, `depth=12 dB`, `direction=0`).
+                FmodEventModulatorBinding {
+                    instrument_index: Some(0),
+                    sample_index: None,
+                    property_id: 0,
+                    modulator: FmodModulator {
+                        guid: FmodGuid::default(),
+                        owner_guid: FmodGuid::default(),
+                        property_id: 0,
+                        kind: FmodModulatorKind::Lfo {
+                            shape: 0,
+                            rate_hz: 0.0,
+                            depth: 12.0,
+                            phase_deg: 90.0,
+                            direction: 0.0,
+                        },
+                        param_curves: Vec::new(),
+                    },
+                },
+                // Child Volume AHDSR on variant 0 (`sample_index: Some(0)`): 50 ms attack `-80 -> 0 dB`.
+                FmodEventModulatorBinding {
+                    instrument_index: Some(0),
+                    sample_index: Some(0),
+                    property_id: 0,
+                    modulator: FmodModulator {
+                        guid: FmodGuid::default(),
+                        owner_guid: FmodGuid::default(),
+                        property_id: 0,
+                        kind: FmodModulatorKind::Ahdsr {
+                            initial_value: -80.0,
+                            peak_value: 0.0,
+                            sustain_value: 0.0,
+                            final_value: -80.0,
+                            attack_time_ms: 50.0,
+                            hold_time_ms: 0.0,
+                            decay_time_ms: 0.0,
+                            release_time_ms: 50.0,
+                            attack_shape: 0.0,
+                            decay_shape: 0.0,
+                            release_shape: 0.0,
+                        },
+                        param_curves: Vec::new(),
+                    },
+                },
+            ];
+            let graph = mk_graph(inst);
+            let mut ev = FmodContinuousEvent::from_graph_with_extras(
+                &graph,
+                &bindings,
+                &[],
+                &[FmodPlaylistPlayMode::Sequential],
+                &[],
+                &pool,
+                sr,
+            )
+            .expect("continuous event");
+            let p = FmodEvalParams::default();
+            ev.update_targets(p);
+
+            // Step through variant 0 until it wraps to variant 1 (`0 -> 1`).
+            let dt = 1.0 / sr;
+            let mut wrap01_out = 0.0f32;
+            let mut parent_elapsed_before = 0.0f32;
+            let mut parent_elapsed_after = 0.0f32;
+            let mut saw_v1 = false;
+            for _ in 0..80 {
+                let prev_e = ev.modulators.ahdsrs[0].elapsed_s;
+                let (ol, _) = ev.next_stereo_sample(sr, alpha, 1.0);
+                if ev.layers[0].active_variant == 1 {
+                    saw_v1 = true;
+                    wrap01_out = ol;
+                    parent_elapsed_before = prev_e;
+                    parent_elapsed_after = ev.modulators.ahdsrs[0].elapsed_s;
+                    break;
+                }
+            }
+            assert!(saw_v1, "R2-A3b-3: must wrap 0 -> 1 through FmodContinuousEvent");
+            // 1. Parent AHDSR must advance strictly by `1 * dt` on the wrap sample (no double-stepping).
+            assert!(
+                ((parent_elapsed_after - parent_elapsed_before) - dt).abs() < 1e-7,
+                "R2-A3b-3: parent AHDSR must step exactly once on wrap (delta={}, dt={dt})",
+                parent_elapsed_after - parent_elapsed_before
+            );
+            // 2. Both `smooth_gain` (`+6 dB`) AND `smooth_pitch` (`+12 st = 2.0x`) must snap immediately!
+            assert!(
+                (ev.layers[0].smooth_pitch - 2.0).abs() < 1e-3,
+                "R2-A3b-3: looping MUIT wrap must snap smooth_pitch to 2.0x (+12 st), got {}",
+                ev.layers[0].smooth_pitch
+            );
+            // Expected sample-0 output on variant 1 includes variant +6 dB, parent AHDSR (`last_db`), and parent LFO (`+6 dB`):
+            let parent_vol_db = ev.modulators.ahdsrs[0].last_db + 6.0;
+            let exp_v1 = 0.5 * db_to_linear(6.0) * db_to_linear(parent_vol_db.clamp(-80.0, 12.0));
+            assert!(
+                (wrap01_out - exp_v1).abs() < 0.03,
+                "R2-A3b-3: sample 0 on wrap 0->1 must combine snapped +6 dB gain + parent AHDSR + parent LFO (exp={exp_v1:.4}, got={wrap01_out:.4})"
+            );
+            // Verify next sample advances phase by ~2.0 (confirming snapped 2.0x pitch actually drives playback)!
+            let phase_before = ev.layers[0].phase;
+            let _ = ev.next_stereo_sample(sr, alpha, 1.0);
+            let phase_step = ev.layers[0].phase - phase_before;
+            assert!(
+                (phase_step - 2.0).abs() < 1e-2,
+                "R2-A3b-3: snapped +12 st pitch must advance phase by ~2.0 samples/tick, got {phase_step:.4}"
+            );
+
+            // 3. Continue stepping variant 1 until wrap `1 -> 0` (back to variant 0 with child AHDSR `initial = -80 dB`).
+            // Sample 0 through `FmodContinuousEvent::next_stereo_sample` MUST emit `0.0` (NO stale variant-1 gain spike!).
+            let mut saw_v0_again = false;
+            let mut wrap10_out = 1.0f32;
+            for _ in 0..80 {
+                let (ol, _) = ev.next_stereo_sample(sr, alpha, 1.0);
+                if ev.layers[0].active_variant == 0 {
+                    saw_v0_again = true;
+                    wrap10_out = ol;
+                    break;
+                }
+            }
+            assert!(
+                saw_v0_again && wrap10_out.abs() < 1e-4,
+                "R2-A3b-3 / R1-A3b-3: FmodContinuousEvent wrap 1->0 must emit 0.0 on sample 0 for child AHDSR initial=-80 dB (got {wrap10_out:.6})"
+            );
+        }
+
+        // ------------------------------------------------------------------------
+        // Part B (`R2-A3b-1`): Closed `range_gates` (no AHDSR release) MUST NEVER revive
+        // `target_gain`/`smooth_gain` when phase crosses `loop_end` during fade-out!
+        // ------------------------------------------------------------------------
+        {
+            let mut pool = HashMap::new();
+            pool.insert((0, 0), mk_pcm(512, 0.5));
+            pool.insert((0, 1), mk_pcm(512, 0.5));
+            let inst = FmodLayerInstrument {
+                output_bus: FmodGuid::default(),
+                samples: vec![
+                    FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "s0".into(),
+                        weight: 1.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    },
+                    FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 1,
+                        sample_name: "s1".into(),
+                        weight: 1.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    },
+                ],
+                range_gates: vec![("rpms".into(), 1000.0, 5000.0)],
+                is_playlist: true,
+                looping: true,
+                loop_count: -1,
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            };
+            let graph = mk_graph(inst);
+            let mut ev = FmodContinuousEvent::from_graph_with_extras(
+                &graph,
+                &[],
+                &[],
+                &[FmodPlaylistPlayMode::Sequential],
+                &[],
+                &pool,
+                sr,
+            )
+            .expect("gated event");
+            let p_open = FmodEvalParams {
+                rpms: 2000.0,
+                ..FmodEvalParams::default()
+            };
+            let p_closed = FmodEvalParams {
+                rpms: 500.0,
+                ..FmodEvalParams::default()
+            };
+            ev.update_targets(p_open);
+            // Settle `smooth_gain` to ~1.0 while keeping `phase` around ~150 inside the 512-sample loop.
+            for _ in 0..1686 {
+                let _ = ev.next_stereo_sample(sr, alpha, 1.0);
+            }
+            assert!(ev.layers[0].smooth_gain > 0.99);
+            assert!(ev.layers[0].phase < 250.0);
+
+            // Close the gate (`target_gain = 0.0`) and step 450 samples so `phase` crosses `512.0`
+            // while `smooth_gain` has already decayed below `0.2`!
+            ev.update_targets(p_closed);
+            assert_eq!(ev.layers[0].target_gain, 0.0);
+            let mut prev_abs = f32::MAX;
+            let mut wrapped = false;
+            let mut last_phase = ev.layers[0].phase;
+            for _ in 0..450 {
+                let (ol, _) = ev.next_stereo_sample(sr, alpha, 1.0);
+                let cur_abs = ol.abs();
+                if ev.layers[0].phase < last_phase {
+                    wrapped = true;
+                }
+                last_phase = ev.layers[0].phase;
+                assert!(
+                    cur_abs <= prev_abs + 1e-6,
+                    "R2-A3b-1: closed range_gates voice must decay monotonically across loop wrap (prev={prev_abs:.6}, cur={cur_abs:.6})"
+                );
+                assert_eq!(
+                    ev.layers[0].target_gain, 0.0,
+                    "R2-A3b-1: closed voice target_gain must remain 0.0 across wrap"
+                );
+                prev_abs = cur_abs;
+            }
+            assert!(wrapped, "R2-A3b-1 precondition: phase must cross loop_end during fade-out");
+            assert!(prev_abs < 0.06, "R2-A3b-1: voice must continue decaying cleanly ({prev_abs:.6})");
+        }
+
+        // ------------------------------------------------------------------------
+        // Part C (`R2-A3b-2`): Looping `MUIT` wrap during an active Parent #0 release tail
+        // (`release_ms = 500`) alongside inactive Parent #1 (`pid=0, release_ms = 0, final = -80`)
+        // and Parent #2 (`pid=1, release_ms = 0, final = -12`) MUST NOT drop out to `0.0` or
+        // glitch pitch by `-12 st` on the wrap sample!
+        // ------------------------------------------------------------------------
+        {
+            let mut pool = HashMap::new();
+            pool.insert((0, 0), mk_pcm(64, 0.5));
+            pool.insert((0, 1), mk_pcm(64, 0.5));
+            let inst = FmodLayerInstrument {
+                output_bus: FmodGuid::default(),
+                samples: vec![
+                    FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "s0".into(),
+                        weight: 1.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    },
+                    FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 1,
+                        sample_name: "s1".into(),
+                        weight: 1.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    },
+                ],
+                range_gates: vec![("rpms".into(), 1000.0, 5000.0)],
+                is_playlist: true,
+                looping: true,
+                loop_count: -1,
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            };
+            let bindings = vec![
+                // Parent #0: releasing Volume AHDSR (`release_ms = 500`, keeps voice in release tail).
+                FmodEventModulatorBinding {
+                    instrument_index: Some(0),
+                    sample_index: None,
+                    property_id: 0,
+                    modulator: FmodModulator {
+                        guid: FmodGuid::default(),
+                        owner_guid: FmodGuid::default(),
+                        property_id: 0,
+                        kind: FmodModulatorKind::Ahdsr {
+                            initial_value: 0.0,
+                            peak_value: 0.0,
+                            sustain_value: 0.0,
+                            final_value: -80.0,
+                            attack_time_ms: 0.0,
+                            hold_time_ms: 0.0,
+                            decay_time_ms: 0.0,
+                            release_time_ms: 500.0,
+                            attack_shape: 0.0,
+                            decay_shape: 0.0,
+                            release_shape: 0.0,
+                        },
+                        param_curves: Vec::new(),
+                    },
+                },
+                // Parent #1: non-releasing Volume AHDSR (`release_ms = 0`, `final = -80 dB`) -> `step_layer_mod` skips (`0 dB`) on gate close.
+                FmodEventModulatorBinding {
+                    instrument_index: Some(0),
+                    sample_index: None,
+                    property_id: 0,
+                    modulator: FmodModulator {
+                        guid: FmodGuid::default(),
+                        owner_guid: FmodGuid::default(),
+                        property_id: 0,
+                        kind: FmodModulatorKind::Ahdsr {
+                            initial_value: 0.0,
+                            peak_value: 0.0,
+                            sustain_value: 0.0,
+                            final_value: -80.0,
+                            attack_time_ms: 0.0,
+                            hold_time_ms: 0.0,
+                            decay_time_ms: 0.0,
+                            release_time_ms: 0.0,
+                            attack_shape: 0.0,
+                            decay_shape: 0.0,
+                            release_shape: 0.0,
+                        },
+                        param_curves: Vec::new(),
+                    },
+                },
+                // Parent #2: non-releasing Pitch AHDSR (`pid=1`, `release_ms = 0`, `final = -12 st`) -> `step_layer_mod` skips (`0 st`) on gate close.
+                FmodEventModulatorBinding {
+                    instrument_index: Some(0),
+                    sample_index: None,
+                    property_id: 1,
+                    modulator: FmodModulator {
+                        guid: FmodGuid::default(),
+                        owner_guid: FmodGuid::default(),
+                        property_id: 1,
+                        kind: FmodModulatorKind::Ahdsr {
+                            initial_value: 0.0,
+                            peak_value: 0.0,
+                            sustain_value: 0.0,
+                            final_value: -12.0,
+                            attack_time_ms: 0.0,
+                            hold_time_ms: 0.0,
+                            decay_time_ms: 0.0,
+                            release_time_ms: 0.0,
+                            attack_shape: 0.0,
+                            decay_shape: 0.0,
+                            release_shape: 0.0,
+                        },
+                        param_curves: Vec::new(),
+                    },
+                },
+            ];
+            let graph = mk_graph(inst);
+            let mut ev = FmodContinuousEvent::from_graph_with_extras(
+                &graph,
+                &bindings,
+                &[],
+                &[FmodPlaylistPlayMode::Sequential],
+                &[],
+                &pool,
+                sr,
+            )
+            .expect("release wrap event");
+            let p_open = FmodEvalParams {
+                rpms: 2000.0,
+                ..FmodEvalParams::default()
+            };
+            let p_closed = FmodEvalParams {
+                rpms: 500.0,
+                ..FmodEvalParams::default()
+            };
+            ev.update_targets(p_open);
+            for _ in 0..32 {
+                let _ = ev.next_stereo_sample(sr, 1.0, 1.0);
+            }
+            // Close gate -> Parent #0 enters 500 ms release, Parents #1 & #2 become inactive (`last_db = final_db`).
+            ev.update_targets(p_closed);
+            let mut prev_out = 0.0f32;
+            let mut wrap_out = 0.0f32;
+            let mut wrap_phase_step = 0.0f64;
+            let mut saw_wrap = false;
+            for _ in 0..80 {
+                let prev_v = ev.layers[0].active_variant;
+                let (ol, _) = ev.next_stereo_sample(sr, 1.0, 1.0);
+                if ev.layers[0].active_variant != prev_v {
+                    saw_wrap = true;
+                    wrap_out = ol;
+                    let ph0 = ev.layers[0].phase;
+                    let _ = ev.next_stereo_sample(sr, 1.0, 1.0);
+                    wrap_phase_step = ev.layers[0].phase - ph0;
+                    break;
+                }
+                prev_out = ol;
+            }
+            assert!(saw_wrap, "R2-A3b-2 precondition: must wrap variant during Parent #0 release tail");
+            assert!(
+                wrap_out > 0.35 && (wrap_out - prev_out).abs() < 0.02,
+                "R2-A3b-2: inactive release_ms=0 parent AHDSR must NOT cause 1-sample -80 dB mute dropout on wrap (prev={prev_out:.4}, wrap={wrap_out:.4})"
+            );
+            assert!(
+                (wrap_phase_step - 1.0).abs() < 1e-2,
+                "R2-A3b-2: inactive release_ms=0 pitch parent AHDSR must NOT glitch pitch on wrap (step={wrap_phase_step:.4})"
+            );
+            // Directly verify `step_post_wrap_child_mod` returns both smooth Parent #0 gain AND
+            // unity `1.0` pitch (NOT `0.5x` from inactive Parent #2 `-12 st` `last_db`)!
+            let (post_g, post_p) = ev.modulators.step_post_wrap_child_mod(0, 1, false, sr);
+            assert!(
+                post_g > 0.7 && (post_p - 1.0).abs() < 1e-4,
+                "R2-A3b-2: step_post_wrap_child_mod must skip inactive release_ms=0 parent gain/pitch AHDSRs (g={post_g:.4}, p={post_p:.4})"
+            );
+        }
     }
 }
