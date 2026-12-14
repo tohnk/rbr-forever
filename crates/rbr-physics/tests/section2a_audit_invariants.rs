@@ -1565,53 +1565,163 @@ fn full_game_outer_r1_a2_tyre_thermal_conductance_wear_radius_and_wet_wear() {
     assert_eq!(cfg.wheels[0].tyre_override.heat_flow_ftr, Some(650.0));
     assert_eq!(cfg.wheels[2].tyre_override.heat_flow_ftr, Some(650.0));
 
-    // REG-A2-2: Worn sector (`sector_wear = 1.0`) in `VehicleSim::step_fixed` keeps wheel
-    // longitudinal reaction torque consistent with unworn `rolling_r_for_tyre` (`RBR!0x00532e1c`).
+    // REG-A2-3 + REG-A2-R2-1/2: Worn sector (`sector_wear = 1.0`, `eff_r < rolling_r_for_tyre`)
+    // in `VehicleSim::step_fixed` keeps `base_rx`, `m_tyre_world` (lat/normal/long), and `mud_delta`
+    // slip velocity anchored on unworn `rolling_r_for_tyre` (`RBR!0x00532e19..0x00532e48`, `0x00533922`).
     let root = game_root();
     if root.join("physics.rbz").is_file() {
         let vfs = RbrVfs::open_game_root(root).unwrap();
         let (_, src) = resolve_physics_for_car(root, None, Some("VW Polo GTI R5")).unwrap();
-        let cfg_sim =
+        let mut cfg_sim =
             CarPhysicsConfig::load(&vfs, "VW Polo GTI R5", &src, StageSurface::Tarmac).unwrap();
+        // Zero wear friction drop (`wear_factor = 1.0`) and clear `tread_depth = 0.020 m` (applied
+        // via `tyre_override.tread_depth` so `VehicleSim::new` preserves it) so
+        // `eff_r = rolling_r_for_tyre - 0.020` cleanly isolates the radius lever in `base_rx`,
+        // `m_tyre_world` (`F_lat`, camber `F_normal`, `F_long`), and `mud_delta`.
+        let mut tyre_eq = base.clone();
+        tyre_eq.wear_factor = [1.0; 6];
+        tyre_eq.wet_wear_factor = 1.0;
+        tyre_eq.tread_depth = 0.020;
+        for w in &mut cfg_sim.wheels {
+            w.tyre_override.tread_depth = Some(0.020);
+        }
+        let r_unworn = cfg_sim.wheels[0].radius;
         let flat_stage = flat_test_stage(0);
         let mut sim_fresh = VehicleSim::new(
             cfg_sim.clone(),
-            base.clone(),
+            tyre_eq.clone(),
             &flat_stage,
             Vec3::ZERO,
             Vec3::NEG_Y,
         );
-        let mut sim_worn =
-            VehicleSim::new(cfg_sim, base.clone(), &flat_stage, Vec3::ZERO, Vec3::NEG_Y);
+        let mut sim_worn = VehicleSim::new(
+            cfg_sim.clone(),
+            tyre_eq.clone(),
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        // Pre-apply wear BEFORE settling so both cars reach identical static equilibrium load `m*g`.
+        sim_worn.set_tyre_sector_wear([[1.0; 8]; 4]);
         let settled = CarInputs {
             brake: 1.0,
+            direct_gear: Some(1), // Neutral
             ..CarInputs::default()
         };
-        for _ in 0..80 {
+        for _ in 0..400 {
             sim_fresh.step_fixed(&flat_stage, settled, 0.005);
             sim_worn.step_fixed(&flat_stage, settled, 0.005);
         }
-        sim_fresh.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
-        sim_worn.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
-        let r_unworn = base.outer_radius();
+        // 1) `base_rx` (`vehicle.rs:2932`) & longitudinal `m_tyre_world` (`:2710`):
+        //    Neutral gear + large longitudinal slip (`omega = 5 rad/s` at `v = 15 m/s` -> large
+        //    negative `F_long`), where `T_rr - F_long * rolling_r - I_w * alpha == 0`.
+        let mut sim_rx_f = sim_fresh.clone();
+        let mut sim_rx_w = sim_worn.clone();
+        sim_rx_f.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+        sim_rx_w.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
         for i in 0..4 {
-            sim_fresh.state.wheels[i].angular_velocity = 15.0 / r_unworn;
-            sim_worn.state.wheels[i].angular_velocity = 15.0 / r_unworn;
+            sim_rx_f.state.wheels[i].angular_velocity = 5.0;
+            sim_rx_w.state.wheels[i].angular_velocity = 5.0;
         }
-        sim_worn.set_tyre_sector_wear([[1.0; 8]; 4]);
-        let drive_in = CarInputs {
-            throttle: 0.8,
+        let neutral_coast = CarInputs {
+            direct_gear: Some(1), // Neutral -> drive_torque = 0
             ..CarInputs::default()
         };
-        sim_fresh.step_fixed(&flat_stage, drive_in, 0.005);
-        sim_worn.step_fixed(&flat_stage, drive_in, 0.005);
-        // With `rolling_r_for_tyre` used in `base_rx`, worn and fresh reaction torque differ by < 1.5%
-        // (only from contact-patch half-length change), NOT by the 3.2% worn-radius lever mismatch.
-        let rx_f = sim_fresh.state.wheels[0].long_reaction_torque_nm;
-        let rx_w = sim_worn.state.wheels[0].long_reaction_torque_nm;
+        sim_rx_f.step_fixed(&flat_stage, neutral_coast, 0.005);
+        sim_rx_w.step_fixed(&flat_stage, neutral_coast, 0.005);
+        let rx_f = sim_rx_f.state.wheels[0].long_reaction_torque_nm;
+        let rx_w = sim_rx_w.state.wheels[0].long_reaction_torque_nm;
         assert!(
-            rx_f.abs() > 10.0 && ((rx_w - rx_f) / rx_f).abs() < 0.02,
-            "REG-A2-2: worn reaction torque must use unworn rolling radius (fresh={rx_f}, worn={rx_w})"
+            sim_rx_w.state.wheels[0].slip_ratio.abs() > 0.25,
+            "REG-A2-R2-2: expected large longitudinal slip for base_rx test, got {}",
+            sim_rx_w.state.wheels[0].slip_ratio
+        );
+        assert!(
+            (rx_w - rx_f).abs() < 0.5,
+            "REG-A2-R2-2: neutral-gear worn base_rx must match fresh unworn rolling_r within 0.5 Nm (fresh={rx_f:.3}, worn={rx_w:.3})"
+        );
+        let pitch_f = sim_rx_f.state.angular_vel_phys.x;
+        let pitch_w = sim_rx_w.state.angular_vel_phys.x;
+        assert!(
+            pitch_f.abs() > 1e-3 && ((pitch_w - pitch_f) / pitch_f).abs() < 0.015,
+            "REG-A2-R2-2: worn longitudinal m_tyre_world must use unworn rolling_r (pitch_f={pitch_f:.6}, pitch_w={pitch_w:.6}, rel={:.4}%)",
+            ((pitch_w - pitch_f) / pitch_f).abs() * 100.0
+        );
+
+        // 2) `m_tyre_world` lateral term (`vehicle.rs:2708`): pure lateral slip at matched static
+        //    equilibrium produces `wheel_fwd * rolling_r_for_tyre * cos * F_lat` -> chassis roll
+        //    `angular_vel_phys.y`. Reverting `:2708` to `eff_r` shifts roll by ~4%.
+        let mut sim_lat_f = sim_fresh.clone();
+        let mut sim_lat_w = sim_worn.clone();
+        sim_lat_f.state.linear_vel_phys = Vec3::new(8.0, -15.0, 0.0);
+        sim_lat_w.state.linear_vel_phys = Vec3::new(8.0, -15.0, 0.0);
+        for i in 0..4 {
+            sim_lat_f.state.wheels[i].angular_velocity = 15.0 / r_unworn;
+            sim_lat_w.state.wheels[i].angular_velocity = 15.0 / r_unworn;
+        }
+        sim_lat_f.step_fixed(&flat_stage, neutral_coast, 0.005);
+        sim_lat_w.step_fixed(&flat_stage, neutral_coast, 0.005);
+        let roll_f = sim_lat_f.state.angular_vel_phys.y;
+        let roll_w = sim_lat_w.state.angular_vel_phys.y;
+        assert!(
+            roll_f.abs() > 1e-3 && ((roll_w - roll_f) / roll_f).abs() < 0.015,
+            "REG-A2-R2-1: worn lateral m_tyre_world must use unworn rolling_r (roll_f={roll_f:.6}, roll_w={roll_w:.6}, rel={:.4}%)",
+            ((roll_w - roll_f) / roll_f).abs() * 100.0
+        );
+
+        // 3) `m_tyre_world` camber normal-load term (`vehicle.rs:2709`): clone settled `sim_fresh`
+        //    and lower `sim_cam_w` by exact `tread_depth` along `Z` so `tyre_defl`, `normal_load`,
+        //    and `r_hub × f_chassis_vec` match to `< 0.01%`, isolating `:2709` cleanly.
+        let mut sim_cam_f = sim_fresh.clone();
+        let mut sim_cam_w = sim_fresh.clone();
+        sim_cam_w.set_tyre_sector_wear([[1.0; 8]; 4]);
+        sim_cam_w.state.car_origin_phys.z -= tyre_eq.tread_depth;
+        sim_cam_w.state.cog_pos_phys.z -= tyre_eq.tread_depth;
+        for (idx, sign) in [(0usize, 1.0f32), (1, -1.0), (2, 1.0), (3, -1.0)] {
+            sim_cam_f.config.wheels[idx].strut.wheel_axis_inclination += sign * 0.06;
+            sim_cam_w.config.wheels[idx].strut.wheel_axis_inclination += sign * 0.06;
+        }
+        sim_cam_f.state.angular_vel_phys = Vec3::ZERO;
+        sim_cam_w.state.angular_vel_phys = Vec3::ZERO;
+        sim_cam_f.step_fixed(&flat_stage, neutral_coast, 0.005);
+        sim_cam_w.step_fixed(&flat_stage, neutral_coast, 0.005);
+        let cam_roll_f = sim_cam_f.state.angular_vel_phys.y;
+        let cam_roll_w = sim_cam_w.state.angular_vel_phys.y;
+        assert!(
+            cam_roll_f.abs() > 1e-4 && ((cam_roll_w - cam_roll_f) / cam_roll_f).abs() < 0.002,
+            "REG-A2-R2-1: worn camber normal m_tyre_world must use unworn rolling_r (fresh={cam_roll_f:.6}, worn={cam_roll_w:.6}, rel={:.4}%)",
+            ((cam_roll_w - cam_roll_f) / cam_roll_f).abs() * 100.0
+        );
+
+        // 4) `mud_delta` (`vehicle.rs:2962`): on loose gravel (`flat_test_stage(17)`, `sink_depth_m > 0`)
+        //    at exact zero unworn slip (`omega = v_long / r_unworn`) with `sector_wear = 1.0`,
+        //    `v_slip_long` stays `< 0.5 m/s` -> `car_mud_amount == 0.0` (reverting `:2962` to worn
+        //    `eff_r` yields `|v_slip_long| > 1.5 m/s > 0.5` and accumulates non-zero mud!).
+        let gravel_stage = flat_test_stage(17);
+        let mut sim_mud = VehicleSim::new(
+            cfg_sim,
+            tyre_eq,
+            &gravel_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim_mud.set_tyre_sector_wear([[1.0; 8]; 4]);
+        for _ in 0..80 {
+            sim_mud.step_fixed(&gravel_stage, settled, 0.005);
+        }
+        sim_mud.state.car_mud_amount = 0.0;
+        sim_mud.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        for i in 0..4 {
+            sim_mud.state.wheels[i].angular_velocity = 25.0 / r_unworn;
+        }
+        sim_mud.step_fixed(&gravel_stage, neutral_coast, 0.005);
+        assert!(
+            sim_mud.state.wheels[0].sink_depth_m > 0.0,
+            "REG-A2-R2-2: gravel stage must produce positive sink_depth_m"
+        );
+        assert_eq!(
+            sim_mud.state.car_mud_amount, 0.0,
+            "REG-A2-R2-2: zero-slip worn wheel on loose gravel must not accumulate mud via worn eff_r"
         );
     }
 }

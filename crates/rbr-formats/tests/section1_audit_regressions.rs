@@ -1380,6 +1380,18 @@ fn full_game_outer_r1_a1_formats_parity_regressions() {
             dc_inf.xbox_deadzone_thumbs
         );
     }
+    // REG-A1-R2-1: Non-ASCII UTF-8 values whose byte offset 3 splits a multi-byte char must
+    // parse cleanly as `0.0` (matching C `atof`) instead of panicking on `&str` byte slicing.
+    for tok in ["😀", "-😀", "é中", "ab中", "äö"] {
+        let (dc_utf8, _) = DcConfig::parse_ini(&format!(
+            "[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = {tok}\n"
+        ));
+        assert!(
+            dc_utf8.xbox_deadzone_thumbs.abs() < 1e-6,
+            "REG-A1-R2-1: non-ASCII deadzoneThumbs={tok} must return 0.0 without panicking, got {}",
+            dc_utf8.xbox_deadzone_thumbs
+        );
+    }
 
     // A1-O1-5: BTB `objectlist.ini` requires CollisionModel/Visible/DrawInstanced/ShadowCaster & parses ShadowCaster.
     let tmp = std::env::temp_dir().join(format!("rbr_a1_o1_5_btb_{}", std::process::id()));

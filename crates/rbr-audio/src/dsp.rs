@@ -259,11 +259,13 @@ impl Biquad {
         let sr = f64::from(normalize_sample_rate(sample_rate));
         let max_fc = (0.5 * sr - 10.0).max(10.0);
         let raw_hz = f64::from(sanitize_f32(cutoff_hz, 5000.0));
-        let f0 = if raw_hz > 0.5 * sr {
-            max_fc
-        } else {
-            raw_hz.clamp(10.0, max_fc)
-        };
+        // Exact `fmod.dll!0x18007407e..0x1800740a5` (`REG-A3b-3-R2`): unconditionally bypass to
+        // unity (`memcpy`) whenever `cutoff_hz >= 0.5 * sr - 10.0`, regardless of resonance.
+        if raw_hz >= max_fc {
+            self.set_identity();
+            return;
+        }
+        let f0 = raw_hz.clamp(10.0, max_fc);
         let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 13.5);
         let w0 = TAU * f0 / sr;
         let sin_w = w0.sin();
@@ -1620,9 +1622,10 @@ impl BusDspChain {
                 } => {
                     let hz = sanitize_f32(cutoff_hz, 5000.0);
                     let res = sanitize_f32(resonance, 1.0).clamp(1.0, 10.0);
-                    // Exact `fmod.dll!0x1800741b0` (`REG-A3b-3`): active up to `0.5 * sr - 10 Hz`
-                    // (and whenever `res > 1.0`) without premature `20.5 kHz` / `0.45 * sr` bypass.
-                    let active_static = hz < (0.5 * sr - 10.0) || res > 1.0;
+                    // Exact `fmod.dll!0x18007407e..0x1800740a5` (`REG-A3b-3`, `REG-A3b-3-R2`):
+                    // active strictly below `0.5 * sr - 10 Hz`; unconditionally unity-bypassed
+                    // at `hz >= 0.5 * sr - 10 Hz` regardless of resonance.
+                    let active_static = hz < (0.5 * sr - 10.0);
                     if active_static || has_autom {
                         let bqs = if active_static {
                             fmod_lowpass24_pair(sr, hz, res)
@@ -3828,6 +3831,41 @@ mod tests {
         assert!(
             (y_hi - 1.0).abs() > 0.05,
             "REG-A3b-3: Lowpass24 at 21.5 kHz must filter, not pass unity (y_hi={y_hi:.4})"
+        );
+        // REG-A3b-3-R2: At `cutoff >= 0.5 * sr - 10.0`, `fmod.dll!0x18007407e..0x1800740a5`
+        // unconditionally bypasses to unity even when `resonance > 1.0` (both static and automated).
+        let lp_byp = mk_fx(37, FmodDspEffectKind::Lowpass { cutoff_hz: 24_000.0, resonance: 4.0 });
+        let mut c_byp = BusDspChain::from_effects_for_sr(&[lp_byp], sr);
+        assert_eq!(
+            c_byp.stage_count(),
+            0,
+            "REG-A3b-3-R2: static Lowpass24 at 24 kHz/48 kHz with res=4.0 must bypass to 0 stages"
+        );
+        assert!(
+            (c_byp.process(0.75, sr) - 0.75).abs() < 1e-6,
+            "REG-A3b-3-R2: static Lowpass24 bypass must pass unity"
+        );
+        let mut lp_autom = mk_fx(38, FmodDspEffectKind::Lowpass { cutoff_hz: 1_000.0, resonance: 4.0 });
+        lp_autom.param_curves.push((
+            1000,
+            FmodBoundCurve {
+                param_name: "rpm".into(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 1_000.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 1.0, y: 22_000.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        ));
+        let sr32 = 32_000.0;
+        let mut c_autom = BusDspChain::from_effects_for_sr(&[lp_autom], sr32);
+        c_autom.update_params(&|_| 1.0); // 22 kHz >= 0.5*32 kHz - 10 = 15.99 kHz -> identity
+        let y_auto = c_autom.process(0.75, sr32);
+        assert!(
+            (y_auto - 0.75).abs() < 1e-6,
+            "REG-A3b-3-R2: automated Lowpass24 at cutoff >= 0.5*sr-10 with res=4.0 must bypass to unity (got {y_auto:.6})"
         );
     }
 }

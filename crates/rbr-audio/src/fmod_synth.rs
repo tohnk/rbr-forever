@@ -724,13 +724,17 @@ impl FmodVoiceLayer {
 
         if !gate_open {
             let was_open = self.prev_gate_open;
+            let was_prob_passed = self.prob_passed;
             self.prev_gate_open = false;
             self.prob_passed = false;
-            // Exact `fmodstudio.dll!0x180013f40..0x180014115` (`A3b-O1-3`): when a volume AHDSR with
-            // `release_time_ms > 0` is active on this layer, enter the AHDSR release ramp from the
-            // current envelope level to `final_value` instead of resetting immediately to `0 dB`!
-            let in_ahdsr_release = if was_open {
+            // Exact `fmodstudio.dll!0x180013f40..0x180014115` (`A3b-O1-3`, `REG-A3b-2-R2`): when a
+            // volume AHDSR with `release_time_ms > 0` is active on an actually-triggered layer
+            // (`was_open && was_prob_passed`), enter the AHDSR release ramp instead of resetting
+            // immediately. Never trigger a release tail for a layer that failed trigger probability!
+            let in_ahdsr_release = if was_open && was_prob_passed {
                 modulators.trigger_layer_ahdsr_release(self.instrument_index)
+            } else if was_open {
+                false
             } else {
                 modulators.has_active_layer_release(self.instrument_index)
             };
@@ -2820,16 +2824,17 @@ impl FmodContinuousEvent {
         let mut master = [0.0f32; 2];
 
         for layer in &mut self.layers {
-            let was_releasing = !layer.prev_gate_open
+            let gate_active = layer.prev_gate_open && layer.prob_passed;
+            let was_releasing = !gate_active
                 && self.modulators.has_active_layer_release(layer.instrument_index);
             let (l_mod_gain, l_mod_pitch) = self.modulators.step_layer_mod(
                 layer.instrument_index,
                 layer.active_sample_idx(),
-                layer.prev_gate_open,
+                gate_active,
                 sr,
             );
             let still_releasing = self.modulators.has_active_layer_release(layer.instrument_index);
-            if !layer.prev_gate_open && !still_releasing {
+            if !gate_active && !still_releasing {
                 layer.target_gain = 0.0;
                 // `REG-A3b-2`: cut layer cleanly when AHDSR release finishes (even if `final_db > -79.5`)
                 // and immediately re-arm finite instruments for the next rising edge.
@@ -8816,7 +8821,7 @@ mod unsorted_lookup_tests {
         ev_fin_rel.instruments[0].loop_count = 0;
         let mut rt_fin_rel = FmodContinuousEvent::from_graph_with_extras(
             &ev_fin_rel,
-            &[ahdsr_rel],
+            std::slice::from_ref(&ahdsr_rel),
             &[],
             &[],
             &[],
@@ -8842,6 +8847,38 @@ mod unsorted_lookup_tests {
         assert!(
             retrigger_peak > 0.25,
             "REG-A3b-2: finite instrument must re-arm & re-trigger after AHDSR release completes (peak={retrigger_peak:.4})"
+        );
+
+        // REG-A3b-2-R2: Continuous layer that fails trigger probability (`probability_pct = 0.0`)
+        // must stay completely silent on both gate open AND subsequent gate close (must NOT enter
+        // an AHDSR release tail that revives `target_gain` via `recompute_variant_targets`).
+        let mut ev_prob0 = ev_rel.clone();
+        ev_prob0.instruments[0].probability_pct = 0.0;
+        let mut rt_prob0 = FmodContinuousEvent::from_graph_with_extras(
+            &ev_prob0,
+            std::slice::from_ref(&ahdsr_rel),
+            &[],
+            &[],
+            &[],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        rt_prob0.update_targets(p_in);
+        let mut open_peak = 0.0f32;
+        for _ in 0..128 {
+            let (l, _) = rt_prob0.next_stereo_sample(sr, 0.05, 1.0);
+            open_peak = open_peak.max(l.abs());
+        }
+        rt_prob0.update_targets(p_out);
+        let mut close_peak = 0.0f32;
+        for _ in 0..256 {
+            let (l, _) = rt_prob0.next_stereo_sample(sr, 0.05, 1.0);
+            close_peak = close_peak.max(l.abs());
+        }
+        assert!(
+            open_peak == 0.0 && close_peak == 0.0,
+            "REG-A3b-2-R2: probability=0% layer must remain silent on open ({open_peak:.5}) and close ({close_peak:.5})"
         );
 
         // REG-A3b-4: Virtual-voice admission sees child variant `Distance` curve (admitting a

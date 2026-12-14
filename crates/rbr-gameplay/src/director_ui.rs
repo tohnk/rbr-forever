@@ -3351,6 +3351,14 @@ mod tests {
         assert!(!ctl.on_key_down(dc_vk::F9, true, false));
         assert!(!ctl.on_key_up(dc_vk::F9, &car, None, 0, false, true));
 
+        // REG-A4-R2-1: Hold a fresh DC hotkey AFTER `on_key_up` (which already called `release_all_keys`)
+        // so the assertion after `ctl.tick(...)` discriminates `DcController::tick`'s own release!
+        ctl.hotkeys_mgr.on_key_down(dc_vk::LEFT);
+        assert!(
+            ctl.hotkeys_mgr.is_key_down(dc_vk::LEFT),
+            "REG-A4-R2-1: precondition — LEFT must be held immediately before ctl.tick"
+        );
+
         // Actually run `ctl.tick(...)` (`REG-A4-4`): must deactivate core, tutorial, memorial,
         // release held keys, and clear toast!
         let ctx = DcFrameContext {
@@ -3375,8 +3383,8 @@ mod tests {
         assert!(!ctl.tutorial.active, "REG-A4-4: tick with !is_enabled must close tutorial");
         assert!(!ctl.core.memorial_active, "REG-A4-4: tick with !is_enabled must clear memorial_active");
         assert!(
-            !ctl.hotkeys_mgr.is_key_down(dc_vk::F9),
-            "REG-A4-4: tick with !is_enabled must release held DC hotkeys"
+            !ctl.hotkeys_mgr.is_key_down(dc_vk::LEFT),
+            "REG-A4-R2-1: tick with !is_enabled must release held DC hotkeys"
         );
         assert!(ctl.core.toast.is_none(), "REG-A4-3: tick with !is_enabled must clear residual toast");
         assert!(!ctl.build_overlay_snapshot(false, false).active);

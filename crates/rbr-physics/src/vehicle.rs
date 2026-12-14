@@ -2698,15 +2698,14 @@ impl VehicleSim {
                 // manifests in `tf.force_long`, so it is NOT added a second time here.
                 let f_tyre_tan = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
                 let f_tyre_world = hit.normal * normal_load + f_tyre_tan;
-                // Exact `rbr_sse:0x00532de2..0x00532e48` (`CTyre::SolveForces`, `RP2-1`, `REG-A2-2`):
-                // hub-referenced tyre moment `M_tyre` transfers lateral/normal contact offset by
-                // `eff_r`, applies upright longitudinal reaction `-F_long * rolling_r_for_tyre`
-                // (unworn `[TyreState+0x4c]`, matching `T_road / rolling_r_for_tyre` in `step_tyre_forces`),
-                // and adds pneumatic aligning torque `M_z`.
+                // Exact `rbr_sse:0x00532de2..0x00532e48` (`CTyre::SolveForces`, `RP2-1`, `REG-A2-R2-1`):
+                // hub-referenced tyre moment `M_tyre` uses unworn `[TyreState+0x4c]`
+                // (`rolling_r_for_tyre`, loaded at `0x00532e1c` & `0x00532e3f`) for lateral, normal
+                // camber-offset, and longitudinal reaction moments, plus pneumatic aligning torque `M_z`.
                 let inclination_cos = (1.0 - camber_sin_left * camber_sin_left).max(0.25).sqrt();
                 let m_tyre_world = wheel_fwd
-                    * (eff_r * inclination_cos * tf.force_lat
-                        + eff_r * camber_sin_left * normal_load)
+                    * (rolling_r_for_tyre * inclination_cos * tf.force_lat
+                        + rolling_r_for_tyre * camber_sin_left * normal_load)
                     + wheel_left * (-tf.force_long * rolling_r_for_tyre)
                     + hit.normal * tf.aligning_torque_mz;
                 (hit, r_arm, v_long, normal_load, f_tyre_tan, f_tyre_world, tf, m_tyre_world)
@@ -2737,7 +2736,7 @@ impl VehicleSim {
             // Exact `rbr_sse:0x0053e7d7..0x0053e888` (`RP2-1`): apply
             // `hub_pos × F_chassis_vec + M_tyre + (-0.7 * alpha_w) * axle`, where `alpha_w` is
             // the wheel's angular acceleration `(omega_new - omega_old) / dt` (`0x0050a143`),
-            // giving exact Newton-Euler reaction `(-F_long * eff_r - I_w * alpha_w) * axle`.
+            // giving exact Newton-Euler reaction `(-F_long * rolling_r_for_tyre - I_w * alpha_w) * axle`.
             let prev_omega_step = self.state.wheels[i].angular_velocity;
             let i_w_step = wcfg.spin_inertia.max(0.4);
             let next_omega_step = if let Some((_, _, _, _, _, _, tf, _)) = &grounded_tyre_opt {

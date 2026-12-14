@@ -4491,6 +4491,15 @@ mod tests {
         let v_rev = ax.step_flying(false, true, 10.0, 100.0, 1.0 / 60.0);
         assert!((v_rev - (-10.0)).abs() < 1e-4, "expected -10.0 after idle release, got {v_rev}");
         assert!((ax.step_flying(false, false, 10.0, 100.0, 1.0 / 60.0) - (-10.0)).abs() < 1e-4);
+        // 5) REG-A4-R2-2: `DcFlyAxis::reset()` restores `.bss` `was_idle = false` & `dir_pos = true`
+        //    (so pressing `neg` right after `reset()` stays at `0.0` until an idle tick).
+        ax.was_idle = true;
+        ax.reset();
+        assert_eq!(
+            ax.step_flying(false, true, 10.0, 100.0, 1.0 / 60.0),
+            0.0,
+            "REG-A4-R2-2: DcFlyAxis::reset() must reset was_idle=false so immediate neg stays 0.0"
+        );
 
         // A4-O1-2: AutoFOV Hysteresis `d_ahead >= 10.0` inclusive boundary gets 1.2x multiplier.
         let mut c = DcCore::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_a4_o1_2")));
@@ -4609,6 +4618,21 @@ mod tests {
             (c_rec.pose.pos.x - 777.0).abs() < 1e-3,
             "REG-A4-1: mismatched car_slot tick must not snap pose.pos from slot-1 path, got {:?}",
             c_rec.pose.pos
+        );
+        // 4) REG-A4-R2-2: Stopping and restarting recording after `last_car_slot` changed to `2`
+        //    must clear `rec_rotation_only`, discard slot-1 `pos_raw`/playback, and bind slot `2`
+        //    (`DirectorsCut.dll!0x1001c2f0..0x1001c378`).
+        c_rec.toggle_recorder(&car_10m); // stop active slot-1 rot-only recording -> finalized slot-1 path
+        assert!(!c_rec.recorder.is_recording && c_rec.settings().rec_rotation_only);
+        c_rec.toggle_recorder(&car_10m); // start recording on `last_car_slot == 2 != recorded_car_slot == 1`
+        assert!(
+            c_rec.recorder.is_recording
+                && !c_rec.settings().rec_rotation_only
+                && c_rec.recorder.recorded_car_slot == 2
+                && !c_rec.recorder.is_playback_ready
+                && c_rec.recorder.pos_raw.is_empty()
+                && !c_rec.recorder.has_recording(),
+            "REG-A4-R2-2: toggle_recorder on mismatched car_slot must clear rec_rotation_only and discard old slot-1 path"
         );
 
         // A4-O1-5: Cam360 `pid_start_from_target = false` seeds PIDs from live pose instead of snapping.

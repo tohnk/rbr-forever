@@ -10218,20 +10218,51 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         let _ = std::fs::remove_dir_all(&tmp);
         let cars_dir = tmp.join("Audio/Cars");
         std::fs::create_dir_all(&cars_dir).unwrap();
+        // Copy `audio.dat` BEFORE testing `Cars.ini` vs `select_eng_filename` (`REG-A3a-1-R2`),
+        // so `audio.dat`'s `cars/mitsu.eng` is genuinely available to `select_eng_filename("Mitsubishi Lancer")`.
+        std::fs::copy(root.join("audio.dat"), tmp.join("audio.dat")).expect("copy audio.dat");
         std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = CustomSlot3\n").unwrap();
         std::fs::write(cars_dir.join("CustomSlot3.eng"), eng_bytes).unwrap();
         // Pass a `car_name` that matches `select_eng_filename` ("Mitsubishi Lancer" -> `mitsu.eng`),
-        // proving `Cars.ini` `[CARS] Car3` takes precedence over the name heuristic!
+        // proving `Cars.ini` `[CARS] Car3` takes precedence over `select_eng_filename` + `audio.dat`!
         let (loaded, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Mitsubishi Lancer");
         assert!(
-            loaded.has_pcm_layers(),
-            "REG-A3a-1: slot 3 must resolve Audio/Cars/Cars.ini Car3 -> CustomSlot3.eng even when car_name matches select_eng_filename"
+            loaded.has_pcm_layers() && loaded.bank_label == "Audio/Cars/CustomSlot3.eng",
+            "REG-A3a-1-R2: slot 3 must resolve Cars.ini Car3 -> Audio/Cars/CustomSlot3.eng over audio.dat mitsu.eng (got '{}')",
+            loaded.bank_label
         );
-        // Without matching slot or loose `.eng`, slot 7 falls back to synthetic (no PCM layers).
-        let (fallback, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(7), "Mitsubishi Lancer");
+        // Unmapped slot 7 with `"Mitsubishi Lancer"` falls through to `select_eng_filename` -> `audio.dat` `mitsu.eng`.
+        let (slot7_mitsu, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(7), "Mitsubishi Lancer");
         assert!(
-            !fallback.has_pcm_layers(),
-            "REG-A3a-1: unmapped slot 7 without loose eng must not load CustomSlot3.eng"
+            slot7_mitsu.has_pcm_layers()
+                && slot7_mitsu.bank_label.to_ascii_lowercase().ends_with("mitsu.eng"),
+            "REG-A3a-1-R2: unmapped slot 7 must fall back to select_eng_filename mitsu.eng (got '{}')",
+            slot7_mitsu.bank_label
+        );
+        // Verify synthesized output of slot 3 (`subaru.eng` bytes via `CustomSlot3.eng`) genuinely
+        // differs from slot 7 (`audio.dat`'s `mitsu.eng`).
+        let p_eng = AudioVehicleParams {
+            engine_rpm: 4_500.0,
+            throttle: 0.9,
+            engine_running: true,
+            ..AudioVehicleParams::default()
+        };
+        let mut m_s3 = MixerState::new(48_000.0, loaded, [None, None, None], [None, None, None]);
+        let mut m_s7 = MixerState::new(48_000.0, slot7_mitsu, [None, None, None], [None, None, None]);
+        m_s3.set_params(p_eng);
+        m_s7.set_params(p_eng);
+        let mut b_s3 = vec![0.0f32; 2048 * 2];
+        let mut b_s7 = vec![0.0f32; 2048 * 2];
+        m_s3.mix_interleaved(&mut b_s3, 2);
+        m_s7.mix_interleaved(&mut b_s7, 2);
+        let slot_diff = b_s3
+            .iter()
+            .zip(&b_s7)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            slot_diff > 0.01,
+            "REG-A3a-1-R2: slot 3 CustomSlot3.eng (subaru) must synthesize differently from slot 7 audio.dat mitsu.eng (max diff={slot_diff:.6})"
         );
         // Also verify loose `Audio/Cars/subaru.eng` takes priority over `audio.dat`'s `cars/subaru.eng`:
         // place `mitsu.eng` bytes at loose `Audio/Cars/subaru.eng` alongside `audio.dat` and verify
@@ -10239,7 +10270,6 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         if let Some(mitsu_entry) = archive.find_by_path_suffix("cars/mitsu.eng")
             && let Some(mitsu_bytes) = archive.entry_bytes(&dat_bytes, mitsu_entry)
         {
-            let _ = std::fs::copy(root.join("audio.dat"), tmp.join("audio.dat"));
             std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = subaru\n").unwrap();
             let (from_dat, _) =
                 EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Subaru Impreza");
@@ -10247,14 +10277,9 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
             let (from_loose, _) =
                 EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Subaru Impreza");
             assert!(from_dat.has_pcm_layers() && from_loose.has_pcm_layers());
+            assert_eq!(from_loose.bank_label, "Audio/Cars/subaru.eng");
             let mut m_dat = MixerState::new(48_000.0, from_dat, [None, None, None], [None, None, None]);
             let mut m_loose = MixerState::new(48_000.0, from_loose, [None, None, None], [None, None, None]);
-            let p_eng = AudioVehicleParams {
-                engine_rpm: 4_500.0,
-                throttle: 0.9,
-                engine_running: true,
-                ..AudioVehicleParams::default()
-            };
             m_dat.set_params(p_eng);
             m_loose.set_params(p_eng);
             let mut b_dat = vec![0.0f32; 2048 * 2];
