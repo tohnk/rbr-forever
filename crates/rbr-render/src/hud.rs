@@ -3614,15 +3614,18 @@ impl<'a> HudBatch<'a> {
         measure_hud_text_width(text, px_scale)
     }
 
-    /// Unfloored width measurement matching [`Self::text_unfloored`] for tight fixed-height boxes
-    /// that must scale below the `0.75` readability floor rather than overflow (`R2-A5-1`).
-    pub(crate) fn text_width_unfloored(&self, text: &str, px_scale: f32) -> f32 {
-        let sc = if px_scale.is_finite() {
+    fn unfloored_text_scale(px_scale: f32) -> f32 {
+        if px_scale.is_finite() {
             px_scale.clamp(0.15, 64.0)
         } else {
             0.75
-        };
-        hud_font_atlas().measure_width(text, sc)
+        }
+    }
+
+    /// Unfloored width measurement matching [`Self::text_unfloored`] for tight fixed-height boxes
+    /// that must scale below the `0.75` readability floor rather than overflow (`R2-A5-1`/`R3-A5-1`).
+    pub(crate) fn text_width_unfloored(&self, text: &str, px_scale: f32) -> f32 {
+        hud_font_atlas().measure_width_at_scale(text, Self::unfloored_text_scale(px_scale))
     }
 
     fn text_styled_at_scale(
@@ -3682,11 +3685,7 @@ impl<'a> HudBatch<'a> {
         px_scale: f32,
         color: [f32; 4],
     ) {
-        let sc = if px_scale.is_finite() {
-            px_scale.clamp(0.15, 64.0)
-        } else {
-            0.75
-        };
+        let sc = Self::unfloored_text_scale(px_scale);
         self.text_styled_at_scale(x, y, text, sc, color, SDF_BIAS_REGULAR);
     }
 

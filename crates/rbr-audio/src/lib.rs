@@ -213,10 +213,14 @@ fn sanitize_f32(v: f32, default: f32) -> f32 {
 
 /// Lock-free atomic bridge transferring continuous telemetry to the `cpal` callback.
 ///
-/// Uses zero-`unsafe`, wait-free SPSC even/odd seqlocks (`params_seq`, `mixer_gains_seq`,
-/// `car_extras_seq`; Boehm 2012 §4 Release-fence/Acquire-fence atomic seqlock) so the RT audio
-/// thread never observes cross-field torn reads across concurrent main-thread telemetry writes.
+/// Uses zero-`unsafe`, wait-free-reader even/odd seqlocks (`params_seq`, `mixer_gains_seq`,
+/// `car_extras_seq`; Boehm 2012 §4 Release-fence/Acquire-fence atomic seqlock with producer-only
+/// `Mutex<()>` write serialization) so concurrent `&self` writers cannot corrupt `seq` and the
+/// RT audio thread never blocks, allocates, or observes cross-field torn reads.
 struct AtomicVehicleParams {
+    params_write_lock: Mutex<()>,
+    mixer_gains_write_lock: Mutex<()>,
+    car_extras_write_lock: Mutex<()>,
     params_seq: AtomicU64,
     mixer_gains_seq: AtomicU64,
     car_extras_seq: AtomicU64,
@@ -309,6 +313,9 @@ struct AtomicVehicleParams {
 impl AtomicVehicleParams {
     fn new(init: AudioVehicleParams) -> Self {
         Self {
+            params_write_lock: Mutex::new(()),
+            mixer_gains_write_lock: Mutex::new(()),
+            car_extras_write_lock: Mutex::new(()),
             params_seq: AtomicU64::new(0),
             mixer_gains_seq: AtomicU64::new(0),
             car_extras_seq: AtomicU64::new(0),
@@ -406,15 +413,35 @@ impl AtomicVehicleParams {
         }
     }
 
-    /// Executes a single-producer write transaction under an even/odd atomic seqlock
+    /// Executes a producer-serialized write transaction under an even/odd atomic seqlock
     /// (Boehm 2012 §4: odd `Relaxed` + `fence(Release)` before stores, even `Release` after).
+    ///
+    /// Serializes concurrent `&self` writers via a producer-only `Mutex<()>` (`R3-A3a-2`) while
+    /// RT audio readers (`try_read_seqlock`) stay strictly wait-free and never touch the mutex.
+    /// An RAII guard ensures `seq` always returns to an even value before unlocking.
     #[inline]
-    fn write_seqlock(seq: &AtomicU64, write: impl FnOnce()) {
+    fn write_seqlock(lock: &Mutex<()>, seq: &AtomicU64, write: impl FnOnce()) {
+        struct SeqGuard<'a> {
+            seq: &'a AtomicU64,
+            even_next: u64,
+        }
+        impl Drop for SeqGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.seq.store(self.even_next, Ordering::Release);
+            }
+        }
+        let _writer = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let s0 = seq.load(Ordering::Relaxed);
         seq.store(s0.wrapping_add(1), Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::Release);
+        let _guard = SeqGuard {
+            seq,
+            even_next: s0.wrapping_add(2),
+        };
         write();
-        seq.store(s0.wrapping_add(2), Ordering::Release);
     }
 
     /// Wait-free bounded seqlock reader (`0` RT heap allocs, `0` blocking): returns `Some(T)`
@@ -439,7 +466,7 @@ impl AtomicVehicleParams {
     }
 
     fn store_with_gen(&self, p: AudioVehicleParams, gen_num: u64) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.engine_rpm
                 .store(sanitize_f32(p.engine_rpm, 1100.0).to_bits(), Ordering::Relaxed);
         self.throttle
@@ -659,33 +686,47 @@ impl AtomicVehicleParams {
     }
 
     fn set_master_volume(&self, vol: f32) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.master_volume
                 .store(sanitize_f32(vol, 0.0).to_bits(), Ordering::Relaxed);
         });
     }
 
+    fn set_engine_min_rpm(&self, min_rpm: f32) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.engine_min_rpm
+                .store(min_rpm.to_bits(), Ordering::Relaxed);
+        });
+    }
+
+    fn set_engine_cam_scale(&self, scale: f32) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.engine_cam_scale
+                .store(scale.to_bits(), Ordering::Relaxed);
+        });
+    }
+
     fn set_is_rally_school(&self, is_school: bool) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.is_rally_school.store(is_school, Ordering::Relaxed);
         });
     }
 
     fn set_dc_ambient_slot(&self, slot: u8) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.dc_ambient_slot.store(slot, Ordering::Relaxed);
         });
     }
 
     fn set_in_replay(&self, in_replay: bool) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.in_replay.store(in_replay, Ordering::Relaxed);
         });
     }
 
     fn set_mixer_gains(&self, gains: AudioMixerGains) {
         let g = gains.sanitized();
-        Self::write_seqlock(&self.mixer_gains_seq, || {
+        Self::write_seqlock(&self.mixer_gains_write_lock, &self.mixer_gains_seq, || {
             self.mixer_engine.store(g.engine.to_bits(), Ordering::Relaxed);
             self.mixer_codriver.store(g.codriver.to_bits(), Ordering::Relaxed);
             self.mixer_effects.store(g.effects.to_bits(), Ordering::Relaxed);
@@ -723,11 +764,11 @@ impl AtomicVehicleParams {
 
     fn set_car_extras(&self, extras: CarAudioExtras) {
         let e = extras.sanitized();
-        Self::write_seqlock(&self.car_extras_seq, || {
+        Self::write_seqlock(&self.car_extras_write_lock, &self.car_extras_seq, || {
             self.radiator_leak_01
                 .store(e.radiator_leak_01.to_bits(), Ordering::Relaxed);
-            for (i, w) in e.wheel_broken_omega.iter().enumerate() {
-                self.wheel_broken_omega[i].store(w.to_bits(), Ordering::Relaxed);
+            for (dst, &w) in self.wheel_broken_omega.iter().zip(&e.wheel_broken_omega) {
+                dst.store(w.to_bits(), Ordering::Relaxed);
             }
             self.dogring_rattle_freq_hz
                 .store(e.dogring_rattle_freq_hz.to_bits(), Ordering::Relaxed);
@@ -762,13 +803,13 @@ impl AtomicVehicleParams {
     }
 
     fn set_music_mode(&self, mode: MusicMode) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.music_mode.store(mode as u8, Ordering::Relaxed);
         });
     }
 
     fn set_service_ambience_level(&self, level: f32) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.service_ambience_level.store(
                 sanitize_f32(level, 0.0).clamp(0.0, 1.0).to_bits(),
                 Ordering::Relaxed,
@@ -777,19 +818,19 @@ impl AtomicVehicleParams {
     }
 
     fn set_replay_track_idx(&self, idx: u16) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.replay_track_idx.store(idx, Ordering::Relaxed);
         });
     }
 
     fn set_vehicle_paused(&self, paused: bool) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.vehicle_paused.store(paused, Ordering::Relaxed);
         });
     }
 
     fn store_gear_token(&self, tok: u64) {
-        Self::write_seqlock(&self.params_seq, || {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.gear_token.store(tok, Ordering::Release);
         });
     }
@@ -1828,9 +1869,7 @@ impl AudioEngine {
         } else {
             500.0
         };
-        self.shared_params
-            .engine_min_rpm
-            .store(self.engine_min_rpm.to_bits(), Ordering::Relaxed);
+        self.shared_params.set_engine_min_rpm(self.engine_min_rpm);
     }
 
     /// Returns the active engine audio mute floor in RPM (`500.0` vanilla, `0.75 * idle_rpm` NGP).
@@ -1845,8 +1884,7 @@ impl AudioEngine {
     pub fn set_engine_cam_scale(&mut self, scale: f32) {
         self.engine_cam_scale = sanitize_f32(scale, 0.0).clamp(0.0, 2.0);
         self.shared_params
-            .engine_cam_scale
-            .store(self.engine_cam_scale.to_bits(), Ordering::Relaxed);
+            .set_engine_cam_scale(self.engine_cam_scale);
     }
 
     /// Returns the loaded `[NGP]` `(tarmacSkidSoundThreshold, skidSoundThreshold)` thresholds.
@@ -7376,9 +7414,12 @@ OutsideVolume = 0.0
             };
             let shared = Arc::new(AtomicVehicleParams::new(snap_a));
             let done = Arc::new(AtomicBool::new(false));
+            let start = Arc::new(std::sync::Barrier::new(2));
             let w_shared = Arc::clone(&shared);
             let w_done = Arc::clone(&done);
+            let w_start = Arc::clone(&start);
             let writer = std::thread::spawn(move || {
+                w_start.wait();
                 for i in 0..25_000u64 {
                     if (i & 1) == 0 {
                         w_shared.store_with_gen(snap_b, 1);
@@ -7388,6 +7429,7 @@ OutsideVolume = 0.0
                 }
                 w_done.store(true, Ordering::Release);
             });
+            start.wait();
             let mut consistent_reads = 0usize;
             while !done.load(Ordering::Acquire) || consistent_reads < 64 {
                 if let Some((p, _)) = shared.try_load_with_gen() {
@@ -7424,6 +7466,130 @@ OutsideVolume = 0.0
             }
             writer.join().expect("seqlock writer thread");
             assert!(consistent_reads >= 64);
+        }
+
+        // R3-A3a-1: `set_engine_idle_rpm` and `set_engine_cam_scale` must publish through
+        // `params_seq` seqlock (each advancing `params_seq` by `+2`), never raw `Relaxed` bypass.
+        {
+            let mut ae = AudioEngine::new(Path::new("/nonexistent"), "", true);
+            let s0 = ae.shared_params.params_seq.load(Ordering::Acquire);
+            ae.set_engine_idle_rpm(1200.0);
+            let s1 = ae.shared_params.params_seq.load(Ordering::Acquire);
+            assert_eq!(s1, s0 + 2, "R3-A3a-1: set_engine_idle_rpm must advance params_seq by 2");
+            assert!((ae.shared_params.load_with_gen().0.engine_min_rpm - 900.0).abs() < 1e-3);
+            ae.set_engine_cam_scale(0.65);
+            let s2 = ae.shared_params.params_seq.load(Ordering::Acquire);
+            assert_eq!(s2, s1 + 2, "R3-A3a-1: set_engine_cam_scale must advance params_seq by 2");
+            assert!((ae.shared_params.load_with_gen().0.engine_cam_scale - 0.65).abs() < 1e-5);
+        }
+
+        // R3-A3a-2: Concurrent `&self` callers to `set_mixer_gains` and `set_car_audio_extras`
+        // must serialize safely on the producer side without corrupting `seq` (odd-stranding or
+        // lost updates) or producing cross-field torn reads on the wait-free RT reader side.
+        {
+            let eng = Arc::new(AudioEngine::new(Path::new("/nonexistent"), "", true));
+            let gains_a = AudioMixerGains {
+                engine: 0.25,
+                codriver: 0.25,
+                effects: 0.25,
+                music: 0.25,
+                tyres: 0.25,
+                replay_music: 0.25,
+                force_in_car_sound: false,
+            };
+            let gains_b = AudioMixerGains {
+                engine: 0.85,
+                codriver: 0.85,
+                effects: 0.85,
+                music: 0.85,
+                tyres: 0.85,
+                replay_music: 0.85,
+                force_in_car_sound: true,
+            };
+            let extras_a = CarAudioExtras {
+                radiator_leak_01: 0.2,
+                wheel_broken_omega: [10.0; 4],
+                dogring_rattle_freq_hz: 110.0,
+                dogring_rattle_vol: 0.2,
+            };
+            let extras_b = CarAudioExtras {
+                radiator_leak_01: 0.9,
+                wheel_broken_omega: [75.0; 4],
+                dogring_rattle_freq_hz: 320.0,
+                dogring_rattle_vol: 0.9,
+            };
+            eng.set_mixer_gains(gains_a);
+            eng.set_car_audio_extras(extras_a);
+            let mg_seq0 = eng.shared_params.mixer_gains_seq.load(Ordering::Acquire);
+            let ex_seq0 = eng.shared_params.car_extras_seq.load(Ordering::Acquire);
+            let iters = 10_000u64;
+            let bar = Arc::new(std::sync::Barrier::new(3));
+            let done = Arc::new(AtomicBool::new(false));
+            let w1 = {
+                let eng = Arc::clone(&eng);
+                let bar = Arc::clone(&bar);
+                std::thread::spawn(move || {
+                    bar.wait();
+                    for _ in 0..iters {
+                        eng.set_mixer_gains(gains_a);
+                        eng.set_car_audio_extras(extras_a);
+                    }
+                })
+            };
+            let w2 = {
+                let eng = Arc::clone(&eng);
+                let bar = Arc::clone(&bar);
+                std::thread::spawn(move || {
+                    bar.wait();
+                    for _ in 0..iters {
+                        eng.set_mixer_gains(gains_b);
+                        eng.set_car_audio_extras(extras_b);
+                    }
+                })
+            };
+            bar.wait();
+            let mut checked = 0usize;
+            while !done.load(Ordering::Acquire) {
+                if let Some(g) = eng.shared_params.try_load_mixer_gains() {
+                    let is_a = (g.engine - 0.25).abs() < 1e-5
+                        && (g.replay_music - 0.25).abs() < 1e-5
+                        && !g.force_in_car_sound;
+                    let is_b = (g.engine - 0.85).abs() < 1e-5
+                        && (g.replay_music - 0.85).abs() < 1e-5
+                        && g.force_in_car_sound;
+                    assert!(is_a || is_b, "R3-A3a-2: torn mixer_gains read: {g:?}");
+                    checked += 1;
+                }
+                if let Some(e) = eng.shared_params.try_load_car_extras() {
+                    let is_a = (e.radiator_leak_01 - 0.2).abs() < 1e-5
+                        && (e.dogring_rattle_vol - 0.2).abs() < 1e-5
+                        && (e.wheel_broken_omega[3] - 10.0).abs() < 1e-4;
+                    let is_b = (e.radiator_leak_01 - 0.9).abs() < 1e-5
+                        && (e.dogring_rattle_vol - 0.9).abs() < 1e-5
+                        && (e.wheel_broken_omega[3] - 75.0).abs() < 1e-4;
+                    assert!(is_a || is_b, "R3-A3a-2: torn car_extras read: {e:?}");
+                    checked += 1;
+                }
+                if checked >= 200 && w1.is_finished() && w2.is_finished() {
+                    done.store(true, Ordering::Release);
+                }
+            }
+            w1.join().expect("mpsc writer 1");
+            w2.join().expect("mpsc writer 2");
+            let mg_seq1 = eng.shared_params.mixer_gains_seq.load(Ordering::Acquire);
+            let ex_seq1 = eng.shared_params.car_extras_seq.load(Ordering::Acquire);
+            assert_eq!(
+                mg_seq1,
+                mg_seq0 + 4 * iters,
+                "R3-A3a-2: concurrent set_mixer_gains lost/corrupted seq ({mg_seq0} -> {mg_seq1})"
+            );
+            assert_eq!(
+                ex_seq1,
+                ex_seq0 + 4 * iters,
+                "R3-A3a-2: concurrent set_car_audio_extras lost/corrupted seq ({ex_seq0} -> {ex_seq1})"
+            );
+            // Must never hang on even seq.
+            let _ = eng.mixer_gains();
         }
     }
 }

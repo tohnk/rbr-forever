@@ -230,7 +230,7 @@ pub(crate) fn draw_directorscut_overlay(
     sw: f32,
     sh: f32,
 ) {
-    if !dc.active {
+    if !dc.active || !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0 {
         return;
     }
     let rs = dc_res_scale(sh);
@@ -351,28 +351,27 @@ pub(crate) fn draw_directorscut_overlay(
         let y = 0.18 * sh;
         b.rect(x, y, w, h, panel_bg);
         let pad_x = (10.0 * unit).min(w * 0.10);
-        let avail_w = (w - 2.0 * pad_x).max(1.0);
-        let row_h = (h * 0.5).max(1.0);
-        // Fit both row height (`11.0 * sc <= 0.80 * row_h` covering cap + descenders) and width
-        // without hitting the `0.75` readability floor (`R2-A5-1`).
-        let max_scale_h = (row_h * 0.80) / 11.0;
-        let base_scale = (1.15 * unit).min(max_scale_h);
-        let max_lw = b
-            .text_width_unfloored(&fov_line, base_scale)
-            .max(b.text_width_unfloored(&near_line, base_scale));
-        let scale = if max_lw > avail_w && max_lw > 1e-3 {
-            base_scale * (avail_w / max_lw)
-        } else {
-            base_scale
-        };
-        let eff_scale = scale.clamp(0.15, 64.0);
-        let glyph_h = 10.5 * eff_scale;
-        let pad_y = ((row_h - glyph_h) * 0.5).max(0.0);
-        let tx = x + pad_x;
-        let ty1 = y + pad_y;
-        let ty2 = y + row_h + pad_y;
-        b.text_unfloored(tx, ty1, &fov_line, eff_scale, col_yellow);
-        b.text_unfloored(tx, ty2, &near_line, eff_scale, col_yellow);
+        let avail_w = w - 2.0 * pad_x;
+        let row_h = h * 0.5;
+        if avail_w > 0.0 && row_h > 0.0 {
+            // Fit both row SDF quad height (`[-1.5*sc, +10.3*sc]` = `11.8*sc <= 0.78*row_h`) and
+            // horizontal SDF quad extent (`text_width_unfloored + 2.6*sc <= avail_w`) without the
+            // `0.75` readability floor (`R2-A5-1`/`R3-A5-1`/`R3-A5-2`). Skip unreadable sub-`0.15`
+            // text rather than clamping up to `0.15` and overflowing/overlapping tiny boxes.
+            let w1 = b
+                .text_width_unfloored(&fov_line, 1.0)
+                .max(b.text_width_unfloored(&near_line, 1.0));
+            let max_scale_h = (row_h * 0.78) / 12.0;
+            let max_scale_w = avail_w / (w1 + 2.6).max(1e-3);
+            let eff_scale = (1.15 * unit).min(max_scale_h).min(max_scale_w).min(64.0);
+            if eff_scale >= 0.15 {
+                let tx = x + pad_x + 1.3 * eff_scale;
+                let ty1 = y + 0.5 * row_h - 4.4 * eff_scale;
+                let ty2 = y + row_h + 0.5 * row_h - 4.4 * eff_scale;
+                b.text_unfloored(tx, ty1, &fov_line, eff_scale, col_yellow);
+                b.text_unfloored(tx, ty2, &near_line, eff_scale, col_yellow);
+            }
+        }
     }
 
     // 6. Rotated Car Compass (`0x10022b10`, `0x10055630`: right 26%*H, top 70%*H, diam 18%*H)
@@ -1071,9 +1070,31 @@ mod tests {
                 && (fh - 0.089 * 1080.0).abs() < 1.5,
             "A5-O4-1: FOV/Near rect mismatch ({fx:.1}, {fy:.1}, {fw:.1}, {fh:.1})"
         );
-        // R1-A5-1 + R2-A5-1 (`DirectorsCut.dll!0x1007bf50..0x1007c49b`): 2 stacked FOV / NEAR rows stay
-        // strictly inside the `0.30*H x 0.089*H` box without row overlap across standard, narrow, and
-        // sub-320x200 viewports as well as negative, NaN, and extreme finite values!
+        // R1-A5-1 + R2-A5-1 + R3-A5-1..3 (`DirectorsCut.dll!0x1007bf50..0x1007c49b`):
+        // (1) Verify `text_width_unfloored` matches `text_unfloored` emitted glyph X-advance across
+        // sub-`0.75`, clamped (`0.0`/`-1.0`), and non-finite (`NaN`/`Inf`) scales (`R3-A5-1`).
+        for sc in [0.15_f32, 0.30, 0.50, 0.75, 1.0, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let sample = "FOV: -999.9 deg";
+            let sample_with_marker = format!("{sample}|");
+            let mut v0 = Vec::new();
+            let mut i0 = Vec::new();
+            let mut b0 = HudBatch::new_for_test(1000.0, 1000.0, &mut v0, &mut i0);
+            let measured = b0.text_width_unfloored(sample, sc);
+            b0.text_unfloored(0.0, 0.0, "|", sc, [1.0; 4]);
+            let mut v1 = Vec::new();
+            let mut i1 = Vec::new();
+            let mut b1 = HudBatch::new_for_test(1000.0, 1000.0, &mut v1, &mut i1);
+            b1.text_unfloored(0.0, 0.0, &sample_with_marker, sc, [1.0; 4]);
+            let x0 = (v0[0].pos[0] + 1.0) * 500.0;
+            let x1 = (v1[v1.len() - 4].pos[0] + 1.0) * 500.0;
+            let emitted = x1 - x0;
+            assert!(
+                (measured - emitted).abs() < 1e-2,
+                "R3-A5-1: text_width_unfloored({sc:?})={measured:.4} != emitted advance {emitted:.4}"
+            );
+        }
+        // (2) Verify 2 stacked FOV / NEAR rows stay strictly inside `0.30*H x 0.089*H` without
+        // row overlap across standard, narrow, short-wide, and sub-320x200 viewports.
         let cases = [
             (640.0_f32, 480.0_f32, (120.0_f32, 10.0_f32)),
             (800.0, 600.0, (120.0, 10.0)),
@@ -1083,7 +1104,9 @@ mod tests {
             (320.0, 200.0, (120.0, 10.0)),
             (240.0, 180.0, (120.0, 10.0)),
             (200.0, 150.0, (120.0, 10.0)),
+            (1280.0, 200.0, (120.0, 10.0)),
             (60.0, 480.0, (120.0, 10.0)),
+            (60.0, 480.0, (-999.9, -999.9)),
         ];
         for (sw, sh, vals) in cases {
             let mut vs = Vec::new();
@@ -1116,10 +1139,14 @@ mod tests {
                 let mut q_min_y = f32::INFINITY;
                 let mut q_max_y = f32::NEG_INFINITY;
                 for v in quad {
+                    assert!(
+                        v.pos[0].is_finite() && v.pos[1].is_finite(),
+                        "R3-A5-2: non-finite vertex at {sw}x{sh}"
+                    );
                     let px = (v.pos[0] + 1.0) * 0.5 * sw;
                     let py = (1.0 - v.pos[1]) * 0.5 * sh;
                     assert!(
-                        px >= box_x0 - 0.5 && px <= box_x1 + 0.5 && py >= box_y0 - 0.5 && py <= box_y1 + 0.5,
+                        px >= box_x0 - 0.1 && px <= box_x1 + 0.1 && py >= box_y0 - 0.1 && py <= box_y1 + 0.1,
                         "R2-A5-1: FOV/Near glyph vertex ({px:.2}, {py:.2}) escaped box [{box_x0:.2}..{box_x1:.2}, {box_y0:.2}..{box_y1:.2}] at {sw}x{sh} vals={vals:?}"
                     );
                     q_min_y = q_min_y.min(py);
@@ -1134,10 +1161,88 @@ mod tests {
             }
             assert!(glyph_quads >= 10, "R2-A5-1: expected stacked FOV & NEAR glyphs at {sw}x{sh}");
             assert!(
-                row1_max_y < row2_min_y,
-                "R2-A5-1: Row 1 (max_y={row1_max_y:.2}) overlapped Row 2 (min_y={row2_min_y:.2}) at {sw}x{sh} vals={vals:?}"
+                row1_max_y.is_finite() && row2_min_y.is_finite() && row1_max_y < row2_min_y,
+                "R2-A5-1/R3-A5-3: Row 1 (max_y={row1_max_y:.2}) overlapped or missed Row 2 (min_y={row2_min_y:.2}) at {sw}x{sh} vals={vals:?}"
             );
         }
+        // (3) Verify degenerate `<= 0` / non-finite viewports emit zero vertices and tiny positive
+        // boxes emit finite panel quads without overflowing/overlapping sub-`0.15` text (`R3-A5-2`).
+        for (sw, sh) in [
+            (0.0_f32, 0.0_f32),
+            (-10.0, 480.0),
+            (640.0, 0.0),
+            (f32::NAN, 600.0),
+            (f32::INFINITY, 600.0),
+        ] {
+            let mut vs = Vec::new();
+            let mut is = Vec::new();
+            let mut bt = HudBatch::new_for_test(sw, sh, &mut vs, &mut is);
+            draw_directorscut_overlay(
+                &mut bt,
+                &DirectorsCutOverlay {
+                    active: true,
+                    fov_near_hud: Some((120.0, 10.0)),
+                    ..Default::default()
+                },
+                &atlas,
+                sw,
+                sh,
+            );
+            assert!(
+                vs.is_empty(),
+                "R3-A5-2: degenerate viewport ({sw:?}x{sh:?}) must emit 0 vertices, got {}",
+                vs.len()
+            );
+        }
+        for (sw, sh) in [(20.0_f32, 20.0_f32), (10.0, 480.0), (640.0, 20.0)] {
+            let mut vs = Vec::new();
+            let mut is = Vec::new();
+            let mut bt = HudBatch::new_for_test(sw, sh, &mut vs, &mut is);
+            draw_directorscut_overlay(
+                &mut bt,
+                &DirectorsCutOverlay {
+                    active: true,
+                    fov_near_hud: Some((-999.9, -999.9)),
+                    ..Default::default()
+                },
+                &atlas,
+                sw,
+                sh,
+            );
+            assert_eq!(
+                vs.len(),
+                4,
+                "R3-A5-2: tiny viewport {sw}x{sh} must emit panel rect only without overflowing text"
+            );
+            for v in &vs {
+                assert!(v.pos[0].is_finite() && v.pos[1].is_finite());
+            }
+        }
+        // (4) Discriminate `NaN`/`Inf` -> `0.0` and out-of-range `[-999.9, 999.9]` clamping (`R3-A5-3`).
+        let render_positions = |vals: (f32, f32)| -> Vec<[u32; 2]> {
+            let mut vs = Vec::new();
+            let mut is = Vec::new();
+            let mut bt = HudBatch::new_for_test(800.0, 600.0, &mut vs, &mut is);
+            draw_directorscut_overlay(
+                &mut bt,
+                &DirectorsCutOverlay {
+                    active: true,
+                    fov_near_hud: Some(vals),
+                    ..Default::default()
+                },
+                &atlas,
+                800.0,
+                600.0,
+            );
+            vs.iter().map(|v| [v.pos[0].to_bits(), v.pos[1].to_bits()]).collect()
+        };
+        let pos_zero = render_positions((0.0, 0.0));
+        let pos_nan_inf = render_positions((f32::NAN, f32::INFINITY));
+        let pos_clamp = render_positions((999.9, -999.9));
+        let pos_huge = render_positions((1500.0, -1500.0));
+        assert_eq!(pos_nan_inf, pos_zero, "R3-A5-3: (NaN, Inf) must sanitize identically to (0.0, 0.0)");
+        assert_eq!(pos_huge, pos_clamp, "R3-A5-3: (1500, -1500) must clamp identically to (999.9, -999.9)");
+        assert_ne!(pos_huge, pos_zero, "R3-A5-3: clamped vs zero vertex streams must differ");
         let (dx, dy, dw, dh) = measure_bg_rect(&DirectorsCutOverlay {
             active: true,
             debug_data: Some(DcHudDebugData::default()),

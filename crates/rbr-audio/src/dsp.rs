@@ -3048,8 +3048,11 @@ fn fmod_pan_mono_to_ring(
             pair_len += 1;
         } else {
             let dead_half = 0.5 * (span - 180.0);
-            let v0 = a0 + dead_half;
-            let v1 = v0 + 180.0;
+            // `R3-A3b-1`: Wrap virtual bridge start angles into `[-180, 180)` matching
+            // `fmod.dll!0x1800f74f1..0x1800f7578` so all pair/dead intervals stay within
+            // `[-180, 360)` and `shift in [-360, 0, 360]` is exhaustive for `ext > 300°`.
+            let v0 = wrap_deg_180(a0 + dead_half);
+            let v1 = wrap_deg_180(v0 + 180.0);
             deads[dead_len] = (a0, dead_half, ch0);
             dead_len += 1;
             pairs[pair_len] = (v0, 180.0, ch0, ch1, true);
@@ -5819,5 +5822,30 @@ mod tests {
         cm_s.update_params(|_: &str| 1.0);
         let (cl, cr) = cm_s.process_stereo(1.0, 1.0, sr);
         assert!((cl - 0.5).abs() < 0.02 && (cr - 1.0).abs() < 0.02, "A3b-O2-10: ChannelMix automation (cl={cl:.4}, cr={cr:.4})");
+    }
+
+    #[test]
+    fn r3_a3b_1_fmod_pan_mono_to_ring_virtual_bridge_wrap_and_dead_zone() {
+        // `R3-A3b-1` (`fmod.dll!0x1800f74f1..0x1800f7578`, `0x1800f9230..0x1800f94e9`):
+        // Right-side-only 7.1 ring `[(90.0, 5), (150.0, 7)]` has wrap-around gap `span = 300°`
+        // (`dead_half = 60°`, `v0 = wrap(210°) = -150°`, `v1 = wrap(390°) = +30°`).
+        // Without wrapping `v0`/`v1`, `deg = -180°, ext = 355°` dropped the `[2.5°, 30°]` sub-arc
+        // (`[0.64094, 0.76759]`), whereas `fmod.dll` produces `[ch5=0.68567, ch7=0.72791]`.
+        let g = fmod_pan_mono_to_ring(&[(90.0, 5), (150.0, 7)], -180.0, 355.0, 1.0, true);
+        assert!(
+            (g[5] - 0.68567).abs() < 5e-4 && (g[7] - 0.72791).abs() < 5e-4,
+            "R3-A3b-1: wrapped virtual bridge ext=355 mismatch (ch5={:.5}, ch7={:.5})",
+            g[5],
+            g[7]
+        );
+        // Dead-zone interior snap on Quad 0x003 (`FL -45°, FR +45°`, `dead_half = 45°`):
+        // `+67.5°` lies squarely inside the FR `[+45°, +90°]` dead-zone and must snap `[0.0, 1.0]`.
+        let g_dz = fmod_pan_mono_to_ring(&[(-45.0, 0), (45.0, 1)], 67.5, 0.0, 1.0, true);
+        assert!(
+            g_dz[0].abs() < 1e-5 && (g_dz[1] - 1.0).abs() < 1e-5,
+            "R3-A3b-1: Quad 0x003 dead-zone interior +67.5° must snap [0, 1], got [{:.5}, {:.5}]",
+            g_dz[0],
+            g_dz[1]
+        );
     }
 }

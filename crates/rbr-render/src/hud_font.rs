@@ -106,15 +106,21 @@ impl HudFontAtlas {
         adv_em * HUD_FONT_EM_UNIT * sc
     }
 
-    /// Measures exact proportional rendered text width in pixels at `px_scale`.
+    /// Measures exact proportional rendered text width in pixels at an already-resolved scale `sc`
+    /// without applying the `0.75` readability floor (`R3-A5-1`).
     #[must_use]
-    pub fn measure_width(&self, text: &str, px_scale: f32) -> f32 {
-        let sc = effective_text_scale(px_scale);
+    pub fn measure_width_at_scale(&self, text: &str, sc: f32) -> f32 {
         let mut total = 0.0f32;
         for ch in text.chars() {
             total += self.char_advance(ch, sc);
         }
         total
+    }
+
+    /// Measures exact proportional rendered text width in pixels at `px_scale`.
+    #[must_use]
+    pub fn measure_width(&self, text: &str, px_scale: f32) -> f32 {
+        self.measure_width_at_scale(text, effective_text_scale(px_scale))
     }
 
     /// Truncates `text` to fit strictly within `max_w` pixels at `px_scale` using proportional

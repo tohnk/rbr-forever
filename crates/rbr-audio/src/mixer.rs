@@ -4809,7 +4809,7 @@ mod tests {
                 "R1-A3a-3: turbo_load=2.0 must multiply before [0,1] clamp -> 0.65, got {t_boost:.5}"
             );
             // `R1-A3a-3` / `R2-A3a-2`: Through `MixerState::mix_interleaved` (including `sanitize_params`),
-            // `turbo_load = 2.0` must yield `2x` RMS vs `turbo_load = 1.0` at `turbo_omega = 6500`,
+            // `turbo_load = 2.0` must yield `2x` RMS vs `turbo_load = 1.0` at `turbo_omega = 2600`,
             // AND setting `ENG_VOL == 0.0` must mute `turbo.wav` (`g_engine * g_effects`)!
             let mut mx_tb = MixerState::new(
                 sr,
