@@ -2610,10 +2610,18 @@ fn execute_modal_button(
         }
         RetailModalAction::ConfirmResetDefaults => {
             if btn_idx == 0 {
+                // Retail `RBR!0x005938e7 -> 0x00586150` (`A6-O4-5`): reset all option subsystems
+                // including input filters, `[NGP]` FFB baseline, HUD, pacenote lead, and camera.
                 menu.gear_settings = Default::default();
                 menu.audio_mixer = rbr_audio::AudioMixerGains::retail_default();
-                menu.ffb_settings = Default::default();
+                menu.ffb_settings = crate::menu::seed_ffb_from_ngp_ini(&menu.game_root);
+                menu.input_filter =
+                    crate::input::load_rbr_input_filter_baseline(&menu.game_root);
+                menu.hud_config = Default::default();
+                menu.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
+                menu.camera_settings = Default::default();
                 let _ = menu.persist_controls_ini();
+                menu.save_active_profile();
                 menu.status_message = Some("DEFAULT SETTINGS RESTORED".to_string());
                 menu.apply_controls_cmd()
             } else {
@@ -3620,7 +3628,8 @@ fn handle_options_screen_key(
             MenuCommand::None
         }
         _ => {
-            if cur > 0 && !is_blocked_legacy_tab_key(code) {
+            // `A6-O4-6`: only forward value-edit keys (never `KeyR` / legacy cross-domain wipes).
+            if cur > 0 && is_retail_options_value_edit_key(code) {
                 menu.active_tab = MenuTab::Controls;
                 menu.controls_sub_page = ControlsSubPage::AudioAndHud;
                 menu.selected_audio_hud_row = 13 + (cur - 1);
@@ -3630,6 +3639,19 @@ fn handle_options_screen_key(
             }
         }
     }
+}
+
+#[inline]
+fn is_retail_options_value_edit_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::ArrowLeft
+            | KeyCode::ArrowRight
+            | KeyCode::KeyA
+            | KeyCode::KeyD
+            | KeyCode::Enter
+            | KeyCode::Space
+    )
 }
 
 fn handle_options_audio_key(
@@ -3675,7 +3697,7 @@ fn handle_options_audio_key(
             MenuCommand::None
         }
         _ => {
-            if is_blocked_legacy_tab_key(code) {
+            if !is_retail_options_value_edit_key(code) {
                 return MenuCommand::None;
             }
             menu.active_tab = MenuTab::Controls;
@@ -3725,7 +3747,7 @@ fn handle_options_pacenotes_key(
             MenuCommand::None
         }
         _ => {
-            if is_blocked_legacy_tab_key(code) {
+            if !is_retail_options_value_edit_key(code) {
                 return MenuCommand::None;
             }
             menu.active_tab = MenuTab::Controls;
@@ -3778,7 +3800,7 @@ fn handle_options_gears_key(
             MenuCommand::None
         }
         _ => {
-            if is_blocked_legacy_tab_key(code) {
+            if !is_retail_options_value_edit_key(code) {
                 return MenuCommand::None;
             }
             menu.active_tab = MenuTab::Controls;
@@ -3807,6 +3829,9 @@ fn handle_options_language_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCo
             menu.set_locale(lc);
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             menu.retail_fe.pop_page();
+            // `A6-O4-2` (`RBR!0x00593250..0x0059338f`): emit `ApplyLiveControls` so renderer UI
+            // labels and `menu_audio` speech locale immediately update to the new language.
+            return menu.apply_controls_cmd();
         }
         KeyCode::Escape | KeyCode::Backspace => {
             menu.retail_fe.pop_page();

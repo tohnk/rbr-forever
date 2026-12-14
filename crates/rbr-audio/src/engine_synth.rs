@@ -102,7 +102,7 @@ impl MechanicalLoop {
 
     #[inline]
     fn next_sample(&mut self, pitch: f32, out_sample_rate: f32) -> f32 {
-        let inc = f64::from(pitch.clamp(0.25, 4.0) * (self.sample_rate / out_sample_rate));
+        let inc = f64::from(pitch.clamp(0.05, 8.0) * (self.sample_rate / out_sample_rate));
         if !inc.is_finite() || inc <= 0.0 {
             return 0.0;
         }
@@ -317,10 +317,14 @@ pub struct EngineSynth {
     on_load: Vec<EngLayer>,
     off_load: Vec<EngLayer>,
     fallback_phase: f64,
-    /// Authentic stock `Audio/Cars/Effects/turbo.wav` loop (gated strictly by `boost_norm > 0`).
+    /// Authentic stock `Audio/Cars/Effects/turbo.wav` loop (`RBR!0x004b0f20..0x004b0faa`).
     turbo_loop: Option<MechanicalLoop>,
-    /// Authentic stock `Audio/Cars/Effects/trans.wav` gearbox/diff whine loop.
-    trans_loop: Option<MechanicalLoop>,
+    /// Authentic stock `Audio/Cars/Effects/trans.wav` Channel 1 (`'Engine -> Trans'`,
+    /// `RBR!0x004ae58e..0x004ae767`, `0x004b0fd3..0x004b0ffa`, `A3a-O4-6`).
+    trans_eng_loop: Option<MechanicalLoop>,
+    /// Authentic stock `Audio/Cars/Effects/trans.wav` Channel 2 (`'Trans -> diff'`,
+    /// `RBR!0x004ae58e..0x004ae767`, `0x004b1002..0x004b103a`, `A3a-O4-6`).
+    trans_diff_loop: Option<MechanicalLoop>,
     /// Hardcoded `400.0 Hz` 1-pole bilinear cabin low-pass (`RBR!0x004ceda0 -> 0x004dde60`).
     cabin_lp: RetailInteriorLp,
     /// Retail `RBR!0x004cee01..0x004cee73` + `0x004ddf30` (`RA2-5`): additive 1-pole low-pass shelf
@@ -380,7 +384,8 @@ impl EngineSynth {
                 off_load: Vec::new(),
                 fallback_phase: 0.0,
                 turbo_loop: None,
-                trans_loop: None,
+                trans_eng_loop: None,
+                trans_diff_loop: None,
                 cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
                 low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
                 tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
@@ -403,12 +408,13 @@ impl EngineSynth {
             "Audio/Cars/Effects/turbo.wav",
             "cars/effects/turbo.wav",
         );
-        let trans_loop = load_mech_loop(
+        let trans_eng_loop = load_mech_loop(
             game_root,
             dat_ctx,
             "Audio/Cars/Effects/trans.wav",
             "cars/effects/trans.wav",
         );
+        let trans_diff_loop = trans_eng_loop.clone();
 
         // Exact `RBR!0x004b1aa8..0x004b1af3` -> `0x004acd10` (`A3a-O1-4`, `REG-A3a-5`): resolve `Audio/Cars/Cars.ini`
         // `[CARS] Car%d` stem first, checking loose `Audio/Cars/<stem>.eng` before `audio.dat`,
@@ -473,7 +479,8 @@ impl EngineSynth {
                 synth.set_low_shelf_freq_hz(ci.low_shelf_freq_for_slot(car_slot));
             }
             synth.turbo_loop = turbo_loop;
-            synth.trans_loop = trans_loop;
+            synth.trans_eng_loop = trans_eng_loop;
+            synth.trans_diff_loop = trans_diff_loop;
             return (synth, None);
         }
 
@@ -486,7 +493,8 @@ impl EngineSynth {
                 off_load: Vec::new(),
                 fallback_phase: 0.0,
                 turbo_loop,
-                trans_loop,
+                trans_eng_loop,
+                trans_diff_loop,
                 cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
                 low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
                 tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
@@ -532,7 +540,8 @@ impl EngineSynth {
             off_load,
             fallback_phase: 0.0,
             turbo_loop: None,
-            trans_loop: None,
+            trans_eng_loop: None,
+            trans_diff_loop: None,
             cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
             low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
             tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
@@ -555,7 +564,8 @@ impl EngineSynth {
             off_load: Vec::new(),
             fallback_phase: 0.0,
             turbo_loop: None,
-            trans_loop: None,
+            trans_eng_loop: None,
+            trans_diff_loop: None,
             cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
             low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
             tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
@@ -592,7 +602,7 @@ impl EngineSynth {
     /// True when stock `Audio/Cars/Effects/trans.wav` is loaded for non-FMOD synthesis.
     #[must_use]
     pub fn has_trans_loop(&self) -> bool {
-        self.trans_loop.is_some()
+        self.trans_eng_loop.is_some() || self.trans_diff_loop.is_some()
     }
 
     /// Configures retail `audio.ini` 10-band Car EQ (`EnableEQOnCars`, active only on stock `.eng`
@@ -635,7 +645,10 @@ impl EngineSynth {
         if let Some(t) = &mut self.turbo_loop {
             t.reset();
         }
-        if let Some(tr) = &mut self.trans_loop {
+        if let Some(tr) = &mut self.trans_eng_loop {
+            tr.reset();
+        }
+        if let Some(tr) = &mut self.trans_diff_loop {
             tr.reset();
         }
         self.cabin_lp.reset();
@@ -700,13 +713,14 @@ impl EngineSynth {
             1.0,
             1.0,
             1.0,
+            1.0,
         );
         (l + turbo, r + turbo)
     }
 
     /// Synthesizes one stereo engine+transmission sample `(eng_l, eng_r, turbo_mono)` with explicit
     /// `Audio/Ingame.ini` 3D distance attenuations and `audio.ini [AMP::SOUNDS]` per-channel gains
-    /// (`Engine`, `Turbo`, `EngineTransmission`/`TransmissionDiff`, `RBR!0x004b0f71..0x004b11a3`).
+    /// (`Engine`, `Turbo`, `EngineTransmission`, `TransmissionDiff`, `RBR!0x004b0f71..0x004b11a3`).
     ///
     /// Returning `turbo_mono` separately lets `MixerState` scale Engine + `trans.wav` whine by
     /// `ENG_VOL` (`0x01660e08`) and legacy `turbo.wav` by `SFX_VOL` (`0x01660e10`, `0x004d394d`)
@@ -722,7 +736,8 @@ impl EngineSynth {
         trans_atten: f32,
         amp_engine: f32,
         amp_turbo: f32,
-        amp_trans: f32,
+        amp_engine_trans: f32,
+        amp_trans_diff: f32,
     ) -> (f32, f32, f32) {
         let sr = normalize_sample_rate(out_sample_rate);
         let doppler = sanitize_f32(doppler_pitch, 1.0).clamp(0.5, 2.0);
@@ -730,13 +745,6 @@ impl EngineSynth {
             let (l, r) = fmod.next_stereo_sample(params, sr, doppler);
             self.last_unfiltered_eng = 0.5 * (l + r);
             return (l, r, 0.0);
-        }
-        // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`) + NGP `0x004b0860`/`0x004b08de`:
-        // mute engine synthesis whenever `rpm < engine_min_rpm` (vanilla `500.0`, NGP `0.75 * idle_rpm`).
-        let min_rpm = sanitize_f32(params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
-        if !params.engine_running || sanitize_f32(params.engine_rpm, 0.0) < min_rpm {
-            self.last_unfiltered_eng = 0.0;
-            return (0.0, 0.0, 0.0);
         }
         let (eng_trans, turbo) = self.next_eng_or_fallback(
             params,
@@ -747,7 +755,8 @@ impl EngineSynth {
             trans_atten.clamp(0.0, 1.0),
             sanitize_f32(amp_engine, 1.0).clamp(0.0, 4.0),
             sanitize_f32(amp_turbo, 1.0).clamp(0.0, 4.0),
-            sanitize_f32(amp_trans, 1.0).clamp(0.0, 4.0),
+            sanitize_f32(amp_engine_trans, 1.0).clamp(0.0, 4.0),
+            sanitize_f32(amp_trans_diff, 1.0).clamp(0.0, 4.0),
         );
         (eng_trans, eng_trans, turbo)
     }
@@ -783,7 +792,7 @@ impl EngineSynth {
             return fmod.next_sample(&params, sr);
         }
         let (eng_trans, turbo) =
-            self.next_eng_or_fallback(&params, sr, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+            self.next_eng_or_fallback(&params, sr, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
         eng_trans + turbo
     }
 
@@ -798,103 +807,126 @@ impl EngineSynth {
         trans_atten: f32,
         amp_engine: f32,
         amp_turbo: f32,
-        amp_trans: f32,
+        amp_engine_trans: f32,
+        amp_trans_diff: f32,
     ) -> (f32, f32) {
-        // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`): mute below `min_rpm` (`500.0` vanilla,
-        // `0.75 * idle_rpm` NGP `DAT_10185adc`) and clamp `.eng` synthesis RPM to `[min_rpm, 9000.0]`
-        // (`0x00731cd8`).
+        // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`): mute combustion engine below
+        // `min_rpm` (`500.0` vanilla, `0.75 * idle_rpm` NGP `DAT_10185adc`) and clamp `.eng`
+        // synthesis RPM to `[min_rpm, 9000.0]` (`0x00731cd8`).
         let min_rpm = sanitize_f32(params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
         let raw_rpm = sanitize_f32(params.engine_rpm, 0.0);
-        if raw_rpm < min_rpm {
-            return (0.0, 0.0);
-        }
-        let rpm_clamped = raw_rpm.clamp(min_rpm, 9_000.0);
         let load = sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0);
         let interior_view = params.interior_view;
-        if (self.cabin_sr - sr).abs() > 0.5 {
-            self.cabin_lp.prepare(sr, 400.0);
-            self.low_shelf_lp.prepare(sr, self.low_shelf_freq_hz);
-            self.tv_dir_lp.prepare(sr, 450.0);
-            self.car_eq.prepare(sr);
-            self.cabin_sr = sr;
-        }
-
-        let raw = if !self.on_load.is_empty() {
-            let on = eval_band_stack(&mut self.on_load, rpm_clamped, sr, doppler_pitch);
-            let off = eval_band_stack(&mut self.off_load, rpm_clamped, sr, doppler_pitch);
-            off * (1.0 - load) + on * load
-        } else {
-            // Pure harmonic fallback (4-cylinder boxer firing at 2 * RPM / 60 Hz)
-            let f0 = f64::from((rpm_clamped / 30.0) * doppler_pitch);
-            self.fallback_phase = (self.fallback_phase + f0 / f64::from(sr)) % 1.0;
-            let t = self.fallback_phase * std::f64::consts::TAU;
-            let sig = 0.50 * t.sin()
-                + 0.28 * (2.0 * t).sin()
-                + 0.14 * (3.0 * t).sin()
-                + 0.08 * (4.0 * t).sin();
-            (sig as f32) * (0.28 + 0.35 * load)
-        };
-
-        // 1. Retail `RBR!0x004cebc0` exact DSP order:
-        //    10-band Car EQ (`0x004ced2a` -> `0x004ddb90`) BEFORE `MixScale` (`0x004ced49` -> `0x004d99f0`).
-        //    `MixScale` applies `[1.0, 2.5]` Q8 load+RPM pre-gain and 4:1 peak compression above `±0.5`.
-        let eqed = self.car_eq.process(raw, load);
-        let compressed = mix_scale_compress(eqed, load, rpm_clamped);
-        // Retail `RBR!0x004b0e47` `[0x4b1534]` -> `0x004ac903..0x004ac928` (`[esi+0x1d8]`, `A3-O4-4`):
-        // camera loudness scale (`0.65` Interior, `0.125` Chase/TV, `0.05` Bumper/Bonnet) scales
-        // legacy `.eng` engine, `Turbo`, `EnviormentalReflections`, and detached-door bleed.
         let cam_scale = crate::mixer::retail_engine_cam_scale(params);
-        // Retail `RBR!0x004ced33..0x004ced49` & `0x004b12eb..0x004b1509` (`A3a-O3-8`): capture
-        // pre-cabin-LP, pre-`AMP::Engine` MixScale PCM (`CDXEngine+0x20df8` / `+0xdf8`) scaled by
-        // `cam_scale` (`[esi+0x1d8]`) for trackside wall reflections and detached-door bleed.
-        self.last_unfiltered_eng = compressed * cam_scale;
-
-        // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
-        //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
-        //    - Outside TV/Replay (`cam == 8 || mode == 7`, `0x004cee78..0x004cef5f`): directional filter
-        //      driven by `dot = -cos(camera_cone_deg)`: `dot > 0` runs `LP(22050 - dot*21500, sr)` gain `2.0`;
-        //      `dot <= 0` runs additive `450 Hz` low-shelf (`x + 2.0 * LP_450Hz(x)`).
-        //    - Outside normal: additive `low_shelf_freq_hz` low-shelf (`0x004ddf30`) above `2500 RPM`
-        //      with uncapped linear gain `(rpm - 2500.0) * 0.0004 * 2.0`.
-        //
-        // Provenance: rbr_sse_non4gb:0x004cebc0, rbr_sse_non4gb:0x004ddf30
-        let eng_out = if interior_view {
-            (self.cabin_lp.process(compressed) * 2.0).clamp(-1.5, 1.5) * amp_engine * cam_scale
-        } else if params.tv_cam_active || params.in_replay || params.music_mode == MusicMode::Replay {
-            let cone_rad = sanitize_f32(params.camera_cone_deg, 15.0)
-                .clamp(0.0, 180.0)
-                .to_radians();
-            let dir_dot = -cone_rad.cos();
-            let filtered = if dir_dot > 0.0 {
-                let cutoff_hz = (22_050.0 - dir_dot * 21_500.0).clamp(550.0, 22_050.0);
-                self.tv_dir_lp.prepare(sr, cutoff_hz);
-                (self.tv_dir_lp.process(compressed) * 2.0).clamp(-4.0, 4.0)
-            } else {
+        let eng_active = params.engine_running && raw_rpm >= min_rpm;
+        let eng_out = if eng_active {
+            let rpm_clamped = raw_rpm.clamp(min_rpm, 9_000.0);
+            if (self.cabin_sr - sr).abs() > 0.5 {
+                self.cabin_lp.prepare(sr, 400.0);
+                self.low_shelf_lp.prepare(sr, self.low_shelf_freq_hz);
                 self.tv_dir_lp.prepare(sr, 450.0);
-                let lp450 = self.tv_dir_lp.process(compressed);
-                (compressed + lp450 * 2.0).clamp(-4.0, 4.0)
+                self.car_eq.prepare(sr);
+                self.cabin_sr = sr;
+            }
+
+            let raw = if !self.on_load.is_empty() {
+                let on = eval_band_stack(&mut self.on_load, rpm_clamped, sr, doppler_pitch);
+                let off = eval_band_stack(&mut self.off_load, rpm_clamped, sr, doppler_pitch);
+                off * (1.0 - load) + on * load
+            } else {
+                // Pure harmonic fallback (4-cylinder boxer firing at 2 * RPM / 60 Hz)
+                let f0 = f64::from((rpm_clamped / 30.0) * doppler_pitch);
+                self.fallback_phase = (self.fallback_phase + f0 / f64::from(sr)) % 1.0;
+                let t = self.fallback_phase * std::f64::consts::TAU;
+                let sig = 0.50 * t.sin()
+                    + 0.28 * (2.0 * t).sin()
+                    + 0.14 * (3.0 * t).sin()
+                    + 0.08 * (4.0 * t).sin();
+                (sig as f32) * (0.28 + 0.35 * load)
             };
-            filtered * exhaust_atten * amp_engine * cam_scale
+
+            // 1. Retail `RBR!0x004cebc0` exact DSP order:
+            //    10-band Car EQ (`0x004ced2a` -> `0x004ddb90`) BEFORE `MixScale` (`0x004ced49` -> `0x004d99f0`).
+            //    `MixScale` applies `[1.0, 2.5]` Q8 load+RPM pre-gain and 4:1 peak compression above `±0.5`.
+            let eqed = self.car_eq.process(raw, load);
+            let compressed = mix_scale_compress(eqed, load, rpm_clamped);
+            // Retail `RBR!0x004ced33..0x004ced49` & `0x004b12eb..0x004b1509` (`A3a-O3-8`): capture
+            // pre-cabin-LP, pre-`AMP::Engine` MixScale PCM (`CDXEngine+0x20df8` / `+0xdf8`) scaled by
+            // `cam_scale` (`[esi+0x1d8]`) for trackside wall reflections and detached-door bleed.
+            self.last_unfiltered_eng = compressed * cam_scale;
+
+            // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
+            //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
+            //    - Outside TV/Replay (`cam == 8 || mode == 7`, `0x004cee78..0x004cef5f`): directional filter
+            //      driven by `dot = -cos(camera_cone_deg)`: `dot > 0` runs `LP(22050 - dot*21500, sr)` gain `2.0`;
+            //      `dot <= 0` runs additive `450 Hz` low-shelf (`x + 2.0 * LP_450Hz(x)`).
+            //    - Outside normal: additive `low_shelf_freq_hz` low-shelf (`0x004ddf30`) above `2500 RPM`
+            //      with uncapped linear gain `(rpm - 2500.0) * 0.0004 * 2.0`.
+            //
+            // Provenance: rbr_sse_non4gb:0x004cebc0, rbr_sse_non4gb:0x004ddf30
+            if interior_view {
+                (self.cabin_lp.process(compressed) * 2.0).clamp(-1.5, 1.5) * amp_engine * cam_scale
+            } else if params.tv_cam_active || params.in_replay || params.music_mode == MusicMode::Replay {
+                let cone_rad = sanitize_f32(params.camera_cone_deg, 15.0)
+                    .clamp(0.0, 180.0)
+                    .to_radians();
+                let dir_dot = -cone_rad.cos();
+                let filtered = if dir_dot > 0.0 {
+                    let cutoff_hz = (22_050.0 - dir_dot * 21_500.0).clamp(550.0, 22_050.0);
+                    self.tv_dir_lp.prepare(sr, cutoff_hz);
+                    (self.tv_dir_lp.process(compressed) * 2.0).clamp(-4.0, 4.0)
+                } else {
+                    self.tv_dir_lp.prepare(sr, 450.0);
+                    let lp450 = self.tv_dir_lp.process(compressed);
+                    (compressed + lp450 * 2.0).clamp(-4.0, 4.0)
+                };
+                filtered * exhaust_atten * amp_engine * cam_scale
+            } else {
+                let lp_low = self.low_shelf_lp.process(compressed);
+                let shelf_gain = (rpm_clamped - 2500.0).max(0.0) * 0.0004 * 2.0;
+                let shelved = (compressed + lp_low * shelf_gain).clamp(-6.0, 6.0);
+                shelved * exhaust_atten * amp_engine * cam_scale
+            }
         } else {
-            let lp_low = self.low_shelf_lp.process(compressed);
-            let shelf_gain = (rpm_clamped - 2500.0).max(0.0) * 0.0004 * 2.0;
-            let shelved = (compressed + lp_low * shelf_gain).clamp(-6.0, 6.0);
-            shelved * exhaust_atten * amp_engine * cam_scale
+            self.last_unfiltered_eng = 0.0;
+            0.0
         };
 
-        // 3. Authentic `Audio/Cars/Effects/turbo.wav` loop (strictly gated by `boost_norm > 0`
-        //    so naturally-aspirated cars emit zero turbo whistle!).
-        //    Retail `RBR!0x004b0f65..0x004b0f87` (`RA2-3`, `A3-O4-4`): scales by `[esi+0x1d8]`
-        //    (`cam_scale`), `amp.turbo` (`0.2`), and `0x730804` (`1/3`) outside the cabin (`1.0` inside).
-        let boost = sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0);
-        let turbo_out = if boost > 1e-4
+        // 3. Authentic `Audio/Cars/Effects/turbo.wav` loop (`RBR!0x004b0f20..0x004b0faa`, `A3a-O4-6`):
+        //    `raw = turbo_omega * (1 / 13000.0) * turbo_load` (`> 1.0 -> 1.0`, `< 0.01 -> 0.0`),
+        //    `gain = raw * cam_scale * (interior ? 1.0 : 1/3) * amp.turbo * SFX_VOL`,
+        //    `pitch = turbo_omega * 0.0004` (DS3D applies Doppler externally in exterior views).
+        let (turbo_omega, turbo_load) = if params.has_turbo_telemetry {
+            (
+                sanitize_f32(params.turbo_omega_rad_s, 0.0).clamp(0.0, 25_000.0),
+                sanitize_f32(params.turbo_load, 0.0).clamp(0.0, 1.0),
+            )
+        } else if eng_active {
+            let b = sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0);
+            (b * 13_000.0, if b > 0.0 { 1.0 } else { 0.0 })
+        } else {
+            (0.0, 0.0)
+        };
+        let raw_turbo = turbo_omega * (1.0 / 13_000.0) * turbo_load;
+        let gated_turbo = if raw_turbo > 1.0 {
+            1.0
+        } else if raw_turbo < 0.01 {
+            0.0
+        } else {
+            raw_turbo
+        };
+        let turbo_out = if gated_turbo > 0.0
             && turbo_atten > 1e-4
             && amp_turbo > 1e-4
             && let Some(tloop) = &mut self.turbo_loop
         {
-            let pitch = (0.65 + boost * 1.15) * doppler_pitch;
-            let gain = boost
-                * (0.12 + 0.14 * load)
+            let base_pitch = (turbo_omega * 0.0004).max(0.05);
+            let pitch = if interior_view {
+                base_pitch
+            } else {
+                base_pitch * doppler_pitch
+            };
+            let gain = gated_turbo
                 * if interior_view { 1.0 } else { 1.0 / 3.0 }
                 * cam_scale
                 * turbo_atten
@@ -904,24 +936,63 @@ impl EngineSynth {
             0.0
         };
 
-        // 4. Authentic `Audio/Cars/Effects/trans.wav` gearbox/diff whine (`RBR!0x004d3040..0x004d3209`,
-        //    `A3a-O3-4`): strictly interior-only (`bInsideCar != 0`); stops completely in exterior views.
-        let speed_mps = sanitize_f32(params.speed_mps, 0.0)
-            .abs()
-            .max(sanitize_f32(params.wheel_speed_kmh, 0.0).abs() / 3.6);
-        let trans_out = if interior_view
-            && params.gear_idx != 1
-            && speed_mps > 0.5
-            && trans_atten > 1e-4
-            && amp_trans > 1e-4
-            && let Some(trloop) = &mut self.trans_loop
-        {
-            let pitch = (0.55 + (speed_mps / 45.0).clamp(0.0, 1.45)) * doppler_pitch;
-            let gain = (speed_mps / 32.0).clamp(0.0, 1.0)
-                * (0.05 + 0.09 * load)
-                * trans_atten
-                * amp_trans;
-            trloop.next_sample(pitch, sr) * gain
+        // 4. Authentic `CDXTransmission` 2-channel `trans.wav` gearbox/diff whine
+        //    (`RBR!0x004ae58e..0x004ae767`, `0x004b0fb0..0x004b103d`, `0x004d3040..0x004d3251`, `A3a-O4-6`):
+        //    strictly interior-only (`bInsideCar != 0`); NO Neutral (`gear_idx == 1`) or `speed <= 0.5`
+        //    mute; independent `'Engine -> Trans'` (`hz_1 * 0.0006747638`, `amp.engine_transmission`)
+        //    and `'Trans -> diff'` (`hz_2 * 0.0013495276`, `amp.transmission_diff`) channels with
+        //    `[0.125, 4.0]` pitch clamp, `min(|torque|, 600) / 600` gain, and `< 0.001 -> 0.0` mute.
+        let trans_out = if interior_view && trans_atten > 1e-4 {
+            let (omega_in, omega_out, teeth_1, teeth_2, torque_nm) = if params.has_trans_telemetry {
+                (
+                    sanitize_f32(params.trans_omega_in_rad_s, 0.0).abs(),
+                    sanitize_f32(params.trans_omega_out_rad_s, 0.0).abs(),
+                    params.trans_teeth_1.max(1) as f32,
+                    params.trans_teeth_2.max(1) as f32,
+                    sanitize_f32(params.trans_torque_nm, 0.0).abs(),
+                )
+            } else if eng_active {
+                let speed_mps = sanitize_f32(params.speed_mps, 0.0)
+                    .abs()
+                    .max(sanitize_f32(params.wheel_speed_kmh, 0.0).abs() / 3.6);
+                (
+                    raw_rpm.max(0.0) * (std::f32::consts::TAU / 60.0),
+                    (speed_mps / 0.315) * 4.1,
+                    24.0,
+                    13.0,
+                    if speed_mps > 0.0 || load > 0.0 {
+                        (0.15 + 0.85 * load) * 450.0
+                    } else {
+                        0.0
+                    },
+                )
+            } else {
+                (0.0, 0.0, 24.0, 13.0, 0.0)
+            };
+            let norm_torque = torque_nm.min(600.0) / 600.0;
+            const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
+            let raw_hz1 = omega_in * INV_TAU * teeth_1;
+            let hz1 = if raw_hz1 == 0.0 { 1.0 } else { raw_hz1 };
+            let pitch1 = (hz1 * 0.000_674_763_8).clamp(0.125, 4.0);
+            let raw_hz2 = omega_out * INV_TAU * teeth_2;
+            let hz2 = if raw_hz2 == 0.0 { 1.0 } else { raw_hz2 };
+            let pitch2 = (hz2 * 0.001_349_527_6).clamp(0.125, 4.0);
+            let g1_raw = norm_torque * amp_engine_trans;
+            let g1 = if g1_raw < 0.001 { 0.0 } else { g1_raw * trans_atten };
+            let g2_raw = norm_torque * amp_trans_diff;
+            let g2 = if g2_raw < 0.001 { 0.0 } else { g2_raw * trans_atten };
+            let mut sum = 0.0f32;
+            if g1 > 0.0
+                && let Some(tr1) = &mut self.trans_eng_loop
+            {
+                sum += tr1.next_sample(pitch1, sr) * g1;
+            }
+            if g2 > 0.0
+                && let Some(tr2) = &mut self.trans_diff_loop
+            {
+                sum += tr2.next_sample(pitch2, sr) * g2;
+            }
+            sum
         } else {
             0.0
         };
@@ -1000,7 +1071,12 @@ impl EngineSynth {
     }
 
     pub(crate) fn attach_trans_loop_for_test(&mut self, clip: AudioClip) {
-        self.trans_loop = MechanicalLoop::from_clip(clip, None);
+        self.trans_eng_loop = MechanicalLoop::from_clip(clip.clone(), None);
+        self.trans_diff_loop = MechanicalLoop::from_clip(clip, None);
+    }
+
+    pub(crate) fn attach_turbo_loop_for_test(&mut self, clip: AudioClip) {
+        self.turbo_loop = MechanicalLoop::from_clip(clip, None);
     }
 }
 
@@ -1031,7 +1107,8 @@ mod tests {
             on_load: vec![layer.clone()],
             off_load: vec![layer],
             turbo_loop: None,
-            trans_loop: None,
+            trans_eng_loop: None,
+            trans_diff_loop: None,
             fallback_phase: 0.0,
             cabin_lp: RetailInteriorLp::new(sr, 400.0),
             low_shelf_lp: RetailInteriorLp::new(sr, 200.0),
@@ -1064,9 +1141,9 @@ mod tests {
         let mut e_tail = 0.0f64;
         for i in 0..2048 {
             let (yh, _) =
-                head_on.next_eng_or_fallback(&p_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+                head_on.next_eng_or_fallback(&p_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
             let (yt, _) =
-                tail_on.next_eng_or_fallback(&p_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+                tail_on.next_eng_or_fallback(&p_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
             if i >= 512 {
                 e_head += f64::from(yh * yh);
                 e_tail += f64::from(yt * yt);
@@ -1096,9 +1173,9 @@ mod tests {
         let (mut er_h, mut er_t) = (0.0f64, 0.0f64);
         for i in 0..2048 {
             let (yh, _) =
-                head_rp.next_eng_or_fallback(&p_rp_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+                head_rp.next_eng_or_fallback(&p_rp_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
             let (yt, _) =
-                tail_rp.next_eng_or_fallback(&p_rp_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+                tail_rp.next_eng_or_fallback(&p_rp_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
             if i >= 512 {
                 er_h += f64::from(yh * yh);
                 er_t += f64::from(yt * yt);
@@ -1132,7 +1209,7 @@ mod tests {
         let mut y_dc = 0.0f32;
         for _ in 0..2000 {
             y_dc = synth
-                .next_eng_or_fallback(&p_dc, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                .next_eng_or_fallback(&p_dc, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
                 .0;
         }
         // Expected: `0.59375 * 2.0 * 0.65 (interior cam_scale) = 0.771875`
@@ -1157,8 +1234,8 @@ mod tests {
         };
         let (mut y_tv, mut y_ch) = (0.0f32, 0.0f32);
         for _ in 0..2000 {
-            y_tv = s_tv.next_eng_or_fallback(&p_tv, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0).0;
-            y_ch = s_ch.next_eng_or_fallback(&p_ch, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0).0;
+            y_tv = s_tv.next_eng_or_fallback(&p_tv, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0).0;
+            y_ch = s_ch.next_eng_or_fallback(&p_ch, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0).0;
         }
         assert!(
             y_ch.abs() > 1e-3 && ((y_tv / y_ch) - 2.5).abs() < 1e-4,

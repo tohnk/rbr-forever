@@ -274,30 +274,37 @@ pub(crate) fn draw_directorscut_overlay(
         );
     }
 
-    // 3. Mode Badge top-center/left (`0x10054e70`, `0x100551f6` = "REC", `A5-O1-2`)
+    // 3. Mode Badge bottom-right (`DirectorsCut.dll!0x10051350`, `0x10054e70..0x10055079`,
+    //    `0x10055270..0x1005536f`, `A5-O1-2`, `A5-O4-1`):
+    //    - `ACTION MODE`/`SETUP MODE`: `left = (W/H)*100 - 49.0`, `w = 35.0`, `h = 7.0`, `top = 86.0% H`
+    //    - `REC`: `left = (W/H)*100 - 14.25`, `w = 8.0`, `h = 7.0`, `top = 86.0% H`
     if let Some(badge) = dc.mode_badge {
-        let (lbl, col) = match badge {
-            DcHudModeBadge::Action => ("ACTION MODE", col_green),
-            DcHudModeBadge::Setup => ("SETUP MODE", col_yellow),
-            DcHudModeBadge::Recording => ("REC", col_crimson),
+        let (lbl, col, right_off_h, w_h) = match badge {
+            DcHudModeBadge::Action => ("ACTION MODE", col_green, 0.49_f32, 0.35_f32),
+            DcHudModeBadge::Setup => ("SETUP MODE", col_yellow, 0.49_f32, 0.35_f32),
+            DcHudModeBadge::Recording => ("REC", col_crimson, 0.1425_f32, 0.08_f32),
         };
-        let bw = b.text_width(lbl, 1.45 * unit) + 22.0 * unit;
-        let bh = 26.0 * unit;
-        let bx = 18.0 * unit;
-        let by = 14.0 * unit;
+        let bw = (w_h * sh).min(sw);
+        let bh = 0.07 * sh;
+        let bx = (sw - right_off_h * sh).clamp(0.0, (sw - bw).max(0.0));
+        let by = 0.86 * sh;
         b.rect(bx, by, bw, bh, panel_bg);
-        b.text(bx + 11.0 * unit, by + 6.0 * unit, lbl, 1.45 * unit, col);
+        let tw = b.text_width(lbl, 1.45 * unit);
+        let tx = bx + ((bw - tw) * 0.5).max(8.0 * unit);
+        let ty = by + ((bh - 14.0 * unit) * 0.5).max(4.0 * unit);
+        b.text(tx, ty, lbl, 1.45 * unit, col);
     }
 
-    // 4. Main Left Menu + Banner + Tooltip + Shortcuts Footer (`0x10054ce5`, `0x100570c0`, `0x10078c70`)
+    // 4. Main Left Menu + Banner + Tooltip + Shortcuts Footer (`0x10054ce5`, `0x10057123..0x10057168`,
+    //    `0x100e6660 = [20.0, 3.3, 5.5, 46.0]` -> `top = 20.0% H`, `left = 5.5% H`, `w = 46.0% H`, `A5-O4-1`)
     if let Some(menu) = &dc.main_menu {
         draw_dc_menu_panel(
             b,
             menu,
             atlas,
-            18.0 * unit,
-            48.0 * unit,
-            310.0 * unit,
+            0.055 * sh,
+            0.20 * sh,
+            (0.46 * sh).min((sw - 0.055 * sh).max(160.0 * unit)),
             unit,
             panel_bg,
             col_white,
@@ -322,15 +329,18 @@ pub(crate) fn draw_directorscut_overlay(
         b.text(fx + 12.0 * unit, fy + 6.5 * unit, &line, 1.05 * unit, col_white);
     }
 
-    // 5. 2.5 s FOV & Near On-Screen HUD (`0x1007bc30`, `'%.1f'` @ `0x1007c10d`/`0x1007c37d`)
+    // 5. 2.5 s FOV & Near On-Screen HUD (`0x1007bc30..0x1007be31`, `'%.1f'` @ `0x1007c10d`/`0x1007c37d`,
+    //    `A5-O4-1`: `left = (W/H)*100 - 30.0`, `w = 30.0% H`, `top = 18.0% H`, `bottom = 26.9% H`)
     if let Some((fov, near)) = dc.fov_near_hud {
         let txt = format!("FOV: {fov:.1} deg   NEAR: {near:.1} m");
-        let w = b.text_width(&txt, 1.3 * unit) + 24.0 * unit;
-        let h = 28.0 * unit;
-        let x = sw - w - 18.0 * unit;
-        let y = 18.0 * unit;
+        let w = (0.30 * sh).min(sw);
+        let h = (0.269 - 0.18) * sh;
+        let x = (sw - 0.30 * sh).max(0.0);
+        let y = 0.18 * sh;
         b.rect(x, y, w, h, panel_bg);
-        b.text(x + 12.0 * unit, y + 7.0 * unit, &txt, 1.3 * unit, col_yellow);
+        let tx = x + 12.0 * unit;
+        let ty = y + ((h - 14.0 * unit) * 0.5).max(4.0 * unit);
+        b.text(tx, ty, &txt, 1.3 * unit, col_yellow);
     }
 
     // 6. Rotated Car Compass (`0x10022b10`, `0x10055630`: right 26%*H, top 70%*H, diam 18%*H)
@@ -391,11 +401,13 @@ pub(crate) fn draw_directorscut_overlay(
             ("Pitch Head", format!("{:.2}", dbg.helmet_pitch_deg)),
             ("Blend Head", format!("{:.2}", dbg.helmet_blend)),
         ];
-        let w = 260.0 * unit;
+        // Exact `DirectorsCut.dll!0x1007944d..0x1007969c` (`A5-O4-1`): full-height right panel
+        // `left = (W/H)*100 - 29.0`, `w = 27.0% H`, `top = 0.0`, `bottom = 100.0% H`.
+        let w = (0.27 * sh).min(sw);
         let row_h = 17.0 * unit;
-        let h = (rows.len() as f32 + 1.0) * row_h + 22.0 * unit;
-        let x = sw - w - 18.0 * unit;
-        let y = 56.0 * unit;
+        let h = sh;
+        let x = (sw - 0.29 * sh).clamp(0.0, (sw - w).max(0.0));
+        let y = 0.0;
         b.rect(x, y, w, h, panel_bg);
         b.text(x + 10.0 * unit, y + 8.0 * unit, "Debug Data", 1.15 * unit, col_yellow);
         for (i, (lbl, val)) in rows.iter().enumerate() {
@@ -968,6 +980,96 @@ mod tests {
         assert_eq!(
             text_verts, 12,
             "A5-O1-2: Recording badge must emit 3-glyph 'REC' (12 verts), got {text_verts}"
+        );
+
+        // A5-O4-1 (`DirectorsCut.dll!0x10051350..0x1007be31`): verify `%H` panel geometry at `1920x1080`
+        // for `ACTION MODE` (bottom-right `86..93% H`), `REC`, Main Menu (`top=20% H, left=5.5% H, w=46% H`),
+        // `FOV/Near` (`18..26.9% H`), and `Debug Data` (`top=0, bottom=100% H, w=27% H`).
+        let measure_bg_rect = |dc_ov: &DirectorsCutOverlay| -> (f32, f32, f32, f32) {
+            let (sw, sh) = (1920.0_f32, 1080.0_f32);
+            let mut vs = Vec::new();
+            let mut is = Vec::new();
+            let mut bt = HudBatch::new_for_test(sw, sh, &mut vs, &mut is);
+            draw_directorscut_overlay(&mut bt, dc_ov, &atlas, sw, sh);
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for v in vs.iter().filter(|v| v.params[0].abs() < 0.1).take(4) {
+                let px = (v.pos[0] + 1.0) * 0.5 * sw;
+                let py = (1.0 - v.pos[1]) * 0.5 * sh;
+                x0 = x0.min(px);
+                y0 = y0.min(py);
+                x1 = x1.max(px);
+                y1 = y1.max(py);
+            }
+            (x0, y0, x1 - x0, y1 - y0)
+        };
+        let (ax, ay, aw, ah) = measure_bg_rect(&DirectorsCutOverlay {
+            active: true,
+            mode_badge: Some(DcHudModeBadge::Action),
+            ..Default::default()
+        });
+        assert!(
+            (ax - (1920.0 - 0.49 * 1080.0)).abs() < 1.5
+                && (ay - 0.86 * 1080.0).abs() < 1.5
+                && (aw - 0.35 * 1080.0).abs() < 1.5
+                && (ah - 0.07 * 1080.0).abs() < 1.5,
+            "A5-O4-1: ACTION MODE rect mismatch ({ax:.1}, {ay:.1}, {aw:.1}, {ah:.1})"
+        );
+        let (rx, ry, rw, rh) = measure_bg_rect(&DirectorsCutOverlay {
+            active: true,
+            mode_badge: Some(DcHudModeBadge::Recording),
+            ..Default::default()
+        });
+        assert!(
+            (rx - (1920.0 - 0.1425 * 1080.0)).abs() < 1.5
+                && (ry - 0.86 * 1080.0).abs() < 1.5
+                && (rw - 0.08 * 1080.0).abs() < 1.5
+                && (rh - 0.07 * 1080.0).abs() < 1.5,
+            "A5-O4-1: REC rect mismatch ({rx:.1}, {ry:.1}, {rw:.1}, {rh:.1})"
+        );
+        let (fx, fy, fw, fh) = measure_bg_rect(&DirectorsCutOverlay {
+            active: true,
+            fov_near_hud: Some((60.0, 0.2)),
+            ..Default::default()
+        });
+        assert!(
+            (fx - (1920.0 - 0.30 * 1080.0)).abs() < 1.5
+                && (fy - 0.18 * 1080.0).abs() < 1.5
+                && (fw - 0.30 * 1080.0).abs() < 1.5
+                && (fh - 0.089 * 1080.0).abs() < 1.5,
+            "A5-O4-1: FOV/Near rect mismatch ({fx:.1}, {fy:.1}, {fw:.1}, {fh:.1})"
+        );
+        let (dx, dy, dw, dh) = measure_bg_rect(&DirectorsCutOverlay {
+            active: true,
+            debug_data: Some(DcHudDebugData::default()),
+            ..Default::default()
+        });
+        assert!(
+            (dx - (1920.0 - 0.29 * 1080.0)).abs() < 1.5
+                && dy.abs() < 1.5
+                && (dw - 0.27 * 1080.0).abs() < 1.5
+                && (dh - 1080.0).abs() < 1.5,
+            "A5-O4-1: Debug Data rect mismatch ({dx:.1}, {dy:.1}, {dw:.1}, {dh:.1})"
+        );
+        let (mx, my, mw, _) = measure_bg_rect(&DirectorsCutOverlay {
+            active: true,
+            main_menu: Some(DcHudMenuPanel {
+                title: "DC".into(),
+                rows: vec![DcHudMenuRow {
+                    label: "R".into(),
+                    value: "V".into(),
+                    enabled: true,
+                    selected: true,
+                }],
+                tooltip: String::new(),
+            }),
+            ..Default::default()
+        });
+        assert!(
+            (mx - 0.055 * 1080.0).abs() < 1.5
+                && (my - 0.20 * 1080.0).abs() < 1.5
+                && (mw - 0.46 * 1080.0).abs() < 1.5,
+            "A5-O4-1: Main Left Menu rect mismatch ({mx:.1}, {my:.1}, {mw:.1})"
         );
     }
 }

@@ -1421,7 +1421,7 @@ impl DlsFile {
 
                 // `hdr[1]` count at `hdr[9]`: animation target ID bindings (8 bytes each).
                 let mut anim_ids = Vec::new();
-                if hdr[1] > 0 && (hdr[9] as usize) < data.len() {
+                if hdr[1] > 0 {
                     let cnt = hdr[1] as usize;
                     let mut ar = Reader::new(data);
                     ar.seek(hdr[9] as usize)?;
@@ -1528,124 +1528,101 @@ impl DlsFile {
                 // stage-baked stereo reflection distance/gain (`RBR!0x00477e46 -> 0x004acba4`).
                 let mut property_channels = Vec::new();
                 let mut far_clip_channel: Option<DlsPropertyChannel> = None;
-                if hdr[5] > 0 && (hdr[13] as usize) < data.len() {
+                if hdr[5] > 0 {
                     let ch_count = hdr[5] as usize;
-                    if ch_count <= 16_384 {
-                        let mut cr = Reader::new(data);
-                        if cr.seek(hdr[13] as usize).is_ok() {
-                            let mut set_refl = DlsAcousticReflections::default();
-                            let mut ok = true;
-                            for _ in 0..ch_count {
-                                let (Ok(target_id), Ok(prop_kind), Ok(n_keys_u32), Ok(ch_flags)) =
-                                    (cr.read_u32(), cr.read_u32(), cr.read_u32(), cr.read_u32())
-                                else {
-                                    ok = false;
-                                    break;
-                                };
-                                let n_keys = n_keys_u32 as usize;
-                                let Some(need) = n_keys.checked_mul(28) else {
-                                    ok = false;
-                                    break;
-                                };
-                                if need > cr.remaining() || n_keys > 100_000 {
-                                    ok = false;
-                                    break;
-                                }
-                                if matches!(prop_kind, 21..=24) {
-                                    if add_records(n_keys, "dls.reflections").is_err() {
-                                        ok = false;
-                                        break;
-                                    }
-                                    let mut keys = Vec::with_capacity(n_keys);
-                                    for _ in 0..n_keys {
-                                        let (Ok(_ktype), Ok(distance_m), Ok(value), Ok(())) = (
-                                            cr.read_u32(),
-                                            cr.read_f32(),
-                                            cr.read_f32(),
-                                            cr.skip(16),
-                                        ) else {
-                                            ok = false;
-                                            break;
-                                        };
-                                        if distance_m.is_finite() && value.is_finite() {
-                                            keys.push(DlsReflectionKey { distance_m, value });
-                                        }
-                                    }
-                                    if !ok {
-                                        break;
-                                    }
-                                    keys.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
-                                    match prop_kind {
-                                        21 => set_refl.dist_l = keys,
-                                        22 => set_refl.dist_r = keys,
-                                        23 => set_refl.gain_l = keys,
-                                        24 => set_refl.gain_r = keys,
-                                        _ => {}
-                                    }
-                                } else if matches!(prop_kind, 1..=12 | 16) {
-                                    if add_records(n_keys, "dls.prop_channels").is_err() {
-                                        ok = false;
-                                        break;
-                                    }
-                                    let mut keys = Vec::with_capacity(n_keys);
-                                    for _ in 0..n_keys {
-                                        let (
-                                            Ok(ktype),
-                                            Ok(time),
-                                            Ok(value),
-                                            Ok(t0),
-                                            Ok(t1),
-                                            Ok(t2),
-                                            Ok(t3),
-                                        ) = (
-                                            cr.read_u32(),
-                                            cr.read_f32(),
-                                            cr.read_f32(),
-                                            cr.read_f32(),
-                                            cr.read_f32(),
-                                            cr.read_f32(),
-                                            cr.read_f32(),
-                                        ) else {
-                                            ok = false;
-                                            break;
-                                        };
-                                        if time.is_finite() && value.is_finite() {
-                                            keys.push(DlsPropertyKey {
-                                                ktype,
-                                                time,
-                                                value,
-                                                tangents: [t0, t1, t2, t3],
-                                            });
-                                        }
-                                    }
-                                    if !ok {
-                                        break;
-                                    }
-                                    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
-                                    let ch = DlsPropertyChannel {
-                                        target_id,
-                                        prop_kind,
-                                        flags: ch_flags,
-                                        keys,
-                                    };
-                                    if prop_kind == 16 {
-                                        far_clip_channel = Some(ch);
-                                    } else {
-                                        property_channels.push(ch);
-                                    }
-                                } else if cr.skip(need).is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok
-                                && !set_refl.is_empty()
-                                && (acoustic_reflections.is_empty()
-                                    || name.eq_ignore_ascii_case("Driveline"))
-                            {
-                                acoustic_reflections = set_refl;
-                            }
+                    if ch_count > 16_384 {
+                        return Err(FormatError::InvalidData {
+                            context: "dls.prop_channels",
+                            detail: format!("implausible property channel count {ch_count}"),
+                        });
+                    }
+                    let mut cr = Reader::new(data);
+                    cr.seek(hdr[13] as usize)?;
+                    let mut set_refl = DlsAcousticReflections::default();
+                    for _ in 0..ch_count {
+                        let target_id = cr.read_u32()?;
+                        let prop_kind = cr.read_u32()?;
+                        let n_keys_u32 = cr.read_u32()?;
+                        let ch_flags = cr.read_u32()?;
+                        let n_keys = n_keys_u32 as usize;
+                        if n_keys > 100_000 {
+                            return Err(FormatError::InvalidData {
+                                context: "dls.prop_channels",
+                                detail: format!("implausible keyframe count {n_keys}"),
+                            });
                         }
+                        let need = n_keys.checked_mul(28).ok_or_else(|| FormatError::InvalidData {
+                            context: "dls.prop_channels",
+                            detail: format!("overflowing keyframe count {n_keys}"),
+                        })?;
+                        if need > cr.remaining() {
+                            return Err(FormatError::UnexpectedEof {
+                                offset: cr.pos(),
+                                needed: need,
+                                available: cr.remaining(),
+                            });
+                        }
+                        if matches!(prop_kind, 21..=24) {
+                            add_records(n_keys, "dls.reflections")?;
+                            let mut keys = Vec::with_capacity(n_keys);
+                            for _ in 0..n_keys {
+                                let _ktype = cr.read_u32()?;
+                                let distance_m = cr.read_f32()?;
+                                let value = cr.read_f32()?;
+                                cr.skip(16)?;
+                                if distance_m.is_finite() && value.is_finite() {
+                                    keys.push(DlsReflectionKey { distance_m, value });
+                                }
+                            }
+                            keys.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+                            match prop_kind {
+                                21 => set_refl.dist_l = keys,
+                                22 => set_refl.dist_r = keys,
+                                23 => set_refl.gain_l = keys,
+                                24 => set_refl.gain_r = keys,
+                                _ => {}
+                            }
+                        } else if matches!(prop_kind, 1..=12 | 16) {
+                            add_records(n_keys, "dls.prop_channels")?;
+                            let mut keys = Vec::with_capacity(n_keys);
+                            for _ in 0..n_keys {
+                                let ktype = cr.read_u32()?;
+                                let time = cr.read_f32()?;
+                                let value = cr.read_f32()?;
+                                let t0 = cr.read_f32()?;
+                                let t1 = cr.read_f32()?;
+                                let t2 = cr.read_f32()?;
+                                let t3 = cr.read_f32()?;
+                                if time.is_finite() && value.is_finite() {
+                                    keys.push(DlsPropertyKey {
+                                        ktype,
+                                        time,
+                                        value,
+                                        tangents: [t0, t1, t2, t3],
+                                    });
+                                }
+                            }
+                            keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+                            let ch = DlsPropertyChannel {
+                                target_id,
+                                prop_kind,
+                                flags: ch_flags,
+                                keys,
+                            };
+                            if prop_kind == 16 {
+                                far_clip_channel = Some(ch);
+                            } else {
+                                property_channels.push(ch);
+                            }
+                        } else {
+                            cr.skip(need)?;
+                        }
+                    }
+                    if !set_refl.is_empty()
+                        && (acoustic_reflections.is_empty()
+                            || name.eq_ignore_ascii_case("Driveline"))
+                    {
+                        acoustic_reflections = set_refl;
                     }
                 }
 
@@ -1902,72 +1879,90 @@ impl DlsFile {
             let mut spr = Reader::new(data);
             spr.seek(off)?;
             let count = spr.read_u32()? as usize;
-            if count <= 4096 && count.saturating_mul(12) <= spr.remaining() {
-                camera_splines.reserve(count);
-                for _ in 0..count {
-                    let group_id = spr.read_u32()?;
-                    let spline_id = spr.read_u32()?;
-                    let key_count = spr.read_u32()? as usize;
-                    if key_count > 100_000 {
-                        break;
-                    }
-                    let need = key_count.checked_mul(44).ok_or_else(|| FormatError::InvalidData {
+            if count > 4096 {
+                return Err(FormatError::InvalidData {
+                    context: "dls.splines",
+                    detail: format!("implausible spline count: {count}"),
+                });
+            }
+            let min_need = count.checked_mul(12).ok_or_else(|| FormatError::InvalidData {
+                context: "dls.splines",
+                detail: format!("overflowing spline count {count}"),
+            })?;
+            if min_need > spr.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: spr.pos(),
+                    needed: min_need,
+                    available: spr.remaining(),
+                });
+            }
+            camera_splines.reserve(count);
+            for _ in 0..count {
+                let group_id = spr.read_u32()?;
+                let spline_id = spr.read_u32()?;
+                let key_count = spr.read_u32()? as usize;
+                if key_count > 100_000 {
+                    return Err(FormatError::InvalidData {
                         context: "dls.splines",
-                        detail: format!("overflowing spline key count {key_count}"),
-                    })?;
-                    if need > spr.remaining() {
-                        return Err(FormatError::UnexpectedEof {
-                            offset: spr.pos(),
-                            needed: need,
-                            available: spr.remaining(),
-                        });
-                    }
-                    add_records(key_count, "dls.splines")?;
-                    let mut points_phys = Vec::with_capacity(key_count);
-                    let mut keys = Vec::with_capacity(key_count);
-                    let mut prev_arc_m = 0.0f32;
-                    for _ in 0..key_count {
-                        // `RBR!0x004791d0..0x00479283`: 44-byte spline key:
-                        // dword 0 = flags (`0`=Hermite, `0x200`=linear, `0x400`=step),
-                        // dwords 1..=3 = pos_phys, dwords 4..=6 = in_tangent (negated at load!),
-                        // dwords 7..=9 = out_tangent, dword 10 = cum_arc_len_m.
-                        let flags = spr.read_u32()?;
-                        let pos_raw = spr.read_vec3()?;
-                        let in_raw = spr.read_vec3()?;
-                        let out_raw = spr.read_vec3()?;
-                        let arc_raw = spr.read_f32()?;
-                        let san_v3 = |v: [f32; 3]| {
-                            [
-                                if v[0].is_finite() { v[0] } else { 0.0 },
-                                if v[1].is_finite() { v[1] } else { 0.0 },
-                                if v[2].is_finite() { v[2] } else { 0.0 },
-                            ]
-                        };
-                        let pos_phys = san_v3(pos_raw);
-                        let in_clean = san_v3(in_raw);
-                        let out_tangent_phys = san_v3(out_raw);
-                        let cum_arc_len_m = if arc_raw.is_finite() {
-                            arc_raw.max(prev_arc_m)
-                        } else {
-                            prev_arc_m
-                        };
-                        prev_arc_m = cum_arc_len_m;
-                        points_phys.push(pos_phys);
-                        keys.push(DlsSplineKey {
-                            flags,
-                            pos_phys,
-                            in_tangent_phys: [-in_clean[0], -in_clean[1], -in_clean[2]],
-                            out_tangent_phys,
-                            cum_arc_len_m,
-                        });
-                    }
-                    camera_splines.push(DlsCameraSpline {
-                        group_id,
-                        spline_id,
-                        points_phys,
-                        keys,
+                        detail: format!("implausible spline key count {key_count}"),
                     });
                 }
+                let need = key_count.checked_mul(44).ok_or_else(|| FormatError::InvalidData {
+                    context: "dls.splines",
+                    detail: format!("overflowing spline key count {key_count}"),
+                })?;
+                if need > spr.remaining() {
+                    return Err(FormatError::UnexpectedEof {
+                        offset: spr.pos(),
+                        needed: need,
+                        available: spr.remaining(),
+                    });
+                }
+                add_records(key_count, "dls.splines")?;
+                let mut points_phys = Vec::with_capacity(key_count);
+                let mut keys = Vec::with_capacity(key_count);
+                let mut prev_arc_m = 0.0f32;
+                for _ in 0..key_count {
+                    // `RBR!0x004791d0..0x00479283`: 44-byte spline key:
+                    // dword 0 = flags (`0`=Hermite, `0x200`=linear, `0x400`=step),
+                    // dwords 1..=3 = pos_phys, dwords 4..=6 = in_tangent (negated at load!),
+                    // dwords 7..=9 = out_tangent, dword 10 = cum_arc_len_m.
+                    let flags = spr.read_u32()?;
+                    let pos_raw = spr.read_vec3()?;
+                    let in_raw = spr.read_vec3()?;
+                    let out_raw = spr.read_vec3()?;
+                    let arc_raw = spr.read_f32()?;
+                    let san_v3 = |v: [f32; 3]| {
+                        [
+                            if v[0].is_finite() { v[0] } else { 0.0 },
+                            if v[1].is_finite() { v[1] } else { 0.0 },
+                            if v[2].is_finite() { v[2] } else { 0.0 },
+                        ]
+                    };
+                    let pos_phys = san_v3(pos_raw);
+                    let in_clean = san_v3(in_raw);
+                    let out_tangent_phys = san_v3(out_raw);
+                    let cum_arc_len_m = if arc_raw.is_finite() {
+                        arc_raw.max(prev_arc_m)
+                    } else {
+                        prev_arc_m
+                    };
+                    prev_arc_m = cum_arc_len_m;
+                    points_phys.push(pos_phys);
+                    keys.push(DlsSplineKey {
+                        flags,
+                        pos_phys,
+                        in_tangent_phys: [-in_clean[0], -in_clean[1], -in_clean[2]],
+                        out_tangent_phys,
+                        cum_arc_len_m,
+                    });
+                }
+                camera_splines.push(DlsCameraSpline {
+                    group_id,
+                    spline_id,
+                    points_phys,
+                    keys,
+                });
             }
         }
 
@@ -1978,33 +1973,48 @@ impl DlsFile {
             let mut nr = Reader::new(data);
             nr.seek(off)?;
             let count = nr.read_u32()? as usize;
-            if count <= 16_384 && count.saturating_mul(56) <= nr.remaining() {
-                add_records(count, "dls.cam_nodes")?;
-                camera_nodes.reserve(count);
-                for _ in 0..count {
-                    let id = nr.read_u32()?;
-                    let sub_id = nr.read_u32()?;
-                    let path_group = nr.read_u32()?;
-                    let path_spline = nr.read_u32()?;
-                    let pos_phys = nr.read_vec3()?;
-                    let euler_deg = nr.read_vec3()?;
-                    let extra = nr.read_vec3()?;
-                    let flags = nr.read_u32()?;
-                    camera_nodes.push(DlsCameraNode {
-                        id,
-                        sub_id,
-                        path_group,
-                        path_spline,
-                        pos_phys,
-                        euler_rad: [
-                            euler_deg[0] * (PI / 180.0),
-                            euler_deg[1] * (PI / 180.0),
-                            euler_deg[2] * (PI / 180.0),
-                        ],
-                        extra,
-                        flags,
-                    });
-                }
+            if count > 16_384 {
+                return Err(FormatError::InvalidData {
+                    context: "dls.cam_nodes",
+                    detail: format!("implausible camera node count: {count}"),
+                });
+            }
+            let need = count.checked_mul(56).ok_or_else(|| FormatError::InvalidData {
+                context: "dls.cam_nodes",
+                detail: format!("overflowing camera node count {count}"),
+            })?;
+            if need > nr.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: nr.pos(),
+                    needed: need,
+                    available: nr.remaining(),
+                });
+            }
+            add_records(count, "dls.cam_nodes")?;
+            camera_nodes.reserve(count);
+            for _ in 0..count {
+                let id = nr.read_u32()?;
+                let sub_id = nr.read_u32()?;
+                let path_group = nr.read_u32()?;
+                let path_spline = nr.read_u32()?;
+                let pos_phys = nr.read_vec3()?;
+                let euler_deg = nr.read_vec3()?;
+                let extra = nr.read_vec3()?;
+                let flags = nr.read_u32()?;
+                camera_nodes.push(DlsCameraNode {
+                    id,
+                    sub_id,
+                    path_group,
+                    path_spline,
+                    pos_phys,
+                    euler_rad: [
+                        euler_deg[0] * (PI / 180.0),
+                        euler_deg[1] * (PI / 180.0),
+                        euler_deg[2] * (PI / 180.0),
+                    ],
+                    extra,
+                    flags,
+                });
             }
         }
 
@@ -2015,25 +2025,40 @@ impl DlsFile {
             let mut cr = Reader::new(data);
             cr.seek(off)?;
             let count = cr.read_u32()? as usize;
-            if count <= 16_384 && count.saturating_mul(24) <= cr.remaining() {
-                add_records(count, "dls.cam_descs")?;
-                camera_descriptors.reserve(count);
-                for _ in 0..count {
-                    let cam_id = cr.read_u32()?;
-                    let target_id = cr.read_u32()?;
-                    let fov_deg = cr.read_f32()?;
-                    let zoom_or_lead = cr.read_f32()?;
-                    let flags = cr.read_u32()?;
-                    let param5 = cr.read_f32()?;
-                    camera_descriptors.push(DlsCameraDescriptor {
-                        cam_id,
-                        target_id,
-                        fov_deg,
-                        zoom_or_lead,
-                        flags,
-                        param5,
-                    });
-                }
+            if count > 16_384 {
+                return Err(FormatError::InvalidData {
+                    context: "dls.cam_descs",
+                    detail: format!("implausible camera descriptor count: {count}"),
+                });
+            }
+            let need = count.checked_mul(24).ok_or_else(|| FormatError::InvalidData {
+                context: "dls.cam_descs",
+                detail: format!("overflowing camera descriptor count {count}"),
+            })?;
+            if need > cr.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: cr.pos(),
+                    needed: need,
+                    available: cr.remaining(),
+                });
+            }
+            add_records(count, "dls.cam_descs")?;
+            camera_descriptors.reserve(count);
+            for _ in 0..count {
+                let cam_id = cr.read_u32()?;
+                let target_id = cr.read_u32()?;
+                let fov_deg = cr.read_f32()?;
+                let zoom_or_lead = cr.read_f32()?;
+                let flags = cr.read_u32()?;
+                let param5 = cr.read_f32()?;
+                camera_descriptors.push(DlsCameraDescriptor {
+                    cam_id,
+                    target_id,
+                    fov_deg,
+                    zoom_or_lead,
+                    flags,
+                    param5,
+                });
             }
         }
 
@@ -2071,23 +2096,38 @@ impl DlsFile {
             let mut sr5 = Reader::new(data);
             sr5.seek(off)?;
             let count = sr5.read_u32()? as usize;
-            if count <= 4096 && count.saturating_mul(28) <= sr5.remaining() {
-                add_records(count, "dls.sound_emitters")?;
-                sound_emitters.reserve(count);
-                for _ in 0..count {
-                    let node_id = sr5.read_u32()?;
-                    let name_off = sr5.read_u32()?;
-                    let volume = sr5.read_f32()?;
-                    let param0 = sr5.read_f32()?;
-                    let params = sr5.read_vec3()?;
-                    sound_emitters.push(DlsSoundEmitter {
-                        node_id,
-                        name: read_pool_str(name_off)?,
-                        volume,
-                        param0,
-                        params,
-                    });
-                }
+            if count > 4096 {
+                return Err(FormatError::InvalidData {
+                    context: "dls.sound_emitters",
+                    detail: format!("implausible sound emitter count: {count}"),
+                });
+            }
+            let need = count.checked_mul(28).ok_or_else(|| FormatError::InvalidData {
+                context: "dls.sound_emitters",
+                detail: format!("overflowing sound emitter count {count}"),
+            })?;
+            if need > sr5.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: sr5.pos(),
+                    needed: need,
+                    available: sr5.remaining(),
+                });
+            }
+            add_records(count, "dls.sound_emitters")?;
+            sound_emitters.reserve(count);
+            for _ in 0..count {
+                let node_id = sr5.read_u32()?;
+                let name_off = sr5.read_u32()?;
+                let volume = sr5.read_f32()?;
+                let param0 = sr5.read_f32()?;
+                let params = sr5.read_vec3()?;
+                sound_emitters.push(DlsSoundEmitter {
+                    node_id,
+                    name: read_pool_str(name_off)?,
+                    volume,
+                    param0,
+                    params,
+                });
             }
         }
 
@@ -2133,17 +2173,32 @@ impl DlsFile {
             let mut nr9 = Reader::new(data);
             nr9.seek(off)?;
             let count = nr9.read_u32()? as usize;
-            if count <= 4096 && count.saturating_mul(8) <= nr9.remaining() {
-                add_records(count, "dls.named_nodes")?;
-                named_nodes.reserve(count);
-                for _ in 0..count {
-                    let node_id = nr9.read_u32()?;
-                    let name_off = nr9.read_u32()?;
-                    named_nodes.push(DlsNamedNodeRef {
-                        node_id,
-                        name: read_pool_str(name_off)?,
-                    });
-                }
+            if count > 4096 {
+                return Err(FormatError::InvalidData {
+                    context: "dls.named_nodes",
+                    detail: format!("implausible named node count: {count}"),
+                });
+            }
+            let need = count.checked_mul(8).ok_or_else(|| FormatError::InvalidData {
+                context: "dls.named_nodes",
+                detail: format!("overflowing named node count {count}"),
+            })?;
+            if need > nr9.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: nr9.pos(),
+                    needed: need,
+                    available: nr9.remaining(),
+                });
+            }
+            add_records(count, "dls.named_nodes")?;
+            named_nodes.reserve(count);
+            for _ in 0..count {
+                let node_id = nr9.read_u32()?;
+                let name_off = nr9.read_u32()?;
+                named_nodes.push(DlsNamedNodeRef {
+                    node_id,
+                    name: read_pool_str(name_off)?,
+                });
             }
         }
 
@@ -3783,5 +3838,71 @@ mod tests {
             assert_eq!(m.start_m, 0.0);
             assert!((m.finish_m - 2263.204).abs() < 0.1);
         }
+    }
+
+    #[test]
+    fn a1_o4_3_rejects_truncated_and_oversized_dls_sections() {
+        // Build a minimal valid DLS file, then test each of the 7 formerly-silently-skipped
+        // section/table truncation & cap failure paths (`A1-O4-3`).
+        let base_dls = |section_idx: usize, payload: &[u8]| -> Vec<u8> {
+            // Header: major(4), minor(4), section_offsets[10](40) = 48 bytes.
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            let mut offs = [-1i32; 10];
+            // Put empty string pool at offset 48 (4-byte length = 0).
+            offs[7] = 48;
+            offs[section_idx] = 52;
+            for o in offs {
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes()); // string pool len = 0
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        // 1. Section 1 (camera_splines): count=5 with only 4 bytes left -> Err.
+        assert!(DlsFile::parse(&base_dls(1, &5u32.to_le_bytes())).is_err());
+        // 2. Section 2 (camera_nodes): count=2 with 0 bytes left -> Err.
+        assert!(DlsFile::parse(&base_dls(2, &2u32.to_le_bytes())).is_err());
+        // 3. Section 3 (camera_descriptors): count=2 with 0 bytes left -> Err.
+        assert!(DlsFile::parse(&base_dls(3, &2u32.to_le_bytes())).is_err());
+        // 4. Section 5 (sound_emitters): count=2 with 0 bytes left -> Err.
+        assert!(DlsFile::parse(&base_dls(5, &2u32.to_le_bytes())).is_err());
+        // 5. Section 9 (named_nodes): count=2 with 0 bytes left -> Err.
+        assert!(DlsFile::parse(&base_dls(9, &2u32.to_le_bytes())).is_err());
+
+        // 6. Section 0 (`anim_sets`) with `hdr[1] = 2` (`anim_ids`) pointing at EOF (`hdr[9] == data.len()`):
+        let mut s0_anim_oob = Vec::new();
+        s0_anim_oob.extend_from_slice(&1u32.to_le_bytes()); // 1 animation set
+        let mut hdr = [0u32; 15];
+        hdr[1] = 2;
+        hdr[9] = 52 + 4 + 60; // exact EOF
+        for h in hdr {
+            s0_anim_oob.extend_from_slice(&h.to_le_bytes());
+        }
+        assert!(
+            DlsFile::parse(&base_dls(0, &s0_anim_oob)).is_err(),
+            "A1-O4-3: hdr[1] > 0 with hdr[9] >= data.len() must return Err"
+        );
+
+        // 7. Section 0 (`anim_sets`) with `hdr[5] = 1` (`property_channels`) truncated mid-channel:
+        let mut s0_prop_trunc = Vec::new();
+        s0_prop_trunc.extend_from_slice(&1u32.to_le_bytes());
+        let mut hdr5 = [0u32; 15];
+        hdr5[5] = 1;
+        hdr5[13] = 52 + 4 + 60;
+        for h in hdr5 {
+            s0_prop_trunc.extend_from_slice(&h.to_le_bytes());
+        }
+        // Channel claims 4 keys (4 * 28 = 112 B) with 0 key bytes following:
+        s0_prop_trunc.extend_from_slice(&1u32.to_le_bytes()); // target_id
+        s0_prop_trunc.extend_from_slice(&21u32.to_le_bytes()); // prop_kind
+        s0_prop_trunc.extend_from_slice(&4u32.to_le_bytes()); // n_keys
+        s0_prop_trunc.extend_from_slice(&0u32.to_le_bytes()); // flags
+        assert!(
+            DlsFile::parse(&base_dls(0, &s0_prop_trunc)).is_err(),
+            "A1-O4-3: truncated hdr[5] property channel must return Err"
+        );
     }
 }

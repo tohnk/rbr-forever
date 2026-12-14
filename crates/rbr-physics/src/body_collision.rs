@@ -5059,12 +5059,16 @@ fn apply_resting_contacts_and_scrape_ticks(
         } else {
             (0.0, 0.0)
         };
+        // Exact `RBR!0x0052bd10..0x0052bd4c` & `NGP!0x1004e417` (`A2-O4-4`): resting/bendable
+        // tangential friction evaluates with retail's `720 Hz` inner physics step (`1/720 s`),
+        // NOT the `300 Hz` chassis substep `dt`.
+        const RETAIL_CONTACT_INNER_DT: f32 = 1.0 / 720.0;
         let f_rest = compute_resting_or_bendable_force(
             c.pen,
             normal,
             v_c,
             safe_mass,
-            dt,
+            RETAIL_CONTACT_INNER_DT,
             mat.coll_my_low,
             mat.coll_my_high,
             bend_k,
@@ -5090,7 +5094,11 @@ fn apply_resting_contacts_and_scrape_ticks(
                 hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
             };
             let scrape_imp = f_mag * crate::damage_graph::SCRAPE_IMPULSE_SCALE;
-            let mut contact_emitted_signal = false;
+            let surf_id = if c.hit.surface.layer_blend < 0.5 {
+                c.hit.surface.surface_id_0
+            } else {
+                c.hit.surface.surface_id_1
+            };
             for _ in 0..scrape_ticks {
                 let res = crate::damage_graph::apply_scrape_impact_64zone(
                     damage, dmg_z, def_z, f_mag, safe_mass,
@@ -5105,7 +5113,19 @@ fn apply_resting_contacts_and_scrape_ticks(
                     report.scrape_emitted_signal = true;
                     report.peak_impulse_ns = report.peak_impulse_ns.max(scrape_imp);
                     report.total_impulse_ns += scrape_imp;
-                    contact_emitted_signal = true;
+                    // Exact `RBR!0x0052bdff..0x0052be51` -> `0x004ec140` -> `0x004f12a0` (`A2-O4-2`):
+                    // emit one `ChassisImpactEvent` per signaling `720 Hz` tick so
+                    // `sum(impact_events.impulse_ns) == total_impulse_ns`.
+                    report.impact_events.push(ChassisImpactEvent {
+                        damage_zone_id: dmg_z,
+                        deform_zone_id: def_z,
+                        impulse_ns: scrape_imp,
+                        local_pos: c.local_pos_vf,
+                        normal: c.hit.surface.normal,
+                        world_pos: c.hit.surface.position,
+                        surface_material_id: surf_id,
+                        legacy_zone: c.zone,
+                    });
                 }
                 for panel in res.newly_detached {
                     let id = *next_dynamic_prop_id;
@@ -5124,23 +5144,6 @@ fn apply_resting_contacts_and_scrape_ticks(
                         ),
                     );
                 }
-            }
-            if contact_emitted_signal {
-                let surf_id = if c.hit.surface.layer_blend < 0.5 {
-                    c.hit.surface.surface_id_0
-                } else {
-                    c.hit.surface.surface_id_1
-                };
-                report.impact_events.push(ChassisImpactEvent {
-                    damage_zone_id: dmg_z,
-                    deform_zone_id: def_z,
-                    impulse_ns: scrape_imp,
-                    local_pos: c.local_pos_vf,
-                    normal: c.hit.surface.normal,
-                    world_pos: c.hit.surface.position,
-                    surface_material_id: surf_id,
-                    legacy_zone: c.zone,
-                });
             }
         }
     }
@@ -6917,11 +6920,13 @@ mod tests {
             f_ten.x
         );
 
-        // 3. `A2-O3-3` + `R1-A2-3`: 5 `300 Hz` steps execute exactly `12` `720 Hz` scrape ticks
-        //    (`12 * scrape_imp` accumulated into `total_impulse_ns` on 1 contact!).
+        // 3. `A2-O3-3` + `R1-A2-3` + `A2-O4-2`: 5 `300 Hz` steps execute exactly `12` `720 Hz`
+        //    scrape ticks (`12 * scrape_imp` in BOTH `total_impulse_ns` AND `impact_events`).
         let one_terrain = [mk_contact(CollisionObjectKind::Terrain, 0.02)];
         let mut dmg_720 = crate::drivetrain::VehicleDamageState::default();
         let mut sum_imp = 0.0f32;
+        let mut sum_event_imp = 0.0f32;
+        let mut total_events = 0usize;
         for _ in 0..5 {
             let mut f = Vec3::ZERO;
             let mut t = Vec3::ZERO;
@@ -6945,11 +6950,55 @@ mod tests {
                 &mut r,
             );
             sum_imp += r.total_impulse_ns;
+            total_events += r.impact_events.len();
+            sum_event_imp += r.impact_events.iter().map(|e| e.impulse_ns).sum::<f32>();
         }
         let expected_12 = 12.0 * (one_hard * crate::damage_graph::SCRAPE_IMPULSE_SCALE);
         assert!(
             (sum_imp - expected_12).abs() < 5.0,
             "A2-O3-3: 5 steps at 300 Hz must execute exactly 12 720 Hz scrape ticks (expected {expected_12:.1}, got {sum_imp:.1})"
+        );
+        assert_eq!(
+            total_events, 12,
+            "A2-O4-2: 12 signaling 720 Hz scrape ticks must emit 12 ChassisImpactEvents, got {total_events}"
+        );
+        assert!(
+            (sum_event_imp - sum_imp).abs() < 1e-2,
+            "A2-O4-2: sum(impact_events.impulse_ns) ({sum_event_imp:.2}) must match total_impulse_ns ({sum_imp:.2})"
+        );
+
+        // 3b. `A2-O4-4`: resting tangential friction in the linear ramp regime uses `1/720 s`
+        //     (`408.75 N` at `v_t = 0.25 m/s`, `1200 kg`, NOT `981.0 N` from `1/300 s`)!
+        let mut f_slide = Vec3::ZERO;
+        let mut t_slide = Vec3::ZERO;
+        let mut rep_slide = ChassisStepReport::default();
+        let mut dmg_slide = crate::drivetrain::VehicleDamageState::default();
+        let mut slide_c = mk_contact(CollisionObjectKind::Terrain, 0.02);
+        slide_c.hit.surface.material.coll_my_low = 0.5;
+        slide_c.hit.surface.material.coll_my_high = 0.5;
+        apply_resting_contacts_and_scrape_ticks(
+            Some(&hull),
+            &bounds,
+            1200.0,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            1.0 / 300.0,
+            &[slide_c],
+            Vec3::new(0.0, 0.25, 0.0),
+            Vec3::ZERO,
+            &mut dmg_slide,
+            &mut dyn_props,
+            &mut next_id,
+            &mut f_slide,
+            &mut t_slide,
+            &mut rep_slide,
+        );
+        let exp_ft = (1.0 / 720.0) * 0.25 * (1200.0 * 9.81 / 0.03) * 3.0;
+        assert!(
+            (f_slide.y.abs() - exp_ft).abs() < 2.0,
+            "A2-O4-4: resting linear friction must use 1/720 s ({exp_ft:.2} N, NOT 981 N), got {:.2}",
+            f_slide.y.abs()
         );
 
         // 4. `A2-O3-1` + `R1-A2-3`: 10 penetration pushes (8 small + 2 large) cap strictly at 8.

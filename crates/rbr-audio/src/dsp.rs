@@ -1548,7 +1548,7 @@ impl BusDspChain {
                     *env1 = 0.0;
                     *env2 = 0.0;
                 }
-                DspStage::Limiter { env, .. } => *env = 0.0,
+                DspStage::Limiter { env, .. } => *env = 1.0,
                 DspStage::Echo {
                     buf,
                     write_pos,
@@ -2237,7 +2237,7 @@ impl BusDspChain {
                         ceiling,
                         max_gain,
                         decay,
-                        env: 0.0,
+                        env: 1.0,
                     });
                     if has_autom {
                         let base_vals = [rl, cl, mg];
@@ -2800,6 +2800,262 @@ pub(crate) fn fmod_pan_gains_and_width(
     (gain_2d, gain_3d, width_3d)
 }
 
+#[inline]
+fn wrap_deg_180(mut deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    while deg < -180.0 {
+        deg += 360.0;
+    }
+    while deg >= 180.0 {
+        deg -= 360.0;
+    }
+    deg
+}
+
+/// Exact `fmod.dll!0x1800f8ed0`, `0x1800f99e0`, and `0x1800f7cf0` 2-channel stereo speaker VBAP
+/// mono panner (`FL = -30° (-0.5, +0.8660254)`, `FR = +30° (+0.5, +0.8660254)`, back phantom pair
+/// `+90° (FR) .. -90° (FL)` with dead zones `+30°..+90° -> FR` and `-90°..-30° -> FL`).
+///
+/// Provenance: fmod_dll:0x1800f8ed0, fmod_dll:0x1800f99e0, fmod_dll:0x1800f7cf0, fmod_dll:0x180100352
+fn fmod_pan_mono_to_stereo_2ch(
+    deg: f32,
+    extent_deg: f32,
+    gain: f32,
+    normalize: bool,
+    enabled_mask: i32,
+) -> [f32; 2] {
+    let fl_on = (enabled_mask & 1) != 0;
+    let fr_on = (enabled_mask & 2) != 0;
+    match (fl_on, fr_on) {
+        (false, false) => return [0.0, 0.0],
+        (true, false) => return [gain, 0.0],
+        (false, true) => return [0.0, gain],
+        (true, true) => {}
+    }
+
+    let deg = wrap_deg_180(deg);
+    let ext = sanitize_f32(extent_deg, 0.0).clamp(0.0, 360.0);
+    if ext >= 360.0 {
+        let g = gain * std::f32::consts::FRAC_1_SQRT_2;
+        return [g, g];
+    }
+
+    let eval_pt = |a_raw: f32, w: f32| -> [f32; 2] {
+        let a = wrap_deg_180(a_raw);
+        let rad = a.to_radians();
+        let (sx, cy) = rad.sin_cos();
+        if (-30.0..=30.0).contains(&a) {
+            // Pair 0 (`FL -30° .. FR +30°`, `0x1800f9a3b..0x1800f9aba`, `sign = -1.0` at `0x1800f71f8`).
+            const COS30: f32 = 0.866_025_4;
+            let g0 = -(sx * COS30 - cy * 0.5);
+            let g1 = -(cy * (-0.5) - sx * COS30);
+            let ln = g0.hypot(g1).max(1e-12);
+            [g0 / ln * w, g1 / ln * w]
+        } else if a > 30.0 && a <= 90.0 {
+            [0.0, w]
+        } else if (-90.0..-30.0).contains(&a) {
+            [w, 0.0]
+        } else {
+            // Back phantom pair `+90° (FR) .. -90° (FL)` (`0x1800f7cf0`, `det == 0`).
+            let s = (2.0 - sx * sx).max(0.0).sqrt();
+            [0.5 * (s - sx) * w, 0.5 * (s + sx) * w]
+        }
+    };
+
+    let mut g = if ext <= 0.0 {
+        eval_pt(deg, 1.0)
+    } else {
+        let a0 = deg - 0.5 * ext;
+        let a1 = deg + 0.5 * ext;
+        let mut acc = [0.0f32; 2];
+        let mut hit_pair = false;
+        for shift in [-360.0f32, 0.0, 360.0] {
+            let lo0 = (a0 + shift).max(-30.0);
+            let hi0 = (a1 + shift).min(30.0);
+            if hi0 > lo0 {
+                hit_pair = true;
+                let p = eval_pt(0.5 * (lo0 + hi0), (hi0 - lo0) / 60.0);
+                acc[0] += p[0];
+                acc[1] += p[1];
+            }
+            let lo1 = (a0 + shift).max(90.0);
+            let hi1 = (a1 + shift).min(270.0);
+            if hi1 > lo1 {
+                hit_pair = true;
+                let p = eval_pt(0.5 * (lo1 + hi1), (hi1 - lo1) / 180.0);
+                acc[0] += p[0];
+                acc[1] += p[1];
+            }
+        }
+        if !hit_pair {
+            for shift in [-360.0f32, 0.0, 360.0] {
+                if (a1 + shift).min(90.0) > (a0 + shift).max(30.0) {
+                    acc[1] += 1.0;
+                }
+                if (a1 + shift).min(-30.0) > (a0 + shift).max(-90.0) {
+                    acc[0] += 1.0;
+                }
+            }
+        }
+        acc
+    };
+
+    if normalize {
+        let n = g[0].hypot(g[1]);
+        if n > 1e-12 {
+            g[0] /= n;
+            g[1] /= n;
+        }
+    }
+    [g[0] * gain, g[1] * gain]
+}
+
+/// Exact `fmod.dll!0x1800eaf61..0x1800eb6d2` + `0x1800ea890` + `0x1800f7ed0` + `0x1800f81d0`
+/// 2D stereo panning matrix `[[L<-L, L<-R], [R<-L, R<-R]]` for `FMOD_DSP_TYPE_PAN` (`A3b-O4-4`).
+///
+/// Provenance: fmod_dll:0x1800eaf61, fmod_dll:0x1800ea890, fmod_dll:0x1800f7ed0, fmod_dll:0x1800f81d0
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fmod_pan_2d_stereo_matrix(
+    mode: i32,
+    stereo_position: f32,
+    surround_direction: f32,
+    surround_extent: f32,
+    surround_rotation: f32,
+    surround_lfe_level: f32,
+    stereo_surround_mode: i32,
+    stereo_separation: f32,
+    stereo_axis: f32,
+    enabled_speakers: i32,
+    pan_blend: f32,
+) -> [[f32; 2]; 2] {
+    match mode {
+        // Mode 0 (`FMOD_DSP_PAN_MODE_MONO`, `0x1800eb5d6`, `0x1800f7da0`, `0x180057be0`):
+        // 2 -> 1 -> 2 mono downmix (`0.5 * (L + R)` to both channels).
+        0 => [[0.5, 0.5], [0.5, 0.5]],
+        // Mode 1 (`FMOD_DSP_PAN_MODE_STEREO`, `0x1800eb559 -> 0x1800f7ed0`):
+        // constant-power balance `SQRT_2 * cos((±pos + 100) * PI / 400)`.
+        1 => {
+            let pos = sanitize_f32(stereo_position, 0.0).clamp(-100.0, 100.0);
+            if pos.abs() < 1e-6 {
+                return [[1.0, 0.0], [0.0, 1.0]];
+            }
+            const SCALE: f32 = std::f32::consts::FRAC_PI_4 / 100.0;
+            let gl = std::f32::consts::SQRT_2 * ((pos + 100.0) * SCALE).cos();
+            let gr = std::f32::consts::SQRT_2 * ((100.0 - pos) * SCALE).cos();
+            [[gl, 0.0], [0.0, gr]]
+        }
+        // Mode 2 (`FMOD_DSP_PAN_MODE_SURROUND`, `0x1800ea17a..0x1800ea256`, `0x1800ea890`):
+        _ => {
+            let dir = sanitize_f32(surround_direction, 0.0).clamp(-180.0, 180.0);
+            let ext = sanitize_f32(surround_extent, 360.0).clamp(0.0, 360.0);
+            let rot = sanitize_f32(surround_rotation, 0.0).clamp(-180.0, 180.0);
+            let lfe = sanitize_f32(surround_lfe_level, 0.0).clamp(-80.0, 20.0);
+            let sep = sanitize_f32(stereo_separation, 60.0).clamp(-180.0, 180.0);
+            let axis = sanitize_f32(stereo_axis, 0.0).clamp(-180.0, 180.0);
+            let blend = sanitize_f32(pan_blend, 1.0).clamp(0.0, 1.0);
+            let mask = enabled_speakers & 3;
+
+            // Exact `fmod.dll!0x1800ea17a..0x1800ea256` identity short-circuit when `pan_blend == 0`,
+            // both stereo output speakers enabled, `ext == 360`, `rot == 0`, `lfe == 0`.
+            if blend == 0.0
+                && mask == 3
+                && (ext - 360.0).abs() < 1e-4
+                && rot.abs() < 1e-4
+                && lfe.abs() < 1e-4
+            {
+                return [[1.0, 0.0], [0.0, 1.0]];
+            }
+
+            let (l_col, r_col) = if stereo_surround_mode == 1 {
+                // Discrete Stereo-to-Surround (`0x1800ea910..0x1800ea9ba`):
+                // L at `StereoAxis - 0.5 * StereoSep`, R at `StereoAxis + 0.5 * StereoSep`, extent 0.
+                let half_sep = 0.5 * sep;
+                (
+                    fmod_pan_mono_to_stereo_2ch(axis - half_sep, 0.0, 1.0, true, mask),
+                    fmod_pan_mono_to_stereo_2ch(axis + half_sep, 0.0, 1.0, true, mask),
+                )
+            } else {
+                // Distributed Stereo-to-Surround (`0x1800ea9bf -> 0x1800f81d0..0x1800f8631`).
+                let ext_norm = ext * (1.0 / 360.0);
+                let delta = wrap_deg_180(rot - dir);
+                if delta < 0.0 {
+                    let g1 = fmod_pan_mono_to_stereo_2ch(
+                        dir + ext_norm * ((delta - 180.0) * 0.5),
+                        ext_norm * (delta + 180.0),
+                        (delta + 180.0) * (1.0 / 180.0),
+                        false,
+                        mask,
+                    );
+                    let g2 = fmod_pan_mono_to_stereo_2ch(
+                        dir + ext_norm * (delta * 0.5 + 180.0),
+                        ext_norm * (-delta),
+                        (-delta) * (1.0 / 180.0),
+                        false,
+                        mask,
+                    );
+                    let mut lv = [g1[0] + g2[0], g1[1] + g2[1]];
+                    let ln = lv[0].hypot(lv[1]);
+                    if ln > 1e-12 {
+                        lv[0] /= ln;
+                        lv[1] /= ln;
+                    }
+                    let rv = fmod_pan_mono_to_stereo_2ch(
+                        dir + ext_norm * (delta + 90.0),
+                        ext_norm * 180.0,
+                        1.0,
+                        true,
+                        mask,
+                    );
+                    (lv, rv)
+                } else {
+                    let lv = fmod_pan_mono_to_stereo_2ch(
+                        dir + ext_norm * (delta - 90.0),
+                        ext_norm * 180.0,
+                        1.0,
+                        true,
+                        mask,
+                    );
+                    let rv = if delta <= 0.0 {
+                        fmod_pan_mono_to_stereo_2ch(
+                            dir + ext_norm * (delta + 90.0),
+                            ext_norm * 180.0,
+                            1.0,
+                            true,
+                            mask,
+                        )
+                    } else {
+                        let g1 = fmod_pan_mono_to_stereo_2ch(
+                            dir + ext_norm * (delta * 0.5 + 90.0),
+                            ext_norm * (180.0 - delta),
+                            (180.0 - delta) * (1.0 / 180.0),
+                            false,
+                            mask,
+                        );
+                        let g2 = fmod_pan_mono_to_stereo_2ch(
+                            dir + ext_norm * (delta * 0.5 - 180.0),
+                            ext_norm * delta,
+                            delta * (1.0 / 180.0),
+                            false,
+                            mask,
+                        );
+                        let mut rv_sum = [g1[0] + g2[0], g1[1] + g2[1]];
+                        let rn = rv_sum[0].hypot(rv_sum[1]);
+                        if rn > 1e-12 {
+                            rv_sum[0] /= rn;
+                            rv_sum[1] /= rn;
+                        }
+                        rv_sum
+                    };
+                    (lv, rv)
+                }
+            };
+            [[l_col[0], r_col[0]], [l_col[1], r_col[1]]]
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StereoLinkedCompressor {
     sr64: f64,
@@ -2847,6 +3103,8 @@ enum StereoDspSegment {
         curves: Vec<(u32, FmodBoundCurve)>,
     },
     Pan {
+        mode: i32,
+        matrix_2d: [[f32; 2]; 2],
         rolloff: i32,
         min_distance: f32,
         max_distance: f32,
@@ -2919,7 +3177,7 @@ impl StereoBusDspChain {
             }
             match &eff.kind {
                 FmodDspEffectKind::ConvolutionReverb {
-                    ir: Some(ir_data),
+                    ir,
                     wet_db,
                     dry_db,
                     linked,
@@ -2929,51 +3187,77 @@ impl StereoBusDspChain {
                     let wet_clamped = sanitize_f32(*wet_db, 0.0).clamp(-80.0, 10.0);
                     let dry_clamped = sanitize_f32(*dry_db, -80.0).clamp(-80.0, 10.0);
                     let wet_possible = wet_clamped > -79.5 || !wet_db_curves.is_empty();
-                    // `A3b-O1-7`: Fold trailing surround `ChannelMix` (`gain_db[0..8]`) into multi-channel
-                    // `ConvolutionReverb` even when `dry_clamped > -79.5` (scaling dry stereo by `g[0..2]`
-                    // and wet multi-channel IR by `g[0..8]`), including `output_grouping = 7` (7.1.4).
-                    let mut folded_ch_gains: Option<[f32; 8]> = None;
-                    let mut consumed_next_cm = None;
-                    if ir_data.channels > 2 {
-                        for (next_i, next_eff) in defs.iter().enumerate().skip(idx + 1) {
-                            if next_eff.bypassed {
-                                continue;
-                            }
-                            if let FmodDspEffectKind::ChannelMix {
-                                output_grouping,
-                                gain_db,
-                                output_ch,
-                            } = &next_eff.kind
-                                && next_eff.param_curves.is_empty()
-                                && matches!(*output_grouping, 0 | 3 | 4 | 5 | 7)
-                                && *output_ch == [0, 1]
-                                && gain_db.iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
-                            {
-                                let mut g = [1.0f32; 8];
-                                for k in 0..8 {
-                                    g[k] = db_to_lin(sanitize_f32(gain_db[k], 0.0).clamp(-80.0, 10.0));
+                    if let Some(ir_data) = ir {
+                        // `A3b-O1-7`: Fold trailing surround `ChannelMix` (`gain_db[0..8]`) into multi-channel
+                        // `ConvolutionReverb` even when `dry_clamped > -79.5` (scaling dry stereo by `g[0..2]`
+                        // and wet multi-channel IR by `g[0..8]`), including `output_grouping = 7` (7.1.4).
+                        let mut folded_ch_gains: Option<[f32; 8]> = None;
+                        let mut consumed_next_cm = None;
+                        if ir_data.channels > 2 {
+                            for (next_i, next_eff) in defs.iter().enumerate().skip(idx + 1) {
+                                if next_eff.bypassed {
+                                    continue;
                                 }
-                                folded_ch_gains = Some(g);
-                                consumed_next_cm = Some(next_i);
+                                if let FmodDspEffectKind::ChannelMix {
+                                    output_grouping,
+                                    gain_db,
+                                    output_ch,
+                                } = &next_eff.kind
+                                    && next_eff.param_curves.is_empty()
+                                    && matches!(*output_grouping, 0 | 3 | 4 | 5 | 7)
+                                    && *output_ch == [0, 1]
+                                    && gain_db.iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
+                                {
+                                    let mut g = [1.0f32; 8];
+                                    for k in 0..8 {
+                                        g[k] = db_to_lin(
+                                            sanitize_f32(gain_db[k], 0.0).clamp(-80.0, 10.0),
+                                        );
+                                    }
+                                    folded_ch_gains = Some(g);
+                                    consumed_next_cm = Some(next_i);
+                                }
+                                break;
                             }
-                            break;
+                        }
+                        if wet_possible
+                            && let Some(conv) = StereoPartitionedConvolver::new_with_channel_gains(
+                                ir_data,
+                                sr,
+                                wet_clamped,
+                                dry_clamped,
+                                *linked,
+                                wet_db_curves,
+                                folded_ch_gains.as_ref(),
+                            )
+                        {
+                            self.flush_pending_dual_mono(&mut pending, sr);
+                            self.segments
+                                .push(StereoDspSegment::Convolution(Box::new(conv)));
+                            idx = consumed_next_cm.map_or(idx + 1, |ci| ci + 1);
+                            continue;
                         }
                     }
-                    if wet_possible
-                        && let Some(conv) = StereoPartitionedConvolver::new_with_channel_gains(
-                            ir_data,
-                            sr,
-                            wet_clamped,
-                            dry_clamped,
-                            *linked,
-                            wet_db_curves,
-                            folded_ch_gains.as_ref(),
-                        )
-                    {
+                    // Exact `fmod.dll!0x1800f5b0d..0x1800f5c5c` (`A3b-O4-5`): when `linked == true`
+                    // and `wet_possible` (`wet_db > -79.5` or `pid=1001` curves) with empty/no IR,
+                    // FMOD skips UPOLS yet still mono-sums stereo `(L, R) -> FRAC_1_SQRT_2*(L+R)*dry`.
+                    if *linked && wet_possible {
+                        let dry_gain = if dry_clamped <= -79.5 {
+                            0.0
+                        } else {
+                            db_to_lin(dry_clamped)
+                        };
+                        let k = dry_gain * std::f32::consts::FRAC_1_SQRT_2;
                         self.flush_pending_dual_mono(&mut pending, sr);
-                        self.segments
-                            .push(StereoDspSegment::Convolution(Box::new(conv)));
-                        idx = consumed_next_cm.map_or(idx + 1, |ci| ci + 1);
+                        self.segments.push(StereoDspSegment::ChannelMix {
+                            matrix: [[k, k], [k, k]],
+                            output_grouping: 0,
+                            output_ch: [0, 1],
+                            base_gain_db: [0.0; 8],
+                            last_gain_db: [0.0; 8],
+                            curves: Vec::new(),
+                        });
+                        idx += 1;
                         continue;
                     }
                 }
@@ -3028,7 +3312,7 @@ impl StereoBusDspChain {
                             ceiling: f64::from(db_to_lin(cl).max(1e-4)),
                             max_gain: f64::from(db_to_lin(mg)),
                             decay: fmod_limiter_decay(rl, sr64),
-                            env: 0.0,
+                            env: 1.0,
                             base_vals,
                             last_vals: base_vals,
                             curves: eff.param_curves.clone(),
@@ -3062,6 +3346,16 @@ impl StereoBusDspChain {
                     continue;
                 }
                 FmodDspEffectKind::Pan {
+                    mode,
+                    stereo_position,
+                    surround_direction,
+                    surround_extent,
+                    surround_rotation,
+                    surround_lfe_level,
+                    stereo_surround_mode,
+                    stereo_separation,
+                    stereo_axis,
+                    enabled_speakers,
                     rolloff,
                     min_distance,
                     max_distance,
@@ -3071,9 +3365,25 @@ impl StereoBusDspChain {
                     pan_blend,
                 } => {
                     let b = sanitize_f32(*pan_blend, 1.0).clamp(0.0, 1.0);
-                    if b > 0.0 {
+                    let m2d = fmod_pan_2d_stereo_matrix(
+                        *mode,
+                        *stereo_position,
+                        *surround_direction,
+                        *surround_extent,
+                        *surround_rotation,
+                        *surround_lfe_level,
+                        *stereo_surround_mode,
+                        *stereo_separation,
+                        *stereo_axis,
+                        *enabled_speakers,
+                        b,
+                    );
+                    let uses_3d = *mode == 2 && b > 0.0;
+                    if uses_3d || !is_identity_2x2(&m2d) {
                         self.flush_pending_dual_mono(&mut pending, sr);
                         self.segments.push(StereoDspSegment::Pan {
+                            mode: *mode,
+                            matrix_2d: m2d,
                             rolloff: *rolloff,
                             min_distance: *min_distance,
                             max_distance: *max_distance,
@@ -3081,8 +3391,8 @@ impl StereoBusDspChain {
                             sound_size: *sound_size,
                             min_extent: *min_extent,
                             pan_blend: b,
-                            gain_2d: 1.0 - b,
-                            gain_3d: b,
+                            gain_2d: if uses_3d { 1.0 - b } else { 1.0 },
+                            gain_3d: if uses_3d { b } else { 0.0 },
                             width_3d: 1.0,
                         });
                     }
@@ -3109,11 +3419,12 @@ impl StereoBusDspChain {
                     c.env2 = 0.0;
                 }
                 StereoDspSegment::Limiter(lim) => {
-                    lim.env = 0.0;
+                    lim.env = 1.0;
                 }
                 StereoDspSegment::Convolution(conv) => conv.reset(),
                 StereoDspSegment::ChannelMix { .. } => {}
                 StereoDspSegment::Pan {
+                    mode,
                     pan_blend,
                     gain_2d,
                     gain_3d,
@@ -3121,8 +3432,9 @@ impl StereoBusDspChain {
                     ..
                 } => {
                     let b = sanitize_f32(*pan_blend, 1.0).clamp(0.0, 1.0);
-                    *gain_2d = 1.0 - b;
-                    *gain_3d = b;
+                    let uses_3d = *mode == 2 && b > 0.0;
+                    *gain_2d = if uses_3d { 1.0 - b } else { 1.0 };
+                    *gain_3d = if uses_3d { b } else { 0.0 };
                     *width_3d = 1.0;
                 }
             }
@@ -3217,6 +3529,7 @@ impl StereoBusDspChain {
                     }
                 }
                 StereoDspSegment::Pan {
+                    mode,
                     rolloff,
                     min_distance,
                     max_distance,
@@ -3227,21 +3540,28 @@ impl StereoBusDspChain {
                     gain_2d,
                     gain_3d,
                     width_3d,
+                    ..
                 } => {
-                    let dist = eval_param("distance");
-                    let (g2d, g3d, w3d) = fmod_pan_gains_and_width(
-                        *rolloff,
-                        *min_distance,
-                        *max_distance,
-                        *extent_mode,
-                        *sound_size,
-                        *min_extent,
-                        *pan_blend,
-                        dist,
-                    );
-                    *gain_2d = g2d;
-                    *gain_3d = g3d;
-                    *width_3d = w3d;
+                    if *mode == 2 {
+                        let dist = eval_param("distance");
+                        let (g2d, g3d, w3d) = fmod_pan_gains_and_width(
+                            *rolloff,
+                            *min_distance,
+                            *max_distance,
+                            *extent_mode,
+                            *sound_size,
+                            *min_extent,
+                            *pan_blend,
+                            dist,
+                        );
+                        *gain_2d = g2d;
+                        *gain_3d = g3d;
+                        *width_3d = w3d;
+                    } else {
+                        *gain_2d = 1.0;
+                        *gain_3d = 0.0;
+                        *width_3d = 1.0;
+                    }
                 }
             }
         }
@@ -3411,15 +3731,21 @@ impl StereoBusDspChain {
                     xr = if nr.is_finite() { nr } else { 0.0 };
                 }
                 StereoDspSegment::Pan {
+                    matrix_2d,
                     gain_2d,
                     gain_3d,
                     width_3d,
                     ..
                 } => {
-                    let mid = 0.5 * (xl + xr);
-                    let side = 0.5 * (xl - xr) * *width_3d;
-                    let nl = xl * *gain_2d + (mid + side) * *gain_3d;
-                    let nr = xr * *gain_2d + (mid - side) * *gain_3d;
+                    let l2d = (matrix_2d[0][0] * xl + matrix_2d[0][1] * xr) * *gain_2d;
+                    let r2d = (matrix_2d[1][0] * xl + matrix_2d[1][1] * xr) * *gain_2d;
+                    let (nl, nr) = if *gain_3d > 0.0 {
+                        let mid = 0.5 * (xl + xr);
+                        let side = 0.5 * (xl - xr) * *width_3d;
+                        (l2d + (mid + side) * *gain_3d, r2d + (mid - side) * *gain_3d)
+                    } else {
+                        (l2d, r2d)
+                    };
                     xl = if nl.is_finite() { nl } else { 0.0 };
                     xr = if nr.is_finite() { nr } else { 0.0 };
                 }
@@ -4260,6 +4586,16 @@ mod tests {
             dsp_type: 27,
             bypassed: false,
             kind: FmodDspEffectKind::Pan {
+                mode: 2,
+                stereo_position: 0.0,
+                surround_direction: 0.0,
+                surround_extent: 360.0,
+                surround_rotation: 0.0,
+                surround_lfe_level: 0.0,
+                stereo_surround_mode: 1,
+                stereo_separation: 60.0,
+                stereo_axis: 0.0,
+                enabled_speakers: 0xFFF,
                 rolloff,
                 min_distance: 2.0,
                 max_distance: 20.0,

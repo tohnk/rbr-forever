@@ -270,30 +270,46 @@ fn pick_playlist_variant(
             idx
         }
         FmodPlaylistPlayMode::Random => {
-            let total: f32 = variants.iter().map(|v| v.weight).sum();
+            let total: f32 = variants.iter().map(|v| v.weight.max(0.0)).sum();
             if !total.is_finite() || total <= 0.0 {
                 *last_picked = Some(0);
                 return 0;
             }
             let mut r = draw * total;
+            let mut last_pos = 0usize;
             for (i, v) in variants.iter().enumerate() {
+                if v.weight <= 0.0 {
+                    continue;
+                }
+                last_pos = i;
                 r -= v.weight;
                 if r <= 0.0 {
                     *last_picked = Some(i);
                     return i;
                 }
             }
-            let last = n - 1;
-            *last_picked = Some(last);
-            last
+            *last_picked = Some(last_pos);
+            last_pos
         }
         FmodPlaylistPlayMode::Shuffle => {
             if n <= 64 {
-                let full_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                let mut pos_mask = 0u64;
+                for (i, v) in variants.iter().enumerate() {
+                    if v.weight > 0.0 {
+                        pos_mask |= 1u64 << i;
+                    }
+                }
+                let full_mask = if pos_mask != 0 {
+                    pos_mask
+                } else if n == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << n) - 1
+                };
                 if (*shuffle_used_mask & full_mask) == full_mask {
                     *shuffle_used_mask = 0;
                 }
-                // Avoid immediate repeat across bag refill when >= 2 variants exist.
+                // Avoid immediate repeat across bag refill when >= 2 positive-weight variants exist.
                 let mut avail_mask = full_mask & !*shuffle_used_mask;
                 if *shuffle_used_mask == 0
                     && let Some(prev) = *last_picked
@@ -307,14 +323,14 @@ fn pick_playlist_variant(
                 let mut total = 0.0f32;
                 for (i, v) in variants.iter().enumerate() {
                     if (avail_mask & (1u64 << i)) != 0 {
-                        total += v.weight;
+                        total += v.weight.max(0.0);
                     }
                 }
                 let chosen = if total.is_finite() && total > 0.0 {
                     let mut r = draw * total;
                     let mut picked = avail_mask.trailing_zeros() as usize;
                     for (i, v) in variants.iter().enumerate() {
-                        if (avail_mask & (1u64 << i)) != 0 {
+                        if (avail_mask & (1u64 << i)) != 0 && v.weight > 0.0 {
                             picked = i;
                             r -= v.weight;
                             if r <= 0.0 {
@@ -333,18 +349,18 @@ fn pick_playlist_variant(
                 *last_picked = Some(chosen);
                 chosen
             } else {
-                // > 64 entries fallback: weighted draw avoiding immediate repeat.
+                // > 64 entries fallback: weighted draw avoiding immediate repeat and 0-weight entries.
                 let prev = *last_picked;
                 let total: f32 = variants
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| Some(*i) != prev)
+                    .filter(|(i, v)| Some(*i) != prev && v.weight > 0.0)
                     .map(|(_, v)| v.weight)
                     .sum();
                 let mut r = draw * total.max(1e-6);
                 let mut picked = 0usize;
                 for (i, v) in variants.iter().enumerate() {
-                    if Some(i) == prev {
+                    if Some(i) == prev || v.weight <= 0.0 {
                         continue;
                     }
                     picked = i;
@@ -387,6 +403,9 @@ fn xorshift32(state: &mut u32) -> f32 {
 #[derive(Debug, Clone)]
 struct FmodVoiceLayer {
     instrument_index: usize,
+    /// `true` for `MUIT` playlist instruments regardless of playlist length (`A3b-O4-2`,
+    /// `fmodstudio.dll!0x1800f5b40..0x1800f5f4d`): plays uncropped `[0..n-1]` without cosine crossfade.
+    is_playlist: bool,
     variants: Vec<FmodPlaylistVariant>,
     play_mode: FmodPlaylistPlayMode,
     seq_cursor: usize,
@@ -456,7 +475,7 @@ impl FmodVoiceLayer {
                 variants.push(FmodPlaylistVariant {
                     sample_idx,
                     pcm: Arc::clone(pcm),
-                    weight: sanitize_f32(sref.weight, 1.0).max(0.01),
+                    weight: sanitize_f32(sref.weight, 1.0).max(0.0),
                     volume_db: sanitize_f32(sref.volume_db, 0.0),
                     pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
                     fade_curves: v_fade,
@@ -476,14 +495,14 @@ impl FmodVoiceLayer {
             .max_by(|(_, a), (_, b)| a.weight.total_cmp(&b.weight))
             .map_or(0, |(i, _)| i);
 
-        let is_multi_variant = variants.len() > 1;
+        let is_playlist = inst.is_playlist || variants.len() > 1;
         let initial_phase_frac = (layer_idx as f64 * 0.371) % 1.0;
         let phase = if inst.loop_count < 0 {
             let pcm = &variants[initial_variant].pcm;
-            if is_multi_variant && !pcm.has_explicit_loop_points {
+            if is_playlist && !pcm.has_explicit_loop_points {
                 0.0
             } else {
-                let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+                let (l0, l1) = pcm.effective_loop_bounds(is_playlist);
                 let span = (l1 - l0).max(1.0);
                 l0 + initial_phase_frac * span
             }
@@ -500,6 +519,7 @@ impl FmodVoiceLayer {
 
         Some(Self {
             instrument_index: layer_idx,
+            is_playlist,
             variants,
             play_mode,
             seq_cursor: 0,
@@ -582,12 +602,12 @@ impl FmodVoiceLayer {
         self.smooth_pitch = 1.0;
         self.target_pitch = 1.0;
         if self.loop_count < 0 {
-            let is_multi_variant = self.variants.len() > 1;
+            let is_playlist = self.is_playlist;
             let pcm = &self.variants[self.active_variant].pcm;
-            if is_multi_variant && !pcm.has_explicit_loop_points {
+            if is_playlist && !pcm.has_explicit_loop_points {
                 self.phase = 0.0;
             } else {
-                let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+                let (l0, l1) = pcm.effective_loop_bounds(is_playlist);
                 let span = (l1 - l0).max(1.0);
                 self.phase = l0 + self.initial_phase_frac * span;
             }
@@ -857,10 +877,10 @@ impl FmodVoiceLayer {
                     return;
                 }
             }
-        } else if rising_edge && (start_offset_pct > 1e-3 || self.variants.len() > 1) {
-            let is_multi_variant = self.variants.len() > 1;
+        } else if rising_edge && (start_offset_pct > 1e-3 || self.is_playlist) {
+            let is_playlist = self.is_playlist;
             let pcm = &self.variants[self.active_variant].pcm;
-            let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+            let (l0, l1) = pcm.effective_loop_bounds(is_playlist);
             let span = (l1 - l0).max(1.0);
             self.phase = if start_offset_pct > 1e-3 {
                 l0 + (f64::from(start_offset_pct) * 0.01).clamp(0.0, 0.99) * span
@@ -999,10 +1019,10 @@ impl FmodVoiceLayer {
             return (0.0, 0.0);
         }
 
-        let is_multi_variant = self.variants.len() > 1;
+        let is_playlist = self.is_playlist;
         let (pcm_sr, loop_start, loop_end) = {
             let pcm = &self.variants[self.active_variant].pcm;
-            let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+            let (l0, l1) = pcm.effective_loop_bounds(is_playlist);
             (pcm.sample_rate, l0, l1)
         };
         let inc = f64::from(
@@ -1020,10 +1040,10 @@ impl FmodVoiceLayer {
             self.phase = loop_start;
         }
         if self.phase >= loop_end {
-            if is_multi_variant && (gate_active || self.target_gain > 1e-5) {
-                // Looping `MUIT` playlist (`loop_count < 0`, `PLST` len >= 2): cycle weighted
-                // variant on loop wrap while active or in AHDSR release tail (never revive a
-                // closed `target_gain == 0.0` voice during its anti-click fade-out, `R2-A3b-1`),
+            if is_playlist && (gate_active || self.target_gain > 1e-5) {
+                // Looping `MUIT` playlist (`loop_count < 0`, `PLST` len >= 1, `A3b-O4-2`): cycle
+                // weighted variant on loop wrap while active or in AHDSR release tail (never revive
+                // a closed `target_gain == 0.0` voice during its anti-click fade-out, `R2-A3b-1`),
                 // re-instantiate child modulators (`A3b-O3-4` & `A3b-O3-5`), snap newly rolled
                 // child gain/pitch immediately (`R1-A3b-4`, matching `fmodstudio.dll!0x18006e970`),
                 // and step sample 0 of the newly reset child AHDSR before rendering (`R1-A3b-3`).
@@ -1064,7 +1084,7 @@ impl FmodVoiceLayer {
         }
 
         let pcm = &self.variants[self.active_variant].pcm;
-        let (cur_l0, cur_l1) = pcm.effective_loop_bounds(is_multi_variant);
+        let (cur_l0, cur_l1) = pcm.effective_loop_bounds(is_playlist);
         let eff_inc = f64::from(
             self.smooth_pitch
                 * doppler_pitch
@@ -1073,7 +1093,7 @@ impl FmodVoiceLayer {
         );
         let (mut l, mut r) = pcm.sample_stereo(self.phase, eff_inc);
         let dist_to_end = (cur_l1 - self.phase).max(0.0);
-        if !is_multi_variant {
+        if !is_playlist {
             // Single-clip loop: cosine crossfade tail into loop start.
             if pcm.fade_len >= 8.0 && dist_to_end < pcm.fade_len {
                 let t = ((pcm.fade_len - dist_to_end) / pcm.fade_len).clamp(0.0, 1.0) as f32;
@@ -4878,7 +4898,7 @@ impl FmodDiscreteRuntime {
                     variants.push(FmodPlaylistVariant {
                         sample_idx,
                         pcm: Arc::clone(pcm),
-                        weight: sanitize_f32(sref.weight, 1.0).max(0.01),
+                        weight: sanitize_f32(sref.weight, 1.0).max(0.0),
                         volume_db: sanitize_f32(sref.volume_db, 0.0),
                         pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
                         fade_curves: v_fade,
@@ -5870,7 +5890,7 @@ impl FmodDiscreteEvent {
                     raw_sample_idx: s_idx,
                     sample_name: sref.sample_name.clone(),
                     clip,
-                    weight: sanitize_f32(sref.weight, 1.0).max(0.01),
+                    weight: sanitize_f32(sref.weight, 1.0).max(0.0),
                     volume_db: sanitize_f32(sref.volume_db, 0.0),
                     pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
                     fade_curves,
@@ -5993,7 +6013,19 @@ impl FmodDiscreteEvent {
                 let prev_raw = inst.playlist_cursor.last_picked.load(ord);
                 let prev = prev_raw.checked_sub(1);
                 let pick = if n <= 64 {
-                    let full_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                    let mut pos_mask = 0u64;
+                    for (i, v) in inst.variants.iter().enumerate() {
+                        if v.weight > 0.0 {
+                            pos_mask |= 1u64 << i;
+                        }
+                    }
+                    let full_mask = if pos_mask != 0 {
+                        pos_mask
+                    } else if n == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << n) - 1
+                    };
                     let mut used = inst.playlist_cursor.shuffle_used_mask.load(ord);
                     if (used & full_mask) == full_mask {
                         used = 0;
@@ -6011,14 +6043,14 @@ impl FmodDiscreteEvent {
                     let mut total = 0.0f32;
                     for (i, v) in inst.variants.iter().enumerate() {
                         if (avail_mask & (1u64 << i)) != 0 {
-                            total += v.weight;
+                            total += v.weight.max(0.0);
                         }
                     }
                     let chosen = if total.is_finite() && total > 0.0 {
                         let mut rem = draw * total;
                         let mut picked = avail_mask.trailing_zeros() as usize;
                         for (i, v) in inst.variants.iter().enumerate() {
-                            if (avail_mask & (1u64 << i)) != 0 {
+                            if (avail_mask & (1u64 << i)) != 0 && v.weight > 0.0 {
                                 picked = i;
                                 rem -= v.weight;
                                 if rem <= 0.0 {
@@ -6041,13 +6073,13 @@ impl FmodDiscreteEvent {
                         .variants
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| Some(*i) != prev)
+                        .filter(|(i, v)| Some(*i) != prev && v.weight > 0.0)
                         .map(|(_, v)| v.weight)
                         .sum();
                     let mut rem = draw * total.max(1e-6);
                     let mut picked = 0usize;
                     for (i, v) in inst.variants.iter().enumerate() {
-                        if Some(i) == prev {
+                        if Some(i) == prev || v.weight <= 0.0 {
                             continue;
                         }
                         picked = i;
@@ -6062,13 +6094,16 @@ impl FmodDiscreteEvent {
                 pick
             }
             _ => {
-                let total_w: f32 = inst.variants.iter().map(|v| v.weight).sum();
+                let total_w: f32 = inst.variants.iter().map(|v| v.weight.max(0.0)).sum();
                 let mut rem = draw * total_w.max(1e-6);
-                let mut pick = n - 1;
+                let mut pick = 0usize;
                 for (i, v) in inst.variants.iter().enumerate() {
+                    if v.weight <= 0.0 {
+                        continue;
+                    }
+                    pick = i;
                     rem -= v.weight;
                     if rem <= 0.0 {
-                        pick = i;
                         break;
                     }
                 }
@@ -8576,6 +8611,16 @@ mod unsorted_lookup_tests {
                 dsp_type: 27,
                 bypassed: false,
                 kind: FmodDspEffectKind::Pan {
+                    mode: 2,
+                    stereo_position: 0.0,
+                    surround_direction: 0.0,
+                    surround_extent: 360.0,
+                    surround_rotation: 0.0,
+                    surround_lfe_level: 0.0,
+                    stereo_surround_mode: 1,
+                    stereo_separation: 60.0,
+                    stereo_axis: 0.0,
+                    enabled_speakers: 0xFFF,
                     rolloff: 1,
                     min_distance: 1.0,
                     max_distance: 20.0,
@@ -10531,6 +10576,290 @@ mod unsorted_lookup_tests {
                 post_g > 0.7 && (post_p - 1.0).abs() < 1e-4,
                 "R2-A3b-2: step_post_wrap_child_mod must skip inactive release_ms=0 parent gain/pitch AHDSRs (g={post_g:.4}, p={post_p:.4})"
             );
+        }
+    }
+
+    #[test]
+    fn full_game_outer_r4_a3b_and_a1_consumer_invariants() {
+        use crate::dsp::{BusDspChain, StereoBusDspChain, fmod_pan_2d_stereo_matrix};
+        use rbr_formats::fmod_studio::{
+            FmodBusEffect, FmodDspEffectKind, FmodEventGraph, FmodGuid, FmodLayerInstrument,
+            FmodPlaylistPlayMode, FmodSampleRef,
+        };
+        let sr = 48_000.0f32;
+
+        // 1. A3b-O4-1 (`fmod.dll!0x18007175d`/`0x180071943`): Limiter initializes & resets `env = 1.0`.
+        let lim_fx = FmodBusEffect {
+            guid: FmodGuid::default(),
+            dsp_type: 11,
+            bypassed: false,
+            kind: FmodDspEffectKind::Limiter {
+                release_ms: 30.0,
+                ceiling_db: -12.0,
+                max_gain_db: 0.0,
+                linked: true,
+            },
+            param_curves: Vec::new(),
+        };
+        let mut mono_lim = BusDspChain::from_effects_for_sr(std::slice::from_ref(&lim_fx), sr);
+        let mut stereo_lim = StereoBusDspChain::from_effects_for_sr(std::slice::from_ref(&lim_fx), sr);
+        let rc = 0.030_f64;
+        let decay = rc / (rc + 1.0 / f64::from(sr));
+        let expected_s0 = (0.05 * (10.0_f64.powf(-12.0 / 20.0) / decay).min(1.0)) as f32;
+        let m0 = mono_lim.process(0.05, sr);
+        let (sl0, sr0) = stereo_lim.process_stereo(0.05, 0.05, sr);
+        assert!(
+            (m0 - expected_s0).abs() < 1e-5
+                && (sl0 - expected_s0).abs() < 1e-5
+                && (sr0 - expected_s0).abs() < 1e-5,
+            "A3b-O4-1: fresh Limiter must start at env=1.0 -> {expected_s0:.6}, got mono={m0:.6}, stereo=({sl0:.6},{sr0:.6})"
+        );
+        // Drain below ceiling then reset -> must return to env=1.0 again!
+        for _ in 0..4096 {
+            let _ = mono_lim.process(0.0, sr);
+            let _ = stereo_lim.process_stereo(0.0, 0.0, sr);
+        }
+        mono_lim.reset();
+        stereo_lim.reset();
+        assert!(
+            (mono_lim.process(0.05, sr) - expected_s0).abs() < 1e-5
+                && (stereo_lim.process_stereo(0.05, 0.05, sr).0 - expected_s0).abs() < 1e-5,
+            "A3b-O4-1: Limiter::reset() must restore env=1.0"
+        );
+
+        // 2. A3b-O4-2 (`fmodstudio.dll!0x1800f5dc0`): 1-entry looping MUIT plays uncropped [0..n-1]
+        //    with zero ±8% trim and zero cosine crossfade (markers inside the old 8% margins MUST play).
+        let mut marker_pcm = vec![0.25f32; 1024];
+        marker_pcm[50] = 1.0;
+        marker_pcm[51] = 1.0;
+        marker_pcm[974] = -1.0;
+        marker_pcm[975] = -1.0;
+        let mut pool = HashMap::new();
+        pool.insert(
+            (0, 0),
+            Arc::new(FmodPcmLoop::from_mono(48_000, marker_pcm).unwrap()),
+        );
+        let muit1 = FmodLayerInstrument {
+            output_bus: FmodGuid::default(),
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "muit_one".into(),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            range_gates: Vec::new(),
+            is_playlist: true,
+            looping: true,
+            loop_count: -1,
+            probability_pct: 100.0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: Vec::new(),
+            gain_paths: Vec::new(),
+            has_authored_routing: false,
+            pitch_semitone_curves: Vec::new(),
+        };
+        let mut layer = FmodVoiceLayer::from_instrument(
+            &muit1,
+            FmodPlaylistPlayMode::Sequential,
+            &[],
+            &pool,
+            &HashMap::new(),
+            0,
+        )
+        .expect("1-entry looping MUIT");
+        assert!(layer.is_playlist, "A3b-O4-2: 1-entry MUIT must preserve is_playlist=true");
+        layer.target_gain = 1.0;
+        layer.smooth_gain = 1.0;
+        layer.target_pitch = 1.0;
+        layer.smooth_pitch = 1.0;
+        let mut saw_start = false;
+        let mut saw_end = false;
+        for _ in 0..1100 {
+            let (s, _) = layer.next_stereo_sample_with_mods(sr, 1.0, 1.0, 1.0, 1.0, true, None);
+            if s > 0.95 {
+                saw_start = true;
+            }
+            if s < -0.95 {
+                saw_end = true;
+            }
+        }
+        assert!(
+            saw_start && saw_end,
+            "A3b-O4-2: 1-entry looping MUIT must play uncropped [0..n-1] beyond ±8% crop (saw_start={saw_start}, saw_end={saw_end})"
+        );
+
+        // 3. A3b-O4-4 (`fmod.dll!0x1800eaf61..0x1800eb6d2`): Pan 2D Mode 0 (Mono), Mode 1 (Stereo),
+        //    and Mode 2 (Surround Distributed & Discrete) apply even when `pan_blend == 0.0`!
+        let m_mono = fmod_pan_2d_stereo_matrix(0, 0.0, 0.0, 360.0, 0.0, 0.0, 1, 60.0, 0.0, 0xFFF, 0.0);
+        assert_eq!(m_mono, [[0.5, 0.5], [0.5, 0.5]], "A3b-O4-4: Mode=0 must downmix 0.5*(L+R)");
+        let pan_mono_fx = FmodBusEffect {
+            guid: FmodGuid::default(),
+            dsp_type: 24,
+            bypassed: false,
+            kind: FmodDspEffectKind::Pan {
+                mode: 0,
+                stereo_position: 0.0,
+                surround_direction: 0.0,
+                surround_extent: 360.0,
+                surround_rotation: 0.0,
+                surround_lfe_level: 0.0,
+                stereo_surround_mode: 1,
+                stereo_separation: 60.0,
+                stereo_axis: 0.0,
+                enabled_speakers: 0xFFF,
+                rolloff: 0,
+                min_distance: 1.0,
+                max_distance: 20.0,
+                extent_mode: 0,
+                sound_size: 0.0,
+                min_extent: 0.0,
+                pan_blend: 0.0,
+            },
+            param_curves: Vec::new(),
+        };
+        let mut pan_chain = StereoBusDspChain::from_effects_for_sr(&[pan_mono_fx], sr);
+        let (pl, pr) = pan_chain.process_stereo(1.0, 0.0, sr);
+        assert!(
+            (pl - 0.5).abs() < 1e-5 && (pr - 0.5).abs() < 1e-5,
+            "A3b-O4-4: Mode=0 Pan at pan_blend=0.0 must NOT be skipped (got ({pl}, {pr}))"
+        );
+        // Mode 1 hard-right (+100) must mute L and boost R by SQRT_2:
+        let m_st = fmod_pan_2d_stereo_matrix(1, 100.0, 0.0, 360.0, 0.0, 0.0, 1, 60.0, 0.0, 0xFFF, 0.0);
+        assert!(
+            m_st[0][0].abs() < 1e-5 && (m_st[1][1] - std::f32::consts::SQRT_2).abs() < 1e-5,
+            "A3b-O4-4: Mode=1 StereoPos=+100 must yield [[0,0],[0,sqrt(2)]], got {m_st:?}"
+        );
+        // Mode 2 Distributed (SSM=0, Dir=90, Ext=360, LFE=-12 -> BMW_M1_GrpB) must NOT be identity:
+        let m_dist = fmod_pan_2d_stereo_matrix(2, 0.0, 90.0, 360.0, 0.0, -12.0, 0, 60.0, 0.0, 0xFFF, 0.0);
+        assert!(
+            m_dist[0][1].abs() > 0.2 && m_dist[1][0].abs() > 0.2,
+            "A3b-O4-4: Mode=2 Distributed with LFE=-12 & Dir=90 must compute cross-panning matrix, got {m_dist:?}"
+        );
+
+        // 4. A3b-O4-5 (`fmod.dll!0x1800f5b0d..0x1800f5c5c`): ConvolutionReverb with `ir: None`,
+        //    `linked: true`, and `wet_db > -79.5` still mono-sums stereo `(L, R) -> (L+R)*FRAC_1_SQRT_2`.
+        let conv_no_ir = FmodBusEffect {
+            guid: FmodGuid::default(),
+            dsp_type: 32,
+            bypassed: false,
+            kind: FmodDspEffectKind::ConvolutionReverb {
+                ir: None,
+                ir_bytes_len: 0,
+                wet_db: 0.0,
+                dry_db: 0.0,
+                linked: true,
+                wet_db_curves: Vec::new(),
+            },
+            param_curves: Vec::new(),
+        };
+        let mut conv_chain = StereoBusDspChain::from_effects_for_sr(&[conv_no_ir], sr);
+        let (cl, cr) = conv_chain.process_stereo(1.0, 0.0, sr);
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (cl - k).abs() < 1e-5 && (cr - k).abs() < 1e-5,
+            "A3b-O4-5: linked ir:None ConvolutionReverb with wet>-79.5 must mono-sum * FRAC_1_SQRT_2 ({k:.5}), got ({cl:.5}, {cr:.5})"
+        );
+
+        // 5. A1-O4-1 consumer (`fmodstudio.dll!0x1800c9940`): weight == 0.0 variants are NEVER picked
+        //    in continuous Random/Shuffle or discrete Random/Shuffle, even at draw == 0.0!
+        let mut pool2 = HashMap::new();
+        pool2.insert((0, 0), Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.11; 64]).unwrap()));
+        pool2.insert((0, 1), Arc::new(FmodPcmLoop::from_mono(48_000, vec![0.77; 64]).unwrap()));
+        let w0_inst = FmodLayerInstrument {
+            output_bus: FmodGuid::default(),
+            samples: vec![
+                FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "zero_wt".into(),
+                    weight: 0.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                },
+                FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 1,
+                    sample_name: "pos_wt".into(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                },
+            ],
+            range_gates: Vec::new(),
+            is_playlist: true,
+            looping: false,
+            loop_count: 1,
+            probability_pct: 100.0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: Vec::new(),
+            gain_paths: Vec::new(),
+            has_authored_routing: false,
+            pitch_semitone_curves: Vec::new(),
+        };
+        for play_mode in [FmodPlaylistPlayMode::Random, FmodPlaylistPlayMode::Shuffle] {
+            let mut l = FmodVoiceLayer::from_instrument(
+                &w0_inst,
+                play_mode,
+                &[],
+                &pool2,
+                &HashMap::new(),
+                0,
+            )
+            .expect("zero-weight continuous");
+            assert_eq!(
+                l.active_variant, 1,
+                "A1-O4-1: continuous {play_mode:?} must never pick weight=0 variant at init"
+            );
+            for _ in 0..32 {
+                let picked = l.pick_weighted_variant();
+                assert_eq!(
+                    picked, 1,
+                    "A1-O4-1: continuous {play_mode:?} must never pick weight=0 variant"
+                );
+            }
+        }
+        let d_graph = FmodEventGraph {
+            guid: FmodGuid([0xA1; 16]),
+            path: "event:/a1_o4_1_zero_weight".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![w0_inst],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+        for play_mode in [FmodPlaylistPlayMode::Random, FmodPlaylistPlayMode::Shuffle] {
+            let mut drt = FmodDiscreteRuntime::from_graph_with_extras(
+                &d_graph,
+                &[],
+                &[],
+                &[play_mode],
+                &[],
+                &pool2,
+                sr,
+            )
+            .expect("zero-weight discrete");
+            for _ in 0..32 {
+                assert!(drt.trigger(&FmodEvalParams::default(), 0.0, 1.0));
+                let (s, _) = drt.next_stereo_sample(sr, 1.0);
+                assert!(
+                    (s - 0.77).abs() < 1e-3,
+                    "A1-O4-1: discrete {play_mode:?} at draw=0.0 must pick weight=100 sample (0.77), got {s:.4}"
+                );
+                drt.reset();
+            }
         }
     }
 }

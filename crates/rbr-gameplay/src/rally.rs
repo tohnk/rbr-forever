@@ -2029,7 +2029,17 @@ impl RallyCampaign {
             team_index: player_team_idx,
         });
         let mut ai_runtime = BTreeMap::new();
+        // Retail `RBR!0x005d3584..0x005d36dd` & `0x005d1080` (`A4-O4-1`): fixed 14-entrant roster
+        // (7 teams x 2 seats); player occupies seat `2 * player_team_idx + 0`, displacing that
+        // seat's AI driver whenever the team has both seats populated (`2 * ti + 1 < drivers.len()`),
+        // giving 14 total entrants (1 player + 13 AI) and 2 drivers per team while preserving
+        // single-AI synthetic unit-test rosters.
+        let displaced_ai_idx =
+            player_team_idx.filter(|&ti| ti * 2 + 1 < ai_roster.drivers.len()).map(|ti| ti * 2);
         for (drv_idx, drv) in ai_roster.drivers.iter().enumerate() {
+            if displaced_ai_idx == Some(drv_idx) {
+                continue;
+            }
             let (team, car) = ai_roster.driver_team_and_car(drv_idx);
             let team_idx = (drv_idx / 2 < ai_roster.teams.len()).then_some(drv_idx / 2);
             standings.push(StandingEntry {
@@ -2102,8 +2112,9 @@ impl RallyCampaign {
     }
 
     /// Assigns the player to `team_index` inside `self.ai_roster.teams` (`RBR!0x005cf170`,
-    /// `0x005b0f41..0x005b105c`, `A4-O3-4`), updating `team_name`, `team_index`, `mechanic_count`,
-    /// and `mechanic_skill_tier` together.
+    /// `0x005b0f41..0x005b105c`, `0x005d1080`, `A4-O3-4`, `A4-O4-1`), updating `team_name`,
+    /// `team_index`, `mechanic_count`, `mechanic_skill_tier`, and swapping displaced seat-0 AI
+    /// teammates so every team keeps strictly 2 drivers (14 total entrants on retail rosters).
     pub fn set_player_team(&mut self, team_index: usize) -> bool {
         let Some(team) = self.ai_roster.teams.get(team_index) else {
             return false;
@@ -2111,9 +2122,65 @@ impl RallyCampaign {
         let team_name = team.name.clone();
         self.mechanic_skill_tier = usize::from(team.engineering_skill.saturating_sub(1)).min(4);
         self.mechanic_count = usize::from(team.mechanics_count).clamp(1, 6);
+        let old_team_idx = self
+            .standings
+            .iter()
+            .find(|e| e.is_player)
+            .and_then(|e| e.team_index);
         if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
             player.team_name = team_name;
             player.team_index = Some(team_index);
+        }
+        if old_team_idx != Some(team_index) {
+            let stage_count = self.itinerary.len();
+            // Restore previously displaced seat-0 AI driver from `old_team_idx` (if present in roster).
+            if let Some(old_ti) = old_team_idx {
+                let restore_idx = old_ti * 2;
+                if let Some(drv) = self.ai_roster.drivers.get(restore_idx)
+                    && !self
+                        .standings
+                        .iter()
+                        .any(|e| !e.is_player && e.driver_name == drv.name)
+                {
+                    let (old_team, old_car) = self.ai_roster.driver_team_and_car(restore_idx);
+                    self.standings.push(StandingEntry {
+                        driver_name: drv.name.clone(),
+                        codriver: drv.codriver.clone(),
+                        team_name: old_team.map_or_else(String::new, |t| t.name.clone()),
+                        car_name: old_car.map_or_else(String::new, |c| c.name.clone()),
+                        nationality: drv.nationality,
+                        is_player: false,
+                        last_stage_time_s: 0.0,
+                        total_time_s: 0.0,
+                        championship_points: 0,
+                        retired: false,
+                        stage_times_s: vec![0.0; stage_count],
+                        stage_splits_s: vec![[0.0; 3]; stage_count],
+                        rally_penalty_s: 0.0,
+                        team_index: Some(old_ti),
+                    });
+                    self.ai_runtime.entry(drv.name.clone()).or_insert_with(|| {
+                        AiDriverRuntimeState {
+                            temperament: drv.temperament.min(4),
+                            ..AiDriverRuntimeState::default()
+                        }
+                    });
+                }
+            }
+            // Displace seat-0 AI driver of `team_index` (when the team has both seats populated)
+            // so the player's new team has strictly 2 drivers.
+            let displace_idx = team_index * 2;
+            if displace_idx + 1 < self.ai_roster.drivers.len()
+                && let Some(drv_name) = self
+                    .ai_roster
+                    .drivers
+                    .get(displace_idx)
+                    .map(|d| d.name.clone())
+            {
+                self.standings
+                    .retain(|e| e.is_player || e.driver_name != drv_name);
+                self.ai_runtime.remove(&drv_name);
+            }
         }
         true
     }
@@ -3996,12 +4063,22 @@ impl HotseatSession {
                     format!("RBC FINISH: +{diff:.2}S BEHIND RICHARD BURNS")
                 }
             } else {
+                // Exact `RBR!0x0056880b..0x0056881c` (`A4-O4-3`): suppress winner announcement
+                // whenever the fastest driver's stage time is `>= 1800.0 s` (`HOTSEAT_RETIRED_STAGE_TIME_S`).
                 let leader = self.sorted_standings();
-                format!(
-                    "HOTSEAT WINNER: {} ({})",
-                    leader[0].name,
-                    crate::format_stage_time(leader[0].total_time_s)
-                )
+                if let Some(win) = leader.first().filter(|d| {
+                    !d.retired
+                        && d.last_stage_time_s
+                            .is_some_and(|t| t < HOTSEAT_RETIRED_STAGE_TIME_S)
+                }) {
+                    format!(
+                        "HOTSEAT WINNER: {} ({})",
+                        win.name,
+                        crate::format_stage_time(win.total_time_s)
+                    )
+                } else {
+                    "HOTSEAT COMPLETE: NO FINISHER UNDER 30:00".to_string()
+                }
             }
         } else {
             self.active_driver_idx = next;
@@ -5123,7 +5200,7 @@ mod tests {
         assert_eq!(mfg.len(), 1);
         assert!(mfg[0].1 >= 10, "classified AI team must accumulate manufacturer points");
         let sorted_s0 = mode3.sorted_standings_for_stage(Some(0));
-        assert_eq!(sorted_s0.len(), 3);
+        assert_eq!(sorted_s0.len(), 2); // Retail 2-seat team: Player displaced seat 0 AI (`A4-O4-1`)
 
         // 2. Mode 5 (HotSeat Multi-Stage, `superally_enabled = true`): retirement writes 1800.0 s + 600/1200 fallback splits + resets car damage!
         let mut mode5 = RallyCampaign::from_season_rally(
@@ -5344,20 +5421,27 @@ mod tests {
             history_string_id: 0,
             nationality: 0,
         };
+        let mk_team = |name: &str| rbr_formats::season::AiTeamProfile {
+            name: name.to_string(),
+            budget: 5,
+            manager_style: 1,
+            mechanics_count: 1,
+            engineering_skill: 1,
+            tech_specialities: vec![],
+            tech_difficulties: vec![],
+            history_string_id: 0,
+            manager_nationality: 3,
+            manager_name: "Manager".to_string(),
+        };
         let roster = AiDriverRoster {
-            drivers: vec![mk_drv("Fast AI"), mk_drv("Slow AI")],
-            teams: vec![rbr_formats::season::AiTeamProfile {
-                name: "Tactical Team".to_string(),
-                budget: 5,
-                manager_style: 1,
-                mechanics_count: 1,
-                engineering_skill: 1,
-                tech_specialities: vec![],
-                tech_difficulties: vec![],
-                history_string_id: 0,
-                manager_nationality: 3,
-                manager_name: "Manager".to_string(),
-            }],
+            // Team 0 holds Player + seat 1 AI (`A4-O4-1`); Team 1 holds `"Fast AI"` and `"Slow AI"`.
+            drivers: vec![
+                mk_drv("Team0 Seat0"),
+                mk_drv("Team0 Seat1"),
+                mk_drv("Fast AI"),
+                mk_drv("Slow AI"),
+            ],
+            teams: vec![mk_team("Player Team"), mk_team("Tactical Team")],
             cars: vec![rbr_formats::season::AiCarProfile {
                 car_id: Some(0),
                 name: "Impreza WRC".to_string(),
@@ -5890,5 +5974,92 @@ mod tests {
         assert_eq!(player_team(&c), Some(1));
         assert_eq!(c.mechanic_count, 6); // retail caps team mechanics at 6
         assert_eq!(c.mechanic_skill_tier, 4); // engineering_skill 5 -> 0-based tier 4
+    }
+
+    #[test]
+    fn full_game_outer_r4_a4_1_and_3_fourteen_entrant_swap_and_hotseat_1800s_winner_gate() {
+        // A4-O4-1: 7 teams x 2 AI drivers = 14 retail slots; player replaces seat 0 of team 0
+        // (total = 14 entrants, 2 drivers/team), and `set_player_team(2)` restores team 0's seat 0
+        // while displacing team 2's seat 0!
+        let teams: Vec<_> = (0..7)
+            .map(|i| rbr_formats::season::AiTeamProfile {
+                name: format!("Team{i}"),
+                budget: 50,
+                manager_style: 1,
+                mechanics_count: 4,
+                engineering_skill: 3,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 0,
+                manager_name: format!("Mgr{i}"),
+            })
+            .collect();
+        let drivers: Vec<_> = (0..14)
+            .map(|i| rbr_formats::season::AiDriverProfile {
+                name: format!("AI_{i}"),
+                codriver: format!("Co_{i}"),
+                photo_id: 0,
+                tarmac_skill: 3,
+                gravel_skill: 3,
+                snow_skill: 3,
+                wet_skill: 3,
+                speed: 5,
+                technique: 5,
+                endurance: 5,
+                temperament: 2,
+                physical_condition: 9,
+                history_string_id: 0,
+                nationality: 0,
+            })
+            .collect();
+        let roster = AiDriverRoster {
+            teams,
+            drivers,
+            ..AiDriverRoster::default()
+        };
+        let mut camp = RallyCampaign::from_season_rally(
+            &rbr_formats::season::SeasonRally {
+                name: "Rally".into(),
+                setup: Default::default(),
+                stages: vec![],
+            },
+            0,
+            1,
+            1,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        assert_eq!(camp.standings.len(), 14, "A4-O4-1: retail roster must have 14 entrants (1 player + 13 AI)");
+        assert!(!camp.standings.iter().any(|e| e.driver_name == "AI_0"), "AI_0 displaced by Player on Team0");
+        assert_eq!(camp.standings.iter().filter(|e| e.team_index == Some(0)).count(), 2);
+
+        assert!(camp.set_player_team(2));
+        assert_eq!(camp.standings.len(), 14, "A4-O4-1: switching team must preserve 14 entrants");
+        assert!(camp.standings.iter().any(|e| e.driver_name == "AI_0"), "AI_0 restored to Team0");
+        assert!(!camp.standings.iter().any(|e| e.driver_name == "AI_4"), "AI_4 displaced by Player on Team2");
+        for ti in 0..7 {
+            assert_eq!(
+                camp.standings.iter().filter(|e| e.team_index == Some(ti)).count(),
+                2,
+                "A4-O4-1: Team{ti} must have strictly 2 drivers"
+            );
+        }
+
+        // A4-O4-3: Hotseat `record_active_driver_run` with stage time >= 1800.0 s must NOT announce a winner.
+        let mut hs = HotseatSession::new_hotseat(
+            "41".into(),
+            "Stage".into(),
+            "Dry".into(),
+            vec!["P1".into(), "P2".into()],
+        );
+        let _ = hs.record_active_driver_retirement();
+        let msg = hs.record_active_driver_run(1795.0, 10.0); // 1805.0 s >= 1800.0 s
+        assert!(
+            !msg.contains("HOTSEAT WINNER"),
+            "A4-O4-3: >= 1800 s run must suppress HOTSEAT WINNER announcement, got: {msg}"
+        );
     }
 }

@@ -3072,6 +3072,28 @@ fn finite_clamp(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
     }
 }
 
+/// Retail 3-digit integer dashboard formatter (`RBR!0x0055b670..0x0055b746`):
+/// extracts each digit via `floor()` mod `1000` and zero-pads to 3 characters (`"000"`..`"999"`).
+///
+/// Provenance: rbr_sse_non4gb:0x0055b670
+pub(crate) fn format_retail_3digit_floor(v: f32) -> String {
+    let val = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let n = (val.floor() as u64) % 1000;
+    format!("{n:03}")
+}
+
+/// Retail `XX.X` trip-distance dashboard formatter (`RBR!0x0055b750..0x0055b814`):
+/// extracts tens, ones, and tenths digits via `floor()` mod `100.0` (`"00.0"`..`"99.9"`).
+///
+/// Provenance: rbr_sse_non4gb:0x0055b750
+pub(crate) fn format_retail_xx_x_floor(v: f32) -> String {
+    let val = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let floored = val.floor();
+    let int_part = (floored as u64) % 100;
+    let tenths = (((val - floored) * 10.0).floor() as u64).min(9);
+    format!("{int_part:02}.{tenths}")
+}
+
 pub(crate) fn srgb(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
     let to_lin = |c: u8| (f32::from(c) / 255.0).powf(2.2);
     [to_lin(r), to_lin(g), to_lin(b), a]
@@ -4584,13 +4606,14 @@ fn draw_digidash_cluster(
     );
 
     // 6. Digital Speedometer (`speed_pos`) & Engine Temp (`engine_temp_pos`)
+    // Exact `RBR!0x0055b670..0x0055b746` (`A5-O4-2`): zero-padded `floor()` mod-1000 (`000..999`).
     let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
     let (spd_val, spd_unit) = if hud.hud_config.metric_units {
         (spd_kmh, "KM/H")
     } else {
         (spd_kmh * 0.621_371_2, "MPH")
     };
-    let spd_txt = format!("{:3.0}", spd_val);
+    let spd_txt = format_retail_3digit_floor(spd_val);
     let spd_w = b.text_width(&spd_txt, 3.3 * s);
     let raw_spd_x = if (0..450).contains(&layout.speed_pos[0]) {
         map_x(layout.speed_pos[0]) - 42.0 * s
@@ -4608,10 +4631,9 @@ fn draw_digidash_cluster(
     b.text_shadow(spd_x, spd_y, &spd_txt, 3.3 * s, srgb(248, 252, 255, 1.0));
     b.text(spd_x + 4.0 * s, clamp_y(spd_y - 13.0 * s, 10.0 * s), spd_unit, 1.05 * s, srgb(156, 176, 200, 0.90));
 
-    // Retail `RBR!0x0055c1c7..0x0055c1fc` / `0x0055b670`: 3-digit coolant temp `0..999°C`
-    // (no artificial `[40, 140]` clamp).
-    let eng_temp = finite_clamp(hud.engine_temp_c, 0.0, 999.0, 90.0);
-    let tmp_txt = format!("{:3.0}C", eng_temp);
+    // Retail `RBR!0x0055c1c7..0x0055c1fc` / `0x0055b670` (`A5-O4-2`): zero-padded floored `000..999°C`.
+    let eng_temp = finite_clamp(hud.engine_temp_c, 0.0, 9999.0, 90.0);
+    let tmp_txt = format!("{}C", format_retail_3digit_floor(eng_temp));
     let tmp_w = b.text_width(&tmp_txt, 1.65 * s);
     let raw_tmp_x = if (0..450).contains(&layout.engine_temp_pos[0]) {
         map_x(layout.engine_temp_pos[0]) - 40.0 * s
@@ -5001,7 +5023,7 @@ fn draw_digidash_cluster_sprites(
     } else {
         spd_kmh * 0.621_371_2
     };
-    let spd_txt = format!("{:03.0}", spd_val.min(999.0));
+    let spd_txt = format_retail_3digit_floor(spd_val);
     if (0..450).contains(&layout.speed_pos[0]) && (0..450).contains(&layout.speed_pos[1]) {
         let sw_d = b.digidash_digits_width(&spd_txt, digit_h, digit_gap);
         let [dx, dy, _, _] = clamp_rect(
@@ -5013,8 +5035,8 @@ fn draw_digidash_cluster_sprites(
         b.digidash_digits(dx, dy, &spd_txt, digit_h, digit_gap, lit_white);
     }
 
-    let eng_temp = finite_clamp(hud.engine_temp_c, 0.0, 999.0, 90.0);
-    let tmp_txt = format!("{:03.0}", eng_temp);
+    let eng_temp = finite_clamp(hud.engine_temp_c, 0.0, 9999.0, 90.0);
+    let tmp_txt = format_retail_3digit_floor(eng_temp);
     if (0..450).contains(&layout.engine_temp_pos[0]) && (0..450).contains(&layout.engine_temp_pos[1])
     {
         let tw_d = b.digidash_digits_width(&tmp_txt, digit_h, digit_gap);
@@ -5032,19 +5054,18 @@ fn draw_digidash_cluster_sprites(
         b.digidash_digits(dx, dy, &tmp_txt, digit_h, digit_gap, tmp_col);
     }
 
-    // Retail trip distances formatted as `XX.X` (`0x0055b750`):
+    // Retail trip distances formatted as `XX.X` (`0x0055b750`, `A5-O4-2` floored zero-padded):
     // `0x0055c0f4` always scales driven distance by `0.001` (`[0x795e94]`), while `0x0055c170`
     // scales remaining distance by `0.001` (metric) or `0.000623714` (`[0x7456ac]`, imperial).
-    let d1_val = (finite_clamp(hud.distance_driven_m, 0.0, 999_999.0, 0.0) * 0.001).min(99.9);
+    let d1_val = finite_clamp(hud.distance_driven_m, 0.0, 999_999.0, 0.0) * 0.001;
     let d2_scale = if hud.hud_config.metric_units {
         0.001
     } else {
         0.000_623_714
     };
-    let d2_val =
-        (finite_clamp(hud.distance_remaining_m, 0.0, 999_999.0, 0.0) * d2_scale).min(99.9);
-    let d1_txt = format!("{d1_val:04.1}");
-    let d2_txt = format!("{d2_val:04.1}");
+    let d2_val = finite_clamp(hud.distance_remaining_m, 0.0, 999_999.0, 0.0) * d2_scale;
+    let d1_txt = format_retail_xx_x_floor(d1_val);
+    let d2_txt = format_retail_xx_x_floor(d2_val);
     for (pos, txt) in [(layout.dist1_pos, &d1_txt), (layout.dist2_pos, &d2_txt)] {
         if (0..450).contains(&pos[0]) && (0..450).contains(&pos[1]) {
             let dw = b.digidash_digits_width(txt, digit_h, digit_gap);
@@ -5407,7 +5428,7 @@ fn draw_minidash_cluster(
     } else {
         (spd_kmh * 0.621_371_2, "MPH")
     };
-    let spd_txt = format!("{:3.0}", spd_val);
+    let spd_txt = format_retail_3digit_floor(spd_val);
     let spd_w = b.text_width(&spd_txt, 3.0 * s);
     let spd_min_x = ox + 8.0 * s;
     let spd_max_x = (ox + panel_w - spd_w - 8.0 * s).max(spd_min_x);
@@ -5760,7 +5781,7 @@ fn draw_minidash_cluster_sprites(
     } else {
         spd_kmh * 0.621_371_2
     };
-    let spd_txt = format!("{:03.0}", spd_val.min(999.0));
+    let spd_txt = format_retail_3digit_floor(spd_val);
     if (0..600).contains(&layout.speed_pos[0]) && (0..600).contains(&layout.speed_pos[1]) {
         let sw_d = b.digidash_digits_width(&spd_txt, digit_h, digit_gap);
         // Exact `RBR!0x0055c741..0x0055c766 -> 0x0055b670` (`A5-O2-3`): zero extra Y offset on Minidash speed digits.
@@ -14507,5 +14528,31 @@ mod tests {
             v_paused_only.len(),
             "paused clean_video must suppress the [U] restore pill while pause_menu is open"
         );
+    }
+
+    #[test]
+    fn full_game_outer_r4_a5_2_retail_floor_digit_formatters() {
+        // Exact `RBR!0x0055b670` 3-digit floored mod-1000 zero-padded formatter (speed & engine temp):
+        // previously `format!("{:03.0}", ...)` rounded `.9` up and clamped `>=1000` to `999`.
+        assert_eq!(super::format_retail_3digit_floor(0.0), "000");
+        assert_eq!(super::format_retail_3digit_floor(9.9), "009");
+        assert_eq!(super::format_retail_3digit_floor(99.9), "099");
+        assert_eq!(super::format_retail_3digit_floor(124.6), "124");
+        assert_eq!(super::format_retail_3digit_floor(999.9), "999");
+        assert_eq!(super::format_retail_3digit_floor(1000.0), "000");
+        assert_eq!(super::format_retail_3digit_floor(1042.8), "042");
+        assert_eq!(super::format_retail_3digit_floor(-5.0), "000");
+        assert_eq!(super::format_retail_3digit_floor(f32::NAN), "000");
+
+        // Exact `RBR!0x0055b750` `XX.X` floored mod-100 formatter (dist1 & dist2):
+        // previously `format!("{:04.1}", v.min(99.9))` rounded `12.96 -> 13.0` and clamped `>=100` to `99.9`.
+        assert_eq!(super::format_retail_xx_x_floor(0.0), "00.0");
+        assert_eq!(super::format_retail_xx_x_floor(0.09), "00.0");
+        assert_eq!(super::format_retail_xx_x_floor(12.96), "12.9");
+        assert_eq!(super::format_retail_xx_x_floor(99.99), "99.9");
+        assert_eq!(super::format_retail_xx_x_floor(100.29), "00.2");
+        assert_eq!(super::format_retail_xx_x_floor(105.78), "05.7");
+        assert_eq!(super::format_retail_xx_x_floor(-1.5), "00.0");
+        assert_eq!(super::format_retail_xx_x_floor(f32::INFINITY), "00.0");
     }
 }

@@ -1991,3 +1991,124 @@ fn a2_o3_1_to_6_physics_parity_invariants() {
         "A2-O3-3: 1.0 s at 300 Hz must execute exactly 720 scrape ticks"
     );
 }
+
+#[test]
+fn a2_o4_1_3_5_6_shift_latency_cancel_and_vcu_omega_signed_speed() {
+    use rbr_physics::car_config::{ActiveDiffMap, DiffType};
+    use rbr_physics::drivetrain::{
+        PowertrainState, PowertrainStepInput, VehicleDamageState, step_powertrain,
+    };
+
+    // A2-O4-1: ShiftLatency_NGP > 0.0 preserved unclamped (`0.002` and `1.5`), <= 0 falls back to `0.05`.
+    let empty_doc = LspDocument::parse_str("").expect("empty lsp");
+    let mk_cfg = |lat: &str, name: &str| {
+        let doc = LspDocument::parse_str(&format!(
+            "((\"PhysicsEngine\" DefManager (\n\
+               (\"Car\" (\"CAR_ROOT\"\n\
+                 Drive (\"Drive\"\n\
+                   ShiftLatency_NGP {lat}\n\
+                 )\n\
+               ))\n\
+             )))"
+        ))
+        .expect("parse lsp");
+        CarPhysicsConfig::from_documents(
+            name.to_string(),
+            StageSurface::Gravel,
+            &doc,
+            &empty_doc,
+            None,
+            None,
+        )
+        .expect("cfg")
+    };
+    let cfg_lo = mk_cfg("0.002", "lat_lo");
+    let cfg_hi = mk_cfg("1.5", "lat_hi");
+    let cfg_zero = mk_cfg("0.0", "lat_zero");
+    assert!((cfg_lo.drive.shift_latency_s - 0.002).abs() < 1e-6, "got {}", cfg_lo.drive.shift_latency_s);
+    assert!((cfg_hi.drive.shift_latency_s - 1.5).abs() < 1e-6, "got {}", cfg_hi.drive.shift_latency_s);
+    assert!((cfg_zero.drive.shift_latency_s - 0.05).abs() < 1e-6, "got {}", cfg_zero.drive.shift_latency_s);
+
+    // A2-O4-3: Mid-shift cancellation back to `current_gear` while disengaged (`!gear_engaged && !gear_popped_out`)
+    // MUST still arm `torque_cut_timer_s = shift_latency_s` (`RBR!0x00537a80..0x00537b5f`).
+    let mut pt = PowertrainState::new(&cfg_hi);
+    pt.current_gear = 2;
+    pt.target_gear = 3;
+    pt.gear_engaged = false;
+    pt.gear_popped_out = false;
+    pt.torque_cut_timer_s = 0.0;
+    pt.request_shift(2);
+    assert!(
+        (pt.torque_cut_timer_s - 1.5).abs() < 1e-5,
+        "A2-O4-3: cancelling disengaged shift back to current_gear must arm torque_cut_timer_s = 1.5 s, got {}",
+        pt.torque_cut_timer_s
+    );
+
+    // A2-O4-6: `ActiveDiffMap::evaluate` uses signed speed (NO `.abs()`): negative speed clamps to `speed_lock[0]`.
+    let map = ActiveDiffMap {
+        lock_min: 0.0,
+        lock_max: 1.0,
+        throttle_lock: [0.0; 11],
+        brake_lock: [0.0; 11],
+        speed_knots_mps: [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0],
+        speed_lock: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+    };
+    assert!(
+        map.evaluate(0.0, 0.0, -12.0).abs() < 1e-6,
+        "A2-O4-6: negative reverse speed -12 m/s must clamp to speed_lock[0] (0.0), got {}",
+        map.evaluate(0.0, 0.0, -12.0)
+    );
+    assert!((map.evaluate(0.0, 0.0, 12.0) - 0.6).abs() < 1e-5);
+
+    // A2-O4-5: VCU active diffs in `step_powertrain` use `omega_driven * 0.3`, NOT chassis `car_speed_mps`!
+    let mut cfg = CarPhysicsConfig::from_documents(
+        "vcu_test".to_string(),
+        StageSurface::Gravel,
+        &empty_doc,
+        &empty_doc,
+        None,
+        None,
+    )
+    .expect("vcu cfg");
+    cfg.drive.front_diff.kind = DiffType::Active;
+    cfg.drive.front_diff.preload_torque = 1000.0;
+    cfg.drive.front_diff.active_map = map;
+    cfg.drive.center_diff.kind = DiffType::Open;
+    cfg.drive.rear_diff.kind = DiffType::Open;
+    let mut dmg_spin = VehicleDamageState::default();
+    let mut pt_spin = PowertrainState::new(&cfg);
+    pt_spin.current_gear = 1; // Neutral so engine torque = 0, isolating front active diff lock!
+    pt_spin.target_gear = 1;
+    let out_spin = step_powertrain(
+        &cfg,
+        &mut pt_spin,
+        &mut dmg_spin,
+        PowertrainStepInput {
+            wheel_omega: [72.0, 68.0, 70.0, 70.0], // omega_driven = 70 -> vcu_speed = 21 m/s -> full 1000 Nm lock
+            car_speed_mps: 0.0,                    // chassis stationary!
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let mut dmg_lockup = VehicleDamageState::default();
+    let mut pt_lockup = PowertrainState::new(&cfg);
+    pt_lockup.current_gear = 1;
+    pt_lockup.target_gear = 1;
+    let out_lockup = step_powertrain(
+        &cfg,
+        &mut pt_lockup,
+        &mut dmg_lockup,
+        PowertrainStepInput {
+            wheel_omega: [2.0, -2.0, 0.0, 0.0], // same 4 rad/s front slip, but omega_driven = 0 -> vcu_speed = 0 -> 0 Nm lock!
+            car_speed_mps: 30.0,                // chassis at 30 m/s!
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let diff_spin = (out_spin.wheel_drive_torque[1] - out_spin.wheel_drive_torque[0]).abs();
+    let diff_lockup = (out_lockup.wheel_drive_torque[1] - out_lockup.wheel_drive_torque[0]).abs();
+    assert!(
+        diff_spin > 500.0 && diff_lockup < 50.0,
+        "A2-O4-5: VCU active diff must follow omega_driven*0.3 (spin={diff_spin:.1} Nm vs lockup={diff_lockup:.1} Nm)"
+    );
+}

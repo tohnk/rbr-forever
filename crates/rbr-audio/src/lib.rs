@@ -60,25 +60,28 @@ pub use mixer::{
     MAX_AMBIENT_POINT_VOICES, MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS,
     MAX_RETIRED_CLIPS, MixerState, MusicMode, RETAIL_EXHAUST_POP_SEQS, SpeechPriority,
     SurfaceAudioClass, UiSfxKind, VoiceBus, compute_retail_tyre_sound_gain,
-    rbr_slider_to_linear_gain,
+    rbr_slider_to_linear_gain, retail_surface_gravel_base_pitch, retail_surface_is_tarmac,
+    retail_surface_tyre_pitch_factor,
 };
 
-/// Exact 80-entry retail on-road material ID table from `RichardBurnsRally_SSE.exe!0x007c5870..0x007c59b0`
-/// queried by `rbr_tire_snd_is_offroad_material` (`RBR!0x004d5fa0`, called from `0x004d5fd0` to
-/// gate off-road brush scrapes `0x004ace10`). Includes `Water_Surface` (`157`) so water splashes
-/// never trigger dry brush scrapes, and excludes all 12 `Dirt_*` verges, snowwalls, and bendables.
+/// Exact 93-entry NGP 7.5 on-road material ID table from `NGP.dll!0x10185280..0x101852dd`
+/// (queried by `NGP.dll!0x1002d430..0x1002d45b`, patched at `RBR!0x004d60e0` & `0x004d6112` to
+/// gate off-road brush scrapes `COffroad` `0x004ace10`, `A3a-O4-1`). Includes `Water_Surface`
+/// (`157`) and NGP's 15 additional on-road surfaces (`33..35, 73, 89..94, 116, 161..163, 254`),
+/// while excluding vanilla-only `72` and `156`.
 ///
-/// Provenance: rbr_sse_non4gb:0x004d5fa0, rbr_sse_non4gb:0x004d5fd0, rbr_sse_non4gb:0x004ace10
-const RETAIL_ONROAD_MATERIAL_IDS: [u32; 80] = [
-    1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23, 37, 38, 39, 41, 42, 43, 45,
-    46, 47, 49, 50, 51, 53, 54, 55, 65, 66, 67, 69, 70, 71, 72, 74, 75, 77, 78, 79, 81, 82, 83,
-    85, 86, 87, 101, 102, 103, 117, 118, 119, 153, 154, 155, 156, 157, 177, 178, 179, 181, 182,
-    183, 185, 186, 187, 189, 190, 191, 193, 194, 195, 197, 198, 199,
+/// Provenance: ngp_dll:0x1002d430, ngp_dll:0x10185280, rbr_sse_non4gb:0x004d60e0, rbr_sse_non4gb:0x004ace10
+const RETAIL_ONROAD_MATERIAL_IDS: [u32; 93] = [
+    1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23, 33, 34, 35, 37, 38, 39, 41,
+    42, 43, 45, 46, 47, 49, 50, 51, 53, 54, 55, 65, 66, 67, 69, 70, 71, 73, 74, 75, 77, 78, 79,
+    81, 82, 83, 85, 86, 87, 89, 90, 91, 92, 93, 94, 101, 102, 103, 116, 117, 118, 119, 153, 154,
+    155, 157, 161, 162, 163, 177, 178, 179, 181, 182, 183, 185, 186, 187, 189, 190, 191, 193, 194,
+    195, 197, 198, 199, 254,
 ];
 
-/// Returns `true` when a grounded wheel's material ID is off-road per `RBR!0x004d5fa0`
-/// (`0x007c5870..0x007c59b0`). When `surface_id == 0` (synthetic tests without an authored RBR
-/// material ID), falls back to `SurfaceType::Grass`.
+/// Returns `true` when a grounded wheel's material ID is off-road per `NGP.dll!0x1002d430`
+/// (`0x10185280..0x101852dd`, `A3a-O4-1`). When `surface_id == 0` (synthetic tests without an
+/// authored RBR material ID), falls back to `SurfaceType::Grass`.
 #[must_use]
 pub fn is_offroad_material_id(surface_id: u32, surface_type: SurfaceType) -> bool {
     if surface_id == 0 {
@@ -263,6 +266,18 @@ struct AtomicVehicleParams {
     battery_health: AtomicU32,
     engine_cam_scale: AtomicU32,
     in_replay: AtomicBool,
+    wheel_surface_ids: [AtomicU8; 4],
+    wheel_bump_vel_mps: [AtomicU32; 4],
+    is_rally_school: AtomicBool,
+    has_turbo_telemetry: AtomicBool,
+    turbo_omega_rad_s: AtomicU32,
+    turbo_load: AtomicU32,
+    has_trans_telemetry: AtomicBool,
+    trans_omega_in_rad_s: AtomicU32,
+    trans_omega_out_rad_s: AtomicU32,
+    trans_teeth_1: AtomicU32,
+    trans_teeth_2: AtomicU32,
+    trans_torque_nm: AtomicU32,
     mixer_engine: AtomicU32,
     mixer_codriver: AtomicU32,
     mixer_effects: AtomicU32,
@@ -342,6 +357,18 @@ impl AtomicVehicleParams {
             battery_health: AtomicU32::new(init.battery_health.to_bits()),
             engine_cam_scale: AtomicU32::new(init.engine_cam_scale.to_bits()),
             in_replay: AtomicBool::new(init.in_replay),
+            wheel_surface_ids: init.wheel_surface_ids.map(AtomicU8::new),
+            wheel_bump_vel_mps: init.wheel_bump_vel_mps.map(|v| AtomicU32::new(v.to_bits())),
+            is_rally_school: AtomicBool::new(init.is_rally_school),
+            has_turbo_telemetry: AtomicBool::new(init.has_turbo_telemetry),
+            turbo_omega_rad_s: AtomicU32::new(init.turbo_omega_rad_s.to_bits()),
+            turbo_load: AtomicU32::new(init.turbo_load.to_bits()),
+            has_trans_telemetry: AtomicBool::new(init.has_trans_telemetry),
+            trans_omega_in_rad_s: AtomicU32::new(init.trans_omega_in_rad_s.to_bits()),
+            trans_omega_out_rad_s: AtomicU32::new(init.trans_omega_out_rad_s.to_bits()),
+            trans_teeth_1: AtomicU32::new(init.trans_teeth_1),
+            trans_teeth_2: AtomicU32::new(init.trans_teeth_2),
+            trans_torque_nm: AtomicU32::new(init.trans_torque_nm.to_bits()),
             mixer_engine: AtomicU32::new(1.0f32.to_bits()),
             mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
             mixer_effects: AtomicU32::new(1.0f32.to_bits()),
@@ -540,6 +567,41 @@ impl AtomicVehicleParams {
             Ordering::Relaxed,
         );
         self.in_replay.store(p.in_replay, Ordering::Relaxed);
+        for wi in 0..4 {
+            self.wheel_surface_ids[wi].store(p.wheel_surface_ids[wi], Ordering::Relaxed);
+            self.wheel_bump_vel_mps[wi].store(
+                sanitize_f32(p.wheel_bump_vel_mps[wi], 0.0).to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+        self.is_rally_school
+            .store(p.is_rally_school, Ordering::Relaxed);
+        self.has_turbo_telemetry
+            .store(p.has_turbo_telemetry, Ordering::Relaxed);
+        self.turbo_omega_rad_s.store(
+            sanitize_f32(p.turbo_omega_rad_s, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.turbo_load
+            .store(sanitize_f32(p.turbo_load, 0.0).to_bits(), Ordering::Relaxed);
+        self.has_trans_telemetry
+            .store(p.has_trans_telemetry, Ordering::Relaxed);
+        self.trans_omega_in_rad_s.store(
+            sanitize_f32(p.trans_omega_in_rad_s, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.trans_omega_out_rad_s.store(
+            sanitize_f32(p.trans_omega_out_rad_s, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.trans_teeth_1
+            .store(p.trans_teeth_1, Ordering::Relaxed);
+        self.trans_teeth_2
+            .store(p.trans_teeth_2, Ordering::Relaxed);
+        self.trans_torque_nm.store(
+            sanitize_f32(p.trans_torque_nm, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
     }
 
     fn set_master_volume(&self, vol: f32) {
@@ -720,6 +782,26 @@ impl AtomicVehicleParams {
                 battery_health: f32::from_bits(self.battery_health.load(Ordering::Relaxed)),
                 engine_cam_scale: f32::from_bits(self.engine_cam_scale.load(Ordering::Relaxed)),
                 in_replay: self.in_replay.load(Ordering::Relaxed),
+                wheel_surface_ids: std::array::from_fn(|i| {
+                    self.wheel_surface_ids[i].load(Ordering::Relaxed)
+                }),
+                wheel_bump_vel_mps: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_bump_vel_mps[i].load(Ordering::Relaxed))
+                }),
+                is_rally_school: self.is_rally_school.load(Ordering::Relaxed),
+                has_turbo_telemetry: self.has_turbo_telemetry.load(Ordering::Relaxed),
+                turbo_omega_rad_s: f32::from_bits(self.turbo_omega_rad_s.load(Ordering::Relaxed)),
+                turbo_load: f32::from_bits(self.turbo_load.load(Ordering::Relaxed)),
+                has_trans_telemetry: self.has_trans_telemetry.load(Ordering::Relaxed),
+                trans_omega_in_rad_s: f32::from_bits(
+                    self.trans_omega_in_rad_s.load(Ordering::Relaxed),
+                ),
+                trans_omega_out_rad_s: f32::from_bits(
+                    self.trans_omega_out_rad_s.load(Ordering::Relaxed),
+                ),
+                trans_teeth_1: self.trans_teeth_1.load(Ordering::Relaxed),
+                trans_teeth_2: self.trans_teeth_2.load(Ordering::Relaxed),
+                trans_torque_nm: f32::from_bits(self.trans_torque_nm.load(Ordering::Relaxed)),
             },
             param_gen,
         )
@@ -1394,6 +1476,7 @@ pub struct AudioEngine {
     loose_skid_threshold: f32,
     engine_min_rpm: f32,
     engine_cam_scale: f32,
+    is_rally_school: bool,
     speech_locale: &'static str,
     music_mode: MusicMode,
     vehicle_paused: bool,
@@ -1584,6 +1667,7 @@ impl AudioEngine {
             loose_skid_threshold,
             engine_min_rpm: 500.0,
             engine_cam_scale: 0.0,
+            is_rally_school: false,
             speech_locale,
             music_mode: MusicMode::Off,
             vehicle_paused: false,
@@ -1924,6 +2008,15 @@ impl AudioEngine {
         self.tv_cam_active = tv_cam_active;
         self.heli_level = sanitize_f32(heli_level, 0.0).clamp(0.0, 1.0);
         self.heli_use_cockpit_clip = heli_cockpit;
+    }
+
+    /// Sets whether the active session is Rally School (`RBR!0x00565470() == 7`, `A3a-O4-4`):
+    /// the sole condition that skips Replay ambient proximity ducking (`RBR!0x004aaf8d`).
+    pub fn set_is_rally_school(&mut self, is_school: bool) {
+        self.is_rally_school = is_school;
+        self.shared_params
+            .is_rally_school
+            .store(is_school, Ordering::Relaxed);
     }
 
     /// Sets the active `DirectorsCut.dll` looping ambient WAV (`0x10086b30` / `0x10086ec0`):
@@ -2480,13 +2573,17 @@ impl AudioEngine {
         let mut wheel_slips = [0.0f32; 4];
         let mut wheel_normal_loads_n = [0.0f32; 4];
         let mut wheel_slip_vels_mps = [0.0f32; 4];
+        let mut wheel_surface_ids = [0u8; 4];
+        let mut wheel_bump_vel_mps = [0.0f32; 4];
         let mut wheel_surfaces = [SurfaceAudioClass::Gravel; 4];
         let mut wheel_broken_omega = [0.0f32; 4];
+        let mut wheel_omega_sum = 0.0f32;
         let mut squeek_pan: Option<f32> = None;
 
         for (i, w) in vehicle.wheels.iter().enumerate() {
             let r_eff = sanitize_f32(w.effective_radius_m, 0.315).clamp(0.15, 0.65);
             let omega = sanitize_f32(w.angular_velocity, 0.0).abs();
+            wheel_omega_sum += omega;
             if !vehicle.damage.driveshaft_intact[i] {
                 wheel_broken_omega[i] = omega;
             }
@@ -2494,6 +2591,8 @@ impl AudioEngine {
             let tread_mps = (omega * r_eff).clamp(0.0, 100.0);
             wheel_speeds_kmh[i] = (tread_mps * 3.6).clamp(0.0, 350.0);
             wheel_grounded[i] = w.grounded;
+            wheel_surface_ids[i] = w.surface_id;
+            wheel_bump_vel_mps[i] = sanitize_f32(w.compression_vel, 0.0).clamp(0.0, 50.0);
             wheel_surfaces[i] = SurfaceAudioClass::from_surface_type(wheel_surface_types[i]);
             if w.grounded {
                 grounded += 1;
@@ -2741,6 +2840,29 @@ impl AudioEngine {
                 battery_health: sanitize_f32(vehicle.damage.battery_health, 1.0).clamp(0.0, 1.0),
                 engine_cam_scale: self.engine_cam_scale,
                 in_replay: false,
+                wheel_surface_ids,
+                wheel_bump_vel_mps,
+                is_rally_school: self.is_rally_school,
+                has_turbo_telemetry: true,
+                turbo_omega_rad_s: if vehicle.has_turbo {
+                    (sanitize_f32(vehicle.turbo_rpm, 0.0).max(0.0)
+                        * (std::f32::consts::TAU / 60.0))
+                        .clamp(0.0, 25_000.0)
+                } else {
+                    0.0
+                },
+                turbo_load: if vehicle.has_turbo {
+                    sanitize_f32(vehicle.turbo_spool, 0.0).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                has_trans_telemetry: true,
+                trans_omega_in_rad_s: sanitize_f32(vehicle.engine_rpm, 0.0).max(0.0)
+                    * (std::f32::consts::TAU / 60.0),
+                trans_omega_out_rad_s: (wheel_omega_sum * 0.25) * 4.1,
+                trans_teeth_1: 24,
+                trans_teeth_2: 13,
+                trans_torque_nm: sanitize_f32(vehicle.engine_torque_nm, 0.0).abs(),
             },
             cur_gen,
         );
@@ -2885,6 +3007,30 @@ impl AudioEngine {
                 battery_health: 1.0,
                 engine_cam_scale: self.engine_cam_scale,
                 in_replay: true,
+                wheel_surface_ids: [0; 4],
+                wheel_bump_vel_mps: [0.0; 4],
+                is_rally_school: self.is_rally_school,
+                has_turbo_telemetry: true,
+                turbo_omega_rad_s: if frame.has_turbo {
+                    (((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle) * 13_000.0
+                } else {
+                    0.0
+                },
+                turbo_load: if frame.has_turbo {
+                    (((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                has_trans_telemetry: true,
+                trans_omega_in_rad_s: rpm * (std::f32::consts::TAU / 60.0),
+                trans_omega_out_rad_s: (speed_mps / 0.315) * 4.1,
+                trans_teeth_1: 24,
+                trans_teeth_2: 13,
+                trans_torque_nm: if speed_mps > 0.0 || throttle > 0.0 {
+                    (0.15 + 0.85 * throttle) * 450.0
+                } else {
+                    0.0
+                },
             },
             cur_gen,
         );
@@ -3879,11 +4025,10 @@ fn load_ambient_clips(
         .map(|d| ServiceSfxIni::from_ini(&d))
         .unwrap_or_default();
 
-    let water_normal = load_clip_opt(&game_root.join("Audio/Surfaces/Normal/normwater.wav"))
-        .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
+    // Retail `CTireSnd` (`RBR!0x004d69a0`, `A3a-O4-8`) loads ONLY `[TIRE::SURFACES] SkidWater`;
+    // `RichardBurnsRally_SSE.exe` has 0 references to `normwater.wav`.
     let water_skid = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
-        .or_else(|| load_dat_clip(dat, "surfaces/skid/skidwater.wav"))
-        .or_else(|| water_normal.clone());
+        .or_else(|| load_dat_clip(dat, "surfaces/skid/skidwater.wav"));
     let wall_scrape = load_clip_opt(&game_root.join("Audio/Impact/Addon/skrynkel.wav"))
         .or_else(|| load_dat_clip(dat, "impact/addon/skrynkel.wav"));
     let gear_grind = load_clip_opt(&game_root.join("Plugins/RBRControls/Shifter_Error.wav"))
@@ -4109,7 +4254,6 @@ fn load_ambient_clips(
 
     (
         AmbientAudioClips {
-            water_normal,
             water_skid,
             wall_scrape,
             gear_grind,

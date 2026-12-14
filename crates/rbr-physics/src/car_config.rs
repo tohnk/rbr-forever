@@ -138,8 +138,10 @@ impl ActiveDiffMap {
         };
         let thr = if throttle.is_finite() { throttle } else { 0.0 };
         let brk = if brake.is_finite() { brake } else { 0.0 };
+        // Exact `RBR!0x0053688b..0x00536895` (`A2-O4-6`): signed speed (no `fabs`) so negative
+        // reverse speed clamps at `speed_knots_mps[0]` -> `speed_lock[0]`.
         let spd = if speed_mps.is_finite() {
-            speed_mps.abs()
+            speed_mps
         } else {
             0.0
         };
@@ -4819,13 +4821,13 @@ fn parse_drive(
             .and_then(finite_f32)
             .unwrap_or(0.01)
             .clamp(0.002, 2.0),
-        // Retail `NGP.dll!0x1005d12a..0x1005d149`: reads `ShiftLatency_NGP` (`[+0xa64]`), falling
-        // back to `[0x1015aa30] = 0.05 s` whenever omitted or `<= 0.0` (`A2-O3-6`).
+        // Retail `NGP.dll!0x1005d12a..0x1005d149` (`A2-O3-6`, `A2-O4-1`): reads `ShiftLatency_NGP`
+        // (`[+0xa64]`), preserving any finite value `> 0.0` unclamped and falling back to
+        // `[0x1015aa30] = 0.05 s` whenever omitted or `<= 0.0`.
         shift_latency_s: f64_drv("ShiftLatency_NGP")
             .and_then(finite_f32)
             .filter(|&v| v > 0.0)
-            .unwrap_or(0.05)
-            .clamp(0.005, 1.0),
+            .unwrap_or(0.05),
         gear_disengage_time_s,
         gear_engage_time_s,
         upshift_delay_s,

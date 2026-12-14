@@ -972,10 +972,12 @@ impl StageSession {
         self.car_index = car_index;
     }
 
-    /// Configures the retail `RBR!0x00576710` outside-assistance penalty tier for Call-for-Help
-    /// and non-retirement spectator recovery. Preserved across [`Self::reset`].
+    /// Configures the retail `RBR!0x00576710`, `0x005665f0`, and `0x00566640` outside-assistance
+    /// tier for Call-for-Help, spectator recovery, and water-stuck recovery (`A4-O4-4`).
+    /// Preserved across [`Self::reset`].
     pub fn set_outside_assistance_rule(&mut self, rule: OutsideAssistanceRule) {
         self.assistance_rule = rule;
+        self.mode_allows_outside_assistance = rule.allows_spectator_recovery();
     }
 
     /// Captures a fresh stage-start RNG seed (`is_restart == false`) or returns the previously
@@ -2105,12 +2107,16 @@ impl StageSession {
                 ^ (self.projection.distance_m.to_bits().wrapping_mul(0x85eb_ca6b));
             let u = ((seed ^ (seed >> 16)) & 0xFFFF) as f32 / 65535.0;
             self.rescue_heli_yaw_rad = u * std::f32::consts::TAU;
-            // Retail `0x0049bc90`: keep observer camera 30 m from car while staying > 200 m from stage ends.
+            // Exact `RBR!0x0049bc90..0x0049bd5b` (`A4-O4-2`): `+1.0` when `car_dist < 200 m`
+            // (heli approaches from `+100 m` ahead, observer cam at `-30 m`); `-1.0` when
+            // `car_dist + 200 m > stage_len` (heli approaches from `-100 m`, observer cam at `+30 m`).
             let dist = self.projection.distance_m;
             let len = self.driveline.total_length_m();
             self.rescue_heli_cam_dir = if dist < 200.0 {
+                1.0
+            } else if dist + 200.0 > len {
                 -1.0
-            } else if len - dist < 200.0 || (seed & 1) == 0 {
+            } else if (seed & 1) == 0 {
                 1.0
             } else {
                 -1.0
@@ -4210,5 +4216,33 @@ mod tests {
             !cfh_sess.can_show_cfh_prompt_with_ground(Vec3::ZERO, None),
             "A4-O3-2: passive CFH prompt must still respect stage_elapsed_s >= 5.0 s"
         );
+
+        // A4-O4-2 (`RBR!0x0049bc90`): rescue helicopter `cam_dir` is `+1.0` near start (`< 200 m`)
+        // and `-1.0` near finish (`dist + 200 m > len`).
+        let mut heli_start = mk_sess(m_start, true);
+        heli_start.phase = StagePhase::Running;
+        heli_start.projection.distance_m = 25.0;
+        assert!(heli_start.arm_rescue_helicopter_retire_with_reason(
+            StageRetireReason::SpectatorIncident,
+            "TEST"
+        ));
+        assert_eq!(heli_start.rescue_heli_cam_dir, 1.0, "A4-O4-2: dist<200 must set cam_dir=+1.0");
+
+        let mut heli_end = mk_sess(m_start, true);
+        heli_end.phase = StagePhase::Running;
+        heli_end.projection.distance_m = heli_end.driveline.total_length_m() - 25.0;
+        assert!(heli_end.arm_rescue_helicopter_retire_with_reason(
+            StageRetireReason::SpectatorIncident,
+            "TEST"
+        ));
+        assert_eq!(heli_end.rescue_heli_cam_dir, -1.0, "A4-O4-2: dist+200>len must set cam_dir=-1.0");
+
+        // A4-O4-4 (`RBR!0x005665f0` & `0x00566640`): `set_outside_assistance_rule` must keep
+        // `mode_allows_outside_assistance` (water-stuck gate) synced with spectator recovery!
+        let mut oa_sess = mk_sess(m_start, true);
+        oa_sess.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        assert!(!oa_sess.mode_allows_outside_assistance, "A4-O4-4: Champion tier must disable water-stuck assistance");
+        oa_sess.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(2));
+        assert!(oa_sess.mode_allows_outside_assistance, "A4-O4-4: Pro tier must re-enable water-stuck assistance");
     }
 }

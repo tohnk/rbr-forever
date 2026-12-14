@@ -2879,6 +2879,10 @@ impl PowertrainState {
             } else if self.gear_engaged {
                 self.shift_timer_s = 0.0;
                 self.torque_cut_timer_s = 0.0;
+            } else {
+                // Exact `RBR!0x00537a80..0x00537b5f` (`A2-O4-3`): cancelling an in-flight
+                // disengaged shift back to `current_gear` still arms `[CDrive+0x64] = ShiftLatency_NGP`.
+                self.torque_cut_timer_s = cut_s;
             }
             return;
         }
@@ -5300,6 +5304,9 @@ pub fn step_powertrain(
         rear_diff_eff.kind = DiffType::Open;
         rear_diff_eff.preload_torque = 0.0;
     }
+    // Exact `RBR!0x00537b70..0x00537c8c` & `0x00504540` (`.rdata!0x0072afcc = 0.3f`, `A2-O4-5`):
+    // VCU active diff speed maps take signed `omega_driven * 0.3` (NOT chassis `forward_speed_mps`).
+    let vcu_speed_mps = omega_driven * 0.3;
     let center_active_lock_nm = if !center_diff_broken
         && damage.hydraulics_intact
         && center_diff_eff.kind == DiffType::Active
@@ -5313,7 +5320,7 @@ pub fn step_powertrain(
         } else {
             &cfg.drive.center_diff.active_map
         };
-        map.evaluate(throttle, brake, car_speed_mps)
+        map.evaluate(throttle, brake, vcu_speed_mps)
             * center_active_gate
             * cfg.drive.center_diff.preload_torque
     } else {
@@ -5326,7 +5333,7 @@ pub fn step_powertrain(
         cfg.drive
             .front_diff
             .active_map
-            .evaluate(throttle, brake, car_speed_mps)
+            .evaluate(throttle, brake, vcu_speed_mps)
             * front_active_gate
             * cfg.drive.front_diff.preload_torque
     } else {
@@ -5339,7 +5346,7 @@ pub fn step_powertrain(
         cfg.drive
             .rear_diff
             .active_map
-            .evaluate(throttle, brake, car_speed_mps)
+            .evaluate(throttle, brake, vcu_speed_mps)
             * rear_active_gate
             * cfg.drive.rear_diff.preload_torque
     } else {

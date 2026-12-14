@@ -7347,7 +7347,7 @@ impl LauncherMenu {
                     }
                     CAM_FFB_ROW_STRENGTH => {
                         let steps = (self.ffb_settings.gain / 0.05).round() + dir;
-                        self.ffb_settings.gain = (steps.clamp(0.0, 20.0)) * 0.05;
+                        self.ffb_settings.gain = (steps.clamp(0.0, 30.0)) * 0.05;
                     }
                     CAM_FFB_ROW_DIRECTION => {
                         self.ffb_settings.invert = !self.ffb_settings.invert;
@@ -12608,7 +12608,7 @@ impl LauncherMenu {
                 value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.5) * 100.0).round()),
                 badge: Some("FFB".to_string()),
                 badge_tone: MenuTone::Accent,
-                bar_01: Some(ffb.gain.clamp(0.0, 1.0)),
+                bar_01: Some((ffb.gain / 1.5).clamp(0.0, 1.0)),
                 checked: None,
             },
             row(
@@ -13310,7 +13310,7 @@ fn keycode_to_telemetry_char(code: KeyCode, field: TelemetryTextField) -> Option
 }
 
 #[allow(clippy::type_complexity)]
-fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
+pub(crate) fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
     let mut ffb = FfbSettings::default();
     let ngp = load_ngp_ini_settings(game_root);
     // `NGP.dll!0x100414b4..0x100415e9`: `<= 0` means disabled/unchanged (`100%`), with no

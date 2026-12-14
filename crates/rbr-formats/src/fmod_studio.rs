@@ -417,36 +417,45 @@ impl FmodCurve {
     }
 }
 
-/// FMOD Studio curve shaping function (`shape in [-1, 1]`).
-///
-/// Verified against equal-power crossfade pairs in `Citroen_C2_S1600.bank` (`shape = ±0.25`
-/// gives `u(0.5) = 0.703 / 0.297`, i.e. `-3.0 dB` equal-power crossover) and `±1.0` roll-offs.
+/// Exact `fmodstudio.dll!0x1800c0b00..0x1800c0b33` & `0x1800e8fd0..0x1800e9146` curve shaping
+/// function (`shape in [-1, 1]`, `A3b-O4-3`):
+/// - `point_type == 0`: linear when `|shape| < 0.00578`, else `(exp(k * t) - 1) / (exp(k) - 1)`
+///   with `k = 6.9521976 * shape` (`shape = ±0.25` gives `u(0.5) = 0.70455 / 0.29545`).
+/// - `point_type == 1`, `shape > 0`: power S-curve with `p = 1.0 + 2.0 * shape`.
+/// - `point_type == 1`, `shape < 0`: cubic blend `c(t) = 0.5 + 0.5*(2t - 1)^3`; `t + shape * (t - c)`.
 #[inline]
 fn apply_fmod_curve_shape(t: f32, shape: f32, point_type: u32) -> f32 {
+    if shape.is_nan() {
+        return shape;
+    }
     let s = shape.clamp(-1.0, 1.0);
-    if s.abs() < 1e-4 {
+    if s == 0.0 {
         return t;
     }
-    if point_type == 1 {
-        // S-curve ease-in-out with steepness driven by `|s|`.
-        let p = 1.0 + 3.0 * s.abs();
-        if s > 0.0 {
-            if t < 0.5 {
-                0.5 * (2.0 * t).powf(p)
-            } else {
-                1.0 - 0.5 * (2.0 * (1.0 - t)).powf(p)
+    match point_type {
+        0 => {
+            if s.abs() < 0.005_78 {
+                return t;
             }
-        } else if t < 0.5 {
-            0.5 - 0.5 * (1.0 - 2.0 * t).powf(p)
-        } else {
-            0.5 + 0.5 * (2.0 * t - 1.0).powf(p)
+            let k = 6.952_197_6 * s;
+            let denom = k.exp() - 1.0;
+            ((k * t).exp() - 1.0) / denom
         }
-    } else if s > 0.0 {
-        // Convex / slow start (`u(0.5) < 0.5`).
-        t.powf(1.0 + 3.0 * s)
-    } else {
-        // Concave-down / fast start (`u(0.5) > 0.5`).
-        1.0 - (1.0 - t).powf(1.0 + 3.0 * (-s))
+        1 => {
+            if s > 0.0 {
+                let p = 1.0 + 2.0 * s;
+                if t <= 0.5 {
+                    0.5 * (2.0 * t).powf(p)
+                } else {
+                    1.0 - 0.5 * (2.0 * (1.0 - t)).powf(p)
+                }
+            } else {
+                let u = 2.0 * t - 1.0;
+                let c = 0.5 + 0.5 * u * u * u;
+                t + s * (t - c)
+            }
+        }
+        _ => t,
     }
 }
 
@@ -961,9 +970,20 @@ pub enum FmodDspEffectKind {
         gain_db: [f32; 8],
         output_ch: [i32; 2],
     },
-    /// `FMOD_DSP_TYPE_PAN` (27): 3D spatial panner rolloff & stereo extent spread
-    /// (`fmod.dll!0x1801b3ca0`, `0x1800f6300`, `0x1800e89c0`, `A3-O2-1`).
+    /// `FMOD_DSP_TYPE_PAN` (27): 2D stereo/surround/mono panning (`param[0..=9]`, `A3b-O4-4`) and
+    /// 3D spatial panner rolloff & stereo extent spread (`param[11..=17]`, `fmod.dll!0x1801b3ca0`,
+    /// `0x1800ea890`, `0x1800eaf61`, `A3-O2-1`).
     Pan {
+        mode: i32,
+        stereo_position: f32,
+        surround_direction: f32,
+        surround_extent: f32,
+        surround_rotation: f32,
+        surround_lfe_level: f32,
+        stereo_surround_mode: i32,
+        stereo_separation: f32,
+        stereo_axis: f32,
+        enabled_speakers: i32,
         rolloff: i32,
         min_distance: f32,
         max_distance: f32,
@@ -2607,10 +2627,12 @@ fn parse_inst_chunk(
     let pitch_semitones = f32::from_le_bytes(b[20..24].try_into().ok()?);
     let loop_count = i32::from_le_bytes(b[24..28].try_into().ok()?);
     let raw_prob = f32::from_le_bytes(b[33..37].try_into().ok()?);
-    let probability_pct = if raw_prob.is_finite() && raw_prob > 0.0 {
-        raw_prob.clamp(0.0, 100.0)
-    } else {
+    // Exact `fmodstudio.dll!0x1800aa34b` & `0x1800fb708..0x1800fb76f` (`A1-O4-2`):
+    // finite `<= 0.0` suppresses triggering (`0%`), `>= 100.0` or `NaN` triggers `100%`.
+    let probability_pct = if raw_prob.is_nan() {
         100.0
+    } else {
+        raw_prob.clamp(0.0, 100.0)
     };
     let ap_guid = FmodGuid::from_slice(&b[53..69]).unwrap_or_default();
     let autopitch_root = f32::from_le_bytes(b[69..73].try_into().ok()?);
@@ -2709,7 +2731,14 @@ fn flatten_muit_playlist(
     };
     visited.push(muit_guid);
     for &(child_g, raw_weight) in &m.entries {
-        let w = raw_weight.max(1.0) * weight_scale;
+        // Exact `fmodstudio.dll!0x1800b4240..0x1800b4380` & `0x1800f1f43..0x1800f21df` (`A1-O4-1`):
+        // preserve `0.0` playlist weights verbatim (never clamp `0.0 -> 1.0`) so disabled entries
+        // across shipped car banks remain at `0%` selection probability.
+        let w = if raw_weight.is_finite() && raw_weight > 0.0 {
+            raw_weight * weight_scale
+        } else {
+            0.0
+        };
         if let Some(cw) = waits.get(&child_g) {
             if fallback_gbus.is_zero() && !cw.inst.output_gbus.is_zero() {
                 *fallback_gbus = cw.inst.output_gbus;
@@ -3506,8 +3535,18 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
                 wet_db_curves,
             }
         }
-        // Exact `fmod.dll!0x1801b3ca0` / `0x1800ea5e0` (`A3-O2-1`): FMOD Pan (`BEFB 27`).
+        // Exact `fmod.dll!0x1801b3ca0` / `0x1800ea5e0` (`A3-O2-1`, `A3b-O4-4`): FMOD Pan (`BEFB 27`).
         27 => FmodDspEffectKind::Pan {
+            mode: i(0, 2).clamp(0, 2),
+            stereo_position: f(1, 0.0).clamp(-100.0, 100.0),
+            surround_direction: f(2, 0.0).clamp(-180.0, 180.0),
+            surround_extent: f(3, 360.0).clamp(0.0, 360.0),
+            surround_rotation: f(4, 0.0).clamp(-180.0, 180.0),
+            surround_lfe_level: f(5, 0.0).clamp(-80.0, 20.0),
+            stereo_surround_mode: i(6, 0).clamp(0, 1),
+            stereo_separation: f(7, 60.0).clamp(-180.0, 180.0),
+            stereo_axis: f(8, 0.0).clamp(-180.0, 180.0),
+            enabled_speakers: i(9, 0xFFF),
             rolloff: i(11, 0).clamp(0, 4),
             min_distance: f(12, 1.0).max(0.0),
             max_distance: f(13, 20.0).max(0.0),
@@ -3753,7 +3792,8 @@ mod tests {
 
     #[test]
     fn curve_shape_equal_power_crossover_and_step() {
-        // Equal-power fade-in (-0.25) and fade-out (+0.25) meet at ~0.703 (-3 dB).
+        // Exact `fmodstudio.dll!0x1800e8fd0..0x1800e9146` (`A3b-O4-3`):
+        // Equal-power fade-in (-0.25) and fade-out (+0.25) meet at `0.70455` (`-3.04 dB`).
         let fade_in = FmodCurve {
             points: vec![
                 FmodCurvePoint { x: 6500.0, y: 0.0, shape: -0.25, point_type: 0 },
@@ -3768,9 +3808,17 @@ mod tests {
         };
         let mid_in = fade_in.eval(6850.0);
         let mid_out = fade_out.eval(6850.0);
-        assert!((mid_in - 0.703).abs() < 0.01, "mid_in={mid_in}");
-        assert!((mid_out - 0.703).abs() < 0.01, "mid_out={mid_out}");
-        assert!((mid_in * mid_in + mid_out * mid_out - 1.0).abs() < 0.03);
+        assert!((mid_in - 0.704_55).abs() < 1e-4, "mid_in={mid_in}");
+        assert!((mid_out - 0.704_55).abs() < 1e-4, "mid_out={mid_out}");
+        assert!((mid_in * mid_in + mid_out * mid_out - 1.0).abs() < 0.02);
+
+        // Discriminate `A3b-O4-3` exact exponential (`pt=0`), `p = 1 + 2s` (`pt=1, s>0`), and
+        // cubic S-curve blend (`pt=1, s<0`) against old power-law approximations!
+        assert!((apply_fmod_curve_shape(0.5, 1.0, 0) - 0.030_002).abs() < 1e-4);
+        assert!((apply_fmod_curve_shape(0.1, -1.0, 0) - 0.501_528).abs() < 1e-4);
+        assert!((apply_fmod_curve_shape(0.25, 1.0, 1) - 0.062_5).abs() < 1e-5);
+        assert!((apply_fmod_curve_shape(0.25, -0.5, 1) - 0.343_75).abs() < 1e-5);
+        assert!((apply_fmod_curve_shape(0.5, 0.004, 0) - 0.5).abs() < 1e-6);
 
         // Duplicate x vertical step does not divide by zero.
         let step = FmodCurve {
@@ -4503,5 +4551,74 @@ mod tests {
         }
         assert!(found_nonzero_seek, "A3-O2-3: shipped banks must decode nonzero PRMB seekSpeed");
         assert!(found_asymmetric, "A3-O2-3: shipped banks must decode asymmetric flags&4 seekSpeedDescending");
+    }
+
+    #[test]
+    fn a1_o4_1_2_and_a3b_o4_4_zero_weight_muit_zero_prob_inst_and_2d_pan_fields() {
+        // A1-O4-2 (`parse_inst_chunk`): probability `0.0` and `-5.0` stay `0.0` (never promoted to `100.0`),
+        // while `NaN` stays `100.0` and `50.0` stays `50.0`.
+        let mut raw_inst = vec![0u8; 99];
+        raw_inst[33..37].copy_from_slice(&0.0f32.to_le_bytes());
+        let p0 = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(p0.probability_pct, 0.0, "A1-O4-2: INST+33 == 0.0 must stay 0.0%");
+        raw_inst[33..37].copy_from_slice(&(-5.0f32).to_le_bytes());
+        let pneg = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(pneg.probability_pct, 0.0, "A1-O4-2: INST+33 < 0.0 must clamp to 0.0%");
+        raw_inst[33..37].copy_from_slice(&f32::NAN.to_le_bytes());
+        let pnan = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(pnan.probability_pct, 100.0, "A1-O4-2: INST+33 == NaN must stay 100.0%");
+        raw_inst[33..37].copy_from_slice(&42.5f32.to_le_bytes());
+        let pmid = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert!((pmid.probability_pct - 42.5).abs() < 1e-5);
+
+        // A1-O4-1 (`flatten_muit_playlist`) + A3b-O4-4 (`Pan` 2D fields) on shipped car banks:
+        let fmod_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/AudioFMOD");
+        if fmod_dir.join("Aston_Vantage_RGT.bank").is_file() {
+            let bank = fs::read(fmod_dir.join("Aston_Vantage_RGT.bank")).unwrap();
+            let strings = fs::read(fmod_dir.join("Aston_Vantage_RGT.strings.bank")).unwrap();
+            let proj = FmodStudioProject::parse(&bank, Some(&strings)).unwrap();
+            let eng_int = proj
+                .events
+                .values()
+                .find(|ev| ev.path.eq_ignore_ascii_case("event:/engine_int"))
+                .expect("Aston engine_int");
+            assert!(
+                eng_int.instruments.iter().any(|inst| {
+                    inst.samples.iter().any(|s| s.weight == 0.0)
+                        && inst.samples.iter().any(|s| s.weight > 10.0)
+                }),
+                "A1-O4-1: Aston_Vantage_RGT.bank event:/engine_int must preserve 0.0 MUIT playlist weights"
+            );
+        }
+        if fmod_dir.join("306_maxi_B.bank").is_file() {
+            let bank = fs::read(fmod_dir.join("306_maxi_B.bank")).unwrap();
+            let strings = fs::read(fmod_dir.join("306_maxi_B.strings.bank")).unwrap();
+            let proj = FmodStudioProject::parse(&bank, Some(&strings)).unwrap();
+            assert!(
+                proj.bus_effects.values().any(|eff| matches!(
+                    eff.kind,
+                    FmodDspEffectKind::Pan {
+                        mode: 2,
+                        surround_direction,
+                        stereo_surround_mode: 1,
+                        pan_blend,
+                        ..
+                    } if (surround_direction - 91.262).abs() < 0.2 && pan_blend == 0.0
+                )),
+                "A3b-O4-4: 306_maxi_B.bank must decode 2D Pan surround_direction (~+91.26 deg) with pan_blend=0"
+            );
+            assert!(
+                proj.bus_effects.values().any(|eff| matches!(
+                    eff.kind,
+                    FmodDspEffectKind::Pan {
+                        mode: 0,
+                        pan_blend,
+                        ..
+                    } if pan_blend == 0.0
+                )),
+                "A3b-O4-4: 306_maxi_B.bank must decode 2D Mono Pan (mode=0) with pan_blend=0"
+            );
+        }
     }
 }

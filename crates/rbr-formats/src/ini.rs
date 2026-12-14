@@ -334,6 +334,8 @@ impl IniDoc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarSlotEntry {
     pub slot: u32,
+    /// Optional RSF `RSFCarID = <N>` stored inside `[Car00]`..`[Car07]` (`RBRControls.dll!0x1001a539`).
+    pub rsf_car_id: Option<u32>,
     pub section: String,
     pub model_file: String,
     pub ini_file: String,
@@ -358,8 +360,12 @@ pub fn parse_cars_ini(doc: &IniDoc) -> Vec<CarSlotEntry> {
             continue;
         };
         let ini_file = sec.get_unquoted("IniFile").unwrap_or("").to_string();
+        let rsf_car_id = sec
+            .get_unquoted("RSFCarID")
+            .and_then(|v| v.trim().parse::<u32>().ok());
         out.push(CarSlotEntry {
             slot,
+            rsf_car_id,
             section: sec.name.clone(),
             model_file: model_file.to_string(),
             ini_file,

@@ -4981,13 +4981,13 @@ fn r4_closes_all_signoff_r3_findings() {
             "R7 #3 shaped curve with map step at raw maximum must be admitted at 500 m"
         );
         drt_r7_3.update_listener_bus_gains(&FmodEvalParams {
-            distance_m: 490.0,
+            distance_m: 499.95,
             ..Default::default()
         });
         let r7_3_pcm = drt_r7_3.next_stereo_sample(48_000.0, 1.0).0;
         assert!(
             r7_3_pcm > 0.45,
-            "R7 #3 cue must produce ~0.492 PCM at 490 m, got {r7_3_pcm}"
+            "R7 #3 cue must produce ~0.470 PCM at 499.95 m under exact FMOD exp curve, got {r7_3_pcm}"
         );
 
         // --------------------------------------------------------------------
@@ -7761,7 +7761,19 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
             assert!(used.trigger(&params(UP, 0.0), 0.0, 1.0));
             let expected = fresh.next_stereo_sample(SR, 1.0);
             let actual = used.next_stereo_sample(SR, 1.0);
-            assert_pcm("dynamics fresh", expected, 0.05);
+            // `A3b-O4-1`: `fmod.dll!0x18007175d`/`0x180071943` initializes/resets Limiter
+            // `env = 1.0`, so sample 0 at `ceiling=-12 dB` (`0.2512`), `release=30 ms`
+            // (`decay = rc / (rc + dt)`) attenuates `0.05` to `~0.012568`; Compressor initializes
+            // `env = 0.0` so sample 0 stays `0.05`.
+            let expected_ref = if effect.dsp_type == 11 {
+                let ceiling = 10.0f64.powf(-12.0 / 20.0);
+                let rc = 0.030_f64;
+                let decay = rc / (rc + 1.0 / f64::from(SR));
+                (0.05 * (ceiling / decay).min(1.0)) as f32
+            } else {
+                0.05
+            };
+            assert_pcm("dynamics fresh", expected, expected_ref);
             assert_pcm(&format!("type={} {placement}", effect.dsp_type), actual, expected.0);
         }
     }
