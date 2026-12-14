@@ -1082,10 +1082,10 @@ impl DcCamPose {
         let cam_az = fwd.y.atan2(fwd.x);
         self.compass_angle_deg = wrap_angle_pi(-(car_az - cam_az)).to_degrees();
 
-        // Car Rel. Yaw (`0x1009d230`, `[0x1010671c]`): signed angle in degrees between
-        // `car_mat.row1` and `(car - cam).xy`.
+        // Car Rel. Yaw (`0x1009d230..0x1009d295`, `[0x1010671c]`): signed angle in degrees between
+        // `car_mat.row1` (`v1`) and `(car - cam).xy` (`v2`): `+acos` iff `v1.y*v2.x - v1.x*v2.y > 0`.
         let car_fwd = car_mat.row1();
-        let cross_z = car_fwd.x * delta.y - car_fwd.y * delta.x;
+        let cross_z = car_fwd.y * delta.x - car_fwd.x * delta.y;
         let dot_xy = car_fwd.x * delta.x + car_fwd.y * delta.y;
         self.car_rel_yaw_deg = cross_z.atan2(dot_xy).to_degrees();
     }
@@ -1759,7 +1759,11 @@ struct DcFreecamState {
     fly_fb: DcFlyAxis,
     fly_lr: DcFlyAxis,
     fly_ud: DcFlyAxis,
-    xbox_trigger_axis: DcFlyAxis,
+    /// XBOX trigger integrator velocity (`[esi+0x14]`), idle latch (`[0x10107688]`),
+    /// and direction flag (`[0x101010a8]`, default `true` = forward `[0, 100]`).
+    xbox_trig_vel: f32,
+    xbox_trig_was_idle: bool,
+    xbox_trig_dir_pos: bool,
     xbox_yaw_rate: f32,
     xbox_pitch_rate: f32,
     xbox_hold_time: f32,
@@ -1777,7 +1781,9 @@ impl Default for DcFreecamState {
             fly_fb: DcFlyAxis::default(),
             fly_lr: DcFlyAxis::default(),
             fly_ud: DcFlyAxis::default(),
-            xbox_trigger_axis: DcFlyAxis::default(),
+            xbox_trig_vel: 0.0,
+            xbox_trig_was_idle: true,
+            xbox_trig_dir_pos: true,
             xbox_yaw_rate: 0.0,
             xbox_pitch_rate: 0.0,
             xbox_hold_time: 0.0,
@@ -1795,7 +1801,9 @@ impl DcFreecamState {
         self.fly_fb.reset();
         self.fly_lr.reset();
         self.fly_ud.reset();
-        self.xbox_trigger_axis.reset();
+        self.xbox_trig_vel = 0.0;
+        self.xbox_trig_was_idle = true;
+        self.xbox_trig_dir_pos = true;
         self.xbox_yaw_rate = 0.0;
         self.xbox_pitch_rate = 0.0;
         self.xbox_hold_time = 0.0;
@@ -1814,7 +1822,6 @@ struct DcEffectRuntime {
     // AutoFOV
     autofov_dist_filt: f32,
     autofov_hyst_target_fov: f32,
-    autofov_hyst_last_fov: f32,
     autofov_hyst_elapsed: f32,
     autofov_hyst_active: bool,
     autofov_pid: DcPidState,
@@ -1872,7 +1879,6 @@ impl Default for DcEffectRuntime {
         Self {
             autofov_dist_filt: 15.0,
             autofov_hyst_target_fov: 45.0,
-            autofov_hyst_last_fov: 45.0,
             autofov_hyst_elapsed: 0.0,
             autofov_hyst_active: false,
             autofov_pid: DcPidState::default(),
@@ -1923,7 +1929,8 @@ impl DcEffectRuntime {
     fn reset_on_camera_cut(&mut self, current_fov: f32) {
         self.autofov_dist_filt = 15.0;
         self.autofov_hyst_active = false;
-        self.autofov_hyst_last_fov = current_fov;
+        self.autofov_hyst_target_fov = current_fov;
+        self.autofov_hyst_elapsed = 0.0;
         self.autofov_pid.reset(current_fov);
         self.cam360_initialized = false;
         self.pid_pos_x.initialized = false;
@@ -3001,7 +3008,8 @@ impl DcCore {
         }
 
         // ESDF Movement (`0x10028d70..0x100295a0`):
-        // Flying uses `sens * 60.0` (`divss [0x100e51dc]=1/60`) with `v_max_fb = 300.0` (`[0x101010cc]`).
+        // `DcFlyAxis::step_flying` scales raw sensitivity by `60.0 * dt` (`divss [0x100e51dc]=1/60`)
+        // with `v_max_fb = 300.0` (`[0x101010cc]`).
         if self.config.freecam_type == DcFreecamType::Esdf && !lock_pos && dt > 0.0 {
             let flying = self.config.freecam_mode == DcFreecamMode::Flying;
             let v_max_fb = if flying {
@@ -3010,10 +3018,13 @@ impl DcCore {
                 self.freecam.esdf_speed
             };
             let v_fb = if flying {
-                let accel = self.config.esdf_sensitivity_fb * 60.0;
-                self.freecam
-                    .fly_fb
-                    .step_flying(input.move_fwd, input.move_back, accel, v_max_fb, dt)
+                self.freecam.fly_fb.step_flying(
+                    input.move_fwd,
+                    input.move_back,
+                    self.config.esdf_sensitivity_fb,
+                    v_max_fb,
+                    dt,
+                )
             } else if input.move_fwd ^ input.move_back {
                 let dir = if input.move_fwd { 1.0 } else { -1.0 };
                 let accel = (1.0 - self.freecam.fly_fb.vel.abs() / v_max_fb.max(0.2)).max(0.1)
@@ -3034,10 +3045,13 @@ impl DcCore {
                     .min((self.freecam.esdf_speed * 0.5).max(0.2))
             };
             let v_lr = if flying && self.config.esdf_lr_fly_enabled {
-                let fly_lr_accel = self.config.esdf_sensitivity_lr * 60.0;
-                self.freecam
-                    .fly_lr
-                    .step_flying(input.move_right, input.move_left, fly_lr_accel, v_max_lr, dt)
+                self.freecam.fly_lr.step_flying(
+                    input.move_right,
+                    input.move_left,
+                    self.config.esdf_sensitivity_lr,
+                    v_max_lr,
+                    dt,
+                )
             } else if input.move_right ^ input.move_left {
                 let lr_accel = self.config.esdf_sensitivity_ud * 80.0; // retail `0x10029010`
                 let dir = if input.move_right { 1.0 } else { -1.0 };
@@ -3057,10 +3071,13 @@ impl DcCore {
                     .min((self.freecam.esdf_speed * 0.5).max(0.2))
             };
             let v_ud = if flying && self.config.esdf_ud_fly_enabled {
-                let fly_ud_accel = self.config.esdf_sensitivity_ud * 60.0;
-                self.freecam
-                    .fly_ud
-                    .step_flying(input.move_up, input.move_down, fly_ud_accel, v_max_ud, dt)
+                self.freecam.fly_ud.step_flying(
+                    input.move_up,
+                    input.move_down,
+                    self.config.esdf_sensitivity_ud,
+                    v_max_ud,
+                    dt,
+                )
             } else if input.move_up ^ input.move_down {
                 let ud_accel = self.config.esdf_sensitivity_ud * 200.0;
                 let dir = if input.move_up { 1.0 } else { -1.0 };
@@ -3093,13 +3110,15 @@ impl DcCore {
                 self.freecam.xbox_yaw_rate += (yaw_t - self.freecam.xbox_yaw_rate)
                     * self.config.xbox_rotate_acceleration_fly_mode
                     * dt;
+                // Retail `0x1002a91c` divides `sThumbLY` by `-32767.0`, then `0x1002aa11`/`0x1002ab89`
+                // negates `ly_dll` (`+ly` for `+1.0 = up`), whereas vertical pan (`0x1002ada3`) keeps `-ry`.
                 if self.config.xbox_pitch_fly_mode_enabled {
-                    let pitch_t = -ly * self.config.xbox_max_rotate_speed_fly_mode;
+                    let pitch_t = ly * self.config.xbox_max_rotate_speed_fly_mode;
                     self.freecam.xbox_pitch_rate += (pitch_t - self.freecam.xbox_pitch_rate)
                         * (0.5 * self.config.xbox_rotate_acceleration_fly_mode)
                         * dt;
                 } else {
-                    self.freecam.xbox_pitch_rate = -ly.signum() * ly.abs().powi(3) * 0.35;
+                    self.freecam.xbox_pitch_rate = ly.signum() * ly.abs().powi(3) * 0.35;
                 }
                 let mut e = self.pose.rot.to_euler();
                 e.z = wrap_angle_pi(e.z + self.freecam.xbox_yaw_rate * dt);
@@ -3117,7 +3136,7 @@ impl DcCore {
                     1.0
                 };
                 let dyaw = lx.signum() * (lx.abs() * boost).powi(3) * 0.8 * dt;
-                let dpitch = -ly.signum() * ly.abs().powi(3) * 0.35 * dt;
+                let dpitch = ly.signum() * ly.abs().powi(3) * 0.35 * dt;
                 if dyaw.abs() > 1e-6 || dpitch.abs() > 1e-6 {
                     let mut e = self.pose.rot.to_euler();
                     e.z = wrap_angle_pi(e.z + dyaw);
@@ -3127,27 +3146,28 @@ impl DcCore {
             }
 
             if !lock_pos {
-                // Retail `0x1002aed7..0x1002af63`: integrate `(rt - lt) * xbox_speed_sensitivity`
-                // directly into trigger velocity clamped `[-100, 100]` (`[0x10101380]`) with zero-crossing latch.
+                // Retail `0x1002ae93..0x1002afbd`: two-flag idle/direction latch (`[0x10107688]` /
+                // `[0x101010a8]`) clamping `vel` to `[0, 100]` (`dir_pos=true`) or `[-100, 0]`
+                // (`dir_pos=false`), flipping direction only after a zero-velocity idle frame.
                 let delta_v = (input.xbox_rt - input.xbox_lt) * self.config.xbox_speed_sensitivity;
-                let prev_v = self.freecam.xbox_trigger_axis.vel;
-                if input.xbox_lt == 0.0 && input.xbox_rt == 0.0 && prev_v == 0.0 {
-                    self.freecam.xbox_trigger_axis.zero_latched = true;
-                } else if self.freecam.xbox_trigger_axis.zero_latched {
-                    if input.xbox_rt > 0.0 || input.xbox_lt > 0.0 {
-                        self.freecam.xbox_trigger_axis.zero_latched = false;
-                        self.freecam.xbox_trigger_axis.vel = delta_v.clamp(-100.0, 100.0);
+                let prev_v = self.freecam.xbox_trig_vel;
+                if self.freecam.xbox_trig_was_idle {
+                    if input.xbox_lt > 0.0 && prev_v == 0.0 {
+                        self.freecam.xbox_trig_dir_pos = false;
                     }
-                } else {
-                    let next_v = (prev_v + delta_v).clamp(-100.0, 100.0);
-                    if (prev_v > 0.0 && next_v <= 0.0) || (prev_v < 0.0 && next_v >= 0.0) {
-                        self.freecam.xbox_trigger_axis.vel = 0.0;
-                        self.freecam.xbox_trigger_axis.zero_latched = true;
-                    } else {
-                        self.freecam.xbox_trigger_axis.vel = next_v;
+                    if input.xbox_rt > 0.0 && prev_v == 0.0 {
+                        self.freecam.xbox_trig_dir_pos = true;
                     }
                 }
-                let fwd_v = self.freecam.xbox_trigger_axis.vel;
+                self.freecam.xbox_trig_was_idle =
+                    input.xbox_lt == 0.0 && input.xbox_rt == 0.0 && prev_v == 0.0;
+                let next_v = prev_v + delta_v;
+                self.freecam.xbox_trig_vel = if self.freecam.xbox_trig_dir_pos {
+                    next_v.clamp(0.0, 100.0)
+                } else {
+                    next_v.clamp(-100.0, 0.0)
+                };
+                let fwd_v = self.freecam.xbox_trig_vel;
                 // Retail `0x1002add3..0x1002ae65`: right stick pan scales by `0.25 * esdf_speed`.
                 let pan_scale = 0.25 * self.freecam.esdf_speed;
                 let pan_r = rx * pan_scale * dt;
@@ -3230,20 +3250,22 @@ impl DcCore {
             pivot.y + theta.cos() * s.cam360_radius_m,
             pivot.z + s.cam360_height_m,
         );
-        // Retail `0x1009d636..0x1009d6b9`: 3D position Perlin noise gated by `pid_pos_drift`.
-        if s.pid_pos_drift {
-            let pids = [&s.pid_pos_x, &s.pid_pos_y, &s.pid_pos_z];
-            let mut offsets = [0.0f32; 3];
-            for i in 0..3 {
-                self.fx.cam360_pos_perlin_phase[i] = (self.fx.cam360_pos_perlin_phase[i]
-                    + dt * pids[i].drift_freq * 4.0)
-                    .rem_euclid(200.0);
-                offsets[i] =
-                    self.fx.perlin.sample(self.fx.cam360_pos_perlin_phase[i]) * pids[i].drift_amp;
-            }
-            ideal_pos += Vec3::from(offsets);
-        }
+        // Retail `0x1009d499..0x1009d6cb`: both `pid_pos_drift` and `LinearPID` are skipped when
+        // `!s.pid_pos_enabled`; `0x1009d6d1..0x1009daf1`: both `pid_rot_drift` and `AnglePID`
+        // are skipped when `cam360_mode == Static` or `!s.pid_rot_enabled`.
         self.pose.pos = if s.pid_pos_enabled {
+            if s.pid_pos_drift {
+                let pids = [&s.pid_pos_x, &s.pid_pos_y, &s.pid_pos_z];
+                let mut offsets = [0.0f32; 3];
+                for i in 0..3 {
+                    self.fx.cam360_pos_perlin_phase[i] = (self.fx.cam360_pos_perlin_phase[i]
+                        + dt * pids[i].drift_freq * 4.0)
+                        .rem_euclid(200.0);
+                    offsets[i] = self.fx.perlin.sample(self.fx.cam360_pos_perlin_phase[i])
+                        * pids[i].drift_amp;
+                }
+                ideal_pos += Vec3::from(offsets);
+            }
             Vec3::new(
                 self.fx.pid_pos_x.step_linear(ideal_pos.x, dt, &s.pid_pos_x),
                 self.fx.pid_pos_y.step_linear(ideal_pos.y, dt, &s.pid_pos_y),
@@ -3253,21 +3275,20 @@ impl DcCore {
             ideal_pos
         };
         let mut target_euler = dc_vec_to_euler(self.pose.pos, pivot);
-        // Retail `0x1009d926..0x1009d986`: 2D rotation Perlin noise (pitch + yaw) gated by `pid_rot_drift`.
-        if s.pid_rot_drift {
-            let rot_pids = [&s.pid_rot_x, &s.pid_rot_z];
-            let mut rot_off = [0.0f32; 2];
-            for i in 0..2 {
-                self.fx.cam360_rot_perlin_phase[i] = (self.fx.cam360_rot_perlin_phase[i]
-                    + dt * rot_pids[i].drift_freq * 4.0)
-                    .rem_euclid(200.0);
-                rot_off[i] = self.fx.perlin.sample(self.fx.cam360_rot_perlin_phase[i])
-                    * rot_pids[i].drift_amp;
-            }
-            target_euler.x += rot_off[0];
-            target_euler.z = wrap_angle_pi(target_euler.z + rot_off[1]);
-        }
         let final_euler = if s.pid_rot_enabled && s.cam360_mode == Dc360Mode::Car {
+            if s.pid_rot_drift {
+                let rot_pids = [&s.pid_rot_x, &s.pid_rot_z];
+                let mut rot_off = [0.0f32; 2];
+                for i in 0..2 {
+                    self.fx.cam360_rot_perlin_phase[i] = (self.fx.cam360_rot_perlin_phase[i]
+                        + dt * rot_pids[i].drift_freq * 4.0)
+                        .rem_euclid(200.0);
+                    rot_off[i] = self.fx.perlin.sample(self.fx.cam360_rot_perlin_phase[i])
+                        * rot_pids[i].drift_amp;
+                }
+                target_euler.x += rot_off[0];
+                target_euler.z = wrap_angle_pi(target_euler.z + rot_off[1]);
+            }
             Vec3::new(
                 self.fx
                     .pid_rot_x
@@ -3333,8 +3354,8 @@ impl DcCore {
             }
         }
 
-        // Retail `0x1009f1ad..0x1009f278`: minimum 3.75 m 3D separation guard (`sqrt(dx^2+dy^2+dz^2)`).
-        delayed_pos.z += s.offset_car.z;
+        // Retail `0x1009f1ad..0x1009f2af`: minimum 3.75 m 3D separation guard (`sqrt(dx^2+dy^2+dz^2)`)
+        // on `delayed_pos` directly (`offset_car.z` is applied only inside `stat_pos` at `0x1009f037`).
         let diff_3d = car_center - delayed_pos;
         let dist_3d = diff_3d.length();
         if dist_3d < 3.75 && f64::from(dist_3d) > 0.01 {
@@ -3551,12 +3572,14 @@ impl DcCore {
                 self.pose.fov_deg = fov;
             }
             DcAutoFovMode::Hysteresis => {
-                // Retail `0x1009f89a..0x1009f999`: skips trigger re-eval while active (except
-                // resetting if live FOV changed externally), and lerps from live FOV toward target.
+                // Retail `0x1009f89a..0x1009f999`: clears `active` when `pose.fov_deg == target_fov`,
+                // skips trigger re-eval while active, and eases out from live `pose.fov_deg` toward
+                // `target_fov` by `clamp(elapsed / 7.0, 0, 1)`.
                 if self.fx.autofov_hyst_active
-                    && (self.pose.fov_deg - self.fx.autofov_hyst_last_fov).abs() > 1e-4
+                    && (self.pose.fov_deg - self.fx.autofov_hyst_target_fov).abs() <= 1e-6
                 {
                     self.fx.autofov_hyst_active = false;
+                    self.fx.autofov_hyst_elapsed = 0.0;
                 }
                 let ahead_pos = ctx
                     .car_autofov_ahead
@@ -3564,28 +3587,26 @@ impl DcCore {
                 let d_ahead = (ahead_pos - self.pose.pos).length().max(0.1);
                 let w_cur = 2.0 * d_ahead * (self.pose.fov_deg.to_radians() * 0.5).tan();
                 let fov_ideal = (2.0 * (range / (2.0 * d_ahead)).atan()).to_degrees();
-                if !self.fx.autofov_hyst_active && range - w_cur > 2.0 {
-                    self.fx.autofov_hyst_target_fov =
-                        (fov_ideal * if d_ahead > 10.0 { 1.2 } else { 1.0 }).clamp(min_f, max_f);
-                    self.fx.autofov_hyst_elapsed = 0.0;
-                    self.fx.autofov_hyst_active = true;
-                } else if !self.fx.autofov_hyst_active && range - w_cur < 2.0 {
-                    self.fx.autofov_hyst_target_fov = (fov_ideal * 0.8).clamp(min_f, max_f);
-                    self.fx.autofov_hyst_elapsed = 0.0;
-                    self.fx.autofov_hyst_active = true;
-                }
-                if self.fx.autofov_hyst_active {
-                    if dt > 0.0 {
-                        self.fx.autofov_hyst_elapsed += dt;
-                        let u = (self.fx.autofov_hyst_elapsed / 7.0).clamp(0.0, 1.0);
-                        self.pose.fov_deg = (self.pose.fov_deg
-                            + (self.fx.autofov_hyst_target_fov - self.pose.fov_deg) * u)
-                            .clamp(min_f, max_f);
-                        if u >= 1.0 {
-                            self.fx.autofov_hyst_active = false;
-                        }
+                if !self.fx.autofov_hyst_active {
+                    if range - w_cur > 2.0 {
+                        self.fx.autofov_hyst_target_fov =
+                            (fov_ideal * if d_ahead > 10.0 { 1.2 } else { 1.0 }).clamp(min_f, max_f);
+                        self.fx.autofov_hyst_elapsed = 0.0;
+                        self.fx.autofov_hyst_active = true;
+                    } else if range - w_cur < 2.0 {
+                        self.fx.autofov_hyst_target_fov = (fov_ideal * 0.8).clamp(min_f, max_f);
+                        self.fx.autofov_hyst_elapsed = 0.0;
+                        self.fx.autofov_hyst_active = true;
                     }
-                    self.fx.autofov_hyst_last_fov = self.pose.fov_deg;
+                }
+                self.fx.autofov_hyst_target_fov =
+                    self.fx.autofov_hyst_target_fov.clamp(min_f, max_f);
+                if self.fx.autofov_hyst_active && dt > 0.0 {
+                    self.fx.autofov_hyst_elapsed += dt;
+                    let u = (self.fx.autofov_hyst_elapsed / 7.0).clamp(0.0, 1.0);
+                    self.pose.fov_deg = (self.pose.fov_deg
+                        + (self.fx.autofov_hyst_target_fov - self.pose.fov_deg) * u)
+                        .clamp(min_f, max_f);
                 }
             }
             DcAutoFovMode::Pid => {
@@ -4087,9 +4108,223 @@ mod tests {
         // Retail u = 100 / 200 = 0.5 -> x = 50.0 (not 0.0)
         assert!((core.pose.pos.x - 50.0).abs() < 1e-3, "got x={}", core.pose.pos.x);
 
-        // T4C-L1-16: Empty slice helpers must not panic & car_rel_yaw_deg uses car_mat.row1 vs delta
+        // T4C-L1-16: Empty slice helpers must not panic & car_rel_yaw_deg sign (`0x1009d248`)
         assert_eq!(sample_pos_linear(&[], 1.0), Vec3::ZERO);
         assert_eq!(sample_rot_linear(&[], 1.0).0, Vec3::ZERO);
         assert_eq!(sample_play_linear(&[], 1.0).pos, Vec3::ZERO);
+        let mut p_yaw = DcCamPose {
+            pos: Vec3::ZERO,
+            ..Default::default()
+        };
+        let car_m_x = DcMat3::from_rows(Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::Z);
+        p_yaw.update_car_projection(Vec3::new(0.0, 1.0, 0.0), car_m_x, 16.0 / 9.0);
+        assert!(
+            (p_yaw.car_rel_yaw_deg - (-90.0)).abs() < 1e-3,
+            "v1=(1,0), v2=(0,1) must give -90 deg per 0x1009d248, got {}",
+            p_yaw.car_rel_yaw_deg
+        );
+
+        // Reg R1 discriminating tests (`T4C-L1-7-ESDF`, `T4C-L1-7-XBOX-LATCH`, `T4C-L1-7-XBOX-SIGN`,
+        // `T4C-L1-8 AnglePID`, `T4C-L1-9-DRIFT`, `T4C-L1-10-CHASEZ`, `T4C-L1-12` X/Y, `T4C-L1-14` Hysteresis).
+        // 1. ESDF Flying sensitivity single 60x scaling (not 3600x)
+        let mut c_esdf = DcCore::new(DcPaths::new(None, std::path::Path::new("out/tmp/dc_reg1_esdf")));
+        c_esdf.config.freecam_type = DcFreecamType::Esdf;
+        c_esdf.config.freecam_mode = DcFreecamMode::Flying;
+        c_esdf.config.esdf_sensitivity_fb = 0.08;
+        c_esdf.activate_camera(DcCameraId::Freecam, &car, None, true);
+        let dt60 = 1.0 / 60.0;
+        let ctx60 = DcFrameContext {
+            dt_s: dt60,
+            replay_time_s: dt60,
+            is_replay: true,
+            replay_paused: false,
+            stage_id: 41,
+            car,
+            car_chase_offset: None,
+            car_helmet_ahead: None,
+            ..ctx_fc
+        };
+        c_esdf.tick(
+            &ctx60,
+            &DcFreecamInput {
+                move_fwd: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            (c_esdf.freecam.fly_fb.vel - 0.08).abs() < 1e-4,
+            "1 tick at sens=0.08, dt=1/60 must be 0.08 m/s (not 4.8), got {}",
+            c_esdf.freecam.fly_fb.vel
+        );
+
+        // 2. XBOX two-flag trigger latch (`0x1002ae93..0x1002afbd`) & pitch/pan opposite signs
+        c_esdf.config.freecam_type = DcFreecamType::Xbox;
+        c_esdf.config.xbox_speed_sensitivity = 0.25;
+        c_esdf.freecam.xbox_trig_vel = 0.1;
+        c_esdf.freecam.xbox_trig_dir_pos = true;
+        c_esdf.freecam.xbox_trig_was_idle = false;
+        let lt_in = DcFreecamInput {
+            xbox_lt: 1.0,
+            ..Default::default()
+        };
+        c_esdf.tick(&ctx60, &lt_in);
+        assert_eq!(c_esdf.freecam.xbox_trig_vel, 0.0, "crossing zero clamps to 0");
+        c_esdf.tick(&ctx60, &lt_in);
+        assert_eq!(
+            c_esdf.freecam.xbox_trig_vel, 0.0,
+            "holding LT after crossing zero must stay clamped at 0 until triggers release"
+        );
+        c_esdf.tick(&ctx60, &DcFreecamInput::default()); // idle release frame
+        c_esdf.tick(&ctx60, &lt_in);
+        assert!(
+            (c_esdf.freecam.xbox_trig_vel - (-0.25)).abs() < 1e-5,
+            "after idle release, LT reverses to -0.25, got {}",
+            c_esdf.freecam.xbox_trig_vel
+        );
+        c_esdf.freecam.reset_velocities();
+        c_esdf.pose.pos = Vec3::ZERO;
+        c_esdf.pose.set_euler(Vec3::ZERO);
+        c_esdf.config.freecam_mode = DcFreecamMode::Static;
+        c_esdf.tick(
+            &ctx60,
+            &DcFreecamInput {
+                xbox_ly: 1.0,
+                xbox_ry: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(c_esdf.pose.euler.x > 0.0, "+ly must pitch positive per 0x1002ab89");
+        assert!(c_esdf.pose.pos.z < 0.0, "+ry must pan -row2 per 0x1002ada3");
+
+        // 3. AnglePID wrap-around across +-PI (`0x100a01b0`)
+        let mut apid = DcPidState::default();
+        let ap = DcPidParams {
+            kp: 4.0,
+            kd: 0.5,
+            a_max: 20.0,
+            ..DcPidParams::default_motion()
+        };
+        let a0 = apid.step_angle(3.10, 0.05, 0.0, &ap);
+        assert!((a0 - 3.10).abs() < 1e-5);
+        let a1 = apid.step_angle(-3.10, 0.05, 0.0, &ap);
+        assert!(
+            a1.abs() > 2.5,
+            "AnglePID must take short path across +-PI, got {a1}"
+        );
+
+        // 4. Cam360 drift gated by pid_pos_enabled & (pid_rot_enabled && Car mode)
+        c_esdf.activate_camera(DcCameraId::Cam360, &car, None, true);
+        c_esdf.set_cam_mode(true, &car);
+        c_esdf.settings_mut().framing_pos = Vec3::ZERO;
+        c_esdf.settings_mut().framing_pitch_rad = 0.0;
+        c_esdf.settings_mut().framing_yaw_rad = 0.0;
+        c_esdf.settings_mut().cam360_mode = Dc360Mode::Static;
+        c_esdf.settings_mut().cam360_pivot = Vec3::ZERO;
+        c_esdf.settings_mut().pid_pos_enabled = false;
+        c_esdf.settings_mut().pid_pos_drift = true;
+        c_esdf.settings_mut().pid_pos_x.drift_amp = 5.0;
+        c_esdf.settings_mut().pid_pos_x.drift_freq = 2.0;
+        c_esdf.settings_mut().pid_rot_enabled = true;
+        c_esdf.settings_mut().pid_rot_drift = true;
+        c_esdf.settings_mut().pid_rot_x.drift_amp = 1.0;
+        c_esdf.settings_mut().pid_rot_x.drift_freq = 2.0;
+        c_esdf.tick(&ctx60, &DcFreecamInput::default());
+        let expected_h = c_esdf.settings().cam360_height_m;
+        let expected_r = c_esdf.settings().cam360_radius_m;
+        assert!(
+            (c_esdf.pose.pos.z - expected_h).abs() < 1e-4
+                && (c_esdf.pose.pos.x.hypot(c_esdf.pose.pos.y) - expected_r).abs() < 1e-3,
+            "pid_pos_drift must not perturb pos when !pid_pos_enabled"
+        );
+        let exact_look = dc_vec_to_euler(c_esdf.pose.pos, Vec3::ZERO);
+        assert!(
+            (c_esdf.pose.euler - exact_look).length() < 1e-4,
+            "pid_rot_drift must not perturb rot in Static mode"
+        );
+
+        // 5. Chase delayed_pos ignores offset_car.z (`0x1009f037` vs `0x1009f1ed`)
+        c_esdf.activate_camera(DcCameraId::Chase, &car, None, true);
+        c_esdf.settings_mut().offset_car = Vec3::new(0.0, 0.0, 2.0);
+        c_esdf.settings_mut().framing_pos = Vec3::ZERO;
+        c_esdf.settings_mut().framing_pitch_rad = 0.0;
+        c_esdf.car_data.point_center = [0.0; 3];
+        c_esdf.fx.chase_blend_alpha = 1.0;
+        let ch_ctx = DcFrameContext {
+            replay_paused: true,
+            car: sample_car(Vec3::ZERO, 0.0, 10.0),
+            car_chase_offset: Some(sample_car(Vec3::new(0.0, 3.5, 0.0), 0.0, 5.0)),
+            ..ctx60
+        };
+        c_esdf.tick(&ch_ctx, &DcFreecamInput::default());
+        assert!(
+            c_esdf.pose.pos.z.abs() < 1e-4 && (c_esdf.pose.pos.y - 3.75).abs() < 1e-3,
+            "delayed_pos must NOT include offset_car.z and must push 3.5m -> 3.75m, got {:?}",
+            c_esdf.pose.pos
+        );
+
+        // 6. Helmet Stage 1090 gaze aims toward (1117.98, 337.19, 133.15), not swapped (337.19, 1117.98)
+        c_esdf.activate_camera(DcCameraId::Helmet, &car, None, true);
+        c_esdf.car_data.cam_internal_pos = [0.0; 3];
+        c_esdf.fx.helmet_ee_1090_blend = 1.0;
+        let h1090 = DcFrameContext {
+            replay_paused: true,
+            stage_id: 1090,
+            car: sample_car(Vec3::new(1000.0, 337.19, 133.15), 0.0, 2600.0),
+            ..ctx60
+        };
+        c_esdf.tick(&h1090, &DcFreecamInput::default());
+        let expected_1090 = dc_vec_to_euler(
+            Vec3::new(1000.0, 337.19, 133.15),
+            Vec3::new(1117.98, 337.19, 133.15),
+        );
+        assert!(
+            (c_esdf.pose.euler.z - expected_1090.z).abs() < 1e-3,
+            "Helmet 1090 yaw must point to X=1117.98, Y=337.19 (got {}, expected {})",
+            c_esdf.pose.euler.z,
+            expected_1090.z
+        );
+
+        // 7. AutoFOV Mode 2 Hysteresis eases out from live FOV, does not retrigger while active,
+        //    and resets once `pose.fov_deg == target_fov` (`0x1009f89a..0x1009f999`).
+        c_esdf.activate_camera(DcCameraId::Roadside, &car, None, true);
+        c_esdf.set_cam_mode(true, &car);
+        c_esdf.settings_mut().auto_fov_mode = DcAutoFovMode::Hysteresis;
+        c_esdf.settings_mut().auto_fov_min = 10.0;
+        c_esdf.settings_mut().auto_fov_max = 80.0;
+        c_esdf.pose.pos = Vec3::ZERO;
+        c_esdf.pose.fov_deg = 70.0;
+        let mut af_ctx = DcFrameContext {
+            dt_s: 0.2,
+            replay_time_s: 1.0,
+            replay_paused: false,
+            car: sample_car(Vec3::new(0.0, 200.0, 0.0), 0.0, 200.0),
+            ..ctx60
+        };
+        c_esdf.tick(&af_ctx, &DcFreecamInput::default());
+        assert!(c_esdf.fx.autofov_hyst_active);
+        let fov_step1 = c_esdf.pose.fov_deg;
+        let el_step1 = c_esdf.fx.autofov_hyst_elapsed;
+        assert!(fov_step1 < 70.0 && fov_step1 > 10.0);
+        // Second tick while active advances elapsed without retriggering, easing out from fov_step1
+        af_ctx.replay_time_s = 1.2;
+        c_esdf.tick(&af_ctx, &DcFreecamInput::default());
+        assert!(c_esdf.fx.autofov_hyst_active);
+        assert!(
+            c_esdf.fx.autofov_hyst_elapsed > el_step1 + 0.15,
+            "hysteresis must not retrigger while active (el1={el_step1}, el2={})",
+            c_esdf.fx.autofov_hyst_elapsed
+        );
+        // Ease-out from fov_step1 toward 10.0 by u=elapsed/7.0 differs strictly from linear 70 -> 10
+        assert!(c_esdf.pose.fov_deg < fov_step1);
+        // Once elapsed >= 7.0, FOV reaches target_fov and next tick resets elapsed cleanly (`0x1009f89a`)
+        for i in 0..36 {
+            af_ctx.replay_time_s = 1.4 + i as f32 * 0.2;
+            c_esdf.tick(&af_ctx, &DcFreecamInput::default());
+        }
+        assert!((c_esdf.pose.fov_deg - c_esdf.fx.autofov_hyst_target_fov).abs() < 1e-4);
+        af_ctx.dt_s = 0.0;
+        af_ctx.replay_paused = true;
+        c_esdf.tick(&af_ctx, &DcFreecamInput::default());
+        assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
     }
 }

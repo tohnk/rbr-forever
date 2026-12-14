@@ -749,8 +749,8 @@ impl DcKeyBinding {
     }
 }
 
-/// Human-readable key label for a Win32 Virtual-Key code matching `0x1000fb20..0x100117fc`,
-/// `.rdata 0x100e1288..0x100e1708`, and `GetKeyNameTextA` (`0x1003a106..0x1003a240`).
+/// Human-readable key label for a Win32 Virtual-Key code matching `0x10001000..0x10002cc0`
+/// (`std::map` at `0x101076b4`, 170 entries checked before `GetKeyNameTextA` at `0x10039ff0..0x1003a106`).
 #[must_use]
 pub fn vk_display_name(vk: u32) -> String {
     match vk {
@@ -758,7 +758,9 @@ pub fn vk_display_name(vk: u32) -> String {
         0x02 => "RBUTTON".to_string(),
         0x03 => "CANCEL".to_string(),
         0x04 => "MBUTTON".to_string(),
-        0x08 => "Backspace".to_string(),
+        0x05 => "XBUTTON1".to_string(),
+        0x06 => "XBUTTON2".to_string(),
+        0x08 => "BACK".to_string(),
         0x09 => "TAB".to_string(),
         0x0C => "CLEAR".to_string(),
         0x0D => "ENTER".to_string(),
@@ -766,6 +768,7 @@ pub fn vk_display_name(vk: u32) -> String {
         0x11 => "CTRL".to_string(),
         0x12 => "ALT".to_string(),
         0x13 => "PAUSE".to_string(),
+        0x14 => "CAPS".to_string(),
         0x15 => "KANA/HANGUL".to_string(),
         0x16 => "IME ON".to_string(),
         0x17 => "JUNJA".to_string(),
@@ -778,12 +781,12 @@ pub fn vk_display_name(vk: u32) -> String {
         0x1E => "ACCEPT".to_string(),
         0x1F => "MODECHANGE".to_string(),
         0x20 => "SPACE".to_string(),
-        0x21 => "Page Up".to_string(),
-        0x22 => "Page Down".to_string(),
+        0x21 => "PGUP".to_string(),
+        0x22 => "PGDN".to_string(),
         0x23 => "END".to_string(),
-        0x24 => "Home".to_string(),
-        0x25 => "Left".to_string(),
-        0x26 => "Up".to_string(),
+        0x24 => "HOME".to_string(),
+        0x25 => "LEFT".to_string(),
+        0x26 => "UP".to_string(),
         0x27 => "RIGHT".to_string(),
         0x28 => "DOWN".to_string(),
         0x29 => "SELECT".to_string(),
@@ -853,8 +856,8 @@ pub fn vk_display_name(vk: u32) -> String {
         0xF9 => "EREOF".to_string(),
         0xFA => "PLAY".to_string(),
         0xFB => "ZOOM".to_string(),
-        0xFC => "PA1".to_string(),
-        0xFD => "OEM_CLEAR".to_string(),
+        0xFD => "PA1".to_string(),
+        0xFE => "OEM_CLEAR".to_string(),
         _ => "Unknown".to_string(),
     }
 }
@@ -900,7 +903,7 @@ const DC_HOTKEYS_HEADER: &str = "\
 # Freecam hotkeys do not support Ctrl or Shift modifiers.\n\
 # \n\
 # \n\
-# -------------------------------- END ------------------------------\n\n";
+# -------------------------------- END ------------------------------\n\n\n";
 
 /// Complete table of 26 `hotkeys.dc.toml` action bindings (`0x10035a60` / `0x1003cf60`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1687,8 +1690,18 @@ mod tests {
         assert_eq!(vk_display_name(0x6A), "MULTIPLY");
         assert_eq!(vk_display_name(0x7C), "F13");
         assert_eq!(vk_display_name(0xBA), "OEM_1");
-        assert_eq!(vk_display_name(0x08), "Backspace");
-        assert_eq!(vk_display_name(0x21), "Page Up");
+        assert_eq!(vk_display_name(0x05), "XBUTTON1");
+        assert_eq!(vk_display_name(0x06), "XBUTTON2");
+        assert_eq!(vk_display_name(0x08), "BACK");
+        assert_eq!(vk_display_name(0x14), "CAPS");
+        assert_eq!(vk_display_name(0x21), "PGUP");
+        assert_eq!(vk_display_name(0x22), "PGDN");
+        assert_eq!(vk_display_name(0x24), "HOME");
+        assert_eq!(vk_display_name(0x25), "LEFT");
+        assert_eq!(vk_display_name(0x26), "UP");
+        assert_eq!(vk_display_name(0xFC), "Unknown");
+        assert_eq!(vk_display_name(0xFD), "PA1");
+        assert_eq!(vk_display_name(0xFE), "OEM_CLEAR");
         assert_eq!(vk_display_name(0xFF), "Unknown");
 
         hk.set(
@@ -1705,6 +1718,7 @@ mod tests {
 
         let toml = hk.to_toml_string();
         assert!(toml.contains("# Factory hotkey are shown in decimal values."));
+        assert!(toml.contains("# -------------------------------- END ------------------------------\n\n\n"));
         assert!(toml.contains("vkCode = 121\n"));
         assert!(toml.contains("alt = true\n"));
         let (parsed, migrated) = DcHotkeys::parse_toml(&toml);

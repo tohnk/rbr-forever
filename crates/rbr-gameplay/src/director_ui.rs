@@ -39,6 +39,7 @@ pub mod dc_vk {
     pub const DOWN: u32 = 0x28;
     pub const F1: u32 = 0x70;
     pub const F2: u32 = 0x71;
+    pub const F3: u32 = 0x72;
     pub const F7: u32 = 0x76;
     pub const F8: u32 = 0x77;
     pub const F9: u32 = 0x78;
@@ -631,7 +632,7 @@ impl DcController {
                             self.core.cycle_memorial_scene();
                             true
                         }
-                        dc_vk::F7 => true,
+                        dc_vk::F7 if self.core.memorial_active => true,
                         _ => false,
                     }
                 } else {
@@ -834,7 +835,8 @@ impl DcController {
                 }
             }
             DcHotkeyAction::ToggleShowCompass => {
-                if self.core.active && self.core.run_mode() == DcRunMode::Setup {
+                // Retail `0x100434b8`: aborts when `g_GameMode == 1` (Driving); Replay-only.
+                if is_replay && self.core.active && self.core.run_mode() == DcRunMode::Setup {
                     self.core.show_compass = !self.core.show_compass;
                     true
                 } else {
@@ -907,10 +909,17 @@ impl DcController {
         }
         if self.core.active {
             for action in DcHotkeyAction::ALL {
+                // Retail `0x100434b8` (`ToggleShowCompass`), `0x100435d5` (`ToggleShowHotkeys`),
+                // `0x10043658` (`ToggleShowHelp`), and `0x1001b359` (`ChangeCamNext`/`Previous`)
+                // abort in Driving (`!is_replay`).
                 if !is_replay
                     && matches!(
                         action,
-                        DcHotkeyAction::ToggleShowHelp | DcHotkeyAction::ToggleShowHotkeys
+                        DcHotkeyAction::ToggleShowHelp
+                            | DcHotkeyAction::ToggleShowHotkeys
+                            | DcHotkeyAction::ToggleShowCompass
+                            | DcHotkeyAction::ChangeCamNext
+                            | DcHotkeyAction::ChangeCamPrevious
                     )
                 {
                     continue;
@@ -1292,7 +1301,7 @@ impl DcController {
                 row(
                     DcMenuItemKind::ChaseHeight,
                     "Height [m]",
-                    format!("{:.1}", s.framing_pos.z),
+                    format!("{:.2}", s.framing_pos.z),
                     self.lang_tip("chaseCamMenu", "height", "Chase mount height."),
                     true,
                 ),
@@ -3149,13 +3158,39 @@ mod tests {
         ctl.hotkeys_mgr.on_key_up(dc_vk::ALT);
         assert!(ctl.core.active);
 
-        // T4C-L2-3: Driving F9 Freecam must NOT allow F1/F2 Help/Hotkeys or CameraSelect switching
+        // T4C-L2-3 & REG1-L2-2: Driving F9 Freecam must NOT allow F1/F2/F3 or TAB/Shift+TAB switching
         ctl.on_key_down(dc_vk::F1, false, false);
         assert!(!ctl.on_key_up(dc_vk::F1, &car, None, 41, false, false));
         assert!(!ctl.core.show_help);
         ctl.on_key_down(dc_vk::F2, false, false);
         assert!(!ctl.on_key_up(dc_vk::F2, &car, None, 41, false, false));
         assert!(!ctl.core.show_hotkeys);
+        assert!(!ctl.wants_vk_now(dc_vk::F3, false, false));
+        assert!(!ctl.wants_vk_now(dc_vk::TAB, false, false));
+        assert!(!ctl.on_key_down(dc_vk::F3, false, false));
+        assert!(!ctl.on_key_up(dc_vk::F3, &car, None, 41, false, false));
+        assert!(!ctl.core.show_compass, "F3 must not toggle Car Compass in Driving");
+        assert!(!ctl.on_key_down(dc_vk::TAB, false, false));
+        // Rebinding ToggleShowCompass to F7 (with RunDbgFunction unbound) must NOT claim F7 in Driving Freecam
+        ctl.core.hotkeys.set(
+            DcHotkeyAction::RunDbgFunction,
+            rbr_formats::directorscut::DcKeyBinding::new(0, false, false),
+        );
+        ctl.core.hotkeys.set(
+            DcHotkeyAction::ToggleShowCompass,
+            rbr_formats::directorscut::DcKeyBinding::new(dc_vk::F7, false, false),
+        );
+        assert!(!ctl.wants_vk_now(dc_vk::F7, false, false));
+        ctl.core.hotkeys.set(
+            DcHotkeyAction::RunDbgFunction,
+            DcHotkeyAction::RunDbgFunction.default_binding(),
+        );
+        ctl.core.hotkeys.set(
+            DcHotkeyAction::ToggleShowCompass,
+            DcHotkeyAction::ToggleShowCompass.default_binding(),
+        );
+        // Group 2 F7 must only be consumed when memorial_active
+        assert!(!ctl.on_key_up(dc_vk::F7, &car, None, 41, true, false));
         ctl.core.show_main_menu = true;
         ctl.hotkeys_mgr.logged_actions.clear();
         ctl.on_key_down(dc_vk::RIGHT, false, false);
@@ -3194,7 +3229,8 @@ mod tests {
         assert_eq!(framing[3].label, "Position Left / Right [m]");
         let head = ctl.build_menu_rows(DcMenuId::HeadPosition);
         assert_eq!(head[0].label, "Move left/right [m]");
-        // Chase "Height [m]" (`0x1005ef76`) binds `framing_pos.z` with 1-decimal display & [-1, 10] clamp.
+        // Chase "Height [m]" (`0x1005ef76` / `"%.2f"` `0x10072540`) binds `framing_pos.z`
+        // with 2-decimal display & [-1, 10] clamp.
         ctl.core.activate_camera(DcCameraId::Chase, &car, None, true);
         ctl.sync_root_menu();
         let chase_rows = ctl.build_menu_rows(DcMenuId::CameraRoot(DcCameraId::Chase));
@@ -3204,7 +3240,7 @@ mod tests {
             .find(|(_, r)| r.kind == DcMenuItemKind::ChaseHeight)
             .expect("chase height row");
         assert_eq!(h_row.label, "Height [m]");
-        assert_eq!(h_row.value, "-0.2"); // -0.15 formatted to 1 decimal
+        assert_eq!(h_row.value, "-0.15"); // -0.15 formatted to 2 decimals ("%.2f")
         ctl.menu_stack[0].1 = h_idx;
         ctl.menu_adjust_selected(1, &car, None, true);
         assert!((ctl.core.settings().framing_pos.z - (-0.10)).abs() < 1e-5);

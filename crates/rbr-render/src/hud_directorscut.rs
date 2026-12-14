@@ -426,10 +426,10 @@ pub(crate) fn draw_directorscut_overlay(
         }
     }
 
-    // 10. 10-Page Tutorial Overlay (`0x10087960`, `0x1008e1f0`)
+    // 10. 10-Page Tutorial Overlay (`0x10087960`, `0x1008e1f0`, `DT_WORDBREAK` `0x1000ee50`)
     if let Some(tut) = &dc.tutorial {
         let w = (sw * 0.62).clamp(440.0 * unit, 820.0 * unit);
-        let h = (sh * 0.72).clamp(360.0 * unit, 600.0 * unit);
+        let h = (sh * 0.78).clamp(400.0 * unit, 640.0 * unit);
         let x = (sw - w) * 0.5;
         let y = (sh - h) * 0.5;
         b.rect(x, y, w, h, dc_rgba(0, 0, 0, 210));
@@ -452,13 +452,25 @@ pub(crate) fn draw_directorscut_overlay(
             tut.page_count
         );
         b.text(x + 20.0 * unit, cy, &header, 1.75 * unit, col_yellow);
-        cy += 30.0 * unit;
-        for line in tut.body.lines() {
-            if cy + 18.0 * unit > y + h - 42.0 * unit {
+        cy += 28.0 * unit;
+        let max_text_w = (w - 40.0 * unit).max(120.0 * unit);
+        let avail_h = (y + h - 42.0 * unit - cy).max(40.0 * unit);
+        let mut body_scale = 1.15 * unit;
+        let mut wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
+        let mut line_step = 18.5 * unit;
+        if !wrapped.is_empty() && (wrapped.len() as f32) * line_step > avail_h {
+            body_scale = (body_scale * 0.88).max(0.85 * unit);
+            wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
+            line_step = (avail_h / wrapped.len() as f32).clamp(12.0 * unit, 17.0 * unit);
+        }
+        for line in &wrapped {
+            if cy + line_step * 0.85 > y + h - 38.0 * unit {
                 break;
             }
-            b.text(x + 20.0 * unit, cy, line, 1.15 * unit, col_white);
-            cy += 19.0 * unit;
+            if !line.is_empty() {
+                b.text(x + 20.0 * unit, cy, line, body_scale, col_white);
+            }
+            cy += line_step;
         }
         if tut.show_pacenote_illustration && atlas.has_logos {
             let iw = (w * 0.55).min(380.0 * unit);
@@ -623,6 +635,52 @@ fn draw_dc_compass(
     b.text(cx - lw * 0.5, cy + diam * 0.5 + 4.0 * unit, lbl, 1.05 * unit, col_white);
 }
 
+/// Word-wraps multi-paragraph text to `max_w` using the caller's font-width metric
+/// (matching `ID3DXFont::DrawTextA` `DT_WORDBREAK` at `DirectorsCut.dll!0x1000ee50`).
+fn wrap_dc_lines<F>(body: &str, max_w: f32, mut measure: F) -> Vec<String>
+where
+    F: FnMut(&str) -> f32,
+{
+    let mut out = Vec::new();
+    for para in body.split('\n') {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in trimmed.split_whitespace() {
+            if !cur.is_empty() {
+                let mut cand = String::with_capacity(cur.len() + 1 + word.len());
+                cand.push_str(&cur);
+                cand.push(' ');
+                cand.push_str(word);
+                if measure(&cand) <= max_w {
+                    cur = cand;
+                    continue;
+                }
+                out.push(std::mem::take(&mut cur));
+            }
+            if measure(word) <= max_w {
+                cur.push_str(word);
+            } else {
+                for ch in word.chars() {
+                    let mut cand = cur.clone();
+                    cand.push(ch);
+                    if !cur.is_empty() && measure(&cand) > max_w {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                    cur.push(ch);
+                }
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +701,84 @@ mod tests {
         assert!(atlas.has_compass);
         assert_eq!((atlas.width, atlas.height), (2560, 1024));
         assert_eq!(atlas.rgba.len(), 2560 * 1024 * 4);
+    }
+
+    #[test]
+    fn reg1_l2_3_tutorial_word_wrap_fits_modal_width_and_height_all_resolutions() {
+        let page2 = "No Modifications Allowed\n\
+            Direct modification, decompilation, or reverse engineering of the software is strictly prohibited.\n\n\
+            RallySimFans plugin compatibility note\n\
+            This plugin should only be used with RallySimFans, where its compatibility has been tested and guaranteed.\n\n\
+            No Unauthorized Distribution or Commercial Use\n\
+            Redistribution, sale, or commercial exploitation of the software without prior written consent is not allowed.\n\n\
+            Modding Etiquette\n\
+            Do not use graphic mods that alter the original appearance of third-party stages or vehicles if the original creators do not want these modifications.\n\n\
+            Proper Attribution\n\
+            If your videos could imply that you or someone associated with you created third - party content, it's crucial to clearly attribute the original creators to avoid any confusion regarding authorship.";
+
+        for (sw, sh) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0)] {
+            let unit = (sh / 720.0).clamp(0.75, 2.5);
+            let w = (sw * 0.62).clamp(440.0 * unit, 820.0 * unit);
+            let h = (sh * 0.78).clamp(400.0 * unit, 640.0 * unit);
+            let max_w = w - 40.0 * unit;
+            let scale = 1.15 * unit;
+            // Conservative upper-bound proportional char width (~6.0 px per char at scale=1.0).
+            let measure = |s: &str| s.chars().count() as f32 * 6.0 * scale;
+            let wrapped = wrap_dc_lines(page2, max_w, measure);
+            assert!(
+                wrapped.len() > 14,
+                "long Page 2 paragraphs must wrap into multiple lines"
+            );
+            for ln in &wrapped {
+                assert!(
+                    measure(ln) <= max_w + 1e-3,
+                    "wrapped line exceeds modal width {max_w}: {ln:?}"
+                );
+            }
+            assert!(
+                wrapped.iter().any(|l| l.contains("authorship.")),
+                "last sentence must survive wrapping"
+            );
+            let bw = (w - 32.0 * unit).min(460.0 * unit);
+            let bh = bw * (149.0 / 1024.0);
+            let avail_h = h - (14.0 * unit + bh + 12.0 * unit + 28.0 * unit) - 42.0 * unit;
+            let fitted_step = (avail_h / wrapped.len() as f32).clamp(12.0 * unit, 17.0 * unit);
+            assert!(
+                (wrapped.len() as f32) * fitted_step <= avail_h + 1.0,
+                "wrapped Page 2 must fit vertically inside modal at {sw}x{sh}"
+            );
+
+            // End-to-end HudBatch vertex bounds check with real DejaVuSans.ttf font metrics:
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let mut batch = HudBatch::new_for_test(sw, sh, &mut verts, &mut inds);
+            let atlas = DirectorsCutHudAtlas::empty();
+            let dc = DirectorsCutOverlay {
+                active: true,
+                tutorial: Some(DcHudTutorialPanel {
+                    page_idx: 1,
+                    page_count: 10,
+                    title: "Important Notes on using RBR Directors Cut".to_string(),
+                    body: page2.to_string(),
+                    show_pacenote_illustration: false,
+                    show_compass_example: false,
+                    show_fov_near_example: false,
+                    example_menu: None,
+                    example_action_note: None,
+                }),
+                ..Default::default()
+            };
+            draw_directorscut_overlay(&mut batch, &dc, &atlas, sw, sh);
+            assert!(!verts.is_empty());
+            let modal_left = (sw - w) * 0.5;
+            let modal_right = modal_left + w;
+            for v in &verts {
+                let px = (v.pos[0] + 1.0) * 0.5 * sw;
+                assert!(
+                    px >= modal_left - 2.0 && px <= modal_right + 2.0,
+                    "Tutorial Page 2 glyph clipped outside modal [{modal_left}, {modal_right}] at {sw}x{sh}: px={px}"
+                );
+            }
+        }
     }
 }
