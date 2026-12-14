@@ -844,9 +844,10 @@ impl EngineSynth {
         // camera loudness scale (`0.65` Interior, `0.125` Chase/TV, `0.05` Bumper/Bonnet) scales
         // legacy `.eng` engine, `Turbo`, `EnviormentalReflections`, and detached-door bleed.
         let cam_scale = crate::mixer::retail_engine_cam_scale(params);
-        // Retail `RBR!0x004ced33..0x004ced49`: capture pre-cabin-LP engine PCM (`CDXEngine+0x20df8`)
-        // for open/detached door reflection bleed (`RBR!0x004b13a1..0x004b1509`).
-        self.last_unfiltered_eng = compressed * amp_engine * cam_scale;
+        // Retail `RBR!0x004ced33..0x004ced49` & `0x004b12eb..0x004b1509` (`A3a-O3-8`): capture
+        // pre-cabin-LP, pre-`AMP::Engine` MixScale PCM (`CDXEngine+0x20df8` / `+0xdf8`) scaled by
+        // `cam_scale` (`[esi+0x1d8]`) for trackside wall reflections and detached-door bleed.
+        self.last_unfiltered_eng = compressed * cam_scale;
 
         // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
         //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
@@ -903,12 +904,13 @@ impl EngineSynth {
             0.0
         };
 
-        // 4. Authentic `Audio/Cars/Effects/trans.wav` gearbox/diff whine (`RBR!0x004b0fe1`, `0x004b1010`):
-        //    active in gear while moving, scaled by `audio.ini [AMP::SOUNDS]` transmission gains.
+        // 4. Authentic `Audio/Cars/Effects/trans.wav` gearbox/diff whine (`RBR!0x004d3040..0x004d3209`,
+        //    `A3a-O3-4`): strictly interior-only (`bInsideCar != 0`); stops completely in exterior views.
         let speed_mps = sanitize_f32(params.speed_mps, 0.0)
             .abs()
             .max(sanitize_f32(params.wheel_speed_kmh, 0.0).abs() / 3.6);
-        let trans_out = if params.gear_idx != 1
+        let trans_out = if interior_view
+            && params.gear_idx != 1
             && speed_mps > 0.5
             && trans_atten > 1e-4
             && amp_trans > 1e-4
@@ -917,7 +919,6 @@ impl EngineSynth {
             let pitch = (0.55 + (speed_mps / 45.0).clamp(0.0, 1.45)) * doppler_pitch;
             let gain = (speed_mps / 32.0).clamp(0.0, 1.0)
                 * (0.05 + 0.09 * load)
-                * if interior_view { 1.0 } else { 0.45 }
                 * trans_atten
                 * amp_trans;
             trloop.next_sample(pitch, sr) * gain
@@ -996,6 +997,10 @@ impl EngineSynth {
         s.off_load = vec![layer];
         s.reset();
         s
+    }
+
+    pub(crate) fn attach_trans_loop_for_test(&mut self, clip: AudioClip) {
+        self.trans_loop = MechanicalLoop::from_clip(clip, None);
     }
 }
 

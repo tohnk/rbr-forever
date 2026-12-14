@@ -1137,8 +1137,14 @@ pub struct ChassisStepReport {
     pub toi_rollback_triggered: bool,
     /// Minimum non-bendable swept TOI observed on this substep (`2.0` if none, `0.0..=1.0` when rolled back).
     pub min_toi: f32,
-    /// Discrete hard/breakable impact events emitted for 64-zone `CarDamageHandler::apply_impact` (`0x004f12a0`).
+    /// Discrete hard/breakable/scrape impact events emitted for 64-zone `CarDamageHandler::apply_impact` (`0x004f12a0`).
     pub impact_events: Vec<ChassisImpactEvent>,
+    /// `true` when any resting/bendable scrape contact emitted a `CSigCarDamage` signal (`0x004ec140 -> 0x004f12a0`, `A2-O3-2`).
+    pub scrape_emitted_signal: bool,
+    /// `true` when any resting/bendable scrape contact deformed a 64-zone body panel (`A2-O3-2`).
+    pub scrape_did_deform: bool,
+    /// `true` when any resting/bendable scrape contact triggered catastrophic engine kill (`A2-O3-2`).
+    pub scrape_catastrophic_kill: bool,
 }
 
 /// Generates the 20-point 3D rally chassis hull contact grid in car `_VF` space from
@@ -1393,19 +1399,22 @@ fn compute_resting_or_bendable_force(
     }
 
     let mg = mass_kg * 9.81;
-    let (k_n, f_n) = if !is_bendable {
+    // Exact `RBR!0x0052bb88` (`comiss [esi+0x14], 0.0; jbe 0x52bbe3`, `A2-O3-4`): only `+BENDABLE`
+    // surfaces with `eHigh > 0.0` use the foliage spring (`k = eLow`, cap `min(eHigh, 5*m*g)`)
+    // without synthetic `5000`/`250` floors; `eHigh <= 0.0` (including NGP-zeroed `Metal_Barrier`
+    // `id=64`) falls through to the hard resting stiffness branch (`m*g / 0.03`, cap `1.5*m*g`).
+    let (k_n, f_n) = if is_bendable && bend_max_force_n > 0.0 {
+        let k = bend_stiffness_n_m.max(0.0);
+        let cap = bend_max_force_n;
+        let f = (penetration_m * k * sep_ramp)
+            .min(cap * sep_ramp)
+            .min(5.0 * mg * sep_ramp);
+        (k, f)
+    } else {
         // Hard surface resting stiffness `m*g / 0.03`, capped at `1.5 * m * g` (`14.715 * m`).
         let pen_clamped = penetration_m.min(0.02);
         let k = mg / 0.03;
         let f = (pen_clamped * k * sep_ramp).min(1.5 * mg * sep_ramp);
-        (k, f)
-    } else {
-        // `+BENDABLE` foliage/sapling (`FUN_0052b9f0` lines 80-90): `k = eLow`, cap `min(eHigh, 5*m*g)`.
-        let k = bend_stiffness_n_m.max(5_000.0);
-        let cap = bend_max_force_n.max(250.0);
-        let f = (penetration_m * k * sep_ramp)
-            .min(cap * sep_ramp)
-            .min(5.0 * mg * sep_ramp);
         (k, f)
     };
 
@@ -2574,15 +2583,52 @@ fn step_chassis_collision_static_core(
         report,
     );
 
-    // Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`) over all hard contacts,
-    // plus bendable foliage spring/drag forces, evaluated from post-impulse velocities.
-    for c in &contacts {
+    // Retail `CBody` caps per-step resting/bendable contact slots at `8` (`RBR!0x004fbf00`:
+    // `cmp eax, 0x8; jae 0x4fbf2b`, `A2-O3-1`) and runs `0x00525500 -> 0x0052be51 -> 0x004ec140`
+    // at `720 Hz` (`RBR!0x005274ca`, `NGP!0x1004e417` `dt = 1/720 s`; `A2-O3-3`).
+    const RETAIL_MAX_RESTING_CONTACTS: usize = 8;
+    const RETAIL_MAX_PENETRATION_PUSHES: usize = 8;
+    let resting_slice = &contacts[..contacts.len().min(RETAIL_MAX_RESTING_CONTACTS)];
+    let has_resting_contact = resting_slice.iter().any(|c| {
+        matches!(
+            c.hit.object_kind,
+            CollisionObjectKind::Terrain
+                | CollisionObjectKind::RigidProp
+                | CollisionObjectKind::BendableProp
+        )
+    });
+    let scrape_ticks: u32 = if has_resting_contact && dt.is_finite() && dt > 0.0 {
+        let total_ticks = damage.scrape_tick_accum + dt * 720.0;
+        let ticks = (total_ticks.floor() as u32).min(32);
+        damage.scrape_tick_accum = (total_ticks - ticks as f32).clamp(0.0, 1.0);
+        ticks
+    } else {
+        damage.scrape_tick_accum = 0.0;
+        0
+    };
+
+    // Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`) over up to `8` contacts,
+    // plus bendable foliage spring/drag forces (`BendableProp` or `SURFACE_FLAG_BENDABLE`),
+    // evaluated from post-impulse velocities.
+    for c in resting_slice {
         let normal = c.normal_d.as_vec3();
         let r = c.r_d.as_vec3();
         let mat = &c.hit.surface.material;
+        let is_bendable = matches!(c.hit.object_kind, CollisionObjectKind::BendableProp)
+            || (mat.flags & SURFACE_FLAG_BENDABLE) != 0;
         let f_contact = match c.hit.object_kind {
-            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {
+            CollisionObjectKind::Terrain
+            | CollisionObjectKind::RigidProp
+            | CollisionObjectKind::BendableProp => {
+                if is_bendable {
+                    report.active_contacts += 1;
+                }
                 let v_c = *linear_vel + angular_vel.cross(r);
+                let (bend_k, bend_cap) = if is_bendable {
+                    (mat.restitution_low, mat.restitution_high)
+                } else {
+                    (0.0, 0.0)
+                };
                 let f_rest = compute_resting_or_bendable_force(
                     c.pen,
                     normal,
@@ -2591,42 +2637,25 @@ fn step_chassis_collision_static_core(
                     dt,
                     mat.coll_my_low,
                     mat.coll_my_high,
-                    0.0,
-                    0.0,
-                    false,
+                    bend_k,
+                    bend_cap,
+                    is_bendable,
                 );
                 *total_force += f_rest;
                 *total_torque += r.cross(f_rest);
                 Some(f_rest)
             }
-            CollisionObjectKind::BendableProp => {
-                report.active_contacts += 1;
-                let v_c = *linear_vel + angular_vel.cross(r);
-                let f_bend = compute_resting_or_bendable_force(
-                    c.pen,
-                    normal,
-                    v_c,
-                    safe_mass,
-                    dt,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    mat.restitution_low,
-                    mat.restitution_high,
-                    true,
-                );
-                *total_force += f_bend;
-                *total_torque += r.cross(f_bend);
-                Some(f_bend)
-            }
             _ => None,
         };
         // Exact `RBR!0x0052bb8a..0x0052bc45 -> 0x0052bdf5..0x0052be51 -> 0x004ec140` (`A2-O2-1`,
-        // `R1-A2-2`): both hard resting contacts AND `+BENDABLE` prop contacts feed
-        // `0.08 * |F_contact|` into `ApplyImpact` (`0x004f12a0`) and spawn detached panels.
+        // `R1-A2-2`, `A2-O3-2`, `A2-O3-3`): both hard resting contacts AND `+BENDABLE` contacts feed
+        // `0.08 * |F_contact|` into `ApplyImpact` (`0x004f12a0`) at `720 Hz`, propagating
+        // `CSigCarDamage` impulse/deform/catastrophic flags and detached panels.
         if let Some(f_c) = f_contact {
             let f_mag = f_c.length();
             if f_mag > 0.0
                 && f_mag.is_finite()
+                && scrape_ticks > 0
                 && let Some(hull) = chassis_hull
             {
                 let (dmg_z, def_z) = if c.damage_zone_id != 0 || c.deform_zone_id != 0 {
@@ -2634,25 +2663,58 @@ fn step_chassis_collision_static_core(
                 } else {
                     hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
                 };
-                let res = crate::damage_graph::apply_scrape_impact_64zone(
-                    damage, dmg_z, def_z, f_mag, safe_mass,
-                );
-                for panel in res.newly_detached {
-                    let id = *next_dynamic_prop_id;
-                    *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
-                    push_dynamic_prop(
-                        dynamic_props,
-                        DynamicPropBody::new_detached_panel(
-                            id,
-                            panel,
-                            car_origin,
-                            cog_val,
-                            rot,
-                            *linear_vel,
-                            *angular_vel,
-                            bounds,
-                        ),
+                let scrape_imp = f_mag * crate::damage_graph::SCRAPE_IMPULSE_SCALE;
+                let mut contact_emitted_signal = false;
+                for _ in 0..scrape_ticks {
+                    let res = crate::damage_graph::apply_scrape_impact_64zone(
+                        damage, dmg_z, def_z, f_mag, safe_mass,
                     );
+                    if res.did_deform {
+                        report.scrape_did_deform = true;
+                    }
+                    if res.catastrophic_kill {
+                        report.scrape_catastrophic_kill = true;
+                    }
+                    if res.emitted_signal {
+                        report.scrape_emitted_signal = true;
+                        report.peak_impulse_ns = report.peak_impulse_ns.max(scrape_imp);
+                        report.total_impulse_ns += scrape_imp;
+                        contact_emitted_signal = true;
+                    }
+                    for panel in res.newly_detached {
+                        let id = *next_dynamic_prop_id;
+                        *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
+                        push_dynamic_prop(
+                            dynamic_props,
+                            DynamicPropBody::new_detached_panel(
+                                id,
+                                panel,
+                                car_origin,
+                                cog_val,
+                                rot,
+                                *linear_vel,
+                                *angular_vel,
+                                bounds,
+                            ),
+                        );
+                    }
+                }
+                if contact_emitted_signal {
+                    let surf_id = if c.hit.surface.layer_blend < 0.5 {
+                        c.hit.surface.surface_id_0
+                    } else {
+                        c.hit.surface.surface_id_1
+                    };
+                    report.impact_events.push(ChassisImpactEvent {
+                        damage_zone_id: dmg_z,
+                        deform_zone_id: def_z,
+                        impulse_ns: scrape_imp,
+                        local_pos: c.local_pos_vf,
+                        normal: c.hit.surface.normal,
+                        world_pos: c.hit.surface.position,
+                        surface_material_id: surf_id,
+                        legacy_zone: c.zone,
+                    });
                 }
             }
         }
@@ -2688,17 +2750,19 @@ fn step_chassis_collision_static_core(
         *total_torque += r.cross(f);
     }
 
-    // Pass 3: Multi-contact penetration projection (`RichardBurnsRally_SSE.exe!0x004fb890`).
+    // Pass 3: Multi-contact penetration projection (`RichardBurnsRally_SSE.exe!0x004fb890`,
+    // capped at `8` pushes per `0x004fb863`: `cmp edx, 0x8; jae 0x4fb888`, `A2-O3-1`).
     if !hard_pushes.is_empty() {
+        let pushes = &hard_pushes[..hard_pushes.len().min(RETAIL_MAX_PENETRATION_PUSHES)];
         let mut sum = Vec3::ZERO;
-        for &p in &hard_pushes {
+        for &p in pushes {
             sum += p;
         }
         let len_sq = sum.length_squared();
         if len_sq > 1.0e-5 {
             let dir = sum / len_sq.sqrt();
             let mut max_proj = 0.0f32;
-            for &p in &hard_pushes {
+            for &p in pushes {
                 max_proj = max_proj.max(p.dot(dir));
             }
             let corr = max_proj.clamp(0.0, MAX_PENETRATION_CORRECTION_M);
@@ -2852,7 +2916,8 @@ fn solve_hard_and_breakable_contacts(
         if !matches!(
             c.hit.object_kind,
             CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp
-        ) {
+        ) || (c.hit.surface.material.flags & SURFACE_FLAG_BENDABLE) != 0
+        {
             continue;
         }
         report.active_contacts += 1;
@@ -2885,7 +2950,7 @@ fn solve_hard_and_breakable_contacts(
                 jt_acc: Vec3::ZERO,
             });
         }
-        if c.pen > 0.005 {
+        if c.pen > 0.005 && hard_pushes.len() < 8 {
             hard_pushes.push(normal * (c.pen - 0.005));
         }
     }
@@ -3528,7 +3593,7 @@ fn solve_hard_and_breakable_contacts(
                     },
                 );
             }
-        } else if ps.max_pen > 0.005 {
+        } else if ps.max_pen > 0.005 && hard_pushes.len() < 8 {
             hard_pushes.push(ps.max_pen_normal * (ps.max_pen - 0.005));
         }
     }
@@ -6617,5 +6682,46 @@ mod tests {
                 sim_light.state.damage.damage_rng_seed
             );
         }
+    }
+
+    #[test]
+    fn a2_o3_4_bendable_ehigh_branch_matches_retail_0x52bb88() {
+        // Small bendable (`eLow < 5000`, `eHigh < 250`) uses exact `eLow`/`eHigh` without synthetic floor.
+        let f_small_bend = compute_resting_or_bendable_force(
+            0.05,
+            Vec3::X,
+            Vec3::ZERO,
+            1200.0,
+            1.0 / 300.0,
+            0.5,
+            0.5,
+            1000.0,
+            80.0,
+            true,
+        );
+        assert!(
+            (f_small_bend.x - 50.0).abs() < 1e-3,
+            "A2-O3-4: k=1000 * 0.05 must equal 50 N (no 5000/250 floor), got {}",
+            f_small_bend.x
+        );
+        // Zero-eHigh bendable (`eHigh == 0`) branches `RBR!0x0052bb88` (`jbe 0x52bbe3`) to hard resting spring.
+        let f_zero_ehigh = compute_resting_or_bendable_force(
+            0.01,
+            Vec3::X,
+            Vec3::ZERO,
+            1200.0,
+            1.0 / 300.0,
+            0.5,
+            0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        let expected_hard = 0.01 * (1200.0 * 9.81 / 0.03);
+        assert!(
+            (f_zero_ehigh.x - expected_hard).abs() < 1.0,
+            "A2-O3-4: eHigh==0 must fall through to hard resting spring ({expected_hard} N), got {}",
+            f_zero_ehigh.x
+        );
     }
 }

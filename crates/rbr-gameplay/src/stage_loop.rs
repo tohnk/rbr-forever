@@ -549,6 +549,10 @@ pub struct StageSession {
     /// has fired (`[CHUD+0x144] = 0`). While `is_rally_school && !rally_school_start_triggered`,
     /// `CHUD::UpdateTimer` (`0x00573ea3`) leaves `race_time_s` / `hud_clock_s` paused (`R1-A4-1`).
     pub rally_school_start_triggered: bool,
+    /// `true` when the stage has an authored `.dls` `Start (21)` trigger (or synthetic/BTB markers);
+    /// `false` on `.dls` files omitting `Start (21)` such as Rally School `B6` (`track-79_M.dls`,
+    /// `RBR!0x00478594` keeps `[CHUD+0x144]` paused at `0.0 s`; `A4-O3-1`).
+    pub has_authored_start_marker: bool,
     /// Unpaused running-phase elapsed time (`CGameTimer` `[0x1659b70]+0x40`, `RBR!0x004a0290`),
     /// independent of Rally School `[CHUD+0x144]` HUD timer pause (`0x004e9b1e` 5.0 s retirement guard).
     stage_elapsed_s: f32,
@@ -638,25 +642,34 @@ impl StageSession {
             .ok()
             .and_then(|b| DlsFile::parse(&b).ok());
 
-        let (markers, callout_notes, control_notes, stop_control_sphere) = if let Some(dls) = &dls_opt
-        {
-            let m = dls
-                .stage_markers()
-                .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
-            (
-                m,
-                dls.callout_notes_for_runtime(),
-                dls.callout_control_notes(),
-                dls.stop_control_sphere,
-            )
-        } else {
-            (
-                synth_markers(&driveline, initial_proj.distance_m),
-                Vec::new(),
-                Vec::new(),
-                None,
-            )
-        };
+        let (markers, has_authored_start, callout_notes, control_notes, stop_control_sphere) =
+            if let Some(dls) = &dls_opt {
+                // Retail `RBR!0x00476180`, `0x004761d0 -> 0x0050ad40`, `0x00476620` (`A1-O3-4`/`A4-O3-1`):
+                // resolve Start (21), Finish (22 -> driveline total length), and Split (23) independently
+                // instead of falling back to `synth_markers` when `Finish (22)` is omitted.
+                let fallback_fin = {
+                    let len = driveline.total_length_m();
+                    (len.is_finite() && len > 0.0).then_some(len)
+                };
+                let m = dls
+                    .stage_markers_with_fallback(fallback_fin)
+                    .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
+                (
+                    m,
+                    dls.start_marker_m().is_some(),
+                    dls.callout_notes_for_runtime(),
+                    dls.callout_control_notes(),
+                    dls.stop_control_sphere,
+                )
+            } else {
+                (
+                    synth_markers(&driveline, initial_proj.distance_m),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+            };
 
         let catalog = PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
         let mut pacenotes = PaceNoteScheduler::new(callout_notes, catalog);
@@ -672,6 +685,7 @@ impl StageSession {
             start_pos_phys,
             skip_countdown,
         );
+        sess.has_authored_start_marker = has_authored_start;
         sess.stop_control_sphere = stop_control_sphere;
         sess
     }
@@ -784,6 +798,7 @@ impl StageSession {
             is_championship_rally: false,
             is_rally_school: false,
             rally_school_start_triggered: false,
+            has_authored_start_marker: true,
             stage_elapsed_s: 0.0,
             rally_false_starts_prior: 0,
             stop_control_sphere: None,
@@ -1081,6 +1096,42 @@ impl StageSession {
             }
         }
         Ok(())
+    }
+
+    /// Checks retail passive CFH banner eligibility (`RBR!0x004e9af0..0x004e9c65` -> `0x004e7730`,
+    /// `A4-O3-2`): gated strictly on running state, `stage_elapsed_s >= 5.0` (`CGameTimer >= 5.0`),
+    /// non-retiring, and `0x004e7730` ground/speed/lock, WITHOUT manual CFH's `[CHUD+0x140] >= 2.0 s`
+    /// (`TooEarly`) or `8.5 s` cooldown (`0x0056a620..0x0056a669`).
+    #[must_use]
+    pub fn can_show_cfh_prompt_with_ground(
+        &self,
+        linear_vel_phys: Vec3,
+        ground: Option<CallForHelpGroundProbe>,
+    ) -> bool {
+        if !matches!(self.phase, StagePhase::Running)
+            || self.is_retire_armed()
+            || !self.stage_elapsed_s.is_finite()
+            || self.stage_elapsed_s < 5.0
+        {
+            return false;
+        }
+        if let Some(probe) = ground
+            && probe.is_resetting_or_locked
+        {
+            return false;
+        }
+        let speed_mps = linear_vel_phys.length();
+        if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
+            return false;
+        }
+        if let Some(probe) = ground
+            && !probe.allow_cfh_anywhere
+            && let Some((low_bit15, high_bit15)) = probe.hit_flags
+            && (low_bit15 || (probe.is_inverted && high_bit15))
+        {
+            return false;
+        }
+        true
     }
 
     /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
@@ -1680,6 +1731,7 @@ impl StageSession {
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
             let dist = self.projection.distance_m;
             if self.is_rally_school
+                && self.has_authored_start_marker
                 && !self.rally_school_start_triggered
                 && dist > self.markers.start_m
             {
@@ -1987,12 +2039,10 @@ impl StageSession {
                         } else if self.rollover_timer_s > FEW_WHEELS_CFH_PROMPT_S
                             || self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
                         {
-                            self.cfh_prompt_active = self
-                                .can_call_for_help_with_ground(
-                                    vehicle.linear_vel_phys,
-                                    self.last_cfh_ground_probe,
-                                )
-                                .is_ok();
+                            self.cfh_prompt_active = self.can_show_cfh_prompt_with_ground(
+                                vehicle.linear_vel_phys,
+                                self.last_cfh_ground_probe,
+                            );
                         } else {
                             self.cfh_prompt_active = false;
                         }
@@ -4053,6 +4103,112 @@ mod tests {
             "R1-A4-1: clock must tick after crossing Start (21) (race={}, hud={})",
             school.race_time_s,
             school.hud_clock_s
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r3_a4_1_and_2_dls_finish_fallback_and_passive_cfh_prompt() {
+        use crate::driveline::DrivelineSample;
+        use rbr_formats::dls::DlsStageMarkers;
+
+        let samples: Vec<DrivelineSample> = (0..=100)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32 * 5.0), 0.0),
+                tangent: Vec3::new(0.0, -1.0, 0.0),
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let track = DrivelineTrack::from_samples(samples);
+        let mk_sess = |markers: DlsStageMarkers, has_authored_start: bool| {
+            let mut s = StageSession::from_parts(
+                "track-test".into(),
+                85,
+                track.clone(),
+                markers,
+                PaceNoteScheduler::new(Vec::new(), PaceNoteCatalog::load_from_game_root(Path::new(""))),
+                Vec3::new(0.0, 0.0, 0.5),
+                false,
+            );
+            s.has_authored_start_marker = has_authored_start;
+            s
+        };
+
+        // A4-O3-1a: Real `track-85_M` (Start=21 present, Finish=22 absent) & `track-79_M` (Start=21 absent, Finish=22 present).
+        let game_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let t85 = game_root.join("Maps/track-85_M");
+        if t85.with_extension("dls").is_file() {
+            let sess85 = StageSession::load_for_stage(&game_root, &t85, Vec3::ZERO, true);
+            assert!(
+                sess85.has_authored_start_marker
+                    && sess85.markers.start_m > 1.0
+                    && sess85.markers.finish_m > sess85.markers.start_m,
+                "A4-O3-1: track-85_M (Start-only DLS) must preserve authored start_m and fallback finish_m ({:?})",
+                sess85.markers
+            );
+        }
+        let t79 = game_root.join("Maps/track-79_M");
+        if t79.with_extension("dls").is_file() {
+            let sess79 = StageSession::load_for_stage(&game_root, &t79, Vec3::ZERO, true);
+            assert!(
+                !sess79.has_authored_start_marker,
+                "A4-O3-1: track-79_M (Finish-only DLS) must record has_authored_start_marker == false"
+            );
+        }
+
+        // A4-O3-1b: Finish-only Rally School stage (`has_authored_start_marker == false`) MUST
+        // keep `[CHUD+0x144]` paused at `0.0 s` even after crossing `dist > 0`!
+        let m_start = DlsStageMarkers {
+            start_m: 25.0,
+            split1_m: None,
+            split2_m: None,
+            finish_m: 500.0,
+            stop_control_m: None,
+        };
+        let mut sess_b6 = mk_sess(
+            DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: None,
+                split2_m: None,
+                finish_m: 400.0,
+                stop_control_m: None,
+            },
+            false,
+        );
+        sess_b6.is_rally_school = true;
+        sess_b6.reset();
+        let mut car = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -50.0, 0.5),
+            ..VehicleState::default()
+        };
+        for w in &mut car.wheels {
+            w.grounded = true;
+        }
+        for _ in 0..10 {
+            let _ = sess_b6.update(&car, &CarInputs::default(), 1.0 / 60.0);
+        }
+        assert!(
+            !sess_b6.has_authored_start_marker
+                && !sess_b6.rally_school_start_triggered
+                && sess_b6.race_time_s == 0.0,
+            "A4-O3-1: Rally School stage missing Start(21) must keep [CHUD+0x144] paused at 0.0 s (got {})",
+            sess_b6.race_time_s
+        );
+
+        // A4-O3-2 (`RBR!0x004966a0..0x00496809`): passive `cfh_prompt_active` banner MUST remain
+        // decoupled from manual `TooEarly` (`hud_clock < 2.0`) and `CooldownActive` (`age < 8.5 s`).
+        let mut cfh_sess = mk_sess(m_start, true);
+        cfh_sess.phase = StagePhase::Running;
+        cfh_sess.stage_elapsed_s = 6.0;
+        cfh_sess.hud_clock_s = 1.0; // manual CFH would be TooEarly
+        cfh_sess.outside_assistance_age_s = 3.0; // manual CFH would be CooldownActive
+        assert!(
+            cfh_sess.can_show_cfh_prompt_with_ground(Vec3::ZERO, None),
+            "A4-O3-2: passive CFH prompt must be eligible despite hud_clock<2s and cooldown<8.5s"
+        );
+        cfh_sess.stage_elapsed_s = 4.0;
+        assert!(
+            !cfh_sess.can_show_cfh_prompt_with_ground(Vec3::ZERO, None),
+            "A4-O3-2: passive CFH prompt must still respect stage_elapsed_s >= 5.0 s"
         );
     }
 }

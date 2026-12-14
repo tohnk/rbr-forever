@@ -271,8 +271,10 @@ fn engine_loops_have_no_seam_pop_discontinuities() {
             rms(&mono),
             max_idx as f32 / 48_000.0,
         );
+        // `A3a-O3-7` (`RBR!0x004ab070`) correctly silences stock `wind.wav` in live exterior views,
+        // leaving `Saxo.eng` exterior chase idle at its authentic ~0.0019 RMS.
         assert!(
-            rms(&mono) > 0.002,
+            rms(&mono) > 0.001,
             "unexpectedly silent audio for {} ({}) @ {rpm} RPM",
             car,
             engine.engine_bank_label
@@ -919,26 +921,32 @@ fn outer_r3_a3_o3_1_and_2_fmod_mutes_wind_all_views_and_environmental_reflection
     .with_ambient_clips(ambient);
     mixer.prepare(48_000.0);
 
-    // `A3-O3-2` (`NGP.dll!0x100b32f6..0x100b3305`): whenever `event:/wind` is loaded (`56/57` banks),
-    // NGP mutes `CSoundMgr+0x10738` (`wind.wav`) to `0.003f` (`-50.4 dB`) across ALL views,
-    // including exterior Chase/Bonnet!
-    mixer.params = AudioVehicleParams {
-        engine_rpm: 0.0,
-        engine_running: false,
-        speed_mps: 35.0,
-        wind_ambient: 1.0,
-        interior_view: false,
-        tv_cam_active: false,
-        master_volume: 1.0,
-        ..AudioVehicleParams::default()
-    };
-    let mut out = vec![0.0f32; 9_600 * 2];
-    mixer.mix_interleaved(&mut out, 2);
-    assert!(
-        rms(&out[4_800..]) < 0.002,
-        "A3-O3-2: FMOD event:/wind must mute stock wind.wav to 0.003 (-50.4 dB) in exterior view (rms={:.5})",
-        rms(&out[4_800..])
-    );
+    // `A3-O3-2` (`NGP.dll!0x100b32f6..0x100b3305`) + `A3a-O3-7` (`RBR!0x004ab097..0x004ab13a`):
+    // whenever `event:/wind` is loaded (`56/57` banks), NGP mutes `CSoundMgr+0x10738` (`wind.wav`)
+    // to `0.003f` (`-50.4 dB`) across ALL views (including live interior speed wind and exterior
+    // replay weather wind). Zero `engine` gain so FMOD's own `event:/wind` doesn't mask stock `wind.wav`.
+    mixer.mixer_gains.engine = 0.0;
+    mixer.mixer_gains.effects = 1.0;
+    for (interior_view, in_replay) in [(false, false), (true, false), (false, true)] {
+        mixer.params = AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            speed_mps: 35.0,
+            wind_ambient: 1.0,
+            interior_view,
+            in_replay,
+            tv_cam_active: false,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        };
+        let mut out = vec![0.0f32; 9_600 * 2];
+        mixer.mix_interleaved(&mut out, 2);
+        assert!(
+            rms(&out[4_800..]) < 0.002,
+            "A3-O3-2: FMOD event:/wind must mute stock wind.wav to 0.003 (-50.4 dB) (interior={interior_view}, replay={in_replay}, rms={:.5})",
+            rms(&out[4_800..])
+        );
+    }
 
     // `A3-O3-1` (`NGP.dll!0x100b325e..0x100b329d`): whenever FMOD `event:/engine_int` is active,
     // NGP mutes `CSoundMgr+0x1073c` (`EnviormentalReflections`) to `0.003f` (`-50.4 dB`), muting

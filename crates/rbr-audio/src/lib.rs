@@ -1982,11 +1982,14 @@ impl AudioEngine {
             let listener_atten = ((inv - inv_max) / (1.0 - inv_max)).clamp(0.0, 1.0);
             let gain = (0.80 * self.audio_ini.amp.horn * listener_atten).clamp(0.0, 1.0);
             if gain > 1e-4 {
-                self.play_exterior_one_shot_panned_bus(
+                // Retail `RBR!0x004d5bf0` never calls `0x004d4870` (`1000 Hz` interior LP),
+                // so an active siren stays unfiltered across exterior->interior camera cuts (`A3a-O3-1`).
+                self.play_stage_one_shot_bus(
                     Arc::clone(clip),
                     gain,
                     1.0,
                     0.0,
+                    false,
                     DistanceBus::None,
                 );
             }
@@ -2297,7 +2300,9 @@ impl AudioEngine {
         let idx = self.next_idx(self.sfx.impacts_birdstrike.len());
         let clip = Arc::clone(&self.sfx.impacts_birdstrike[idx]);
         let gain = (0.78 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
-        self.play_one_shot_panned(clip, gain, 1.0, 0.0);
+        // Retail `RBR!0x004b2ca2..0x004b2cb5` (`A3a-O3-6`): `MinDistance = 3.0 m`, `MaxDistance = 5.0 m`,
+        // no `0x004d4870` interior LP.
+        self.play_stage_one_shot_bus(clip, gain, 1.0, 0.0, false, DistanceBus::Birdstrike);
         true
     }
 
@@ -2747,6 +2752,7 @@ impl AudioEngine {
         self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = frame.interior_view;
         self.last_in_replay = true;
+        self.vehicle_paused = frame.paused;
         let rpm = sanitize_f32(frame.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
         let throttle = sanitize_f32(frame.throttle, 0.0).clamp(0.0, 1.0);
         let brake = sanitize_f32(frame.brake, 0.0).clamp(0.0, 1.0);
@@ -3488,10 +3494,6 @@ impl AudioEngine {
         self.play_one_shot_on_bus(clip, gain, pitch, 0.0, VoiceBus::Stage);
     }
 
-    fn play_one_shot_panned(&self, clip: Arc<AudioClip>, gain: f32, pitch: f32, pan: f32) {
-        self.play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
-    }
-
     fn play_exterior_one_shot_panned_bus(
         &self,
         clip: Arc<AudioClip>,
@@ -3895,8 +3897,9 @@ fn load_ambient_clips(
         .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
         .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/wind.wav")))
         .or_else(|| load_dat_clip(dat, "ambient/wind.wav"));
-    let crowd = load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav"))
-        .or_else(|| load_dat_clip(dat, "ambient/crowd.wav"));
+    // Retail `RichardBurnsRally_SSE.exe` has 0 references to `ambient/crowd.wav` (`A3a-O3-9`;
+    // only `DirectorsCut.dll` plays its own `crowd1.wav` ambient loop).
+    let crowd = None;
 
     // Ambient forest birds (`Audio/Ambient/europe.ini`, loose RSF overrides `audio.dat`!).
     let mut birds = Vec::new();
@@ -6997,6 +7000,68 @@ OutsideVolume = 0.0
                 1,
                 "A3a-O2-5: legacy bov bank must contain only [CAR::OTHER].Valve (1 clip, excluding unused BlowOffValve2.wav), got {}",
                 sfx.bov.len()
+            );
+        }
+    }
+
+    #[test]
+    fn full_game_outer_r3_a3a_1_2_6_siren_replay_pause_and_birdstrike() {
+        let mut engine = AudioEngine::new(Path::new(""), "test", true);
+
+        // A3a-O3-2: `update_replay_frame` MUST propagate `frame.paused` into `self.vehicle_paused`.
+        let mut rf = ReplayAudioFrame {
+            engine_rpm: 3000.0,
+            paused: true,
+            ..ReplayAudioFrame::default()
+        };
+        engine.update_replay_frame(&rf);
+        assert!(
+            engine.vehicle_paused,
+            "A3a-O3-2: update_replay_frame(paused=true) must sync self.vehicle_paused"
+        );
+        rf.paused = false;
+        engine.update_replay_frame(&rf);
+        assert!(
+            !engine.vehicle_paused,
+            "A3a-O3-2: update_replay_frame(paused=false) must clear self.vehicle_paused"
+        );
+
+        // A3a-O3-1: `trigger_spectator_siren` must push a 2D one-shot (`exterior_origin == false`)
+        // so interior cameras do not attenuate it through the 1000 Hz cabin low-pass.
+        let dc = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5; 256],
+        });
+        engine.sfx.siren = Some(Arc::clone(&dc));
+        engine.sfx.impacts_birdstrike = vec![Arc::clone(&dc)];
+        engine.trigger_spectator_siren();
+        {
+            let mut inner = engine.mailbox.inner.lock().expect("lock mailbox");
+            let (_, cmd) = inner.queue.pop_back().expect("siren enqueued");
+            let AudioCommand::PlayOneShot {
+                exterior_origin, ..
+            } = cmd
+            else {
+                panic!("expected PlayOneShot for siren");
+            };
+            assert!(
+                !exterior_origin,
+                "A3a-O3-1: spectator siren must have exterior_origin=false (2D unattenuated)"
+            );
+        }
+
+        // A3a-O3-6: `trigger_birdstrike` must tag `DistanceBus::Birdstrike` (`3..5 m` rolloff).
+        assert!(engine.trigger_birdstrike(2));
+        {
+            let mut inner = engine.mailbox.inner.lock().expect("lock mailbox");
+            let (_, cmd) = inner.queue.pop_back().expect("birdstrike enqueued");
+            let AudioCommand::PlayOneShot { distance_bus, .. } = cmd else {
+                panic!("expected PlayOneShot for birdstrike");
+            };
+            assert_eq!(
+                distance_bus,
+                crate::mixer::DistanceBus::Birdstrike,
+                "A3a-O3-6: birdstrike must route through DistanceBus::Birdstrike"
             );
         }
     }

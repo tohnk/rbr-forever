@@ -72,6 +72,8 @@ pub enum DistanceBus {
     EngineFire = 13,
     /// Retail `RBR!0x004ad2b0` + NGP `0x004ad37e` (`1..5 m`) looping `cooler.wav`.
     CoolerSteam = 14,
+    /// Retail `RBR!0x004b2c50..0x004b2cb5` (`3..5 m`) `[IMPACT::VARIOUS]` birdstrike `birdhit.wav` (`A3a-O3-6`).
+    Birdstrike = 15,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +151,8 @@ struct IngameDistanceEnvelopes {
     impact_shatter: DistanceEnvelope,
     engine_fire: DistanceEnvelope,
     cooler_steam: DistanceEnvelope,
+    birdstrike: DistanceEnvelope,
+    driveshaft_broken: DistanceEnvelope,
 }
 
 impl Default for IngameDistanceEnvelopes {
@@ -173,6 +177,10 @@ impl Default for IngameDistanceEnvelopes {
             impact_shatter: DistanceEnvelope::new(10.0, 50.0, 0.0),
             engine_fire: DistanceEnvelope::new(1.0, 20.0, 0.0),
             cooler_steam: DistanceEnvelope::new(1.0, 5.0, 0.0),
+            // Retail `RBR!0x004b2ca2..0x004b2cb5`: `MinDistance = 3.0 m`, `MaxDistance = 5.0 m`.
+            birdstrike: DistanceEnvelope::new(3.0, 5.0, 0.0),
+            // Retail `CSoundVoice` ctor (`RBR!0x004dcc59..0x004dcc72`): `MinDistance = 1.0 m`, `MaxDistance = 10.0 m`.
+            driveshaft_broken: DistanceEnvelope::new(1.0, 10.0, 0.0),
         }
     }
 }
@@ -250,6 +258,7 @@ impl IngameDistanceEnvelopes {
             DistanceBus::ImpactShatter => self.impact_shatter.eval(dist_m, interior_view),
             DistanceBus::EngineFire => self.engine_fire.eval(dist_m, interior_view),
             DistanceBus::CoolerSteam => self.cooler_steam.eval(dist_m, interior_view),
+            DistanceBus::Birdstrike => self.birdstrike.eval(dist_m, interior_view),
         }
     }
 }
@@ -2302,12 +2311,26 @@ impl MixerState {
         // Exact `RBRControls.dll!0x1000f65f`: fast ~10 ms attack, 150 ms release decay.
         let alpha_grind_att = (1.0 - (-1.0 / (0.010 * f64::from(sr))).exp()) as f32;
         let alpha_grind_rel = (1.0 - (-1.0 / (0.150 * f64::from(sr))).exp()) as f32;
-        let target_wind = (p.wind_ambient * 0.22
-            + ((p.speed_mps - 12.0) / 55.0).clamp(0.0, 1.0) * 0.16)
-            * if p.interior_view { 0.55 } else { 1.0 }
-            * amp.wind
-            * wind_fmod_mute;
-        let target_crowd = p.crowd_level * if p.interior_view { 0.22 } else { 0.36 };
+        // Exact `RBR!0x004ab070..0x004ab13a` (`A3a-O3-7`):
+        // - Live driving + interior (`bInsideCar != 0`): speed-only `clamp(speed * 0.1, 0.1, 1.0)`,
+        //   ignoring weather `wind_ambient`.
+        // - Live driving + exterior (`bInsideCar == 0`): `wind_loop(0.0, 0.0)` -> stopped (`0.0`).
+        // - Replay + exterior (`0x00499900 != 0 && bInsideCar == 0`): weather `wind_ambient`
+        //   (ducked by `smooth_replay_amb_duck`).
+        // - Replay + interior: silenced (`0.0`).
+        let target_wind = if in_replay {
+            if !p.interior_view {
+                p.wind_ambient * 0.22 * amp.wind * wind_fmod_mute
+            } else {
+                0.0
+            }
+        } else if p.interior_view {
+            (p.speed_mps.abs() * 0.1).clamp(0.1, 1.0) * 0.22 * amp.wind * wind_fmod_mute
+        } else {
+            0.0
+        };
+        // Retail `RichardBurnsRally_SSE.exe` has 0 references to `crowd.wav` (`A3a-O3-9`).
+        let target_crowd = 0.0;
         // Retail `RBR!0x004d58f0..0x004d595d` (`RA2-1`): active helicopter camera places the rotor
         // source `DS3DMODE_HEADRELATIVE` at `(0, -1, 0)` (`1 m < 50 m` MinDistance => full `1.0`
         // gain), NEVER attenuated by car-to-camera distance.
@@ -2771,6 +2794,12 @@ impl MixerState {
             //        pop sequencer (`RBR!0x004b0940` -> `0x004af180`): zero RT heap allocations!
             if !p.vehicle_paused {
                 if !self.driveshaft_clips.is_empty() && amp.driveshaft_broken > 1e-4 {
+                    // Retail `RBR!0x004d7678..0x004d76ee` + `CSoundVoice` ctor `0x004dcc59..0x004dcc72`
+                    // (`A3a-O3-3`): broken driveshaft clicks inherit `1..10 m` 3D rolloff.
+                    let ds_atten = self
+                        .distance_envelopes
+                        .driveshaft_broken
+                        .eval(dist_m, p.interior_view);
                     for w in 0..4 {
                         let omega = extras.wheel_broken_omega[w];
                         if omega > 10.0 {
@@ -2799,10 +2828,18 @@ impl MixerState {
                             let pan = v.pan;
                             if let Some(s) = v.next_sample(&self.driveshaft_clips, sr) {
                                 let (pl, pr) = pan_gains(pan);
-                                ext_sfx_l +=
-                                    s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                                ext_sfx_r +=
-                                    s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                                ext_sfx_l += s
+                                    * ds_atten
+                                    * g_effects
+                                    * pl
+                                    * std::f32::consts::SQRT_2
+                                    * self.smooth_vehicle_gate;
+                                ext_sfx_r += s
+                                    * ds_atten
+                                    * g_effects
+                                    * pr
+                                    * std::f32::consts::SQRT_2
+                                    * self.smooth_vehicle_gate;
                             } else {
                                 self.driveshaft_voices[w] = None;
                             }
@@ -3029,10 +3066,17 @@ impl MixerState {
                     self.bird_rng = x;
                     let clip_idx = self.bird_next_idx % self.bird_clips.len();
                     self.bird_next_idx = self.bird_next_idx.wrapping_add(1);
-                    let u0 = ((x >> 8) & 0xFF) as f32 / 255.0;
-                    let pan = (u0 * 2.0 - 1.0) * 0.85;
+                    // Retail `RBR!0x004ab1fd..0x004ab2b9` (`A3a-O3-5`): spawn each bird voice in 3D
+                    // at `listener + (rand%30 - 15, rand%5 + 5, rand%30 - 15)` (`r in [5.0, 23.09] m`)
+                    // with `MinDistance = 5.0 m`, `MaxDistance = 30.0 m` 3D spatial rolloff.
+                    let dx = (((x >> 8) % 30) as f32) - 15.0;
+                    let dy = (((x >> 16) % 5) as f32) + 5.0;
+                    let dz = (((x >> 20) % 30) as f32) - 15.0;
+                    let spawn_r = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let bird_3d_rolloff = DistanceEnvelope::new(5.0, 30.0, 0.0).eval(spawn_r, false);
+                    let pan = (dx / 15.0).clamp(-1.0, 1.0) * 0.85;
                     let atten = (p.camera_distance_m * 0.01).clamp(0.0, 1.0);
-                    let gain = atten * amp.bird;
+                    let gain = atten * amp.bird * bird_3d_rolloff;
                     let slot = self
                         .bird_voices
                         .iter()
@@ -3052,10 +3096,11 @@ impl MixerState {
             }
 
             // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b11cc..0x004b1434`):
-            //     taps ONLY the engine signal (never tyres, wind, rain, helicopter, crowd, or scrape).
-            //     Dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across
-            //     `.dls` spline motion and interior↔exterior switches.
-            let refl_src = 0.5 * (eng_l + eng_r) * g_engine * self.smooth_vehicle_gate;
+            //     taps ONLY the pre-`AMP::Engine` engine signal (`0x004ced33`, `A3a-O3-8`; never
+            //     tyres, wind, rain, helicopter, crowd, or scrape). Dual-tap crossfade
+            //     (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across `.dls` spline
+            //     motion and interior↔exterior switches.
+            let refl_src = self.engine.last_unfiltered_eng() * g_engine * self.smooth_vehicle_gate;
             self.wall_refl_buf[self.wall_refl_write] = if refl_src.is_finite() { refl_src } else { 0.0 };
             if self.wall_refl_xfade_l >= 1.0 && self.wall_refl_tap_l_cur != tap_l {
                 self.wall_refl_tap_l_prev = self.wall_refl_tap_l_cur;
@@ -3864,9 +3909,12 @@ mod tests {
             .next()
             .expect("A3-R4-BLK-1/A3-O4-7: bird voice must spawn under unpaused Replay (in_replay=true, MusicMode::Off) even with OSND_INCAR=true");
         assert_eq!(bird_v.pitch, 1.0, "A3-O4-7: bird pitch must be exact unity 1.0");
+        // `A3a-O3-5` (`RBR!0x004ab1fd..0x004ab2b9`): bird spawns in `[5.0, 23.09] m` with `5..30 m`
+        // DirectSound3D rolloff applied on top of `atten * amp.bird` (`0.72`).
+        let min_rolloff = DistanceEnvelope::new(5.0, 30.0, 0.0).eval(23.1, false);
         assert!(
-            (bird_v.gain - 0.72).abs() < 1e-6,
-            "A3-O4-7: bird gain must be exact atten * amp.bird (0.72), got {}",
+            bird_v.gain >= 0.72 * min_rolloff && bird_v.gain < 0.72,
+            "A3a-O3-5: bird gain must apply 5..30 m 3D rolloff to 0.72 (got {})",
             bird_v.gain
         );
 
@@ -3999,6 +4047,148 @@ mod tests {
         assert!(
             rms_brush > rms_gravel * 3.0,
             "A3a-O2-3: COffroad brush 6 kHz must bypass 1000 Hz interior LP (brush={rms_brush:.4}, gravel={rms_gravel:.4})"
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r3_a3a_3_to_9_mixer_and_engine_parity() {
+        let dc_clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.8; 4096],
+        });
+        let measure_rms = |buf: &[f32]| -> f32 {
+            let half = buf.len() / 2;
+            let e: f32 = buf[half..].iter().map(|s| s * s).sum();
+            (e / (buf.len() - half) as f32).sqrt()
+        };
+
+        // A3a-O3-3 (`RBR!0x004d7678`): broken driveshaft clicks obey `1..10 m` 3D rolloff.
+        let env = IngameDistanceEnvelopes::default();
+        assert_eq!(env.driveshaft_broken.min_distance, 1.0);
+        assert_eq!(env.driveshaft_broken.max_distance, 10.0);
+        assert_eq!(env.driveshaft_broken.eval(15.0, false), 0.0);
+        assert!(env.driveshaft_broken.eval(2.0, false) > 0.3);
+
+        // A3a-O3-6 (`RBR!0x004d4644`): birdstrike impacts obey `3..5 m` 3D rolloff.
+        assert_eq!(env.birdstrike.min_distance, 3.0);
+        assert_eq!(env.birdstrike.max_distance, 5.0);
+        assert_eq!(env.birdstrike.eval(6.0, false), 0.0);
+        assert!(env.birdstrike.eval(3.0, false) > 0.99);
+
+        // A3a-O3-4 (`RBR!0x004d3040..0x004d3209`): `trans.wav` plays strictly inside cabin.
+        let mut eng_int = EngineSynth::from_dc_pcm_for_test(0.0);
+        eng_int.attach_trans_loop_for_test((*dc_clip).clone());
+        let mut eng_ext = EngineSynth::from_dc_pcm_for_test(0.0);
+        eng_ext.attach_trans_loop_for_test((*dc_clip).clone());
+        let p_trans = AudioVehicleParams {
+            engine_rpm: 3000.0,
+            engine_running: true,
+            throttle: 0.7,
+            speed_mps: 30.0,
+            gear_idx: 3,
+            interior_view: true,
+            ..AudioVehicleParams::default()
+        };
+        let mut s_int = 0.0f32;
+        let mut s_ext = 0.0f32;
+        for _ in 0..256 {
+            let (l, _, _) = eng_int.next_stereo_sample_attenuated(
+                &p_trans, 48_000.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0,
+            );
+            s_int = s_int.max(l.abs());
+            let (le, _, _) = eng_ext.next_stereo_sample_attenuated(
+                &AudioVehicleParams {
+                    interior_view: false,
+                    ..p_trans
+                },
+                48_000.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+            );
+            s_ext = s_ext.max(le.abs());
+        }
+        assert!(
+            s_int > 0.01 && s_ext == 0.0,
+            "A3a-O3-4: trans_loop must be audible in interior ({s_int}) and strictly 0.0 in exterior ({s_ext})"
+        );
+
+        // A3a-O3-7 (`RBR!0x004ab070..0x004ab13a`): 4-way live/replay interior/exterior wind matrix.
+        let measure_wind = |interior_view: bool, in_replay: bool, speed_mps: f32, wind_ambient: f32| -> f32 {
+            let mut mx = MixerState::new(
+                48_000.0,
+                EngineSynth::from_dc_pcm_for_test(0.0),
+                [None, None, None],
+                [None, None, None],
+            )
+            .with_ambient_clips(AmbientAudioClips {
+                wind: Some(Arc::clone(&dc_clip)),
+                crowd: Some(Arc::clone(&dc_clip)),
+                ..AmbientAudioClips::default()
+            });
+            mx.prepare(48_000.0);
+            mx.params = AudioVehicleParams {
+                engine_running: false,
+                speed_mps,
+                wind_ambient,
+                crowd_level: 1.0, // A3a-O3-9: crowd must remain 0.0 regardless!
+                interior_view,
+                in_replay,
+                camera_distance_m: 120.0,
+                ..AudioVehicleParams::default()
+            };
+            let mut buf = vec![0.0f32; 4096 * 2];
+            mx.mix_interleaved(&mut buf, 2);
+            measure_rms(&buf)
+        };
+        assert_eq!(
+            measure_wind(false, false, 40.0, 1.0),
+            0.0,
+            "A3a-O3-7/9: live exterior wind AND crowd must both be silent"
+        );
+        assert!(
+            measure_wind(true, false, 20.0, 0.0) > 0.05,
+            "A3a-O3-7: live interior wind must follow speed even when wind_ambient == 0"
+        );
+        assert!(
+            measure_wind(false, true, 0.0, 1.0) > 0.05,
+            "A3a-O3-7: replay exterior wind must play weather wind_ambient"
+        );
+        assert_eq!(
+            measure_wind(true, true, 40.0, 1.0),
+            0.0,
+            "A3a-O3-7: replay interior wind must be silent"
+        );
+
+        // A3a-O3-8 (`RBR!0x004b12eb..0x004b1509`): trackside wall reflection & detached-door bleed
+        // tap MixScale PCM BEFORE `AMP::Engine`, so setting `amp.engine = 0.0` leaves them active!
+        let mut mx = MixerState::new(
+            48_000.0,
+            EngineSynth::from_dc_pcm_for_test(0.5),
+            [None, None, None],
+            [None, None, None],
+        );
+        mx.prepare(48_000.0);
+        mx.amp_sounds.engine = 0.0;
+        mx.amp_sounds.environmental_reflections = 1.0;
+        mx.params = AudioVehicleParams {
+            engine_rpm: 4000.0,
+            engine_running: true,
+            throttle: 0.5,
+            interior_view: true,
+            wall_reflection_l: 1.0,
+            door_detached_l: true,
+            ..AudioVehicleParams::default()
+        };
+        let mut buf = vec![0.0f32; 4096 * 2];
+        mx.mix_interleaved(&mut buf, 2);
+        assert!(
+            measure_rms(&buf) > 0.02,
+            "A3a-O3-8: reflections & open-door bleed must remain audible when AMP::Engine == 0.0"
         );
     }
 }

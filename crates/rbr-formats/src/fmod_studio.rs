@@ -894,11 +894,12 @@ pub enum FmodDspEffectKind {
     Fader { gain_db: f32 },
     /// `FMOD_DSP_TYPE_DISTORTION` (9): soft-clip waveshaper (`level in 0..=1`).
     Distortion { level: f32 },
-    /// `FMOD_DSP_TYPE_LIMITER` (11): peak ceiling limiter.
+    /// `FMOD_DSP_TYPE_LIMITER` (11): peak ceiling limiter (`param[3]` `Linked mode` bool, default `false`).
     Limiter {
         release_ms: f32,
         ceiling_db: f32,
         max_gain_db: f32,
+        linked: bool,
     },
     /// `FMOD_DSP_TYPE_PARAMEQ` (12): single-band parametric peaking EQ.
     ParamEq {
@@ -3445,6 +3446,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             release_ms: f(0, 10.0).clamp(0.0, 1000.0),
             ceiling_db: f(1, 0.0).clamp(-12.0, 0.0),
             max_gain_db: f(2, 0.0).clamp(0.0, 12.0),
+            linked: b(3, false),
         },
         12 => FmodDspEffectKind::ParamEq {
             center_hz: f(0, 8000.0).clamp(20.0, 22_000.0),

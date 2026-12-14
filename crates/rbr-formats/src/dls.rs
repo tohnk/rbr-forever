@@ -2359,10 +2359,27 @@ impl DlsFile {
             .find(|s| s.name.eq_ignore_ascii_case("Driveline"))
     }
 
-    /// Extracts sorted stage timing markers (`Start=21`, `Split=23`, `Finish=22`, `Stop=24`)
-    /// from the `"Driveline"` animation set's trigger table.
+    /// Returns the authored `Start (21)` trigger distance in meters from the `"Driveline"`
+    /// animation set, independent of whether `Finish (22)` is present (`RBR!0x00476180`).
     #[must_use]
-    pub fn stage_markers(&self) -> Option<DlsStageMarkers> {
+    pub fn start_marker_m(&self) -> Option<f32> {
+        let dl = self.driveline_set()?;
+        let mut start_m = None;
+        for t in &dl.triggers {
+            let d = t.distance_m();
+            if d.is_finite() && t.note_id() == 21 {
+                start_m = Some(d);
+            }
+        }
+        start_m
+    }
+
+    /// Extracts sorted stage timing markers (`Start=21`, `Split=23`, `Finish=22`, `Stop=24`)
+    /// from the `"Driveline"` animation set's trigger table, resolving each marker independently
+    /// (`RBR!0x00476180` Start -> `0.0`, `0x004761d0 -> 0x0050ad40` Finish -> `fallback_finish_m`,
+    /// `0x00476620` Split).
+    #[must_use]
+    pub fn stage_markers_with_fallback(&self, fallback_finish_m: Option<f32>) -> Option<DlsStageMarkers> {
         let dl = self.driveline_set()?;
         let mut start_m = None;
         let mut finish_m = None;
@@ -2383,7 +2400,7 @@ impl DlsFile {
         }
         splits.sort_by(f32::total_cmp);
         let start = start_m.unwrap_or(0.0);
-        let finish = finish_m?;
+        let finish = finish_m.or_else(|| fallback_finish_m.filter(|d| d.is_finite()))?;
         Some(DlsStageMarkers {
             start_m: start,
             split1_m: splits.first().copied(),
@@ -2391,6 +2408,13 @@ impl DlsFile {
             finish_m: finish,
             stop_control_m: stop_m,
         })
+    }
+
+    /// Extracts sorted stage timing markers (`Start=21`, `Split=23`, `Finish=22`, `Stop=24`)
+    /// from the `"Driveline"` animation set's trigger table when `Finish (22)` is authored.
+    #[must_use]
+    pub fn stage_markers(&self) -> Option<DlsStageMarkers> {
+        self.stage_markers_with_fallback(None)
     }
 
     /// Extracts all co-driver callout notes (excluding stage timing IDs `21`, `23`, `24`,
@@ -3732,6 +3756,32 @@ mod tests {
             }
             let p3 = pl.evaluate(&d4, None).unwrap();
             assert!((p3.near_clip - 3.5).abs() < 1e-5, "timeline param5=3.5 got {}", p3.near_clip);
+        }
+    }
+
+    #[test]
+    fn a1_o3_4_independent_start_marker_and_finish_fallback() {
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        let d85_path = maps.join("track-85_M.dls");
+        if d85_path.is_file() {
+            let d85 = DlsFile::parse(&std::fs::read(&d85_path).unwrap()).unwrap();
+            assert!(d85.stage_markers().is_none(), "track-85_M omits Finish(22)");
+            let start = d85.start_marker_m().expect("track-85_M has Start(21)");
+            assert!((start - 100.8455).abs() < 0.05, "expected ~100.846m, got {start}");
+            let m = d85
+                .stage_markers_with_fallback(Some(385.316))
+                .expect("stage_markers_with_fallback must resolve Start(21) + fallback Finish");
+            assert!((m.start_m - start).abs() < 1e-4);
+            assert!((m.finish_m - 385.316).abs() < 1e-4);
+            assert!(m.split1_m.is_none() && m.split2_m.is_none() && m.stop_control_m.is_none());
+        }
+        let d79_path = maps.join("track-79_M.dls");
+        if d79_path.is_file() {
+            let d79 = DlsFile::parse(&std::fs::read(&d79_path).unwrap()).unwrap();
+            assert!(d79.start_marker_m().is_none(), "track-79_M omits Start(21)");
+            let m = d79.stage_markers().expect("track-79_M has Finish(22)");
+            assert_eq!(m.start_m, 0.0);
+            assert!((m.finish_m - 2263.204).abs() < 0.1);
         }
     }
 }

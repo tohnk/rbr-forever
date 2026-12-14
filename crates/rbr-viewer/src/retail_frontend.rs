@@ -1204,40 +1204,38 @@ pub fn build_retail_frontend_view(
         RetailPageId::RallySeasonHub | RetailPageId::ServiceParkRepair => {
             layout_kind = RetailPageLayoutKind::ResultsPage;
             backdrop_preset = 17;
+            // Retail `FE[80]` (`ServiceParkRepair`) has `arg2 = 0` (hide Back prompt) and
+            // `arg4 = -1` (no parent page) while a Service Park session is active (`A6-O3-10`).
+            if page == RetailPageId::ServiceParkRepair && menu.in_service_park() {
+                footer_prompts = default_footer_prompts(menu, false);
+            }
             page_icon = Some(if menu.in_service_park() {
                 menu_sprites::ICON_CAR_SETUP
             } else {
                 menu_sprites::ICON_TROPHY
             });
             let panel = menu.build_rally_panel();
-            let feat = if menu.selected_rally_idx < 6 {
-                Some(menu_sprites::RALLY_EMBLEMS[menu.selected_rally_idx])
+            // `A6-O3-2`: when a Championship campaign is active for this profile, derive the
+            // rally emblem from `camp.rally_index` rather than stale `menu.selected_rally_idx`.
+            let emblem_idx = if menu.campaign_visible_for_active_profile() {
+                menu.active_campaign
+                    .as_ref()
+                    .map_or(menu.selected_rally_idx, |c| c.rally_index)
+            } else {
+                menu.selected_rally_idx
+            };
+            let feat = if emblem_idx < 6 {
+                Some(menu_sprites::RALLY_EMBLEMS[emblem_idx])
             } else {
                 None
             };
-            let (mut it, rp) = panel_to_retail_items_and_right(&panel, page_icon, feat);
-            if page == RetailPageId::ServiceParkRepair
-                && let Some(sp) = menu
-                    .active_campaign
-                    .as_ref()
-                    .filter(|_| menu.in_service_park())
-                    .and_then(|c| c.active_service_park.as_ref())
-                && !sp.items.is_empty()
-                && !sp.repair_in_progress
-            {
-                let label = if sp.items.iter().any(|x| x.selected) {
-                    "START REPAIRS"
-                } else {
-                    "CONTINUE (NO REPAIRS)"
-                };
-                let mut btn = RetailMenuItem::button(label);
-                btn.badge = Some(("ENTER".to_string(), MenuTone::Good));
-                it.push(btn);
-            }
+            let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, feat);
             items = it;
             selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
-            sub_tabs = panel.sub_tabs;
-            active_sub_tab = panel.active_sub_tab;
+            // `A6-O3-1`: do NOT leak legacy `"TROPHY ROOM"` `SubTab(1)` onto retail `RallySeasonHub`
+            // (Trophy Room is its own retail page `RetailPageId::TrophyRoom` under `DriverProfileHub`).
+            sub_tabs = Vec::new();
+            active_sub_tab = 0;
             right_panel = Some(rp);
         }
         RetailPageId::ServiceParkTyres => {
@@ -3992,16 +3990,11 @@ fn handle_delegated_domain_key(
     can_resume: bool,
 ) -> MenuCommand {
     if matches!(code, KeyCode::Escape | KeyCode::Backspace) {
-        // `R1-A6-1`: Leaving `ServiceParkRepair` back to `RallySeasonHub` (which has `N + 1` rows
-        // without the appended `confirm_idx` row) must clamp `selected_service_item <= N`.
-        if page == RetailPageId::ServiceParkRepair
-            && let Some(sp) = menu
-                .active_campaign
-                .as_ref()
-                .filter(|_| menu.in_service_park())
-                .and_then(|c| c.active_service_park.as_ref())
-        {
-            menu.selected_service_item = menu.selected_service_item.min(sp.items.len());
+        // Retail `FE[80]` (`ServiceParkRepair`, `A6-O3-10`): `arg4 = -1` (no parent page);
+        // ignore Escape/Back while a Service Park session is active so the player must
+        // explicitly confirm or let the Service Park timer finish.
+        if page == RetailPageId::ServiceParkRepair && menu.in_service_park() {
+            return MenuCommand::None;
         }
         menu.retail_fe.pop_page();
         menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
@@ -4038,45 +4031,18 @@ fn handle_delegated_domain_key(
         menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
         return MenuCommand::None;
     }
-    if page == RetailPageId::ServiceParkRepair {
-        if code == KeyCode::KeyT {
-            let cur_rally = menu.active_campaign.as_ref().map(|c| c.rally_index);
-            let init_tyre = menu
-                .retail_fe
-                .active_tyre_compound_for_rally(cur_rally)
-                .unwrap_or(menu.setup_doc.tyre_compound_idx as usize)
-                .min(6);
-            menu.retail_fe
-                .set_selected(RetailPageId::ServiceParkTyres, init_tyre);
-            menu.retail_fe.push_page(RetailPageId::ServiceParkTyres);
-            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
-            return MenuCommand::None;
-        }
-        if let Some(sp) = menu
-            .active_campaign
-            .as_ref()
-            .filter(|_| menu.in_service_park())
-            .and_then(|c| c.active_service_park.as_ref())
-            && !sp.items.is_empty()
-            && !sp.repair_in_progress
-        {
-            let confirm_idx = sp.items.len() + 1;
-            if matches!(code, KeyCode::ArrowDown | KeyCode::KeyS)
-                && menu.selected_service_item >= sp.items.len()
-            {
-                menu.selected_service_item = confirm_idx;
-                menu.retail_fe.set_selected(page, confirm_idx);
-                return MenuCommand::None;
-            }
-            if menu.selected_service_item == confirm_idx
-                && matches!(
-                    code,
-                    KeyCode::Space | KeyCode::ArrowLeft | KeyCode::ArrowRight
-                )
-            {
-                return MenuCommand::None;
-            }
-        }
+    if page == RetailPageId::ServiceParkRepair && code == KeyCode::KeyT {
+        let cur_rally = menu.active_campaign.as_ref().map(|c| c.rally_index);
+        let init_tyre = menu
+            .retail_fe
+            .active_tyre_compound_for_rally(cur_rally)
+            .unwrap_or(menu.setup_doc.tyre_compound_idx as usize)
+            .min(6);
+        menu.retail_fe
+            .set_selected(RetailPageId::ServiceParkTyres, init_tyre);
+        menu.retail_fe.push_page(RetailPageId::ServiceParkTyres);
+        menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+        return MenuCommand::None;
     }
     let cmd = menu.handle_key_legacy_direct(code, can_resume);
     // Keep retail cursor synced with the authoritative delegated domain cursor (`T4A-V-6`).
@@ -4214,9 +4180,6 @@ fn dispatch_retail_menu_hit(
                     menu.selected_setup_row = 0;
                     menu.retail_fe.set_selected(page, 0);
                 }
-                RetailPageId::RallySeasonHub => {
-                    menu.rally_sub_page = RallySubPage::from_index(ti);
-                }
                 _ => {}
             }
             sync_page_cursor(menu, menu.retail_fe.current_page());
@@ -4309,6 +4272,11 @@ fn current_selected_index_for_page(menu: &LauncherMenu, page: RetailPageId) -> u
         RetailPageId::RallySeasonHub => {
             if menu.in_service_park() {
                 menu.selected_service_item
+            } else if menu.campaign_visible_for_active_profile() {
+                // `A6-O3-2`: active campaign itinerary highlights `camp.current_stage_idx`.
+                menu.active_campaign
+                    .as_ref()
+                    .map_or(0, |c| c.current_stage_idx)
             } else {
                 menu.selected_rally_idx
             }
@@ -4391,6 +4359,14 @@ fn select_item_for_click(menu: &mut LauncherMenu, page: RetailPageId, idx: usize
         RetailPageId::RallySeasonHub => {
             if menu.in_service_park() {
                 menu.selected_service_item = idx;
+            } else if menu.campaign_visible_for_active_profile() {
+                // `A6-O3-2`: clicking a stage row in an active Championship campaign must never
+                // clobber `menu.selected_rally_idx`; keep cursor pinned to `camp.current_stage_idx`.
+                let cur_stage = menu
+                    .active_campaign
+                    .as_ref()
+                    .map_or(0, |c| c.current_stage_idx);
+                menu.retail_fe.set_selected(page, cur_stage);
             } else if !menu.season.rallies.is_empty() {
                 menu.selected_rally_idx = idx.min(menu.season.rallies.len() - 1);
             }
@@ -5049,23 +5025,55 @@ mod tests {
             n_items + 1,
             "R1-A6-1: repeated ArrowDown at Service Park confirm_idx must stay at N+1"
         );
-        // Escape back to RallySeasonHub must clamp selected_service_item to <= n_items!
-        let _ = handle_retail_key(&mut menu, KeyCode::Escape, false, false);
-        assert_eq!(menu.retail_fe.current_page(), RetailPageId::RallySeasonHub);
+        // `A6-O3-10`: Retail `FE[80]` (`ServiceParkRepair`) has `arg2=0` (no Back prompt) and
+        // `arg4=-1` (no parent): Escape must NOT pop `ServiceParkRepair` while `in_service_park()`.
+        let sp_view_esc = build_retail_frontend_view(&menu, None);
         assert!(
-            menu.selected_service_item <= n_items,
-            "R1-A6-1: Escape from ServiceParkRepair must clamp selected_service_item <= N"
+            !sp_view_esc
+                .footer_prompts
+                .iter()
+                .any(|(_, lbl)| lbl.to_ascii_uppercase().contains("BACK")),
+            "A6-O3-10: ServiceParkRepair (FE[80]) must hide Back footer prompt while active"
         );
-        // Re-enter ServiceParkRepair (damaged radiator item 0 is pre-selected by default),
-        // click confirm_idx -> starts 30x repairs, and let `tick_service_park` complete -> pops & syncs!
-        menu.retail_fe.push_page(RetailPageId::ServiceParkRepair);
-        sync_page_cursor(&mut menu, RetailPageId::ServiceParkRepair);
+        let _ = handle_retail_key(&mut menu, KeyCode::Escape, false, false);
+        assert_eq!(
+            menu.retail_fe.current_page(),
+            RetailPageId::ServiceParkRepair,
+            "A6-O3-10: Escape must stay on ServiceParkRepair (FE[80] arg4=-1) while in_service_park()"
+        );
+        // `A6-O3-6`: Pressing Enter on a damaged part row (`< N`) toggles that part rather than
+        // immediately launching 30x repairs (`RBR!0x005c5920`).
+        menu.selected_service_item = 0;
+        let sel0_before = menu
+            .active_campaign
+            .as_ref()
+            .and_then(|c| c.active_service_park.as_ref())
+            .is_some_and(|sp| sp.items[0].selected);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(
+            menu.active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+                .is_some_and(|sp| sp.items[0].selected),
+            !sel0_before,
+            "A6-O3-6: Enter on Service Park part row 0 must toggle item 0"
+        );
+        assert!(
+            !menu
+                .active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+                .is_some_and(|sp| sp.repair_in_progress),
+            "A6-O3-6: Enter on Service Park part row 0 must NOT start 30x repairs"
+        );
+        // Re-select item 0 via Enter, then click confirm_idx (`N+1`) -> starts 30x repairs!
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
         assert!(
             menu.active_campaign
                 .as_ref()
                 .and_then(|c| c.active_service_park.as_ref())
                 .is_some_and(|sp| sp.items[0].selected),
-            "damaged item 0 starts selected"
+            "damaged item 0 re-selected by Enter"
         );
         let sp_view = build_retail_frontend_view(&menu, None);
         assert_eq!(sp_view.items.len(), n_items + 2);
@@ -5076,7 +5084,7 @@ mod tests {
                 .as_ref()
                 .and_then(|c| c.active_service_park.as_ref())
                 .is_some_and(|sp| sp.repair_in_progress),
-            "R1-A6-1: clicking confirm_idx on ServiceParkRepair must start 30x repairs"
+            "R1-A6-1 / A6-O3-6: clicking confirm_idx (N+1) on ServiceParkRepair must start 30x repairs"
         );
         // Fast-forward timed repair completion via `tick_service_park` -> must pop back and sync!
         menu.retail_fe.set_root(RetailPageId::MainMenu);
@@ -5091,6 +5099,69 @@ mod tests {
             menu.active_tab,
             MenuTab::SingleStage,
             "R1-A6-2: tick_service_park pop must invoke sync_page_cursor"
+        );
+
+        // `A6-O3-1` & `A6-O3-2`: Retail `RallySeasonHub` hides legacy `SubTab(1)` ("TROPHY ROOM"),
+        // derives rally emblem from `camp.rally_index` & selection from `camp.current_stage_idx`,
+        // and never clobbers `menu.selected_rally_idx` on stage-row clicks.
+        if let Some(c) = menu.active_campaign.as_mut() {
+            c.rally_index = 2;
+            c.current_stage_idx = 1;
+        }
+        menu.selected_rally_idx = 0;
+        menu.retail_fe.set_root(RetailPageId::RallySeasonHub);
+        sync_page_cursor(&mut menu, RetailPageId::RallySeasonHub);
+        let hub_view = build_retail_frontend_view(&menu, None);
+        assert!(
+            hub_view.sub_tabs.is_empty(),
+            "A6-O3-1: retail RallySeasonHub must NOT expose legacy TROPHY ROOM sub-tab"
+        );
+        assert_eq!(
+            hub_view.right_panel.as_ref().and_then(|rp| match rp {
+                RetailRightPanel::InfoCard { feature_sprite, .. } => *feature_sprite,
+                _ => None,
+            }),
+            Some(menu_sprites::RALLY_EMBLEMS[2]),
+            "A6-O3-2: RallySeasonHub emblem must reflect active camp.rally_index (2), not selected_rally_idx (0)"
+        );
+        assert_eq!(
+            current_selected_index_for_page(&menu, RetailPageId::RallySeasonHub),
+            1,
+            "A6-O3-2: RallySeasonHub cursor must track camp.current_stage_idx (1)"
+        );
+        select_item_for_click(&mut menu, RetailPageId::RallySeasonHub, 3);
+        assert_eq!(
+            menu.selected_rally_idx, 0,
+            "A6-O3-2: clicking stage row in active campaign must not clobber selected_rally_idx"
+        );
+
+        // `A6-O3-3`: `tick_service_park` completing while NOT on `ServiceParkRepair` (so `popped==false`)
+        // must STILL invoke `sync_page_cursor` so `RallySeasonHub` snaps from stale service cursor to `current_stage_idx`!
+        let dmg_sp2 = rbr_physics::VehicleDamageState {
+            radiator_damage: 0.30,
+            ..rbr_physics::VehicleDamageState::default()
+        };
+        if let Some(c) = menu.active_campaign.as_mut() {
+            let mut sp2 = rbr_gameplay::ServiceParkSession::from_damage(
+                c.title.clone(),
+                1,
+                None,
+                &dmg_sp2,
+                20,
+                2,
+                3,
+            );
+            sp2.remaining_s = 0.05;
+            c.active_service_park = Some(sp2);
+        }
+        menu.selected_service_item = 0;
+        menu.retail_fe.set_root(RetailPageId::RallySeasonHub);
+        menu.retail_fe.set_selected(RetailPageId::RallySeasonHub, 0);
+        assert!(menu.tick_service_park(1.0));
+        assert_eq!(
+            menu.retail_fe.selected_for(RetailPageId::RallySeasonHub),
+            1,
+            "A6-O3-3: tick_service_park completion with popped==false must still sync_page_cursor to current_stage_idx"
         );
         // Mouse ModalButton(0) confirming AbandonSeason from RallySeasonHub must reset active_tab!
         menu.retail_fe.set_root(RetailPageId::RallySeasonHub);

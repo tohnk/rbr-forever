@@ -188,6 +188,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     release_ms: 20.0,
                     ceiling_db: -6.0,
                     max_gain_db: 3.0,
+                    linked: false,
                 },
                 param_curves: Vec::new(),
             }],
@@ -1399,6 +1400,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             release_ms: 25.0,
             ceiling_db: -6.0,
             max_gain_db: 6.0,
+            linked: false,
         },
         param_curves: Vec::new(),
     }]);
@@ -3073,6 +3075,7 @@ fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
         wind_ambient: 0.9,
         crowd_level: 0.7,
         speed_mps: 30.0,
+        interior_view: true,
         ..AudioVehicleParams::default()
     };
     let mut fresh = make_m();
@@ -3193,6 +3196,10 @@ fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
 fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
     // 1. Sol R1 #8a: ThreeEq all bands `-6 dB`, `1000 / 1500 Hz` crossovers -> flat `0.501187`
     //    at 1 kHz across ALL slopes (12/24/48 dB/oct, NOT 0.155!).
+    // 1. Exact `fmod.dll!0x180092000..0x18009244b` (`A3b-O3-1`) parallel `ThreeEq` topology:
+    //    - At default separated crossovers (`400 Hz / 4 kHz`), flat -6 dB measures `~0.501` across all 3 slopes.
+    //    - At close `1 kHz / 1.5 kHz` crossovers, FMOD's parallel `low (+/-) mid + high` (with `high = HP_hi(x)`
+    //      directly from `x`, zero allpass compensation) yields `~0.2807` (12 dB) and `~0.2198` (24 dB) at 1 kHz!
     for slope in [
         ThreeEqSlope::Slope12Db,
         ThreeEqSlope::Slope24Db,
@@ -3206,8 +3213,8 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
                 low_gain_db: -6.0,
                 mid_gain_db: -6.0,
                 high_gain_db: -6.0,
-                low_crossover_hz: 1000.0,
-                high_crossover_hz: 1500.0,
+                low_crossover_hz: 400.0,
+                high_crossover_hz: 4000.0,
                 slope,
             },
             param_curves: Vec::new(),
@@ -3223,7 +3230,39 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
         let gain = rms(&out) * std::f32::consts::SQRT_2;
         assert!(
             (gain - 0.501_187).abs() < 0.025,
-            "ThreeEq {slope:?} flat -6 dB at 1 kHz (1k/1.5k xo) must measure ~0.501, got {gain:.4}"
+            "ThreeEq {slope:?} flat -6 dB at 1 kHz (400/4k xo) must measure ~0.501, got {gain:.4}"
+        );
+    }
+    for (slope, expected) in [
+        (ThreeEqSlope::Slope12Db, 0.2807f32),
+        (ThreeEqSlope::Slope24Db, 0.2198f32),
+    ] {
+        let mut chain_close = BusDspChain::from_effects(&[FmodBusEffect {
+            guid: make_guid(120),
+            dsp_type: 28,
+            bypassed: false,
+            kind: FmodDspEffectKind::ThreeEq {
+                low_gain_db: -6.0,
+                mid_gain_db: -6.0,
+                high_gain_db: -6.0,
+                low_crossover_hz: 1000.0,
+                high_crossover_hz: 1500.0,
+                slope,
+            },
+            param_curves: Vec::new(),
+        }]);
+        let mut out_close = Vec::with_capacity(12_000);
+        for i in 0..16_000 {
+            let x = ((i as f32 / 48_000.0) * 1000.0 * std::f32::consts::TAU).sin();
+            let y = chain_close.process(x, 48_000.0);
+            if i >= 4000 {
+                out_close.push(y);
+            }
+        }
+        let gain_close = rms(&out_close) * std::f32::consts::SQRT_2;
+        assert!(
+            (gain_close - expected).abs() < 0.015,
+            "ThreeEq {slope:?} parallel low(+/-)mid+high at 1 kHz (1k/1.5k xo) must match fmod.dll (~{expected:.4}), got {gain_close:.4}"
         );
     }
 
@@ -7670,6 +7709,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
                 release_ms: 30.0,
                 ceiling_db: -12.0,
                 max_gain_db: 0.0,
+                linked: false,
             },
         ),
     ] {
@@ -7725,6 +7765,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
                     release_ms: 1000.0,
                     ceiling_db: -12.0,
                     max_gain_db: 0.0,
+                    linked: false,
                 },
             )],
             SR,
@@ -8243,6 +8284,7 @@ proptest! {
                     release_ms: 10.0,
                     ceiling_db,
                     max_gain_db: 6.0,
+                    linked: false,
                 },
                 param_curves: Vec::new(),
             },
@@ -9068,16 +9110,27 @@ fn heldout_rerbr_wave3_audio_parity() {
             (tb_ratio - 2.5).abs() < 0.05,
             "A3-O4-4/A3-R4-BLK-2: turbo.wav must scale by cam_scale (0.125 / 0.05 = 2.5x): tv={diff_tb:.5}, chase={diff_tb_chase:.5}, ratio={tb_ratio:.3}"
         );
-        let p_gear = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, ..p_na };
+        // `A3a-O3-4` (`RBR!0x004d3040..0x004d3209`): `trans.wav` plays strictly inside the cabin
+        // (`interior_view == true`) and is silent in exterior views (`interior_view == false`).
+        let p_na_int = AudioVehicleParams { interior_view: true, ..p_na };
+        let p_gear_int = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, interior_view: true, ..p_na };
+        let p_gear_ext = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, interior_view: false, ..p_na };
         let mut e_n = eng_stock.clone();
         let mut e_g = eng_stock.clone();
-        let mut diff_tr = 0.0f32;
+        let mut e_ne = eng_stock.clone();
+        let mut e_ge = eng_stock.clone();
+        let mut diff_tr_int = 0.0f32;
+        let mut diff_tr_ext = 0.0f32;
         for _ in 0..4096 {
-            let a = e_n.next_sample_full(&p_na, 48_000.0);
-            let b = e_g.next_sample_full(&p_gear, 48_000.0);
-            diff_tr = diff_tr.max((a - b).abs());
+            let a = e_n.next_sample_full(&p_na_int, 48_000.0);
+            let b = e_g.next_sample_full(&p_gear_int, 48_000.0);
+            diff_tr_int = diff_tr_int.max((a - b).abs());
+            let ae = e_ne.next_sample_full(&p_na, 48_000.0);
+            let be = e_ge.next_sample_full(&p_gear_ext, 48_000.0);
+            diff_tr_ext = diff_tr_ext.max((ae - be).abs());
         }
-        assert!(diff_tr > 0.005, "RA-11: moving in-gear must engage real trans.wav layer (diff={diff_tr:.5})");
+        assert!(diff_tr_int > 0.005, "RA-11/A3a-O3-4: moving in-gear in interior must engage real trans.wav layer (diff={diff_tr_int:.5})");
+        assert_eq!(diff_tr_ext, 0.0, "A3a-O3-4: trans.wav must remain strictly silent in exterior views");
         let _ = eng_stock.next_sample(4000.0, 0.8, true, 48_000.0);
     }
 
@@ -9400,21 +9453,27 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
             };
             let dry = run(eng_a, 0.0);
             let wet = run(eng_b, 1.0);
-            let dry_rms = rms(&dry[4096..]).max(1e-6);
-            let diff_rms = rms(
+            rms(
                 &dry[4096..]
                     .iter()
                     .zip(&wet[4096..])
                     .map(|(a, b)| a - b)
                     .collect::<Vec<_>>(),
-            );
-            diff_rms / dry_rms
+            )
         };
-        let ratio_low = measure_ext_refl(900.0, rbr_audio::MusicMode::Off);
-        let ratio_hi = measure_ext_refl(4500.0, rbr_audio::MusicMode::Off);
+        // `A3a-O3-8` (`RBR!0x004ced33..0x004ced49`): reflections tap pre-`E30Engine::Vf08` MixScale
+        // PCM (`CDXEngine+0x20df8`) BEFORE exterior `>2500 RPM` low-shelf boost; compare live vs
+        // replay reflection delta at the same RPM to isolate the exact `0x004b1344..0x004b139c`
+        // `128..256` (`0.5..1.0`) `0..4500 RPM` ramp!
+        let refl_live_900 = measure_ext_refl(900.0, rbr_audio::MusicMode::Off);
+        let refl_replay_900 = measure_ext_refl(900.0, rbr_audio::MusicMode::Replay).max(1e-6);
+        let refl_live_4500 = measure_ext_refl(4500.0, rbr_audio::MusicMode::Off);
+        let refl_replay_4500 = measure_ext_refl(4500.0, rbr_audio::MusicMode::Replay).max(1e-6);
+        let ratio_low = refl_live_900 / refl_replay_900;
+        let ratio_hi = refl_live_4500 / refl_replay_4500;
         assert!(
-            ratio_hi > ratio_low * 1.35,
-            "RA2-4: exterior live reflection ratio must ramp up from 900 to 4500 RPM (low={ratio_low:.4}, hi={ratio_hi:.4})"
+            (ratio_low - 0.60).abs() < 0.05 && (ratio_hi - 1.00).abs() < 0.05 && ratio_hi > ratio_low * 1.5,
+            "RA2-4: exterior live/replay reflection ratio must ramp 0.60 -> 1.00 from 900 to 4500 RPM (low={ratio_low:.4}, hi={ratio_hi:.4})"
         );
 
         // Detached left door inside cabin leaks engine into left channel vs right channel:
@@ -10067,6 +10126,7 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         engine_running: false,
         speed_mps: 25.0,
         wind_ambient: 1.0,
+        interior_view: true,
         ..AudioVehicleParams::default()
     });
     m_neg.set_params(AudioVehicleParams {
@@ -10074,6 +10134,7 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
         engine_running: false,
         speed_mps: -25.0,
         wind_ambient: 1.0,
+        interior_view: true,
         ..AudioVehicleParams::default()
     });
     let mut b_pos = vec![0.0f32; 4096 * 2];

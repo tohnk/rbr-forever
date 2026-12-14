@@ -841,17 +841,19 @@ fn lex_lua(src: &str) -> std::result::Result<Vec<LuaTok>, String> {
             let mut s = String::new();
             while i < b.len() && b[i] != quote {
                 if b[i] == b'\\' && i + 1 < b.len() {
-                    let esc = match b[i + 1] {
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        other => other as char,
+                    let esc_ch = src[i + 1..].chars().next().unwrap_or('\0');
+                    let esc = match esc_ch {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        other => other,
                     };
                     s.push(esc);
-                    i += 2;
+                    i += 1 + esc_ch.len_utf8();
                 } else {
-                    s.push(b[i] as char);
-                    i += 1;
+                    let ch = src[i..].chars().next().unwrap_or('\0');
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             if i >= b.len() {
@@ -1791,25 +1793,26 @@ fn extract_quoted_strings(line: &str) -> Vec<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            let start = i + 1;
             i += 1;
             let mut s = String::new();
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    s.push(bytes[i + 1] as char);
-                    i += 2;
+                    let ch = line[i + 1..].chars().next().unwrap_or('\0');
+                    s.push(ch);
+                    i += 1 + ch.len_utf8();
                 } else {
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    let ch = line[i..].chars().next().unwrap_or('\0');
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             if i < bytes.len() {
-                let _ = start;
                 out.push(s);
                 i += 1;
             }
         } else {
-            i += 1;
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8().max(1);
         }
     }
     out
@@ -2083,5 +2086,29 @@ mod tests {
                 "collision probing must use local register without mutating persistent LCG seed"
             );
         }
+    }
+
+    #[test]
+    fn a1_o3_2_lua_string_literals_preserve_latin1_without_double_encoding() {
+        // Raw Latin-1 byte 0xE5 ('å') decoded by `decode_latin1` into UTF-8 `"\u{e5}"`
+        // must remain `"å"` (NOT double-encoded `"Ã¥"`) in both `lex_lua` and `extract_quoted_strings`.
+        let raw = b"msg = \"B\xe5t \\\"\\xe5\" -- comment \xe5\n";
+        let decoded = crate::reader::decode_latin1(raw);
+        let toks = lex_lua(&decoded).expect("lex_lua latin1 string");
+        let str_tok = toks
+            .iter()
+            .find_map(|t| match t {
+                LuaTok::Str(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .expect("string token");
+        assert!(
+            str_tok.starts_with("Båt "),
+            "A1-O3-2: lex_lua must preserve single-char Latin-1 'å', got {str_tok:?}"
+        );
+        let escaped_raw = b"say(\"\\x\xe5\")";
+        let escaped_dec = crate::reader::decode_latin1(escaped_raw);
+        let qs = extract_quoted_strings(&escaped_dec);
+        assert_eq!(qs, vec!["xå".to_string()]);
     }
 }

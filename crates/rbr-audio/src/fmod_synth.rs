@@ -417,6 +417,8 @@ struct FmodVoiceLayer {
     initial_rng: u32,
     rng: u32,
     last_eval_params: FmodEvalParams,
+    mod_parent_rand_vol_db: f32,
+    mod_parent_rand_pitch_st: f32,
     mod_rand_vol_db: f32,
     mod_rand_pitch_st: f32,
     smooth_gain: f32,
@@ -545,6 +547,8 @@ impl FmodVoiceLayer {
             initial_rng,
             rng: initial_rng,
             last_eval_params: FmodEvalParams::default(),
+            mod_parent_rand_vol_db: 0.0,
+            mod_parent_rand_pitch_st: 0.0,
             mod_rand_vol_db: 0.0,
             mod_rand_pitch_st: 0.0,
             smooth_gain: 0.0,
@@ -566,6 +570,8 @@ impl FmodVoiceLayer {
         self.last_picked = None;
         self.rng = self.initial_rng;
         self.last_eval_params = FmodEvalParams::default();
+        self.mod_parent_rand_vol_db = 0.0;
+        self.mod_parent_rand_pitch_st = 0.0;
         self.mod_rand_vol_db = 0.0;
         self.mod_rand_pitch_st = 0.0;
         self.finite_state = FinitePlaybackState::Armed;
@@ -745,6 +751,8 @@ impl FmodVoiceLayer {
                 )
             };
             if !in_ahdsr_release {
+                self.mod_parent_rand_vol_db = 0.0;
+                self.mod_parent_rand_pitch_st = 0.0;
                 self.mod_rand_vol_db = 0.0;
                 self.mod_rand_pitch_st = 0.0;
                 self.target_gain = 0.0;
@@ -782,8 +790,13 @@ impl FmodVoiceLayer {
                 self.active_variant = self.pick_weighted_variant();
             }
             let sample_idx = self.active_sample_idx();
-            let (eff_prob_pct, rand_vol_db, rand_pitch_st, so_pct) = modulators
-                .sample_layer_trigger(self.instrument_index, sample_idx, p, self.probability_pct);
+            let (eff_prob_pct, parent_vol_db, parent_pitch_st, child_vol_db, child_pitch_st, so_pct) =
+                modulators.sample_layer_trigger_split(
+                    self.instrument_index,
+                    sample_idx,
+                    p,
+                    self.probability_pct,
+                );
             if eff_prob_pct < 99.999 {
                 let draw_pct = xorshift32(&mut self.rng) * 100.0;
                 self.prob_passed = draw_pct < eff_prob_pct;
@@ -791,6 +804,8 @@ impl FmodVoiceLayer {
                 self.prob_passed = true;
             }
             if !self.prob_passed {
+                self.mod_parent_rand_vol_db = 0.0;
+                self.mod_parent_rand_pitch_st = 0.0;
                 self.mod_rand_vol_db = 0.0;
                 self.mod_rand_pitch_st = 0.0;
                 self.target_gain = 0.0;
@@ -799,8 +814,10 @@ impl FmodVoiceLayer {
                 }
                 return;
             }
-            self.mod_rand_vol_db = rand_vol_db;
-            self.mod_rand_pitch_st = rand_pitch_st;
+            self.mod_parent_rand_vol_db = parent_vol_db;
+            self.mod_parent_rand_pitch_st = parent_pitch_st;
+            self.mod_rand_vol_db = (parent_vol_db + child_vol_db).clamp(-24.0, 12.0);
+            self.mod_rand_pitch_st = (parent_pitch_st + child_pitch_st).clamp(-24.0, 24.0);
             start_offset_pct = so_pct;
         } else if !self.prob_passed {
             self.target_gain = 0.0;
@@ -854,12 +871,32 @@ impl FmodVoiceLayer {
         self.recompute_variant_targets(p, snap);
     }
 
+    /// Applies FMOD Studio `PlaylistInstrumentInstance` child-entry re-instantiation
+    /// (`fmodstudio.dll!0x1800f8727..0x1800f8875`, `A3b-O3-4` & `A3b-O3-5`): resets child `WAIT`
+    /// `AHDSR` modulators on the newly selected variant and re-rolls child `WAIT` `Randomizer`s
+    /// (`pid=0/1/11`), returning the child's `start_offset_pct` (`0.0..=99.0`).
     #[inline]
-    fn next_stereo_sample(
+    fn retrigger_child_variant_mods(&mut self, modulators: Option<&mut EventModulatorRuntime>) -> f32 {
+        let Some(mods) = modulators else {
+            return 0.0;
+        };
+        let next_si = self.active_sample_idx();
+        mods.reset_variant_child_ahdsrs(self.instrument_index, next_si);
+        let (child_vol_db, child_pitch_st, child_so_pct) =
+            mods.sample_variant_child_randomizers(self.instrument_index, next_si);
+        self.mod_rand_vol_db = (self.mod_parent_rand_vol_db + child_vol_db).clamp(-24.0, 12.0);
+        self.mod_rand_pitch_st =
+            (self.mod_parent_rand_pitch_st + child_pitch_st).clamp(-24.0, 24.0);
+        child_so_pct
+    }
+
+    #[inline]
+    fn next_stereo_sample_with_mods(
         &mut self,
         out_sample_rate: f32,
         alpha: f32,
         doppler_pitch: f32,
+        mut modulators: Option<&mut EventModulatorRuntime>,
     ) -> (f32, f32) {
         self.smooth_gain += (self.target_gain - self.smooth_gain) * alpha;
         self.smooth_pitch += (self.target_pitch - self.smooth_pitch) * alpha;
@@ -880,7 +917,14 @@ impl FmodVoiceLayer {
                     remaining_plays -= 1;
                     self.finite_state = FinitePlaybackState::Playing { remaining_plays };
                     self.active_variant = self.pick_weighted_variant();
-                    self.phase = (self.phase - len).max(0.0);
+                    let child_so_pct = self.retrigger_child_variant_mods(modulators.as_deref_mut());
+                    let next_len = self.variants[self.active_variant].pcm.samples.len();
+                    self.phase = if child_so_pct > 1e-3 && next_len > 0 {
+                        (f64::from(child_so_pct) * 0.01 * next_len as f64)
+                            .clamp(0.0, next_len.saturating_sub(1) as f64)
+                    } else {
+                        (self.phase - len).max(0.0)
+                    };
                     let eval_p = self.last_eval_params;
                     self.recompute_variant_targets(&eval_p, true);
                 } else {
@@ -907,7 +951,14 @@ impl FmodVoiceLayer {
                         remaining_plays: remaining_plays - 1,
                     };
                     self.active_variant = self.pick_weighted_variant();
-                    self.phase = 0.0;
+                    let child_so_pct = self.retrigger_child_variant_mods(modulators.as_deref_mut());
+                    let next_len = self.variants[self.active_variant].pcm.samples.len();
+                    self.phase = if child_so_pct > 1e-3 && next_len > 0 {
+                        (f64::from(child_so_pct) * 0.01 * next_len as f64)
+                            .clamp(0.0, next_len.saturating_sub(1) as f64)
+                    } else {
+                        0.0
+                    };
                     // Immediately apply new repeat variant's authored volume & pitch before sample 0!
                     let eval_p = self.last_eval_params;
                     self.recompute_variant_targets(&eval_p, true);
@@ -941,15 +992,27 @@ impl FmodVoiceLayer {
         if self.phase >= loop_end {
             if is_multi_variant {
                 // Looping `MUIT` playlist (`loop_count < 0`, `PLST` len >= 2): cycle weighted
-                // variant on loop wrap and update variant volume/pitch targets (zero RT allocs).
+                // variant on loop wrap, re-instantiate child modulators (`A3b-O3-4` & `A3b-O3-5`),
+                // and update variant volume/pitch targets (zero RT allocs).
                 let overflow = (self.phase - loop_end).max(0.0);
                 let prev_variant = self.active_variant;
+                let prev_rand_vol = self.mod_rand_vol_db;
+                let prev_rand_pitch = self.mod_rand_pitch_st;
                 self.active_variant = self.pick_weighted_variant();
+                let child_so_pct = self.retrigger_child_variant_mods(modulators);
                 let next_pcm = &self.variants[self.active_variant].pcm;
                 let (next_l0, next_l1) = next_pcm.effective_loop_bounds(true);
                 let next_span = (next_l1 - next_l0).max(1.0);
-                self.phase = next_l0 + overflow.rem_euclid(next_span);
-                if self.active_variant != prev_variant {
+                let so_offset = if child_so_pct > 1e-3 {
+                    (f64::from(child_so_pct) * 0.01).clamp(0.0, 0.99) * next_span
+                } else {
+                    0.0
+                };
+                self.phase = next_l0 + (so_offset + overflow).rem_euclid(next_span);
+                if self.active_variant != prev_variant
+                    || (self.mod_rand_vol_db - prev_rand_vol).abs() > 1e-5
+                    || (self.mod_rand_pitch_st - prev_rand_pitch).abs() > 1e-5
+                {
                     let eval_p = self.last_eval_params;
                     self.recompute_variant_targets(&eval_p, false);
                     self.smooth_pitch = self.target_pitch;
@@ -2118,6 +2181,47 @@ impl EventModulatorRuntime {
         }
     }
 
+    /// Resets ONLY child `WAIT` `AHDSR` modulators bound to `(inst_idx, sample_idx)` when a
+    /// `MUIT` playlist selects a variant while `gate_open == true` (`A3b-O3-5`), leaving parent
+    /// `MUIT`-scoped AHDSRs (`sample_index == None`) untouched.
+    fn reset_variant_child_ahdsrs(&mut self, inst_idx: usize, sample_idx: usize) {
+        for a in &mut self.ahdsrs {
+            if a.instrument_index == Some(inst_idx) && a.sample_index == Some(sample_idx) {
+                a.elapsed_s = 0.0;
+                a.was_active = false;
+                a.releasing = false;
+                a.finished_release = false;
+                a.release_elapsed_s = 0.0;
+                a.release_start_db = a.initial_db;
+                a.last_db = a.initial_db;
+            }
+        }
+    }
+
+    /// Re-rolls ONLY child `WAIT` `Randomizer`s (`sample_index == Some(sample_idx)`) when a
+    /// `MUIT` playlist advances/wraps to a variant (`A3b-O3-4`).
+    fn sample_variant_child_randomizers(&mut self, inst_idx: usize, sample_idx: usize) -> (f32, f32, f32) {
+        let mut vol_db = 0.0f32;
+        let mut pitch_st = 0.0f32;
+        let mut start_offset_pct = 0.0f32;
+        for r in &self.randomizers {
+            if r.instrument_index == Some(inst_idx) && r.sample_index == Some(sample_idx) {
+                let u = xorshift32(&mut self.rng);
+                match r.property_id {
+                    0 => vol_db += (u - 0.5) * r.amount,
+                    1 => pitch_st += (u - 0.5) * r.amount,
+                    11 => start_offset_pct += u * r.amount.abs(),
+                    _ => {}
+                }
+            }
+        }
+        (
+            vol_db.clamp(-24.0, 12.0),
+            pitch_st.clamp(-24.0, 24.0),
+            start_offset_pct.clamp(0.0, 99.0),
+        )
+    }
+
     /// Transitions active layer AHDSR modulators into release phase (`fmodstudio.dll!0x180013f40`,
     /// `A3b-O1-3`, `A3b-O2-1`). Scopes release to `sample_idx` (resetting inactive variant child
     /// AHDSRs so switching `MUIT` variants never leaves an orphaned releasing AHDSR stalled).
@@ -2161,15 +2265,17 @@ impl EventModulatorRuntime {
         })
     }
 
-    fn sample_layer_trigger(
+    fn sample_layer_trigger_split(
         &mut self,
         inst_idx: usize,
         sample_idx: usize,
         p: &FmodEvalParams,
         base_prob_pct: f32,
-    ) -> (f32, f32, f32, f32) {
-        let mut vol_db = 0.0f32;
-        let mut pitch_st = 0.0f32;
+    ) -> (f32, f32, f32, f32, f32, f32) {
+        let mut parent_vol_db = 0.0f32;
+        let mut parent_pitch_st = 0.0f32;
+        let mut child_vol_db = 0.0f32;
+        let mut child_pitch_st = 0.0f32;
         let mut start_offset_pct = 0.0f32;
         let mut prob_pct = base_prob_pct;
         for ec in &self.extra_curves {
@@ -2187,9 +2293,22 @@ impl EventModulatorRuntime {
                 && r.sample_index.is_none_or(|si| si == sample_idx)
             {
                 let u = xorshift32(&mut self.rng);
+                let is_child = r.sample_index.is_some();
                 match r.property_id {
-                    0 => vol_db += (u - 0.5) * r.amount,
-                    1 => pitch_st += (u - 0.5) * r.amount,
+                    0 => {
+                        if is_child {
+                            child_vol_db += (u - 0.5) * r.amount;
+                        } else {
+                            parent_vol_db += (u - 0.5) * r.amount;
+                        }
+                    }
+                    1 => {
+                        if is_child {
+                            child_pitch_st += (u - 0.5) * r.amount;
+                        } else {
+                            parent_pitch_st += (u - 0.5) * r.amount;
+                        }
+                    }
                     11 => start_offset_pct += u * r.amount.abs(),
                     _ => {}
                 }
@@ -2197,9 +2316,29 @@ impl EventModulatorRuntime {
         }
         (
             prob_pct,
-            vol_db.clamp(-24.0, 12.0),
-            pitch_st.clamp(-24.0, 24.0),
+            parent_vol_db.clamp(-24.0, 12.0),
+            parent_pitch_st.clamp(-24.0, 24.0),
+            child_vol_db.clamp(-24.0, 12.0),
+            child_pitch_st.clamp(-24.0, 24.0),
             start_offset_pct.clamp(0.0, 99.0),
+        )
+    }
+
+    #[allow(dead_code)]
+    fn sample_layer_trigger(
+        &mut self,
+        inst_idx: usize,
+        sample_idx: usize,
+        p: &FmodEvalParams,
+        base_prob_pct: f32,
+    ) -> (f32, f32, f32, f32) {
+        let (prob, pv, pp, cv, cp, so) =
+            self.sample_layer_trigger_split(inst_idx, sample_idx, p, base_prob_pct);
+        (
+            prob,
+            (pv + cv).clamp(-24.0, 12.0),
+            (pp + cp).clamp(-24.0, 24.0),
+            so,
         )
     }
 
@@ -2877,7 +3016,12 @@ impl FmodContinuousEvent {
                     }
                 }
             }
-            let (l, r) = layer.next_stereo_sample(sr, alpha, eff_pitch * l_mod_pitch);
+            let (l, r) = layer.next_stereo_sample_with_mods(
+                sr,
+                alpha,
+                eff_pitch * l_mod_pitch,
+                Some(&mut self.modulators),
+            );
             let l = l * l_mod_gain;
             let r = r * l_mod_gain;
             if let Some(ti) = layer.output_track {
@@ -9455,6 +9599,176 @@ mod unsorted_lookup_tests {
             (sh0[0].pitch - 1.0).abs() > 1e-3,
             "R1-A3b-2: randomizer targeting raw_sample_idx=1 must match s1 at variants[0] (pitch={})",
             sh0[0].pitch
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r3_a3b_4_5_muit_child_ahdsr_and_randomizer_retrigger() {
+        use rbr_formats::fmod_studio::{
+            FmodEventModulatorBinding, FmodLayerInstrument, FmodModulator, FmodModulatorKind,
+            FmodSampleRef,
+        };
+        // Build a 2-variant sequential looping MUIT (`loop_count = -1`) with:
+        // - Child `AHDSR` (pid=0 Volume, attack=50 ms, initial=-80 dB) bound to `sample_index = Some(0)` (`A3b-O3-5`)
+        // - Child `Randomizer` (pid=1 Pitch, amount=12 st) + `StartOffset` (pid=11, amount=50%) bound to `sample_index = Some(1)` (`A3b-O3-4`)
+        let pcm0 = Arc::new(FmodPcmLoop {
+            sample_rate: 48_000.0,
+            samples: vec![0.5; 64],
+            stereo: None,
+            loop_start: 0.0,
+            loop_end: 64.0,
+            fade_len: 0.0,
+            has_explicit_loop_points: false,
+        });
+        let pcm1 = Arc::new(FmodPcmLoop {
+            sample_rate: 48_000.0,
+            samples: vec![0.5; 64],
+            stereo: None,
+            loop_start: 0.0,
+            loop_end: 64.0,
+            fade_len: 0.0,
+            has_explicit_loop_points: false,
+        });
+        let mut pool = HashMap::new();
+        pool.insert((0, 0), pcm0);
+        pool.insert((0, 1), pcm1);
+        let inst = FmodLayerInstrument {
+            output_bus: FmodGuid::default(),
+            samples: vec![
+                FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "s0".to_string(),
+                    weight: 1.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                },
+                FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 1,
+                    sample_name: "s1".to_string(),
+                    weight: 1.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                },
+            ],
+            range_gates: Vec::new(),
+            is_playlist: true,
+            looping: true,
+            loop_count: -1,
+            probability_pct: 100.0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: Vec::new(),
+            gain_paths: Vec::new(),
+            has_authored_routing: false,
+            pitch_semitone_curves: Vec::new(),
+        };
+        let mut layer = FmodVoiceLayer::from_instrument(
+            &inst,
+            FmodPlaylistPlayMode::Sequential,
+            &[],
+            &pool,
+            &HashMap::new(),
+            0,
+        )
+        .expect("2-variant MUIT");
+        let bindings = vec![
+            FmodEventModulatorBinding {
+                instrument_index: Some(0),
+                sample_index: Some(0),
+                property_id: 0, // Volume AHDSR
+                modulator: FmodModulator {
+                    guid: FmodGuid::default(),
+                    owner_guid: FmodGuid::default(),
+                    property_id: 0,
+                    kind: FmodModulatorKind::Ahdsr {
+                        initial_value: -80.0,
+                        peak_value: 0.0,
+                        sustain_value: 0.0,
+                        final_value: -80.0,
+                        attack_time_ms: 50.0,
+                        hold_time_ms: 0.0,
+                        decay_time_ms: 0.0,
+                        release_time_ms: 50.0,
+                        attack_shape: 0.0,
+                        decay_shape: 0.0,
+                        release_shape: 0.0,
+                    },
+                    param_curves: Vec::new(),
+                },
+            },
+            FmodEventModulatorBinding {
+                instrument_index: Some(0),
+                sample_index: Some(1),
+                property_id: 1, // Pitch Randomizer
+                modulator: FmodModulator {
+                    guid: FmodGuid::default(),
+                    owner_guid: FmodGuid::default(),
+                    property_id: 1,
+                    kind: FmodModulatorKind::Randomizer { amount: 12.0 },
+                    param_curves: Vec::new(),
+                },
+            },
+            FmodEventModulatorBinding {
+                instrument_index: Some(0),
+                sample_index: Some(1),
+                property_id: 11, // StartOffset Randomizer (`PRPS pid=11`)
+                modulator: FmodModulator {
+                    guid: FmodGuid::default(),
+                    owner_guid: FmodGuid::default(),
+                    property_id: 11,
+                    kind: FmodModulatorKind::Randomizer { amount: 50.0 },
+                    param_curves: Vec::new(),
+                },
+            },
+        ];
+        let mut mods = EventModulatorRuntime::from_bindings(&bindings, &[]);
+        let p = FmodEvalParams::default();
+        // Trigger initial play (`gate_open = true`, starts on variant 0) and settle AHDSR to 0 dB!
+        layer.update_targets(&p, &mut mods);
+        for _ in 0..4_800 {
+            let _ = mods.step_layer_mod(0, 0, true, 48_000.0);
+        }
+        assert!(
+            mods.ahdsrs[0].last_db > -1.0,
+            "AHDSR on sample 0 must reach 0 dB after 100 ms attack, got {}",
+            mods.ahdsrs[0].last_db
+        );
+        // Step samples under held gate until variant 0 finishes -> switches to variant 1 (`A3b-O3-4`)!
+        let mut saw_v1 = false;
+        let mut v1_pitch = 0.0f32;
+        let mut v1_phase = 0.0f64;
+        for _ in 0..80 {
+            let _ = layer.next_stereo_sample_with_mods(48_000.0, 1.0, 1.0, Some(&mut mods));
+            if layer.active_variant == 1 {
+                saw_v1 = true;
+                v1_pitch = layer.mod_rand_pitch_st;
+                v1_phase = layer.phase;
+                break;
+            }
+        }
+        assert!(
+            saw_v1 && v1_pitch.abs() > 1e-4 && v1_phase > 0.0,
+            "A3b-O3-4: variant wrap 0->1 under held gate must roll child pitch ({v1_pitch}) and StartOffset phase ({v1_phase})"
+        );
+        // Continue stepping until variant 1 finishes -> wraps back to variant 0 (`A3b-O3-5`)!
+        let mut saw_v0_again = false;
+        for _ in 0..200 {
+            let _ = layer.next_stereo_sample_with_mods(48_000.0, 1.0, 1.0, Some(&mut mods));
+            if layer.active_variant == 0 {
+                saw_v0_again = true;
+                break;
+            }
+        }
+        assert!(
+            saw_v0_again && mods.ahdsrs[0].last_db < -60.0 && mods.ahdsrs[0].elapsed_s == 0.0,
+            "A3b-O3-5: wrapping 1->0 under held gate must reset child AHDSR on sample 0 back to Attack (db={}, elapsed={})",
+            mods.ahdsrs[0].last_db,
+            mods.ahdsrs[0].elapsed_s
         );
     }
 }

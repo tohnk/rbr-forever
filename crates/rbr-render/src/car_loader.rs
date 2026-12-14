@@ -1044,7 +1044,7 @@ pub fn load_car_into_scene_with_cache(
             None
         };
         let static_car_frame = base_transform * local_shift.inverse();
-        let window_slot = detect_car_window_slot(&mesh_low);
+        let window_slot = detect_car_window_slot(&mesh.name);
         let window_centroid = if window_slot.is_some() {
             let mut wmin = Vec3::splat(f32::INFINITY);
             let mut wmax = Vec3::splat(f32::NEG_INFINITY);
@@ -1404,15 +1404,18 @@ pub fn load_car_into_scene_with_cache(
                 .as_ref()
                 .and_then(|ini| ini.section(&mesh.name))
                 .and_then(|sec| sec.get_unquoted(&format!("FaceBlock{fb_idx}_Material")));
+            // Retail `HedgeHog3D.dll!0x10036500` (`A5-O3-1`/`A5-O3-2`): preserves exact case for
+            // `std::map<std::string, Factory*>` lookup over the 15 registered shaders, falling
+            // back to `CHH_ShaderDiffuse` (`0x10036120`) on any unregistered/case-mismatched name.
             let ini_shader = car_ini
                 .as_ref()
                 .and_then(|ini| ini.section(&mesh.name))
                 .and_then(|sec| sec.get_unquoted(&format!("FaceBlock{fb_idx}_Shader")))
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .map(str::trim)
+                .unwrap_or("");
 
             if ini_mat_name.is_some_and(|m| m.eq_ignore_ascii_case("null"))
-                || ini_shader == "invisible"
+                || ini_shader.eq_ignore_ascii_case("invisible")
             {
                 continue;
             }
@@ -1439,15 +1442,19 @@ pub fn load_car_into_scene_with_cache(
                     specular_enabled: false,
                 });
 
-            let is_diffuse_shader = !opts.as_ghost && ini_shader == "diffuse";
+            let is_diffuse_shader = !opts.as_ghost
+                && (ini_shader == "Diffuse"
+                    || (!ini_shader.is_empty() && !is_registered_retail_car_shader(ini_shader)));
 
-            // `A5-O4-3` (`HedgeHog3D.dll!0x1007d050..0x1007e9b3`): when `<car>.ini` authors an
-            // explicit `FaceBlock*_Shader`, honor it authoritatively (so e.g. `e_lightglass_*`
-            // with `FaceBlock0_Shader = CarPlastic` or `pc_e_window_*` with `CarTextureNoDirt`
-            // are NOT forced into `is_glass`); fall back to mesh/material heuristics only when
-            // `ini_shader` is empty, and never treat `resolved.transparent` alone as glass.
-            let is_glass = if !ini_shader.is_empty() {
-                ini_shader.contains("glass")
+            // `A5-O4-3` (`HedgeHog3D.dll!0x1007d050..0x1007e9b3`) + `A5-O3-2` (`0x10036500`):
+            // when `<car>.ini` authors an explicit `FaceBlock*_Shader`, honor it strictly by exact
+            // case-sensitive registry match (`CarGlass`/`CarIntGlass` -> glass; unregistered names
+            // fall back to `CHH_ShaderDiffuse` -> NOT glass); fall back to mesh/material heuristics
+            // only when `ini_shader` is empty.
+            let is_glass = if is_diffuse_shader {
+                false
+            } else if !ini_shader.is_empty() {
+                matches!(ini_shader, "CarGlass" | "CarIntGlass")
             } else {
                 is_window_mesh || mat_name_low.contains("glass")
             };
@@ -1455,15 +1462,16 @@ pub fn load_car_into_scene_with_cache(
             // - `CShaderCarPlastic::Load` uses `ZWrite=TRUE, AlphaTest>0, AlphaBlend=SRCALPHA/INVSRCALPHA, Cull=NONE`
             //   (`car_plastic_blend_pipeline`).
             // - All other non-diffuse transparent car materials (`CarGlass`, `CarTextureNoDirt`, `CarTire`,
-            //   `CarTexture`, `CarPaint transparent`, `CarLight`, `CarRim`, `Texture`, `CarColor`) use
+            //   `CarTexture`, `CarLight`, `CarRim`, `Texture`, `CarColor`) use
             //   `ZWrite=FALSE, AlphaTest>0, AlphaBlend=SRCALPHA/INVSRCALPHA` -> `RenderLayer::Transparent`
             //   (NEVER opaque `RenderLayer::Cutout` hard-discard at `0.35`!).
             let is_car_transparent = !opts.as_ghost && !is_diffuse_shader && resolved.transparent;
             let is_car_plastic_opacity = is_car_transparent
                 && !is_glass
-                && ini_shader != "carrim"
-                && ini_shader != "cartire"
-                && (ini_shader.contains("plastic") || mat_name_low.contains("plastic"));
+                && ini_shader != "CarRim"
+                && ini_shader != "CarTire"
+                && (ini_shader == "CarPlastic"
+                    || (ini_shader.is_empty() && mat_name_low.contains("plastic")));
 
             let layer = if is_diffuse_shader {
                 // Retail `CHH_ShaderDiffuse` (`HedgeHog3D.dll!0x10036200` / `0x10036310`):
@@ -1512,9 +1520,13 @@ pub fn load_car_into_scene_with_cache(
                     0.0
                 };
                 ([ka, 1.0, 0.0], [0.0, 1.0, 3.0, spec_ks], [1.3, 35.0])
+            } else if ini_shader == "Texture" {
+                // Retail `CHH_ShaderTexture` (`HedgeHog3D.dll!0x10036500`, `A5-O3-1`): pure diffuse
+                // textured shader (not a `CShaderCarBase` subclass — zero EnvCube & no shader_settings).
+                ([1.0, 1.0, 0.0], [0.0, 1.0, 3.0, 0.0], [-1.0, -1.0])
             } else if let Some(ss) = shader_settings.as_ref() {
                 let lookup_key = if !ini_shader.is_empty() {
-                    ini_shader.as_str()
+                    ini_shader
                 } else if is_glass {
                     if is_interior_mesh {
                         "carintglass"
@@ -1584,7 +1596,7 @@ pub fn load_car_into_scene_with_cache(
                 ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [-1.0, -1.0])
             };
 
-            let alpha = if resolved.tex0 == 0 && (is_window_mesh || ini_shader.contains("glass")) {
+            let alpha = if resolved.tex0 == 0 && (is_window_mesh || is_glass) {
                 resolved.opacity.min(0.42)
             } else {
                 1.0
@@ -1604,7 +1616,7 @@ pub fn load_car_into_scene_with_cache(
             } else {
                 classify_car_wear_binding(
                     &wear_tex,
-                    &ini_shader,
+                    ini_shader,
                     &mesh_low,
                     &mat_name_low,
                     wheel_slot.is_some(),
@@ -1635,7 +1647,7 @@ pub fn load_car_into_scene_with_cache(
                     (cls, false)
                 } else {
                     classify_retail_car_shader(
-                        &ini_shader,
+                        ini_shader,
                         is_interior_mesh,
                         is_glass,
                         false,
@@ -1743,8 +1755,7 @@ pub fn load_car_into_scene_with_cache(
                     104.0
                 } else if is_int_glass_shader {
                     14.0
-                } else if ini_shader.contains("chrome")
-                    || mat_name_low.contains("chrome")
+                } else if mat_name_low.contains("chrome")
                     || mat_name_low.contains("reflect")
                     || mesh_low.contains("light")
                 {
@@ -1757,7 +1768,7 @@ pub fn load_car_into_scene_with_cache(
                     || mat_name_low.contains("dash")
                 {
                     14.0
-                } else if ini_shader.contains("paint") {
+                } else if matches!(ini_shader, "CarPaint" | "CarPaintInt") {
                     // Retail `HedgeHog3D.dll!0x1007d6ab`: `CShaderCarPaintInternal` (`CarPaintInt`)
                     // and `CarPaint` on cockpit-visible painted panels (`i_bonnet`, `i_body_ext`,
                     // `i_mirror_l/r`, `i_door_l/r`) keep glossy clearcoat + env cubemap reflections.
@@ -1792,7 +1803,7 @@ pub fn load_car_into_scene_with_cache(
                 // `[car+0xb4]`/`[+0xc4]` (post-shadow).
                 is_car_wheel_shadow_receiver: !opts.as_ghost
                     && matches!(retail_hh_car_mesh_bucket(&mesh.name), 1 | 2 | 3 | 8)
-                    && (ini_shader == "carrim" || ini_shader == "cartire"),
+                    && matches!(ini_shader, "CarRim" | "CarTire"),
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
@@ -3073,24 +3084,18 @@ struct CarWearTextures {
     ws_broken: Option<usize>,
 }
 
-/// Maps car window mesh names to retail `HedgeHog3D.dll!0x10017f50` window crack slot indices:
-/// `0 = front`, `1 = RF`, `2 = RB`, `3 = LF`, `4 = LB`, `5 = rear`.
-fn detect_car_window_slot(mesh_low: &str) -> Option<u32> {
-    if !(mesh_low.contains("window") || mesh_low.contains("windscreen")) {
-        return None;
-    }
-    if mesh_low.ends_with("_rf") || mesh_low.contains("window_rf") {
-        Some(1)
-    } else if mesh_low.ends_with("_rb") || mesh_low.contains("window_rb") {
-        Some(2)
-    } else if mesh_low.ends_with("_lf") || mesh_low.contains("window_lf") {
-        Some(3)
-    } else if mesh_low.ends_with("_lb") || mesh_low.contains("window_lb") {
-        Some(4)
-    } else if mesh_low.ends_with("_b") || mesh_low.contains("window_b") || mesh_low.contains("rear") {
-        Some(5)
-    } else {
-        Some(0)
+/// Maps car window mesh names via exact case-sensitive retail `HedgeHog3D.dll!0x10018330`
+/// (`0x101d77c8`, `A5-O3-3`) 12-entry `WS_Broken.dds` window crack table (`strcmp`, no substring
+/// wildcarding): `0 = front`, `1 = RF`, `2 = RB`, `3 = LF`, `4 = LB`, `5 = rear`.
+fn detect_car_window_slot(mesh_name: &str) -> Option<u32> {
+    match mesh_name {
+        "e_window_f" | "i_window_f" => Some(0),
+        "e_window_rf" | "i_window_rf" => Some(1),
+        "e_window_rb" | "i_window_rb" => Some(2),
+        "e_window_lf" | "i_window_lf" => Some(3),
+        "e_window_lb" | "i_window_lb" => Some(4),
+        "e_window_b" | "i_window_b" => Some(5),
+        _ => None,
     }
 }
 
@@ -3199,9 +3204,34 @@ fn resolve_car_fresnel_power(raw: f32) -> f32 {
     }
 }
 
-/// Maps a car face-block's `<car>.ini` `FaceBlock*_Shader` to its retail `CShaderCar*`
-/// material class (`CAR_SHADER_CLASS_*`, `HedgeHog3D.dll!0x101b210c..0x101b23e0`) and whether
-/// it uses hemisphere ambient (`true` for `CarPaint`, `CarPaintInt`, `CarTexture`, `CarTire`).
+/// Exact case-sensitive `15`-entry shader registry in `HedgeHog3D.dll!0x10036500` (`A5-O3-1`/`A5-O3-2`):
+/// any non-empty `FaceBlock*_Shader` missing from this table falls back to `CHH_ShaderDiffuse`.
+#[inline]
+fn is_registered_retail_car_shader(ini_shader: &str) -> bool {
+    matches!(
+        ini_shader,
+        "Diffuse"
+            | "Texture"
+            | "CarColor"
+            | "CarColorNoDirt"
+            | "CarGlass"
+            | "CarIntGlass"
+            | "CarLight"
+            | "CarPaint"
+            | "CarPaintInt"
+            | "CarPlastic"
+            | "CarRim"
+            | "CarTexture"
+            | "CarTextureNoDirt"
+            | "CarTire"
+            | "GhostCar"
+    )
+}
+
+/// Maps a car face-block's `<car>.ini` `FaceBlock*_Shader` (preserving exact case per
+/// `HedgeHog3D.dll!0x10036500`, `A5-O3-1`/`A5-O3-2`) to its retail `CShaderCar*` material class
+/// (`CAR_SHADER_CLASS_*`, `HedgeHog3D.dll!0x101b210c..0x101b23e0`) and whether it uses hemisphere
+/// ambient (`true` for `CarPaint`, `CarPaintInt`, `CarTexture`, `CarTire`).
 fn classify_retail_car_shader(
     ini_shader: &str,
     is_interior_mesh: bool,
@@ -3210,15 +3240,17 @@ fn classify_retail_car_shader(
     mat_name_low: &str,
 ) -> (u32, bool) {
     match ini_shader {
-        "carpaint" | "carpaint1" | "carpaint transparent" => (CAR_SHADER_CLASS_PAINT, true),
-        "carpaintint" | "carpaintinternal" => (CAR_SHADER_CLASS_PAINT_INT, true),
-        "carintglass" | "carglassinternal" => (CAR_SHADER_CLASS_INT_GLASS, false),
-        "carglass" => (CAR_SHADER_CLASS_GLASS, false),
-        "carrim" | "carlight" => (CAR_SHADER_CLASS_RIM_LIGHT, false),
-        "carplastic" => (CAR_SHADER_CLASS_PLASTIC, false),
-        "cartexture" | "cartire" => (CAR_SHADER_CLASS_TEXTURE, true),
-        "cartexturenodirt" | "carcolor" | "carcolornodirt" => (CAR_SHADER_CLASS_TEXTURE, false),
-        _ => {
+        "CarPaint" => (CAR_SHADER_CLASS_PAINT, true),
+        "CarPaintInt" => (CAR_SHADER_CLASS_PAINT_INT, true),
+        "CarIntGlass" => (CAR_SHADER_CLASS_INT_GLASS, false),
+        "CarGlass" => (CAR_SHADER_CLASS_GLASS, false),
+        "CarRim" | "CarLight" => (CAR_SHADER_CLASS_RIM_LIGHT, false),
+        "CarPlastic" => (CAR_SHADER_CLASS_PLASTIC, false),
+        "CarTexture" | "CarTire" => (CAR_SHADER_CLASS_TEXTURE, true),
+        "CarTextureNoDirt" | "CarColor" | "CarColorNoDirt" | "Texture" | "Diffuse" | "GhostCar" => {
+            (CAR_SHADER_CLASS_TEXTURE, false)
+        }
+        "" => {
             if is_glass && !is_cutout {
                 if is_interior_mesh {
                     (CAR_SHADER_CLASS_INT_GLASS, false)
@@ -3231,6 +3263,9 @@ fn classify_retail_car_shader(
                 (CAR_SHADER_CLASS_GENERIC, true)
             }
         }
+        // Any non-empty unregistered/case-mismatched name falls back to `CHH_ShaderDiffuse`
+        // (`HedgeHog3D.dll!0x100366a0`: diffuse-only, zero EnvCube, zero hemisphere ambient).
+        _ => (CAR_SHADER_CLASS_TEXTURE, false),
     }
 }
 
@@ -3245,8 +3280,10 @@ fn classify_car_wear_binding(
     window_slot: Option<u32>,
     is_light: bool,
 ) -> (Option<usize>, Option<usize>, u32) {
+    // Retail `HedgeHog3D.dll!0x10018330` (`A5-O3-3`): `CHH_CarPartWindow` binds `WS_Broken.dds`
+    // to the exact 12 `[e,i]_window_{f,lf,lb,rf,rb,b}` meshes unconditionally (NO `is_glass` gate),
+    // covering all 163 shipped non-glass `CarTextureNoDirt`/`Texture` window FaceBlocks.
     if let Some(slot) = window_slot
-        && is_glass
         && let Some(ws) = wear.ws_broken
     {
         return (
@@ -3255,7 +3292,7 @@ fn classify_car_wear_binding(
             CAR_WEAR_FLAG_GLASS | ((slot & 7) << CAR_WEAR_WINDOW_SLOT_SHIFT),
         );
     }
-    if ini_shader == "carrim" {
+    if ini_shader == "CarRim" {
         // Retail `CShaderCarRim::Load` (`HedgeHog3D.dll!0x1007df85`): binds optional `Gloss`
         // texture (`t2.w`) without mud attenuation.
         return match wear.gloss {
@@ -3265,27 +3302,41 @@ fn classify_car_wear_binding(
     }
     if is_glass
         || is_light
-        || ini_shader.contains("nodirt")
-        || ini_shader == "carlight"
-        || ini_shader == "invisible"
+        || matches!(
+            ini_shader,
+            "CarTextureNoDirt"
+                | "CarColorNoDirt"
+                | "CarGlass"
+                | "CarIntGlass"
+                | "CarLight"
+                | "CarPlastic"
+                | "Texture"
+                | "Diffuse"
+                | "GhostCar"
+        )
+        || ini_shader.eq_ignore_ascii_case("invisible")
+        || (!ini_shader.is_empty() && !is_registered_retail_car_shader(ini_shader))
     {
         return (None, None, 0);
     }
-    if ini_shader == "carpaintint" || ini_shader == "carpaintinternal" {
+    if ini_shader == "CarPaintInt" {
         return match wear.internal_scrape {
             Some(s) => (None, Some(s), CAR_WEAR_FLAG_SCRAPE),
             None => (None, None, 0),
         };
     }
-    if ini_shader == "cartire"
-        || (is_wheel && !mat_name_low.contains("rim") && !mat_name_low.contains("brake"))
+    if ini_shader == "CarTire"
+        || (ini_shader.is_empty()
+            && is_wheel
+            && !mat_name_low.contains("rim")
+            && !mat_name_low.contains("brake"))
     {
         return match wear.tire_dirt.or(wear.dirt) {
             Some(t) => (Some(t), None, CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_TIRE_DIRT),
             None => (None, None, 0),
         };
     }
-    if ini_shader == "cartexture" || ini_shader == "carcolor" {
+    if matches!(ini_shader, "CarTexture" | "CarColor") {
         return match wear.dirt {
             Some(d) => (Some(d), None, CAR_WEAR_FLAG_MUD),
             None => (None, None, 0),
@@ -3293,10 +3344,8 @@ fn classify_car_wear_binding(
     }
     // Exact retail `CarPlastic.pso` (`ps_1_1`) and RSF `RBRHUD` `CarPlastic.pso` (`ps_3_0`,
     // `A5-O2-2`) sample diffuse `t0`/`s0` exclusively (zero dirt or scrape wear textures).
-    let is_ext_paint = matches!(
-        ini_shader,
-        "carpaint" | "carpaint1" | "carpaint transparent"
-    ) || (ini_shader.is_empty()
+    let is_ext_paint = ini_shader == "CarPaint"
+        || (ini_shader.is_empty()
             && !is_wheel
             && mesh_low.starts_with("e_")
             && !mesh_low.contains("light")
@@ -4067,47 +4116,52 @@ mod tests {
     #[test]
     fn retail_car_shader_class_routing_all_ten_families() {
         assert_eq!(
-            classify_retail_car_shader("carpaint", false, false, false, ""),
+            classify_retail_car_shader("CarPaint", false, false, false, ""),
             (CAR_SHADER_CLASS_PAINT, true)
         );
         assert_eq!(
-            classify_retail_car_shader("carpaintint", true, false, false, ""),
+            classify_retail_car_shader("CarPaintInt", true, false, false, ""),
             (CAR_SHADER_CLASS_PAINT_INT, true)
         );
         assert_eq!(
-            classify_retail_car_shader("carglass", false, true, false, ""),
+            classify_retail_car_shader("CarGlass", false, true, false, ""),
             (CAR_SHADER_CLASS_GLASS, false)
         );
         assert_eq!(
-            classify_retail_car_shader("carintglass", true, true, false, ""),
+            classify_retail_car_shader("CarIntGlass", true, true, false, ""),
             (CAR_SHADER_CLASS_INT_GLASS, false)
         );
         assert_eq!(
-            classify_retail_car_shader("carrim", false, false, false, ""),
+            classify_retail_car_shader("CarRim", false, false, false, ""),
             (CAR_SHADER_CLASS_RIM_LIGHT, false)
         );
         assert_eq!(
-            classify_retail_car_shader("carlight", false, false, false, ""),
+            classify_retail_car_shader("CarLight", false, false, false, ""),
             (CAR_SHADER_CLASS_RIM_LIGHT, false)
         );
         assert_eq!(
-            classify_retail_car_shader("carplastic", false, false, false, ""),
+            classify_retail_car_shader("CarPlastic", false, false, false, ""),
             (CAR_SHADER_CLASS_PLASTIC, false)
         );
         assert_eq!(
-            classify_retail_car_shader("cartexture", false, false, false, ""),
+            classify_retail_car_shader("CarTexture", false, false, false, ""),
             (CAR_SHADER_CLASS_TEXTURE, true)
         );
         assert_eq!(
-            classify_retail_car_shader("cartire", false, false, false, ""),
+            classify_retail_car_shader("CarTire", false, false, false, ""),
             (CAR_SHADER_CLASS_TEXTURE, true)
         );
         assert_eq!(
-            classify_retail_car_shader("cartexturenodirt", true, false, false, ""),
+            classify_retail_car_shader("CarTextureNoDirt", true, false, false, ""),
             (CAR_SHADER_CLASS_TEXTURE, false)
         );
         assert_eq!(
-            classify_retail_car_shader("carcolornodirt", true, false, false, ""),
+            classify_retail_car_shader("CarColorNoDirt", true, false, false, ""),
+            (CAR_SHADER_CLASS_TEXTURE, false)
+        );
+        // `A5-O3-1`: `Texture` (`CHH_ShaderTexture`) routes to `CAR_SHADER_CLASS_TEXTURE` (no EnvCube/hemi).
+        assert_eq!(
+            classify_retail_car_shader("Texture", false, false, false, ""),
             (CAR_SHADER_CLASS_TEXTURE, false)
         );
     }
@@ -4184,7 +4238,7 @@ mod tests {
     }
 
     #[test]
-    fn stage1b3_l2_car_wear_and_shader_match_carpaint_aliases() {
+    fn outer_r3_a5_1_2_3_exact_shader_registry_texture_and_window_crack_table() {
         let wear = CarWearTextures {
             dirt: Some(1),
             tire_dirt: None,
@@ -4193,25 +4247,68 @@ mod tests {
             gloss: Some(4),
             ws_broken: Some(5),
         };
+        // `A5-O3-1` & `A5-O3-2` (`HedgeHog3D.dll!0x10036500`): exact case-sensitive 15-name registry;
+        // `Texture` is registered diffuse-textured with zero dirt/scrape; unregistered / wrong-case
+        // names (`Carpaint`, `CarPaint transparent`, `CarPaint1`, `Shader#1`) miss the map and fall
+        // back to `CHH_ShaderDiffuse` (zero wear, zero EnvCube, zero hemi ambient).
+        assert!(is_registered_retail_car_shader("Texture"));
+        assert!(is_registered_retail_car_shader("CarPaint"));
+        assert!(!is_registered_retail_car_shader("Carpaint"));
+        assert!(!is_registered_retail_car_shader("CarPaint transparent"));
+        assert!(!is_registered_retail_car_shader("CarPaint1"));
+        assert!(!is_registered_retail_car_shader("Shader#1"));
         assert_eq!(
-            classify_car_wear_binding(&wear, "carpaint1", "e_hood", "body", false, false, None, false),
+            classify_car_wear_binding(&wear, "CarPaint", "e_hood", "body", false, false, None, false),
             (Some(1), Some(2), CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE),
-            "L2: carpaint1 must bind exterior dirt + scrape"
+            "exact CarPaint must bind exterior dirt + scrape"
         );
         assert_eq!(
-            classify_car_wear_binding(&wear, "carpaintinternal", "i_door", "int", false, false, None, false),
+            classify_car_wear_binding(&wear, "CarPaintInt", "i_door", "int", false, false, None, false),
             (None, Some(3), CAR_WEAR_FLAG_SCRAPE),
-            "L2: carpaintinternal must bind internal scrape"
+            "exact CarPaintInt must bind internal scrape"
         );
+        for fallback in ["Texture", "Carpaint", "CarPaint transparent", "CarPaint1", "Shader#1"] {
+            assert_eq!(
+                classify_car_wear_binding(&wear, fallback, "e_hood", "body", false, false, None, false),
+                (None, None, 0),
+                "A5-O3-1/2: '{fallback}' must NOT bind CarPaint dirt/scrape"
+            );
+            assert_eq!(
+                classify_retail_car_shader(fallback, false, false, false, ""),
+                (CAR_SHADER_CLASS_TEXTURE, false),
+                "A5-O3-1/2: '{fallback}' must route to non-hemi CAR_SHADER_CLASS_TEXTURE"
+            );
+        }
+
+        // `A5-O3-3` (`HedgeHog3D.dll!0x10018330`, `0x101d77c8`): exact 12-name window table +
+        // unconditional `WS_Broken.dds` binding regardless of `is_glass` (covering `CarTextureNoDirt`/`Texture`).
+        assert_eq!(detect_car_window_slot("e_window_f"), Some(0));
+        assert_eq!(detect_car_window_slot("i_window_rf"), Some(1));
+        assert_eq!(detect_car_window_slot("e_window_rb"), Some(2));
+        assert_eq!(detect_car_window_slot("i_window_lf"), Some(3));
+        assert_eq!(detect_car_window_slot("e_window_lb"), Some(4));
+        assert_eq!(detect_car_window_slot("i_window_b"), Some(5));
+        assert_eq!(detect_car_window_slot("pc_e_window_f"), None);
+        assert_eq!(detect_car_window_slot("e_window_frame"), None);
+        assert_eq!(detect_car_window_slot("e_window_net"), None);
+        assert_eq!(detect_car_window_slot("E_WINDOW_F"), None);
         assert_eq!(
-            classify_car_wear_binding(&wear, "carpaint transparent", "e_light_ramp", "body", false, false, None, false),
-            (Some(1), Some(2), CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE),
-            "L2: 'carpaint transparent' must bind exterior dirt + scrape"
-        );
-        assert_eq!(
-            classify_retail_car_shader("carpaint transparent", false, false, false, ""),
-            (CAR_SHADER_CLASS_PAINT, true),
-            "L2: 'carpaint transparent' must classify as CAR_SHADER_CLASS_PAINT"
+            classify_car_wear_binding(
+                &wear,
+                "CarTextureNoDirt",
+                "i_window_lf",
+                "int_win",
+                false,
+                false, // non-glass shader!
+                Some(3),
+                false,
+            ),
+            (
+                Some(5),
+                None,
+                CAR_WEAR_FLAG_GLASS | (3 << CAR_WEAR_WINDOW_SLOT_SHIFT)
+            ),
+            "A5-O3-3: non-glass CarTextureNoDirt on exact i_window_lf MUST bind WS_Broken.dds slot 3"
         );
     }
 
@@ -4469,7 +4566,7 @@ ShineStrength = 0.5
         };
         let (t1, t2, flags) = classify_car_wear_binding(
             &wt,
-            "carplastic",
+            "CarPlastic",
             "e_bumper_f",
             "plastic_trim",
             false,

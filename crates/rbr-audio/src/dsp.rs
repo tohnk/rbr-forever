@@ -457,7 +457,32 @@ impl Biquad {
 }
 
 /// True Linkwitz-Riley 3-band crossover supporting FMOD's 12 dB/oct (LR2), 24 dB/oct (LR4), and
-/// 48 dB/oct (LR8) slopes with exact authored band gains across `[-80, +10] dB`.
+/// Exact `fmod.dll!0x1800708f0..0x180070978` `HighpassSimple` 1-pole coefficient (`A3b-O3-3`):
+/// - `hz >= 22000.0` -> `0.0` (mute)
+/// - `hz <= sr / pi` -> `RC / (RC + dt)` (`RC = 1 / (2*pi*hz)`) down to `10.0 Hz`
+/// - `sr / pi < hz < 22000.0` -> linear taper `(1/3) * (22000.0 - hz) / (22000.0 - sr / pi)`.
+#[inline]
+fn fmod_highpass_simple_alpha(hz: f32, sr: f32) -> f32 {
+    let hz = sanitize_f32(hz, 10.0).clamp(10.0, 22_000.0);
+    if hz >= 22_000.0 {
+        return 0.0;
+    }
+    let knee = sr * std::f32::consts::FRAC_1_PI;
+    if hz <= knee {
+        let rc = (1.0 / std::f64::consts::TAU) / f64::from(hz);
+        let dt = 1.0 / f64::from(sr);
+        ((rc / (rc + dt)) as f32).clamp(0.0, 1.0)
+    } else {
+        let denom = (22_000.0 - knee).max(1.0);
+        ((1.0 / 3.0) * (22_000.0 - hz) / denom).clamp(0.0, 1.0)
+    }
+}
+
+/// Exact `fmod.dll!0x180090420..0x180092eef, 0x1800f2400` 3-band crossover EQ (`A3b-O3-1`):
+/// - Independent `[10.0, min(0.49*sr, 22000.0)]` low/high crossovers (preserving `hi < lo`).
+/// - Parallel topology: `low = LP_lo(x)`, `mid = LP_hi(HP_lo(x))`, `high = HP_hi(x)` directly from `x`,
+///   summed as `low*gl + sign*mid*gm + high*gh` (`sign = -1` for 12 dB/oct, `+1` for 24/48 dB/oct).
+/// - `Slope48Db` Qs `0.54f` and `1.34f` (`fmod.dll!0x180092e59`).
 #[derive(Debug, Clone)]
 struct ThreeEqCrossover {
     sr: f32,
@@ -466,11 +491,6 @@ struct ThreeEqCrossover {
     hi_hz: f32,
     low_lp: [Biquad; 4],
     low_hp: [Biquad; 4],
-    /// Phase-matching all-pass copy of the upper crossover applied to the low band so
-    /// `low + mid + high` sums flat (`|H| == g`) across ALL frequencies even when `lo_hz` & `hi_hz`
-    /// are closely spaced (12, 24, and 48 dB/oct Linkwitz-Riley!).
-    low_align_lp: [Biquad; 4],
-    low_align_hp: [Biquad; 4],
     high_lp: [Biquad; 4],
     high_hp: [Biquad; 4],
     low_gain: f32,
@@ -488,22 +508,17 @@ impl ThreeEqCrossover {
         high_crossover_hz: f32,
         slope: ThreeEqSlope,
     ) -> Self {
-        let nyq = sr * 0.45;
-        let lo_hz = sanitize_f32(low_crossover_hz, 400.0).clamp(20.0, nyq.min(18_000.0));
-        let hi_hz = sanitize_f32(high_crossover_hz, 4000.0).clamp((lo_hz + 20.0).min(nyq), nyq);
-        // LR2 uses a single Q=0.5 biquad pair (inverted HP sum -> flat all-pass);
-        // LR4 cascades 2 Butterworth (Q=0.7071) stages (in-phase flat sum);
-        // LR8 cascades 4 stages (Q=0.5412, 1.3066, 0.5412, 1.3066) for -48 dB/oct in-phase sum.
+        let max_hz = (sr * 0.49).min(22_000.0);
+        let lo_hz = sanitize_f32(low_crossover_hz, 400.0).clamp(10.0, max_hz);
+        let hi_hz = sanitize_f32(high_crossover_hz, 4000.0).clamp(10.0, max_hz);
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
         let qs: [f32; 4] = match slope {
             ThreeEqSlope::Slope12Db => [0.5, inv_sqrt2, inv_sqrt2, inv_sqrt2],
             ThreeEqSlope::Slope24Db => [inv_sqrt2, inv_sqrt2, inv_sqrt2, inv_sqrt2],
-            ThreeEqSlope::Slope48Db => [0.5411961, 1.306563, 0.5411961, 1.306563],
+            ThreeEqSlope::Slope48Db => [0.54, 1.34, 0.54, 1.34],
         };
         let mut low_lp = [Biquad::identity(); 4];
         let mut low_hp = [Biquad::identity(); 4];
-        let mut low_align_lp = [Biquad::identity(); 4];
-        let mut low_align_hp = [Biquad::identity(); 4];
         let mut high_lp = [Biquad::identity(); 4];
         let mut high_hp = [Biquad::identity(); 4];
         let stages = match slope {
@@ -514,8 +529,6 @@ impl ThreeEqCrossover {
         for i in 0..stages {
             low_lp[i] = Biquad::lowpass(sr, lo_hz, qs[i]);
             low_hp[i] = Biquad::highpass(sr, lo_hz, qs[i]);
-            low_align_lp[i] = Biquad::lowpass(sr, hi_hz, qs[i]);
-            low_align_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
             high_lp[i] = Biquad::lowpass(sr, hi_hz, qs[i]);
             high_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
         }
@@ -526,8 +539,6 @@ impl ThreeEqCrossover {
             hi_hz,
             low_lp,
             low_hp,
-            low_align_lp,
-            low_align_hp,
             high_lp,
             high_hp,
             low_gain: db_to_lin(low_gain_db.clamp(-80.0, 10.0)),
@@ -547,9 +558,9 @@ impl ThreeEqCrossover {
         self.low_gain = db_to_lin(sanitize_f32(low_gain_db, 0.0).clamp(-80.0, 10.0));
         self.mid_gain = db_to_lin(sanitize_f32(mid_gain_db, 0.0).clamp(-80.0, 10.0));
         self.high_gain = db_to_lin(sanitize_f32(high_gain_db, 0.0).clamp(-80.0, 10.0));
-        let nyq = self.sr * 0.45;
-        let lo_hz = sanitize_f32(low_crossover_hz, self.lo_hz).clamp(20.0, nyq.min(18_000.0));
-        let hi_hz = sanitize_f32(high_crossover_hz, self.hi_hz).clamp((lo_hz + 20.0).min(nyq), nyq);
+        let max_hz = (self.sr * 0.49).min(22_000.0);
+        let lo_hz = sanitize_f32(low_crossover_hz, self.lo_hz).clamp(10.0, max_hz);
+        let hi_hz = sanitize_f32(high_crossover_hz, self.hi_hz).clamp(10.0, max_hz);
         let lo_changed = (lo_hz - self.lo_hz).abs() > 0.25;
         let hi_changed = (hi_hz - self.hi_hz).abs() > 0.25;
         if !lo_changed && !hi_changed {
@@ -559,7 +570,7 @@ impl ThreeEqCrossover {
         let qs: [f32; 4] = match self.slope {
             ThreeEqSlope::Slope12Db => [0.5, inv_sqrt2, inv_sqrt2, inv_sqrt2],
             ThreeEqSlope::Slope24Db => [inv_sqrt2, inv_sqrt2, inv_sqrt2, inv_sqrt2],
-            ThreeEqSlope::Slope48Db => [0.5411961, 1.306563, 0.5411961, 1.306563],
+            ThreeEqSlope::Slope48Db => [0.54, 1.34, 0.54, 1.34],
         };
         let stages = match self.slope {
             ThreeEqSlope::Slope12Db => 1,
@@ -576,8 +587,6 @@ impl ThreeEqCrossover {
         if hi_changed {
             self.hi_hz = hi_hz;
             for (i, &q) in qs.iter().enumerate().take(stages) {
-                self.low_align_lp[i].set_lowpass(self.sr, hi_hz, q);
-                self.low_align_hp[i].set_highpass(self.sr, hi_hz, q);
                 self.high_lp[i].set_lowpass(self.sr, hi_hz, q);
                 self.high_hp[i].set_highpass(self.sr, hi_hz, q);
             }
@@ -589,8 +598,6 @@ impl ThreeEqCrossover {
             .low_lp
             .iter_mut()
             .chain(&mut self.low_hp)
-            .chain(&mut self.low_align_lp)
-            .chain(&mut self.low_align_hp)
             .chain(&mut self.high_lp)
             .chain(&mut self.high_hp)
         {
@@ -621,34 +628,25 @@ impl ThreeEqCrossover {
             ThreeEqSlope::Slope24Db => 2,
             ThreeEqSlope::Slope48Db => 4,
         };
-        let mut lo_raw = x;
-        let mut mh = x;
+        let mut lo = x;
+        let mut hp_lo = x;
+        let mut hi = x;
         for i in 0..stages {
-            lo_raw = self.low_lp[i].process(lo_raw);
-            mh = self.low_hp[i].process(mh);
-        }
-        // LR2 (2nd-order) high-pass has 180 deg phase shift relative to low-pass at crossover.
-        if matches!(self.slope, ThreeEqSlope::Slope12Db) {
-            mh = -mh;
-        }
-        // Pass low band through the exact all-pass phase response of the upper crossover so all
-        // three bands share identical total phase when summed (`A_hi * (H_LP_lo ± H_HP_lo)`).
-        let mut lo_a = lo_raw;
-        let mut lo_b = lo_raw;
-        let mut mid = mh;
-        let mut hi = mh;
-        for i in 0..stages {
-            lo_a = self.low_align_lp[i].process(lo_a);
-            lo_b = self.low_align_hp[i].process(lo_b);
-            mid = self.high_lp[i].process(mid);
+            lo = self.low_lp[i].process(lo);
+            hp_lo = self.low_hp[i].process(hp_lo);
             hi = self.high_hp[i].process(hi);
         }
-        if matches!(self.slope, ThreeEqSlope::Slope12Db) {
-            lo_b = -lo_b;
-            hi = -hi;
+        let mut mid = hp_lo;
+        for i in 0..stages {
+            mid = self.high_lp[i].process(mid);
         }
-        let lo = lo_a + lo_b;
-        lo * self.low_gain + mid * self.mid_gain + hi * self.high_gain
+        // `fmod.dll!0x180092420..0x18009244b`: slope 0 (12 dB/oct) subtracts mid (`low*gl - mid*gm + high*gh`);
+        // `0x18009227e..0x1800922a9`: slope 1/2 (24/48 dB/oct) adds mid (`low*gl + mid*gm + high*gh`).
+        if matches!(self.slope, ThreeEqSlope::Slope12Db) {
+            lo * self.low_gain - mid * self.mid_gain + hi * self.high_gain
+        } else {
+            lo * self.low_gain + mid * self.mid_gain + hi * self.high_gain
+        }
     }
 }
 
@@ -1576,14 +1574,7 @@ impl BusDspChain {
                         .clamp(10.0, 22_000.0);
                     if (hz - *last_hz).abs() > 0.25 {
                         *last_hz = hz;
-                        if hz <= 15.0 {
-                            *alpha = 0.99999;
-                        } else {
-                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
-                            let rc = 1.0 / (TAU * c);
-                            let dt = 1.0 / sr64;
-                            *alpha = ((rc / (rc + dt)) as f32).clamp(0.01, 0.99999);
-                        }
+                        *alpha = fmod_highpass_simple_alpha(hz, sr);
                     }
                 }
                 (
@@ -1603,10 +1594,11 @@ impl BusDspChain {
                         .clamp(-80.0, 10.0);
                     let hi = eval_pid_db(&autom.curves, 1002, *base_hi_db, eval_param)
                         .clamp(-80.0, 10.0);
+                    let max_hz = (sr * 0.49).min(22_000.0);
                     let lo_hz = eval_pid_last(&autom.curves, 1003, *base_lo_hz, eval_param)
-                        .clamp(20.0, 18_000.0);
+                        .clamp(10.0, max_hz);
                     let hi_hz = eval_pid_last(&autom.curves, 1004, *base_hi_hz, eval_param)
-                        .clamp(40.0, 22_000.0);
+                        .clamp(10.0, max_hz);
                     let cur = [lo, mid, hi, lo_hz, hi_hz];
                     if (cur[0] - last_vals[0]).abs() > 0.02
                         || (cur[1] - last_vals[1]).abs() > 0.02
@@ -1998,33 +1990,25 @@ impl BusDspChain {
                     }
                 }
                 FmodDspEffectKind::HighpassSimple { cutoff_hz } => {
-                    let hz = sanitize_f32(cutoff_hz, 20.0);
-                    let active_static = hz > 25.0;
-                    if active_static || has_autom {
-                        let alpha = if active_static {
-                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
-                            let rc = 1.0 / (TAU * c);
-                            let dt = 1.0 / sr64;
-                            ((rc / (rc + dt)) as f32).clamp(0.01, 0.99999)
-                        } else {
-                            0.99999
-                        };
-                        let stage_idx = self.stages.len();
-                        self.stages.push(DspStage::OnePoleHp {
-                            alpha,
-                            prev_x: 0.0,
-                            state: 0.0,
+                    // Exact `fmod.dll!0x1800708f0..0x180070978` (`A3b-O3-3`): active down to `10.0 Hz`,
+                    // linear taper across `(sr/pi..22000)`, muted at `>= 22000 Hz`.
+                    let hz = sanitize_f32(cutoff_hz, 10.0).clamp(10.0, 22_000.0);
+                    let alpha = fmod_highpass_simple_alpha(hz, sr);
+                    let stage_idx = self.stages.len();
+                    self.stages.push(DspStage::OnePoleHp {
+                        alpha,
+                        prev_x: 0.0,
+                        state: 0.0,
+                    });
+                    if has_autom {
+                        self.automations.push(CompiledStageAutomation {
+                            stage_idx,
+                            kind: StageAutomKind::HighpassSimple {
+                                base_hz: hz,
+                                last_hz: hz,
+                            },
+                            curves: eff.param_curves.clone(),
                         });
-                        if has_autom {
-                            self.automations.push(CompiledStageAutomation {
-                                stage_idx,
-                                kind: StageAutomKind::HighpassSimple {
-                                    base_hz: hz,
-                                    last_hz: hz,
-                                },
-                                curves: eff.param_curves.clone(),
-                            });
-                        }
                     }
                 }
                 FmodDspEffectKind::ThreeEq {
@@ -2038,9 +2022,16 @@ impl BusDspChain {
                     let lo = sanitize_f32(low_gain_db, 0.0).clamp(-80.0, 10.0);
                     let mid = sanitize_f32(mid_gain_db, 0.0).clamp(-80.0, 10.0);
                     let hi = sanitize_f32(high_gain_db, 0.0).clamp(-80.0, 10.0);
-                    if lo.abs() > 0.05 || mid.abs() > 0.05 || hi.abs() > 0.05 || has_autom {
-                        let lo_hz = sanitize_f32(low_crossover_hz, 400.0);
-                        let hi_hz = sanitize_f32(high_crossover_hz, 4000.0);
+                    let lo_hz = sanitize_f32(low_crossover_hz, 400.0);
+                    let hi_hz = sanitize_f32(high_crossover_hz, 4000.0);
+                    // Preserve `ThreeEq` whenever any gain is non-flat, automated, OR `hi_hz < lo_hz`
+                    // (e.g., `306_maxi_B.bank` `0/0/0 dB @ 400/10 Hz`, `A3b-O3-1`).
+                    if lo.abs() > 0.05
+                        || mid.abs() > 0.05
+                        || hi.abs() > 0.05
+                        || hi_hz < lo_hz
+                        || has_autom
+                    {
                         let stage_idx = self.stages.len();
                         self.stages.push(DspStage::ThreeEq(Box::new(
                             ThreeEqCrossover::new(sr, lo, mid, hi, lo_hz, hi_hz, slope),
@@ -2171,6 +2162,7 @@ impl BusDspChain {
                     release_ms,
                     ceiling_db,
                     max_gain_db,
+                    ..
                 } => {
                     let rl = sanitize_f32(release_ms, 10.0).clamp(0.0, 1000.0);
                     let cl = sanitize_f32(ceiling_db, 0.0).clamp(-12.0, 0.0);
@@ -2624,9 +2616,9 @@ fn build_channel_mix_stereo_matrix(
             (3, 1) => (0.0, 1.0),
             (3, 2) => (std::f32::consts::FRAC_1_SQRT_2, 0.0),
             (3, 3) => (0.0, std::f32::consts::FRAC_1_SQRT_2),
-            // 5.1 (`4`), 7.1 (`5`), ALLLFE (`6`), 7.1.4 (`7`) per `fmod.dll!0x1801b3fc0`:
-            // FL=0, FR=1, C=2 (-3.01 dB L+R), LFE=3 (dropped on stereo speaker output),
-            // BL=4 (-3.01 dB L), BR=5 (-3.01 dB R), SL=6 (0.596 L), SR=7 (0.596 R).
+            // 5.1 (`4`), 7.1 (`5`), ALLLFE (`6`), 7.1.4 (`7`) per `fmod.dll!0x1801b3fc0` &
+            // `0x180057d8c..0x180057d97` (`A3b-O3-6`): for `output_grouping = 7` (12ch `7.1.4`),
+            // FMOD clamps `12 -> 8` before stereo downmix, dropping height channels `8..=11`.
             (4..=7, 0) => (1.0, 0.0),
             (4..=7, 1) => (0.0, 1.0),
             (4..=7, 2) => (
@@ -2636,8 +2628,9 @@ fn build_channel_mix_stereo_matrix(
             (4..=7, 3) => (0.0, 0.0),
             (4..=7, 4) => (std::f32::consts::FRAC_1_SQRT_2, 0.0),
             (4..=7, 5) => (0.0, std::f32::consts::FRAC_1_SQRT_2),
-            (4..=7, 6 | 8 | 10) => (0.596, 0.0),
-            (4..=7, 7 | 9 | 11) => (0.0, 0.596),
+            (4..=7, 6) => (0.596, 0.0),
+            (4..=7, 7) => (0.0, 0.596),
+            (7, 8..=11) => (0.0, 0.0),
             (_, d) if (d & 1) == 1 => (0.0, 1.0),
             _ => (1.0, 0.0),
         };
@@ -2761,6 +2754,18 @@ struct StereoLinkedCompressor {
 }
 
 #[derive(Debug, Clone)]
+struct StereoLinkedLimiter {
+    sr64: f64,
+    ceiling: f64,
+    max_gain: f64,
+    decay: f64,
+    env: f64,
+    base_vals: [f32; 3],
+    last_vals: [f32; 3],
+    curves: Vec<(u32, FmodBoundCurve)>,
+}
+
+#[derive(Debug, Clone)]
 enum StereoDspSegment {
     DualMono {
         left: BusDspChain,
@@ -2768,6 +2773,8 @@ enum StereoDspSegment {
     },
     /// Exact `fmod.dll!0x180056b20..0x180056e6f` Linked stereo compressor (`x2 = l^2 + r^2`, `A3b-O2-5`).
     Compressor(Box<StereoLinkedCompressor>),
+    /// Exact `fmod.dll!0x180072050..0x180072107` Linked stereo peak limiter (`max(|L|, |R|)`, `A3b-O3-2`).
+    Limiter(Box<StereoLinkedLimiter>),
     Convolution(Box<StereoPartitionedConvolver>),
     ChannelMix {
         matrix: [[f32; 2]; 2],
@@ -2941,6 +2948,32 @@ impl StereoBusDspChain {
                     idx += 1;
                     continue;
                 }
+                FmodDspEffectKind::Limiter {
+                    release_ms,
+                    ceiling_db,
+                    max_gain_db,
+                    linked: true,
+                } => {
+                    let sr64 = f64::from(sr);
+                    let rl = sanitize_f32(*release_ms, 10.0).clamp(0.0, 1000.0);
+                    let cl = sanitize_f32(*ceiling_db, 0.0).clamp(-12.0, 0.0);
+                    let mg = sanitize_f32(*max_gain_db, 0.0).clamp(0.0, 12.0);
+                    let base_vals = [rl, cl, mg];
+                    self.flush_pending_dual_mono(&mut pending, sr);
+                    self.segments
+                        .push(StereoDspSegment::Limiter(Box::new(StereoLinkedLimiter {
+                            sr64,
+                            ceiling: f64::from(db_to_lin(cl).max(1e-4)),
+                            max_gain: f64::from(db_to_lin(mg)),
+                            decay: fmod_limiter_decay(rl, sr64),
+                            env: 0.0,
+                            base_vals,
+                            last_vals: base_vals,
+                            curves: eff.param_curves.clone(),
+                        })));
+                    idx += 1;
+                    continue;
+                }
                 FmodDspEffectKind::ChannelMix {
                     output_grouping,
                     gain_db,
@@ -3013,6 +3046,9 @@ impl StereoBusDspChain {
                     c.env1 = 0.0;
                     c.env2 = 0.0;
                 }
+                StereoDspSegment::Limiter(lim) => {
+                    lim.env = 0.0;
+                }
                 StereoDspSegment::Convolution(conv) => conv.reset(),
                 StereoDspSegment::ChannelMix { .. } => {}
                 StereoDspSegment::Pan {
@@ -3067,6 +3103,26 @@ impl StereoBusDspChain {
                     }
                 }
                 StereoDspSegment::Convolution(conv) => conv.update_params(&eval_param),
+                StereoDspSegment::Limiter(lim) => {
+                    if !lim.curves.is_empty() {
+                        let rl = eval_pid_last(&lim.curves, 1000, lim.base_vals[0], &eval_param)
+                            .clamp(0.0, 1000.0);
+                        let cl = eval_pid_db(&lim.curves, 1001, lim.base_vals[1], &eval_param)
+                            .clamp(-12.0, 0.0);
+                        let mg = eval_pid_db(&lim.curves, 1002, lim.base_vals[2], &eval_param)
+                            .clamp(0.0, 12.0);
+                        let cur = [rl, cl, mg];
+                        if (cur[0] - lim.last_vals[0]).abs() > 1e-2
+                            || (cur[1] - lim.last_vals[1]).abs() > 0.02
+                            || (cur[2] - lim.last_vals[2]).abs() > 0.02
+                        {
+                            lim.last_vals = cur;
+                            lim.decay = fmod_limiter_decay(rl, lim.sr64);
+                            lim.ceiling = f64::from(db_to_lin(cl).max(1e-4));
+                            lim.max_gain = f64::from(db_to_lin(mg));
+                        }
+                    }
+                }
                 StereoDspSegment::ChannelMix {
                     matrix,
                     output_grouping,
@@ -3135,6 +3191,7 @@ impl StereoBusDspChain {
             .map(|seg| match seg {
                 StereoDspSegment::DualMono { left, .. } => left.stage_count(),
                 StereoDspSegment::Compressor(_)
+                | StereoDspSegment::Limiter(_)
                 | StereoDspSegment::Convolution(_)
                 | StereoDspSegment::ChannelMix { .. }
                 | StereoDspSegment::Pan { .. } => 1,
@@ -3145,7 +3202,9 @@ impl StereoBusDspChain {
     pub fn has_stateful_stages(&self) -> bool {
         self.segments.iter().any(|seg| match seg {
             StereoDspSegment::DualMono { left, .. } => left.has_stateful_stages(),
-            StereoDspSegment::Compressor(_) | StereoDspSegment::Convolution(_) => true,
+            StereoDspSegment::Compressor(_)
+            | StereoDspSegment::Limiter(_)
+            | StereoDspSegment::Convolution(_) => true,
             StereoDspSegment::ChannelMix { .. } | StereoDspSegment::Pan { .. } => false,
         })
     }
@@ -3163,6 +3222,7 @@ impl StereoBusDspChain {
                     StereoDspSegment::DualMono { left, .. } => left.ringout_samples(),
                     StereoDspSegment::Convolution(conv) => conv.ringout_samples(),
                     StereoDspSegment::Compressor(_)
+                    | StereoDspSegment::Limiter(_)
                     | StereoDspSegment::ChannelMix { .. }
                     | StereoDspSegment::Pan { .. } => 0,
                 };
@@ -3178,6 +3238,7 @@ impl StereoBusDspChain {
                 StereoDspSegment::DualMono { left, .. } => left.max_delay_samples(),
                 StereoDspSegment::Convolution(conv) => conv.block_size(),
                 StereoDspSegment::Compressor(_)
+                | StereoDspSegment::Limiter(_)
                 | StereoDspSegment::ChannelMix { .. }
                 | StereoDspSegment::Pan { .. } => 0,
             })
@@ -3236,6 +3297,25 @@ impl StereoBusDspChain {
                     let total = gain * c.makeup;
                     xl *= total;
                     xr *= total;
+                }
+                StereoDspSegment::Limiter(lim) => {
+                    // Exact `fmod.dll!0x180072050..0x180072107` (`A3b-O3-2`): linked stereo
+                    // envelope decays once per sample, tracks `max(|L|, |R|)`, and applies
+                    // identical `min(ceiling / env, max_gain)` to both channels.
+                    let mag = f64::from(xl.abs().max(xr.abs()));
+                    let dec = lim.env * lim.decay;
+                    let next_env = if dec.is_finite() { dec.max(mag) } else { mag };
+                    lim.env = if next_env >= 1e-25 { next_env } else { 0.0 };
+                    let gain = if lim.env > 1e-12 {
+                        (lim.ceiling / lim.env).min(lim.max_gain)
+                    } else {
+                        lim.max_gain
+                    };
+                    let red = ((1.0 - gain / lim.max_gain.max(1e-6)).abs() as f32) * 1e-2;
+                    peak = peak.max(red);
+                    let gf = gain as f32;
+                    xl *= gf;
+                    xr *= gf;
                 }
                 StereoDspSegment::Convolution(conv) => {
                     let ((ol, or), wet_act) = conv.process_stereo_with_activity(xl, xr);
@@ -3782,6 +3862,7 @@ mod tests {
                 release_ms: 20.0,
                 ceiling_db: -6.0,
                 max_gain_db: 6.0,
+                linked: false,
             },
             param_curves: Vec::new(),
         }]);
@@ -4551,6 +4632,7 @@ mod tests {
                 release_ms: 0.0,
                 ceiling_db: -6.0206,
                 max_gain_db: 0.0,
+                linked: false,
             },
             Vec::new(),
         );
@@ -4558,6 +4640,74 @@ mod tests {
         let y_hit = lim0_c.process(1.0, sr);
         let y_next = lim0_c.process(0.25, sr);
         assert!((y_hit - 0.5).abs() < 0.01 && (y_next - 0.25).abs() < 1e-4, "A3b-O2-8: release_ms=0 must recover next sample (hit={y_hit:.4}, next={y_next:.4})");
+
+        // A3b-O3-1: ThreeEq independent `hi_xover < lo_xover` (`306_maxi_B.bank` 0/0/0 dB @ 400/10 Hz)
+        // is NOT bypassed and yields parallel `LP_lo + LP_hi(HP_lo) + HP_hi` response (with `-mid` for Slope12Db).
+        let teq_inv = mk_fx(
+            28,
+            FmodDspEffectKind::ThreeEq {
+                low_gain_db: 0.0,
+                mid_gain_db: 0.0,
+                high_gain_db: 0.0,
+                low_crossover_hz: 400.0,
+                high_crossover_hz: 10.0,
+                slope: ThreeEqSlope::Slope24Db,
+            },
+            Vec::new(),
+        );
+        let mut teq_inv_c = BusDspChain::from_effects_for_sr(&[teq_inv], sr);
+        assert_eq!(teq_inv_c.stage_count(), 1, "A3b-O3-1: hi<lo 0/0/0 dB ThreeEq must not be bypassed");
+        let mut pk_100 = 0.0f32;
+        for i in 0..4800 {
+            let x = (std::f32::consts::TAU * 100.0 * i as f32 / sr).sin();
+            let y = teq_inv_c.process(x, sr);
+            if i >= 2400 {
+                pk_100 = pk_100.max(y.abs());
+            }
+        }
+        let db_100 = 20.0 * pk_100.max(1e-6).log10();
+        assert!(
+            db_100 > 3.5 && db_100 < 6.5,
+            "A3b-O3-1: 306_maxi_B 0/0/0 dB @ 400/10 Hz at 100 Hz must boost ~+4.86 dB, got {db_100:.2} dB"
+        );
+
+        // A3b-O3-2: Linked stereo Limiter (`linked = true`, 2/2 shipped Limiters in `306_maxi_B.bank`)
+        // attenuates both channels identically by `ceiling / max(|L|, |R|)`.
+        let lim_linked = mk_fx(
+            11,
+            FmodDspEffectKind::Limiter {
+                release_ms: 10.0,
+                ceiling_db: 0.0,
+                max_gain_db: 0.0,
+                linked: true,
+            },
+            Vec::new(),
+        );
+        let mut stereo_lim = StereoBusDspChain::from_effects_for_sr(&[lim_linked], sr);
+        let (ol, or) = stereo_lim.process_stereo(2.0, 0.25, sr);
+        assert!(
+            (ol - 1.0).abs() < 1e-3 && (or - 0.125).abs() < 1e-3,
+            "A3b-O3-2: linked Limiter must scale (2.0, 0.25) -> (1.0, 0.125), got ({ol:.4}, {or:.4})"
+        );
+
+        // A3b-O3-3: HighpassSimple exact alpha at 10 Hz, linear taper in (sr/pi..22000), mute at 22000 Hz.
+        assert_eq!(fmod_highpass_simple_alpha(22_000.0, 48_000.0), 0.0);
+        let a_10 = fmod_highpass_simple_alpha(10.0, 48_000.0);
+        let exp_10 = {
+            let rc = 1.0 / (std::f64::consts::TAU * 10.0);
+            let dt = 1.0 / 48_000.0;
+            (rc / (rc + dt)) as f32
+        };
+        assert!((a_10 - exp_10).abs() < 1e-5, "A3b-O3-3: 10 Hz alpha expected {exp_10}, got {a_10}");
+        let hp_static_10 = BusDspChain::from_effects_for_sr(
+            &[mk_fx(26, FmodDspEffectKind::HighpassSimple { cutoff_hz: 10.0 }, Vec::new())],
+            sr,
+        );
+        assert_eq!(hp_static_10.stage_count(), 1, "A3b-O3-3: static 10 Hz HighpassSimple must not be pruned");
+
+        // A3b-O3-6: ChannelMix output_grouping=7 (7.1.4) drops height channels 8..=11 to 0.0.
+        let m_714 = build_channel_mix_stereo_matrix(7, &[0.0; 8], [8, 9]);
+        assert_eq!(m_714, [[0.0, 0.0], [0.0, 0.0]], "A3b-O3-6: 7.1.4 height channels 8..=11 must downmix to silence");
 
         // A3b-O2-10: Fractional-delay Echo (`48.5` samples = `1.0104 ms` >= 1 ms min) linearly
         // interpolates 0.5/0.5 across samples 48 & 49, and automated initially-dry Echo

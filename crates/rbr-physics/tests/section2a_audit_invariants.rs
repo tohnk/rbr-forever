@@ -1867,14 +1867,26 @@ fn full_game_outer_r2_a2_collision_scrape_zero_zone_and_tyre_temp() {
             "R1-A2-1: (0,0) high-impulse impact must trigger catastrophic_engine_kill (weight=0.5)"
         );
 
-        // R1-A2-2: `+BENDABLE` prop contact (`CollisionObjectKind::BendableProp`, e.g. `Metal_Barrier`
-        // id=64, `eHigh=25000`) routes through `apply_scrape_impact_64zone` (`0x0052bb8a -> 0x0052be51`).
+        // R1-A2-2 + A2-O3-4: `+BENDABLE` prop contact (`CollisionObjectKind::BendableProp`) routes
+        // through `apply_scrape_impact_64zone` (`0x0052bb8a -> 0x0052be51`). Under NGP 7.5
+        // (`NGP!0x1004e3d0`, `0x10050480`, `0x10058975`), `Metal_Barrier` `id=64` has zeroed `eHigh`,
+        // falling through `RBR!0x0052bb88` (`eHigh <= 0`) to hard resting stiffness (`m*g / 0.03`),
+        // whereas `Tree_Stump` (`id=120`, `eHigh > 0`) exercises the `+BENDABLE` spring branch.
         let surfaces = rbr_physics::SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+        assert_eq!(
+            surfaces.material(64).restitution_high,
+            0.0,
+            "A2-O3-4: NGP 7.5 rev 779 zeroes Metal_Barrier (id=64) eHigh"
+        );
+        assert!(
+            surfaces.material(120).restitution_high > 0.0,
+            "A2-O3-4: Tree_Stump (id=120) must have positive eHigh for +BENDABLE spring test"
+        );
         let mut bend_stage = rbr_physics::flat_test_stage_with_surfaces(17, surfaces);
         bend_stage.add_synthetic_prop_box(
             Vec3::new(-2.0, -3.5, -0.2),
             Vec3::new(2.0, -1.8, 2.0),
-            64, // Metal_Barrier (+BENDABLE, eHigh=25000)
+            120, // Tree_Stump (+BENDABLE, non-zeroed NGP eHigh > 0)
             rbr_physics::CollisionObjectKind::BendableProp,
         );
         let mut cfg_bend = sim_scrape.config.clone();
@@ -1888,15 +1900,94 @@ fn full_game_outer_r2_a2_collision_scrape_zero_zone_and_tyre_temp() {
         );
         sim_bend.state.damage.damage_difficulty = 3;
         sim_bend.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+        let mut bend_peak_imp = 0.0f32;
         for _ in 0..16 {
             sim_bend.step_fixed(&bend_stage, CarInputs::default(), 0.005);
+            bend_peak_imp = bend_peak_imp.max(sim_bend.state.last_impact_impulse_ns);
         }
         let bend_any_deform = sim_bend.state.damage.deform_zones.iter().any(|&v| v > 0.0);
         assert!(
             bend_any_deform
                 || sim_bend.state.damage.windshield_damage > 0.0
                 || sim_bend.state.damage.radiator_damage > 0.0,
-            "R1-A2-2: BendableProp Metal_Barrier contact must inflict scrape damage via 0.08*|F_bend|"
+            "R1-A2-2: BendableProp Tree_Stump contact must inflict scrape damage via 0.08*|F_bend|"
+        );
+        assert!(
+            bend_peak_imp > 0.0,
+            "A2-O3-2: BendableProp scrape signal must propagate non-zero last_impact_impulse_ns"
         );
     }
+}
+
+#[test]
+fn a2_o3_1_to_6_physics_parity_invariants() {
+    // A2-O3-5 & A2-O3-6: Wheel spin inertia = 1.0 (`RBR!0x0050562f`) & ShiftLatency_NGP default 0.05s / exact torque cut.
+    let empty_doc = LspDocument::parse_str("").expect("empty lsp");
+    let omitted_cfg = CarPhysicsConfig::from_documents(
+        "synthetic".to_string(),
+        StageSurface::Gravel,
+        &empty_doc,
+        &empty_doc,
+        None,
+        None,
+    )
+    .expect("synthetic car config");
+    assert!(
+        (omitted_cfg.drive.shift_latency_s - 0.05).abs() < 1e-6,
+        "A2-O3-6: omitted ShiftLatency_NGP must default to NGP 0.05 s, got {}",
+        omitted_cfg.drive.shift_latency_s
+    );
+    for (i, w) in omitted_cfg.wheels.iter().enumerate() {
+        assert!(
+            (w.spin_inertia - 1.0).abs() < 1e-6,
+            "A2-O3-5: wheel {i} spin_inertia must be 1.0, got {}",
+            w.spin_inertia
+        );
+    }
+    let root = game_root();
+    if root.is_dir() {
+        let vfs = RbrVfs::new(root);
+        let packs = list_physics_packs(root);
+        if let Some(p) = packs.iter().find(|p| p.name == "VW Polo GTI R5")
+            && let Ok(polo) = CarPhysicsConfig::load(&vfs, &p.name, &p.source, StageSurface::Gravel)
+        {
+            for (i, w) in polo.wheels.iter().enumerate() {
+                assert!(
+                    (w.spin_inertia - 1.0).abs() < 1e-6,
+                    "A2-O3-5: VW Polo GTI R5 wheel {i} spin_inertia must be 1.0 (not 3.13), got {}",
+                    w.spin_inertia
+                );
+            }
+            assert!(
+                (polo.drive.shift_latency_s - 0.110).abs() < 1e-4,
+                "A2-O3-6: VW Polo GTI R5 ShiftLatency_NGP must be 0.110 s, got {}",
+                polo.drive.shift_latency_s
+            );
+            let mut pt = PowertrainState::new(&polo);
+            pt.request_shift(3);
+            assert!(
+                (pt.torque_cut_timer_s - 0.110).abs() < 1e-4,
+                "A2-O3-6: request_shift must arm torque_cut_timer_s = ShiftLatency_NGP (0.110 s), got {}",
+                pt.torque_cut_timer_s
+            );
+        }
+    }
+    // Omitted ShiftLatency_NGP defaults to NGP's 0.05 s (`NGP!0x1005d13d`).
+    let mut pt_def = PowertrainState::new(&omitted_cfg);
+    pt_def.request_shift(3);
+    assert!((pt_def.torque_cut_timer_s - 0.05).abs() < 1e-6);
+
+    // A2-O3-3: 720 Hz scrape cadence accumulator yields 720 ticks across 300 steps of 1/300 s.
+    let mut dmg = VehicleDamageState::default();
+    let mut total_ticks = 0u32;
+    for _ in 0..300 {
+        let t = dmg.scrape_tick_accum + FIXED_DT * 720.0;
+        let n = (t.floor() as u32).min(32);
+        dmg.scrape_tick_accum = (t - n as f32).clamp(0.0, 1.0);
+        total_ticks += n;
+    }
+    assert_eq!(
+        total_ticks, 720,
+        "A2-O3-3: 1.0 s at 300 Hz must execute exactly 720 scrape ticks"
+    );
 }

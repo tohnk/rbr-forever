@@ -1913,14 +1913,15 @@ fn compute_start_pose(stem_path: &Path, stage: &LbsStageGeometry) -> StageStartP
     }
 
     // Look for Start marker in sibling .dls driveline set (note_id 21 = Stage Start in triggers,
+    // resolved independently of Finish marker `22` per `RBR!0x00476180`, `A1-O3-4`;
     // otherwise pick a point ~25m down the driveline on the main road).
     let mut target_dist: Option<f32> = None;
     if let Some(dls_path) = rbr_formats::vfs::resolve_with_ext_ci(stem_path, "dls")
         && let Ok(dls_bytes) = fs::read(&dls_path)
         && let Ok(dls) = DlsFile::parse(&dls_bytes)
-        && let Some(markers) = dls.stage_markers()
+        && let Some(start_m) = dls.start_marker_m()
     {
-        target_dist = Some(markers.start_m);
+        target_dist = Some(start_m);
     }
 
     let chosen_idx = if let Some(d) = target_dist {

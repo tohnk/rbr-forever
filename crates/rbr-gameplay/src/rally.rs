@@ -1993,12 +1993,29 @@ impl RallyCampaign {
             });
         }
 
+        // Retail `RBR!0x005ab115..0x005ab4ef`, `0x00566a0f -> 0x005cf170`, `0x005b0f41..0x005b105c`
+        // (`A4-O3-4`): assign player to an actual team from `ai_roster.teams` (default team `0`)
+        // so `mechanic_count` (`[team+0x90]`) and `mechanic_skill_tier` (`[team+0x94] - 1`) come
+        // from the team rather than `season_tier`, and the player contributes to `ai_team_budgets`.
+        let player_team_idx = (!ai_roster.teams.is_empty()).then_some(0usize);
+        let player_team = player_team_idx.and_then(|ti| ai_roster.teams.get(ti));
+        let (mechanic_skill_tier, mechanic_count) = if let Some(team) = player_team {
+            (
+                usize::from(team.engineering_skill.saturating_sub(1)).min(4),
+                usize::from(team.mechanics_count).clamp(1, 6),
+            )
+        } else {
+            (
+                (usize::from(season_tier) + 1).min(4),
+                (usize::from(season_tier) + 2).clamp(1, 6),
+            )
+        };
         let stage_count = itinerary.len();
         let mut standings = Vec::with_capacity(ai_roster.drivers.len() + 1);
         standings.push(StandingEntry {
             driver_name: player_name.to_string(),
             codriver: "Co-Driver".to_string(),
-            team_name: String::new(),
+            team_name: player_team.map_or_else(String::new, |t| t.name.clone()),
             car_name: String::new(),
             nationality: 0,
             is_player: true,
@@ -2009,7 +2026,7 @@ impl RallyCampaign {
             stage_times_s: vec![0.0; stage_count],
             stage_splits_s: vec![[0.0; 3]; stage_count],
             rally_penalty_s: 0.0,
-            team_index: None,
+            team_index: player_team_idx,
         });
         let mut ai_runtime = BTreeMap::new();
         for (drv_idx, drv) in ai_roster.drivers.iter().enumerate() {
@@ -2067,8 +2084,8 @@ impl RallyCampaign {
             active_service_park: None,
             rally_finished: false,
             player_name: player_name.to_string(),
-            mechanic_skill_tier: (usize::from(season_tier) + 1).min(4),
-            mechanic_count: (usize::from(season_tier) + 2).clamp(1, 6),
+            mechanic_skill_tier,
+            mechanic_count,
             last_stage_bulletins: Vec::new(),
             player_false_starts: 0,
             superally_enabled: false,
@@ -2082,6 +2099,23 @@ impl RallyCampaign {
             ai_runtime,
             ai_team_budgets,
         }
+    }
+
+    /// Assigns the player to `team_index` inside `self.ai_roster.teams` (`RBR!0x005cf170`,
+    /// `0x005b0f41..0x005b105c`, `A4-O3-4`), updating `team_name`, `team_index`, `mechanic_count`,
+    /// and `mechanic_skill_tier` together.
+    pub fn set_player_team(&mut self, team_index: usize) -> bool {
+        let Some(team) = self.ai_roster.teams.get(team_index) else {
+            return false;
+        };
+        let team_name = team.name.clone();
+        self.mechanic_skill_tier = usize::from(team.engineering_skill.saturating_sub(1)).min(4);
+        self.mechanic_count = usize::from(team.mechanics_count).clamp(1, 6);
+        if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
+            player.team_name = team_name;
+            player.team_index = Some(team_index);
+        }
+        true
     }
 
     /// Returns `(start_precip, target_precip)` for the current stage matching retail
@@ -5806,5 +5840,55 @@ mod tests {
             after[4], 2,
             "A4-O1-2: slot 4 must remain unrepaired once 20 min budget is spent on slot 7"
         );
+    }
+
+    #[test]
+    fn full_game_outer_r3_a4_4_player_team_mechanics_and_skill_tier_from_roster() {
+        // A4-O3-4 (`RBR!0x005d94b0`, `0x005c38b0`, `0x005c35e0`): `RallyCampaign` must derive the
+        // player's `mechanic_count` and `mechanic_skill_tier` from the assigned `ai_roster.teams`
+        // entry (and update them cleanly on `set_player_team`) instead of hardcoding `6` / `2`.
+        let mk_team = |name: &str, mechanics: u8, eng_skill: u8| rbr_formats::season::AiTeamProfile {
+            name: name.into(),
+            budget: 50,
+            manager_style: 1,
+            mechanics_count: mechanics,
+            engineering_skill: eng_skill,
+            tech_specialities: vec![],
+            tech_difficulties: vec![],
+            history_string_id: 0,
+            manager_nationality: 0,
+            manager_name: "Mgr".into(),
+        };
+        let roster = AiDriverRoster {
+            teams: vec![mk_team("Privateer", 4, 2), mk_team("Factory", 7, 5)],
+            ..AiDriverRoster::default()
+        };
+        let mut c = RallyCampaign::from_season_rally(
+            &rbr_formats::season::SeasonRally {
+                name: "Test".into(),
+                setup: Default::default(),
+                stages: vec![],
+            },
+            0,
+            1,
+            1,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        let player_team = |camp: &RallyCampaign| {
+            camp.standings
+                .iter()
+                .find(|e| e.is_player)
+                .and_then(|e| e.team_index)
+        };
+        assert_eq!(player_team(&c), Some(0));
+        assert_eq!(c.mechanic_count, 4);
+        assert_eq!(c.mechanic_skill_tier, 1); // engineering_skill 2 -> 0-based tier 1
+        assert!(c.set_player_team(1));
+        assert_eq!(player_team(&c), Some(1));
+        assert_eq!(c.mechanic_count, 6); // retail caps team mechanics at 6
+        assert_eq!(c.mechanic_skill_tier, 4); // engineering_skill 5 -> 0-based tier 4
     }
 }

@@ -179,6 +179,9 @@ pub struct VehicleDamageState {
     pub headlight_damage: [f32; 2],
     /// Retail `CCarDamageHandler` LCG seed (`+0x3de8`, initialized to `1` at stage start via `0x004ec130`).
     pub damage_rng_seed: u32,
+    /// Fractional `720 Hz` resting/scrape damage tick accumulator (`RBR!0x005274ca -> 0x00525500 ->
+    /// 0x0052be51 -> 0x004ec140`, `NGP!0x1004e417` `dt = 1/720 s`; `A2-O3-3`).
+    pub scrape_tick_accum: f32,
     /// Retail damage difficulty tier (`0=Off, 1=Safe, 2=Reduced, 3=Realistic`; `RBR!0x004ebfb0`).
     pub damage_difficulty: u8,
     /// `true` once `RBR!0x004ef680`'s 5% engine-fire roll triggers on a catastrophic kill.
@@ -248,6 +251,7 @@ impl Default for VehicleDamageState {
             windshield_damage: 0.0,
             headlight_damage: [0.0; 2],
             damage_rng_seed: 1,
+            scrape_tick_accum: 0.0,
             damage_difficulty: 3,
             engine_fire_triggered: false,
             damage_event_ring: [(0, 0); 10],
@@ -2571,8 +2575,11 @@ pub struct PowertrainState {
     /// Retail `[CDrive+0x1b4]` dog-ring rattle angular-velocity mismatch (`|engine_omega - shaft_omega|`,
     /// rad/s) emitted during torque-overload gear pop-out (`RBR!0x00508686..0x00508750` -> `0x004ae510`).
     pub gear_popout_rattle_rads: f32,
-    /// Remaining ignition torque-cut duration (s; set to `0.05 s` on shift in `0x00537160`).
+    /// Remaining ignition torque-cut duration (s; armed from `ShiftLatency_NGP`, default `0.05 s`,
+    /// `NGP!0x1005d12a..0x1005d149`, `0x100f6f70..0x100f7066`, `RBR!0x00537288`; `A2-O3-6`).
     pub torque_cut_timer_s: f32,
+    /// Per-car `ShiftLatency_NGP` torque-cut duration (s; default `0.05 s`, `NGP!0x1005d12a`).
+    pub shift_latency_s: f32,
     /// Per-wheel brake rotor friction-surface temperature (Kelvin).
     pub brake_surf_temp_k: [f32; 4],
     /// Per-wheel brake rotor bulk core temperature (Kelvin).
@@ -2731,6 +2738,11 @@ impl PowertrainState {
             gear_popped_out: false,
             gear_popout_rattle_rads: 0.0,
             torque_cut_timer_s: 0.0,
+            shift_latency_s: if cfg.drive.shift_latency_s.is_finite() && cfg.drive.shift_latency_s > 0.0 {
+                cfg.drive.shift_latency_s
+            } else {
+                0.05
+            },
             brake_surf_temp_k: [init_brake_k; 4],
             brake_core_temp_k: [init_brake_k; 4],
             brake_wear: [0.0; 4],
@@ -2851,6 +2863,11 @@ impl PowertrainState {
         if target_gear == self.target_gear && !self.gear_popped_out {
             return;
         }
+        let cut_s = if self.shift_latency_s.is_finite() && self.shift_latency_s > 0.0 {
+            self.shift_latency_s
+        } else {
+            0.05
+        };
         if target_gear == self.current_gear {
             self.target_gear = self.current_gear;
             self.shift_crunch_charged = false;
@@ -2858,7 +2875,7 @@ impl PowertrainState {
                 self.gear_popped_out = false;
                 self.gear_popout_rattle_rads = 0.0;
                 self.shift_timer_s = 0.0;
-                self.torque_cut_timer_s = 0.05;
+                self.torque_cut_timer_s = cut_s;
             } else if self.gear_engaged {
                 self.shift_timer_s = 0.0;
                 self.torque_cut_timer_s = 0.0;
@@ -2870,8 +2887,9 @@ impl PowertrainState {
         self.target_gear = target_gear;
         self.shift_timer_s = 0.0;
         self.shift_crunch_charged = false;
-        // Exact `0x3d4ccccd` (0.05 s) ignition torque cut from `0x00537160`.
-        self.torque_cut_timer_s = 0.05;
+        // Exact `NGP!0x1005d12a..0x1005d149` & `0x100f6f70..0x100f7066` (`A2-O3-6`): arms
+        // `[CDrive+0x64] = ShiftLatency_NGP` (fallback `0.05 s` if omitted / `<= 0.0`).
+        self.torque_cut_timer_s = cut_s;
     }
 
     /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral.
@@ -4627,6 +4645,9 @@ pub fn step_powertrain(
     // passing through Neutral `1` retains the prior gear).
     if state.current_gear != 1 && state.gear_engaged {
         state.last_driven_gear = state.current_gear;
+    }
+    if cfg.drive.shift_latency_s.is_finite() && cfg.drive.shift_latency_s > 0.0 {
+        state.shift_latency_s = cfg.drive.shift_latency_s;
     }
     let cur_held_direct = input.direct_gear.map(|g| g.min(max_gear_idx));
     if !damage.gear_actuator_intact {

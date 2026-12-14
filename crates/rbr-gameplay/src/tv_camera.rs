@@ -453,6 +453,17 @@ impl TracksideTvCameraController {
             .as_ref()
             .map_or(z.euler_rad, |anim| anim.eval_euler_rad(z.cam_id, z.euler_rad, driveline_dist_m));
 
+        // Retail `RBR!0x00473e30..0x00473f47` (`A4-O3-3`): orthonormal look-at basis helper
+        // `right = norm(fwd x up_in)`, `up_out = norm(right x fwd)` stored into `[CCamera+0xe4..0xec]`.
+        let ortho_up = |eye: Vec3, tgt: Vec3, up_in: Vec3| -> Vec3 {
+            let fwd = (tgt - eye).try_normalize().unwrap_or(Vec3::Y);
+            let right = fwd.cross(up_in).try_normalize().unwrap_or_else(|| {
+                let fallback = if fwd.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                fwd.cross(fallback).normalize_or(Vec3::X)
+            });
+            right.cross(fwd).normalize_or(up_in)
+        };
+
         let target_phys = match z.mode {
             DlsTvCameraMode::TracksideFollowCar | DlsTvCameraMode::Helicopter => {
                 // `RBR!0x0048a08c..0x0048a11b`: `target_id == -1`.
@@ -462,15 +473,18 @@ impl TracksideTvCameraController {
                     0.0
                 };
                 if shake_intensity != 0.0 {
-                    // `RBR!0x0049f6e0` + `0x0049fbc0`: 3-band Catmull-Rom handheld shake.
+                    // `RBR!0x0049f6e0` + `0x0049fbc0` + `0x0049fe8f -> 0x00473e30`: 3-band Catmull-Rom handheld shake.
                     self.shake.update(dt);
                     let dir = (car_pos_phys - base_eye_phys).normalize_or(Vec3::Y);
                     let s_sum = self.shake.eval_handheld_offset(shake_intensity);
                     eye_phys = base_eye_phys + s_sum;
-                    up_phys = (Vec3::Z + s_sum * 0.5).normalize_or(Vec3::Z);
-                    eye_phys + dir + s_sum
+                    let target = eye_phys + dir + s_sum;
+                    let up_hint = (Vec3::Z + s_sum * 0.5).normalize_or(Vec3::Z);
+                    up_phys = ortho_up(eye_phys, target, up_hint);
+                    target
                 } else {
-                    // Exact look-at to `car_pos_phys` (`0x0048a0d7..0x0048a118`).
+                    // Exact look-at to `car_pos_phys` (`0x0048a0d7..0x0048a113 -> 0x00473e30`).
+                    up_phys = ortho_up(eye_phys, car_pos_phys, Vec3::Z);
                     car_pos_phys
                 }
             }
@@ -483,9 +497,9 @@ impl TracksideTvCameraController {
                 car_pos_phys + Vec3::new(0.0, 0.0, 0.85)
             }
             DlsTvCameraMode::TracksideLookAtNode => {
-                // `RBR!0x0048a11d` -> `0x00486970` + `0x00474f20` (non-null target node takes
-                // look-at branch at `0x00474f32`; evaluate animated target node `prop_kind 1..=4`
-                // from `"Driveline"` when present per `A4-O4-3`).
+                // `RBR!0x0048a11d` -> `0x00486970` + `0x00474f20..0x00474f64 -> 0x00473e30`
+                // (non-null target node takes look-at branch; evaluate animated target node
+                // `prop_kind 1..=4` from `"Driveline"` when present per `A4-O4-3`).
                 let anim_target = self.dls_anim.as_ref().and_then(|anim| {
                     let tid = *anim.target_ids.get(&z.cam_id)?;
                     if tid == 0 || tid == u32::MAX {
@@ -494,9 +508,11 @@ impl TracksideTvCameraController {
                     let base = z.target_pos_phys.unwrap_or([0.0; 3]);
                     anim.eval_node_pos_phys(tid, base, driveline_dist_m)
                 });
-                anim_target.or_else(|| z.target_pos_phys.map(Vec3::from)).unwrap_or_else(|| {
-                    eye_phys + fixed_basis_from_euler(eff_euler_rad).0 * 40.0
-                })
+                let target = anim_target
+                    .or_else(|| z.target_pos_phys.map(Vec3::from))
+                    .unwrap_or_else(|| eye_phys + fixed_basis_from_euler(eff_euler_rad).0 * 40.0);
+                up_phys = ortho_up(eye_phys, target, Vec3::Z);
+                target
             }
             DlsTvCameraMode::TracksideFixed => {
                 // `RBR!0x0048a11d` -> `0x00486970` (knockable cameraman check) + `0x00474f20`.
@@ -1218,5 +1234,44 @@ mod tests {
             right1,
             right2
         );
+    }
+
+    #[test]
+    fn full_game_outer_r3_a4_3_follow_and_look_at_node_orthogonal_up_basis() {
+        // A4-O3-3 (`RBR!0x00474f70..0x00475060 -> 0x00473e30`): `TracksideFollowCar` &
+        // `TracksideLookAtNode` must build an orthonormal up vector perpendicular to `fwd`,
+        // instead of emitting raw `Vec3::Y` even when pitched steeply up/down.
+        for mode in [
+            DlsTvCameraMode::TracksideFollowCar,
+            DlsTvCameraMode::TracksideLookAtNode,
+        ] {
+            let mut ctrl = TracksideTvCameraController::from_zones(
+                vec![DlsTvCameraZone {
+                    cam_id: 20,
+                    enter_m: 0.0,
+                    exit_m: 100.0,
+                    pos_phys: [0.0, 0.0, 20.0],
+                    euler_rad: [0.0, 0.0, 0.0],
+                    fov_deg: 50.0,
+                    zoom_or_lead: 0.0,
+                    near_clip: 0.5,
+                    mode,
+                    track_player_car: mode == DlsTvCameraMode::TracksideFollowCar,
+                    is_helicopter: false,
+                    is_knockable: false,
+                    target_pos_phys: Some([0.0, 20.0, 0.0]),
+                    path_points_phys: Vec::new(),
+                }],
+                false,
+            );
+            let shot = ctrl.evaluate(10.0, Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, 0.016);
+            let fwd = (shot.target_render - shot.eye_render).normalize();
+            let dot = fwd.dot(shot.up_render).abs();
+            assert!(
+                dot < 1e-4 && (shot.up_render.length() - 1.0).abs() < 1e-4,
+                "A4-O3-3 ({mode:?}): up_render must be unit-length and orthogonal to fwd (dot={dot}, up={:?})",
+                shot.up_render
+            );
+        }
     }
 }

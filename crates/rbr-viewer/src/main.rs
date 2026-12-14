@@ -1088,6 +1088,9 @@ struct ReplayRig<A = Option<AudioEngine>> {
     /// True ONLY when this replay was launched from an active Hotseat session (`GM[26]`, `A6-O1-6`),
     /// preventing a parked `active_hotseat` from hijacking Free Replay / Rally School demo pause menus.
     is_hotseat_replay: bool,
+    /// When launched as a Rally School instructor `.arp` demo (`A6-O3-11`), preserves the originating
+    /// lesson index so `PauseAction::ExitToMainMenu` returns cleanly to `RallySchoolLessons`.
+    school_demo_lesson: Option<usize>,
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -1148,6 +1151,7 @@ impl<A> ReplayRig<A> {
             car_name: self.car_name,
             active_pacenote_voice: self.active_pacenote_voice,
             is_hotseat_replay: self.is_hotseat_replay,
+            school_demo_lesson: self.school_demo_lesson,
         }
     }
 }
@@ -3127,7 +3131,7 @@ fn resolve_rpl_stage_start_pose(stage_base: &Path) -> (Vec3, Vec3) {
         let target_dist = rbr_formats::vfs::resolve_with_ext_ci(stage_base, "dls")
             .and_then(|p| fs::read(p).ok())
             .and_then(|b| DlsFile::parse(&b).ok())
-            .and_then(|dls| dls.stage_markers().map(|m| m.start_m));
+            .and_then(|dls| dls.start_marker_m());
         let chosen = if let Some(d) = target_dist {
             samples
                 .iter()
@@ -4042,6 +4046,7 @@ fn build_replay_scene_from_recording_prepared(
             active_pacenote_voice: pacenote_opts
                 .map(|(voice, style, _)| (voice.to_string(), style.to_string())),
             is_hotseat_replay: false,
+            school_demo_lesson: None,
             replay_just_seeked: true,
             show_hud: replay_show_hud,
             dash_mode: if replay_show_hud {
@@ -10566,14 +10571,38 @@ impl ViewerApp {
                 ed.wheel_accum = 0.0;
             }
             self.input_mgr.stop_ffb();
-            // `R1-A6-3`: Pause live vehicle audio immediately on focus loss so minimized/suspended
-            // windows (where `RedrawRequested` returns before `update_frame`) go silent right away.
+            // `R1-A6-3` & `A6-O3-5`: Pause and mute live driving, replay, and menu audio
+            // immediately on focus loss (`WM_ACTIVATE` `WA_INACTIVE`).
             if let Some(rig) = self.rig.as_mut()
                 && let Some(audio) = rig.audio.as_mut()
             {
                 audio.set_vehicle_paused(true);
+                audio.set_muted(true);
+            }
+            if let Some(rrig) = self.replay_rig.as_mut()
+                && let Some(audio) = rrig.audio.as_mut()
+            {
+                audio.set_vehicle_paused(true);
+                audio.set_muted(true);
+            }
+            if let Some(audio) = self.menu_audio.as_mut() {
+                audio.set_vehicle_paused(true);
+                audio.set_muted(true);
             }
         } else {
+            if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                audio.set_muted(rig.audio_muted);
+            }
+            if let Some(rrig) = self.replay_rig.as_mut()
+                && let Some(audio) = rrig.audio.as_mut()
+            {
+                audio.set_muted(rrig.audio_muted);
+            }
+            if let Some(audio) = self.menu_audio.as_mut() {
+                audio.set_muted(false);
+            }
             self.last_frame = Instant::now();
         }
     }
@@ -14107,7 +14136,12 @@ impl ViewerApp {
                         Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
                 }
                 self.school_tracker = None;
-                self.menu.active_run_mode = ActiveRunMode::SingleStage;
+                // `A6-O3-11`: preserve Rally School lesson origin on School Demo `.arp` replays so
+                // `PauseAction::ExitToMainMenu` returns to `RallySchoolLessons` instead of `MainMenu`.
+                self.menu.active_run_mode = new_rrig.school_demo_lesson.map_or(
+                    ActiveRunMode::SingleStage,
+                    |lesson_idx| ActiveRunMode::RallySchool { lesson_idx },
+                );
                 self.menu.clear_active_run_attempt();
                 self.menu.clear_finish_outcome();
                 self.flush_active_telemetry_recorder("Switched");
@@ -14833,7 +14867,11 @@ impl ViewerApp {
                     // for `lesson_idx == 5` (B6 `TAKE_A_RIDE`) forces Mode 4 Bonnet; all other
                     // demos/replays launch in Mode 7 Trackside TV.
                     let force_bonnet_demo = label.starts_with("SCHOOL DEMO B6");
-                    let is_hotseat_replay = self.is_launching_hotseat_replay(force_bonnet_demo);
+                    let school_demo_lesson = label
+                        .starts_with("SCHOOL DEMO ")
+                        .then_some(self.menu.selected_lesson);
+                    let is_hotseat_replay = self
+                        .is_launching_hotseat_replay(force_bonnet_demo || school_demo_lesson.is_some());
                     rcli.tv_cam = !force_bonnet_demo;
                     rcli.wear = self.menu.current_wear();
                     let rec_cond = recording
@@ -14886,6 +14924,7 @@ impl ViewerApp {
                                 replay_rig.cam_mode = DriveCameraMode::Bonnet;
                             }
                             replay_rig.is_hotseat_replay = is_hotseat_replay;
+                            replay_rig.school_demo_lesson = school_demo_lesson;
                             let initial_title = format_replay_window_title(
                                 &replay_rig,
                                 replay_rig.player.sample_at(0.0).as_ref(),
@@ -14906,6 +14945,9 @@ impl ViewerApp {
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 let force_bonnet_demo = label.starts_with("SCHOOL DEMO B6");
+                let school_demo_lesson = label
+                    .starts_with("SCHOOL DEMO ")
+                    .then_some(self.menu.selected_lesson);
                 rcli.tv_cam = !force_bonnet_demo; // B6 demo -> Bonnet (`0x005659a0`); others -> TV!
                 rcli.wear = self.menu.current_wear();
                 let voice_pack = self.menu.active_voice_pack_id();
@@ -14931,8 +14973,10 @@ impl ViewerApp {
                         }
                         let mut new_rrig = prepared_rrig
                             .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
-                        new_rrig.is_hotseat_replay =
-                            self.is_launching_hotseat_replay(force_bonnet_demo);
+                        new_rrig.is_hotseat_replay = self.is_launching_hotseat_replay(
+                            force_bonnet_demo || school_demo_lesson.is_some(),
+                        );
+                        new_rrig.school_demo_lesson = school_demo_lesson;
                         if force_bonnet_demo {
                             new_rrig.cam_mode = DriveCameraMode::Bonnet;
                         }
@@ -14941,7 +14985,10 @@ impl ViewerApp {
                             new_rrig.player.sample_at(0.0).as_ref(),
                         );
                         self.school_tracker = None;
-                        self.menu.active_run_mode = ActiveRunMode::SingleStage;
+                        self.menu.active_run_mode = new_rrig.school_demo_lesson.map_or(
+                            ActiveRunMode::SingleStage,
+                            |lesson_idx| ActiveRunMode::RallySchool { lesson_idx },
+                        );
                         self.menu.clear_active_run_attempt();
                         self.menu.clear_finish_outcome();
                         self.flush_active_telemetry_recorder("Switched");
@@ -15493,6 +15540,29 @@ impl ViewerApp {
         if self.poll_setup_overlay() {
             return;
         }
+        // Exact `RBR!0x0044a562..0x0044a569` (`A6-O2-3`, `A6-O3-5`): while the window is unfocused
+        // (`WM_ACTIVATE` `WA_INACTIVE`), suspend the entire main simulation loop (Menus, Service Park,
+        // Attract Demo, Pause, Editors, Replay Theater, and Live Driving) and silence FFB + audio.
+        if !self.window_focused {
+            self.input_mgr.stop_ffb();
+            if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                audio.set_vehicle_paused(true);
+                audio.set_muted(true);
+            }
+            if let Some(rrig) = self.replay_rig.as_mut()
+                && let Some(audio) = rrig.audio.as_mut()
+            {
+                audio.set_vehicle_paused(true);
+                audio.set_muted(true);
+            }
+            if let Some(audio) = self.menu_audio.as_mut() {
+                audio.set_vehicle_paused(true);
+                audio.set_muted(true);
+            }
+            return;
+        }
         if self.menu.open {
             self.music_banner.clear();
             if let Some(renderer) = self.renderer.as_mut() {
@@ -15651,12 +15721,16 @@ impl ViewerApp {
                 audio.set_music_mode(music_mode);
             }
             self.sync_school_audio_events();
-            // Exact `RBR!0x00544a70` (`rbr_attract_is_frontend_idle_eligible`, `A6-O2-2`): gate
-            // Attract Demo strictly on the FrontEnd root (`MainMenu` in retail FE) so visiting
-            // Controls/Rally/School/Garage/Replays never breaks Attract Demo on MainMenu and
-            // QuickRally/RBC setup sub-pages never trigger idle demos.
+            // Exact `RBR!0x00544a70` (`rbr_attract_is_frontend_idle_eligible`, `A6-O2-2`, `A6-O3-4`):
+            // Attract Demo runs strictly on `MainMenu` (`FE[0]`) and `SelectProfile` (`FE[82]`)
+            // while no modal dialog or on-screen keyboard is active.
             let on_attract_root = if self.menu.retail_fe.enabled {
-                self.menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::MainMenu
+                matches!(
+                    self.menu.retail_fe.current_page(),
+                    crate::retail_frontend::RetailPageId::MainMenu
+                        | crate::retail_frontend::RetailPageId::SelectProfile
+                ) && self.menu.retail_fe.modal.is_none()
+                    && self.menu.retail_fe.osk.is_none()
             } else {
                 self.menu.active_tab == MenuTab::SingleStage
             };
@@ -16503,21 +16577,6 @@ impl ViewerApp {
                     audio.set_dc_ambient_sound(dc_ambient_slot_from_wav(
                         self.directors_cut.core.active_ambient_wav(rrig.player.paused),
                     ));
-                    if let Some(tv) = rrig
-                        .last_tv_frame
-                        .filter(|_| !dc_active && rrig.cam_mode == DriveCameraMode::TracksideTv)
-                    {
-                        if rrig.siren_state.evaluate_tv_cut(
-                            tv.active_cam_id,
-                            !interior && !rrig.player.paused && !tv.is_car_cut(),
-                            pose.frame.speed_kmh,
-                            siren_spheres_contain(&rrig.dls_siren_spheres, tv.eye_phys),
-                        ) {
-                            audio.trigger_spectator_siren();
-                        }
-                    } else {
-                        rrig.siren_state.clear_cam();
-                    }
                     let replay_all_wheels_offroad = wheel_grounded.iter().all(|&g| g)
                         && rbr_audio::is_offroad_material_id(
                             u32::from(pose.frame.surface_id),
@@ -16550,6 +16609,23 @@ impl ViewerApp {
                         door_open_l: false,
                         door_open_r: false,
                     });
+                    // `A6-O3-8`: trigger spectator siren AFTER `update_replay_frame` so audio
+                    // `last_interior_view`/`last_in_replay` match the newly active camera cut!
+                    if let Some(tv) = rrig
+                        .last_tv_frame
+                        .filter(|_| !dc_active && rrig.cam_mode == DriveCameraMode::TracksideTv)
+                    {
+                        if rrig.siren_state.evaluate_tv_cut(
+                            tv.active_cam_id,
+                            !interior && !rrig.player.paused && !tv.is_car_cut(),
+                            pose.frame.speed_kmh,
+                            siren_spheres_contain(&rrig.dls_siren_spheres, tv.eye_phys),
+                        ) {
+                            audio.trigger_spectator_siren();
+                        }
+                    } else {
+                        rrig.siren_state.clear_cam();
+                    }
                     if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
                             old_gear: usize::from(old_gear),
@@ -16668,19 +16744,6 @@ impl ViewerApp {
             self.apply_camera_interior_and_editor_to_renderer();
             self.sync_directorscut_overlay_to_renderer();
             self.sync_display_plugins_to_renderer(dt);
-            return;
-        }
-
-        // Exact `RBR!0x0044a562..0x0044a569` (`A6-O2-3`): while the window is unfocused
-        // (`WM_ACTIVATE` `WA_INACTIVE`), bypass live driving physics/clock advance and silence FFB
-        // so an Alt-Tabbed live stage never coasts off-road unattended.
-        if !self.window_focused && self.rig.is_some() {
-            self.input_mgr.stop_ffb();
-            if let Some(rig) = self.rig.as_mut()
-                && let Some(audio) = rig.audio.as_mut()
-            {
-                audio.set_vehicle_paused(true);
-            }
             return;
         }
 
@@ -18207,18 +18270,6 @@ impl ViewerApp {
                 audio.set_dc_ambient_sound(dc_ambient_slot_from_wav(
                     self.directors_cut.core.active_ambient_wav(false),
                 ));
-                if let Some(tv) = active_tv_frame {
-                    if rig.siren_state.evaluate_tv_cut(
-                        tv.active_cam_id,
-                        !interior && !tv.is_car_cut(),
-                        rig.sim.state.speed_kmh,
-                        siren_spheres_contain(&rig.dls_siren_spheres, tv.eye_phys),
-                    ) {
-                        audio.trigger_spectator_siren();
-                    }
-                } else {
-                    rig.siren_state.clear_cam();
-                }
 
                 let to_cam = self.camera.eye - rig.sim.state.render_cog_pos();
                 let cam_dist_m = if interior { 0.5 } else { to_cam.length() };
@@ -18259,16 +18310,8 @@ impl ViewerApp {
                     cam_right.to_array(),
                     interior,
                 );
-                // Crowd ambience swells near the start arch and finish gantry.
-                let frac = rig.session.progress_01();
-                let rem_m = rig.session.distance_to_finish_m();
-                let crowd_lvl = if frac < 0.03 {
-                    (1.0 - frac / 0.03) * 0.65
-                } else if rem_m < 140.0 {
-                    (1.0 - rem_m / 140.0) * 0.80
-                } else {
-                    0.08
-                };
+                // Retail `RichardBurnsRally_SSE.exe` has 0 references to `crowd.wav` (`A3a-O3-9`).
+                let crowd_lvl = 0.0;
                 let live_rain = rig.weather_daemon.precip_intensity_01();
                 let rain_lvl = if rig.weather_preset.kind.is_rain() {
                     live_rain
@@ -18293,6 +18336,20 @@ impl ViewerApp {
                     source_pan,
                     wheel_pans,
                 );
+                // `A6-O3-8`: trigger spectator siren AFTER `update_vehicle_spatial` so audio
+                // `last_interior_view` matches the newly active camera cut!
+                if let Some(tv) = active_tv_frame {
+                    if rig.siren_state.evaluate_tv_cut(
+                        tv.active_cam_id,
+                        !interior && !tv.is_car_cut(),
+                        rig.sim.state.speed_kmh,
+                        siren_spheres_contain(&rig.dls_siren_spheres, tv.eye_phys),
+                    ) {
+                        audio.trigger_spectator_siren();
+                    }
+                } else {
+                    rig.siren_state.clear_cam();
+                }
                 if let Some(moving_up) = wiper_stroke {
                     audio.trigger_wiper_stroke_for_view(moving_up, interior);
                 }
@@ -25188,6 +25245,10 @@ mod tests {
                 .unwrap();
             app.menu.prepare_launch_mode(super::ActiveRunMode::RallySchool { lesson_idx: lidx });
             let _ = app.menu.commit_launched_drive();
+            // `A6-O3-9`: configure school rig rules (`is_rally_school == true`) just like production launch.
+            if let Some(rig) = app.rig.as_mut() {
+                super::configure_rig_rules_for_menu(rig, &app.menu);
+            }
             app.reset_school_tracker_if_active();
             assert!(app.school_tracker.is_some());
             (app, lidx)
@@ -25440,6 +25501,7 @@ mod tests {
                 car_name: "Car".to_string(),
                 active_pacenote_voice: None,
                 is_hotseat_replay: false,
+            school_demo_lesson: None,
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -30347,11 +30409,18 @@ mod tests {
         assert!(entered_service, "Campaign must enter Service Park at leg break");
 
         // In Service Park: toggle first damaged item so one channel stays damaged while the other
-        // is repaired, press Enter once to start live 30x repairs (`0x005c5a7b`/`0x005afe30`),
-        // press Enter again to fast-forward & commit (`0x005c5920`/`0x005b11c0`), then Enter again
-        // to launch the next leg with the post-service damage state.
+        // is repaired, move to the confirm row (`N + 1`, `A6-O3-6`) and press Enter once to start
+        // live 30x repairs (`0x005c5a7b`/`0x005afe30`), press Enter again to fast-forward & commit
+        // (`0x005c5920`/`0x005b11c0`), then Enter again to launch the next leg.
         app.menu.active_tab = super::MenuTab::Rally;
         let _ = app.menu.handle_key(winit::keyboard::KeyCode::Space, false);
+        let confirm_row = app
+            .menu
+            .active_campaign
+            .as_ref()
+            .and_then(|c| c.active_service_park.as_ref())
+            .map_or(0, |sp| sp.items.len() + 1);
+        app.menu.selected_service_item = confirm_row;
         let start_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(matches!(start_cmd, super::MenuCommand::None));
         assert!(
@@ -31164,6 +31233,7 @@ mod tests {
             car_name: "Car".to_string(),
             active_pacenote_voice: None,
             is_hotseat_replay: false,
+            school_demo_lesson: None,
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -31449,6 +31519,7 @@ mod tests {
             car_name: "Car".to_string(),
             active_pacenote_voice: None,
             is_hotseat_replay: false,
+            school_demo_lesson: None,
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -34959,6 +35030,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             car_name: "Car".to_string(),
             active_pacenote_voice: None,
             is_hotseat_replay: false,
+            school_demo_lesson: None,
         };
         let pose = rrig.player.sample_at(0.0).expect("sample replay pose");
         let (rep, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -36648,6 +36720,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             car_name: "subaru03".into(),
             active_pacenote_voice: Some(("janne".into(), "numeric".into())),
             is_hotseat_replay: false,
+            school_demo_lesson: None,
         };
         let pose = rrig.player.sample_at(0.0).unwrap();
         let (snap, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -38405,6 +38478,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             car_name: "XSARA".to_string(),
             active_pacenote_voice: None,
             is_hotseat_replay: false,
+            school_demo_lesson: None,
             replay_just_seeked: true,
             show_hud: false,
             dash_mode: super::HudDashMode::Off,
@@ -38715,7 +38789,8 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             hgmd_panel_states: [0; 7],
             car_name: "XSARA".to_string(),
             active_pacenote_voice: None,
-            is_hotseat_replay: false, // Free Replay (NOT Hotseat!)
+            is_hotseat_replay: false,
+            school_demo_lesson: None, // Free Replay (NOT Hotseat!)
             replay_just_seeked: true,
             show_hud: false,
             dash_mode: super::HudDashMode::Off,
@@ -38925,6 +39000,100 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             app.keys_down.is_empty(),
             "A6-O2-4: joy.restart from paused Driving must clear keys_down"
+        );
+
+        // `A6-O3-4` (`RBR!0x00544a70`): Attract Demo eligibility accepts `SelectProfile` (`FE[82]`)
+        // as well as `MainMenu` (`FE[0]`), and suspends whenever a modal or OSK is open!
+        app.rig = None;
+        app.replay_rig = None;
+        app.menu.open = true;
+        app.menu.retail_fe.enabled = true;
+        app.menu.retail_fe.modal = None;
+        app.menu.retail_fe.osk = None;
+        app.menu
+            .retail_fe
+            .set_root(crate::retail_frontend::RetailPageId::SelectProfile);
+        app.attract_daemon.enabled = true;
+        app.attract_daemon.idle_timer_s = 0.0;
+        app.update_frame(1.0);
+        assert!(
+            app.attract_daemon.idle_timer_s > 0.5,
+            "A6-O3-4: Attract Demo idle timer must advance on SelectProfile (FE[82]), got {}",
+            app.attract_daemon.idle_timer_s
+        );
+        app.menu.retail_fe.modal = Some(crate::retail_frontend::RetailModalState {
+            action: crate::retail_frontend::RetailModalAction::ConfirmExit,
+            title: "QUIT".to_string(),
+            body_lines: vec!["QUIT?".to_string()],
+            buttons: vec!["YES".to_string(), "NO".to_string()],
+            selected_btn: 1,
+            hovered_btn: None,
+            icon_sprite: None,
+        });
+        let timer_before_modal = app.attract_daemon.idle_timer_s;
+        app.update_frame(1.0);
+        assert!(
+            app.attract_daemon.idle_timer_s <= timer_before_modal,
+            "A6-O3-4: open modal must block Attract Demo idle advance"
+        );
+        app.menu.retail_fe.modal = None;
+
+        // `A6-O3-5` (`RBR!0x0044a562..0x0044a569`): unfocused window suspends Menu/Service Park/Attract
+        // updates too (not only Driving) and pauses `menu_audio` immediately on focus loss.
+        app.menu_audio = Some(rbr_audio::AudioEngine::new(
+            std::path::Path::new(""),
+            "test",
+            true,
+        ));
+        app.attract_daemon.idle_timer_s = 0.0;
+        app.handle_window_focus_headless(false);
+        assert!(
+            app.menu_audio
+                .as_ref()
+                .is_some_and(rbr_audio::AudioEngine::vehicle_paused),
+            "A6-O3-5: focus loss must pause menu_audio immediately"
+        );
+        app.update_frame(2.0);
+        assert_eq!(
+            app.attract_daemon.idle_timer_s, 0.0,
+            "A6-O3-5: unfocused update_frame must suspend FrontEnd menu/attract updates"
+        );
+        app.handle_window_focus_headless(true);
+
+        // `A6-O3-11`: Launching a School Demo `.arp` replay preserves `ActiveRunMode::RallySchool`
+        // so `PauseAction::ExitToMainMenu` returns to `RallySchoolLessons` instead of `MainMenu`!
+        app.async_loading = false;
+        app.menu.selected_lesson = 7; // Advanced lesson (`advanced == true`)
+        app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+        let demo_rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: stage.to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                stage_condition: Some("dry".to_string()),
+                ..rbr_formats::replay::ReplayHeader::default()
+            },
+            frames: Vec::new(),
+        };
+        let _ = app.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
+            recording: Box::new(demo_rec),
+            label: "SCHOOL DEMO A2 - TEST".to_string(),
+        });
+        assert_eq!(
+            app.menu.active_run_mode,
+            super::ActiveRunMode::RallySchool { lesson_idx: 7 },
+            "A6-O3-11: School Demo replay launch must preserve ActiveRunMode::RallySchool"
+        );
+        app.pause_menu_open = true;
+        let demo_exit_idx = app
+            .active_pause_actions()
+            .iter()
+            .position(|(a, _)| *a == super::PauseAction::ExitToMainMenu)
+            .expect("ExitToMainMenu on School Demo replay");
+        assert!(!app.activate_pause_menu_choice_headless(demo_exit_idx));
+        assert_eq!(
+            app.menu.retail_fe.current_page(),
+            crate::retail_frontend::RetailPageId::RallySchoolLessons { advanced: true },
+            "A6-O3-11: exiting School Demo replay must return to RallySchoolLessons"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
