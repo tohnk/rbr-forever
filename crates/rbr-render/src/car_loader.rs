@@ -3291,9 +3291,11 @@ fn classify_car_wear_binding(
             None => (None, None, 0),
         };
     }
+    // Exact retail `CarPlastic.pso` (`ps_1_1`) and RSF `RBRHUD` `CarPlastic.pso` (`ps_3_0`,
+    // `A5-O2-2`) sample diffuse `t0`/`s0` exclusively (zero dirt or scrape wear textures).
     let is_ext_paint = matches!(
         ini_shader,
-        "carpaint" | "carpaint1" | "carpaint transparent" | "carplastic"
+        "carpaint" | "carpaint1" | "carpaint transparent"
     ) || (ini_shader.is_empty()
             && !is_wheel
             && mesh_low.starts_with("e_")
@@ -4453,9 +4455,10 @@ ShineStrength = 0.5
             "A5-O4-5: load_car_into_scene must record car_light_flare_dir for per-car flare textures"
         );
 
-        // `A5-O4-3`: `CarPlastic` exterior shader receives dirt/scrape wear (`CAR_WEAR_FLAG_MUD |
-        // CAR_WEAR_FLAG_SCRAPE`) matching `HedgeHog3D.dll!0x1007dab0`, and non-glass transparent
-        // `CarPaint Transparent` / `CarTexture` materials never get mis-tagged as cracked glass.
+        // `A5-O2-2`: Retail `PixelShaders/fog/CarPlastic.pso` (`ps_1_1`) and RSF `RBRHUD`
+        // `CarPlastic.pso` (`ps_3_0`) sample diffuse `t0`/`s0` only (zero dirt or scrape wear),
+        // while non-glass transparent `CarPlastic` materials (`IMPREZA03` `e_lightglass_*`) also
+        // never get mis-tagged as cracked glass (`CAR_WEAR_FLAG_GLASS == 0`).
         let wt = CarWearTextures {
             dirt: Some(10),
             tire_dirt: Some(12),
@@ -4474,26 +4477,24 @@ ShineStrength = 0.5
             None,
             false,
         );
-        assert_eq!(t1, Some(10), "A5-O4-3: CarPlastic must bind dirt texture");
-        assert_eq!(t2, Some(11), "A5-O4-3: CarPlastic must bind scrape texture");
-        assert_ne!(flags & CAR_WEAR_FLAG_MUD, 0);
-        assert_ne!(flags & CAR_WEAR_FLAG_SCRAPE, 0);
+        assert_eq!(t1, None, "A5-O2-2: CarPlastic must not bind dirt texture");
+        assert_eq!(t2, None, "A5-O2-2: CarPlastic must not bind scrape texture");
+        assert_eq!(flags, 0, "A5-O2-2: CarPlastic must have zero wear flags");
 
         // On shipped `IMPREZA03`, `[e_lightglass_*]` uses `FaceBlock0_Material = external transparent::carpaint`
         // (`resolved.transparent == true`) with `FaceBlock0_Shader = CarPlastic` (`CAR_SHADER_CLASS_PLASTIC`):
-        // it must NOT be misclassified as `is_glass`, and must retain `CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE`!
-        let transparent_carplastic_with_mud_and_scrape = scene.draws.iter().any(|d| {
+        // it must stay clean (zero mud/scrape/glass wear flags) matching retail `CarPlastic.pso`.
+        let transparent_carplastic_clean = scene.draws.iter().any(|d| {
             let cls =
                 (d.car_wear_flags >> CAR_SHADER_CLASS_SHIFT) & crate::scene::CAR_SHADER_CLASS_MASK;
             d.layer == RenderLayer::Transparent
                 && cls == CAR_SHADER_CLASS_PLASTIC
-                && (d.car_wear_flags & CAR_WEAR_FLAG_MUD) != 0
-                && (d.car_wear_flags & CAR_WEAR_FLAG_SCRAPE) != 0
-                && (d.car_wear_flags & CAR_WEAR_FLAG_GLASS) == 0
+                && (d.car_wear_flags & (CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE | CAR_WEAR_FLAG_GLASS))
+                    == 0
         });
         assert!(
-            transparent_carplastic_with_mud_and_scrape,
-            "A5-O4-3: IMPREZA03 transparent CarPlastic draws (e_lightglass_*) must retain CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE without is_glass override"
+            transparent_carplastic_clean,
+            "A5-O2-2: IMPREZA03 transparent CarPlastic draws (e_lightglass_*) must remain free of mud/scrape/glass wear"
         );
 
         // `A5-R4-1`: Non-glass, non-plastic `transparent::*` car draws (`CarTextureNoDirt`, `CarTire`,

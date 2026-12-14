@@ -8245,10 +8245,12 @@ fn desired_backdrop_for_menu(
         ));
     }
 
-    if (menu.retail_fe.enabled
-        && menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::TrophyRoom)
-        || (menu.active_tab == MenuTab::Rally && menu.rally_sub_page == RallySubPage::TrophyRoom)
-    {
+    let on_trophy_room = if menu.retail_fe.enabled {
+        menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::TrophyRoom
+    } else {
+        menu.active_tab == MenuTab::Rally && menu.rally_sub_page == RallySubPage::TrophyRoom
+    };
+    if on_trophy_room {
         // Retail Trophy Room 3D showcase (`RBR!0x005b4e60`, `0x005b4260`): use `Maps/track-5`
         // when present on disk, otherwise reuse retail Podium `Maps/track-68_M` + `prize.arp`
         // switching camera showcase angle per selected trophy wall (`0..8`).
@@ -8278,7 +8280,15 @@ fn desired_backdrop_for_menu(
         ));
     }
 
-    if menu.active_tab == MenuTab::Rally
+    // Exact `RBR!0x00567110` + `0x005601e0` (`A6-O2-2`): scope Podium `sescenes/prize.arp`
+    // strictly to the Rally podium page (`RallySeasonHub` in retail FE) so backing out to
+    // `MainMenu` / `OptionsMain` immediately restores `frontend.arp`.
+    let on_podium_page = if menu.retail_fe.enabled {
+        menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::RallySeasonHub
+    } else {
+        menu.active_tab == MenuTab::Rally
+    };
+    if on_podium_page
         && menu.active_hotseat.is_none()
         && let Some(camp) = menu.active_campaign.as_ref()
         && camp.rally_finished
@@ -10528,6 +10538,9 @@ impl ViewerApp {
         self.input_mgr.set_window_focused(focused);
         if !focused {
             self.keys_down.clear();
+            // `A6-O2-3`: Clear modifier state on focus loss (`WM_ACTIVATE` `WA_INACTIVE`) so
+            // Alt-Tab / Shift-Tab / Cmd-Tab never leaves Shift/Ctrl/Alt/Super latched on refocus.
+            self.modifiers = winit::keyboard::ModifiersState::empty();
             self.mouse_dragging = false;
             self.last_cursor = None;
             self.dc_lmb_held = false;
@@ -10546,6 +10559,8 @@ impl ViewerApp {
                 ed.wheel_accum = 0.0;
             }
             self.input_mgr.stop_ffb();
+        } else {
+            self.last_frame = Instant::now();
         }
     }
 
@@ -11967,6 +11982,41 @@ impl ViewerApp {
         self.keys_down.clear();
         self.input_mgr.reset_steering_state();
         self.last_frame = Instant::now();
+    }
+
+    /// Gamepad/wheel `joy.restart` shortcut while the in-stage Pause menu is open (`A6-O2-4`).
+    /// Clears latched keys and re-anchors `last_frame` AFTER the blocking restart / seek.
+    fn handle_pause_overlay_joy_restart(&mut self) -> bool {
+        if self.is_pause_clean_freeze() {
+            return false;
+        }
+        let actions = self.active_pause_actions();
+        if actions.iter().any(|(a, _)| *a == PauseAction::RestartStage) {
+            self.pause_menu_open = false;
+            self.pause_menu_force_overlay = false;
+            self.pause_menu_hovered = None;
+            self.pause_options_page = None;
+            self.pause_options_hovered = None;
+            self.trigger_full_restart();
+            self.keys_down.clear();
+            self.last_frame = Instant::now();
+            true
+        } else if actions.iter().any(|(a, _)| *a == PauseAction::RestartReplay) {
+            self.pause_menu_open = false;
+            self.pause_menu_force_overlay = false;
+            self.pause_menu_hovered = None;
+            self.pause_options_page = None;
+            self.pause_options_hovered = None;
+            self.seek_replay_to(0.0);
+            if let Some(rrig) = self.replay_rig.as_mut() {
+                rrig.player.paused = false;
+            }
+            self.keys_down.clear();
+            self.last_frame = Instant::now();
+            true
+        } else {
+            false
+        }
     }
 
     fn reset_school_tracker_if_active(&mut self) {
@@ -15457,7 +15507,20 @@ impl ViewerApp {
                     }
                 }
             }
-            if self.menu.active_tab == MenuTab::Controls {
+            // `A6-O2-2`: Only run controls monitor on actual controls/plugin leaf pages so
+            // `JoyToKey` FrontEnd menu navigation always works on MainMenu & option hubs.
+            let controls_monitor_active = if self.menu.retail_fe.enabled {
+                matches!(
+                    self.menu.retail_fe.current_page(),
+                    crate::retail_frontend::RetailPageId::OptionsKeyBindings
+                        | crate::retail_frontend::RetailPageId::OptionsSimRig
+                        | crate::retail_frontend::RetailPageId::OptionsCameraFfb
+                        | crate::retail_frontend::RetailPageId::PluginHost { plugin_idx: 1..=4 }
+                )
+            } else {
+                self.menu.active_tab == MenuTab::Controls
+            };
+            if controls_monitor_active {
                 let snap = self.input_mgr.poll_controls_monitor();
                 let steer_norm = snap.axes_raw_cal[0].1;
                 if self.ffb_test.is_active() {
@@ -15574,7 +15637,16 @@ impl ViewerApp {
                 audio.set_music_mode(music_mode);
             }
             self.sync_school_audio_events();
-            let attract_eligible = self.menu.active_tab == MenuTab::SingleStage
+            // Exact `RBR!0x00544a70` (`rbr_attract_is_frontend_idle_eligible`, `A6-O2-2`): gate
+            // Attract Demo strictly on the FrontEnd root (`MainMenu` in retail FE) so visiting
+            // Controls/Rally/School/Garage/Replays never breaks Attract Demo on MainMenu and
+            // QuickRally/RBC setup sub-pages never trigger idle demos.
+            let on_attract_root = if self.menu.retail_fe.enabled {
+                self.menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::MainMenu
+            } else {
+                self.menu.active_tab == MenuTab::SingleStage
+            };
+            let attract_eligible = on_attract_root
                 && self.rig.is_none()
                 && self.replay_rig.is_none()
                 && !self.menu.is_capturing_input()
@@ -15618,28 +15690,8 @@ impl ViewerApp {
                 self.handle_pause_overlay_joy_pause();
                 return;
             }
-            if joy.restart && !self.is_pause_clean_freeze() {
-                let actions = self.active_pause_actions();
-                if actions.iter().any(|(a, _)| *a == PauseAction::RestartStage) {
-                    self.pause_menu_open = false;
-                    self.pause_menu_force_overlay = false;
-                    self.pause_menu_hovered = None;
-                    self.pause_options_page = None;
-                    self.pause_options_hovered = None;
-                    self.trigger_full_restart();
-                    return;
-                } else if actions.iter().any(|(a, _)| *a == PauseAction::RestartReplay) {
-                    self.pause_menu_open = false;
-                    self.pause_menu_force_overlay = false;
-                    self.pause_menu_hovered = None;
-                    self.pause_options_page = None;
-                    self.pause_options_hovered = None;
-                    self.seek_replay_to(0.0);
-                    if let Some(rrig) = self.replay_rig.as_mut() {
-                        rrig.player.paused = false;
-                    }
-                    return;
-                }
+            if joy.restart && self.handle_pause_overlay_joy_restart() {
+                return;
             }
             let clean_freeze = self.is_pause_clean_freeze();
             let pause_overlay = self.build_pause_overlay();
@@ -16602,6 +16654,19 @@ impl ViewerApp {
             self.apply_camera_interior_and_editor_to_renderer();
             self.sync_directorscut_overlay_to_renderer();
             self.sync_display_plugins_to_renderer(dt);
+            return;
+        }
+
+        // Exact `RBR!0x0044a562..0x0044a569` (`A6-O2-3`): while the window is unfocused
+        // (`WM_ACTIVATE` `WA_INACTIVE`), bypass live driving physics/clock advance and silence FFB
+        // so an Alt-Tabbed live stage never coasts off-road unattended.
+        if !self.window_focused && self.rig.is_some() {
+            self.input_mgr.stop_ffb();
+            if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                audio.set_vehicle_paused(true);
+            }
             return;
         }
 
@@ -19634,23 +19699,28 @@ impl ViewerApp {
                         }
                     }
                 }
+                // `A6-O2-5`: `Digit1..Digit4` camera preset teleports belong strictly to stage-only
+                // inspection (`rig.is_none() && replay_rig.is_none()`), never snapping Replay or
+                // Driving `FreeFly`/`auto_shift` cameras back to `start_pose`.
+                let stage_inspect_only = self.rig.is_none() && self.replay_rig.is_none();
                 match code {
-                    KeyCode::Digit1 => {
+                    KeyCode::Digit1 if stage_inspect_only => {
                         self.camera =
                             Camera::from_preset(CameraPreset::Start, self.scene.start_pose);
                     }
-                    KeyCode::Digit2 => {
+                    KeyCode::Digit2 if stage_inspect_only => {
                         self.camera =
                             Camera::from_preset(CameraPreset::Chase, self.scene.start_pose);
                     }
-                    KeyCode::Digit3 => {
+                    KeyCode::Digit3 if stage_inspect_only => {
                         self.camera =
                             Camera::from_preset(CameraPreset::Overview, self.scene.start_pose);
                     }
-                    KeyCode::Digit4 => {
+                    KeyCode::Digit4 if stage_inspect_only => {
                         self.camera =
                             Camera::from_preset(CameraPreset::Car, self.scene.start_pose);
                     }
+                    KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 => {}
                     _ => {
                         self.keys_down.insert(code);
                     }
@@ -38704,6 +38774,128 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 .and_then(|h| h.pause_menu.as_ref())
                 .is_some(),
             "A6-O1-7: paused 0-frame empty replay must push pause_menu overlay to renderer HUD"
+        );
+
+        // A6-O2-3: Losing window focus clears latched `self.modifiers` (`Shift`/`Ctrl`/`Alt`/`Super`)
+        // AND bypasses live driving physics/clock advance while unfocused (`RBR!0x0044a562`).
+        app.modifiers = winit::keyboard::ModifiersState::SHIFT | winit::keyboard::ModifiersState::ALT;
+        app.handle_window_focus_headless(false);
+        assert!(
+            app.modifiers.is_empty(),
+            "A6-O2-3: focus loss must clear latched self.modifiers, got {:?}",
+            app.modifiers
+        );
+        app.handle_window_focus_headless(true);
+
+        // A6-O2-5: `Digit1..Digit4` during Replay FreeFly must NOT snap camera back to `start_pose`!
+        app.pause_menu_open = false;
+        app.menu.open = false;
+        let custom_eye = glam::Vec3::new(123.0, 45.0, -67.0);
+        app.camera.eye = custom_eye;
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Digit1,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Digit2,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Digit3,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Digit4,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(
+            (app.camera.eye - custom_eye).length() < 1e-4,
+            "A6-O2-5: Digit1..4 during Replay must not overwrite camera eye (got {:?})",
+            app.camera.eye
+        );
+
+        // A6-O2-4 (Replay pause joy.restart): clears latched `keys_down` after seeking to 0.0!
+        app.pause_menu_open = true;
+        app.keys_down.insert(winit::keyboard::KeyCode::KeyW);
+        assert!(app.handle_pause_overlay_joy_restart());
+        assert!(
+            app.keys_down.is_empty(),
+            "A6-O2-4: joy.restart from paused Replay must clear keys_down"
+        );
+
+        // A6-O2-2: Podium backdrop `sescenes/prize.arp` is scoped strictly to `RallySeasonHub`
+        // (never leaking onto `MainMenu` even if `camp.rally_finished == true`!).
+        let mut camp_fin = rbr_gameplay::RallyCampaign::from_season_rally(
+            &app.menu.season.rallies[0],
+            0,
+            app.menu.season.rallies.len(),
+            0,
+            &app.menu.catalog,
+            &app.menu.par_times,
+            rbr_formats::season::AiDriverRoster::default(),
+            "ALICE",
+        );
+        camp_fin.rally_finished = true;
+        app.menu.active_campaign = Some(camp_fin);
+        app.menu.active_hotseat = None;
+        app.menu.retail_fe.enabled = true;
+        app.menu.retail_fe.set_root(crate::retail_frontend::RetailPageId::MainMenu);
+        app.menu.active_tab = super::MenuTab::Rally; // even if stale!
+        let bd_main = super::desired_backdrop_for_menu(&app.cli.game_root, &app.menu);
+        assert!(
+            bd_main
+                .as_ref()
+                .is_none_or(|(k, _, _)| k.kind != super::BackdropKind::Podium),
+            "A6-O2-2: Podium prize.arp must not leak onto MainMenu (got {:?})",
+            bd_main.map(|(k, _, _)| k.kind)
+        );
+        app.menu
+            .retail_fe
+            .set_root(crate::retail_frontend::RetailPageId::RallySeasonHub);
+        let bd_rally = super::desired_backdrop_for_menu(&app.cli.game_root, &app.menu);
+        assert!(
+            bd_rally
+                .as_ref()
+                .is_some_and(|(k, _, _)| k.kind == super::BackdropKind::Podium),
+            "A6-O2-2: Podium prize.arp must remain active on RallySeasonHub"
+        );
+
+        // A6-O2-3 (live Driving physics freeze while unfocused) + A6-O2-4 (Driving joy.restart):
+        app.replay_rig = None;
+        app.menu.active_campaign = None;
+        app.menu.open = false;
+        let _ = app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: stage.to_string(),
+            car_sgc: "Cars/XSARA/XSARA.sgc".to_string(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+            initial_wear: None,
+        });
+        assert!(app.rig.is_some());
+        let steps_before = app.rig.as_ref().unwrap().sim.state.physics_steps;
+        app.handle_window_focus_headless(false);
+        app.update_frame(0.05);
+        assert_eq!(
+            app.rig.as_ref().unwrap().sim.state.physics_steps,
+            steps_before,
+            "A6-O2-3: unfocused live Driving must not advance physics"
+        );
+        app.handle_window_focus_headless(true);
+        app.pause_menu_open = true;
+        app.keys_down.insert(winit::keyboard::KeyCode::KeyW);
+        assert!(app.handle_pause_overlay_joy_restart());
+        assert!(
+            app.keys_down.is_empty(),
+            "A6-O2-4: joy.restart from paused Driving must clear keys_down"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);

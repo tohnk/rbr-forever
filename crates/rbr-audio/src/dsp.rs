@@ -186,22 +186,9 @@ impl Biquad {
 
     #[must_use]
     pub fn peaking_eq(sample_rate: f32, center_hz: f32, bandwidth_oct: f32, gain_db: f32) -> Self {
-        let sr = f64::from(normalize_sample_rate(sample_rate));
-        let f0 = f64::from(sanitize_f32(center_hz, 1000.0)).clamp(20.0, sr * 0.45);
-        let bw = f64::from(sanitize_f32(bandwidth_oct, 1.0)).clamp(0.2, 5.0);
-        let a = 10.0f64.powf(f64::from(sanitize_f32(gain_db, 0.0).clamp(-30.0, 30.0)) / 40.0);
-        let w0 = TAU * f0 / sr;
-        let sin_w = w0.sin().max(1e-9);
-        let cos_w = w0.cos();
-        let alpha = sin_w * (2.0f64.ln() * 0.5 * bw * w0 / sin_w).sinh();
-        Self::from_norm(
-            1.0 + alpha * a,
-            -2.0 * cos_w,
-            1.0 - alpha * a,
-            1.0 + alpha / a,
-            -2.0 * cos_w,
-            1.0 - alpha / a,
-        )
+        let mut bq = Self::identity();
+        bq.set_peaking_eq(sample_rate, center_hz, bandwidth_oct, gain_db);
+        bq
     }
 
     fn from_norm(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
@@ -366,7 +353,40 @@ impl Biquad {
         );
     }
 
-    /// Updates peaking EQ coefficients in-place while preserving internal delay states (`z1`, `z2`).
+    /// Dedicated FMOD `BEFB 5` resonant highpass (`fmod.dll!0x18006de50..0x18006fcef`, `A3b-O2-7`):
+    /// uses `Q = resonance` directly over `0.5..=10.0` (`alpha = sin(w0) * 0.5 / resonance`) with
+    /// no `FRAC_1_SQRT_2` scaling, no `<= 4.0` clamp, and active cutoff down to `10.0 Hz`.
+    #[must_use]
+    fn highpass_fmod(sample_rate: f32, cutoff_hz: f32, resonance: f32) -> Self {
+        let mut bq = Self::identity();
+        bq.set_highpass_fmod(sample_rate, cutoff_hz, resonance);
+        bq
+    }
+
+    fn set_highpass_fmod(&mut self, sample_rate: f32, cutoff_hz: f32, resonance: f32) {
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let max_fc = (0.5 * sr - 10.0).max(10.0);
+        let f0 = f64::from(sanitize_f32(cutoff_hz, 5000.0)).clamp(10.0, max_fc);
+        let q = f64::from(sanitize_f32(resonance, 1.0)).clamp(0.5, 10.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        let cos_half = (0.5 * w0).cos();
+        let one_plus_cos = 2.0 * cos_half * cos_half;
+        let alpha = sin_w * (0.5 / q);
+        let a0 = 1.0 + alpha;
+        self.set_coeffs_from_norm(
+            0.5 * one_plus_cos,
+            -one_plus_cos,
+            0.5 * one_plus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        );
+    }
+
+    /// Updates peaking EQ coefficients in-place matching `fmod.dll!0x180077c89..0x180079339`
+    /// (`A3b-O2-2`: `A = 10^(gain_db * 0.05)`, `alpha = sin(w0) * 0.5 * bw`), preserving delay state.
     pub fn set_peaking_eq(
         &mut self,
         sample_rate: f32,
@@ -375,18 +395,19 @@ impl Biquad {
         gain_db: f32,
     ) {
         let g = sanitize_f32(gain_db, 0.0).clamp(-30.0, 30.0);
-        if g.abs() < 0.05 {
+        if g.abs() < 1e-4 {
             self.set_identity();
             return;
         }
         let sr = f64::from(normalize_sample_rate(sample_rate));
-        let f0 = f64::from(sanitize_f32(center_hz, 1000.0)).clamp(20.0, sr * 0.45);
+        let max_fc = (0.5 * sr - 10.0).max(20.0);
+        let f0 = f64::from(sanitize_f32(center_hz, 8000.0)).clamp(20.0, max_fc);
         let bw = f64::from(sanitize_f32(bandwidth_oct, 1.0)).clamp(0.2, 5.0);
-        let a = 10.0f64.powf(f64::from(g) / 40.0);
+        let a = 10.0f64.powf(f64::from(g) * 0.05);
         let w0 = TAU * f0 / sr;
         let sin_w = w0.sin().max(1e-9);
         let cos_w = w0.cos();
-        let alpha = sin_w * (2.0f64.ln() * 0.5 * bw * w0 / sin_w).sinh();
+        let alpha = sin_w * 0.5 * bw;
         self.set_coeffs_from_norm(
             1.0 + alpha * a,
             -2.0 * cos_w,
@@ -983,14 +1004,92 @@ fn set_fmod_lowpass24_pair(bqs: &mut [Biquad; 2], sr: f32, hz: f32, resonance: f
     bqs[1].set_lowpass_fmod24(sr, hz, res / FMOD_LP24_D1);
 }
 
+/// Exact `fmod.dll!0x180066b85..0x180066ba9` distortion waveshaper coefficient `k`.
+#[inline]
+fn fmod_distortion_k(level: f32) -> f32 {
+    const FMOD_DIST_MAX_K: f32 = f32::from_bits(0x469c_355d); // 19994.681640625
+    let lv = sanitize_f32(level, 0.0).clamp(0.0, 1.0);
+    if lv < 1.0 {
+        ((2.0 * lv) / (1.0 - lv)).min(FMOD_DIST_MAX_K)
+    } else {
+        FMOD_DIST_MAX_K
+    }
+}
+
+/// Exact `fmod.dll!0x180076260..0x1800762fa` piecewise 1-pole RC alpha for `LowpassSimple` (`A3b-O2-3`):
+/// `1.0` at `>= 22 kHz`, `dt / (1/(2*pi*fc) + dt)` for `fc <= sr/pi`, and linear ramp
+/// `(1/3)*(fc - sr/pi)/(22000 - sr/pi) + 2/3` in `(sr/pi, 22000)`.
+#[inline]
+fn fmod_lowpass_simple_alpha(cutoff_hz: f32, sr: f32) -> f32 {
+    let sr64 = f64::from(normalize_sample_rate(sr));
+    let hz = f64::from(sanitize_f32(cutoff_hz, 5000.0).clamp(10.0, 22_000.0));
+    if hz >= 22_000.0 {
+        return 1.0;
+    }
+    let split = sr64 / std::f64::consts::PI;
+    if hz <= split {
+        let dt = 1.0 / sr64;
+        let rc = 1.0 / (TAU * hz);
+        (dt / (rc + dt)).clamp(1e-6, 1.0) as f32
+    } else {
+        let denom = (22_000.0 - split).max(1e-6);
+        ((1.0 / 3.0) * (hz - split) / denom + (2.0 / 3.0)).clamp(1e-6, 1.0) as f32
+    }
+}
+
+/// Exact `fmod.dll!0x180056573..0x1800565f2` compressor 2-pole envelope coefficient (`A3b-O2-5`):
+/// `1 - exp(-3.11127 / (ms * 0.001 * sr))` (`[0x18016b47c] = 0xc047_1f0c`).
+#[inline]
+fn fmod_compressor_coef(ms: f32, sr64: f64) -> f64 {
+    const FMOD_COMP_K: f64 = -3.111_269_950_866_699; // f32::from_bits(0xc047_1f0c)
+    let denom = (f64::from(ms) * 0.001 * sr64).max(1e-9);
+    let a = -(FMOD_COMP_K / denom).exp_m1();
+    if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+/// Exact `fmod.dll!0x180071b48..0x180071b7c` peak-envelope decay `rc / (rc + dt)` (`A3b-O2-8`).
+#[inline]
+fn fmod_limiter_decay(release_ms: f32, sr64: f64) -> f64 {
+    let rc = f64::from(sanitize_f32(release_ms, 10.0).clamp(0.0, 1000.0)) * 0.001;
+    if rc > 0.0 {
+        let dt = 1.0 / sr64;
+        (rc / (rc + dt)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Upper bound on an automated `Echo` delay in ms from static `base_ms` + `pid == 1000` curve points.
+fn echo_max_delay_ms(base_ms: f32, curves: &[(u32, FmodBoundCurve)]) -> f32 {
+    let mut hi = sanitize_f32(base_ms, 500.0).clamp(1.0, 5000.0);
+    for (pid, c) in curves {
+        if *pid == 1000 {
+            if let Some(m) = &c.map {
+                for pt in &m.points {
+                    let y = sanitize_f32(pt.1, hi).clamp(1.0, 5000.0);
+                    hi = hi.max(y);
+                }
+            } else {
+                for pt in &c.curve.points {
+                    let y = sanitize_f32(pt.y, hi).clamp(1.0, 5000.0);
+                    hi = hi.max(y);
+                }
+            }
+        }
+    }
+    hi
+}
+
 #[derive(Debug, Clone)]
 enum DspStage {
     Biquad(Biquad),
     /// Exact FMOD `BEFB 3` 4th-order (`24 dB/oct`) cascaded 2-biquad lowpass (`A3b-O1-4`).
     Lowpass24([Biquad; 2]),
+    /// Exact `fmod.dll!0x180075902..0x1800762fa` 2-stage cascaded 1-pole RC lowpass (`-12 dB/oct`, `A3b-O2-3`).
     OnePoleLp {
         alpha: f32,
-        state: f32,
+        s1: f32,
+        s2: f32,
     },
     OnePoleHp {
         alpha: f32,
@@ -1004,23 +1103,30 @@ enum DspStage {
     Distortion {
         k: f32,
     },
+    /// Exact `fmod.dll!0x1800564a3..0x180056e6f` 2-pole squared-energy compressor (`A3b-O2-5`).
     Compressor {
-        thresh: f64,
-        slope: f64,
+        thresh_sq: f64,
+        gain_exp: f64,
         att_a: f64,
         rel_a: f64,
         makeup: f32,
-        env: f64,
+        env1: f64,
+        env2: f64,
     },
+    /// Exact `fmod.dll!0x180071b40..0x1800722d0` peak-envelope decay limiter (`A3b-O2-8`).
     Limiter {
         ceiling: f64,
-        makeup: f32,
-        rel_a: f64,
-        gain: f64,
+        max_gain: f64,
+        decay: f64,
+        env: f64,
     },
+    /// Exact `fmod.dll!0x180067dc0..0x180068214` fractional-delay slewed echo (`A3b-O2-10`).
     Echo {
         buf: Vec<f32>,
-        pos: usize,
+        write_pos: usize,
+        cur_delay: f64,
+        target_delay: f64,
+        delay_step: f64,
         feedback: f32,
         dry: f32,
         wet: f32,
@@ -1073,10 +1179,13 @@ impl DspStage {
                 if r <= 1e-6 {
                     0
                 } else {
-                    let cap = (f64::from(sr) * 0.25).ceil() as usize;
+                    let cap = (f64::from(sr) * 0.5).ceil() as usize;
                     let ln_r = r.ln();
                     if ln_r < -1e-9 {
-                        ((-13.815_510_557_964_274 / ln_r).ceil() as usize).clamp(1, cap)
+                        // Two cascaded 1-pole stages settle roughly 2x slower than one pole.
+                        (((-13.815_510_557_964_274 / ln_r).ceil() as usize)
+                            .saturating_mul(2))
+                            .clamp(1, cap)
                     } else {
                         cap
                     }
@@ -1099,6 +1208,7 @@ impl DspStage {
             Self::ThreeEq(eq) => eq.ringout_samples(sr),
             Self::Echo {
                 buf,
+                cur_delay,
                 feedback,
                 wet,
                 ..
@@ -1107,9 +1217,10 @@ impl DspStage {
                 if w <= 1e-6 || buf.is_empty() {
                     0
                 } else {
+                    let delay_len = (cur_delay.ceil() as usize).clamp(1, buf.len());
                     let fb = f64::from((*feedback).clamp(0.0, 0.995));
                     if fb <= 1e-6 {
-                        buf.len()
+                        delay_len
                     } else {
                         let ratio = 1e-6 / w;
                         let extra = if ratio < 1.0 {
@@ -1119,7 +1230,7 @@ impl DspStage {
                         };
                         let taps = 1usize.saturating_add(extra).min(200);
                         let max_echo = (f64::from(sr) * 30.0).ceil() as usize;
-                        buf.len().saturating_mul(taps).min(max_echo)
+                        delay_len.saturating_mul(taps).min(max_echo)
                     }
                 }
             }
@@ -1271,6 +1382,28 @@ enum StageAutomKind {
         last_hc_hz: f32,
         last_wet_db: f32,
     },
+    Distortion {
+        base_level: f32,
+        last_level: f32,
+    },
+    Compressor {
+        base_vals: [f32; 5],
+        last_vals: [f32; 5],
+    },
+    Limiter {
+        base_vals: [f32; 3],
+        last_vals: [f32; 3],
+    },
+    Echo {
+        base_vals: [f32; 4],
+        last_vals: [f32; 4],
+    },
+    ChannelMix {
+        output_grouping: i32,
+        output_ch: [i32; 2],
+        base_gain_db: [f32; 8],
+        last_gain_db: [f32; 8],
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1341,18 +1474,33 @@ impl BusDspChain {
                     bqs[0].reset();
                     bqs[1].reset();
                 }
-                DspStage::OnePoleLp { state, .. } => *state = 0.0,
+                DspStage::OnePoleLp { s1, s2, .. } => {
+                    *s1 = 0.0;
+                    *s2 = 0.0;
+                }
                 DspStage::OnePoleHp { prev_x, state, .. } => {
                     *prev_x = 0.0;
                     *state = 0.0;
                 }
                 DspStage::ThreeEq(eq) => eq.reset(),
                 DspStage::Gain(_) | DspStage::Distortion { .. } => {}
-                DspStage::Compressor { env, .. } => *env = 0.0,
-                DspStage::Limiter { gain, .. } => *gain = 1.0,
-                DspStage::Echo { buf, pos, .. } => {
+                DspStage::Compressor { env1, env2, .. } => {
+                    *env1 = 0.0;
+                    *env2 = 0.0;
+                }
+                DspStage::Limiter { env, .. } => *env = 0.0,
+                DspStage::Echo {
+                    buf,
+                    write_pos,
+                    cur_delay,
+                    target_delay,
+                    delay_step,
+                    ..
+                } => {
                     buf.fill(0.0);
-                    *pos = 0;
+                    *write_pos = 0;
+                    *cur_delay = *target_delay;
+                    *delay_step = 0.0;
                 }
                 DspStage::Reverb(rev) => rev.reset(),
                 DspStage::Convolution(conv) => conv.reset(),
@@ -1406,8 +1554,7 @@ impl BusDspChain {
                     if (hz - *last_hz).abs() > 0.25 || (res - *last_res).abs() > 1e-3 {
                         *last_hz = hz;
                         *last_res = res;
-                        let q = (res * std::f32::consts::FRAC_1_SQRT_2).clamp(0.5, 4.0);
-                        bq.set_highpass(sr, hz, q);
+                        bq.set_highpass_fmod(sr, hz, res);
                     }
                 }
                 (
@@ -1418,12 +1565,7 @@ impl BusDspChain {
                         .clamp(10.0, 22_000.0);
                     if (hz - *last_hz).abs() > 0.25 {
                         *last_hz = hz;
-                        if hz >= (sr * 0.45).min(20_500.0) {
-                            *alpha = 1.0;
-                        } else {
-                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
-                            *alpha = ((-(-TAU * c / sr64).exp_m1()) as f32).clamp(1e-6, 1.0);
-                        }
+                        *alpha = fmod_lowpass_simple_alpha(hz, sr);
                     }
                 }
                 (
@@ -1536,6 +1678,161 @@ impl BusDspChain {
                     if (wet_db - *last_wet_db).abs() > 0.02 {
                         *last_wet_db = wet_db;
                         rev.set_wet_db(wet_db);
+                    }
+                }
+                (
+                    StageAutomKind::Distortion {
+                        base_level,
+                        last_level,
+                    },
+                    DspStage::Distortion { k },
+                ) => {
+                    let lv = eval_pid_last(&autom.curves, 1000, *base_level, eval_param)
+                        .clamp(0.0, 1.0);
+                    if (lv - *last_level).abs() > 1e-4 {
+                        *last_level = lv;
+                        *k = fmod_distortion_k(lv);
+                    }
+                }
+                (
+                    StageAutomKind::Compressor {
+                        base_vals,
+                        last_vals,
+                    },
+                    DspStage::Compressor {
+                        thresh_sq,
+                        gain_exp,
+                        att_a,
+                        rel_a,
+                        makeup,
+                        ..
+                    },
+                ) => {
+                    let th = eval_pid_db(&autom.curves, 1000, base_vals[0], eval_param)
+                        .clamp(-60.0, 0.0);
+                    let ra = eval_pid_last(&autom.curves, 1001, base_vals[1], eval_param)
+                        .clamp(1.0, 50.0);
+                    let at = eval_pid_last(&autom.curves, 1002, base_vals[2], eval_param)
+                        .clamp(0.1, 500.0);
+                    let rl = eval_pid_last(&autom.curves, 1003, base_vals[3], eval_param)
+                        .clamp(10.0, 5000.0);
+                    let mk = eval_pid_db(&autom.curves, 1004, base_vals[4], eval_param)
+                        .clamp(-30.0, 30.0);
+                    let cur = [th, ra, at, rl, mk];
+                    if (cur[0] - last_vals[0]).abs() > 0.02
+                        || (cur[1] - last_vals[1]).abs() > 1e-3
+                        || (cur[2] - last_vals[2]).abs() > 1e-2
+                        || (cur[3] - last_vals[3]).abs() > 1e-2
+                        || (cur[4] - last_vals[4]).abs() > 0.02
+                    {
+                        *last_vals = cur;
+                        *thresh_sq = 10.0f64.powf(f64::from(th) * 0.1).max(1e-12);
+                        *gain_exp = 0.5 / f64::from(ra) - 0.5;
+                        *att_a = fmod_compressor_coef(at, sr64);
+                        *rel_a = fmod_compressor_coef(rl, sr64);
+                        *makeup = db_to_lin(mk);
+                    }
+                }
+                (
+                    StageAutomKind::Limiter {
+                        base_vals,
+                        last_vals,
+                    },
+                    DspStage::Limiter {
+                        ceiling,
+                        max_gain,
+                        decay,
+                        ..
+                    },
+                ) => {
+                    let rl = eval_pid_last(&autom.curves, 1000, base_vals[0], eval_param)
+                        .clamp(0.0, 1000.0);
+                    let cl = eval_pid_db(&autom.curves, 1001, base_vals[1], eval_param)
+                        .clamp(-12.0, 0.0);
+                    let mg = eval_pid_db(&autom.curves, 1002, base_vals[2], eval_param)
+                        .clamp(0.0, 12.0);
+                    let cur = [rl, cl, mg];
+                    if (cur[0] - last_vals[0]).abs() > 1e-2
+                        || (cur[1] - last_vals[1]).abs() > 0.02
+                        || (cur[2] - last_vals[2]).abs() > 0.02
+                    {
+                        *last_vals = cur;
+                        *decay = fmod_limiter_decay(rl, sr64);
+                        *ceiling = f64::from(db_to_lin(cl).max(1e-4));
+                        *max_gain = f64::from(db_to_lin(mg));
+                    }
+                }
+                (
+                    StageAutomKind::Echo {
+                        base_vals,
+                        last_vals,
+                    },
+                    DspStage::Echo {
+                        buf,
+                        cur_delay,
+                        target_delay,
+                        delay_step,
+                        feedback,
+                        dry,
+                        wet,
+                        ..
+                    },
+                ) => {
+                    let d_ms = eval_pid_last(&autom.curves, 1000, base_vals[0], eval_param)
+                        .clamp(1.0, 5000.0);
+                    let fb_pct = eval_pid_last(&autom.curves, 1001, base_vals[1], eval_param)
+                        .clamp(0.0, 100.0);
+                    let dry_db = eval_pid_db(&autom.curves, 1002, base_vals[2], eval_param)
+                        .clamp(-80.0, 10.0);
+                    let wet_db = eval_pid_db(&autom.curves, 1003, base_vals[3], eval_param)
+                        .clamp(-80.0, 10.0);
+                    let cur = [d_ms, fb_pct, dry_db, wet_db];
+                    if (cur[0] - last_vals[0]).abs() > 1e-3 {
+                        let max_d = (buf.len().saturating_sub(1)).max(1) as f64;
+                        let new_target = (f64::from(d_ms) * 0.001 * sr64).clamp(1.0, max_d);
+                        *target_delay = new_target;
+                        let ramp_samps = (0.02 * sr64).max(64.0);
+                        *delay_step = (new_target - *cur_delay) / ramp_samps;
+                    }
+                    if (cur[1] - last_vals[1]).abs() > 1e-3 {
+                        *feedback = (fb_pct * 0.01).clamp(0.0, 1.0);
+                    }
+                    if (cur[2] - last_vals[2]).abs() > 0.02 {
+                        *dry = db_to_lin(dry_db);
+                    }
+                    if (cur[3] - last_vals[3]).abs() > 0.02 {
+                        *wet = db_to_lin(wet_db);
+                    }
+                    *last_vals = cur;
+                }
+                (
+                    StageAutomKind::ChannelMix {
+                        output_grouping,
+                        output_ch,
+                        base_gain_db,
+                        last_gain_db,
+                    },
+                    DspStage::Gain(g),
+                ) => {
+                    let mut changed = false;
+                    let mut cur = *base_gain_db;
+                    for ch in 0..8 {
+                        let v = eval_pid_db(
+                            &autom.curves,
+                            1001 + ch as u32,
+                            base_gain_db[ch],
+                            eval_param,
+                        )
+                        .clamp(-80.0, 10.0);
+                        cur[ch] = v;
+                        if (v - last_gain_db[ch]).abs() > 0.02 {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        *last_gain_db = cur;
+                        let m = build_channel_mix_stereo_matrix(*output_grouping, &cur, *output_ch);
+                        *g = 0.5 * (m[0][0] + m[0][1] + m[1][0] + m[1][1]);
                     }
                 }
                 _ => {}
@@ -1652,47 +1949,39 @@ impl BusDspChain {
                     cutoff_hz,
                     resonance,
                 } => {
-                    let hz = sanitize_f32(cutoff_hz, 20.0);
+                    let hz = sanitize_f32(cutoff_hz, 5000.0).clamp(10.0, 22_000.0);
                     let res = sanitize_f32(resonance, 1.0).clamp(0.5, 10.0);
-                    let active_static = hz > 25.0;
-                    if active_static || has_autom {
-                        let bq = if active_static {
-                            Biquad::highpass(
-                                sr,
-                                hz,
-                                (res * std::f32::consts::FRAC_1_SQRT_2).clamp(0.5, 4.0),
-                            )
-                        } else {
-                            Biquad::identity()
-                        };
-                        let stage_idx = self.stages.len();
-                        self.stages.push(DspStage::Biquad(bq));
-                        if has_autom {
-                            self.automations.push(CompiledStageAutomation {
-                                stage_idx,
-                                kind: StageAutomKind::Highpass {
-                                    base_hz: hz,
-                                    base_res: res,
-                                    last_hz: hz,
-                                    last_res: res,
-                                },
-                                curves: eff.param_curves.clone(),
-                            });
-                        }
+                    // Exact `fmod.dll!0x18006de50..0x18006fcef` (`A3b-O2-7`): active down to
+                    // `10.0 Hz` with `Q = resonance` directly over `0.5..=10.0`.
+                    let bq = Biquad::highpass_fmod(sr, hz, res);
+                    let stage_idx = self.stages.len();
+                    self.stages.push(DspStage::Biquad(bq));
+                    if has_autom {
+                        self.automations.push(CompiledStageAutomation {
+                            stage_idx,
+                            kind: StageAutomKind::Highpass {
+                                base_hz: hz,
+                                base_res: res,
+                                last_hz: hz,
+                                last_res: res,
+                            },
+                            curves: eff.param_curves.clone(),
+                        });
                     }
                 }
                 FmodDspEffectKind::LowpassSimple { cutoff_hz } => {
-                    let hz = sanitize_f32(cutoff_hz, 5000.0);
-                    let active_static = hz < (sr * 0.45).min(20_500.0);
+                    let hz = sanitize_f32(cutoff_hz, 5000.0).clamp(10.0, 22_000.0);
+                    // Exact `fmod.dll!0x180076260..0x1800762fa` (`A3b-O2-3`): active strictly below
+                    // `22_000.0 Hz`, 2 cascaded 1-pole RC stages (`-12 dB/oct`).
+                    let active_static = hz < 22_000.0;
                     if active_static || has_autom {
-                        let alpha = if active_static {
-                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
-                            ((-(-TAU * c / sr64).exp_m1()) as f32).clamp(1e-6, 1.0)
-                        } else {
-                            1.0
-                        };
+                        let alpha = fmod_lowpass_simple_alpha(hz, sr);
                         let stage_idx = self.stages.len();
-                        self.stages.push(DspStage::OnePoleLp { alpha, state: 0.0 });
+                        self.stages.push(DspStage::OnePoleLp {
+                            alpha,
+                            s1: 0.0,
+                            s2: 0.0,
+                        });
                         if has_autom {
                             self.automations.push(CompiledStageAutomation {
                                 stage_idx,
@@ -1820,16 +2109,20 @@ impl BusDspChain {
                 }
                 FmodDspEffectKind::Distortion { level } => {
                     let lv = sanitize_f32(level, 0.0).clamp(0.0, 1.0);
-                    if lv > 1e-4 {
-                        // Exact `fmod.dll!0x180066b85..0x180066ba9` (`A3b-O1-5`):
-                        // `k = 2*level / (1 - level)` for `level < 1.0`, else `19994.682` (`[0x18016bb80]`).
-                        const FMOD_DIST_MAX_K: f32 = f32::from_bits(0x469c_355d); // 19994.681640625
-                        let k = if lv < 1.0 {
-                            ((2.0 * lv) / (1.0 - lv)).min(FMOD_DIST_MAX_K)
-                        } else {
-                            FMOD_DIST_MAX_K
-                        };
+                    if lv > 1e-4 || has_autom {
+                        let k = fmod_distortion_k(lv);
+                        let stage_idx = self.stages.len();
                         self.stages.push(DspStage::Distortion { k });
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::Distortion {
+                                    base_level: lv,
+                                    last_level: lv,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::Compressor {
@@ -1839,43 +2132,67 @@ impl BusDspChain {
                     release_ms,
                     gain_makeup_db,
                 } => {
-                    let thresh = f64::from(
-                        db_to_lin(sanitize_f32(threshold_db, 0.0).clamp(-60.0, 0.0)).max(1e-4),
-                    );
-                    let slope =
-                        f64::from((1.0 - 1.0 / sanitize_f32(ratio, 2.5).max(1.0)).clamp(0.0, 0.98));
-                    let att_s = f64::from(sanitize_f32(attack_ms, 20.0).clamp(0.1, 500.0)) * 0.001;
-                    let rel_s = f64::from(sanitize_f32(release_ms, 200.0).clamp(10.0, 5000.0)) * 0.001;
-                    let att_a = exp_smooth_coef_f64(att_s, sr64);
-                    let rel_a = exp_smooth_coef_f64(rel_s, sr64);
-                    let makeup = db_to_lin(sanitize_f32(gain_makeup_db, 0.0).clamp(-30.0, 30.0));
+                    let th = sanitize_f32(threshold_db, 0.0).clamp(-60.0, 0.0);
+                    let ra = sanitize_f32(ratio, 2.5).clamp(1.0, 50.0);
+                    let at = sanitize_f32(attack_ms, 20.0).clamp(0.1, 500.0);
+                    let rl = sanitize_f32(release_ms, 200.0).clamp(10.0, 5000.0);
+                    let mk = sanitize_f32(gain_makeup_db, 0.0).clamp(-30.0, 30.0);
+                    let thresh_sq = 10.0f64.powf(f64::from(th) * 0.1).max(1e-12);
+                    let gain_exp = 0.5 / f64::from(ra) - 0.5;
+                    let att_a = fmod_compressor_coef(at, sr64);
+                    let rel_a = fmod_compressor_coef(rl, sr64);
+                    let makeup = db_to_lin(mk);
+                    let stage_idx = self.stages.len();
                     self.stages.push(DspStage::Compressor {
-                        thresh,
-                        slope,
+                        thresh_sq,
+                        gain_exp,
                         att_a,
                         rel_a,
                         makeup,
-                        env: 0.0,
+                        env1: 0.0,
+                        env2: 0.0,
                     });
+                    if has_autom {
+                        let base_vals = [th, ra, at, rl, mk];
+                        self.automations.push(CompiledStageAutomation {
+                            stage_idx,
+                            kind: StageAutomKind::Compressor {
+                                base_vals,
+                                last_vals: base_vals,
+                            },
+                            curves: eff.param_curves.clone(),
+                        });
+                    }
                 }
                 FmodDspEffectKind::Limiter {
                     release_ms,
                     ceiling_db,
                     max_gain_db,
                 } => {
-                    let ceiling = f64::from(
-                        db_to_lin(sanitize_f32(ceiling_db, 0.0).clamp(-24.0, 0.0)).max(1e-4),
-                    );
-                    let makeup = db_to_lin(sanitize_f32(max_gain_db, 0.0).clamp(0.0, 12.0));
-                    let rel_s =
-                        f64::from(sanitize_f32(release_ms, 10.0).clamp(1.0, 1000.0)) * 0.001;
-                    let rel_a = exp_smooth_coef_f64(rel_s, sr64);
+                    let rl = sanitize_f32(release_ms, 10.0).clamp(0.0, 1000.0);
+                    let cl = sanitize_f32(ceiling_db, 0.0).clamp(-12.0, 0.0);
+                    let mg = sanitize_f32(max_gain_db, 0.0).clamp(0.0, 12.0);
+                    let ceiling = f64::from(db_to_lin(cl).max(1e-4));
+                    let max_gain = f64::from(db_to_lin(mg));
+                    let decay = fmod_limiter_decay(rl, sr64);
+                    let stage_idx = self.stages.len();
                     self.stages.push(DspStage::Limiter {
                         ceiling,
-                        makeup,
-                        rel_a,
-                        gain: 1.0,
+                        max_gain,
+                        decay,
+                        env: 0.0,
                     });
+                    if has_autom {
+                        let base_vals = [rl, cl, mg];
+                        self.automations.push(CompiledStageAutomation {
+                            stage_idx,
+                            kind: StageAutomKind::Limiter {
+                                base_vals,
+                                last_vals: base_vals,
+                            },
+                            curves: eff.param_curves.clone(),
+                        });
+                    }
                 }
                 FmodDspEffectKind::Echo {
                     delay_ms,
@@ -1883,21 +2200,48 @@ impl BusDspChain {
                     dry_db,
                     wet_db,
                 } => {
-                    let wet = db_to_lin(sanitize_f32(wet_db, 0.0).clamp(-80.0, 10.0));
-                    let dry = db_to_lin(sanitize_f32(dry_db, 0.0).clamp(-80.0, 10.0));
-                    if wet > 1e-5 || (dry - 1.0).abs() > 1e-4 {
-                        // Preserve full authored delay up to 5000 ms across the full 8..384 kHz range.
-                        let d_ms = f64::from(sanitize_f32(delay_ms, 500.0).clamp(1.0, 5000.0));
-                        let delay_samples =
-                            ((d_ms * 0.001 * sr64).round() as usize).clamp(1, 1_920_000);
+                    let d_ms = sanitize_f32(delay_ms, 500.0).clamp(1.0, 5000.0);
+                    let fb_pct = sanitize_f32(feedback_pct, 50.0).clamp(0.0, 100.0);
+                    let dry_clamped = sanitize_f32(dry_db, 0.0).clamp(-80.0, 10.0);
+                    let wet_clamped = sanitize_f32(wet_db, 0.0).clamp(-80.0, 10.0);
+                    let wet = db_to_lin(wet_clamped);
+                    let dry = db_to_lin(dry_clamped);
+                    if wet > 1e-5 || (dry - 1.0).abs() > 1e-4 || has_autom {
+                        // Preserve full authored/automated delay up to 5000 ms across 8..384 kHz,
+                        // with +2 guard slots for fractional linear interpolation (`A3b-O2-10`).
+                        let max_ms = if has_autom {
+                            echo_max_delay_ms(d_ms, &eff.param_curves)
+                        } else {
+                            d_ms
+                        };
+                        let buf_len =
+                            ((f64::from(max_ms) * 0.001 * sr64).ceil() as usize + 2)
+                                .clamp(2, 1_920_002);
+                        let delay_samps =
+                            (f64::from(d_ms) * 0.001 * sr64).clamp(1.0, (buf_len - 1) as f64);
+                        let stage_idx = self.stages.len();
                         self.stages.push(DspStage::Echo {
-                            buf: vec![0.0; delay_samples],
-                            pos: 0,
+                            buf: vec![0.0; buf_len],
+                            write_pos: 0,
+                            cur_delay: delay_samps,
+                            target_delay: delay_samps,
+                            delay_step: 0.0,
                             // Exact `fmod.dll!0x180066fc0..0x18006700d` (`A3b-O1-6`): up to 100% feedback.
-                            feedback: (sanitize_f32(feedback_pct, 50.0) * 0.01).clamp(0.0, 1.0),
+                            feedback: (fb_pct * 0.01).clamp(0.0, 1.0),
                             dry,
                             wet,
                         });
+                        if has_autom {
+                            let base_vals = [d_ms, fb_pct, dry_clamped, wet_clamped];
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::Echo {
+                                    base_vals,
+                                    last_vals: base_vals,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::SfxReverb {
@@ -1993,11 +2337,24 @@ impl BusDspChain {
                     gain_db,
                     output_ch,
                 } => {
-                    // Mono bus fallback: honor `output_grouping` and `output_ch` via exact stereo matrix fold (`A3-O1-1`).
+                    // Mono bus fallback: honor `output_grouping`, `output_ch`, and `PRPS` automation (`A3-O1-1`, `A3b-O2-10`).
                     let m = build_channel_mix_stereo_matrix(output_grouping, &gain_db, output_ch);
                     let g = 0.5 * (m[0][0] + m[0][1] + m[1][0] + m[1][1]);
-                    if (g - 1.0).abs() > 1e-4 {
+                    if (g - 1.0).abs() > 1e-4 || has_autom {
+                        let stage_idx = self.stages.len();
                         self.stages.push(DspStage::Gain(g));
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::ChannelMix {
+                                    output_grouping,
+                                    output_ch,
+                                    base_gain_db: gain_db,
+                                    last_gain_db: gain_db,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::Pan { .. } | FmodDspEffectKind::Other { .. } => {}
@@ -2066,14 +2423,21 @@ impl BusDspChain {
                     let mid = bqs[0].process(x);
                     bqs[1].process(mid)
                 }
-                DspStage::OnePoleLp { alpha, state } => {
-                    let next = *state + (x - *state) * *alpha;
-                    *state = if next.is_finite() && next.abs() >= 1e-25 {
-                        next
+                DspStage::OnePoleLp { alpha, s1, s2 } => {
+                    // Exact `fmod.dll!0x180075902..0x18007599b` (`A3b-O2-3`): 2 cascaded 1-pole RC stages.
+                    let n1 = *s1 + (x - *s1) * *alpha;
+                    *s1 = if n1.is_finite() && n1.abs() >= 1e-25 {
+                        n1
                     } else {
                         0.0
                     };
-                    *state
+                    let n2 = *s2 + (*s1 - *s2) * *alpha;
+                    *s2 = if n2.is_finite() && n2.abs() >= 1e-25 {
+                        n2
+                    } else {
+                        0.0
+                    };
+                    *s2
                 }
                 DspStage::OnePoleHp {
                     alpha,
@@ -2098,80 +2462,96 @@ impl BusDspChain {
                     if y.is_finite() { y } else { 0.0 }
                 }
                 DspStage::Compressor {
-                    thresh,
-                    slope,
+                    thresh_sq,
+                    gain_exp,
                     att_a,
                     rel_a,
                     makeup,
-                    env,
+                    env1,
+                    env2,
                 } => {
-                    let level = f64::from(x.abs());
-                    let coef = if level > *env { *att_a } else { *rel_a };
-                    let next_env = *env + (level - *env) * coef;
-                    *env = if next_env.is_finite() && next_env >= 1e-25 {
-                        next_env
-                    } else {
-                        0.0
-                    };
-                    let gain = if *env > *thresh {
-                        (*thresh / *env).powf(*slope) as f32
+                    // Exact `fmod.dll!0x180056b96..0x180056e6f` (`A3b-O2-5`): 2-pole squared-energy detector.
+                    let xf = f64::from(x);
+                    let x2 = xf * xf;
+                    let coef = if x2 > *env2 { *att_a } else { *rel_a };
+                    let n1 = *env1 + (x2 - *env1) * coef;
+                    *env1 = if n1.is_finite() && n1 >= 1e-30 { n1 } else { 0.0 };
+                    let n2 = *env2 + (*env1 - *env2) * coef;
+                    *env2 = if n2.is_finite() && n2 >= 1e-30 { n2 } else { 0.0 };
+                    let gain = if *env2 > *thresh_sq {
+                        (*env2 / *thresh_sq).powf(*gain_exp) as f32
                     } else {
                         1.0
                     };
                     if matches!(mode, ActivityMode::StatefulDrain) {
-                        // Track active gain reduction (`1 - gain > 1e-4` -> `> 1e-6` scaled) so
-                        // the compressor releases authentically back to unity gain without holding
-                        // `is_active()` for seconds of silent sub-threshold detector decay.
                         peak = peak.max((1.0 - gain).abs() * 1e-2);
                     }
                     x * gain * *makeup
                 }
                 DspStage::Limiter {
                     ceiling,
-                    makeup,
-                    rel_a,
-                    gain,
+                    max_gain,
+                    decay,
+                    env,
                 } => {
-                    let pre = x * *makeup;
-                    let mag = f64::from(pre.abs());
-                    let needed = if mag > *ceiling {
-                        (*ceiling / mag).clamp(0.0, 1.0)
+                    // Exact `fmod.dll!0x180071fe0..0x180072101` (`A3b-O2-8`): peak envelope decay + `min(ceiling/env, max_gain)`.
+                    let mag = f64::from(x.abs());
+                    let dec = *env * *decay;
+                    let next_env = if dec.is_finite() { dec.max(mag) } else { mag };
+                    *env = if next_env >= 1e-25 { next_env } else { 0.0 };
+                    let gain = if *env > 1e-12 {
+                        (*ceiling / *env).min(*max_gain)
                     } else {
-                        1.0
+                        *max_gain
                     };
-                    if needed < *gain {
-                        // Instantaneous peak-ceiling attack guarantees |out| <= ceiling from sample 0.
-                        *gain = needed;
-                    } else {
-                        let next_g = *gain + (needed - *gain) * *rel_a;
-                        *gain = if !next_g.is_finite() {
-                            1.0
-                        } else if (needed - next_g).abs() < 1e-12 {
-                            needed
-                        } else {
-                            next_g.clamp(0.0, 1.0)
-                        };
-                    }
                     if matches!(mode, ActivityMode::StatefulDrain) {
-                        // Hold idle release until limiter gain recovers within `1e-4` (<0.001 dB)
-                        // of unity, then allow the quiet window to complete and reset to `1.0`.
-                        peak = peak.max(((1.0 - *gain).abs() as f32) * 1e-2);
+                        let red = ((1.0 - gain / (*max_gain).max(1e-6)).abs() as f32) * 1e-2;
+                        peak = peak.max(red);
                     }
-                    pre * (*gain as f32)
+                    x * (gain as f32)
                 }
                 DspStage::Echo {
                     buf,
-                    pos,
+                    write_pos,
+                    cur_delay,
+                    target_delay,
+                    delay_step,
                     feedback,
                     dry,
                     wet,
                 } => {
-                    let raw = buf[*pos];
-                    let delayed = if raw.is_finite() { raw } else { 0.0 };
+                    let len = buf.len();
+                    let len_f = len as f64;
+                    let d = (*cur_delay).clamp(1.0, (len.saturating_sub(1)).max(1) as f64);
+                    let mut read_pos = (*write_pos as f64) - d;
+                    if read_pos < 0.0 {
+                        read_pos += len_f;
+                    }
+                    if read_pos >= len_f {
+                        read_pos -= len_f;
+                    }
+                    let rf = read_pos.floor();
+                    let idx0 = (rf as usize) % len;
+                    let idx1 = if idx0 + 1 >= len { 0 } else { idx0 + 1 };
+                    let frac = (read_pos - rf) as f32;
+                    let s0 = if buf[idx0].is_finite() { buf[idx0] } else { 0.0 };
+                    let s1 = if buf[idx1].is_finite() { buf[idx1] } else { 0.0 };
+                    let delayed = s0 * (1.0 - frac) + s1 * frac;
                     // Bounded delay feedback line (matching `fmod.dll!0x180068518` saturation at 100% feedback).
                     let next_buf = (x + delayed * *feedback).clamp(-4.0, 4.0);
-                    buf[*pos] = if next_buf.is_finite() { next_buf } else { 0.0 };
-                    *pos = if *pos + 1 >= buf.len() { 0 } else { *pos + 1 };
+                    buf[*write_pos] = if next_buf.is_finite() { next_buf } else { 0.0 };
+                    *write_pos = if *write_pos + 1 >= len { 0 } else { *write_pos + 1 };
+                    if *delay_step != 0.0 {
+                        let next_d = *cur_delay + *delay_step;
+                        if (*delay_step > 0.0 && next_d >= *target_delay)
+                            || (*delay_step < 0.0 && next_d <= *target_delay)
+                        {
+                            *cur_delay = *target_delay;
+                            *delay_step = 0.0;
+                        } else {
+                            *cur_delay = next_d;
+                        }
+                    }
                     peak = peak.max(delayed.abs());
                     x * *dry + delayed * *wet
                 }
@@ -2206,13 +2586,21 @@ fn build_channel_mix_stereo_matrix(
     let g0 = db_to_lin(sanitize_f32(gain_db[0], 0.0).clamp(-80.0, 10.0));
     let g1 = db_to_lin(sanitize_f32(gain_db[1], 0.0).clamp(-80.0, 10.0));
     if output_grouping == 1 {
-        // `FMOD_DSP_CHANNELMIX_OUTPUT_ALLMONO`: equal-power/average fold into both stereo channels.
-        return [[0.5 * g0, 0.5 * g1], [0.5 * g0, 0.5 * g1]];
+        // `FMOD_DSP_CHANNELMIX_OUTPUT_ALLMONO` (`fmod.dll!0x180106fb2`, `0x180057cd2..0x180057d63`,
+        // `A3b-O2-6`): folds inputs to 1ch MONO (`g0*L + g1*R`) then upmixes 1ch -> 2ch stereo by `FRAC_1_SQRT_2`.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        return [[s * g0, s * g1], [s * g0, s * g1]];
+    }
+    if output_grouping == 6 {
+        // `FMOD_DSP_CHANNELMIX_OUTPUT_ALLLFE` (`fmod.dll!0x180106ff9` + `0x1801070b0..0x18010718b`,
+        // `A3b-O2-6`): routes all channels solely to 5.1 LFE (`ch 3`) regardless of `output_ch`,
+        // which stereo speaker downmix (`0x180057be0`) mutes to `0.0`.
+        return [[0.0, 0.0], [0.0, 0.0]];
     }
     let num_out = match output_grouping {
         0 | 2 => 2,      // DEFAULT (stereo) / ALLSTEREO
         3 => 4,          // ALLQUAD
-        4 | 6 => 6,      // ALL5POINT1 / ALLLFE (6ch layout in `fmod.dll!0x180106f7b`)
+        4 => 6,          // ALL5POINT1
         5 => 8,          // ALL7POINT1
         7 => 12,         // ALL7POINT1POINT4
         _ => 2,
@@ -2355,14 +2743,36 @@ pub(crate) fn fmod_pan_gains_and_width(
 }
 
 #[derive(Debug, Clone)]
+struct StereoLinkedCompressor {
+    sr64: f64,
+    thresh_sq: f64,
+    gain_exp: f64,
+    att_a: f64,
+    rel_a: f64,
+    makeup: f32,
+    env1: f64,
+    env2: f64,
+    base_vals: [f32; 5],
+    last_vals: [f32; 5],
+    curves: Vec<(u32, FmodBoundCurve)>,
+}
+
+#[derive(Debug, Clone)]
 enum StereoDspSegment {
     DualMono {
         left: BusDspChain,
         right: BusDspChain,
     },
+    /// Exact `fmod.dll!0x180056b20..0x180056e6f` Linked stereo compressor (`x2 = l^2 + r^2`, `A3b-O2-5`).
+    Compressor(Box<StereoLinkedCompressor>),
     Convolution(Box<StereoPartitionedConvolver>),
     ChannelMix {
         matrix: [[f32; 2]; 2],
+        output_grouping: i32,
+        output_ch: [i32; 2],
+        base_gain_db: [f32; 8],
+        last_gain_db: [f32; 8],
+        curves: Vec<(u32, FmodBoundCurve)>,
     },
     Pan {
         rolloff: i32,
@@ -2462,7 +2872,8 @@ impl StereoBusDspChain {
                                 gain_db,
                                 output_ch,
                             } = &next_eff.kind
-                                && matches!(*output_grouping, 0 | 3 | 4 | 5 | 6 | 7)
+                                && next_eff.param_curves.is_empty()
+                                && matches!(*output_grouping, 0 | 3 | 4 | 5 | 7)
                                 && *output_ch == [0, 1]
                                 && gain_db.iter().any(|&d| d.is_finite() && d.abs() > 1e-4)
                             {
@@ -2494,19 +2905,60 @@ impl StereoBusDspChain {
                         continue;
                     }
                 }
+                FmodDspEffectKind::Compressor {
+                    threshold_db,
+                    ratio,
+                    attack_ms,
+                    release_ms,
+                    gain_makeup_db,
+                } => {
+                    let sr64 = f64::from(sr);
+                    let th = sanitize_f32(*threshold_db, 0.0).clamp(-60.0, 0.0);
+                    let ra = sanitize_f32(*ratio, 2.5).clamp(1.0, 50.0);
+                    let at = sanitize_f32(*attack_ms, 20.0).clamp(0.1, 500.0);
+                    let rl = sanitize_f32(*release_ms, 200.0).clamp(10.0, 5000.0);
+                    let mk = sanitize_f32(*gain_makeup_db, 0.0).clamp(-30.0, 30.0);
+                    let base_vals = [th, ra, at, rl, mk];
+                    self.flush_pending_dual_mono(&mut pending, sr);
+                    self.segments.push(StereoDspSegment::Compressor(Box::new(
+                        StereoLinkedCompressor {
+                            sr64,
+                            thresh_sq: 10.0f64.powf(f64::from(th) * 0.1).max(1e-12),
+                            gain_exp: 0.5 / f64::from(ra) - 0.5,
+                            att_a: fmod_compressor_coef(at, sr64),
+                            rel_a: fmod_compressor_coef(rl, sr64),
+                            makeup: db_to_lin(mk),
+                            env1: 0.0,
+                            env2: 0.0,
+                            base_vals,
+                            last_vals: base_vals,
+                            curves: eff.param_curves.clone(),
+                        },
+                    )));
+                    idx += 1;
+                    continue;
+                }
                 FmodDspEffectKind::ChannelMix {
                     output_grouping,
                     gain_db,
                     output_ch,
                 } => {
+                    let has_autom = !eff.param_curves.is_empty();
                     let matrix = build_channel_mix_stereo_matrix(
                         *output_grouping,
                         gain_db,
                         *output_ch,
                     );
-                    if !is_identity_2x2(&matrix) {
+                    if !is_identity_2x2(&matrix) || has_autom {
                         self.flush_pending_dual_mono(&mut pending, sr);
-                        self.segments.push(StereoDspSegment::ChannelMix { matrix });
+                        self.segments.push(StereoDspSegment::ChannelMix {
+                            matrix,
+                            output_grouping: *output_grouping,
+                            output_ch: *output_ch,
+                            base_gain_db: *gain_db,
+                            last_gain_db: *gain_db,
+                            curves: eff.param_curves.clone(),
+                        });
                     }
                     idx += 1;
                     continue;
@@ -2554,6 +3006,10 @@ impl StereoBusDspChain {
                     left.reset();
                     right.reset();
                 }
+                StereoDspSegment::Compressor(c) => {
+                    c.env1 = 0.0;
+                    c.env2 = 0.0;
+                }
                 StereoDspSegment::Convolution(conv) => conv.reset(),
                 StereoDspSegment::ChannelMix { .. } => {}
                 StereoDspSegment::Pan {
@@ -2579,8 +3035,66 @@ impl StereoBusDspChain {
                     left.update_params(&eval_param);
                     right.update_params(&eval_param);
                 }
+                StereoDspSegment::Compressor(c) => {
+                    if !c.curves.is_empty() {
+                        let th = eval_pid_db(&c.curves, 1000, c.base_vals[0], &eval_param)
+                            .clamp(-60.0, 0.0);
+                        let ra = eval_pid_last(&c.curves, 1001, c.base_vals[1], &eval_param)
+                            .clamp(1.0, 50.0);
+                        let at = eval_pid_last(&c.curves, 1002, c.base_vals[2], &eval_param)
+                            .clamp(0.1, 500.0);
+                        let rl = eval_pid_last(&c.curves, 1003, c.base_vals[3], &eval_param)
+                            .clamp(10.0, 5000.0);
+                        let mk = eval_pid_db(&c.curves, 1004, c.base_vals[4], &eval_param)
+                            .clamp(-30.0, 30.0);
+                        let cur = [th, ra, at, rl, mk];
+                        if (cur[0] - c.last_vals[0]).abs() > 0.02
+                            || (cur[1] - c.last_vals[1]).abs() > 1e-3
+                            || (cur[2] - c.last_vals[2]).abs() > 1e-2
+                            || (cur[3] - c.last_vals[3]).abs() > 1e-2
+                            || (cur[4] - c.last_vals[4]).abs() > 0.02
+                        {
+                            c.last_vals = cur;
+                            c.thresh_sq = 10.0f64.powf(f64::from(th) * 0.1).max(1e-12);
+                            c.gain_exp = 0.5 / f64::from(ra) - 0.5;
+                            c.att_a = fmod_compressor_coef(at, c.sr64);
+                            c.rel_a = fmod_compressor_coef(rl, c.sr64);
+                            c.makeup = db_to_lin(mk);
+                        }
+                    }
+                }
                 StereoDspSegment::Convolution(conv) => conv.update_params(&eval_param),
-                StereoDspSegment::ChannelMix { .. } => {}
+                StereoDspSegment::ChannelMix {
+                    matrix,
+                    output_grouping,
+                    output_ch,
+                    base_gain_db,
+                    last_gain_db,
+                    curves,
+                } => {
+                    if !curves.is_empty() {
+                        let mut changed = false;
+                        let mut cur = *base_gain_db;
+                        for ch in 0..8 {
+                            let v = eval_pid_db(
+                                curves,
+                                1001 + ch as u32,
+                                base_gain_db[ch],
+                                &eval_param,
+                            )
+                            .clamp(-80.0, 10.0);
+                            cur[ch] = v;
+                            if (v - last_gain_db[ch]).abs() > 0.02 {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            *last_gain_db = cur;
+                            *matrix =
+                                build_channel_mix_stereo_matrix(*output_grouping, &cur, *output_ch);
+                        }
+                    }
+                }
                 StereoDspSegment::Pan {
                     rolloff,
                     min_distance,
@@ -2617,7 +3131,8 @@ impl StereoBusDspChain {
             .iter()
             .map(|seg| match seg {
                 StereoDspSegment::DualMono { left, .. } => left.stage_count(),
-                StereoDspSegment::Convolution(_)
+                StereoDspSegment::Compressor(_)
+                | StereoDspSegment::Convolution(_)
                 | StereoDspSegment::ChannelMix { .. }
                 | StereoDspSegment::Pan { .. } => 1,
             })
@@ -2627,7 +3142,7 @@ impl StereoBusDspChain {
     pub fn has_stateful_stages(&self) -> bool {
         self.segments.iter().any(|seg| match seg {
             StereoDspSegment::DualMono { left, .. } => left.has_stateful_stages(),
-            StereoDspSegment::Convolution(_) => true,
+            StereoDspSegment::Compressor(_) | StereoDspSegment::Convolution(_) => true,
             StereoDspSegment::ChannelMix { .. } | StereoDspSegment::Pan { .. } => false,
         })
     }
@@ -2644,7 +3159,9 @@ impl StereoBusDspChain {
                 let s = match seg {
                     StereoDspSegment::DualMono { left, .. } => left.ringout_samples(),
                     StereoDspSegment::Convolution(conv) => conv.ringout_samples(),
-                    StereoDspSegment::ChannelMix { .. } | StereoDspSegment::Pan { .. } => 0,
+                    StereoDspSegment::Compressor(_)
+                    | StereoDspSegment::ChannelMix { .. }
+                    | StereoDspSegment::Pan { .. } => 0,
                 };
                 acc.saturating_add(s)
             })
@@ -2657,7 +3174,9 @@ impl StereoBusDspChain {
             .map(|seg| match seg {
                 StereoDspSegment::DualMono { left, .. } => left.max_delay_samples(),
                 StereoDspSegment::Convolution(conv) => conv.block_size(),
-                StereoDspSegment::ChannelMix { .. } | StereoDspSegment::Pan { .. } => 0,
+                StereoDspSegment::Compressor(_)
+                | StereoDspSegment::ChannelMix { .. }
+                | StereoDspSegment::Pan { .. } => 0,
             })
             .sum()
     }
@@ -2695,13 +3214,33 @@ impl StereoBusDspChain {
                     xr = or;
                     peak = peak.max(pl).max(pr);
                 }
+                StereoDspSegment::Compressor(c) => {
+                    // Exact `fmod.dll!0x180056b20..0x180056e6f`: Linked stereo `x2 = xl^2 + xr^2`.
+                    let lf = f64::from(xl);
+                    let rf = f64::from(xr);
+                    let x2 = lf * lf + rf * rf;
+                    let coef = if x2 > c.env2 { c.att_a } else { c.rel_a };
+                    let n1 = c.env1 + (x2 - c.env1) * coef;
+                    c.env1 = if n1.is_finite() && n1 >= 1e-30 { n1 } else { 0.0 };
+                    let n2 = c.env2 + (c.env1 - c.env2) * coef;
+                    c.env2 = if n2.is_finite() && n2 >= 1e-30 { n2 } else { 0.0 };
+                    let gain = if c.env2 > c.thresh_sq {
+                        (c.env2 / c.thresh_sq).powf(c.gain_exp) as f32
+                    } else {
+                        1.0
+                    };
+                    peak = peak.max((1.0 - gain).abs() * 1e-2);
+                    let total = gain * c.makeup;
+                    xl *= total;
+                    xr *= total;
+                }
                 StereoDspSegment::Convolution(conv) => {
                     let ((ol, or), wet_act) = conv.process_stereo_with_activity(xl, xr);
                     xl = ol;
                     xr = or;
                     peak = peak.max(wet_act).max(ol.abs()).max(or.abs());
                 }
-                StereoDspSegment::ChannelMix { matrix } => {
+                StereoDspSegment::ChannelMix { matrix, .. } => {
                     let nl = matrix[0][0] * xl + matrix[0][1] * xr;
                     let nr = matrix[1][0] * xl + matrix[1][1] * xr;
                     xl = if nl.is_finite() { nl } else { 0.0 };
@@ -3430,7 +3969,11 @@ mod tests {
         };
         let mut mono_chain = StereoBusDspChain::from_effects_for_sr(&[cm_mono], 48_000.0);
         let (ml, mr) = mono_chain.process_stereo(1.0, 0.0, 48_000.0);
-        assert!((ml - 0.5).abs() < 1e-4 && (mr - 0.5).abs() < 1e-4, "ALLMONO fold: ({ml}, {mr})");
+        assert!(
+            (ml - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4
+                && (mr - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4,
+            "ALLMONO fold (fmod.dll!0x180057cd2): ({ml}, {mr})"
+        );
 
         // 4. Shipped RSF bank `Aston_Vantage_RGT.bank` decodes ChannelMix (33) with 0 remaining `Other { dsp_type: 33 }`.
         let bank_path =
@@ -3489,9 +4032,10 @@ mod tests {
         let m_side = build_channel_mix_stereo_matrix(5, &[0.0; 8], [6, 7]);
         assert!((m_side[0][0] - 0.596).abs() < 1e-4 && (m_side[1][1] - 0.596).abs() < 1e-4);
 
-        // 3. `ALLLFE` (`output_grouping = 6`) wraps modulo 6 channels (dst=6 -> 0 FL, dst=7 -> 1 FR).
-        let m_lfe_grp = build_channel_mix_stereo_matrix(6, &[0.0; 8], [6, 7]);
-        assert!((m_lfe_grp[0][0] - 1.0).abs() < 1e-4 && (m_lfe_grp[1][1] - 1.0).abs() < 1e-4);
+        // 3. `ALLLFE` (`output_grouping = 6`, `A3b-O2-6`): routes all channels to LFE (`ch 3`),
+        //    which stereo speaker downmix mutes to `0.0` regardless of `output_ch`.
+        let m_lfe_grp = build_channel_mix_stereo_matrix(6, &[0.0; 8], [0, 1]);
+        assert_eq!(m_lfe_grp, [[0.0, 0.0], [0.0, 0.0]]);
 
         // 4. 8-channel `ConvolutionReverb` followed by `ChannelMix` with `gain_db[5] = -6 dB`
         //    folds channel-5 trim into the multi-channel IR stereo downmix instead of discarding it!
@@ -3787,21 +4331,23 @@ mod tests {
             "REG-A3b-1: ChannelMix (grouping=7) after active dry+wet multi-ch ConvolutionReverb must fold into 1 segment"
         );
         let (dl, dr) = cc_chain.process_stereo(1.0, 1.0, sr);
+        // Zero-latency ConvolutionReverb (`A3b-O2-4`): sample 0 combines trimmed dry `(1.0, 0.5)`
+        // + folded wet `(0.0, FRAC_1_SQRT_2)` immediately!
         assert!(
-            (dl - 1.0).abs() < 0.02 && (dr - 0.5).abs() < 0.02,
-            "REG-A3b-1: folded ChannelMix must trim dry stereo independently on sample 0 (dl={dl:.4}, dr={dr:.4})"
+            (dl - 1.0).abs() < 0.02
+                && (dr - (0.5 + std::f32::consts::FRAC_1_SQRT_2)).abs() < 0.04,
+            "REG-A3b-1+A3b-O2-4: folded ChannelMix + zero-latency wet on sample 0 (dl={dl:.4}, dr={dr:.4})"
         );
-        // Drain one UPOLS partition (`<= 1024` samples): ch2 (`-80 dB`) must silence wet L while
-        // ch3 (`0 dB`) emits `~0.7071` on wet R!
-        let (mut wet_l_peak, mut wet_r_peak) = (0.0f32, 0.0f32);
+        // Subsequent samples must be silent since IR impulse was only at frame 0.
+        let (mut tail_l, mut tail_r) = (0.0f32, 0.0f32);
         for _ in 0..1024 {
             let (wl, wr) = cc_chain.process_stereo(0.0, 0.0, sr);
-            wet_l_peak = wet_l_peak.max(wl.abs());
-            wet_r_peak = wet_r_peak.max(wr.abs());
+            tail_l = tail_l.max(wl.abs());
+            tail_r = tail_r.max(wr.abs());
         }
         assert!(
-            wet_l_peak < 0.01 && (wet_r_peak - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.04,
-            "REG-A3b-1: folded ChannelMix must mute wet ch2 (L={wet_l_peak:.4}) and preserve wet ch3 (R={wet_r_peak:.4})"
+            tail_l < 1e-4 && tail_r < 1e-4,
+            "A3b-O2-4: impulse-at-0 zero-latency convolver must have zero delayed echo (L={tail_l:.5}, R={tail_r:.5})"
         );
 
         // REG-A3b-3: `Lowpass24` allows stage-0 `Q = res / 0.76536685 > 10.0` (`res = 10.0` vs `7.65`)
@@ -3867,5 +4413,219 @@ mod tests {
             (y_auto - 0.75).abs() < 1e-6,
             "REG-A3b-3-R2: automated Lowpass24 at cutoff >= 0.5*sr-10 with res=4.0 must bypass to unity (got {y_auto:.6})"
         );
+    }
+
+    #[test]
+    fn full_game_outer_r2_a3b_2_3_5_6_7_8_10_fmod_dsp_formulas_and_automation() {
+        use rbr_formats::fmod_studio::{
+            FmodBoundCurve, FmodBusEffect, FmodCurve, FmodCurvePoint, FmodDspEffectKind, FmodGuid,
+        };
+        let sr = 48_000.0f32;
+        let mk_fx = |dsp_type: u32, kind: FmodDspEffectKind, curves: Vec<(u32, FmodBoundCurve)>| {
+            FmodBusEffect {
+                guid: FmodGuid::default(),
+                dsp_type,
+                bypassed: false,
+                kind,
+                param_curves: curves,
+            }
+        };
+        let mk_lin = |pname: &str, y0: f32, y1: f32| FmodBoundCurve {
+            param_name: pname.into(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: y0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: y1, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+
+        // A3b-O2-2: `ParamEq` uses `A = 10^(gain_db / 20)` (`+6 dB` -> `A^2 = +12 dB = 3.981x` at f0).
+        let peq = mk_fx(
+            12,
+            FmodDspEffectKind::ParamEq {
+                center_hz: 1_000.0,
+                bandwidth_oct: 1.0,
+                gain_db: 6.0,
+            },
+            Vec::new(),
+        );
+        let mut peq_c = BusDspChain::from_effects_for_sr(&[peq], sr);
+        let mut peak_peq = 0.0f32;
+        for i in 0..4800 {
+            let x = (std::f32::consts::TAU * 1_000.0 * i as f32 / sr).sin();
+            let y = peq_c.process(x, sr);
+            if i >= 2400 {
+                peak_peq = peak_peq.max(y.abs());
+            }
+        }
+        assert!(
+            (peak_peq - 3.981).abs() < 0.15,
+            "A3b-O2-2: FMOD ParamEq +6 dB must apply A^2 = ~3.981x (+12 dB), got {peak_peq:.4}"
+        );
+
+        // A3b-O2-3: `LowpassSimple` runs 2 cascaded 1-pole RC stages (-12 dB/oct -> ~-24 dB = 0.06 at 2 kHz for 500 Hz).
+        let lps = mk_fx(
+            20,
+            FmodDspEffectKind::LowpassSimple { cutoff_hz: 500.0 },
+            Vec::new(),
+        );
+        let mut lps_c = BusDspChain::from_effects_for_sr(&[lps], sr);
+        let mut peak_lps = 0.0f32;
+        for i in 0..4800 {
+            let x = (std::f32::consts::TAU * 2_000.0 * i as f32 / sr).sin();
+            let y = lps_c.process(x, sr);
+            if i >= 2400 {
+                peak_lps = peak_lps.max(y.abs());
+            }
+        }
+        assert!(
+            peak_lps < 0.09,
+            "A3b-O2-3: 2-stage LowpassSimple 500 Hz at 2 kHz must attenuate ~-24 dB (<0.09), got {peak_lps:.4}"
+        );
+
+        // A3b-O2-5: Stereo `Compressor` runs Linked (`l^2 + r^2`) so loud L compresses quiet R identically!
+        let comp = mk_fx(
+            18,
+            FmodDspEffectKind::Compressor {
+                threshold_db: -20.0,
+                ratio: 10.0,
+                attack_ms: 0.5,
+                release_ms: 50.0,
+                gain_makeup_db: 0.0,
+            },
+            Vec::new(),
+        );
+        let mut comp_s = StereoBusDspChain::from_effects_for_sr(&[comp], sr);
+        let mut last_r = 0.0f32;
+        for _ in 0..480 {
+            let (_, r) = comp_s.process_stereo(0.9, 0.05, sr);
+            last_r = r;
+        }
+        assert!(
+            last_r < 0.02,
+            "A3b-O2-5: Linked stereo Compressor must compress quiet R (0.05) when L (0.9) is loud, got R={last_r:.5}"
+        );
+
+        // A3b-O2-7: `Highpass` is active at `15 Hz` and uses `Q = resonance` directly up to `10.0`.
+        let hp_low = mk_fx(
+            5,
+            FmodDspEffectKind::Highpass {
+                cutoff_hz: 15.0,
+                resonance: 1.0,
+            },
+            Vec::new(),
+        );
+        let hp_low_c = BusDspChain::from_effects_for_sr(&[hp_low], sr);
+        assert_eq!(hp_low_c.stage_count(), 1, "A3b-O2-7: 15 Hz Highpass must not be bypassed");
+        let hp_q8 = mk_fx(
+            5,
+            FmodDspEffectKind::Highpass {
+                cutoff_hz: 1_000.0,
+                resonance: 8.0,
+            },
+            Vec::new(),
+        );
+        let mut hp_q8_c = BusDspChain::from_effects_for_sr(&[hp_q8], sr);
+        let mut peak_hp = 0.0f32;
+        for i in 0..4800 {
+            let x = (std::f32::consts::TAU * 1_000.0 * i as f32 / sr).sin();
+            let y = hp_q8_c.process(x, sr);
+            if i >= 2400 {
+                peak_hp = peak_hp.max(y.abs());
+            }
+        }
+        assert!(
+            peak_hp > 6.5,
+            "A3b-O2-7: Highpass Q=8.0 at cutoff must resonate near 8x (not clamped to 4*0.707), got {peak_hp:.3}"
+        );
+
+        // A3b-O2-8: `Limiter` with `release_ms = 0.0` recovers instantaneously on the very next sample.
+        let lim0 = mk_fx(
+            11,
+            FmodDspEffectKind::Limiter {
+                release_ms: 0.0,
+                ceiling_db: -6.0206,
+                max_gain_db: 0.0,
+            },
+            Vec::new(),
+        );
+        let mut lim0_c = BusDspChain::from_effects_for_sr(&[lim0], sr);
+        let y_hit = lim0_c.process(1.0, sr);
+        let y_next = lim0_c.process(0.25, sr);
+        assert!((y_hit - 0.5).abs() < 0.01 && (y_next - 0.25).abs() < 1e-4, "A3b-O2-8: release_ms=0 must recover next sample (hit={y_hit:.4}, next={y_next:.4})");
+
+        // A3b-O2-10: Fractional-delay Echo (`48.5` samples = `1.0104 ms` >= 1 ms min) linearly
+        // interpolates 0.5/0.5 across samples 48 & 49, and automated initially-dry Echo
+        // (`wet_db = -80` -> `0`) is NOT pruned and responds to `update_params`!
+        let echo_frac = mk_fx(
+            6,
+            FmodDspEffectKind::Echo {
+                delay_ms: 48.5 * 1000.0 / sr,
+                feedback_pct: 0.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+            Vec::new(),
+        );
+        let mut ef_c = BusDspChain::from_effects_for_sr(&[echo_frac], sr);
+        let _ = ef_c.process(1.0, sr);
+        let mut taps = [0.0f32; 52];
+        for slot in taps.iter_mut().skip(1) {
+            *slot = ef_c.process(0.0, sr);
+        }
+        assert!(
+            (taps[48] - 0.5).abs() < 0.02 && (taps[49] - 0.5).abs() < 0.02,
+            "A3b-O2-10: 48.5-sample Echo must linearly interpolate 0.5/0.5 on samples 48 & 49, got t48={:.4}, t49={:.4}",
+            taps[48],
+            taps[49]
+        );
+
+        let echo_auto = mk_fx(
+            6,
+            FmodDspEffectKind::Echo {
+                delay_ms: 2.0,
+                feedback_pct: 0.0,
+                dry_db: 0.0,
+                wet_db: -80.0,
+            },
+            vec![(1003, mk_lin("wet", -80.0, 0.0))],
+        );
+        let mut ea_c = BusDspChain::from_effects_for_sr(&[echo_auto], sr);
+        assert_eq!(ea_c.stage_count(), 1, "A3b-O2-10: automated dry-only Echo must not be pruned");
+        ea_c.update_params(&|_| 1.0);
+        let _ = ea_c.process(1.0, sr);
+        let mut echo_peak = 0.0f32;
+        for _ in 0..120 {
+            echo_peak = echo_peak.max(ea_c.process(0.0, sr).abs());
+        }
+        assert!(echo_peak > 0.9, "A3b-O2-10: automated Echo wet_db=-80->0 must emit echo (peak={echo_peak:.4})");
+
+        // A3b-O2-10: Automated Distortion (`level = 0 -> 0.5`) and stereo ChannelMix (`gain_db[0] = 0 -> -6 dB`).
+        let dist_auto = mk_fx(
+            9,
+            FmodDspEffectKind::Distortion { level: 0.0 },
+            vec![(1000, mk_lin("drv", 0.0, 0.5))],
+        );
+        let mut da_c = BusDspChain::from_effects_for_sr(&[dist_auto], sr);
+        assert_eq!(da_c.stage_count(), 1, "A3b-O2-10: automated level=0 Distortion must not be pruned");
+        da_c.update_params(&|_| 1.0);
+        assert!((da_c.process(0.25, sr) - 0.5).abs() < 1e-3);
+
+        let cm_auto = mk_fx(
+            33,
+            FmodDspEffectKind::ChannelMix {
+                output_grouping: 0,
+                gain_db: [0.0; 8],
+                output_ch: [0, 1],
+            },
+            vec![(1001, mk_lin("trim", 0.0, -6.0206))],
+        );
+        let mut cm_s = StereoBusDspChain::from_effects_for_sr(&[cm_auto], sr);
+        assert_eq!(cm_s.stage_count(), 1, "A3b-O2-10: automated unity ChannelMix must not be pruned");
+        cm_s.update_params(|_: &str| 1.0);
+        let (cl, cr) = cm_s.process_stereo(1.0, 1.0, sr);
+        assert!((cl - 0.5).abs() < 0.02 && (cr - 1.0).abs() < 0.02, "A3b-O2-10: ChannelMix automation (cl={cl:.4}, cr={cr:.4})");
     }
 }

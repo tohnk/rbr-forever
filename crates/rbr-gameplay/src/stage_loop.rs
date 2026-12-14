@@ -852,7 +852,9 @@ impl StageSession {
         self.wrong_way_active = false;
         self.clear_outside_assistance_and_cinematics();
 
-        if self.skip_countdown {
+        // Exact `RBR!0x00566240`, `0x00578e08..0x00578e16` (`A4-O2-3`): Rally School (`[ecx] == 7`)
+        // forces `[CHUD+0x144] = 0` and skips the READY countdown & false-start penalty.
+        if self.skip_countdown || self.is_rally_school {
             self.phase = StagePhase::Running;
             self.banner = None;
         } else {
@@ -1474,6 +1476,10 @@ impl StageSession {
         let was_running = matches!(self.phase, StagePhase::Running);
         let mut jump_started_this_tick = false;
         let mut jump_started_before_hud_tick = false;
+        if self.is_rally_school && matches!(self.phase, StagePhase::Countdown { .. }) {
+            self.phase = StagePhase::Running;
+            self.banner = None;
+        }
         if let StagePhase::Countdown { remaining_s } = &mut self.phase {
             // `A4-O4-4`: `RBR!0x00579590` is subscribed to `CarMove` and checks `0.0 < rem < 4.0`
             // BEFORE `0x00482619 -> 0x00573d90(dt)` decrements `remaining_s` (and when it fires,
@@ -1499,7 +1505,7 @@ impl StageSession {
                 .max(vehicle.forward_speed_mps.abs());
             let moved_too_fast = rem_before > 0.0 && rem_before < 4.0 && speed_mps > 1.0;
 
-            if !self.false_start && (moved_too_fast || crossed_start_beam) {
+            if !self.false_start && !self.is_rally_school && (moved_too_fast || crossed_start_beam) {
                 let fs_rem = if moved_too_fast { rem_before } else { rem };
                 let penalty_s = if self.is_championship_rally {
                     RALLY_FALSE_START_PENALTIES_S
@@ -3958,6 +3964,28 @@ mod tests {
             "A4-O4-4: jump-start tick must include +dt (hud_clock={}, race_time={})",
             sess.hud_clock_s,
             sess.race_time_s
+        );
+
+        // A4-O2-3: Rally School (`is_rally_school == true`) skips countdown on `reset()` and never
+        // assesses false-start penalties even when `skip_countdown == false` (`RBR!0x00578e08`).
+        let mut school = sess.clone();
+        school.is_rally_school = true;
+        school.reset();
+        assert_eq!(
+            school.phase,
+            StagePhase::Running,
+            "A4-O2-3: Rally School reset() must enter StagePhase::Running directly"
+        );
+        // Even if externally forced into Countdown, update() transitions straight to Running with 0 penalty.
+        school.phase = StagePhase::Countdown { remaining_s: 3.0 };
+        let school_evs = school.update(&fast_car, &CarInputs::default(), dt);
+        assert!(
+            !school.false_start
+                && school.penalties_s == 0.0
+                && !school_evs
+                    .iter()
+                    .any(|e| matches!(e, StageEvent::FalseStart { .. })),
+            "A4-O2-3: Rally School must never trigger FalseStart penalty"
         );
     }
 }

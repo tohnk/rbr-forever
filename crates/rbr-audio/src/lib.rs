@@ -1707,6 +1707,16 @@ impl AudioEngine {
             .push_bounded(AudioCommand::TriggerExhaustPopSequence { seed: seed & 3 });
     }
 
+    /// Retail `OSND_INCAR` (`RBR!0x004b0de9..0x004b0e0c`, `A3a-O2-1`): forces `[CSound+0x106ec]`
+    /// (`bInsideCar = 1`) whenever `force_in_car_sound` is enabled and NOT in Replay mode.
+    #[inline]
+    fn effective_interior_view(&self, raw_interior_view: bool) -> bool {
+        raw_interior_view
+            || (!self.last_in_replay
+                && self.music_mode != MusicMode::Replay
+                && self.shared_params.force_in_car_sound.load(Ordering::Relaxed))
+    }
+
     /// Triggers a retail windscreen glass crack sound (`[IMPACT::GLASS]`, `RBR!0x004b2d10`, `10..30 m`).
     pub fn trigger_glass_crack(&mut self, pan: f32) -> bool {
         if self.muted || self.sfx.impacts_glass.is_empty() {
@@ -1716,11 +1726,13 @@ impl AudioEngine {
         let clip = Arc::clone(&self.sfx.impacts_glass[idx]);
         let gain = (0.78 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
         if gain > 1e-4 {
-            self.play_exterior_one_shot_panned_bus(
+            // `A3a-O2-3`: `CCollisionSnd` (`0x004b2d10`) does not call `0x4d4870` (`1000 Hz` LP).
+            self.play_stage_one_shot_bus(
                 clip,
                 gain,
                 1.0,
                 sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                false,
                 DistanceBus::ImpactGlass,
             );
             return true;
@@ -1737,11 +1749,13 @@ impl AudioEngine {
         let clip = Arc::clone(&self.sfx.impacts_shatter[idx]);
         let gain = (0.86 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
         if gain > 1e-4 {
-            self.play_exterior_one_shot_panned_bus(
+            // `A3a-O2-3`: `CCollisionSnd` (`0x004b2df0`) does not call `0x4d4870` (`1000 Hz` LP).
+            self.play_stage_one_shot_bus(
                 clip,
                 gain,
                 1.0,
                 sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                false,
                 DistanceBus::ImpactShatter,
             );
             return true;
@@ -1758,11 +1772,13 @@ impl AudioEngine {
         if let Some(clip) = &self.sfx.engine_fire {
             let gain = self.audio_ini.amp.engine_fire.clamp(0.0, 1.5);
             if gain > 1e-4 {
-                self.play_exterior_one_shot_panned_bus(
+                // `A3a-O2-3`: `EngineFire` (`0x004ad1c0`) does not call `0x4d4870` (`1000 Hz` LP).
+                self.play_stage_one_shot_bus(
                     Arc::clone(clip),
                     gain,
                     1.0,
                     0.0,
+                    false,
                     DistanceBus::EngineFire,
                 );
                 return true;
@@ -1774,7 +1790,8 @@ impl AudioEngine {
     /// Triggers an interior-only chassis/suspension squeak (`[CAR::SQUEEKS]`, `RBR!0x004d7700`),
     /// strictly at retail half-speed pitch `0.5` (`0x3f000000`) through the `1000 Hz` interior LP.
     pub fn trigger_suspension_squeek(&mut self, pan: f32) -> bool {
-        if self.muted || !self.last_interior_view || self.sfx.squeeks.is_empty() {
+        let eff_interior = self.effective_interior_view(self.last_interior_view);
+        if self.muted || !eff_interior || self.sfx.squeeks.is_empty() {
             return false;
         }
         let idx = self.next_idx(self.sfx.squeeks.len());
@@ -1953,7 +1970,7 @@ impl AudioEngine {
     ///
     /// Provenance: rbr_sse_non4gb:0x004d5bf0
     pub fn trigger_spectator_siren(&mut self) {
-        if self.muted || self.last_interior_view {
+        if self.muted || self.effective_interior_view(self.last_interior_view) {
             return;
         }
         if let Some(clip) = &self.sfx.siren {
@@ -2126,7 +2143,7 @@ impl AudioEngine {
 
     /// Per-wheel retail `CCarSound::OnSuspensionImpactSignal` (`RBR!0x004ae260` + `0x004d77c0`).
     pub fn trigger_suspension_hit_wheel(&mut self, wheel_idx: usize, intensity: f32) {
-        if self.muted || !self.last_interior_view {
+        if self.muted || !self.effective_interior_view(self.last_interior_view) {
             return;
         }
         let inten = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
@@ -2150,11 +2167,13 @@ impl AudioEngine {
                 let clip = Arc::clone(&self.sfx.impacts_ranged[r_idx]);
                 let ranged_gain = (0.12 + inten * 0.25) * self.audio_ini.amp.suspension;
                 if ranged_gain > 1e-4 {
-                    self.play_exterior_one_shot_panned_bus(
+                    // `A3a-O2-3`: `CCollisionSnd::Ranged` (`0x004b2ed0`) does not call `0x4d4870` (`1000 Hz` LP).
+                    self.play_stage_one_shot_bus(
                         clip,
                         ranged_gain,
                         1.0,
                         pan,
+                        false,
                         DistanceBus::ImpactRanged,
                     );
                 }
@@ -2190,8 +2209,9 @@ impl AudioEngine {
         if intensity < 0.08 {
             return;
         }
+        let eff_interior = self.effective_interior_view(self.last_interior_view);
         let gain = (0.28 + intensity * 0.62)
-            * if self.last_interior_view { 0.90 } else { 1.0 }
+            * if eff_interior { 0.90 } else { 1.0 }
             * self.audio_ini.amp.impacts;
         if kind == ImpactAudioKind::HardWall && !self.sfx.impacts_ranged.is_empty() {
             // Rescale live impact intensity `[0.15..=1.0]` (`RA2-5`: light hits at `0.08..=0.15`
@@ -2205,11 +2225,13 @@ impl AudioEngine {
                 let clip = Arc::clone(&self.sfx.impacts_ranged[idx]);
                 // Retail `RBR!0x004b2fe3`: `SetPitch(1.0f)` (`0x3f800000`), no pitch jitter.
                 let pitch = 1.0;
-                self.play_exterior_one_shot_panned_bus(
+                // `A3a-O2-3`: `CCollisionSnd` (`0x004b2ed0`) does not call `0x4d4870` (`1000 Hz` LP).
+                self.play_stage_one_shot_bus(
                     clip,
                     gain,
                     pitch,
                     pan,
+                    false,
                     DistanceBus::ImpactRanged,
                 );
                 return;
@@ -2252,7 +2274,8 @@ impl AudioEngine {
             Arc::clone(&fallback[idx])
         };
         let pitch = 0.88 + ((idx % 5) as f32) * 0.06;
-        self.play_exterior_one_shot_panned_bus(clip, gain, pitch, pan, dist_bus);
+        // `A3a-O2-3`: `CCollisionSnd` (`0x004b2c50..0x004b2ed0`) does not call `0x4d4870` (`1000 Hz` LP).
+        self.play_stage_one_shot_bus(clip, gain, pitch, pan, false, dist_bus);
     }
 
     /// Triggers a retail birdstrike windscreen impact sound (`Audio/Impact/Glass/birdhit.wav`,
@@ -2285,11 +2308,13 @@ impl AudioEngine {
         }
         let intensity = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
         if let Some(clip) = &self.sfx.water_splash {
-            self.play_exterior_one_shot_panned_bus(
+            // `A3a-O2-3`: `Water` (`0x004d8190`) does not call `0x4d4870` (`1000 Hz` LP).
+            self.play_stage_one_shot_bus(
                 Arc::clone(clip),
                 (0.32 + intensity * 0.50).clamp(0.0, 0.90),
                 0.95,
                 0.0,
+                false,
                 DistanceBus::Tire,
             );
         }
@@ -2313,7 +2338,8 @@ impl AudioEngine {
     /// Provenance: rbr_sse_non4gb:0x004ad490
     pub fn trigger_wiper_stroke_for_view(&mut self, moving_up: bool, interior_view: bool) {
         self.last_interior_view = interior_view;
-        if self.muted || !interior_view {
+        let eff_interior = self.effective_interior_view(interior_view);
+        if self.muted || !eff_interior {
             return;
         }
         if let Some(eng) = &self.sfx.wiper_eng {
@@ -2432,6 +2458,7 @@ impl AudioEngine {
         self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = interior_view;
         self.last_in_replay = false;
+        let eff_interior = self.effective_interior_view(interior_view);
         self.last_throttle = sanitize_f32(inputs.throttle, 0.0).clamp(0.0, 1.0);
 
         let speed_mps = sanitize_f32(vehicle.linear_vel_phys.length(), 0.0).clamp(0.0, 150.0);
@@ -2459,7 +2486,7 @@ impl AudioEngine {
             wheel_surfaces[i] = SurfaceAudioClass::from_surface_type(wheel_surface_types[i]);
             if w.grounded {
                 grounded += 1;
-                if interior_view
+                if eff_interior
                     && squeek_pan.is_none()
                     && sanitize_f32(w.compression_vel, 0.0).abs() >= 1.0
                 {
@@ -2667,7 +2694,7 @@ impl AudioEngine {
                 dc_ambient_slot: self.dc_ambient_slot,
                 service_ambience_level: self.service_ambience_level,
                 surface_class: dominant_surf,
-                interior_view,
+                interior_view: eff_interior,
                 music_mode: self.music_mode,
                 vehicle_paused: self.vehicle_paused,
                 master_volume: if self.muted { 0.0 } else { 0.85 },
@@ -2759,6 +2786,19 @@ impl AudioEngine {
         } else {
             0.0
         };
+        // Exact `RBR!0x004d8290..0x004d831d -> 0x004d7330` (`A3a-O2-4`): `CTireSnd::Update` runs
+        // `IMPACT::GRUS` during Replay mode too (paused only when `[edx+0x728] == 0xa`).
+        let any_gravel_grounded = frame
+            .wheel_grounded
+            .iter()
+            .zip(frame.wheel_surfaces.iter())
+            .any(|(&g, &s)| g && matches!(s, SurfaceAudioClass::Gravel));
+        let replay_gravel_debris_rate = if any_gravel_grounded {
+            (((speed_mps - 3.0) / 26.0).clamp(0.0, 1.0) * (0.45 + replay_tyre_slip * 0.85))
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         let cur_gen = self.mailbox.current_generation();
         self.shared_params.store_with_gen(
@@ -2793,7 +2833,7 @@ impl AudioEngine {
                 rain_intensity: self.rain_intensity,
                 wind_ambient: self.wind_ambient,
                 crowd_level: self.crowd_level,
-                gravel_debris_rate: 0.0,
+                gravel_debris_rate: replay_gravel_debris_rate,
                 wall_reflection_l: self.wall_reflection_l,
                 wall_reflection_r: self.wall_reflection_r,
                 refl_dist_l_m: self.refl_dist_l_m,
@@ -2972,7 +3012,7 @@ impl AudioEngine {
                     // `audio.ini[AMP::SOUNDS].ImpactScreams` (0.5).
                     if !self.last_in_replay
                         && self.music_mode != MusicMode::Replay
-                        && self.last_interior_view
+                        && self.effective_interior_view(self.last_interior_view)
                         && !self.sfx.impact_speech.is_empty()
                     {
                         let inten = sanitize_f32(*intensity, 0.5).clamp(0.25, 1.0);
@@ -2999,7 +3039,7 @@ impl AudioEngine {
                         let cur_gen = self.mailbox.current_generation();
                         self.shared_params
                             .store_gear_with_gen(cur_gen, *new_gear as i32);
-                    } else if self.last_interior_view {
+                    } else if self.effective_interior_view(self.last_interior_view) {
                         // Retail `RBR!0x004d34a0` (`rbr_dx_transmission_play_gear_change`):
                         // interior camera only, `[CAR::TRANSMISSION]` `GearChange1..3` (`0x004d3320`),
                         // 2D non-attenuated (`DistanceBus::None`, `exterior_origin: false`) on
@@ -3035,19 +3075,20 @@ impl AudioEngine {
                         .is_some_and(FmodOneShotBank::has_blowoff_event)
                     {
                         self.mailbox.push_bounded(AudioCommand::TriggerFmodBlowoff {
-                            interior: self.last_interior_view,
+                            interior: self.effective_interior_view(self.last_interior_view),
                             intensity: inten,
                             draw,
                         });
                     } else if !self.sfx.bov.is_empty() {
                         let idx = self.next_idx(self.sfx.bov.len());
                         let clip = Arc::clone(&self.sfx.bov[idx]);
+                        // `A3a-O2-3`: `BlowOffValve` (`0x004d3cb0`) does not call `0x4d4870` (`1000 Hz` LP).
                         self.play_stage_one_shot_bus(
                             clip,
                             0.42 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.blow_off_valve,
                             1.0,
                             0.0,
-                            true,
+                            false,
                             DistanceBus::BlowOffValve,
                         );
                     }
@@ -3067,7 +3108,7 @@ impl AudioEngine {
                             // matching 114/122 `event:/backfire_*` PMLO gates across all 57 banks).
                             let daemon_intensity = (0.9 + 0.1 * inten).clamp(0.9, 1.0);
                             self.mailbox.push_bounded(AudioCommand::TriggerFmodBackfire {
-                                interior: self.last_interior_view,
+                                interior: self.effective_interior_view(self.last_interior_view),
                                 intensity: daemon_intensity,
                                 throttle: self.last_throttle,
                                 draw,
@@ -3086,12 +3127,13 @@ impl AudioEngine {
                             let clip = Arc::clone(&self.sfx.exhaust_pops[idx]);
                             let gain = self.audio_ini.amp.exhaust_pop.clamp(0.0, 2.0);
                             if gain > 1e-4 {
+                                // `A3a-O2-3`: `ExhaustPop` (`0x004af280`) does not call `0x4d4870`.
                                 self.play_stage_one_shot_bus(
                                     clip,
                                     gain,
                                     (0.5 * inten + 0.75).clamp(0.75, 1.25),
                                     0.0,
-                                    true,
+                                    false,
                                     DistanceBus::ExhaustPop,
                                 );
                             }
@@ -3103,12 +3145,13 @@ impl AudioEngine {
                         {
                             let idx = self.next_idx(self.sfx.bangs.len());
                             let clip = Arc::clone(&self.sfx.bangs[idx]);
+                            // `A3a-O2-3`: `ExhaustBang` (`0x004af3f0`) does not call `0x4d4870`.
                             self.play_stage_one_shot_bus(
                                 clip,
                                 0.95 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.bang,
                                 1.0,
                                 0.0,
-                                true,
+                                false,
                                 DistanceBus::ExhaustPop,
                             );
                         }
@@ -4163,6 +4206,8 @@ fn load_sound_effect_bank(
         .collect();
 
     let mut bov = Vec::new();
+    // Exact `RBR!0x004d3b30..0x004d3bba` (`A3a-O2-5`): loads `[CAR::OTHER] Valve` (`BlowOffValve.wav`)
+    // exclusively (`BlowOffValve2.wav` has 0 references in `RichardBurnsRally_SSE.exe` and `NGP.dll`).
     if let Some(p) = &effects_ini.blow_off_valve
         && let Some(c) = load_audio_rel(game_root, dat, p, "wav")
     {
@@ -4171,9 +4216,6 @@ fn load_sound_effect_bank(
     if bov.is_empty()
         && let Some(c) = load_audio_rel(game_root, dat, "Audio/Cars/Effects/BlowOffValve", "wav")
     {
-        bov.push(c);
-    }
-    if let Some(c) = load_audio_rel(game_root, dat, "Audio/Cars/Effects/BlowOffValve2", "wav") {
         bov.push(c);
     }
     if bov.is_empty() {
@@ -6888,6 +6930,68 @@ OutsideVolume = 0.0
                 "REG-A3a-2: loose Audio/Impact/Grus (12 clips) must override audio.dat (21) and exceed cap 8"
             );
             let _ = std::fs::remove_dir_all(&tmp_empty);
+        }
+    }
+
+    #[test]
+    fn full_game_outer_r2_a3a_1_4_5_osnd_incar_replay_gravel_and_bov_bank() {
+        // A3a-O2-1: `AudioEngine::effective_interior_view` honors `force_in_car_sound` in live
+        // driving and ignores it in Replay (`last_in_replay == true` or `music_mode == Replay`).
+        let mut engine = AudioEngine::new(Path::new(""), "test", true);
+        let gains = AudioMixerGains {
+            force_in_car_sound: true,
+            ..AudioMixerGains::default()
+        };
+        engine.set_mixer_gains(gains);
+        engine.last_in_replay = false;
+        engine.music_mode = MusicMode::Off;
+        assert!(
+            engine.effective_interior_view(false),
+            "A3a-O2-1: OSND_INCAR must force effective_interior_view(false) -> true during live driving"
+        );
+        engine.last_in_replay = true;
+        assert!(
+            !engine.effective_interior_view(false),
+            "A3a-O2-1: OSND_INCAR must NOT force effective_interior_view during Replay"
+        );
+
+        // A3a-O2-4: `update_replay_frame` computes nonzero `gravel_debris_rate` on gravel surface
+        // instead of hardcoding 0.0 (`CTireSnd::Update` `0x4d8290` stays active in Replay).
+        let rf = ReplayAudioFrame {
+            engine_rpm: 3500.0,
+            throttle: 0.6,
+            brake: 0.0,
+            speed_mps: 22.0,
+            gear_idx: 3,
+            interior_view: false,
+            wheel_grounded: [true; 4],
+            wheel_speeds_kmh: [85.0; 4],
+            wheel_surfaces: [SurfaceAudioClass::Gravel; 4],
+            camera_distance_m: 10.0,
+            ..ReplayAudioFrame::default()
+        };
+        engine.update_replay_frame(&rf);
+        let (snap, _) = engine.shared_params.load_with_gen();
+        assert!(
+            snap.gravel_debris_rate > 0.1,
+            "A3a-O2-4: gravel replay at 22 m/s must publish nonzero gravel_debris_rate, got {}",
+            snap.gravel_debris_rate
+        );
+
+        // A3a-O2-5: `load_sound_effect_bank` loads `[CAR::OTHER].Valve` (`BlowOffValve.wav`)
+        // exclusively and never appends unused `BlowOffValve2.wav`.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let dat_path = root.join("audio.dat");
+        if dat_path.is_file() {
+            let dat_bytes = std::fs::read(&dat_path).expect("read audio.dat");
+            let archive = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+            let sfx = load_sound_effect_bank(&root, Some((&dat_bytes, &archive)), 48_000, "E");
+            assert_eq!(
+                sfx.bov.len(),
+                1,
+                "A3a-O2-5: legacy bov bank must contain only [CAR::OTHER].Valve (1 clip, excluding unused BlowOffValve2.wav), got {}",
+                sfx.bov.len()
+            );
         }
     }
 }

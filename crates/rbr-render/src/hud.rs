@@ -5763,9 +5763,10 @@ fn draw_minidash_cluster_sprites(
     let spd_txt = format!("{:03.0}", spd_val.min(999.0));
     if (0..600).contains(&layout.speed_pos[0]) && (0..600).contains(&layout.speed_pos[1]) {
         let sw_d = b.digidash_digits_width(&spd_txt, digit_h, digit_gap);
+        // Exact `RBR!0x0055c741..0x0055c766 -> 0x0055b670` (`A5-O2-3`): zero extra Y offset on Minidash speed digits.
         let [dx, dy, _, _] = clamp_rect(
             map_x(layout.speed_pos[0]),
-            map_y(layout.speed_pos[1]) + 4.0 * s,
+            map_y(layout.speed_pos[1]),
             sw_d,
             digit_h,
         );
@@ -14145,6 +14146,34 @@ mod tests {
                 "A5-R2-1 ([40, 30]): gear_px={gear_px:.1} (> {:.1}) & rpm7_right={rpm7_right_px:.1} (<= {:.1}) must not mismatch res_scale",
                 ox + 80.0,
                 ox + 170.0
+            );
+        }
+        // A5-O2-3 (`RBR!0x0055c741..0x0055c766`): Minidash speedometer digits draw at exact
+        // `map_y(speed_pos[1])` with zero extra `+ 4.0 * s` downward shift.
+        {
+            let mut ml = mini_640.clone();
+            ml.speed_pos = [100, 10];
+            ml.gear_x = [20; 9];
+            ml.gear_y = [10; 9];
+            let mut h_spd = hud.clone();
+            h_spd.speed_kmh = 0.0;
+            h_spd.minidash_layout = Some(std::sync::Arc::new(ml));
+            h_spd.digidash_layout = None;
+            let (mut cv, mut ci) = (Vec::new(), Vec::new());
+            {
+                let mut b = HudBatch::new_for_test_with_generic(1280.0, 720.0, &mut cv, &mut ci, Some(&atlas));
+                draw_minidash_cluster(&mut b, &h_spd, 200.0, 1280.0, 720.0, 1.0, 1.0);
+            }
+            let ndc_y_to_px = |ny: f32| (1.0 - ny) * 0.5 * 720.0;
+            let d0_q = find_sprite_quad(&cv, rbr_formats::generic_bnk::hud_sprites::DIGIT_0)
+                .expect("A5-O2-3: Minidash speed DIGIT_0 quad");
+            let gear_q = find_sprite_quad(&cv, rbr_formats::generic_bnk::hud_sprites::GEAR_BACKLIGHT)
+                .expect("A5-O2-3: Minidash GEAR_BACKLIGHT quad");
+            let d0_top = ndc_y_to_px(d0_q[0].pos[1]);
+            let gear_top = ndc_y_to_px(gear_q[0].pos[1]);
+            assert!(
+                (d0_top - gear_top).abs() < 0.5,
+                "A5-O2-3: Minidash speed_pos.y == gear_bg_pos.y (100) must align top-Y (d0={d0_top:.2}, gear={gear_top:.2}, rejecting +4px offset)"
             );
         }
 

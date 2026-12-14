@@ -538,8 +538,17 @@ impl TracksideTvCameraController {
                         kb.look_vec = look;
                         kb.timer = (kb.timer - 1.5 * dt).max(0.0);
                     }
-                    up_phys = self.last_up_phys;
-                    eye_phys + kb.look_vec.normalize_or(Vec3::Y)
+                    // Exact `RBR!0x004750a3..0x004750e5 -> 0x00473e30..0x00473f47` (`A4-O2-5`):
+                    // parallel-transport orthogonalized `up_ortho = normalize(right x fwd)` back
+                    // into `self.last_up_phys` (`[CCamera+0x70+0xe4..+0xec]`) so a tumble pitching
+                    // across `+Z` rolls smoothly inverted instead of flipping 180 degrees.
+                    let fwd = kb.look_vec.normalize_or(Vec3::Y);
+                    let right = fwd.cross(self.last_up_phys).try_normalize().unwrap_or_else(|| {
+                        let fallback = if fwd.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                        fwd.cross(fallback).normalize_or(Vec3::X)
+                    });
+                    up_phys = right.cross(fwd).normalize_or(self.last_up_phys);
+                    eye_phys + fwd
                 } else {
                     let (fwd_phys, basis_up) = fixed_basis_from_euler(eff_euler_rad);
                     up_phys = basis_up;
@@ -1161,6 +1170,53 @@ mod tests {
             (dir400 - phys_to_render(exp400_fwd).normalize()).length() < 1e-3
                 && (s400.up_render - phys_to_render(exp400_up).normalize()).length() < 1e-3,
             "partial-channel cam 400 must preserve non-zero static pitch/roll [0.25, -0.30] with animated yaw"
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r2_a4_5_knocked_down_tumble_parallel_transports_up_without_flip() {
+        // A4-O2-5 (`RBR!0x004750a3..0x004750e5 -> 0x00473e30`): pitching `look_vec` across `+Z`
+        // during knocked-down cameraman tumble must parallel-transport `last_up_phys` smoothly
+        // (keeping `right = fwd x up` continuous without a 180-degree roll flip).
+        let mut ctrl = TracksideTvCameraController::from_zones(
+            vec![DlsTvCameraZone {
+                cam_id: 10,
+                enter_m: 0.0,
+                exit_m: 100.0,
+                pos_phys: [0.0, 0.0, 2.0],
+                euler_rad: [0.0, 0.0, 0.0],
+                fov_deg: 50.0,
+                zoom_or_lead: 0.0,
+                near_clip: 0.5,
+                mode: DlsTvCameraMode::TracksideFixed,
+                track_player_car: false,
+                is_helicopter: false,
+                is_knockable: true,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            }],
+            true,
+        );
+        // Prime steady fixed zone (`last_up_phys = Vec3::Z`).
+        let _ = ctrl.evaluate(10.0, Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, 0.016);
+        ctrl.knockback[0].knocked_down = true;
+        ctrl.knockback[0].timer = 0.0; // static look_vec override so we drive pitch across +Z deterministically
+        ctrl.knockback[0].look_vec = Vec3::new(0.0, 0.707, 0.707);
+        let f1 = ctrl.evaluate(10.0, Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, 0.016);
+        let fwd1 = (f1.target_render - f1.eye_render).normalize();
+        let right1 = fwd1.cross(f1.up_render).normalize();
+
+        ctrl.knockback[0].look_vec = Vec3::new(0.0, -0.1, 0.995);
+        let f2 = ctrl.evaluate(10.0, Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, 0.016);
+        let fwd2 = (f2.target_render - f2.eye_render).normalize();
+        let right2 = fwd2.cross(f2.up_render).normalize();
+
+        assert!(
+            right1.dot(right2) > 0.95,
+            "A4-O2-5: pitching knocked-down camera across +Z must keep right vector continuous (dot={}, r1={:?}, r2={:?})",
+            right1.dot(right2),
+            right1,
+            right2
         );
     }
 }

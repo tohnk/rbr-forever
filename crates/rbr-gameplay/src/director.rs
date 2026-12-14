@@ -1820,7 +1820,8 @@ impl Default for DcFreecamState {
             fly_lr: DcFlyAxis::default(),
             fly_ud: DcFlyAxis::default(),
             xbox_trig_vel: 0.0,
-            xbox_trig_was_idle: true,
+            // Exact `DirectorsCut.dll!0x1002ae93..0x1002af5d` (`.bss` `0x10107688 = 0x00`, `A4-O2-1`).
+            xbox_trig_was_idle: false,
             xbox_trig_dir_pos: true,
             xbox_yaw_rate: 0.0,
             xbox_pitch_rate: 0.0,
@@ -1840,7 +1841,7 @@ impl DcFreecamState {
         self.fly_lr.reset();
         self.fly_ud.reset();
         self.xbox_trig_vel = 0.0;
-        self.xbox_trig_was_idle = true;
+        self.xbox_trig_was_idle = false;
         self.xbox_trig_dir_pos = true;
         self.xbox_yaw_rate = 0.0;
         self.xbox_pitch_rate = 0.0;
@@ -2238,7 +2239,12 @@ impl DcCore {
         self.show_hotkeys = false;
         self.show_compass = false;
         self.ambient_sound_playing = false;
-        self.recorder.is_recording = false;
+        // Exact `DirectorsCut.dll!0x1001a965..0x1001a971 -> 0x10084720` (`A4-O2-2`): finalize any
+        // active recording before leaving DC instead of silently discarding raw path samples.
+        if self.recorder.is_recording {
+            let rec_settings = self.per_cam_settings[DcCameraId::Recorder.index()].clone();
+            self.recorder.stop_and_finalize(&rec_settings);
+        }
         self.freecam.reset_velocities();
     }
 
@@ -2262,7 +2268,11 @@ impl DcCore {
             }
         }
         self.ambient_sound_playing = false;
-        self.recorder.is_recording = false;
+        // Exact `DirectorsCut.dll!0x10019020..0x1001902e -> 0x10084720` (`A4-O2-2`).
+        if self.recorder.is_recording {
+            let rec_settings = self.per_cam_settings[DcCameraId::Recorder.index()].clone();
+            self.recorder.stop_and_finalize(&rec_settings);
+        }
         self.freecam.reset_velocities();
 
         let was_active = self.active;
@@ -4708,6 +4718,60 @@ mod tests {
             drone_pose.euler.y.abs() > 0.5 + 0.1,
             "A4-O1-8: unclamped step=2.0 must overshoot max_roll_angle_rad=0.5, got {}",
             drone_pose.euler.y
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r2_a4_1_2_freecam_xbox_trig_idle_and_recorder_finalize_on_exit() {
+        // A4-O2-1: `DcFreecamState::{default, reset_velocities}` initializes `xbox_trig_was_idle = false`
+        // matching `DirectorsCut.dll!0x1002ae93..0x1002af5d` (`.bss` `0x10107688 = 0x00`).
+        let mut fc = DcFreecamState::default();
+        assert!(!fc.xbox_trig_was_idle, "A4-O2-1: cold xbox_trig_was_idle must be false");
+        fc.xbox_trig_was_idle = true;
+        fc.reset_velocities();
+        assert!(!fc.xbox_trig_was_idle, "A4-O2-1: reset_velocities must set xbox_trig_was_idle = false");
+
+        // A4-O2-2: Deactivating DC or switching cameras while `recorder.is_recording == true`
+        // calls `stop_and_finalize` so `is_playback_ready` becomes `true` (instead of dropping samples).
+        let mut core = DcCore::new(DcPaths::new(None, std::path::Path::new("/nonexistent")));
+        let car = DcCarSample {
+            origin_phys: Vec3::ZERO,
+            orientation_phys: glam::Quat::IDENTITY,
+            stage_dist_m: 10.0,
+        };
+        core.activate_camera(DcCameraId::Recorder, &car, None, true);
+        core.recorder.start_recording(0, false);
+        for i in 0..8 {
+            let t = i as f32 * 0.05;
+            let p = DcCamPose {
+                pos: Vec3::new(t * 5.0, 20.0, 3.0),
+                ..Default::default()
+            };
+            core.recorder.capture_sample(t, 10.0 + t * 5.0, &p, false);
+        }
+        assert!(core.recorder.is_recording && !core.recorder.is_playback_ready);
+        core.activate_camera(DcCameraId::Freecam, &car, None, true);
+        assert!(
+            !core.recorder.is_recording && core.recorder.is_playback_ready,
+            "A4-O2-2: switching away from active Recorder must finalize path (ready={})",
+            core.recorder.is_playback_ready
+        );
+
+        // Same on `deactivate()` (which also backs `!config.is_enabled` in `DcGameplay::tick`).
+        core.activate_camera(DcCameraId::Recorder, &car, None, true);
+        core.recorder.start_recording(0, false);
+        for i in 0..8 {
+            let t = i as f32 * 0.05;
+            let p = DcCamPose {
+                pos: Vec3::new(t * 4.0, 30.0, 4.0),
+                ..Default::default()
+            };
+            core.recorder.capture_sample(t, 20.0 + t * 4.0, &p, false);
+        }
+        core.deactivate();
+        assert!(
+            !core.recorder.is_recording && core.recorder.is_playback_ready,
+            "A4-O2-2: deactivating DC during active recording must finalize path"
         );
     }
 }

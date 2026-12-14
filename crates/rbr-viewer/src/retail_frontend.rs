@@ -537,6 +537,57 @@ pub fn filtered_car_indices(menu: &LauncherMenu, filter_idx: usize) -> Vec<usize
     }
 }
 
+/// Returns `true` for rows on delegated Retail FrontEnd pages whose primary mouse activation
+/// MUST dispatch `Enter` (launch, confirm, capture, edit, save, reset) rather than `ArrowRight`
+/// (`A6-O2-1`), even when displaying right-column value hints or live axis meters.
+fn is_enter_confirm_row(menu: &LauncherMenu, page: RetailPageId, idx: usize) -> bool {
+    match page {
+        RetailPageId::LoadReplay => true,
+        RetailPageId::RallySeasonHub => {
+            if let Some(sp) = menu
+                .active_campaign
+                .as_ref()
+                .filter(|_| menu.in_service_park())
+                .and_then(|c| c.active_service_park.as_ref())
+            {
+                sp.items.is_empty() || sp.repair_in_progress || idx >= sp.items.len()
+            } else {
+                true
+            }
+        }
+        RetailPageId::MultiplayerHub => menu.active_hotseat.is_some() || idx == 0,
+        RetailPageId::ServiceParkRepair => {
+            if let Some(sp) = menu
+                .active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+            {
+                sp.items.is_empty() || sp.repair_in_progress || idx >= sp.items.len()
+            } else {
+                true
+            }
+        }
+        RetailPageId::OptionsKeyBindings | RetailPageId::PluginHost { plugin_idx: 2 } => {
+            idx >= crate::menu::CONTROL_ROW_GAME_ROOT
+        }
+        RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 } => {
+            (idx < 20 && idx.is_multiple_of(4)) || idx >= crate::menu::SIMRIG_ROW_GATE_START
+        }
+        RetailPageId::OptionsCameraFfb => matches!(
+            idx,
+            crate::menu::CAM_FFB_ROW_FF_TEST | crate::menu::CAM_FFB_ROW_RESET_FILTERS
+        ),
+        RetailPageId::PluginHost { plugin_idx: 1 } => matches!(
+            idx,
+            crate::menu::TELEM_ROW_UDP_HOST
+                | crate::menu::TELEM_ROW_UDP_PORT
+                | crate::menu::TELEM_ROW_OUTPUT_DIR
+        ),
+        RetailPageId::PluginHost { plugin_idx: 3 } => matches!(idx, 6 | 21),
+        _ => false,
+    }
+}
+
 /// Converts a legacy [`MenuPanelView`] (Garage, Rally, Controls, Replays, Trophy Room) into
 /// retail `RetailMenuItem`s + `RetailRightPanel::InfoCard` cleanly with zero domain duplication.
 fn panel_to_retail_items_and_right(
@@ -1163,7 +1214,24 @@ pub fn build_retail_frontend_view(
             } else {
                 None
             };
-            let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, feat);
+            let (mut it, rp) = panel_to_retail_items_and_right(&panel, page_icon, feat);
+            if page == RetailPageId::ServiceParkRepair
+                && let Some(sp) = menu
+                    .active_campaign
+                    .as_ref()
+                    .and_then(|c| c.active_service_park.as_ref())
+                && !sp.items.is_empty()
+                && !sp.repair_in_progress
+            {
+                let label = if sp.items.iter().any(|x| x.selected) {
+                    "START REPAIRS"
+                } else {
+                    "CONTINUE (NO REPAIRS)"
+                };
+                let mut btn = RetailMenuItem::button(label);
+                btn.badge = Some(("ENTER".to_string(), MenuTone::Good));
+                it.push(btn);
+            }
             items = it;
             selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
             sub_tabs = panel.sub_tabs;
@@ -1945,6 +2013,22 @@ pub fn build_retail_frontend_view(
         }
     }
 
+    // `A6-O2-1`: Keep action/confirm/capture rows typed as `Button` (preserving live axis meter
+    // `Slider` visuals on `OptionsSimRig` rows `0,4,8,12,16` while routing their clicks to `Enter`).
+    for (idx, it) in items.iter_mut().enumerate() {
+        let is_simrig_live_meter = matches!(
+            page,
+            RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 }
+        ) && idx < 20
+            && idx.is_multiple_of(4);
+        if !is_simrig_live_meter
+            && it.kind != RetailMenuItemKind::Disabled
+            && is_enter_confirm_row(menu, page, idx)
+        {
+            it.kind = RetailMenuItemKind::Button;
+        }
+    }
+
     let prev_scroll = fe.page_scroll.get(&page).copied().unwrap_or(0);
     let scroll_offset = compute_scroll(selected_idx, items.len(), max_visible_rows, prev_scroll);
 
@@ -2058,9 +2142,10 @@ fn create_and_select_profile(menu: &mut LauncherMenu, raw_name: &str) {
     select_profile_by_index(menu, idx);
 }
 
-/// Synchronizes `menu.retail_fe.page_selected`, `cursor_slot_anim`, and `page_scroll` with
-/// the authoritative domain cursor for `page` (`T4A-V-5`, `T4A-V-6`).
+/// Synchronizes `menu.active_tab`, `menu.retail_fe.page_selected`, `cursor_slot_anim`, and
+/// `page_scroll` with the authoritative domain cursor for `page` (`T4A-V-5`, `T4A-V-6`, `A6-O2-2`).
 pub fn sync_page_cursor(menu: &mut LauncherMenu, page: RetailPageId) {
+    sync_legacy_tab_for_page(menu, page);
     let sel = current_selected_index_for_page(menu, page);
     menu.retail_fe.set_selected(page, sel);
     menu.retail_fe.cursor_slot_anim = sel as f32;
@@ -2200,12 +2285,24 @@ pub fn handle_retail_key(
 
     // 1. Active `COnScreenKeyboard` captures all navigation keys (`0x0057d5c0`).
     if menu.retail_fe.osk.is_some() {
-        return handle_osk_key(menu, code);
+        let prev = menu.retail_fe.current_page();
+        let cmd = handle_osk_key(menu, code);
+        let cur = menu.retail_fe.current_page();
+        if cur != prev {
+            sync_page_cursor(menu, cur);
+        }
+        return cmd;
     }
 
     // 2. Active `CMessageBoxDaemon` modal captures all navigation keys (`0x0058a170`).
     if menu.retail_fe.modal.is_some() {
-        return handle_modal_key(menu, code);
+        let prev = menu.retail_fe.current_page();
+        let cmd = handle_modal_key(menu, code);
+        let cur = menu.retail_fe.current_page();
+        if cur != prev {
+            sync_page_cursor(menu, cur);
+        }
+        return cmd;
     }
 
     menu.status_message = None;
@@ -2336,6 +2433,20 @@ fn sync_legacy_tab_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
         RetailPageId::Credits => {
             menu.active_tab = MenuTab::Controls;
             menu.controls_sub_page = ControlsSubPage::Credits;
+        }
+        // `A6-O2-2`: Never leave `active_tab` stuck on `Controls` or `Rally` when returning to
+        // root / hub / profile / plugin-list pages (which broke JoyToKey nav, Attract Demo, and
+        // leaked Podium `prize.arp` onto `MainMenu`).
+        RetailPageId::MainMenu
+        | RetailPageId::SelectProfile
+        | RetailPageId::DriverProfileHub
+        | RetailPageId::ProfileBrowser
+        | RetailPageId::PluginsList
+        | RetailPageId::PluginHost { plugin_idx: 5 }
+        | RetailPageId::OptionsMain
+        | RetailPageId::OptionsControlsHub
+        | RetailPageId::OptionsLanguage => {
+            menu.active_tab = MenuTab::SingleStage;
         }
         _ => {}
     }
@@ -3891,9 +4002,10 @@ fn handle_delegated_domain_key(
         return MenuCommand::None;
     }
     // Block legacy 6-tab hotkeys (`Digit1..6`, `BracketLeft/Right`, `Tab`) from leaking on retail pages (`T4A-V-10`),
-    // and block legacy `Q`/`E` Trophy Room sub-page flip on `RallySeasonHub` (`R1-A6-9`).
+    // and block legacy `Q`/`E` Rally/Trophy sub-page flip on both `RallySeasonHub` and `TrophyRoom` (`R1-A6-9`, `A6-O2-2`).
     if is_blocked_legacy_tab_key(code)
-        || (page == RetailPageId::RallySeasonHub && matches!(code, KeyCode::KeyQ | KeyCode::KeyE))
+        || (matches!(page, RetailPageId::RallySeasonHub | RetailPageId::TrophyRoom)
+            && matches!(code, KeyCode::KeyQ | KeyCode::KeyE))
     {
         return MenuCommand::None;
     }
@@ -3913,18 +4025,45 @@ fn handle_delegated_domain_key(
         menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
         return MenuCommand::None;
     }
-    if page == RetailPageId::ServiceParkRepair && code == KeyCode::KeyT {
-        let cur_rally = menu.active_campaign.as_ref().map(|c| c.rally_index);
-        let init_tyre = menu
-            .retail_fe
-            .active_tyre_compound_for_rally(cur_rally)
-            .unwrap_or(menu.setup_doc.tyre_compound_idx as usize)
-            .min(6);
-        menu.retail_fe
-            .set_selected(RetailPageId::ServiceParkTyres, init_tyre);
-        menu.retail_fe.push_page(RetailPageId::ServiceParkTyres);
-        menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
-        return MenuCommand::None;
+    if page == RetailPageId::ServiceParkRepair {
+        if code == KeyCode::KeyT {
+            let cur_rally = menu.active_campaign.as_ref().map(|c| c.rally_index);
+            let init_tyre = menu
+                .retail_fe
+                .active_tyre_compound_for_rally(cur_rally)
+                .unwrap_or(menu.setup_doc.tyre_compound_idx as usize)
+                .min(6);
+            menu.retail_fe
+                .set_selected(RetailPageId::ServiceParkTyres, init_tyre);
+            menu.retail_fe.push_page(RetailPageId::ServiceParkTyres);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            return MenuCommand::None;
+        }
+        if let Some(sp) = menu
+            .active_campaign
+            .as_ref()
+            .filter(|_| menu.in_service_park())
+            .and_then(|c| c.active_service_park.as_ref())
+            && !sp.items.is_empty()
+            && !sp.repair_in_progress
+        {
+            let confirm_idx = sp.items.len() + 1;
+            if matches!(code, KeyCode::ArrowDown | KeyCode::KeyS)
+                && menu.selected_service_item == sp.items.len()
+            {
+                menu.selected_service_item = confirm_idx;
+                menu.retail_fe.set_selected(page, confirm_idx);
+                return MenuCommand::None;
+            }
+            if menu.selected_service_item == confirm_idx
+                && matches!(
+                    code,
+                    KeyCode::Space | KeyCode::ArrowLeft | KeyCode::ArrowRight
+                )
+            {
+                return MenuCommand::None;
+            }
+        }
     }
     let cmd = menu.handle_key_legacy_direct(code, can_resume);
     // Keep retail cursor synced with the authoritative delegated domain cursor (`T4A-V-6`).
@@ -3990,6 +4129,15 @@ pub fn handle_retail_mouse_click(
 ) -> (MenuCommand, bool) {
     let view = build_retail_frontend_view(menu, None);
     let hit = retail_menu_hit_test(viewport, (mx, my), &view, generic);
+    dispatch_retail_menu_hit(menu, &view, hit, can_resume)
+}
+
+fn dispatch_retail_menu_hit(
+    menu: &mut LauncherMenu,
+    view: &RetailFrontendView,
+    hit: RetailMenuHit,
+    can_resume: bool,
+) -> (MenuCommand, bool) {
     match hit {
         RetailMenuHit::None => (MenuCommand::None, false),
         RetailMenuHit::OskKey(ki) => {
@@ -4052,21 +4200,30 @@ pub fn handle_retail_mouse_click(
         RetailMenuHit::Slider(idx, frac) => {
             let page = menu.retail_fe.current_page();
             select_item_for_click(menu, page, idx);
-            let dir_key = if frac >= 0.5 {
+            let act_key = if is_enter_confirm_row(menu, page, idx) {
+                KeyCode::Enter
+            } else if frac >= 0.5 {
                 KeyCode::ArrowRight
             } else {
                 KeyCode::ArrowLeft
             };
-            (handle_retail_key(menu, dir_key, can_resume, false), true)
+            (handle_retail_key(menu, act_key, can_resume, false), true)
         }
         RetailMenuHit::Item(idx) => {
+            if view
+                .items
+                .get(idx)
+                .is_some_and(|it| it.kind == RetailMenuItemKind::Disabled)
+            {
+                return (MenuCommand::None, false);
+            }
             let page = menu.retail_fe.current_page();
             let already_sel = current_selected_index_for_page(menu, page) == idx;
             select_item_for_click(menu, page, idx);
             persist_scroll_for_page(menu, page);
             // Single-click activates buttons on navigation hubs immediately; on stage/car/replay/options
-            // lists, first click selects & previews, second click activates (stepping Sliders/Toggles/
-            // ListCycles via `ArrowRight` rather than `Enter`, `T4A-V-7`).
+            // lists, first click selects & previews, second click activates (stepping true Sliders/Toggles/
+            // ListCycles via `ArrowRight` and action/confirm/capture rows via `Enter`, `T4A-V-7`, `A6-O2-1`).
             let instant_activate = matches!(
                 page,
                 RetailPageId::MainMenu
@@ -4088,6 +4245,7 @@ pub fn handle_retail_mouse_click(
             if instant_activate || already_sel {
                 let item_kind = view.items.get(idx).map(|it| it.kind);
                 let act_key = if !instant_activate
+                    && !is_enter_confirm_row(menu, page, idx)
                     && matches!(
                         item_kind,
                         Some(
@@ -4096,7 +4254,6 @@ pub fn handle_retail_mouse_click(
                                 | RetailMenuItemKind::ListCycle
                         )
                     )
-                    && page != RetailPageId::MultiplayerHub
                 {
                     KeyCode::ArrowRight
                 } else {
@@ -4728,12 +4885,93 @@ mod tests {
         assert_eq!(hs_view.items[0].kind, RetailMenuItemKind::Button);
         assert_eq!(hs_view.items[1].kind, RetailMenuItemKind::Disabled);
 
-        // (d) `R1-A6-9`: `KeyQ`/`KeyE` on `RallySeasonHub` must not flip `rally_sub_page` to TrophyRoom!
+        // (d) `R1-A6-9` + `A6-O2-2`: `KeyQ`/`KeyE` blocked on both `RallySeasonHub` and `TrophyRoom`,
+        //     and returning to hub/root pages resets `active_tab` off `Controls`/`Rally`!
         menu.active_hotseat = None;
         menu.retail_fe.set_root(RetailPageId::RallySeasonHub);
         menu.rally_sub_page = crate::menu::RallySubPage::CampaignAndHotseat;
         let _ = handle_retail_key(&mut menu, KeyCode::KeyE, false, false);
         assert_eq!(menu.rally_sub_page, crate::menu::RallySubPage::CampaignAndHotseat);
+
+        menu.retail_fe.set_root(RetailPageId::TrophyRoom);
+        menu.rally_sub_page = crate::menu::RallySubPage::TrophyRoom;
+        let _ = handle_retail_key(&mut menu, KeyCode::KeyQ, false, false);
+        assert_eq!(
+            menu.rally_sub_page,
+            crate::menu::RallySubPage::TrophyRoom,
+            "A6-O2-2: Q/E on TrophyRoom must not flip rally_sub_page to CampaignAndHotseat"
+        );
+
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::OptionsMain);
+        menu.retail_fe.push_page(RetailPageId::OptionsControlsHub);
+        menu.retail_fe.push_page(RetailPageId::OptionsSimRig);
+        sync_page_cursor(&mut menu, RetailPageId::OptionsSimRig);
+        assert_eq!(menu.active_tab, MenuTab::Controls);
+        let _ = handle_retail_key(&mut menu, KeyCode::Escape, false, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::OptionsControlsHub);
+        assert_eq!(
+            menu.active_tab,
+            MenuTab::SingleStage,
+            "A6-O2-2: backing out of OptionsSimRig to OptionsControlsHub must reset active_tab off Controls"
+        );
+
+        // (e) `A6-O2-1`: Delegated confirm/capture/action rows route mouse clicks to `Enter`
+        //     instead of `ArrowLeft`/`ArrowRight` across LoadReplay, RallySeasonHub,
+        //     OptionsKeyBindings, OptionsSimRig, OptionsCameraFfb, Telemetry, and DisplayPlugins!
+        assert!(is_enter_confirm_row(&menu, RetailPageId::LoadReplay, 0));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::RallySeasonHub, 0));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsKeyBindings, crate::menu::CONTROL_ROW_GAME_ROOT));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsKeyBindings, crate::menu::CONTROL_KEYBIND_ROW_START));
+        assert!(!is_enter_confirm_row(&menu, RetailPageId::OptionsKeyBindings, 0));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, 0));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, 4));
+        assert!(!is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, 1));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, crate::menu::SIMRIG_ROW_GATE_START));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, crate::menu::SIMRIG_ROW_JOY_START));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsCameraFfb, crate::menu::CAM_FFB_ROW_FF_TEST));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsCameraFfb, crate::menu::CAM_FFB_ROW_RESET_FILTERS));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 1 }, crate::menu::TELEM_ROW_UDP_HOST));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 1 }, crate::menu::TELEM_ROW_OUTPUT_DIR));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 3 }, 6));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 3 }, 21));
+
+        // Verify clicking a SimRig live axis slider row (idx=0) starts HID axis capture (Enter)
+        // rather than sending a no-op ArrowLeft/ArrowRight!
+        menu.retail_fe.set_root(RetailPageId::OptionsSimRig);
+        sync_page_cursor(&mut menu, RetailPageId::OptionsSimRig);
+        let simrig_view = build_retail_frontend_view(&menu, None);
+        assert!(matches!(simrig_view.items[0].kind, RetailMenuItemKind::Slider { .. }));
+        assert_eq!(simrig_view.items[crate::menu::SIMRIG_ROW_GATE_START].kind, RetailMenuItemKind::Button);
+        let (_, handled) = dispatch_retail_menu_hit(
+            &mut menu,
+            &simrig_view,
+            RetailMenuHit::Slider(0, 0.8),
+            false,
+        );
+        assert!(handled && menu.is_capturing_input(), "A6-O2-1: clicking SimRig axis bar row 0 must start HID axis capture");
+        menu.cancel_active_capture();
+
+        // Verify double-clicking a KeyBindings keybind row starts key capture (Enter)!
+        menu.retail_fe.set_root(RetailPageId::OptionsKeyBindings);
+        sync_page_cursor(&mut menu, RetailPageId::OptionsKeyBindings);
+        let kb_view = build_retail_frontend_view(&menu, None);
+        let kb_idx = crate::menu::CONTROL_KEYBIND_ROW_START;
+        assert_eq!(kb_view.items[kb_idx].kind, RetailMenuItemKind::Button);
+        menu.selected_control_row = kb_idx;
+        let _ = dispatch_retail_menu_hit(&mut menu, &kb_view, RetailMenuHit::Item(kb_idx), false);
+        assert!(menu.awaiting_rebind.is_some(), "A6-O2-1: clicking selected keybind row must start awaiting_rebind");
+        menu.cancel_active_capture();
+
+        // Verify double-clicking Telemetry UDP HOST opens text edit!
+        menu.retail_fe.set_root(RetailPageId::PluginHost { plugin_idx: 1 });
+        sync_page_cursor(&mut menu, RetailPageId::PluginHost { plugin_idx: 1 });
+        let t_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(t_view.items[crate::menu::TELEM_ROW_UDP_HOST].kind, RetailMenuItemKind::Button);
+        menu.selected_telemetry_row = crate::menu::TELEM_ROW_UDP_HOST;
+        let _ = dispatch_retail_menu_hit(&mut menu, &t_view, RetailMenuHit::Item(crate::menu::TELEM_ROW_UDP_HOST), false);
+        assert!(menu.awaiting_text_edit.is_some(), "A6-O2-1: clicking selected UDP HOST row must open text editor");
+        menu.cancel_active_capture();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

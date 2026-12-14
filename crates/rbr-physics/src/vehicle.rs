@@ -1136,8 +1136,25 @@ impl VehicleSim {
                 self.tyre
                     .with_car_ngp_overrides(self.config.mass, &self.config.wheels[i].tyre_override)
             });
+            // Exact `NGP.dll!0x1005b35d..0x1005b3c8` (`A2-O2-3`): swapping compounds re-seeds all
+            // 8 skin sectors, bulk tread, carcass, and cavity reference temperature (`init_gas_temp_k`)
+            // to the new compound's `optimal_temp_k` (preserving `sector_wear` and puncture state).
             for i in 0..4 {
-                self.tyre_states[i].rim_radius_m = self.wheel_tyres[i].rim_radius;
+                let opt_t = self.wheel_tyres[i].optimal_temp_k;
+                let init_t = if opt_t.is_finite() {
+                    opt_t.clamp(285.0, 390.0)
+                } else {
+                    338.15
+                };
+                let ts = &mut self.tyre_states[i];
+                ts.rim_radius_m = self.wheel_tyres[i].rim_radius;
+                ts.sector_temps_k = [init_t; 8];
+                ts.tread_temp_k = init_t;
+                ts.carcass_temp_k = init_t;
+                ts.gas_temp_k = init_t;
+                ts.init_gas_temp_k = init_t;
+                ts.surface_temp_k = init_t;
+                ts.core_temp_k = init_t;
             }
         }
         for i in 0..4 {
@@ -1148,6 +1165,10 @@ impl VehicleSim {
             ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
             ws.inflation_ratio = ts.inflation_ratio(nom_p);
             ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+            ws.tyre_surface_temp_k = ts.surface_temp_k;
+            ws.tyre_tread_temp_k = ts.tread_temp_k;
+            ws.tyre_carcass_temp_k = ts.carcass_temp_k;
+            ws.tyre_sector_temps_k = ts.sector_temps_k;
         }
     }
 

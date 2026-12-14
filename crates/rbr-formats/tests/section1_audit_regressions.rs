@@ -1472,3 +1472,145 @@ fn full_game_outer_r1_a1_formats_parity_regressions() {
     let deep_toml = format!("k = {}1{}", "[".repeat(300), "]".repeat(300));
     assert!(OpenRbrVrConfig::parse_toml(&deep_toml).is_err());
 }
+
+#[test]
+fn full_game_outer_r2_a1_formats_parity_regressions() {
+    use rbr_formats::directorscut::{DcCarCameraData, DcConfig};
+    use rbr_formats::ini::{
+        IniDoc, PcFlaresConfig, PsEmitterShape, parse_particle_system_ini,
+        parse_particle_textures_ini,
+    };
+    use rbr_formats::lsp::LspDocument;
+    use rbr_formats::openrbrvr::{read_car_vr_seat_pos, write_car_vr_seat_pos};
+    use rbr_formats::pacenote::StagePaceNoteOverrides;
+    use rbr_formats::scripts::LuaScriptRuntime;
+    use rbr_formats::sga::{
+        SgaAnimation, SgaFloatKey, SgaFloatTrack, SgaTrack, SgaTrackData, eval_bezier_float_2d,
+    };
+    use rbr_formats::triples::{read_car_horizon_adjustment, write_car_horizon_adjustment};
+
+    // A1-O2-1 & A1-O2-2: `PsEmitterShape::Strip` reads `speed`/`deviation` BEFORE `custom_points`
+    // (`RBR!0x005e07a2..0x005e08f0`), and truncates safely on oversized `n_pts` without hanging.
+    let ps_valid = parse_particle_system_ini(
+        b"; Emittor Classes\n1\nstrip_em\n3\n2\n1.5 0.25\n1.0 2.0 3.0\n4.0 5.0 6.0\n0\n0\n0\n0\n",
+    );
+    assert_eq!(ps_valid.emitter_classes.len(), 1);
+    match &ps_valid.emitter_classes[0].shape {
+        PsEmitterShape::Strip {
+            token,
+            speed,
+            deviation,
+            custom_points,
+        } => {
+            assert_eq!(token, "2");
+            assert!((*speed - 1.5).abs() < 1e-5, "A1-O2-2: speed={speed}");
+            assert!((*deviation - 0.25).abs() < 1e-5, "A1-O2-2: deviation={deviation}");
+            assert_eq!(custom_points.len(), 2);
+            assert_eq!(custom_points[0], [1.0, 2.0, 3.0]);
+            assert_eq!(custom_points[1], [4.0, 5.0, 6.0]);
+        }
+        other => panic!("expected Strip shape, got {other:?}"),
+    }
+    let ps_trunc = parse_particle_system_ini(
+        b"; Emittor Classes\n1\nhang_em\n3\n18446744073709551615\n1.0 0.1\n7.0 8.0 9.0\n",
+    );
+    assert_eq!(ps_trunc.emitter_classes.len(), 0); // truncated tail exits cleanly without spinning
+
+    // A1-O2-3: `parse_particle_textures_ini` bounds `Vec::with_capacity` to remaining lines.
+    let ptex = parse_particle_textures_ini(b"99999999999999\nsmoke.tga\n");
+    assert_eq!(ptex.dds_names, vec!["smoke.dds"]);
+
+    // A1-O2-4: `PcFlaresConfig::from_ini` handles huge `Max Flares = 1e30` in O(sections) without DoS.
+    let flare_doc = IniDoc::parse_str(
+        "[Settings]\nMax Flares = 1e30\n[Flare2]\nSize = 32\nTexture = flare2.dds\n[Flare0]\nSize = 16\nTexture = flare0.dds\n",
+    );
+    let flares = PcFlaresConfig::from_ini(&flare_doc);
+    assert_eq!(flares.flares.len(), 2);
+    assert_eq!(flares.flares[0].texture, "flare0.dds");
+    assert_eq!(flares.flares[1].texture, "flare2.dds");
+
+    // A1-O2-5: `DcCarCameraData::load_for_car_path` never panics on non-ASCII strings when checking `.sgc`.
+    let cam = DcCarCameraData::load_for_car_path(std::path::Path::new("."), "éabc");
+    assert!(cam.cam_external_fov_deg.is_finite());
+
+    // A1-O2-6: UTF-8 BOM `\u{feff}` stripped cleanly in `IniDoc::parse_str`, `LspDocument::parse_str`,
+    // `DcConfig::parse_ini`, `StagePaceNoteOverrides::parse_ini_str`, `triples`, and `openrbrvr`.
+    let bom_dc = "\u{feff}[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = 0.42\n";
+    let (dc_parsed, _) = DcConfig::parse_ini(bom_dc);
+    assert!((dc_parsed.xbox_deadzone_thumbs - 0.42).abs() < 1e-5);
+    let bom_lsp = LspDocument::parse_str("\u{feff}((\"root\" Key 123))").expect("BOM lsp");
+    assert_eq!(bom_lsp.root_block().unwrap().field_i64("Key"), Some(123));
+    let bom_pn = "\u{feff}[META]\nstage_spec = 41\n[PACENOTES]\ncount = 0\n";
+    let pn = StagePaceNoteOverrides::parse_ini_str(bom_pn, "fallback").expect("BOM pacenotes");
+    assert_eq!(pn.stage_spec, "41");
+    let bom_trip = "\u{feff}[Cam_internal]\nopenRBRTriples_horizonAdjustment = 0.125\n";
+    assert_eq!(read_car_horizon_adjustment(bom_trip, 5), Some(0.125));
+    let updated_trip = write_car_horizon_adjustment(bom_trip, 5, 0.25);
+    assert_eq!(read_car_horizon_adjustment(&updated_trip, 5), Some(0.25));
+    let bom_vr = "\u{feff}[openRBRVR]\nseatPosition = 0.1 0.2 0.3\n";
+    assert_eq!(read_car_vr_seat_pos(bom_vr), Some([0.1, 0.2, 0.3]));
+    let updated_vr = write_car_vr_seat_pos(bom_vr, [0.4, 0.5, 0.6]);
+    assert_eq!(read_car_vr_seat_pos(&updated_vr), Some([0.4, 0.5, 0.6]));
+
+    // A1-O2-7: `SgaAnimation::wrap_time`, `SgaTrack::sample_matrix`, `SgaFloatTrack::sample`, and
+    // `eval_bezier_float_2d` guard non-finite playback clocks and malformed non-finite key times.
+    let id = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let anim = SgaAnimation {
+        start_time: 0.0,
+        end_time: 2.0,
+        tracks: vec![SgaTrack {
+            name: "root::PRS".into(),
+            bone_name_lower: "root".into(),
+            data: SgaTrackData::PrsSampled {
+                times: vec![0.0, 2.0],
+                matrices: vec![id, id],
+            },
+        }],
+    };
+    assert!(anim.wrap_time(f32::INFINITY, true).is_finite());
+    let m_inf = anim
+        .sample_bone_matrix("root", f32::INFINITY, true)
+        .expect("root bone");
+    assert!(m_inf.iter().flatten().all(|v| v.is_finite()));
+    let m_nan = anim.tracks[0].sample_matrix(f32::NAN).expect("nan sample");
+    assert!(m_nan.iter().flatten().all(|v| v.is_finite()));
+    let ft_bad = SgaFloatTrack {
+        key_kind: 0x26,
+        pre_ort: 0,
+        post_ort: 0,
+        keys: vec![
+            SgaFloatKey {
+                time: f32::NAN,
+                value: 1.0,
+                tension_or_in: 0.0,
+                continuity_or_out: 0.0,
+                bias: 0.0,
+                out_y_or_ease_from: 0.0,
+                in_y_or_ease_to: 0.0,
+            },
+            SgaFloatKey {
+                time: 1.0,
+                value: 2.0,
+                tension_or_in: 0.0,
+                continuity_or_out: 0.0,
+                bias: 0.0,
+                out_y_or_ease_from: 0.0,
+                in_y_or_ease_to: 0.0,
+            },
+        ],
+    };
+    assert!(ft_bad.sample(0.5).is_finite());
+    assert!(eval_bezier_float_2d(1.0, 0.2, 0.0, -0.2, 0.0, 2.0, f32::NAN).is_finite());
+
+    // A1-O2-8: Unbounded Lua recursion returns `Err` instead of stack-overflowing.
+    let mut lua_rt = LuaScriptRuntime::default();
+    assert!(
+        lua_rt.load_script("function f() return f() end\nf()\n").is_err(),
+        "A1-O2-8: unbounded Lua recursion must return Err instead of stack-overflowing"
+    );
+}

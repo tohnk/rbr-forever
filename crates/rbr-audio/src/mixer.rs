@@ -1999,11 +1999,14 @@ impl MixerState {
         clip: Arc<AudioClip>,
         gain: f32,
     ) -> Result<(), Arc<AudioClip>> {
+        let in_replay = self.params.in_replay || self.params.music_mode == MusicMode::Replay;
+        let eff_interior =
+            self.params.interior_view || (self.mixer_gains.force_in_car_sound && !in_replay);
         if clip.sample_rate == 0
             || clip.samples.is_empty()
             || !gain.is_finite()
             || gain <= 0.0
-            || !self.params.interior_view
+            || !eff_interior
         {
             if self.has_retirement_headroom() {
                 self.retire_clip(clip);
@@ -2405,15 +2408,16 @@ impl MixerState {
         } else {
             p.wall_reflection_r * 0.34 * env_refl_amp * refl_rpm_ramp
         };
-        // Retail `RBR!0x004b13b9..0x004b1438` (`RA2-4`): detached left/right door inside the cabin
-        // leaks direct engine energy into that ear's reflection channel even away from walls.
+        // Retail `RBR!0x004b13a1..0x004b14dc` (`RA2-4`, `A3a-O2-2`): detached left/right door inside
+        // the cabin leaks direct unfiltered engine energy at unramped `ENG_VOL` (the `128..256`
+        // RPM ramp at `0x004b1344..0x004b139c` applies strictly to trackside wall reflections).
         let door_leak_l = if p.interior_view && !p.vehicle_paused && p.door_detached_l {
-            0.26 * env_refl_amp * refl_rpm_ramp
+            0.26 * env_refl_amp
         } else {
             0.0
         };
         let door_leak_r = if p.interior_view && !p.vehicle_paused && p.door_detached_r {
-            0.26 * env_refl_amp * refl_rpm_ramp
+            0.26 * env_refl_amp
         } else {
             0.0
         };
@@ -2882,8 +2886,9 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.exhaust_pops_new_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        ext_sfx_l += s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                        ext_sfx_r += s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        // `A3a-O2-3`: `RBR!0x004af180` (`ExhaustNew`) does not call `0x4d4870` (`1000 Hz` LP).
+                        stage_l += s * g_effects * pl * std::f32::consts::SQRT_2;
+                        stage_r += s * g_effects * pr * std::f32::consts::SQRT_2;
                     } else {
                         self.exhaust_seq_voice = None;
                     }
@@ -3133,8 +3138,9 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.offroad_brush_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        ext_sfx_l += s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                        ext_sfx_r += s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        // `A3a-O2-3`: `RBR!0x004acee0` (`COffroad`) does not call `0x4d4870` (`1000 Hz` LP).
+                        veh_l += s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        veh_r += s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
                     } else {
                         *slot = None;
                     }
@@ -3873,5 +3879,126 @@ mod tests {
         });
         assert!((sp.wheel_speed_kmh - 24.5).abs() < 1e-5);
         assert_eq!(sp.wheel_speeds_kmh, [12.0, 18.5, 24.0, 30.5]);
+    }
+
+    #[test]
+    fn full_game_outer_r2_a3a_1_2_3_osnd_incar_door_bleed_and_non_ctiresnd_lp_bypass() {
+        let mk_mixer = || {
+            MixerState::new(
+                48_000.0,
+                EngineSynth::load_for_car(std::path::Path::new(""), "test"),
+                [None, None, None],
+                [None, None, None],
+            )
+        };
+        // A3a-O2-1: `try_play_impact_reaction` honors `force_in_car_sound && !in_replay` even when
+        // camera `interior_view == false`, and rejects during Replay (`in_replay == true`).
+        let mut m = mk_mixer();
+        let ugh = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5; 256],
+        });
+        m.params.interior_view = false;
+        m.params.in_replay = false;
+        m.mixer_gains.force_in_car_sound = true;
+        assert!(m.try_play_impact_reaction(Arc::clone(&ugh), 0.8).is_ok());
+        assert!(
+            m.impact_reaction_voice.is_some(),
+            "A3a-O2-1: OSND_INCAR during live exterior driving must allow ImpactReaction"
+        );
+        m.impact_reaction_voice = None;
+        m.params.in_replay = true;
+        assert!(m.try_play_impact_reaction(Arc::clone(&ugh), 0.8).is_ok());
+        assert!(
+            m.impact_reaction_voice.is_none(),
+            "A3a-O2-1: OSND_INCAR must NOT force ImpactReaction during Replay"
+        );
+
+        // A3a-O2-2: Open-door bleed below 4500 RPM is NOT attenuated by `refl_rpm_ramp`
+        // (`RBR!0x004b13a1..0x004b14dc`), so live vs replay open-door L/R delta at 1000 RPM is equal!
+        let measure_door_delta = |in_replay: bool| -> f32 {
+            let mut m_closed = mk_mixer();
+            let mut m_open = mk_mixer();
+            let base = AudioVehicleParams {
+                engine_rpm: 1000.0,
+                engine_running: true,
+                interior_view: true,
+                in_replay,
+                music_mode: MusicMode::Off,
+                wind_ambient: 0.0,
+                wall_reflection_l: 0.0,
+                wall_reflection_r: 0.0,
+                ..AudioVehicleParams::default()
+            };
+            m_closed.params = base;
+            m_open.params = AudioVehicleParams {
+                door_detached_l: true,
+                ..base
+            };
+            let mut b0 = vec![0.0f32; 4096 * 2];
+            let mut b1 = vec![0.0f32; 4096 * 2];
+            m_closed.mix_interleaved(&mut b0, 2);
+            m_open.mix_interleaved(&mut b1, 2);
+            let mut diff_sq = 0.0f64;
+            for i in (2048..4096).map(|f| f * 2) {
+                let d = f64::from(b1[i] - b0[i]);
+                diff_sq += d * d;
+            }
+            (diff_sq / 2048.0).sqrt() as f32
+        };
+        let door_live = measure_door_delta(false);
+        let door_replay = measure_door_delta(true);
+        assert!(
+            door_live > 1e-4 && (door_live / door_replay.max(1e-9) - 1.0).abs() < 0.05,
+            "A3a-O2-2: open-door bleed at 1000 RPM must match replay unramped (live={door_live:.5}, replay={door_replay:.5})"
+        );
+
+        // A3a-O2-3: `offroad_brush_voices` and `exhaust_seq_voice` bypass the 1000 Hz `interior_lp`
+        // (preserving 6 kHz HF energy inside cabin), whereas `gravel_voices` (`CTireSnd`) remain LP-filtered!
+        let sr = 48_000.0f32;
+        let tone_6k: Vec<f32> = (0..2048)
+            .map(|i| (std::f32::consts::TAU * 6_000.0 * i as f32 / sr).sin())
+            .collect();
+        let clip_6k = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: tone_6k,
+        });
+        let measure_interior_rms = |is_brush: bool| -> f32 {
+            let mut mx = mk_mixer();
+            mx.params.interior_view = true;
+            mx.params.engine_running = false;
+            mx.params.wind_ambient = 0.0;
+            mx.mixer_gains.effects = 1.0;
+            mx.mixer_gains.tyres = 1.0;
+            if is_brush {
+                mx.offroad_brush_clips = vec![Arc::clone(&clip_6k)];
+                mx.offroad_brush_voices[0] = Some(GravelPingVoice {
+                    clip_idx: 0,
+                    phase: 0.0,
+                    gain: 0.5,
+                    pitch: 1.0,
+                    pan: 0.0,
+                });
+            } else {
+                mx.gravel_pings = vec![Arc::clone(&clip_6k)];
+                mx.gravel_voices[0] = Some(GravelPingVoice {
+                    clip_idx: 0,
+                    phase: 0.0,
+                    gain: 0.5,
+                    pitch: 1.0,
+                    pan: 0.0,
+                });
+            }
+            let mut buf = vec![0.0f32; 1024 * 2];
+            mx.mix_interleaved(&mut buf, 2);
+            let e: f32 = buf[512..].iter().map(|s| s * s).sum();
+            (e / (buf.len() - 512) as f32).sqrt()
+        };
+        let rms_brush = measure_interior_rms(true);
+        let rms_gravel = measure_interior_rms(false);
+        assert!(
+            rms_brush > rms_gravel * 3.0,
+            "A3a-O2-3: COffroad brush 6 kHz must bypass 1000 Hz interior LP (brush={rms_brush:.4}, gravel={rms_gravel:.4})"
+        );
     }
 }

@@ -1691,8 +1691,11 @@ impl DcCarCameraData {
     #[must_use]
     pub fn load_for_car_path(game_root: &Path, car_rel_or_abs: &str) -> Self {
         let mut ini_rel = car_rel_or_abs.replace('\\', "/");
-        if ini_rel.len() >= 4 && ini_rel[ini_rel.len() - 4..].eq_ignore_ascii_case(".sgc") {
-            ini_rel.replace_range(ini_rel.len() - 4.., ".ini");
+        // `A1-O2-5`: check raw bytes so non-ASCII UTF-8 strings never panic at `len - 4`.
+        let n = ini_rel.len();
+        if n >= 4 && ini_rel.as_bytes()[n - 4..].eq_ignore_ascii_case(b".sgc") {
+            ini_rel.truncate(n - 4);
+            ini_rel.push_str(".ini");
         }
         let cand = Path::new(&ini_rel);
         let path = if cand.is_file() {

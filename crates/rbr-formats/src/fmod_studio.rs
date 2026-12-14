@@ -3442,7 +3442,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             level: f(0, 0.5).clamp(0.0, 1.0),
         },
         11 => FmodDspEffectKind::Limiter {
-            release_ms: f(0, 10.0).clamp(1.0, 1000.0),
+            release_ms: f(0, 10.0).clamp(0.0, 1000.0),
             ceiling_db: f(1, 0.0).clamp(-12.0, 0.0),
             max_gain_db: f(2, 0.0).clamp(0.0, 12.0),
         },

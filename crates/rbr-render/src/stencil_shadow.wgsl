@@ -5,7 +5,6 @@
 struct FrameUniformPrefix {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    shadow_view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     // sun_dir.w > 0.5 => non-sRGB render target (`Rgba8Unorm`/`Bgra8Unorm`) already holding sRGB bytes.
     sun_dir: vec4<f32>,

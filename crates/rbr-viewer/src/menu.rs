@@ -5274,7 +5274,8 @@ impl LauncherMenu {
                     car_sgc: car.sgc_rel_path,
                     condition: "dry".to_string(),
                     wet_water_override: None,
-                    countdown: self.countdown_enabled,
+                    // Exact `RBR!0x00566240`, `0x00578e08..0x00578e16` (`A4-O2-3`): Rally School skips countdown.
+                    countdown: false,
                     ghost_replay: None,
                     ghost_recording,
                     setup_override,

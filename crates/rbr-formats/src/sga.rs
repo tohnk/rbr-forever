@@ -87,6 +87,13 @@ impl SgaFloatTrack {
         let last = &self.keys[n - 1];
         let t0 = first.time;
         let t1 = last.time;
+        if !t0.is_finite() || !t1.is_finite() || t1 < t0 {
+            return if first.value.is_finite() {
+                first.value
+            } else {
+                0.0
+            };
+        }
         let mut t = time;
         if t <= t0 {
             match self.pre_ort {
@@ -133,10 +140,14 @@ impl SgaFloatTrack {
         let a = &self.keys[idx];
         let b = &self.keys[next];
         let span = b.time - a.time;
-        if span <= 1e-6 {
-            return a.value;
+        if !a.time.is_finite() || !b.time.is_finite() || !span.is_finite() || span <= 1e-6 {
+            return if a.value.is_finite() { a.value } else { 0.0 };
         }
-        let u = ((t - a.time) / span).clamp(0.0, 1.0);
+        let u_raw = (t - a.time) / span;
+        if !u_raw.is_finite() {
+            return if a.value.is_finite() { a.value } else { 0.0 };
+        }
+        let u = u_raw.clamp(0.0, 1.0);
         match self.key_kind {
             // Kochanek-Bartels TCB (`LocoMotion.dll!0x10031e80`, `0x10031fb0`, `0x1003b680`)
             0x2a => {
@@ -189,15 +200,23 @@ pub fn eval_bezier_float_2d(
     y1: f32,
     u: f32,
 ) -> f32 {
-    let u = u.clamp(0.0, 1.0);
-    if u <= 0.0 {
+    if !u.is_finite() || u <= 0.0 {
         return y0;
     }
     if u >= 1.0 {
         return y1;
     }
-    let x1 = out_x.clamp(0.0, 1.0);
-    let x2 = (1.0 + in_x).clamp(0.0, 1.0);
+    let u = u.clamp(0.0, 1.0);
+    let x1 = if out_x.is_finite() {
+        out_x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let x2 = if in_x.is_finite() {
+        (1.0 + in_x).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let cy1 = y0 + out_y;
     let cy2 = y1 + in_y;
     let bez_x = |s: f32| -> f32 {
@@ -427,19 +446,23 @@ impl SgaTrack {
             return None;
         }
         let n = times.len().min(matrices.len());
-        if n == 1 || time <= times[0] {
+        if n == 1 || !time.is_finite() || !times[0].is_finite() || time <= times[0] {
             return Some(matrices[0]);
         }
-        if time >= times[n - 1] {
+        if !times[n - 1].is_finite() || time >= times[n - 1] {
             return Some(matrices[n - 1]);
         }
         let idx = times[..n].partition_point(|&t| t <= time).saturating_sub(1);
         let next = (idx + 1).min(n - 1);
         let span = times[next] - times[idx];
-        if span <= 1e-6 {
+        if !times[idx].is_finite() || !times[next].is_finite() || !span.is_finite() || span <= 1e-6 {
             return Some(matrices[idx]);
         }
-        let alpha = ((time - times[idx]) / span).clamp(0.0, 1.0);
+        let alpha_raw = (time - times[idx]) / span;
+        if !alpha_raw.is_finite() {
+            return Some(matrices[idx]);
+        }
+        let alpha = alpha_raw.clamp(0.0, 1.0);
         Some(lerp_mat4(&matrices[idx], &matrices[next], alpha))
     }
 }
@@ -515,21 +538,41 @@ impl SgaAnimation {
     /// Returns clip duration in seconds (`(end_time - start_time).max(0.0)`).
     #[must_use]
     pub fn duration(&self) -> f32 {
-        (self.end_time - self.start_time).max(0.0)
+        if !self.start_time.is_finite() || !self.end_time.is_finite() {
+            return 0.0;
+        }
+        let d = self.end_time - self.start_time;
+        if d.is_finite() { d.max(0.0) } else { 0.0 }
     }
 
     /// Maps an arbitrary playback clock `time` into `[start_time, end_time]`, looping if requested.
     #[must_use]
     pub fn wrap_time(&self, time: f32, looping: bool) -> f32 {
-        let dur = self.duration();
-        if dur <= 1e-6 {
-            return self.start_time;
-        }
-        let rel = time - self.start_time;
-        if looping {
-            self.start_time + rel.rem_euclid(dur)
+        let start = if self.start_time.is_finite() {
+            self.start_time
         } else {
-            self.start_time + rel.clamp(0.0, dur)
+            0.0
+        };
+        if !time.is_finite() {
+            return start;
+        }
+        let dur = self.duration();
+        if !dur.is_finite() || dur <= 1e-6 {
+            return start;
+        }
+        let rel = time - start;
+        if !rel.is_finite() {
+            return start;
+        }
+        if looping {
+            let wrapped = rel.rem_euclid(dur);
+            if wrapped.is_finite() {
+                start + wrapped
+            } else {
+                start
+            }
+        } else {
+            start + rel.clamp(0.0, dur)
         }
     }
 

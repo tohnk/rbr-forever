@@ -1725,3 +1725,112 @@ fn full_game_outer_r1_a2_tyre_thermal_conductance_wear_radius_and_wet_wear() {
         );
     }
 }
+
+#[test]
+fn full_game_outer_r2_a2_collision_scrape_zero_zone_and_tyre_temp() {
+    let root = game_root();
+    if !root.join("physics.rbz").is_file() {
+        return;
+    }
+    let vfs = RbrVfs::open_game_root(root).unwrap();
+    let (_, src) = resolve_physics_for_car(root, None, Some("VW Polo GTI R5")).unwrap();
+    let cfg = CarPhysicsConfig::load(&vfs, "VW Polo GTI R5", &src, StageSurface::Gravel).unwrap();
+    let flat_stage = flat_test_stage(0);
+
+    // A2-O2-3: `VehicleSim::apply_setup(..., Some(tyre))` re-seeds all 8 skin sectors, bulk tread,
+    // carcass, and `init_gas_temp_k` to the new compound's `optimal_temp_k` (`NGP.dll!0x1005b35d`).
+    let dry_gravel = TyreCompound::ngp75_compound(3); // ~343.15 K
+    let wet_gravel = TyreCompound::ngp75_compound(5); // ~323.15 K
+    assert!((dry_gravel.optimal_temp_k - wet_gravel.optimal_temp_k).abs() > 10.0);
+    let mut sim = VehicleSim::new(
+        cfg.clone(),
+        dry_gravel,
+        &flat_stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    sim.set_tyre_sector_wear([[0.25; 8]; 4]);
+    let setup = CarSetupDoc::default();
+    sim.apply_setup(&setup, Some(wet_gravel.clone()));
+    let w0 = &sim.state.wheels[0];
+    assert!(
+        (w0.tyre_surface_temp_k - wet_gravel.optimal_temp_k).abs() < 0.5
+            && (w0.tyre_tread_temp_k - wet_gravel.optimal_temp_k).abs() < 0.5
+            && (w0.tyre_carcass_temp_k - wet_gravel.optimal_temp_k).abs() < 0.5,
+        "A2-O2-3: apply_setup compound swap must re-init tyre temps to wet optimal_temp_k ({}, got surf={}, tread={}, carc={})",
+        wet_gravel.optimal_temp_k,
+        w0.tyre_surface_temp_k,
+        w0.tyre_tread_temp_k,
+        w0.tyre_carcass_temp_k
+    );
+    assert!(
+        (w0.tyre_pressure_pa - sim.config.wheels[0].tyre_pressure_pa).abs() < 10.0,
+        "A2-O2-3: live_pressure_pa must equal nominal setup pressure right after compound swap"
+    );
+    assert!(
+        (w0.tyre_sector_wear[0] - 0.25).abs() < 1e-5,
+        "A2-O2-3: compound swap must preserve existing sector_wear"
+    );
+
+    // A2-O2-1 & A2-O2-2: Resting/scrape contact invokes `apply_scrape_impact_64zone` (`0.08 * |F_rest|`)
+    // when an `.sgc` hull is loaded, AND a `(0, 0)` UV-padding zone impact routes through retail
+    // `apply_impact_64zone(0, 0)` without fabricating synthetic 10-zone mechanical damage.
+    let sgc_path = root.join("Cars/impreza_2003_kazhol/impreza03.sgc");
+    if sgc_path.is_file() {
+        let sgc_bytes = std::fs::read(&sgc_path).expect("read impreza03.sgc");
+        let hull = ChassisHull::from_sgc_bytes(&sgc_bytes).expect("impreza03 hull");
+
+        // A2-O2-1: Inverted car resting/sliding on roof at `-0.2 m/s` (`> -1.0` so hard-impulse
+        // solver skips damage!) must still inflict scrape damage via `apply_scrape_impact_64zone`.
+        let mut cfg_scrape = cfg.clone();
+        cfg_scrape.chassis_hull = Some(std::sync::Arc::new(hull.clone()));
+        let mut sim_scrape = VehicleSim::new(
+            cfg_scrape,
+            wet_gravel.clone(),
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim_scrape.state.damage.damage_difficulty = 3; // Realistic
+        sim_scrape.state.orientation_phys = glam::Quat::from_rotation_y(std::f32::consts::PI);
+        sim_scrape.state.car_origin_phys = Vec3::new(0.0, 0.0, 0.72);
+        sim_scrape.state.cog_pos_phys = sim_scrape.state.car_origin_phys;
+        sim_scrape.state.linear_vel_phys = Vec3::new(0.0, -12.0, -0.2);
+        for _ in 0..4 {
+            sim_scrape.step_fixed(&flat_stage, CarInputs::default(), 0.005);
+        }
+        let any_deform = sim_scrape.state.damage.deform_zones.iter().any(|&v| v > 0.0);
+        assert!(
+            any_deform || sim_scrape.state.damage.windshield_damage > 0.0,
+            "A2-O2-1: resting/roof-slide contact must apply scrape damage via 0.08*|F_rest|"
+        );
+
+        // A2-O2-2: Hull whose `coll`/`coll2` damage maps return `(0, 0)` hit at moderate impulse
+        // (below catastrophic kill) must NOT fabricate synthetic 10-zone `radiator_damage`/`engine_health`.
+        let mut zero_hull = hull;
+        zero_hull.damage_map.fill(0);
+        zero_hull.deform_map.fill(0);
+        let mut cfg_zero = cfg;
+        cfg_zero.chassis_hull = Some(std::sync::Arc::new(zero_hull));
+        let mut sim_zero = VehicleSim::new(
+            cfg_zero,
+            wet_gravel,
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim_zero.state.damage.damage_difficulty = 3;
+        sim_zero.state.car_origin_phys = Vec3::new(0.0, 0.0, 0.10);
+        sim_zero.state.cog_pos_phys = sim_zero.state.car_origin_phys;
+        sim_zero.state.linear_vel_phys = Vec3::new(0.0, 0.0, -3.5);
+        sim_zero.step_fixed(&flat_stage, CarInputs::default(), 0.005);
+        assert_eq!(
+            sim_zero.state.damage.radiator_damage, 0.0,
+            "A2-O2-2: (0,0) UV-padding hull impact must not fall back to synthetic 10-zone radiator damage"
+        );
+        assert_eq!(
+            sim_zero.state.damage.engine_health, 1.0,
+            "A2-O2-2: (0,0) UV-padding moderate impact must not fabricate synthetic 10-zone engine damage"
+        );
+    }
+}

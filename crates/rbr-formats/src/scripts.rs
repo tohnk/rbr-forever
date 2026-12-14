@@ -1723,16 +1723,22 @@ impl LuaScriptRuntime {
             return Ok(vec![LuaValue::Nil]);
         }
 
-        // User-defined Lua function in current script.
+        // User-defined Lua function in current script (`A1-O2-8`: cap dynamic call depth so
+        // unbounded recursion like `function f() return f() end; f()` returns `Err` instead of
+        // overflowing the Rust call stack before `MAX_LUA_STEPS` fires).
         if let Some(func) = self.functions.get(target).cloned() {
+            const MAX_LUA_CALL_DEPTH: usize = 64;
+            if locals.len() >= MAX_LUA_CALL_DEPTH {
+                return Err("Lua call depth exceeded".to_string());
+            }
             let mut scope = HashMap::new();
             for (i, p) in func.params.iter().enumerate() {
                 scope.insert(p.clone(), args.get(i).cloned().unwrap_or(LuaValue::Nil));
             }
             locals.push(scope);
-            let ret = self.exec_block(&func.body, locals, host, steps)?;
+            let ret = self.exec_block(&func.body, locals, host, steps);
             locals.pop();
-            return Ok(ret.unwrap_or_default());
+            return Ok(ret?.unwrap_or_default());
         }
 
         // Global C / stdlib bindings (`0x0043bf40`).

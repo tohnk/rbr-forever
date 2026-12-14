@@ -218,9 +218,11 @@ impl IniDoc {
         }
     }
 
-    /// Parses an INI string following RBR / Windows `GetPrivateProfileString` conventions.
+    /// Parses an INI string following RBR / Windows `GetPrivateProfileString` conventions
+    /// (stripping any leading UTF-8 BOM `\u{feff}`, matching `DirectorsCut.dll!0x1001f529`).
     #[must_use]
     pub fn parse_str(input: &str) -> Self {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut doc = Self::default();
         let mut current_key = String::new();
 
@@ -860,8 +862,9 @@ pub fn parse_particle_textures_ini(bytes: &[u8]) -> ParticleTextureTable {
         return ParticleTextureTable::default();
     }
     let expected = lines[0].parse::<usize>().unwrap_or(0);
-    let mut dds_names = Vec::with_capacity(expected);
-    for line in lines.iter().skip(1).take(expected) {
+    let count = expected.min(lines.len().saturating_sub(1));
+    let mut dds_names = Vec::with_capacity(count);
+    for line in lines.iter().skip(1).take(count) {
         let base = line
             .replace('\\', "/")
             .rsplit('/')
@@ -1657,22 +1660,29 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                     }
                 }
                 3 => {
+                    // Exact `RBR!0x005e07a2..0x005e08f0` (`A1-O2-1`, `A1-O2-2`): read `token`,
+                    // then `speed`/`deviation`, THEN test `CAR_STRIP`/`CAR_ENGINE_STRIP` and
+                    // otherwise parse `n_pts` bounded by remaining lines (`else { break; }`).
                     let token = ec_lines.get(idx).cloned().unwrap_or_default();
+                    idx = idx.saturating_add(1);
+                    let sd = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
                     idx = idx.saturating_add(1);
                     let mut custom_points = Vec::new();
                     if !token.eq_ignore_ascii_case("CAR_STRIP")
                         && !token.eq_ignore_ascii_case("CAR_ENGINE_STRIP")
                         && let Ok(n_pts) = token.parse::<usize>()
                     {
-                        for _ in 0..n_pts {
-                            if let Some(pt_line) = ec_lines.get(idx) {
-                                custom_points.push(parse_f3(pt_line));
-                                idx += 1;
-                            }
+                        let avail = ec_lines.len().saturating_sub(idx);
+                        let count = n_pts.min(avail);
+                        custom_points.reserve(count.min(4096));
+                        for _ in 0..count {
+                            let Some(pt_line) = ec_lines.get(idx) else {
+                                break;
+                            };
+                            custom_points.push(parse_f3(pt_line));
+                            idx += 1;
                         }
                     }
-                    let sd = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
-                    idx = idx.saturating_add(1);
                     PsEmitterShape::Strip {
                         token,
                         speed: sd[0],
@@ -6044,12 +6054,11 @@ impl PcFlaresConfig {
             v.filter(|x| x.is_finite())
                 .map_or(fallback, |x| x.round().clamp(0.0, 255.0) as u8)
         };
-        let mut flares = Vec::with_capacity(max_flares.min(128));
-        for idx in 0..max_flares {
-            let sec_name = format!("Flare{idx}");
-            let Some(sec) = doc.section(&sec_name) else {
-                continue;
-            };
+        // `A1-O2-4` (`Cat3a`): iterate `0..max_flares` directly for normal counts (`<= 1024`),
+        // and scan present `flare<N>` sections in index order for huge `Max Flares` (e.g. `1e30`)
+        // so malformed INIs never cause a `0..usize::MAX` CPU DoS while keeping 1:1 semantics.
+        let mut flares = Vec::with_capacity(max_flares.min(doc.sections.len()).min(128));
+        let mut push_flare = |sec: &IniSection| {
             let tex = sec
                 .get_unquoted("Texture")
                 .map(|s| s.trim().replace('\\', "/"))
@@ -6064,6 +6073,31 @@ impl PcFlaresConfig {
                 blue: to_u8(sec.get_f32("Blue"), 255),
                 alpha: to_u8(sec.get_f32("Alpha"), 255),
             });
+        };
+        if max_flares <= 1024 {
+            for idx in 0..max_flares {
+                let sec_name = format!("Flare{idx}");
+                if let Some(sec) = doc.section(&sec_name) {
+                    push_flare(sec);
+                }
+            }
+        } else {
+            let mut present: Vec<(usize, &IniSection)> = doc
+                .sections
+                .iter()
+                .filter_map(|(k, sec)| {
+                    let rest = k.strip_prefix("flare")?;
+                    if rest.len() > 1 && rest.starts_with('0') {
+                        return None;
+                    }
+                    let idx = rest.parse::<usize>().ok()?;
+                    (idx < max_flares).then_some((idx, sec))
+                })
+                .collect();
+            present.sort_by_key(|(idx, _)| *idx);
+            for (_, sec) in present {
+                push_flare(sec);
+            }
         }
         Self {
             max_angle_deg,

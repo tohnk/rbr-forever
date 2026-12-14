@@ -2597,6 +2597,39 @@ fn step_chassis_collision_static_core(
                 );
                 *total_force += f_rest;
                 *total_torque += r.cross(f_rest);
+                // Exact `RBR!0x0052bdf5..0x0052be51 -> 0x004ec140` (`ScaleImpact0p08`, `A2-O2-1`):
+                // resting/wall-scrape contact feeds `0.08 * |F_rest|` into `ApplyImpact` (`0x004f12a0`).
+                let f_mag = f_rest.length();
+                if f_mag > 0.0
+                    && f_mag.is_finite()
+                    && let Some(hull) = chassis_hull
+                {
+                    let (dmg_z, def_z) = if c.damage_zone_id != 0 || c.deform_zone_id != 0 {
+                        (c.damage_zone_id, c.deform_zone_id)
+                    } else {
+                        hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
+                    };
+                    let res = crate::damage_graph::apply_scrape_impact_64zone(
+                        damage, dmg_z, def_z, f_mag, safe_mass,
+                    );
+                    for panel in res.newly_detached {
+                        let id = *next_dynamic_prop_id;
+                        *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
+                        push_dynamic_prop(
+                            dynamic_props,
+                            DynamicPropBody::new_detached_panel(
+                                id,
+                                panel,
+                                car_origin,
+                                cog_val,
+                                rot,
+                                *linear_vel,
+                                *angular_vel,
+                                bounds,
+                            ),
+                        );
+                    }
+                }
             }
             CollisionObjectKind::BendableProp => {
                 report.active_contacts += 1;
@@ -2982,9 +3015,11 @@ fn solve_hard_and_breakable_contacts(
             let zone = c.zone;
             hard_tick_impulse += j_n;
             report.total_impulse_ns += j_n;
+            // `A2-O2-2`: When an `.sgc` hull is loaded, route ALL impacts (including `(0, 0)` UV
+            // padding zones on cars like `impreza_2003_kazhol`) through retail `apply_impact_64zone`
+            // (`RBR!0x004f12a0`), never falling back to synthetic 10-zone mechanical heuristics.
             if let Some(ev) = ev
                 && chassis_hull.is_some()
-                && (ev.damage_zone_id != 0 || ev.deform_zone_id != 0)
             {
                 retail_graph_events.push((ev.damage_zone_id, ev.deform_zone_id, j_n));
             } else {
@@ -3296,9 +3331,9 @@ fn solve_hard_and_breakable_contacts(
             prop_states[bc.prop_slot].total_jn += j_n;
             report.total_impulse_ns += j_n;
             let zone = c.zone;
+            // `A2-O2-2`: same unconditional retail 64-zone routing for breakable-prop impacts.
             if let Some(ev) = ev
                 && chassis_hull.is_some()
-                && (ev.damage_zone_id != 0 || ev.deform_zone_id != 0)
             {
                 break_retail_graph_events.push((ev.damage_zone_id, ev.deform_zone_id, j_n));
             } else {

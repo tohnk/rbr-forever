@@ -682,6 +682,7 @@ impl OpenRbrVrConfig {
 }
 
 fn read_ini_vec3(ini_text: &str, section_name: &str, key_name: &str) -> Option<[f32; 3]> {
+    let ini_text = ini_text.strip_prefix('\u{feff}').unwrap_or(ini_text);
     let mut in_section = false;
     for raw_line in ini_text.lines() {
         let line = raw_line.split(';').next().unwrap_or("").trim();
@@ -741,8 +742,13 @@ pub fn write_car_vr_seat_pos(ini_text: &str, pos: [f32; 3]) -> String {
     let mut section_found = false;
     let mut key_written = false;
 
-    for raw_line in ini_text.lines() {
-        let trimmed = raw_line.split(';').next().unwrap_or("").trim();
+    for (line_idx, raw_line) in ini_text.lines().enumerate() {
+        let clean_raw = if line_idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+        let trimmed = clean_raw.split(';').next().unwrap_or("").trim();
         if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if in_vr && !key_written {
                 out_lines.push(formatted_line.clone());

@@ -127,6 +127,20 @@ pub const RETAIL_TRAIL_CRASH_IMPULSE_NS: f32 = 7000.0;
 /// Retail `CTrailFilter` post-crash blur hold duration (`4.0 s`).
 pub const RETAIL_TRAIL_DURATION_S: f32 = 4.0;
 
+/// Computes per-viewport half-texel-inset UV clamp bounds `[u0, v0, u1, v1]` for multi-view isolation.
+fn compute_uv_bounds(vp: [u32; 4], tw: u32, th: u32, multi: bool) -> [f32; 4] {
+    if !multi {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let iw = 1.0 / tw.max(1) as f32;
+    let ih = 1.0 / th.max(1) as f32;
+    let u0 = ((vp[0] as f32 + 0.5) * iw).clamp(0.0, 1.0);
+    let v0 = ((vp[1] as f32 + 0.5) * ih).clamp(0.0, 1.0);
+    let u1 = (((vp[0] + vp[2]) as f32 - 0.5) * iw).clamp(u0, 1.0);
+    let v1 = (((vp[1] + vp[3]) as f32 - 0.5) * ih).clamp(v0, 1.0);
+    [u0, v0, u1, v1]
+}
+
 const MAX_PP_VIEWS: usize = 3;
 
 #[repr(C)]
@@ -135,6 +149,9 @@ struct PostProcessUniform {
     params: [f32; 4],
     flags: [f32; 4],
     uv_bounds: [f32; 4],
+    /// Secondary texture UV clamp box (`A5-O2-1`: quarter-res `q_bounds` for `Glow` combine so
+    /// bilinear sampling of `glow_a` never bleeds across VR SBS / openRBRTriples seams).
+    secondary_uv_bounds: [f32; 4],
 }
 
 struct GlowTargets {
@@ -607,16 +624,7 @@ impl PostProcessRenderer {
             &viewports[..viewports.len().min(MAX_PP_VIEWS)]
         };
         let uv_bounds_for = |vp: [u32; 4], tw: u32, th: u32| -> [f32; 4] {
-            if !multi {
-                return [0.0, 0.0, 1.0, 1.0];
-            }
-            let iw = 1.0 / tw.max(1) as f32;
-            let ih = 1.0 / th.max(1) as f32;
-            let u0 = ((vp[0] as f32 + 0.5) * iw).clamp(0.0, 1.0);
-            let v0 = ((vp[1] as f32 + 0.5) * ih).clamp(0.0, 1.0);
-            let u1 = (((vp[0] + vp[2]) as f32 - 0.5) * iw).clamp(u0, 1.0);
-            let v1 = (((vp[1] + vp[3]) as f32 - 0.5) * ih).clamp(v0, 1.0);
-            [u0, v0, u1, v1]
+            compute_uv_bounds(vp, tw, th, multi)
         };
 
         match filter {
@@ -634,10 +642,12 @@ impl PostProcessRenderer {
                     if vp[2] == 0 || vp[3] == 0 {
                         continue;
                     }
+                    let bounds = uv_bounds_for(vp, full_w, full_h);
                     let u = PostProcessUniform {
                         params: [filter as u8 as f32, param0, inv_w, inv_h],
                         flags: [0.0, 0.0, srgb_flag, 0.0],
-                        uv_bounds: uv_bounds_for(vp, full_w, full_h),
+                        uv_bounds: bounds,
+                        secondary_uv_bounds: bounds,
                     };
                     queue.write_buffer(&self.main_uniform_bufs[i], 0, bytemuck::bytes_of(&u));
                     let bg = Self::make_bg(
@@ -675,12 +685,13 @@ impl PostProcessRenderer {
                     let qx1 = ((((vp[0] + vp[2]) as u64 * gw as u64) / full_w as u64) as u32).min(gw);
                     let qy1 = ((((vp[1] + vp[3]) as u64 * gh as u64) / full_h as u64) as u32).min(gh);
                     q_vps[i] = [qx.min(gw.saturating_sub(1)), qy.min(gh.saturating_sub(1)), qx1.saturating_sub(qx), qy1.saturating_sub(qy)];
+                    let q_bounds = uv_bounds_for(q_vps[i], gw, gh);
                     let u_main = PostProcessUniform {
                         params: [2.0, 0.0, inv_w, inv_h],
                         flags: [0.0, 0.0, srgb_flag, 0.0],
                         uv_bounds: uv_bounds_for(vp, full_w, full_h),
+                        secondary_uv_bounds: q_bounds,
                     };
-                    let q_bounds = uv_bounds_for(q_vps[i], gw, gh);
                     // Retail `CGaussianFilter::Render` (`RBR!0x0062407b`, `STAGE-B-S6-6`): binds
                     // `v_bloom` before the ping-pong branch so `h_bloom` is never bound (all 8
                     // quarter-res ping-pong passes run vertical blur).
@@ -688,6 +699,7 @@ impl PostProcessRenderer {
                         params: [2.0, 0.0, q_inv_w, q_inv_h],
                         flags: [0.0, 1.0, 0.0, 0.0],
                         uv_bounds: q_bounds,
+                        secondary_uv_bounds: q_bounds,
                     };
                     queue.write_buffer(&self.main_uniform_bufs[i], 0, bytemuck::bytes_of(&u_main));
                     queue.write_buffer(&self.blur_v_uniform_bufs[i], 0, bytemuck::bytes_of(&u_v));
@@ -796,11 +808,13 @@ impl PostProcessRenderer {
                     params: [6.0, fade, inv_w, inv_h],
                     flags: [0.0, 0.0, srgb_flag, 0.0],
                     uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                    secondary_uv_bounds: [0.0, 0.0, 1.0, 1.0],
                 };
                 let u_blit = PostProcessUniform {
                     params: [6.0, 0.0, inv_w, inv_h],
                     flags: [0.0, 0.0, srgb_flag, 0.0],
                     uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                    secondary_uv_bounds: [0.0, 0.0, 1.0, 1.0],
                 };
                 queue.write_buffer(&self.aux_uniform_buf, 0, bytemuck::bytes_of(&u_blend));
                 queue.write_buffer(&self.main_uniform_bufs[0], 0, bytemuck::bytes_of(&u_blit));
@@ -883,5 +897,20 @@ mod tests {
         assert_eq!(compute_crash_trail_fade(0.0), 0.0);
         assert!((compute_crash_trail_fade(4.0) - 0.5).abs() < 1e-6);
         assert!((compute_crash_trail_fade(2.0) - 0.25).abs() < 1e-6);
+
+        // A5-O2-1: Glow quarter-res `secondary_uv_bounds` clamps SBS view 0's rightmost full-res
+        // pixel (`639.5 / 1280 = 159.875 / 320`) down to `159.5 / 320`, preventing bilinear bleed
+        // from view 1's leftmost texel `160`!
+        let q_bounds = compute_uv_bounds([0, 0, 160, 180], 320, 180, true);
+        let full_right_u = 639.5f32 / 1280.0;
+        let clamped_u = full_right_u.clamp(q_bounds[0], q_bounds[2]);
+        assert!(
+            clamped_u <= 159.5 / 320.0 + 1e-6 && full_right_u > 159.5 / 320.0,
+            "A5-O2-1: quarter-res secondary_uv_bounds must clamp seam u ({full_right_u} -> {clamped_u})"
+        );
+        assert!(
+            include_str!("post_process.wgsl").contains("pp.secondary_uv_bounds"),
+            "A5-O2-1: fs_glow_combine must clamp tex_secondary UV against pp.secondary_uv_bounds"
+        );
     }
 }
