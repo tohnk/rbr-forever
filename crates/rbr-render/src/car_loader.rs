@@ -2416,9 +2416,9 @@ fn retail_hh_car_mesh_bucket(name: &str) -> u8 {
     } else if name.eq_ignore_ascii_case("k_windscreen") {
         5
     } else if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"k_") {
-        6
-    } else {
         7
+    } else {
+        6
     }
 }
 
@@ -4538,5 +4538,36 @@ ShineStrength = 0.5
                 "A5-R4-1: 124_Abarth_RGT must emit non-glass non-plastic RenderLayer::Transparent car draws with alpha_ref=0.004"
             );
         }
+    }
+
+    #[test]
+    fn tier4b_r1_retail_hh_car_mesh_bucket_matches_0x1001e090_all_11_buckets() {
+        // Exact retail `HedgeHog3D.dll!0x1001e090` (`0x1001e090..0x1001e228`) buckets 0..=10.
+        assert_eq!(retail_hh_car_mesh_bucket("i_steeringwheel"), 0);
+        assert_eq!(retail_hh_car_mesh_bucket("I_DASH"), 0);
+        assert_eq!(retail_hh_car_mesh_bucket("e_body"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("E_BONNET"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("pc_mirror"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("PC_EXTRA"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("ghost_body"), 2);
+        assert_eq!(retail_hh_car_mesh_bucket("GHOST_WHEEL"), 2);
+        assert_eq!(retail_hh_car_mesh_bucket("e_wheel_tarmac_lf"), 3);
+        assert_eq!(retail_hh_car_mesh_bucket("d_damage"), 4);
+        assert_eq!(retail_hh_car_mesh_bucket("D_CRASH"), 4);
+        assert_eq!(retail_hh_car_mesh_bucket("k_windscreen"), 5);
+        assert_eq!(retail_hh_car_mesh_bucket("K_WINDSCREEN"), 5);
+        // `0x1001e211..0x1001e228`: `_strnicmp(name, "k_", 2); neg eax; sbb eax, eax; add eax, 7`
+        // -> 7 for `k_*`, 6 for all other names (`T4B-R1-G-1`).
+        assert_eq!(retail_hh_car_mesh_bucket("unclassified_mesh"), 6);
+        assert_eq!(retail_hh_car_mesh_bucket("k_crack_f"), 7);
+        assert_eq!(retail_hh_car_mesh_bucket("K_WINDOW_L"), 7);
+        assert_eq!(retail_hh_car_mesh_bucket("e_mudflap_lf"), 8);
+        assert_eq!(retail_hh_car_mesh_bucket("e_sparewheel_gravel"), 9);
+        assert_eq!(retail_hh_car_mesh_bucket("pc_e_premove"), 10);
+        assert_eq!(retail_hh_car_mesh_bucket("PC_E_PREMOVE"), 10);
+        // Case-sensitive `strstr` for `sparewheel` / `mudflap` / `_wheel_`:
+        assert_eq!(retail_hh_car_mesh_bucket("e_WHEEL_tarmac_lf"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("e_MUDFLAP_lf"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("e_SPAREWHEEL"), 1);
     }
 }

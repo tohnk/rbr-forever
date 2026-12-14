@@ -6513,6 +6513,23 @@ fn tier4b_checkpoint_audit_regressions_attachment_wheels_crew_detached_and_anten
                 "T4B-G-O1-2: vw_golf_86 empty-shader gravel wheel FaceBlocks must NOT be pre-shadow receivers (count={wheel_non_recv})"
             );
         }
+        if root.join("Cars/fabia_rs_rally2/fabia_rs_rally2.sgc").is_file() {
+            let mut s = SceneData::new();
+            s.game_root = Some(root.clone());
+            let mut o = CarLoadOptions::new("Cars/fabia_rs_rally2/fabia_rs_rally2.sgc");
+            o.dynamic_car = true;
+            o.tyre = TyreKind::Gravel;
+            load_car_into_scene(&root, &o, &mut s).expect("load fabia_rs_rally2");
+            let wheel_non_recv = s
+                .draws
+                .iter()
+                .filter(|d| (2..=5).contains(&d.transform_slot) && !d.is_car_wheel_shadow_receiver)
+                .count();
+            assert!(
+                wheel_non_recv >= 4,
+                "T4B-G-O1-2: fabia_rs_rally2 omitted-shader gravel wheel FaceBlocks must NOT be pre-shadow receivers (count={wheel_non_recv})"
+            );
+        }
 
         // T4B-G-O1-3: 208_T16_R5_evo snow transparent CarRim/CarTire FaceBlocks MUST be pre-shadow receivers.
         if root.join("Cars/208_T16_R5_evo/208_T16_R5_evo.sgc").is_file() {
