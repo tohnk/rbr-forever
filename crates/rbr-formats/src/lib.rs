@@ -14,6 +14,7 @@ pub mod credits;
 pub mod dat;
 pub mod dds;
 pub mod digidash;
+pub mod directorscut;
 pub mod dls;
 pub mod eng;
 pub mod fmod_studio;

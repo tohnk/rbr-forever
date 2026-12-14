@@ -66,6 +66,7 @@ use rbr_formats::digidash::{
 use rbr_formats::dls::{
     DlsAcousticReflections, DlsCalloutNote, DlsCameraTimelinePlayer, DlsFile, DlsSphere,
 };
+use rbr_formats::directorscut::{DcCarCameraData, DcPaths};
 use rbr_formats::ini::{
     CarCameraDef, CarCameraOverrides, CarIniData, IniDoc, Part2DConfig, TrackWeatherPreset,
     WeatherPresetKind, load_ngp_ini_settings, load_track_weather_preset, parse_cars_ini,
@@ -85,16 +86,14 @@ use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::sim_rig::RbrControlsCarInfo;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
-    BannerKind, DIRECTOR_FOCUS_MAX_M, DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOV_DEFAULT_DEG,
-    DIRECTOR_FOV_MAX_DEG, DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S,
-    DIRECTOR_ROLL_MAX_DEG, DIRECTOR_SELECT_TOL_S, DeterministicReplayConfig, DirectorKeyframe,
-    DirectorTargetMode, DrivelineProjection, DrivelineTrack, DynamicWeatherDaemon,
-    IncidentSpeechKind, OutsideAssistanceRule, PaceNoteLink, PaceNoteScheduler,
-    ReplayDirectorTrack, ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder,
+    BannerKind, DcCameraId, DcCarSample, DcChaseMode, DcController, DcCore, DcFrameContext,
+    DcFreecamInput, DcOverlaySnapshot, DcRunMode, DeterministicReplayConfig, DrivelineProjection,
+    DrivelineTrack, DynamicWeatherDaemon, IncidentSpeechKind, OutsideAssistanceRule, PaceNoteLink,
+    PaceNoteScheduler, ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder,
     ReplayResetKind, ReplayTimelineSummary, SchoolTriggerSession, StageEvent, StagePhase,
     StageSession, TelemetryRecorder, TelemetryRunMetadata, TracksideTvCameraController,
-    TvCameraFrame, UdpTelemetryBroadcaster, analyze_replay_timeline, format_stage_time,
-    rolled_up_vector, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
+    TvCameraFrame, UdpTelemetryBroadcaster, analyze_replay_timeline, dc_vk, format_stage_time,
+    simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -105,9 +104,10 @@ use rbr_render::asset_cache::{FileStamp, canonicalize_key};
 use rbr_render::renderer::request_device;
 use rbr_render::{
     AssetCache, AttractModeOverlay, Camera, CameraEditorOverlay, CameraPreset, CarLightDamageState,
-    CarLoadOptions, DEFAULT_MAX_CACHE_BYTES, DetachedPanelPose, DlsStageEmitterSpec,
-    DriverAnimInput, DynamicPropRenderItem, EffectSurfaceKind, FenceCarCollider, HudBannerDisplay,
-    HudBannerKind, HudCustomization,
+    CarLoadOptions, DEFAULT_MAX_CACHE_BYTES, DcHudDebugData, DcHudHelpPanel, DcHudMenuPanel,
+    DcHudMenuRow, DcHudModeBadge, DcHudTutorialPanel, DetachedPanelPose, DirectorsCutOverlay,
+    DlsStageEmitterSpec, DriverAnimInput, DynamicPropRenderItem, EffectSurfaceKind,
+    FenceCarCollider, HudBannerDisplay, HudBannerKind, HudCustomization,
     HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
     HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudState,
     HudWarnings, LoadingOverlayState, MenuTab, MenuTone, PaceNoteEditorHit,
@@ -115,7 +115,7 @@ use rbr_render::{
     PostStageResultsOverlay,
     REPLAY_SPEED_STEPS, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot, RenderError,
     RenderQualityConfig, Renderer, RendererConfig, ReplayCameraPill,
-    ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, RetailMenuItem, RetailMenuItemKind, RetailPauseOptionsPanel, SceneData,
     SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
     SkidmarkTable, StageLoadOptions, StageWear, StartClockDisplayState, TyreKind, VehicleLightState,
@@ -1073,15 +1073,6 @@ struct ReplayRig<A = Option<AudioEngine>> {
     max_gear_idx: usize,
     has_turbo: bool,
     wheel_radii_m: [f32; 4],
-    director_active: bool,
-    director_track: ReplayDirectorTrack,
-    director_pose_edited: bool,
-    director_target_mode: DirectorTargetMode,
-    director_fov_deg: f32,
-    director_roll_deg: f32,
-    director_focus_dist_m: f32,
-    director_dof_strength: f32,
-    director_status_flash: Option<(String, f32)>,
     /// Authored `[SETTINGS] replaySpeeds` table from `PaceNote.ini` (`PaceNote.dll!0x1001dcb0`).
     replay_speeds: Vec<f32>,
     /// Stage pacenote scheduler for optional replay callouts (`[SETTINGS] muteReplayPacenotes`).
@@ -1147,15 +1138,6 @@ impl<A> ReplayRig<A> {
             max_gear_idx: self.max_gear_idx,
             has_turbo: self.has_turbo,
             wheel_radii_m: self.wheel_radii_m,
-            director_active: self.director_active,
-            director_track: self.director_track,
-            director_pose_edited: self.director_pose_edited,
-            director_target_mode: self.director_target_mode,
-            director_fov_deg: self.director_fov_deg,
-            director_roll_deg: self.director_roll_deg,
-            director_focus_dist_m: self.director_focus_dist_m,
-            director_dof_strength: self.director_dof_strength,
-            director_status_flash: self.director_status_flash,
             replay_speeds: self.replay_speeds,
             pacenotes: self.pacenotes,
             mute_replay_pacenotes: self.mute_replay_pacenotes,
@@ -2990,8 +2972,9 @@ fn resolve_vr_horizon_lock_euler(
     rig: Option<&DrivingRig>,
     replay_rig: Option<&ReplayRig>,
     custom_cam_active: bool,
+    dc_active: bool,
 ) -> Option<[f32; 3]> {
-    if custom_cam_active {
+    if custom_cam_active || dc_active {
         return None;
     }
     if let Some(rig) = rig {
@@ -3009,9 +2992,6 @@ fn resolve_vr_horizon_lock_euler(
         }
         None
     } else if let Some(rrig) = replay_rig {
-        if rrig.director_active {
-            return None;
-        }
         let eff = effective_drive_camera_mode(rrig.cam_mode, rrig.last_tv_frame, false);
         if matches!(
             eff,
@@ -4017,16 +3997,6 @@ fn build_replay_scene_from_recording_prepared(
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
     let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
 
-    let replay_key = ReplayDirectorTrack::replay_key_for_recording(&rec);
-    let director_track = ReplayDirectorTrack::load_for_replay(
-        &cli.saves_dir,
-        &rec.header.stage_spec,
-        &replay_key,
-    )
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| ReplayDirectorTrack::new(&rec.header.stage_spec, &replay_key));
-
     Ok((
         scene,
         ReplayRig {
@@ -4060,15 +4030,6 @@ fn build_replay_scene_from_recording_prepared(
             max_gear_idx: replay_max_gear_idx,
             has_turbo: replay_has_turbo,
             wheel_radii_m: replay_wheel_radii_m,
-            director_active: false,
-            director_track,
-            director_pose_edited: false,
-            director_target_mode: DirectorTargetMode::TrackCar,
-            director_fov_deg: DIRECTOR_FOV_DEFAULT_DEG,
-            director_roll_deg: 0.0,
-            director_focus_dist_m: 0.0,
-            director_dof_strength: 0.0,
-            director_status_flash: None,
             replay_speeds,
             pacenotes: replay_pacenotes,
             mute_replay_pacenotes,
@@ -4383,12 +4344,13 @@ fn build_hud_state_localized(
 
 #[cfg(test)]
 fn build_replay_theater_overlay(rig: &ReplayRig) -> ReplayTheaterOverlay {
-    build_replay_theater_overlay_localized(rig, None)
+    build_replay_theater_overlay_with_dc(rig, None, None)
 }
 
-fn build_replay_theater_overlay_localized(
+fn build_replay_theater_overlay_with_dc(
     rig: &ReplayRig,
     menu: Option<&LauncherMenu>,
+    dc_core: Option<&DcCore>,
 ) -> ReplayTheaterOverlay {
     let raw_dur = rig.player.duration_s();
     let dur = if raw_dur.is_finite() && raw_dur > 0.0 {
@@ -4407,7 +4369,8 @@ fn build_replay_theater_overlay_localized(
     } else {
         HudDashMode::Off
     };
-    let tv_zone_label = if !rig.director_active && rig.cam_mode == DriveCameraMode::TracksideTv {
+    let dc_active = dc_core.is_some_and(|dc| dc.active);
+    let tv_zone_label = if !dc_active && rig.cam_mode == DriveCameraMode::TracksideTv {
         rig.last_tv_frame.map(|tv| {
             let src = if tv.authored_dls { "DLS" } else { "AUTO" };
             format!("TV {}/{} {src}", tv.zone_index + 1, tv.total_zones.max(1))
@@ -4424,36 +4387,15 @@ fn build_replay_theater_overlay_localized(
             is_start_respawn: kind == ReplayResetKind::StartRespawn,
         })
         .collect();
-    let active_kf_idx = rig
-        .director_track
-        .active_keyframe_index(rig.player.time_s, DIRECTOR_SELECT_TOL_S);
-    let keyframe_markers = if dur > 1e-4 {
-        rig.director_track
-            .keyframes
-            .iter()
-            .enumerate()
-            .map(|(idx, kf)| ReplayKeyframeMarker {
-                frac_01: (kf.time_s / dur).clamp(0.0, 1.0),
-                active: active_kf_idx == Some(idx),
-                track_car: kf.target_mode == DirectorTargetMode::TrackCar,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let director_badge = if let Some((ref msg, rem_s)) = rig.director_status_flash
-        && rem_s > 0.0
-    {
-        Some(msg.clone())
-    } else if rig.director_active || !rig.director_track.is_empty() {
-        let mode_tag = match rig.director_target_mode {
-            DirectorTargetMode::TrackCar => "TRK",
-            DirectorTargetMode::Free => "FREE",
+    let keyframe_markers = Vec::new();
+    let director_badge = dc_core.filter(|dc| dc.active).map(|dc| {
+        let mode_tag = match dc.run_mode() {
+            DcRunMode::Setup => "SETUP",
+            DcRunMode::Action => "ACTION",
+            DcRunMode::Recording => "REC",
         };
-        Some(format!("DIR {} KF | {mode_tag}", rig.director_track.len()))
-    } else {
-        None
-    };
+        format!("DC: {} | {mode_tag}", dc.active_cam.name())
+    });
     let mut cameras: Vec<ReplayCameraPill> = DriveCameraMode::ALL
         .iter()
         .map(|m| ReplayCameraPill {
@@ -4463,7 +4405,7 @@ fn build_replay_theater_overlay_localized(
     cameras.push(ReplayCameraPill {
         label: "DIRECTOR".to_string(),
     });
-    let active_camera = if rig.director_active {
+    let active_camera = if dc_active {
         DriveCameraMode::ALL.len()
     } else {
         rig.cam_mode.index()
@@ -4510,11 +4452,22 @@ fn build_replay_hud_state_localized(
     build_replay_hud_state_localized_with_pause(rig, pose, menu, None)
 }
 
+#[cfg(test)]
 fn build_replay_hud_state_localized_with_pause(
     rig: &ReplayRig,
     pose: &ReplayPose,
     menu: Option<&LauncherMenu>,
     pause_menu: Option<PauseMenuOverlay>,
+) -> HudState {
+    build_replay_hud_state_with_dc(rig, pose, menu, pause_menu, None)
+}
+
+fn build_replay_hud_state_with_dc(
+    rig: &ReplayRig,
+    pose: &ReplayPose,
+    menu: Option<&LauncherMenu>,
+    pause_menu: Option<PauseMenuOverlay>,
+    dc_core: Option<&DcCore>,
 ) -> HudState {
     let f = &pose.frame;
     let gear_label = match f.gear_idx {
@@ -4604,7 +4557,7 @@ fn build_replay_hud_state_localized_with_pause(
         off_track: false,
         call_for_help_penalty_s: 10.0,
         call_for_help_key_label: "F".to_string(),
-        camera_label: if rig.director_active {
+        camera_label: if dc_core.is_some_and(|dc| dc.active) {
             "DIRECTOR".to_string()
         } else {
             rig.cam_mode.label().to_string()
@@ -4633,14 +4586,14 @@ fn build_replay_hud_state_localized_with_pause(
         banner,
         pause_menu,
         stage_results: None,
-        replay_theater: Some(build_replay_theater_overlay_localized(rig, menu)),
+        replay_theater: Some(build_replay_theater_overlay_with_dc(rig, menu, dc_core)),
         pacenote_editor: None,
         hud_config,
         countdown_overlay: None,
     }
 }
 
-fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
+fn build_empty_replay_hud_state(rig: &ReplayRig, dc_active: bool) -> HudState {
     let audio_label = if rig.audio_muted {
         "MUTE".to_string()
     } else if rig.audio.as_ref().is_some_and(|a| a.output_active) {
@@ -4674,7 +4627,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         off_track: false,
         call_for_help_penalty_s: 10.0,
         call_for_help_key_label: "F".to_string(),
-        camera_label: if rig.director_active {
+        camera_label: if dc_active {
             "DIRECTOR".to_string()
         } else {
             rig.cam_mode.label().to_string()
@@ -4728,15 +4681,16 @@ fn format_replay_speed_scale(speed_scale: f32) -> String {
 }
 
 fn format_replay_window_title<A>(rrig: &ReplayRig<A>, pose: Option<&ReplayPose>) -> String {
-    format_replay_window_title_with_custom(rrig, pose, None)
+    format_replay_window_title_with_custom(rrig, pose, None, false)
 }
 
 fn format_replay_window_title_with_custom<A>(
     rrig: &ReplayRig<A>,
     pose: Option<&ReplayPose>,
     active_custom_camera: Option<&str>,
+    dc_active: bool,
 ) -> String {
-    let cam_tag: String = if rrig.director_active {
+    let cam_tag: String = if dc_active {
         "DIRECTOR".to_string()
     } else if let Some(custom) = active_custom_camera {
         custom.to_ascii_uppercase()
@@ -5709,6 +5663,33 @@ fn sync_renderer_to_replay_pose_with_pause(
     active_custom_camera: Option<&str>,
     pause_menu: Option<PauseMenuOverlay>,
 ) {
+    sync_renderer_to_replay_pose_with_dc(
+        renderer,
+        rrig,
+        pose,
+        car_vel_render,
+        dt_precip,
+        menu,
+        cam_view_override,
+        active_custom_camera,
+        pause_menu,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_renderer_to_replay_pose_with_dc(
+    renderer: &mut Renderer,
+    rrig: &ReplayRig,
+    pose: &ReplayPose,
+    car_vel_render: Vec3,
+    dt_precip: f32,
+    menu: Option<&LauncherMenu>,
+    cam_view_override: Option<ResolvedCameraViewState>,
+    active_custom_camera: Option<&str>,
+    pause_menu: Option<PauseMenuOverlay>,
+    dc_core: Option<&DcCore>,
+) {
     renderer.set_vehicle_pose(
         pose.body_render_mat,
         pose.frame.wheel_steer,
@@ -5796,23 +5777,37 @@ fn sync_renderer_to_replay_pose_with_pause(
     let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
         m.cockpit_config.visibility
     });
+    let dc_active = dc_core.is_some_and(|dc| dc.active);
     let eff_cam_mode =
-        effective_drive_camera_mode(rrig.cam_mode, rrig.last_tv_frame, rrig.director_active);
+        effective_drive_camera_mode(rrig.cam_mode, rrig.last_tv_frame, dc_active);
     let cam_view = cam_view_override.unwrap_or_else(|| {
-        resolve_camera_view_state(
-            eff_cam_mode,
-            None,
-            None,
-            rrig.director_active,
-            cockpit_vis,
-        )
+        if let Some(dc) = dc_core.filter(|dc| dc.active) {
+            let show_internals = dc.show_internals();
+            let hide_driver = show_internals && dc.active_cam == DcCameraId::Helmet;
+            let show_windscreen =
+                show_internals && cockpit_vis.windscreen != rbr_render::CockpitPartVisibility::Hide;
+            ResolvedCameraViewState {
+                hide_driver,
+                interior_shell: show_internals,
+                show_windscreen,
+                audio_interior: dc.set_internals_sound(),
+            }
+        } else {
+            resolve_camera_view_state(
+                eff_cam_mode,
+                None,
+                None,
+                dc_active,
+                cockpit_vis,
+            )
+        }
     });
     let replay_exterior = !cam_view.interior_shell;
     renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
     // `A6-R2-2`: match live driving (`15890-15953`) so Bonnet (incl. DLS `-16` `CutToOnboardMode4`)
     // and Bumper replay cameras activate camera-lens rain/dirt mode & windscreen visibility, while
-    // Replay Director and custom cameras keep lens overlay suppressed.
-    let lens_active = !rrig.director_active
+    // DirectorsCut and custom cameras keep lens overlay suppressed.
+    let lens_active = !dc_active
         && active_custom_camera.is_none()
         && matches!(eff_cam_mode, DriveCameraMode::Bonnet | DriveCameraMode::Bumper);
     let speed_mps = car_vel_render.length();
@@ -5842,10 +5837,10 @@ fn sync_renderer_to_replay_pose_with_pause(
     );
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
-    // `A6-R3-2` & `A6-O4-5` sibling: Replay Director and custom PaceNote camera presets clear
+    // `A6-R3-2` & `A6-O4-5` sibling: DirectorsCut and custom PaceNote camera presets clear
     // `bumper_camera_mode` even if `cam_mode == Bumper`.
     renderer.set_bumper_camera_mode(
-        !rrig.director_active
+        !dc_active
             && active_custom_camera.is_none()
             && matches!(eff_cam_mode, DriveCameraMode::Bumper),
     );
@@ -5882,8 +5877,8 @@ fn sync_renderer_to_replay_pose_with_pause(
     // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
     // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
     let mut replay_hud =
-        build_replay_hud_state_localized_with_pause(rrig, pose, menu, pause_menu);
-    if !rrig.director_active
+        build_replay_hud_state_with_dc(rrig, pose, menu, pause_menu, dc_core);
+    if !dc_active
         && let Some(custom) = active_custom_camera
     {
         replay_hud.camera_label = custom.to_ascii_uppercase();
@@ -7754,6 +7749,10 @@ fn run_window_app(
     {
         vr_auto_recenter.arm();
     }
+    let directors_cut = DcController::new(DcPaths::new(
+        has_game_root.then_some(cli.game_root.as_path()),
+        &cli.saves_dir,
+    ));
     let mut app = ViewerApp {
         cli,
         config_path,
@@ -7833,6 +7832,11 @@ fn run_window_app(
         triples_tuning_overlay: rbr_render::TriplesTuningOverlay::default(),
         triples_active_horizon_adj: None,
         last_triples_car_cam: None,
+        directors_cut,
+        dc_lmb_held: false,
+        dc_rmb_held: false,
+        dc_pending_mouse_delta: (0.0, 0.0),
+        dc_pending_wheel: 0.0,
     };
     if let Some(req) = initial_async {
         match req {
@@ -7842,6 +7846,11 @@ fn run_window_app(
     } else {
         app.refresh_car_camera_overrides(true);
         app.sync_rig_sim_rig_and_telemetry();
+        if app.replay_rig.is_some() {
+            app.sync_directorscut_for_replay_load();
+        } else if app.rig.is_some() {
+            app.sync_directorscut_for_drive_load();
+        }
     }
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -9138,6 +9147,207 @@ struct ViewerApp {
     triples_tuning_overlay: rbr_render::TriplesTuningOverlay,
     triples_active_horizon_adj: Option<f32>,
     last_triples_car_cam: Option<(String, u32)>,
+    directors_cut: DcController,
+    dc_lmb_held: bool,
+    dc_rmb_held: bool,
+    dc_pending_mouse_delta: (f32, f32),
+    dc_pending_wheel: f32,
+}
+
+/// Maps a winit physical `KeyCode` to the exact Win32 Virtual-Key code expected by `DirectorsCut.dll`.
+fn keycode_to_dc_vk(code: KeyCode) -> Option<u32> {
+    match code {
+        KeyCode::Backspace => Some(dc_vk::BACK),
+        KeyCode::Tab => Some(dc_vk::TAB),
+        KeyCode::Enter | KeyCode::NumpadEnter => Some(dc_vk::RETURN),
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => Some(dc_vk::SHIFT),
+        KeyCode::ControlLeft | KeyCode::ControlRight => Some(dc_vk::CTRL),
+        KeyCode::AltLeft | KeyCode::AltRight => Some(dc_vk::ALT),
+        KeyCode::Escape => Some(0x1B),
+        KeyCode::Space => Some(dc_vk::SPACE),
+        KeyCode::PageUp => Some(0x21),
+        KeyCode::PageDown => Some(0x22),
+        KeyCode::End => Some(0x23),
+        KeyCode::Home => Some(0x24),
+        KeyCode::ArrowLeft => Some(dc_vk::LEFT),
+        KeyCode::ArrowUp => Some(dc_vk::UP),
+        KeyCode::ArrowRight => Some(dc_vk::RIGHT),
+        KeyCode::ArrowDown => Some(dc_vk::DOWN),
+        KeyCode::Insert => Some(0x2D),
+        KeyCode::Delete => Some(0x2E),
+        KeyCode::Digit0 => Some(0x30),
+        KeyCode::Digit1 => Some(0x31),
+        KeyCode::Digit2 => Some(0x32),
+        KeyCode::Digit3 => Some(0x33),
+        KeyCode::Digit4 => Some(0x34),
+        KeyCode::Digit5 => Some(0x35),
+        KeyCode::Digit6 => Some(0x36),
+        KeyCode::Digit7 => Some(0x37),
+        KeyCode::Digit8 => Some(0x38),
+        KeyCode::Digit9 => Some(0x39),
+        KeyCode::KeyA => Some(0x41),
+        KeyCode::KeyB => Some(0x42),
+        KeyCode::KeyC => Some(0x43),
+        KeyCode::KeyD => Some(0x44),
+        KeyCode::KeyE => Some(0x45),
+        KeyCode::KeyF => Some(0x46),
+        KeyCode::KeyG => Some(0x47),
+        KeyCode::KeyH => Some(0x48),
+        KeyCode::KeyI => Some(0x49),
+        KeyCode::KeyJ => Some(0x4A),
+        KeyCode::KeyK => Some(0x4B),
+        KeyCode::KeyL => Some(0x4C),
+        KeyCode::KeyM => Some(0x4D),
+        KeyCode::KeyN => Some(0x4E),
+        KeyCode::KeyO => Some(0x4F),
+        KeyCode::KeyP => Some(0x50),
+        KeyCode::KeyQ => Some(0x51),
+        KeyCode::KeyR => Some(0x52),
+        KeyCode::KeyS => Some(0x53),
+        KeyCode::KeyT => Some(0x54),
+        KeyCode::KeyU => Some(0x55),
+        KeyCode::KeyV => Some(0x56),
+        KeyCode::KeyW => Some(0x57),
+        KeyCode::KeyX => Some(0x58),
+        KeyCode::KeyY => Some(0x59),
+        KeyCode::KeyZ => Some(0x5A),
+        KeyCode::Numpad0 => Some(0x60),
+        KeyCode::Numpad1 => Some(0x61),
+        KeyCode::Numpad2 => Some(0x62),
+        KeyCode::Numpad3 => Some(0x63),
+        KeyCode::Numpad4 => Some(0x64),
+        KeyCode::Numpad5 => Some(0x65),
+        KeyCode::Numpad6 => Some(0x66),
+        KeyCode::Numpad7 => Some(0x67),
+        KeyCode::Numpad8 => Some(0x68),
+        KeyCode::Numpad9 => Some(0x69),
+        KeyCode::F1 => Some(0x70),
+        KeyCode::F2 => Some(0x71),
+        KeyCode::F3 => Some(0x72),
+        KeyCode::F4 => Some(0x73),
+        KeyCode::F5 => Some(0x74),
+        KeyCode::F6 => Some(0x75),
+        KeyCode::F7 => Some(dc_vk::F7),
+        KeyCode::F8 => Some(0x77),
+        KeyCode::F9 => Some(dc_vk::F9),
+        KeyCode::F10 => Some(0x79),
+        KeyCode::F11 => Some(0x7A),
+        KeyCode::F12 => Some(0x7B),
+        KeyCode::Semicolon => Some(0xBA),
+        KeyCode::Equal => Some(0xBB),
+        KeyCode::Comma => Some(0xBC),
+        KeyCode::Minus => Some(0xBD),
+        KeyCode::Period => Some(0xBE),
+        KeyCode::Slash => Some(0xBF),
+        KeyCode::Backquote => Some(0xC0),
+        KeyCode::BracketLeft => Some(0xDB),
+        KeyCode::Backslash => Some(0xDC),
+        KeyCode::BracketRight => Some(0xDD),
+        KeyCode::Quote => Some(0xDE),
+        _ => None,
+    }
+}
+
+fn dc_ambient_slot_from_wav(wav: Option<&str>) -> Option<u8> {
+    match wav {
+        Some("heli1.wav") => Some(0),
+        Some("heli2.wav") => Some(1),
+        Some("crowd1.wav") => Some(2),
+        _ => None,
+    }
+}
+
+fn dc_car_sample_from_replay_pose(
+    pose: &ReplayPose,
+    driveline: &DrivelineTrack,
+    hint_dist_m: Option<f32>,
+) -> DcCarSample {
+    let raw_origin = Vec3::from(pose.frame.car_origin_phys);
+    let origin_phys = if raw_origin.is_finite() {
+        raw_origin
+    } else {
+        Vec3::ZERO
+    };
+    let raw_q = glam::Quat::from_array(pose.frame.orientation_xyzw);
+    let orientation_phys = if raw_q.is_finite() && raw_q.length_squared() > 1e-12 {
+        raw_q.normalize()
+    } else {
+        glam::Quat::IDENTITY
+    };
+    let stage_dist_m = hint_dist_m.unwrap_or_else(|| driveline.project(origin_phys, None).distance_m);
+    DcCarSample {
+        origin_phys,
+        orientation_phys,
+        stage_dist_m,
+    }
+}
+
+fn dc_car_sample_from_driving_rig(rig: &DrivingRig) -> DcCarSample {
+    DcCarSample {
+        origin_phys: rig.sim.state.car_origin_phys,
+        orientation_phys: rig.sim.state.orientation_phys,
+        stage_dist_m: rig.session.projection.distance_m,
+    }
+}
+
+fn dc_overlay_from_snapshot(snap: &DcOverlaySnapshot) -> DirectorsCutOverlay {
+    let conv_menu = |m: &rbr_gameplay::DcRenderMenuPanel| DcHudMenuPanel {
+        title: m.title.clone(),
+        rows: m
+            .rows
+            .iter()
+            .map(|r| DcHudMenuRow {
+                label: r.label.clone(),
+                value: r.value.clone(),
+                enabled: r.enabled,
+                selected: r.selected,
+            })
+            .collect(),
+        tooltip: m.tooltip.clone(),
+    };
+    DirectorsCutOverlay {
+        active: snap.active,
+        menu_background_opacity: snap.menu_background_opacity,
+        mode_badge: snap.mode_badge.map(|m| match m {
+            DcRunMode::Setup => DcHudModeBadge::Setup,
+            DcRunMode::Action => DcHudModeBadge::Action,
+            DcRunMode::Recording => DcHudModeBadge::Recording,
+        }),
+        main_menu: snap.main_menu.as_ref().map(conv_menu),
+        shortcuts_footer: snap.shortcuts_footer.clone(),
+        fov_near_hud: snap.fov_near_hud,
+        compass: snap.compass,
+        toast: snap.toast.clone(),
+        debug_data: snap.debug_data.map(|d| DcHudDebugData {
+            cam_pos: d.cam_pos.into(),
+            cam_near: d.cam_near,
+            cam_near_raw: d.cam_near_raw,
+            cam_fov: d.cam_fov,
+            car_rel_yaw_deg: d.car_rel_yaw_deg,
+            on_screen_ndc: d.on_screen_ndc,
+            chase_blend: d.chase_blend,
+            helmet_blend: d.helmet_blend,
+            main_loop_id: d.main_loop_id,
+            replay_loop_id: d.replay_loop_id,
+        }),
+        help_or_hotkeys: snap.help_or_hotkeys.as_ref().map(|h| DcHudHelpPanel {
+            title: h.title.clone(),
+            lines: h.lines.clone(),
+        }),
+        tutorial: snap.tutorial.as_ref().map(|t| DcHudTutorialPanel {
+            page_idx: t.page_idx,
+            page_count: t.page_count,
+            title: t.title.clone(),
+            body: t.body.clone(),
+            show_pacenote_illustration: t.show_pacenote_illustration,
+            show_compass_example: t.show_compass_example,
+            show_fov_near_example: t.show_fov_near_example,
+            example_menu: t.example_menu.as_ref().map(conv_menu),
+            example_action_note: t.example_action_note.clone(),
+        }),
+        frontend_plugin_backdrop: snap.frontend_plugin_backdrop,
+        memorial_scene_zero_overlay: snap.memorial_scene_zero_overlay,
+    }
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -9803,7 +10013,6 @@ impl ViewerApp {
         rrig.smooth_cam_eye = Vec3::NAN;
         rrig.smooth_cam_target = Vec3::NAN;
         rrig.replay_just_seeked = true;
-        rrig.director_pose_edited = false;
         self.prev_cam_eye = None;
         self.gauger_trip.reset();
         rrig.tv_driveline_proj = None;
@@ -9860,20 +10069,188 @@ impl ViewerApp {
         self.seek_replay_to(target_t);
     }
 
+    fn is_in_frontend_dc_page(&self) -> bool {
+        self.menu.open
+            && self.menu.retail_fe.enabled
+            && self.menu.retail_fe.current_page()
+                == crate::retail_frontend::RetailPageId::PluginHost { plugin_idx: 5 }
+    }
+
+    fn current_stage_id_for_dc(&self) -> u32 {
+        if let Some(rrig) = self.replay_rig.as_ref() {
+            rbr_formats::splash::track_id_from_stage_spec(&rrig.player.recording.header.stage_spec)
+                .unwrap_or(0)
+        } else if let Some(rig) = self.rig.as_ref() {
+            rbr_formats::splash::track_id_from_stage_spec(&rig.stage_spec)
+                .unwrap_or(rig.session.stage_index as u32)
+        } else {
+            0
+        }
+    }
+
+    fn current_car_sample_for_dc(&self) -> DcCarSample {
+        if let Some(rrig) = self.replay_rig.as_ref()
+            && let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
+        {
+            return dc_car_sample_from_replay_pose(
+                &pose,
+                &rrig.driveline,
+                rrig.tv_driveline_proj.map(|p| p.distance_m),
+            );
+        }
+        if let Some(rig) = self.rig.as_ref() {
+            return dc_car_sample_from_driving_rig(rig);
+        }
+        DcCarSample {
+            origin_phys: Vec3::ZERO,
+            orientation_phys: glam::Quat::IDENTITY,
+            stage_dist_m: 0.0,
+        }
+    }
+
+    fn sync_directorscut_for_replay_load(&mut self) {
+        self.directors_cut.core.deactivate();
+        self.directors_cut.core.memorial_active = false;
+        self.directors_cut.tutorial.active = false;
+        self.directors_cut.on_focus_lost();
+        self.dc_lmb_held = false;
+        self.dc_rmb_held = false;
+        self.dc_pending_mouse_delta = (0.0, 0.0);
+        self.dc_pending_wheel = 0.0;
+
+        let Some(rrig) = self.replay_rig.as_ref() else {
+            return;
+        };
+        let stage_spec = rrig.player.recording.header.stage_spec.clone();
+        let car_path = rrig.player.recording.header.car_path.clone();
+        let stage_id = rbr_formats::splash::track_id_from_stage_spec(&stage_spec).unwrap_or(0);
+        let is_btb = stage_spec.to_ascii_lowercase().contains("rx_content");
+        let car_data = DcCarCameraData::load_for_car_path(&self.cli.game_root, &car_path);
+        self.directors_cut.core.set_car_data(car_data);
+        let start_car = rrig
+            .player
+            .sample_at(rrig.player.time_s)
+            .map(|p| dc_car_sample_from_replay_pose(&p, &rrig.driveline, None));
+        let start_dist = start_car.map_or(0.0, |c| c.stage_dist_m);
+        self.directors_cut
+            .core
+            .on_stage_change(stage_id, Some(&rrig.driveline), start_dist);
+        if !self.attract_daemon.active {
+            self.directors_cut.core.on_enter_replay();
+            // Exact `DirectorsCut.dll!0x10091690`: entering TV cam on a BTB stage auto-engages AutoStage.
+            if is_btb
+                && rrig.cam_mode == DriveCameraMode::TracksideTv
+                && self.directors_cut.core.config.is_enabled
+                && let Some(car) = start_car
+            {
+                self.directors_cut.core.activate_camera(
+                    DcCameraId::AutoStage,
+                    &car,
+                    Some(&rrig.driveline),
+                    true,
+                );
+                self.directors_cut.core.set_cam_mode(true, &car);
+            }
+        }
+    }
+
+    fn sync_directorscut_for_drive_load(&mut self) {
+        self.directors_cut.core.deactivate();
+        self.directors_cut.core.memorial_active = false;
+        self.directors_cut.tutorial.active = false;
+        self.directors_cut.on_focus_lost();
+        self.dc_lmb_held = false;
+        self.dc_rmb_held = false;
+        self.dc_pending_mouse_delta = (0.0, 0.0);
+        self.dc_pending_wheel = 0.0;
+
+        let Some(rig) = self.rig.as_ref() else {
+            return;
+        };
+        let stage_id = rbr_formats::splash::track_id_from_stage_spec(&rig.stage_spec)
+            .unwrap_or(rig.session.stage_index as u32);
+        let car_data = DcCarCameraData::load_for_car_path(&self.cli.game_root, &rig.car_sgc);
+        self.directors_cut.core.set_car_data(car_data);
+        self.directors_cut.core.on_stage_change(
+            stage_id,
+            Some(&rig.session.driveline),
+            rig.session.projection.distance_m,
+        );
+    }
+
+    fn apply_directorscut_camera_pose(&mut self) {
+        let (eye, right, up, fwd) = self.directors_cut.core.pose.to_render_basis();
+        let fov = self.directors_cut.core.pose.fov_deg;
+        let near_p = self.directors_cut.core.pose.effective_near;
+        self.camera = Camera::from_basis(eye, right, up, fwd, fov, near_p);
+    }
+
+    fn sync_directorscut_overlay_to_renderer(&mut self) {
+        let in_fe_dc = self.is_in_frontend_dc_page();
+        let clean_video = self.replay_rig.as_ref().is_some_and(|r| r.clean_video)
+            || self.is_pause_clean_freeze()
+            || self.pause_menu_open
+            || self.camera_editor.is_some()
+            || self.pacenote_editor.is_some()
+            || (self.menu.open && !in_fe_dc);
+        let snap = self
+            .directors_cut
+            .build_overlay_snapshot(in_fe_dc, clean_video);
+        if let Some(renderer) = self.renderer.as_mut() {
+            if snap.active {
+                renderer.set_directorscut_overlay(Some(dc_overlay_from_snapshot(&snap)));
+            } else {
+                renderer.set_directorscut_overlay(None);
+            }
+        }
+    }
+
     fn set_replay_camera(&mut self, mode: DriveCameraMode) {
         self.active_custom_camera = None;
+        // Exact `DirectorsCut.dll!0x1001a810(1)`: switching to a native RBR camera deactivates DC.
+        self.directors_cut.core.deactivate();
+        let mut auto_stage_btb = None;
         if let Some(rrig) = self.replay_rig.as_mut() {
-            rrig.director_active = false;
-            rrig.director_pose_edited = false;
             rrig.cam_mode = mode;
             rrig.smooth_cam_eye = Vec3::NAN;
             rrig.smooth_cam_target = Vec3::NAN;
             rrig.tv_cam.reset();
             if mode != DriveCameraMode::TracksideTv {
                 rrig.last_tv_frame = None;
+            } else if !self.attract_daemon.active
+                && self.directors_cut.core.config.is_enabled
+                && rrig
+                    .player
+                    .recording
+                    .header
+                    .stage_spec
+                    .to_ascii_lowercase()
+                    .contains("rx_content")
+            {
+                auto_stage_btb = rrig.player.sample_at(rrig.player.time_s).map(|p| {
+                    dc_car_sample_from_replay_pose(
+                        &p,
+                        &rrig.driveline,
+                        rrig.tv_driveline_proj.map(|pr| pr.distance_m),
+                    )
+                });
             }
         }
-        self.camera.up = Vec3::Y;
+        if let Some(car) = auto_stage_btb
+            && let Some(rrig) = self.replay_rig.as_ref()
+        {
+            self.directors_cut.core.activate_camera(
+                DcCameraId::AutoStage,
+                &car,
+                Some(&rrig.driveline),
+                true,
+            );
+            self.directors_cut.core.set_cam_mode(true, &car);
+            self.apply_directorscut_camera_pose();
+        } else {
+            self.camera.up = Vec3::Y;
+            self.camera.clear_explicit_basis();
+        }
         self.prev_cam_eye = None;
         self.replay_tv_freelook = (0.0, 0.0);
         self.replay_tv_last_cam_id = None;
@@ -9882,202 +10259,40 @@ impl ViewerApp {
 
     fn set_replay_director_active(&mut self, active: bool) {
         self.active_custom_camera = None;
-        let cur_fov = self.camera.fov_x_deg;
-        if let Some(rrig) = self.replay_rig.as_mut() {
-            rrig.director_active = active;
-            rrig.director_pose_edited = false;
-            rrig.last_tv_frame = None;
-            if active && rrig.director_track.is_empty() && cur_fov.is_finite() {
-                rrig.director_fov_deg =
-                    cur_fov.clamp(DIRECTOR_FOV_MIN_DEG, DIRECTOR_FOV_MAX_DEG);
+        if active {
+            let car = self.current_car_sample_for_dc();
+            if let Some(rrig) = self.replay_rig.as_mut() {
+                rrig.last_tv_frame = None;
             }
-        }
-        if !active {
+            let cam = self.directors_cut.core.active_cam;
+            if let Some(rrig) = self.replay_rig.as_ref() {
+                self.directors_cut
+                    .core
+                    .activate_camera(cam, &car, Some(&rrig.driveline), true);
+                self.apply_directorscut_camera_pose();
+            }
+        } else {
+            self.directors_cut.core.deactivate();
             self.camera.up = Vec3::Y;
+            self.camera.clear_explicit_basis();
         }
         self.prev_cam_eye = None;
         self.reset_mouse_drag();
     }
 
     fn cycle_replay_camera(&mut self) {
-        enum NextReplayCam {
-            Mode(DriveCameraMode),
-            Director,
+        if self.directors_cut.core.active {
+            // Retail `0x1001a810(1)`: RBR Change Camera exits DC back to Chase.
+            self.set_replay_camera(DriveCameraMode::Chase);
+            return;
         }
-        let next = self.replay_rig.as_ref().map(|r| {
-            if r.director_active {
-                NextReplayCam::Mode(DriveCameraMode::Chase)
-            } else if r.cam_mode == DriveCameraMode::FreeFly && !r.director_track.is_empty() {
-                NextReplayCam::Director
-            } else {
-                NextReplayCam::Mode(r.cam_mode.next())
-            }
-        });
-        match next {
-            Some(NextReplayCam::Mode(m)) => self.set_replay_camera(m),
-            Some(NextReplayCam::Director) => self.set_replay_director_active(true),
-            None => {}
-        }
-    }
-
-    fn director_upsert_current_keyframe(&mut self) -> bool {
-        let eye = self.camera.eye;
-        let look = self.camera.forward();
-        let cam_fov = self.camera.fov_x_deg;
-        let Some(rrig) = self.replay_rig.as_mut() else {
-            return false;
-        };
-        let fov = if rrig.director_active {
-            rrig.director_fov_deg
-        } else if cam_fov.is_finite() {
-            cam_fov.clamp(DIRECTOR_FOV_MIN_DEG, DIRECTOR_FOV_MAX_DEG)
-        } else {
-            rrig.director_fov_deg
-        };
-        let kf = DirectorKeyframe {
-            time_s: rrig.player.time_s,
-            pos_render: eye,
-            look_dir: look,
-            fov_deg: fov,
-            roll_deg: rrig.director_roll_deg,
-            target_mode: rrig.director_target_mode,
-            focus_dist_m: rrig.director_focus_dist_m,
-            dof_strength: rrig.director_dof_strength,
-        };
-        if rrig.director_track.upsert_keyframe(kf, DIRECTOR_MERGE_EPS_S).is_some() {
-            rrig.director_pose_edited = false;
-            rrig.director_fov_deg = kf.sanitized().fov_deg;
-            rrig.director_status_flash =
-                Some((format!("KF {} @ {}", rrig.director_track.len(), format_stage_time(kf.time_s)), 1.6));
-            true
-        } else {
-            rrig.director_status_flash = Some(("KF LIMIT REACHED (512)".to_string(), 1.8));
-            false
-        }
-    }
-
-    fn director_delete_near_keyframe(&mut self) -> bool {
-        let Some(rrig) = self.replay_rig.as_mut() else {
-            return false;
-        };
-        if rrig
-            .director_track
-            .delete_near(rrig.player.time_s, DIRECTOR_SELECT_TOL_S)
-            .is_some()
-        {
-            rrig.director_pose_edited = false;
-            rrig.director_status_flash =
-                Some((format!("KF DELETED ({} LEFT)", rrig.director_track.len()), 1.6));
-            true
-        } else {
-            false
-        }
-    }
-
-    fn director_jump_keyframe(&mut self, next: bool) -> bool {
-        let target_t = {
-            let Some(rrig) = self.replay_rig.as_mut() else {
-                return false;
-            };
-            let t = if next {
-                rrig.director_track.next_keyframe_time(rrig.player.time_s, 1e-3)
-            } else {
-                rrig.director_track.prev_keyframe_time(rrig.player.time_s, 1e-3)
-            };
-            if t.is_some() {
-                rrig.player.paused = true;
-            }
-            t
-        };
-        if let Some(t) = target_t {
-            self.seek_replay_to(t);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn director_adjust_fov(&mut self, delta_deg: f32) {
-        if let Some(rrig) = self.replay_rig.as_mut() {
-            rrig.director_fov_deg = (rrig.director_fov_deg + delta_deg)
-                .clamp(DIRECTOR_FOV_MIN_DEG, DIRECTOR_FOV_MAX_DEG);
-            if rrig.director_active || rrig.cam_mode == DriveCameraMode::FreeFly {
-                self.camera.fov_x_deg = rrig.director_fov_deg;
-                if rrig.director_active && rrig.player.paused {
-                    rrig.director_pose_edited = true;
-                }
-            }
-        }
-    }
-
-    fn director_adjust_roll(&mut self, delta_deg: f32, reset: bool) {
-        if let Some(rrig) = self.replay_rig.as_mut() {
-            rrig.director_roll_deg = if reset {
-                0.0
-            } else {
-                (rrig.director_roll_deg + delta_deg)
-                    .clamp(-DIRECTOR_ROLL_MAX_DEG, DIRECTOR_ROLL_MAX_DEG)
-            };
-            if rrig.director_active {
-                self.camera.up = rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
-                if rrig.player.paused {
-                    rrig.director_pose_edited = true;
-                }
-            }
-        }
-    }
-
-    fn director_save_cut(&mut self) -> bool {
-        let saves_dir = self.cli.saves_dir.clone();
-        let Some(rrig) = self.replay_rig.as_mut() else {
-            return false;
-        };
-        match rrig.director_track.save_atomic(&saves_dir) {
-            Ok(_) => {
-                rrig.director_status_flash =
-                    Some((format!("DIR SAVED ({} KF)", rrig.director_track.len()), 2.0));
-                true
-            }
-            Err(_) => {
-                rrig.director_status_flash = Some(("DIR SAVE FAILED".to_string(), 2.0));
-                false
-            }
-        }
-    }
-
-    fn director_reload_cut(&mut self) -> bool {
-        let saves_dir = self.cli.saves_dir.clone();
-        let Some(rrig) = self.replay_rig.as_mut() else {
-            return false;
-        };
-        let stage_spec = rrig.director_track.stage_spec.clone();
-        let replay_key = rrig.director_track.replay_key.clone();
-        match ReplayDirectorTrack::load_for_replay(&saves_dir, &stage_spec, &replay_key) {
-            Ok(Some(track)) => {
-                rrig.director_track = track;
-                rrig.director_pose_edited = false;
-                rrig.director_status_flash =
-                    Some((format!("DIR LOADED ({} KF)", rrig.director_track.len()), 2.0));
-                true
-            }
-            Ok(None) => {
-                rrig.director_status_flash = Some(("NO SAVED DIR CUT".to_string(), 1.8));
-                false
-            }
-            Err(_) => {
-                rrig.director_status_flash = Some(("DIR LOAD FAILED".to_string(), 2.0));
-                false
-            }
+        let next = self.replay_rig.as_ref().map(|r| r.cam_mode.next());
+        if let Some(m) = next {
+            self.set_replay_camera(m);
         }
     }
 
     fn handle_replay_mouse_wheel_headless(&mut self, delta: MouseScrollDelta, scale_factor: f64) -> bool {
-        let can_zoom = self.replay_rig.as_ref().is_some_and(|r| {
-            r.director_active || r.cam_mode == DriveCameraMode::FreeFly
-        });
-        if !can_zoom {
-            return false;
-        }
         let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor as f32
         } else {
@@ -10090,12 +10305,22 @@ impl ViewerApp {
             }
             _ => 0.0,
         };
-        if units.abs() > 1e-4 {
-            self.director_adjust_fov(-units * 3.0);
-            true
-        } else {
-            false
+        if units.abs() <= 1e-4 {
+            return false;
         }
+        if self.directors_cut.core.active || self.directors_cut.core.memorial_active {
+            self.dc_pending_wheel += units;
+            return true;
+        }
+        let can_zoom = self
+            .replay_rig
+            .as_ref()
+            .is_some_and(|r| r.cam_mode == DriveCameraMode::FreeFly);
+        if !can_zoom {
+            return false;
+        }
+        self.camera.fov_x_deg = (self.camera.fov_x_deg - units * 3.0).clamp(15.0, 120.0);
+        true
     }
 
     fn toggle_replay_clean_video(&mut self) {
@@ -10123,7 +10348,11 @@ impl ViewerApp {
             };
             let (ui_vp, (umx, umy)) =
                 self.ui_hit_viewport_and_cursor(self.mouse_pos.0, self.mouse_pos.1);
-            let overlay = build_replay_theater_overlay_localized(rrig, Some(&self.menu));
+            let overlay = build_replay_theater_overlay_with_dc(
+                rrig,
+                Some(&self.menu),
+                Some(&self.directors_cut.core),
+            );
             replay_theater_hit_test(ui_vp, (umx, umy), &overlay)
         };
         let Some(hit) = hit else {
@@ -10147,9 +10376,6 @@ impl ViewerApp {
             ReplayTheaterHit::PlayPause => {
                 if let Some(rrig) = self.replay_rig.as_mut() {
                     rrig.player.paused = !rrig.player.paused;
-                    if !rrig.player.paused {
-                        rrig.director_pose_edited = false;
-                    }
                 }
                 self.play_ui_sfx(UiSfxKind::Confirm);
                 true
@@ -10201,7 +10427,8 @@ impl ViewerApp {
             }
             ReplayTheaterHit::Camera(idx) => {
                 if idx == DriveCameraMode::ALL.len() {
-                    self.set_replay_director_active(true);
+                    let next_active = !self.directors_cut.core.active;
+                    self.set_replay_director_active(next_active);
                 } else if let Some(&mode) = DriveCameraMode::ALL.get(idx) {
                     self.set_replay_camera(mode);
                 }
@@ -10231,7 +10458,11 @@ impl ViewerApp {
             return false;
         };
         if rrig.scrub_dragging {
-            let overlay = build_replay_theater_overlay_localized(rrig, Some(&self.menu));
+            let overlay = build_replay_theater_overlay_with_dc(
+                rrig,
+                Some(&self.menu),
+                Some(&self.directors_cut.core),
+            );
             if let Some(frac) = replay_theater_scrub_fraction(ui_vp, umx, &overlay) {
                 let target_t = frac * rrig.player.duration_s().max(0.0);
                 self.seek_replay_to(target_t);
@@ -10251,6 +10482,7 @@ impl ViewerApp {
         let sh = ui_vp.1.max(1) as f32;
         let ui_scale = (sw / 1280.0).min(sh / 720.0).clamp(0.50, 2.25);
         let menu_ref = &self.menu;
+        let dc_ref = &self.directors_cut.core;
         if let Some(rrig_mut) = self.replay_rig.as_mut() {
             if rrig_mut.clean_video {
                 rrig_mut.show_restore_pill = umx.is_finite()
@@ -10261,7 +10493,7 @@ impl ViewerApp {
             } else {
                 rrig_mut.show_restore_pill = false;
             }
-            let overlay = build_replay_theater_overlay_localized(rrig_mut, Some(menu_ref));
+            let overlay = build_replay_theater_overlay_with_dc(rrig_mut, Some(menu_ref), Some(dc_ref));
             rrig_mut.theater_hovered = replay_theater_hit_test(ui_vp, (umx, umy), &overlay);
         }
         false
@@ -10283,6 +10515,11 @@ impl ViewerApp {
             self.keys_down.clear();
             self.mouse_dragging = false;
             self.last_cursor = None;
+            self.dc_lmb_held = false;
+            self.dc_rmb_held = false;
+            self.dc_pending_mouse_delta = (0.0, 0.0);
+            self.dc_pending_wheel = 0.0;
+            self.directors_cut.on_focus_lost();
             self.reset_replay_scrub_drag();
             self.menu.cancel_active_capture();
             if self.ffb_test.is_active() {
@@ -10576,6 +10813,10 @@ impl ViewerApp {
             let eye = car_r + Vec3::new(4.2, 1.85, -4.6);
             self.camera = Camera::look_at(eye, target, 52.0);
         }
+        // `DirectorsCut.dll!0x10025500`: RIP Richard FrontEnd Memorial overrides FrontEnd 3D camera.
+        if self.directors_cut.core.memorial_active {
+            self.apply_directorscut_camera_pose();
+        }
     }
 
     fn update_backdrop_scene(&mut self, dt: f32) {
@@ -10696,13 +10937,6 @@ impl ViewerApp {
     /// Applies a FreeFly mouse-drag physical pixel delta scaled by `1.0 / scale_factor` so drag
     /// sensitivity matches across 1x and 2x HiDPI/Retina displays.
     fn apply_free_cam_drag_delta(&mut self, dx_phys: f64, dy_phys: f64, scale_factor: f64) {
-        if let Some(rrig) = self.replay_rig.as_ref()
-            && rrig.director_active
-            && !rrig.director_track.is_empty()
-            && !rrig.player.paused
-        {
-            return;
-        }
         let inv_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
             (1.0 / scale_factor) as f32
         } else {
@@ -10710,8 +10944,12 @@ impl ViewerApp {
         };
         let dx = dx_phys as f32 * inv_scale;
         let dy = dy_phys as f32 * inv_scale;
+        if self.directors_cut.core.active || self.directors_cut.core.memorial_active {
+            self.dc_pending_mouse_delta.0 += dx;
+            self.dc_pending_mouse_delta.1 += dy;
+            return;
+        }
         if let Some(rrig) = self.replay_rig.as_ref()
-            && !rrig.director_active
             && rrig.cam_mode == DriveCameraMode::TracksideTv
             && rrig.last_tv_frame.is_some_and(|tv| !tv.is_car_cut())
         {
@@ -10721,18 +10959,10 @@ impl ViewerApp {
             return;
         }
         self.camera.near_plane = rbr_render::NEAR_PLANE;
+        self.camera.clear_explicit_basis();
         self.camera.yaw += dx * 0.004;
         self.camera.pitch = (self.camera.pitch - dy * 0.004).clamp(-1.45, 1.45);
-        if let Some(rrig) = self.replay_rig.as_mut()
-            && rrig.director_active
-        {
-            if (dx.abs() > 1e-4 || dy.abs() > 1e-4) && rrig.player.paused {
-                rrig.director_pose_edited = true;
-            }
-            self.camera.up = rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
-        } else {
-            self.camera.up = Vec3::Y;
-        }
+        self.camera.up = Vec3::Y;
     }
 
     /// Handles a mouse-wheel scroll delta while the launcher menu is open; returns `true` if the
@@ -11952,6 +12182,7 @@ impl ViewerApp {
         self.cli.game_root = resolved.clone();
         self.input_mgr.reload_game_root_configs(Some(&resolved));
         self.car_info_db = RbrControlsCarInfo::load_from_game_root(&resolved);
+        self.directors_cut = DcController::new(DcPaths::new(Some(&resolved), &self.cli.saves_dir));
 
         // 5. Build real `LauncherMenu` and re-apply user's persisted controls/keybindings.
         let mut new_menu = LauncherMenu::new(
@@ -12306,6 +12537,19 @@ impl ViewerApp {
     }
 
     fn resolve_live_camera_view_state(&self, rig: &DrivingRig) -> ResolvedCameraViewState {
+        if self.directors_cut.core.active {
+            let show_internals = self.directors_cut.core.show_internals();
+            let hide_driver = show_internals && self.directors_cut.core.active_cam == DcCameraId::Helmet;
+            let show_windscreen = show_internals
+                && self.menu.cockpit_config.visibility.windscreen
+                    != rbr_render::CockpitPartVisibility::Hide;
+            return ResolvedCameraViewState {
+                hide_driver,
+                interior_shell: show_internals,
+                show_windscreen,
+                audio_interior: self.directors_cut.core.set_internals_sound(),
+            };
+        }
         let custom_def = self.active_custom_camera_def();
         let eff_ini = self.effective_car_ini();
         let external_cinematic_cam = rig.is_external_cinematic_cam();
@@ -12321,15 +12565,28 @@ impl ViewerApp {
     }
 
     fn resolve_replay_camera_view_state(&self, rrig: &ReplayRig) -> ResolvedCameraViewState {
+        if self.directors_cut.core.active {
+            let show_internals = self.directors_cut.core.show_internals();
+            let hide_driver = show_internals && self.directors_cut.core.active_cam == DcCameraId::Helmet;
+            let show_windscreen = show_internals
+                && self.menu.cockpit_config.visibility.windscreen
+                    != rbr_render::CockpitPartVisibility::Hide;
+            return ResolvedCameraViewState {
+                hide_driver,
+                interior_shell: show_internals,
+                show_windscreen,
+                audio_interior: self.directors_cut.core.set_internals_sound(),
+            };
+        }
         let custom_def = self.active_custom_camera_def();
         let eff_ini = self.effective_car_ini();
         let eff_cam_mode =
-            effective_drive_camera_mode(rrig.cam_mode, rrig.last_tv_frame, rrig.director_active);
+            effective_drive_camera_mode(rrig.cam_mode, rrig.last_tv_frame, false);
         resolve_camera_view_state(
             eff_cam_mode,
             eff_ini,
             custom_def.as_ref(),
-            rrig.director_active,
+            false,
             self.menu.cockpit_config.visibility,
         )
     }
@@ -12337,8 +12594,9 @@ impl ViewerApp {
     fn apply_camera_interior_and_editor_to_renderer(&mut self) {
         let vis = self.menu.cockpit_config.visibility;
         let editor_overlay = self.build_camera_editor_overlay();
+        let dc_active = self.directors_cut.core.active;
         let (view_state, car_body_mat, is_bumper) = if let Some(rig) = &self.rig {
-            let external_cinematic_cam = rig.is_external_cinematic_cam();
+            let external_cinematic_cam = rig.is_external_cinematic_cam() || dc_active;
             let eff_cam_mode = effective_drive_camera_mode(
                 rig.cam_mode,
                 rig.last_tv_frame,
@@ -12355,14 +12613,14 @@ impl ViewerApp {
             let eff_cam_mode = effective_drive_camera_mode(
                 rrig.cam_mode,
                 rrig.last_tv_frame,
-                rrig.director_active,
+                dc_active,
             );
             (
                 Some(self.resolve_replay_camera_view_state(rrig)),
                 rrig.player
                     .sample_at(rrig.player.time_s)
                     .map(|p| p.body_render_mat),
-                !rrig.director_active
+                !dc_active
                     && self.active_custom_camera.is_none()
                     && matches!(eff_cam_mode, DriveCameraMode::Bumper),
             )
@@ -12430,6 +12688,7 @@ impl ViewerApp {
     }
 
     fn camera_editor_select_slot(&mut self, slot: &str) {
+        self.directors_cut.core.deactivate();
         if let Some(mode) = slot_to_drive_camera_mode(slot) {
             self.active_custom_camera = None;
             if let Some(rig) = self.rig.as_mut() {
@@ -12438,16 +12697,12 @@ impl ViewerApp {
                 rig.smooth_cam_target = Vec3::NAN;
             }
             if let Some(rrig) = self.replay_rig.as_mut() {
-                rrig.director_active = false;
                 rrig.cam_mode = mode;
                 rrig.smooth_cam_eye = Vec3::NAN;
                 rrig.smooth_cam_target = Vec3::NAN;
             }
         } else {
             self.active_custom_camera = Some(slot.to_string());
-            if let Some(rrig) = self.replay_rig.as_mut() {
-                rrig.director_active = false;
-            }
         }
         self.prev_cam_eye = None;
     }
@@ -12509,6 +12764,13 @@ impl ViewerApp {
         let custom_def = self.active_custom_camera_def();
         let eff_ini = self.effective_car_ini().cloned();
         let ground_offset_y = self.scene.car_ground_offset_y;
+        if self.directors_cut.core.active {
+            if let Some(rrig) = self.replay_rig.as_mut() {
+                rrig.last_tv_frame = None;
+            }
+            self.apply_directorscut_camera_pose();
+            return;
+        }
         if let Some(rig) = self.rig.as_mut() {
             if let Some(def) = custom_def {
                 let (eye, target, cam) = transform_car_cam_def(
@@ -12540,33 +12802,7 @@ impl ViewerApp {
         } else if let Some(rrig) = self.replay_rig.as_mut()
             && let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
         {
-            // `R2-A6-3-DIRECTOR-PAUSE-CAM`: Mirror `update_frame` camera priority (`director_active`
-            // first, clear `last_tv_frame` on non-TV branches, handle `TopDown` + interior head pose).
-            if rrig.director_active {
-                rrig.last_tv_frame = None;
-                let car_target = pose.render_cog_pos + Vec3::Y * 0.55;
-                if !rrig.director_track.is_empty()
-                    && !(rrig.player.paused && rrig.director_pose_edited)
-                    && let Some(sample) =
-                        rrig.director_track.evaluate(pose.frame.time_s, Some(car_target))
-                {
-                    self.camera = Camera::look_at_with_up(
-                        sample.eye_render,
-                        sample.eye_render + sample.look_dir,
-                        sample.up_render,
-                        sample.fov_deg,
-                    );
-                    rrig.director_fov_deg = sample.fov_deg;
-                    rrig.director_roll_deg = sample.roll_deg;
-                    rrig.director_focus_dist_m = sample.authored_focus_dist_m;
-                    rrig.director_dof_strength = sample.dof_strength;
-                    rrig.director_target_mode = sample.target_mode;
-                } else {
-                    self.camera.fov_x_deg = rrig.director_fov_deg;
-                    self.camera.up =
-                        rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
-                }
-            } else if let Some(def) = custom_def {
+            if let Some(def) = custom_def {
                 rrig.last_tv_frame = None;
                 let (eye, target, cam) =
                     transform_car_cam_def(&def, pose.body_render_mat, ground_offset_y, aspect);
@@ -13057,6 +13293,7 @@ impl ViewerApp {
                 self.rig = None;
                 self.replay_rig = Some(new_rrig);
                 self.attract_daemon.start_active();
+                self.sync_directorscut_for_replay_load();
                 self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                 self.reload_gpu_scene(new_scene);
                 self.keys_down.clear();
@@ -13244,7 +13481,10 @@ impl ViewerApp {
                         rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
                         rrig.prev_replay_gear = pose.frame.gear_idx;
                     } else {
-                        renderer.set_hud(Some(build_empty_replay_hud_state(rrig)));
+                        renderer.set_hud(Some(build_empty_replay_hud_state(
+                            rrig,
+                            self.directors_cut.core.active,
+                        )));
                     }
                 }
                 self.renderer = Some(renderer);
@@ -13704,6 +13944,7 @@ impl ViewerApp {
                 }
                 self.sync_rig_sim_rig_and_telemetry();
                 self.reset_school_tracker_if_active();
+                self.sync_directorscut_for_drive_load();
                 self.reload_gpu_scene(scene);
                 self.keys_down.clear();
                 self.input_mgr.reset_steering_state();
@@ -13731,6 +13972,7 @@ impl ViewerApp {
                 self.camera = Camera::from_preset(CameraPreset::Chase, scene.start_pose);
                 self.rig = None;
                 self.replay_rig = Some(new_rrig);
+                self.sync_directorscut_for_replay_load();
                 self.sync_telemetry_runtime_status();
                 self.set_window_title(initial_title);
                 self.reload_gpu_scene(scene);
@@ -14364,6 +14606,7 @@ impl ViewerApp {
                     }
                     self.sync_rig_sim_rig_and_telemetry();
                     self.reset_school_tracker_if_active();
+                    self.sync_directorscut_for_drive_load();
                     self.reload_gpu_scene(new_scene);
                     self.keys_down.clear();
                     self.input_mgr.reset_steering_state();
@@ -14423,6 +14666,7 @@ impl ViewerApp {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
+                        self.sync_directorscut_for_replay_load();
                         self.sync_telemetry_runtime_status();
                         self.set_window_title(initial_title);
                         self.reload_gpu_scene(new_scene);
@@ -14557,6 +14801,7 @@ impl ViewerApp {
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
+                        self.sync_directorscut_for_replay_load();
                         self.sync_telemetry_runtime_status();
                         self.set_window_title(initial_title);
                         self.reload_gpu_scene(new_scene);
@@ -14881,6 +15126,7 @@ impl ViewerApp {
                                         Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                                     self.rig = None;
                                     self.replay_rig = Some(new_rrig);
+                                    self.sync_directorscut_for_replay_load();
                                     self.sync_telemetry_runtime_status();
                                     self.set_window_title(initial_title);
                                     self.reload_gpu_scene(new_scene);
@@ -15172,6 +15418,45 @@ impl ViewerApp {
                 self.input_mgr.stop_ffb();
             }
             self.menu.tick_service_park(dt);
+            let in_fe_dc = self.is_in_frontend_dc_page();
+            if !in_fe_dc && self.directors_cut.core.memorial_active {
+                self.directors_cut.core.memorial_active = false;
+            }
+            if in_fe_dc && self.directors_cut.core.memorial_active {
+                let (mdx, mdy) = std::mem::take(&mut self.dc_pending_mouse_delta);
+                let wheel = std::mem::take(&mut self.dc_pending_wheel);
+                let aspect = self.width as f32 / self.height.max(1) as f32;
+                let dc_ctx = DcFrameContext {
+                    dt_s: dt,
+                    replay_time_s: 0.0,
+                    replay_speed: 1.0,
+                    replay_paused: false,
+                    is_replay: false,
+                    is_driving_or_replay: false,
+                    is_btb_stage: false,
+                    stage_id: 0,
+                    car_slot: 0,
+                    aspect,
+                    window_focused: self.window_focused,
+                    car: DcCarSample {
+                        origin_phys: Vec3::ZERO,
+                        orientation_phys: glam::Quat::IDENTITY,
+                        stage_dist_m: 0.0,
+                    },
+                    car_chase_offset: None,
+                    car_helmet_ahead: None,
+                    car_autofov_ahead: None,
+                };
+                let dc_input = DcFreecamInput {
+                    lmb_held: self.dc_lmb_held,
+                    rmb_held: self.dc_rmb_held,
+                    mouse_dx: mdx,
+                    mouse_dy: mdy,
+                    wheel_steps: wheel,
+                    ..Default::default()
+                };
+                self.directors_cut.tick(&dc_ctx, dc_input, None);
+            }
             self.update_backdrop_scene(dt);
             let music_mode = if self.menu.in_service_park() {
                 MusicMode::ServicePark
@@ -15184,6 +15469,7 @@ impl ViewerApp {
                 audio.set_muted(rig.audio_muted);
                 audio.set_vehicle_paused(true);
                 audio.set_music_mode(music_mode);
+                audio.set_dc_ambient_sound(None);
             }
             if let Some(rrig) = self.replay_rig.as_mut()
                 && let Some(audio) = rrig.audio.as_mut()
@@ -15191,6 +15477,7 @@ impl ViewerApp {
                 audio.set_muted(rrig.audio_muted);
                 audio.set_vehicle_paused(true);
                 audio.set_music_mode(music_mode);
+                audio.set_dc_ambient_sound(None);
             }
             if let Some(audio) = self.menu_audio.as_mut() {
                 audio.set_vehicle_paused(true);
@@ -15200,7 +15487,8 @@ impl ViewerApp {
             let attract_eligible = self.menu.active_tab == MenuTab::SingleStage
                 && self.rig.is_none()
                 && self.replay_rig.is_none()
-                && !self.menu.is_capturing_input();
+                && !self.menu.is_capturing_input()
+                && !self.directors_cut.core.memorial_active;
             if attract_eligible && self.input_mgr.poll_any_gamepad_activity() {
                 let _ = self.attract_daemon.on_user_input(false);
             }
@@ -15213,8 +15501,13 @@ impl ViewerApp {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_menu_map3d_yaw(self.menu.map3d_yaw_rad);
                 renderer.set_hud(None);
-                renderer.set_menu(Some(self.menu.to_overlay_state()));
+                if in_fe_dc && self.directors_cut.core.memorial_active {
+                    renderer.set_menu(None);
+                } else {
+                    renderer.set_menu(Some(self.menu.to_overlay_state()));
+                }
             }
+            self.sync_directorscut_overlay_to_renderer();
             self.sync_display_plugins_to_renderer(0.0);
             return;
         }
@@ -15340,7 +15633,7 @@ impl ViewerApp {
                 if let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
                     && let Some(renderer) = self.renderer.as_mut()
                 {
-                    sync_renderer_to_replay_pose_with_pause(
+                    sync_renderer_to_replay_pose_with_dc(
                         renderer,
                         rrig,
                         &pose,
@@ -15350,6 +15643,7 @@ impl ViewerApp {
                         replay_cam_view,
                         self.active_custom_camera.as_deref(),
                         pause_overlay,
+                        Some(&self.directors_cut.core),
                     );
                     if clean_freeze {
                         renderer.set_hud(None);
@@ -15363,6 +15657,7 @@ impl ViewerApp {
                 }
             }
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_directorscut_overlay_to_renderer();
             self.sync_display_plugins_to_renderer(0.0);
             return;
         }
@@ -15442,6 +15737,7 @@ impl ViewerApp {
                 self.camera_editor = None;
             }
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_directorscut_overlay_to_renderer();
             self.sync_display_plugins_to_renderer(0.0);
             return;
         }
@@ -15544,9 +15840,6 @@ impl ViewerApp {
                 }
                 if let Some(rrig) = self.replay_rig.as_mut() {
                     rrig.player.paused = !rrig.player.paused;
-                    if !rrig.player.paused {
-                        rrig.director_pose_edited = false;
-                    }
                 }
             }
             if joy.cycle_cam {
@@ -15557,13 +15850,11 @@ impl ViewerApp {
             }
             self.apply_pacenote_lead_hotkey_delta(joy.pacenote_earlier, joy.pacenote_later);
         }
-        if self
-            .replay_rig
-            .as_ref()
-            .is_some_and(|rrig| {
-                (!rrig.director_active && rrig.cam_mode == DriveCameraMode::FreeFly)
-                    || (rrig.director_active && (rrig.director_track.is_empty() || rrig.player.paused))
-            })
+        if !self.directors_cut.core.active
+            && self
+                .replay_rig
+                .as_ref()
+                .is_some_and(|rrig| rrig.cam_mode == DriveCameraMode::FreeFly)
         {
             self.update_free_camera(dt);
         }
@@ -15660,12 +15951,72 @@ impl ViewerApp {
                     }
                 }
 
-                if let Some((_, rem_s)) = rrig.director_status_flash.as_mut() {
-                    *rem_s -= dt;
-                    if *rem_s <= 0.0 {
-                        rrig.director_status_flash = None;
-                    }
-                }
+                // Tick 1:1 `DirectorsCut.dll` plugin state (`0x1001b830`, `0x1004f5b0`) using
+                // current + time-offset replay car poses (Chase delay, Helmet look-ahead, AutoFOV).
+                let dc_car_now = dc_car_sample_from_replay_pose(
+                    &pose,
+                    &rrig.driveline,
+                    Some(proj.distance_m),
+                );
+                let dc_stage_spec = rrig.player.recording.header.stage_spec.as_str();
+                let dc_stage_id =
+                    rbr_formats::splash::track_id_from_stage_spec(dc_stage_spec).unwrap_or(0);
+                let dc_is_btb = dc_stage_spec.to_ascii_lowercase().contains("rx_content");
+                let dc_car_slot = resolve_car_slot_from_cars_ini(
+                    &self.cli.game_root,
+                    &rrig.player.recording.header.car_path,
+                )
+                .unwrap_or(0) as u32;
+                let chase_settings = self.directors_cut.core.settings();
+                let chase_offset_t = match chase_settings.chase_mode {
+                    DcChaseMode::Behind => pose.frame.time_s - chase_settings.chase_delay_s,
+                    DcChaseMode::Ahead => pose.frame.time_s + chase_settings.chase_delay_s,
+                };
+                let helmet_ahead_t = pose.frame.time_s + chase_settings.look_ahead_time_s;
+                let autofov_ahead_t = pose.frame.time_s + 0.5;
+                let dc_car_chase_offset = rrig
+                    .player
+                    .sample_at(chase_offset_t)
+                    .map(|p| dc_car_sample_from_replay_pose(&p, &rrig.driveline, None));
+                let dc_car_helmet_ahead = rrig
+                    .player
+                    .sample_at(helmet_ahead_t)
+                    .map(|p| dc_car_sample_from_replay_pose(&p, &rrig.driveline, None));
+                let dc_car_autofov_ahead = rrig
+                    .player
+                    .sample_at(autofov_ahead_t)
+                    .map(|p| dc_car_sample_from_replay_pose(&p, &rrig.driveline, None));
+                let (mdx, mdy) = std::mem::take(&mut self.dc_pending_mouse_delta);
+                let wheel = std::mem::take(&mut self.dc_pending_wheel);
+                let dc_aspect = self.width as f32 / self.height.max(1) as f32;
+                let dc_ctx = DcFrameContext {
+                    dt_s: dt,
+                    replay_time_s: pose.frame.time_s,
+                    replay_speed: rrig.player.speed_scale,
+                    replay_paused: rrig.player.paused,
+                    is_replay: true,
+                    is_driving_or_replay: true,
+                    is_btb_stage: dc_is_btb,
+                    stage_id: dc_stage_id,
+                    car_slot: dc_car_slot,
+                    aspect: dc_aspect,
+                    window_focused: self.window_focused,
+                    car: dc_car_now,
+                    car_chase_offset: dc_car_chase_offset,
+                    car_helmet_ahead: dc_car_helmet_ahead,
+                    car_autofov_ahead: dc_car_autofov_ahead,
+                };
+                let dc_input = DcFreecamInput {
+                    lmb_held: self.dc_lmb_held,
+                    rmb_held: self.dc_rmb_held,
+                    mouse_dx: mdx,
+                    mouse_dy: mdy,
+                    wheel_steps: wheel,
+                    ..Default::default()
+                };
+                self.directors_cut
+                    .tick(&dc_ctx, dc_input, Some(&rrig.driveline));
+                let dc_active = self.directors_cut.core.active;
 
                 // Compute replay camera FIRST so 3D distance, cone angle, Doppler, and pan reflect
                 // the current frame's actual listener pose.
@@ -15677,30 +16028,17 @@ impl ViewerApp {
                     .effective_car_ini
                     .as_ref()
                     .or(self.scene.car_ini.as_ref());
-                if rrig.director_active {
+                if dc_active {
                     rrig.last_tv_frame = None;
-                    let car_target = pose.render_cog_pos + Vec3::Y * 0.55;
-                    if !rrig.director_track.is_empty()
-                        && !(rrig.player.paused && rrig.director_pose_edited)
-                        && let Some(sample) =
-                            rrig.director_track.evaluate(pose.frame.time_s, Some(car_target))
-                    {
-                        self.camera = Camera::look_at_with_up(
-                            sample.eye_render,
-                            sample.eye_render + sample.look_dir,
-                            sample.up_render,
-                            sample.fov_deg,
-                        );
-                        rrig.director_fov_deg = sample.fov_deg;
-                        rrig.director_roll_deg = sample.roll_deg;
-                        rrig.director_focus_dist_m = sample.authored_focus_dist_m;
-                        rrig.director_dof_strength = sample.dof_strength;
-                        rrig.director_target_mode = sample.target_mode;
-                    } else {
-                        self.camera.fov_x_deg = rrig.director_fov_deg;
-                        self.camera.up =
-                            rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
-                    }
+                    let (eye, right, up, fwd) = self.directors_cut.core.pose.to_render_basis();
+                    self.camera = Camera::from_basis(
+                        eye,
+                        right,
+                        up,
+                        fwd,
+                        self.directors_cut.core.pose.fov_deg,
+                        self.directors_cut.core.pose.effective_near,
+                    );
                 } else if let Some(custom_def) = replay_custom_cam {
                     rrig.last_tv_frame = None;
                     let aspect = self.width as f32 / self.height.max(1) as f32;
@@ -15845,15 +16183,30 @@ impl ViewerApp {
                 let eff_replay_cam_mode = effective_drive_camera_mode(
                     rrig.cam_mode,
                     rrig.last_tv_frame,
-                    rrig.director_active,
+                    dc_active,
                 );
-                let replay_cam_view = resolve_camera_view_state(
-                    eff_replay_cam_mode,
-                    replay_eff_ini,
-                    replay_custom_cam.as_ref(),
-                    rrig.director_active,
-                    self.menu.cockpit_config.visibility,
-                );
+                let replay_cam_view = if dc_active {
+                    let show_internals = self.directors_cut.core.show_internals();
+                    let hide_driver =
+                        show_internals && self.directors_cut.core.active_cam == DcCameraId::Helmet;
+                    let show_windscreen = show_internals
+                        && self.menu.cockpit_config.visibility.windscreen
+                            != rbr_render::CockpitPartVisibility::Hide;
+                    ResolvedCameraViewState {
+                        hide_driver,
+                        interior_shell: show_internals,
+                        show_windscreen,
+                        audio_interior: self.directors_cut.core.set_internals_sound(),
+                    }
+                } else {
+                    resolve_camera_view_state(
+                        eff_replay_cam_mode,
+                        replay_eff_ini,
+                        replay_custom_cam.as_ref(),
+                        false,
+                        self.menu.cockpit_config.visibility,
+                    )
+                };
                 let interior = replay_cam_view.audio_interior;
                 let to_cam = self.camera.eye - pose.render_cog_pos;
                 let cam_dist_m = if interior { 0.5 } else { to_cam.length() };
@@ -15868,7 +16221,7 @@ impl ViewerApp {
                         .acos()
                         .to_degrees()
                 };
-                let doppler_ratio = if (rrig.director_active
+                let doppler_ratio = if (dc_active
                     || matches!(
                         eff_replay_cam_mode,
                         DriveCameraMode::TracksideTv | DriveCameraMode::TracksideHero
@@ -15964,7 +16317,7 @@ impl ViewerApp {
                     } else {
                         audio.set_spatial_acoustics(0.0, 0.0, doppler_ratio);
                     }
-                    let tv_active = !rrig.director_active
+                    let tv_active = !dc_active
                         && rrig.cam_mode == DriveCameraMode::TracksideTv
                         && rrig.last_tv_frame.is_some_and(|tv| !tv.is_car_cut());
                     let heli_lvl = rrig
@@ -15974,9 +16327,12 @@ impl ViewerApp {
                     // Retail `RBR!0x004d5891..0x004d58ac`: TV Replay Helicopter cam (mode 8) plays
                     // head-relative `heli_r.wav` (`heli_cockpit = true`).
                     audio.set_tv_camera_audio(tv_active, heli_lvl, heli_lvl > 0.0);
+                    audio.set_dc_ambient_sound(dc_ambient_slot_from_wav(
+                        self.directors_cut.core.active_ambient_wav(rrig.player.paused),
+                    ));
                     if let Some(tv) = rrig
                         .last_tv_frame
-                        .filter(|_| !rrig.director_active && rrig.cam_mode == DriveCameraMode::TracksideTv)
+                        .filter(|_| !dc_active && rrig.cam_mode == DriveCameraMode::TracksideTv)
                     {
                         if rrig.siren_state.evaluate_tv_cut(
                             tv.active_cam_id,
@@ -15996,7 +16352,7 @@ impl ViewerApp {
                         );
                     let replay_engine_cam_scale = retail_engine_cam_scale_for_mode(
                         eff_replay_cam_mode,
-                        rrig.director_active,
+                        dc_active,
                         replay_custom_cam.as_ref().map(|c| !c.show_exterior),
                     );
                     audio.set_engine_cam_scale(replay_engine_cam_scale);
@@ -16072,7 +16428,7 @@ impl ViewerApp {
                     } else {
                         dt * rrig.player.speed_scale
                     };
-                    sync_renderer_to_replay_pose_with_cam(
+                    sync_renderer_to_replay_pose_with_dc(
                         renderer,
                         rrig,
                         &pose,
@@ -16081,6 +16437,8 @@ impl ViewerApp {
                         Some(&self.menu),
                         Some(replay_cam_view),
                         self.active_custom_camera.as_deref(),
+                        None,
+                        Some(&self.directors_cut.core),
                     );
                 }
                 let needs_title = self.last_window_title.is_empty()
@@ -16090,6 +16448,7 @@ impl ViewerApp {
                         rrig,
                         Some(&pose),
                         self.active_custom_camera.as_deref(),
+                        dc_active,
                     );
                     if let Some(w) = &self.window {
                         w.set_title(&title);
@@ -16100,14 +16459,16 @@ impl ViewerApp {
             } else {
                 // Empty interactive replay (0 frames): pause audio, present a clear warning banner
                 // & status message instead of silently freezing on the start pose.
+                let dc_active = self.directors_cut.core.active;
                 if let Some(audio) = rrig.audio.as_mut() {
                     audio.set_muted(rrig.audio_muted);
                     audio.set_vehicle_paused(true);
                     audio.set_music_mode(MusicMode::Replay);
+                    audio.set_dc_ambient_sound(None);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
-                    let mut empty_hud = build_empty_replay_hud_state(rrig);
-                    if !rrig.director_active
+                    let mut empty_hud = build_empty_replay_hud_state(rrig, dc_active);
+                    if !dc_active
                         && let Some(custom) = self.active_custom_camera.as_deref()
                     {
                         empty_hud.camera_label = custom.to_ascii_uppercase();
@@ -16121,6 +16482,7 @@ impl ViewerApp {
                     rrig,
                     None,
                     self.active_custom_camera.as_deref(),
+                    dc_active,
                 );
                 if self.last_window_title != title {
                     if let Some(w) = &self.window {
@@ -16131,6 +16493,7 @@ impl ViewerApp {
                 }
             }
             self.apply_camera_interior_and_editor_to_renderer();
+            self.sync_directorscut_overlay_to_renderer();
             self.sync_display_plugins_to_renderer(dt);
             return;
         }
@@ -16800,18 +17163,34 @@ impl ViewerApp {
                 rig.last_tv_frame = None;
                 None
             };
+            let dc_active_drive = self.directors_cut.core.active;
             let eff_live_cam_mode = effective_drive_camera_mode(
                 rig.cam_mode,
                 active_tv_frame,
-                external_cinematic_cam,
+                external_cinematic_cam || dc_active_drive,
             );
-            let live_cam_view = resolve_camera_view_state(
-                eff_live_cam_mode,
-                drive_eff_ini_pre,
-                drive_custom_cam_pre.as_ref(),
-                external_cinematic_cam,
-                self.menu.cockpit_config.visibility,
-            );
+            let live_cam_view = if dc_active_drive {
+                let show_internals = self.directors_cut.core.show_internals();
+                let hide_driver =
+                    show_internals && self.directors_cut.core.active_cam == DcCameraId::Helmet;
+                let show_windscreen = show_internals
+                    && self.menu.cockpit_config.visibility.windscreen
+                        != rbr_render::CockpitPartVisibility::Hide;
+                ResolvedCameraViewState {
+                    hide_driver,
+                    interior_shell: show_internals,
+                    show_windscreen,
+                    audio_interior: self.directors_cut.core.set_internals_sound(),
+                }
+            } else {
+                resolve_camera_view_state(
+                    eff_live_cam_mode,
+                    drive_eff_ini_pre,
+                    drive_custom_cam_pre.as_ref(),
+                    external_cinematic_cam,
+                    self.menu.cockpit_config.visibility,
+                )
+            };
             let interior = live_cam_view.audio_interior;
             let wheel_fx = build_wheel_effect_inputs(
                 &rig.sim,
@@ -17268,7 +17647,55 @@ impl ViewerApp {
                 .effective_car_ini
                 .as_ref()
                 .or(self.scene.car_ini.as_ref());
-            if rig.session.is_rescue_helicopter_active()
+            if self.directors_cut.core.active || self.directors_cut.core.toast.is_some() {
+                let dc_car_now = dc_car_sample_from_driving_rig(rig);
+                let dc_stage_id = rbr_formats::splash::track_id_from_stage_spec(&rig.stage_spec)
+                    .unwrap_or(rig.session.stage_index as u32);
+                let dc_is_btb = rig.stage_spec.to_ascii_lowercase().contains("rx_content");
+                let dc_car_slot =
+                    resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc).unwrap_or(0)
+                        as u32;
+                let (mdx, mdy) = std::mem::take(&mut self.dc_pending_mouse_delta);
+                let wheel = std::mem::take(&mut self.dc_pending_wheel);
+                let dc_ctx = DcFrameContext {
+                    dt_s: drive_dt,
+                    replay_time_s: rig.session.total_time_s(),
+                    replay_speed: 1.0,
+                    replay_paused: false,
+                    is_replay: false,
+                    is_driving_or_replay: true,
+                    is_btb_stage: dc_is_btb,
+                    stage_id: dc_stage_id,
+                    car_slot: dc_car_slot,
+                    aspect: self.width as f32 / self.height.max(1) as f32,
+                    window_focused: self.window_focused,
+                    car: dc_car_now,
+                    car_chase_offset: None,
+                    car_helmet_ahead: None,
+                    car_autofov_ahead: None,
+                };
+                let dc_input = DcFreecamInput {
+                    lmb_held: self.dc_lmb_held,
+                    rmb_held: self.dc_rmb_held,
+                    mouse_dx: mdx,
+                    mouse_dy: mdy,
+                    wheel_steps: wheel,
+                    ..Default::default()
+                };
+                self.directors_cut
+                    .tick(&dc_ctx, dc_input, Some(&rig.session.driveline));
+            }
+            if self.directors_cut.core.active {
+                let (eye, right, up, fwd) = self.directors_cut.core.pose.to_render_basis();
+                self.camera = Camera::from_basis(
+                    eye,
+                    right,
+                    up,
+                    fwd,
+                    self.directors_cut.core.pose.fov_deg,
+                    self.directors_cut.core.pose.effective_near,
+                );
+            } else if rig.session.is_rescue_helicopter_active()
                 && let Some(heli) = rescue_heli_pose
             {
                 // Retail Mode-8 Rescue Helicopter observer camera (`RBR!0x0049bc90` + `0x00485010`):
@@ -17579,6 +18006,9 @@ impl ViewerApp {
                     (lvl, lvl > 0.0)
                 };
                 audio.set_tv_camera_audio(tv_active, heli_lvl, heli_cockpit);
+                audio.set_dc_ambient_sound(dc_ambient_slot_from_wav(
+                    self.directors_cut.core.active_ambient_wav(false),
+                ));
                 if let Some(tv) = active_tv_frame {
                     if rig.siren_state.evaluate_tv_cut(
                         tv.active_cam_id,
@@ -17731,6 +18161,7 @@ impl ViewerApp {
             self.flush_active_telemetry_recorder(status_label);
         }
         self.apply_camera_interior_and_editor_to_renderer();
+        self.sync_directorscut_overlay_to_renderer();
         self.sync_display_plugins_to_renderer(drive_dt);
     }
 
@@ -17913,6 +18344,7 @@ impl ViewerApp {
                 self.rig.as_ref(),
                 self.replay_rig.as_ref(),
                 self.active_custom_camera.is_some(),
+                self.directors_cut.core.active,
             );
             if let Some(car_rpy) = onboard_euler {
                 let _ = self.vr_horizon_lock.step(
@@ -18090,17 +18522,6 @@ impl ViewerApp {
         }
         if delta.length_squared() > 0.0 {
             self.camera.eye += delta.normalize() * speed * dt;
-            if let Some(rrig) = self.replay_rig.as_mut()
-                && rrig.director_active
-                && rrig.player.paused
-            {
-                rrig.director_pose_edited = true;
-            }
-        }
-        if let Some(rrig) = self.replay_rig.as_ref()
-            && rrig.director_active
-        {
-            self.camera.up = rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
         }
     }
 
@@ -18113,6 +18534,13 @@ impl ViewerApp {
     ) -> bool {
         match state {
             ElementState::Pressed => {
+                // Keep `DirectorsCut` modifier state (`Shift`/`Ctrl`/`Alt`) synchronized without
+                // swallowing modifier keys themselves.
+                if let Some(vk) = keycode_to_dc_vk(code)
+                    && matches!(vk, dc_vk::SHIFT | dc_vk::CTRL | dc_vk::ALT)
+                {
+                    self.directors_cut.hotkeys_mgr.on_key_down(vk);
+                }
                 if !repeat && self.attract_daemon.on_user_input(code == KeyCode::Escape) {
                     self.abort_attract_demo_to_menu();
                     return false;
@@ -18157,7 +18585,11 @@ impl ViewerApp {
                         self.cycle_gauger_hotkey();
                         return false;
                     }
-                    if !repeat && code == KeyCode::F8 && !f8_modal_blocked {
+                    if !repeat
+                        && code == KeyCode::F8
+                        && !f8_modal_blocked
+                        && !self.directors_cut.core.active
+                    {
                         self.triples_tuning_overlay.open = !self.triples_tuning_overlay.open;
                         if self.triples_tuning_overlay.open {
                             self.menu.display_plugins.triples_enabled = true;
@@ -18260,6 +18692,33 @@ impl ViewerApp {
                     return self.handle_setup_key_event_headless(code, None, state, repeat);
                 }
                 if self.menu.open {
+                    if self.is_in_frontend_dc_page() {
+                        if !repeat
+                            && code == KeyCode::Escape
+                            && self.directors_cut.core.memorial_active
+                        {
+                            self.directors_cut.core.toggle_memorial();
+                            self.sync_directorscut_overlay_to_renderer();
+                            return false;
+                        }
+                        if let Some(vk) = keycode_to_dc_vk(code)
+                            && !matches!(vk, dc_vk::SHIFT | dc_vk::CTRL | dc_vk::ALT)
+                            && (self.directors_cut.on_key_down(vk, true, false)
+                                || (self.directors_cut.core.memorial_active
+                                    && matches!(
+                                        code,
+                                        KeyCode::KeyE
+                                            | KeyCode::KeyD
+                                            | KeyCode::KeyS
+                                            | KeyCode::KeyF
+                                            | KeyCode::KeyT
+                                            | KeyCode::KeyG
+                                            | KeyCode::KeyR
+                                    )))
+                        {
+                            return false;
+                        }
+                    }
                     if repeat
                         && (self.menu.is_capturing_input()
                             || matches!(
@@ -18413,6 +18872,7 @@ impl ViewerApp {
                         self.play_ui_sfx(UiSfxKind::Back);
                         self.input_mgr.stop_ffb();
                         self.reset_mouse_drag();
+                        self.directors_cut.on_focus_lost();
                         self.pause_menu_open = true;
                         self.pause_menu_force_overlay = false;
                         self.pause_menu_selected = 0;
@@ -18427,6 +18887,7 @@ impl ViewerApp {
                         self.input_mgr.stop_ffb();
                         self.reset_mouse_drag();
                         self.reset_replay_scrub_drag();
+                        self.directors_cut.on_focus_lost();
                         if self.menu.retail_fe.enabled {
                             // Retail `GM[25/26]` Replay Pause overlay!
                             self.pause_menu_open = true;
@@ -18443,6 +18904,34 @@ impl ViewerApp {
                     }
                     return true;
                 }
+                // 1:1 `DirectorsCut.dll` keyboard interception during Replay & Driving (after Esc
+                // pause & modals, while keeping RBR native `CycleCamera` (`C`) always able to
+                // deactivate DC cleanly per `DirectorsCut.dll!0x1001a810(1)`).
+                if (self.replay_rig.is_some() || self.rig.is_some())
+                    && !self.attract_daemon.active
+                    && let Some(vk) = keycode_to_dc_vk(code)
+                    && !matches!(vk, dc_vk::SHIFT | dc_vk::CTRL | dc_vk::ALT)
+                {
+                    let is_replay = self.replay_rig.is_some();
+                    let is_rbr_cycle_cam = if is_replay {
+                        let bound = !self
+                            .input_mgr
+                            .binding_name(BindAction::CycleCamera)
+                            .trim()
+                            .is_empty();
+                        if bound {
+                            self.input_mgr.matches_action(BindAction::CycleCamera, code)
+                        } else {
+                            code == KeyCode::KeyC
+                        }
+                    } else {
+                        self.input_mgr.matches_action(BindAction::CycleCamera, code)
+                    };
+                    if !is_rbr_cycle_cam && self.directors_cut.on_key_down(vk, false, is_replay) {
+                        return false;
+                    }
+                }
+
                 if !repeat && code == KeyCode::Tab {
                     // `T4A-R1-F1-CAMPAIGN-ESCAPE` + `T4A-R2-F1-REPLAY-TAB-BYPASS`: Block direct `Tab`
                     // menu escape during an active stage OR replay in retail frontend (and in live
@@ -18510,9 +18999,6 @@ impl ViewerApp {
                         KeyCode::Space if !repeat => {
                             if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.player.paused = !rrig.player.paused;
-                                if !rrig.player.paused {
-                                    rrig.director_pose_edited = false;
-                                }
                             }
                             return false;
                         }
@@ -18625,147 +19111,6 @@ impl ViewerApp {
                             }
                             return false;
                         }
-                        // Replay Director spline/keyframe & DOF shortcuts (conflict-free):
-                        KeyCode::KeyG if !repeat => {
-                            let next_active = self
-                                .replay_rig
-                                .as_ref()
-                                .is_some_and(|r| !r.director_active);
-                            self.set_replay_director_active(next_active);
-                            return false;
-                        }
-                        KeyCode::KeyK if !repeat => {
-                            self.director_upsert_current_keyframe();
-                            return false;
-                        }
-                        KeyCode::Delete | KeyCode::Backspace if !repeat => {
-                            self.director_delete_near_keyframe();
-                            return false;
-                        }
-                        KeyCode::BracketLeft if !repeat => {
-                            self.director_jump_keyframe(false);
-                            return false;
-                        }
-                        KeyCode::BracketRight if !repeat => {
-                            self.director_jump_keyframe(true);
-                            return false;
-                        }
-                        KeyCode::KeyT if !repeat => {
-                            if let Some(rrig) = self.replay_rig.as_mut() {
-                                rrig.director_target_mode = rrig.director_target_mode.toggle();
-                                if rrig.director_active && rrig.player.paused {
-                                    rrig.director_pose_edited = true;
-                                }
-                            }
-                            return false;
-                        }
-                        KeyCode::KeyO => {
-                            self.director_adjust_fov(-4.0);
-                            return false;
-                        }
-                        KeyCode::KeyP => {
-                            self.director_adjust_fov(4.0);
-                            return false;
-                        }
-                        KeyCode::KeyZ => {
-                            let step = if self.keys_down.contains(&KeyCode::ShiftLeft)
-                                || self.keys_down.contains(&KeyCode::ShiftRight)
-                            {
-                                -1.0
-                            } else {
-                                -5.0
-                            };
-                            self.director_adjust_roll(step, false);
-                            return false;
-                        }
-                        KeyCode::KeyX => {
-                            let step = if self.keys_down.contains(&KeyCode::ShiftLeft)
-                                || self.keys_down.contains(&KeyCode::ShiftRight)
-                            {
-                                1.0
-                            } else {
-                                5.0
-                            };
-                            self.director_adjust_roll(step, false);
-                            return false;
-                        }
-                        KeyCode::Digit0 if !repeat => {
-                            self.director_adjust_roll(0.0, true);
-                            return false;
-                        }
-                        KeyCode::Semicolon => {
-                            if let Some(rrig) = self.replay_rig.as_mut() {
-                                rrig.director_dof_strength =
-                                    (rrig.director_dof_strength - 0.10).clamp(0.0, 1.0);
-                                if rrig.director_active && rrig.player.paused {
-                                    rrig.director_pose_edited = true;
-                                }
-                            }
-                            return false;
-                        }
-                        KeyCode::Quote => {
-                            if let Some(rrig) = self.replay_rig.as_mut() {
-                                rrig.director_dof_strength =
-                                    (rrig.director_dof_strength + 0.10).clamp(0.0, 1.0);
-                                if rrig.director_active && rrig.player.paused {
-                                    rrig.director_pose_edited = true;
-                                }
-                            }
-                            return false;
-                        }
-                        KeyCode::KeyJ => {
-                            let cam_eye = self.camera.eye;
-                            if let Some(rrig) = self.replay_rig.as_mut() {
-                                let base = if rrig.director_focus_dist_m > 1e-4 {
-                                    rrig.director_focus_dist_m
-                                } else {
-                                    rrig.prev_replay_pos_r
-                                        .map_or(12.0, |p| (p - cam_eye).length())
-                                        .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M)
-                                };
-                                rrig.director_focus_dist_m =
-                                    (base * 0.85).clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M);
-                                if rrig.director_active && rrig.player.paused {
-                                    rrig.director_pose_edited = true;
-                                }
-                            }
-                            return false;
-                        }
-                        KeyCode::KeyL => {
-                            let cam_eye = self.camera.eye;
-                            if let Some(rrig) = self.replay_rig.as_mut() {
-                                let base = if rrig.director_focus_dist_m > 1e-4 {
-                                    rrig.director_focus_dist_m
-                                } else {
-                                    rrig.prev_replay_pos_r
-                                        .map_or(12.0, |p| (p - cam_eye).length())
-                                        .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M)
-                                };
-                                rrig.director_focus_dist_m =
-                                    (base * 1.18).clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M);
-                                if rrig.director_active && rrig.player.paused {
-                                    rrig.director_pose_edited = true;
-                                }
-                            }
-                            return false;
-                        }
-                        KeyCode::KeyF if !repeat => {
-                            let cam_eye = self.camera.eye;
-                            if let Some(rrig) = self.replay_rig.as_mut() {
-                                if rrig.director_focus_dist_m > 1e-4 {
-                                    rrig.director_focus_dist_m = 0.0;
-                                } else {
-                                    rrig.director_focus_dist_m = rrig
-                                        .prev_replay_pos_r
-                                        .map_or(12.0, |p| (p - cam_eye).length())
-                                        .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M);
-                                }
-                                if rrig.director_active && rrig.player.paused {
-                                    rrig.director_pose_edited = true;
-                                }
-                            }
-                            return false;
-                        }
                         KeyCode::F5 if !repeat => {
                             let shift_held = self.modifiers.shift_key()
                                 || self.keys_down.contains(&KeyCode::ShiftLeft)
@@ -18775,13 +19120,7 @@ impl ViewerApp {
                                     renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
                                 }
                                 self.menu.status_message = Some("IMAGE FILTER: OFF".to_string());
-                            } else {
-                                self.director_save_cut();
                             }
-                            return false;
-                        }
-                        KeyCode::F9 if !repeat => {
-                            self.director_reload_cut();
                             return false;
                         }
                         _ => {}
@@ -18805,6 +19144,13 @@ impl ViewerApp {
                             return false;
                         }
                         if self.input_mgr.matches_action(BindAction::CycleCamera, code) {
+                            if self.directors_cut.core.active {
+                                self.directors_cut.core.deactivate();
+                                self.camera.up = Vec3::Y;
+                                self.camera.clear_explicit_basis();
+                                self.sync_directorscut_overlay_to_renderer();
+                                return false;
+                            }
                             let shift_held = self.modifiers.shift_key()
                                 || self.keys_down.contains(&KeyCode::ShiftLeft)
                                 || self.keys_down.contains(&KeyCode::ShiftRight);
@@ -19158,6 +19504,67 @@ impl ViewerApp {
             }
             ElementState::Released => {
                 self.keys_down.remove(&code);
+                if let Some(vk) = keycode_to_dc_vk(code) {
+                    if matches!(vk, dc_vk::SHIFT | dc_vk::CTRL | dc_vk::ALT) {
+                        self.directors_cut.hotkeys_mgr.on_key_up(vk);
+                    } else {
+                        let in_fe_dc = self.is_in_frontend_dc_page();
+                        let dc_input_allowed = self.active_load.is_none()
+                            && self.setup_overlay.is_none()
+                            && !self.pause_menu_open
+                            && self.pacenote_editor.is_none()
+                            && self.camera_editor.is_none()
+                            && !self.is_stage_results_open()
+                            && !self.attract_daemon.active
+                            && (in_fe_dc
+                                || (!self.menu.open
+                                    && (self.replay_rig.is_some() || self.rig.is_some())));
+                        if dc_input_allowed {
+                            let car = self.current_car_sample_for_dc();
+                            let stage_id = self.current_stage_id_for_dc();
+                            let is_replay = self.replay_rig.is_some() && !in_fe_dc;
+                            let handled = if let Some(rrig) = self.replay_rig.as_ref() {
+                                self.directors_cut.on_key_up(
+                                    vk,
+                                    &car,
+                                    Some(&rrig.driveline),
+                                    stage_id,
+                                    is_replay,
+                                    in_fe_dc,
+                                )
+                            } else if let Some(rig) = self.rig.as_ref() {
+                                self.directors_cut.on_key_up(
+                                    vk,
+                                    &car,
+                                    Some(&rig.session.driveline),
+                                    stage_id,
+                                    false,
+                                    in_fe_dc,
+                                )
+                            } else {
+                                self.directors_cut
+                                    .on_key_up(vk, &car, None, stage_id, false, in_fe_dc)
+                            };
+                            if handled {
+                                if self.directors_cut.core.active
+                                    || self.directors_cut.core.memorial_active
+                                {
+                                    self.apply_directorscut_camera_pose();
+                                } else {
+                                    self.camera.up = Vec3::Y;
+                                    self.camera.clear_explicit_basis();
+                                    if self.replay_rig.is_some() || self.rig.is_some() {
+                                        self.evaluate_active_camera_snapshot();
+                                    }
+                                }
+                                self.apply_camera_interior_and_editor_to_renderer();
+                                self.sync_directorscut_overlay_to_renderer();
+                            }
+                        } else {
+                            self.directors_cut.hotkeys_mgr.on_key_up(vk);
+                        }
+                    }
+                }
             }
         }
         false
@@ -19563,7 +19970,27 @@ impl ApplicationHandler for ViewerApp {
                     }
                 }
                 self.mouse_dragging = state == ElementState::Pressed;
-                if !self.mouse_dragging {
+                self.dc_lmb_held = state == ElementState::Pressed;
+                if !self.mouse_dragging && !self.dc_rmb_held {
+                    self.last_cursor = None;
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.active_load.is_some()
+                    || self.setup_overlay.is_some()
+                    || self.pause_menu_open
+                    || self.camera_editor.is_some()
+                    || self.pacenote_editor.is_some()
+                {
+                    self.dc_rmb_held = false;
+                    return;
+                }
+                self.dc_rmb_held = state == ElementState::Pressed;
+                if !self.mouse_dragging && !self.dc_rmb_held {
                     self.last_cursor = None;
                 }
             }
@@ -19574,13 +20001,17 @@ impl ApplicationHandler for ViewerApp {
                 {
                     return;
                 }
-                if self.menu.open {
+                if self.menu.open && !self.directors_cut.core.memorial_active {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_mouse_wheel_headless(delta, scale_factor);
                 } else if self.pacenote_editor.is_some() {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_pacenote_editor_mouse_wheel_headless(delta, scale_factor);
-                } else if self.replay_rig.is_some() && !self.pause_menu_open {
+                } else if !self.pause_menu_open
+                    && (self.replay_rig.is_some()
+                        || self.directors_cut.core.active
+                        || self.directors_cut.core.memorial_active)
+                {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_replay_mouse_wheel_headless(delta, scale_factor);
                 }
@@ -19595,7 +20026,7 @@ impl ApplicationHandler for ViewerApp {
                 if self.setup_overlay.is_some() && self.handle_setup_mouse_move_headless(mx, my) {
                     return;
                 }
-                if self.menu.open {
+                if self.menu.open && !self.directors_cut.core.memorial_active {
                     let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
                     let generic = self.renderer.as_ref().and_then(|r| r.generic_hud_atlas());
                     self.menu
@@ -19638,7 +20069,9 @@ impl ApplicationHandler for ViewerApp {
                 if self.replay_rig.is_some() && self.handle_replay_mouse_move_headless(mx, my) {
                     return;
                 }
-                if self.mouse_dragging && !self.is_driving_controls_active() {
+                let dc_dragging = (self.dc_lmb_held || self.dc_rmb_held)
+                    && (self.directors_cut.core.active || self.directors_cut.core.memorial_active);
+                if dc_dragging || (self.mouse_dragging && !self.is_driving_controls_active()) {
                     if let Some((lx, ly)) = self.last_cursor {
                         let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                         self.apply_free_cam_drag_delta(
@@ -24353,6 +24786,7 @@ mod tests {
         replay_rig: Option<super::ReplayRig>,
     ) -> super::ViewerApp {
         let config_path = saves_dir.join("app_config.ini");
+        let dc_paths = rbr_formats::directorscut::DcPaths::new(Some(root), &saves_dir);
         let mut menu = super::LauncherMenu::new(root, saves_dir, None, None, "dry", false, true);
         menu.open = false;
         let initial_hud_config = menu.hud_config;
@@ -24443,6 +24877,11 @@ mod tests {
             triples_tuning_overlay: rbr_render::TriplesTuningOverlay::default(),
             triples_active_horizon_adj: None,
             last_triples_car_cam: None,
+            directors_cut: rbr_gameplay::DcController::new(dc_paths),
+            dc_lmb_held: false,
+            dc_rmb_held: false,
+            dc_pending_mouse_delta: (0.0, 0.0),
+            dc_pending_wheel: 0.0,
         }
     }
 
@@ -24745,15 +25184,6 @@ mod tests {
                 max_gear_idx: 7,
                 has_turbo: false,
                 wheel_radii_m: [0.315; 4],
-                director_active: false,
-                director_track: rbr_gameplay::ReplayDirectorTrack::default(),
-                director_pose_edited: false,
-                director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-                director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
-                director_roll_deg: 0.0,
-                director_focus_dist_m: 0.0,
-                director_dof_strength: 0.0,
-                director_status_flash: None,
                 replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
                 pacenotes: None,
                 mute_replay_pacenotes: true,
@@ -29063,7 +29493,7 @@ mod tests {
             empty_rrig.audio.is_none(),
             "--replay --screenshot must skip creating unused headless AudioEngine"
         );
-        let empty_hud = super::build_empty_replay_hud_state(&empty_rrig);
+        let empty_hud = super::build_empty_replay_hud_state(&empty_rrig, false);
         assert_eq!(
             empty_hud.banner.as_ref().map(|b| b.title.as_str()),
             Some("EMPTY REPLAY")
@@ -30477,15 +30907,6 @@ mod tests {
             max_gear_idx: 7,
             has_turbo: false,
             wheel_radii_m: [0.315; 4],
-            director_active: false,
-            director_track: rbr_gameplay::ReplayDirectorTrack::default(),
-            director_pose_edited: false,
-            director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-            director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
-            director_roll_deg: 0.0,
-            director_focus_dist_m: 0.0,
-            director_dof_strength: 0.0,
-            director_status_flash: None,
             replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
             pacenotes: None,
             mute_replay_pacenotes: true,
@@ -30736,9 +31157,6 @@ mod tests {
             },
             frames,
         };
-        let replay_key = rbr_gameplay::ReplayDirectorTrack::replay_key_for_recording(&rec);
-        let director_track =
-            rbr_gameplay::ReplayDirectorTrack::new("Maps/track-41_O", replay_key.clone());
         let rrig = super::ReplayRig {
             stage_name: "HARWOOD".to_string(),
             stage_condition: "dry".to_string(),
@@ -30773,15 +31191,6 @@ mod tests {
             max_gear_idx: 7,
             has_turbo: false,
             wheel_radii_m: [0.315; 4],
-            director_active: false,
-            director_track,
-            director_pose_edited: false,
-            director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-            director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
-            director_roll_deg: 0.0,
-            director_focus_dist_m: 0.0,
-            director_dof_strength: 0.0,
-            director_status_flash: None,
             replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
             pacenotes: None,
             mute_replay_pacenotes: true,
@@ -30811,112 +31220,115 @@ mod tests {
         cli.no_hud = false;
         let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, Some(rrig));
         app.menu.open = false;
+        app.sync_directorscut_for_replay_load();
 
-        // 1. Toggle DIRECTOR via `[G]` and verify trailing DIRECTOR camera pill is active.
+        let press_and_release = |app: &mut super::ViewerApp, code: KeyCode| {
+            let _ = app.handle_key_input_headless(code, ElementState::Pressed, false);
+            let _ = app.handle_key_input_headless(code, ElementState::Released, false);
+        };
+
+        // 1. Entering Replay shows the 7.0 s startup toast (`0x10023ed0`).
+        assert!(app.directors_cut.core.toast.is_some());
+        assert!(!app.directors_cut.core.active);
+
+        // 2. First `TAB` press/release with `skip_tutorial == false` launches the 10-page Tutorial
+        //    (`0x1008df50`), and pressing `Space` 10 times saves `skipTutorial = 1` + auto-activates DC!
+        press_and_release(&mut app, KeyCode::Tab);
+        assert!(app.directors_cut.tutorial.active);
+        assert!(!app.directors_cut.core.active);
+        for _ in 0..10 {
+            press_and_release(&mut app, KeyCode::Space);
+        }
+        assert!(!app.directors_cut.tutorial.active);
+        assert!(app.directors_cut.core.config.skip_tutorial);
+        assert!(app.directors_cut.core.active);
+        assert!(
+            tmp_saves.join("directorscut/config.dc.ini").is_file(),
+            "completing tutorial must persist config.dc.ini under <saves_dir>/directorscut/"
+        );
+
+        // 3. Trailing DIRECTOR camera pill is active in Replay Theater when DC is active.
         let dir_idx = super::DriveCameraMode::ALL.len();
-        assert!(!app.replay_rig.as_ref().unwrap().director_active);
-        let _ = app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false);
-        assert!(app.replay_rig.as_ref().unwrap().director_active);
-        let ov = super::build_replay_theater_overlay(app.replay_rig.as_ref().unwrap());
+        let ov = super::build_replay_theater_overlay_with_dc(
+            app.replay_rig.as_ref().unwrap(),
+            None,
+            Some(&app.directors_cut.core),
+        );
         assert_eq!(ov.cameras.len(), dir_idx + 1);
         assert_eq!(ov.cameras[dir_idx].label, "DIRECTOR");
         assert_eq!(ov.active_camera, dir_idx);
+        assert!(ov.director_badge.as_deref().is_some_and(|b| b.starts_with("DC:")));
 
-        // 2. Frame KF0 @ t=0.0 with roll +20°, FOV -8° (50°), DOF 0.40, Free mode, verify roll
-        //    survives mouse drag and WASD while paused!
-        app.camera.eye = glam::Vec3::new(10.0, 4.0, 10.0);
-        let _ = app.handle_key_input_headless(KeyCode::KeyT, ElementState::Pressed, false); // Free
-        assert_eq!(
-            app.replay_rig.as_ref().unwrap().director_target_mode,
-            rbr_gameplay::DirectorTargetMode::Free
-        );
-        let initial_fov = app.replay_rig.as_ref().unwrap().director_fov_deg;
-        for _ in 0..2 {
-            let _ = app.handle_key_input_headless(KeyCode::KeyO, ElementState::Pressed, false);
-        }
-        for _ in 0..4 {
-            let _ = app.handle_key_input_headless(KeyCode::KeyX, ElementState::Pressed, false);
-        }
-        for _ in 0..4 {
-            let _ = app.handle_key_input_headless(KeyCode::Quote, ElementState::Pressed, false);
-        }
-        assert!((app.replay_rig.as_ref().unwrap().director_roll_deg - 20.0).abs() < 1e-4);
-        assert!(
-            (app.replay_rig.as_ref().unwrap().director_fov_deg - (initial_fov - 8.0)).abs() < 1e-4
-        );
-        assert!((app.replay_rig.as_ref().unwrap().director_dof_strength - 0.40).abs() < 1e-4);
+        // 4. `TAB` / `Shift+TAB` cycle DC cameras; `Space` toggles Setup <-> Action mode;
+        //    `F1`/`F2` toggle mutually exclusive Help/Hotkeys; `F3` toggles Compass; `Ctrl+H` Debug Data.
+        let cam0 = app.directors_cut.core.active_cam;
+        press_and_release(&mut app, KeyCode::Tab);
+        assert_ne!(app.directors_cut.core.active_cam, cam0);
+        let _ = app.handle_key_input_headless(KeyCode::ShiftLeft, ElementState::Pressed, false);
+        press_and_release(&mut app, KeyCode::Tab);
+        let _ = app.handle_key_input_headless(KeyCode::ShiftLeft, ElementState::Released, false);
+        assert_eq!(app.directors_cut.core.active_cam, cam0);
 
-        app.apply_free_cam_drag_delta(40.0, -10.0, 1.0);
-        let expected_up_drag =
-            rbr_gameplay::rolled_up_vector(app.camera.forward(), 20.0);
-        assert!(
-            app.camera.up.dot(expected_up_drag) > 0.9999 && app.camera.up.y < 0.98,
-            "Director roll must survive mouse drag (up={:?}, expected={:?})",
-            app.camera.up,
-            expected_up_drag
-        );
-        app.keys_down.insert(KeyCode::KeyW);
-        app.update_free_camera(0.1);
-        app.keys_down.remove(&KeyCode::KeyW);
-        let expected_up_wasd =
-            rbr_gameplay::rolled_up_vector(app.camera.forward(), 20.0);
-        assert!(
-            app.camera.up.dot(expected_up_wasd) > 0.9999 && app.camera.up.y < 0.98,
-            "Director roll must survive WASD flight (up={:?}, expected={:?})",
-            app.camera.up,
-            expected_up_wasd
-        );
-        let _ = app.handle_key_input_headless(KeyCode::KeyK, ElementState::Pressed, false);
-        assert_eq!(app.replay_rig.as_ref().unwrap().director_track.len(), 1);
+        press_and_release(&mut app, KeyCode::Space);
+        assert!(app.directors_cut.core.is_action_mode);
+        press_and_release(&mut app, KeyCode::Space);
+        assert!(!app.directors_cut.core.is_action_mode);
 
-        // 3. Seek to t=4.0, toggle back to TrackCar, reset roll (`Digit0`), set manual focus (`J`/`L`/`F`), add KF1.
-        app.seek_replay_to(4.0);
-        app.camera.eye = glam::Vec3::new(28.0, 6.0, 22.0);
-        let _ = app.handle_key_input_headless(KeyCode::KeyT, ElementState::Pressed, false); // TrackCar
-        let _ = app.handle_key_input_headless(KeyCode::Digit0, ElementState::Pressed, false);
-        assert_eq!(app.replay_rig.as_ref().unwrap().director_roll_deg, 0.0);
-        let _ = app.handle_key_input_headless(KeyCode::KeyL, ElementState::Pressed, false);
-        assert!(app.replay_rig.as_ref().unwrap().director_focus_dist_m > 0.0);
-        let _ = app.handle_key_input_headless(KeyCode::KeyF, ElementState::Pressed, false);
-        assert_eq!(app.replay_rig.as_ref().unwrap().director_focus_dist_m, 0.0);
-        let _ = app.handle_key_input_headless(KeyCode::KeyK, ElementState::Pressed, false);
-        assert_eq!(app.replay_rig.as_ref().unwrap().director_track.len(), 2);
+        press_and_release(&mut app, KeyCode::F1);
+        assert!(app.directors_cut.core.show_help && !app.directors_cut.core.show_hotkeys);
+        press_and_release(&mut app, KeyCode::F2);
+        assert!(app.directors_cut.core.show_hotkeys && !app.directors_cut.core.show_help);
+        press_and_release(&mut app, KeyCode::F2);
+        assert!(!app.directors_cut.core.show_hotkeys);
 
-        // 4. Jump `[` / `]` between keyframes & delete/re-insert.
-        let _ = app.handle_key_input_headless(KeyCode::BracketLeft, ElementState::Pressed, false);
-        assert!((app.replay_rig.as_ref().unwrap().player.time_s - 0.0).abs() < 1e-3);
-        let _ = app.handle_key_input_headless(KeyCode::BracketRight, ElementState::Pressed, false);
-        assert!((app.replay_rig.as_ref().unwrap().player.time_s - 4.0).abs() < 1e-3);
+        press_and_release(&mut app, KeyCode::F3);
+        assert!(app.directors_cut.core.show_compass);
+        let _ = app.handle_key_input_headless(KeyCode::ControlLeft, ElementState::Pressed, false);
+        press_and_release(&mut app, KeyCode::KeyH);
+        let _ = app.handle_key_input_headless(KeyCode::ControlLeft, ElementState::Released, false);
+        assert!(app.directors_cut.core.show_debug_data);
 
-        // 5. Atomic save (`F5`) -> clear -> reload (`F9`) with 0 `.tmp` files.
-        let _ = app.handle_key_input_headless(KeyCode::F5, ElementState::Pressed, false);
-        app.replay_rig.as_mut().unwrap().director_track.clear();
-        assert_eq!(app.replay_rig.as_ref().unwrap().director_track.len(), 0);
-        let _ = app.handle_key_input_headless(KeyCode::F9, ElementState::Pressed, false);
-        assert_eq!(app.replay_rig.as_ref().unwrap().director_track.len(), 2);
+        // 5. FlatBuffers `data/cache/views` save -> move -> load round-trip under <saves_dir>/directorscut/.
+        app.directors_cut.core.pose.pos = glam::Vec3::new(12.5, -34.0, 7.25);
+        app.directors_cut.core.pose.fov_deg = 42.0;
+        app.directors_cut.core.save_view_slot();
+        assert!(tmp_saves.join("directorscut/data/cache/views").is_file());
+        app.directors_cut.core.pose.pos = glam::Vec3::ZERO;
+        app.directors_cut.core.pose.fov_deg = 70.0;
+        assert!(app.directors_cut.core.load_view_slot());
+        assert!((app.directors_cut.core.pose.pos - glam::Vec3::new(12.5, -34.0, 7.25)).length() < 1e-4);
+        assert!((app.directors_cut.core.pose.fov_deg - 42.0).abs() < 1e-4);
 
-        // 6. Deterministic spline evaluation forward -> reverse + Clean-Video `[U]` keeps spline active.
-        app.seek_replay_to(2.0);
-        app.update_frame(0.016);
-        let eye_mid_1 = app.camera.eye;
-        let fov_mid_1 = app.camera.fov_x_deg;
-        app.seek_replay_to(4.0);
-        app.update_frame(0.016);
-        app.seek_replay_to(2.0);
-        app.update_frame(0.016);
-        assert!((app.camera.eye - eye_mid_1).length() < 1e-4);
-        assert!((app.camera.fov_x_deg - fov_mid_1).abs() < 1e-4);
-
-        let _ = app.handle_key_input_headless(KeyCode::KeyU, ElementState::Pressed, false);
+        // 6. Clean-Video `[U]` suppresses DC overlay while keeping DC active; `C` deactivates DC (`0x1001a810`).
+        press_and_release(&mut app, KeyCode::KeyU);
         assert!(app.replay_rig.as_ref().unwrap().clean_video);
-        assert!(app.replay_rig.as_ref().unwrap().director_active);
+        assert!(app.directors_cut.core.active);
+        assert!(!app.directors_cut.build_overlay_snapshot(false, true).active);
 
-        // 7. Delete keyframe @ t=4.0 (`Delete`), exit Director via `[G]` -> restores standard camera.
-        app.seek_replay_to(4.0);
-        let _ = app.handle_key_input_headless(KeyCode::Delete, ElementState::Pressed, false);
-        assert_eq!(app.replay_rig.as_ref().unwrap().director_track.len(), 1);
-        let _ = app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false);
-        assert!(!app.replay_rig.as_ref().unwrap().director_active);
+        let _ = app.handle_key_input_headless(KeyCode::KeyC, ElementState::Pressed, false);
+        assert!(!app.directors_cut.core.active);
+
+        // 7. Focus loss clears all DC held keys + LMB/RMB (`WM_ACTIVATE WA_INACTIVE`).
+        app.dc_lmb_held = true;
+        app.dc_rmb_held = true;
+        app.directors_cut.hotkeys_mgr.on_key_down(rbr_gameplay::dc_vk::LEFT);
+        app.handle_window_focus_headless(false);
+        assert!(!app.dc_lmb_held && !app.dc_rmb_held);
+        assert!(!app.directors_cut.hotkeys_mgr.is_key_down(rbr_gameplay::dc_vk::LEFT));
+
+        // 8. FrontEnd `Options -> Plugins -> Directors Cut` (`PluginHost { plugin_idx: 5 }`) RIP Richard memorial.
+        app.replay_rig = None;
+        app.menu.open = true;
+        app.menu.enable_retail_frontend(true, None);
+        app.menu
+            .retail_fe
+            .push_page(crate::retail_frontend::RetailPageId::PluginHost { plugin_idx: 5 });
+        assert!(app.is_in_frontend_dc_page());
+        press_and_release(&mut app, KeyCode::F9);
+        assert!(app.directors_cut.core.memorial_active);
+        assert_eq!(app.directors_cut.core.memorial_scene_idx, 0);
+        press_and_release(&mut app, KeyCode::Tab);
+        assert_eq!(app.directors_cut.core.memorial_scene_idx, 1);
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
@@ -31671,7 +32083,7 @@ mod tests {
         let mut cli = super::CliArgs::desktop_defaults();
         cli.saves_dir = saves_dir.clone();
         cli.no_audio = false;
-        let menu = super::LauncherMenu::empty_unconfigured(saves_dir);
+        let menu = super::LauncherMenu::empty_unconfigured(saves_dir.clone());
         let initial_scene = rbr_render::SceneData::new();
         let renderer = super::Renderer::new_headless(&initial_scene).expect("empty GPU renderer");
         let base_pipelines = renderer.pipelines_compiled();
@@ -31757,6 +32169,13 @@ mod tests {
             triples_tuning_overlay: rbr_render::TriplesTuningOverlay::default(),
             triples_active_horizon_adj: None,
             last_triples_car_cam: None,
+            directors_cut: rbr_gameplay::DcController::new(
+                rbr_formats::directorscut::DcPaths::new(None, &saves_dir),
+            ),
+            dc_lmb_held: false,
+            dc_rmb_held: false,
+            dc_pending_mouse_delta: (0.0, 0.0),
+            dc_pending_wheel: 0.0,
         };
 
         // 2. Simulate drag hover -> drop of subfolder (`Maps/`) -> auto-unwraps to `out/rbr_game`.
@@ -32471,9 +32890,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
 
     #[test]
     fn audit_b_v6_v7_v8_director_focus_sync_freefly_drag_guards_and_restart_no_bogus_cfh() {
-        use glam::Vec3;
-        use rbr_gameplay::DIRECTOR_FOCUS_MAX_M;
-        use winit::event::ElementState;
         use winit::keyboard::KeyCode;
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
@@ -32549,9 +32965,9 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             assert!(!rec.is_flushed());
         }
 
-        // V-6 & V-7: Replay Director syncs `director_focus_dist_m`, clamps manual focus to
-        // `DIRECTOR_FOCUS_MAX_M` (500 m), and does NOT latch `director_pose_edited` while playing
-        // after cycling from FreeFly!
+        // V-6 / V-7 / V-16: Activate 1:1 `DirectorsCut.dll` in Replay over Cockpit/FreeFly and
+        // verify window title shows `[DIRECTOR]` and camera pose is owned by `DcCore` (not clobbered
+        // by legacy FreeFly `update_free_camera` WASD).
         app.menu.open = true;
         app.menu.active_tab = rbr_render::MenuTab::School;
         app.menu.selected_lesson = 5;
@@ -32560,75 +32976,30 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         {
             let rrig = app.replay_rig.as_mut().expect("replay rig");
             rrig.cam_mode = DriveCameraMode::FreeFly;
-            rrig.director_active = true;
             rrig.player.paused = false;
-            rrig.director_track.upsert_keyframe(
-                rbr_gameplay::DirectorKeyframe {
-                    time_s: 0.0,
-                    pos_render: Vec3::new(0.0, 4.0, -8.0),
-                    look_dir: Vec3::Z,
-                    fov_deg: 55.0,
-                    roll_deg: 0.0,
-                    target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-                    focus_dist_m: 420.0,
-                    dof_strength: 0.5,
-                },
-                0.05,
-            );
-            rrig.director_track.upsert_keyframe(
-                rbr_gameplay::DirectorKeyframe {
-                    time_s: 4.0,
-                    pos_render: Vec3::new(10.0, 4.0, -8.0),
-                    look_dir: Vec3::Z,
-                    fov_deg: 55.0,
-                    roll_deg: 0.0,
-                    target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-                    focus_dist_m: 420.0,
-                    dof_strength: 0.5,
-                },
-                0.05,
-            );
-            rrig.director_focus_dist_m = 0.0; // stale opposite mode before update_frame!
         }
-        // Pressing WASD + mouse-dragging while PLAYING in Director (with stale cam_mode==FreeFly)
-        // must NOT latch `director_pose_edited = true` AND must sync `director_focus_dist_m` to 420 m!
+        app.set_replay_director_active(true);
+        assert!(app.directors_cut.core.active);
         app.keys_down.insert(KeyCode::KeyW);
-        app.apply_free_cam_drag_delta(30.0, -15.0, 1.0);
         app.update_frame(0.05);
         app.keys_down.remove(&KeyCode::KeyW);
-        {
-            let rrig = app.replay_rig.as_ref().unwrap();
-            assert!(
-                !rrig.director_pose_edited,
-                "V-7: WASD/drag while playing in Director (from FreeFly) must not latch director_pose_edited"
-            );
-            assert!(
-                (rrig.director_focus_dist_m - 420.0).abs() < 1.0,
-                "V-6: spline evaluation must sync director_focus_dist_m (got {})",
-                rrig.director_focus_dist_m
-            );
-        }
-        // KeyL increases manual focus above 300 m up to DIRECTOR_FOCUS_MAX_M (500 m).
-        let _ = app.handle_key_input_headless(KeyCode::KeyL, ElementState::Pressed, false);
-        let f_after = app.replay_rig.as_ref().unwrap().director_focus_dist_m;
         assert!(
-            f_after > 450.0 && f_after <= DIRECTOR_FOCUS_MAX_M,
-            "V-6: KeyL must allow manual focus up to DIRECTOR_FOCUS_MAX_M=500 m (got {f_after})"
+            app.camera.has_explicit_basis(),
+            "DirectorsCut active camera must drive Camera::from_basis without FreeFly clobber"
         );
 
-        // V-16: Entering Director from Cockpit must show `[DIRECTOR]` in the replay window title
+        // V-16: Entering DirectorsCut from Cockpit must show `[DIRECTOR]` in the replay window title
         // (not stale `[COCKPIT]`).
         {
             let rrig = app.replay_rig.as_mut().unwrap();
             rrig.cam_mode = DriveCameraMode::Cockpit;
-            rrig.director_active = true;
             let pose = rrig.player.sample_at(0.5).unwrap();
-            let title = super::format_replay_window_title(rrig, Some(&pose));
+            let title = super::format_replay_window_title_with_custom(rrig, Some(&pose), None, true);
             assert!(
                 title.ends_with("[DIRECTOR]"),
-                "V-16: replay window title must show [DIRECTOR] while director_active (got {title})"
+                "V-16: replay window title must show [DIRECTOR] while dc_active (got {title})"
             );
-            let empty_title = super::format_replay_window_title(rrig, None);
+            let empty_title = super::format_replay_window_title_with_custom(rrig, None, None, true);
             assert!(empty_title.ends_with("[DIRECTOR]"));
         }
 
@@ -34302,15 +34673,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             max_gear_idx: 7,
             has_turbo: true,
             wheel_radii_m: [0.32; 4],
-            director_active: false,
-            director_track: rbr_gameplay::ReplayDirectorTrack::new("Maps/track-88_M", "k"),
-            director_pose_edited: false,
-            director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-            director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
-            director_roll_deg: 0.0,
-            director_focus_dist_m: 12.0,
-            director_dof_strength: 0.0,
-            director_status_flash: None,
             replay_speeds: vec![1.0],
             pacenotes: None,
             mute_replay_pacenotes: true,
@@ -35999,15 +36361,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             max_gear_idx: 6,
             has_turbo: true,
             wheel_radii_m: [0.32; 4],
-            director_active: false,
-            director_track: rbr_gameplay::ReplayDirectorTrack::new("Maps/track-41_M", "k"),
-            director_pose_edited: false,
-            director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-            director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
-            director_roll_deg: 0.0,
-            director_focus_dist_m: 12.0,
-            director_dof_strength: 0.0,
-            director_status_flash: None,
             replay_speeds: vec![1.0],
             pacenotes: None,
             mute_replay_pacenotes: true,
@@ -36113,26 +36466,32 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             !headless_r.render_quality_config().extended_draw_distance_map,
             "A6-O2-2: apply_headless_render_quality must disable extended_draw_distance_map for map 41"
         );
-        // 1) Replay Director on Bonnet/Bumper must keep camera-lens dirt suppressed (`0` drops).
+        // 1) DirectorsCut active on Bonnet/Bumper must keep camera-lens dirt suppressed (`0` drops).
         rrig_lens.cam_mode = crate::DriveCameraMode::Bonnet;
-        rrig_lens.director_active = true;
+        let mut dc_active_core = rbr_gameplay::DcCore::new(
+            rbr_formats::directorscut::DcPaths::new(None, &tmp_saves),
+        );
+        dc_active_core.active = true;
         for _ in 0..8 {
-            super::sync_renderer_to_replay_pose_localized(
+            super::sync_renderer_to_replay_pose_with_dc(
                 &mut headless_r,
                 &rrig_lens,
                 &pose,
                 glam::Vec3::new(0.0, 0.0, 20.0),
                 0.25,
                 None,
+                None,
+                None,
+                None,
+                Some(&dc_active_core),
             );
         }
         assert_eq!(
             headless_r.windscreen_drop_count(),
             0,
-            "A6-R2-2: Replay Director on Bonnet must NOT activate camera-lens dirt"
+            "A6-R2-2: DirectorsCut on Bonnet must NOT activate camera-lens dirt"
         );
         // 2) Active custom camera on Bonnet must ALSO keep camera-lens dirt suppressed (`0` drops).
-        rrig_lens.director_active = false;
         for _ in 0..8 {
             super::sync_renderer_to_replay_pose_with_cam(
                 &mut headless_r,
@@ -36170,24 +36529,26 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         let rgba_visible = headless_r
             .render_to_rgba8(128, 72, &cut_cam)
             .expect("render Bonnet lens dirt visible");
-        // Switching to Director hides the lens overlay (`visible = false`), changing rendered pixels!
-        rrig_lens.director_active = true;
-        super::sync_renderer_to_replay_pose_localized(
+        // Switching to DirectorsCut hides the lens overlay (`visible = false`), changing rendered pixels!
+        super::sync_renderer_to_replay_pose_with_dc(
             &mut headless_r,
             &rrig_lens,
             &pose,
             glam::Vec3::new(0.0, 0.0, 20.0),
             0.0,
             None,
+            None,
+            None,
+            None,
+            Some(&dc_active_core),
         );
         let rgba_hidden = headless_r
             .render_to_rgba8(128, 72, &cut_cam)
             .expect("render Director lens hidden");
         assert_ne!(
             rgba_visible, rgba_hidden,
-            "A6-R2-2: Bonnet lens overlay (`visible=true`) must visibly differ from Director (`visible=false`)"
+            "A6-R2-2: Bonnet lens overlay (`visible=true`) must visibly differ from DirectorsCut (`visible=false`)"
         );
-        rrig_lens.director_active = false;
         app_opt.renderer = Some(headless_r);
         app_opt.cli.stage = Some("Maps/track-41_M".into());
         rrig_lens.stage_name = "track-88_M".into();
@@ -36344,11 +36705,11 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         };
         rig.last_tv_frame = Some(tv_bonnet_cut);
         assert!(
-            super::resolve_vr_horizon_lock_euler(Some(&rig), None, false).is_some(),
+            super::resolve_vr_horizon_lock_euler(Some(&rig), None, false, false).is_some(),
             "A6-7: TracksideTv cutting to Mode 4 Bonnet must enable VR horizon lock"
         );
         assert!(
-            super::resolve_vr_horizon_lock_euler(Some(&rig), None, true).is_none(),
+            super::resolve_vr_horizon_lock_euler(Some(&rig), None, true, false).is_none(),
             "A6-7: active custom camera must suppress VR horizon lock"
         );
 
@@ -36381,7 +36742,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
 
         assert!(rig.session.arm_rescue_helicopter_retire());
         assert!(
-            super::resolve_vr_horizon_lock_euler(Some(&rig), None, false).is_none(),
+            super::resolve_vr_horizon_lock_euler(Some(&rig), None, false, false).is_none(),
             "A6-7: Rescue Helicopter external cinematic must suppress VR horizon lock"
         );
         r_hud.set_screen_fade_alpha(0.0);
@@ -36482,7 +36843,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             let view_before = app.resolve_live_camera_view_state(rig);
             assert!(view_before.interior_shell);
             assert!(view_before.audio_interior);
-            assert!(super::resolve_vr_horizon_lock_euler(Some(rig), None, false).is_some());
+            assert!(super::resolve_vr_horizon_lock_euler(Some(rig), None, false, false).is_some());
         }
         app.rig.as_mut().unwrap().redbull_cam_active = true;
         {
@@ -36494,7 +36855,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "A6-O3-1: redbull_cam_active must force exterior camera view and exterior audio"
             );
             assert!(
-                super::resolve_vr_horizon_lock_euler(Some(rig), None, false).is_none(),
+                super::resolve_vr_horizon_lock_euler(Some(rig), None, false, false).is_none(),
                 "A6-O3-1: redbull_cam_active must suppress VR horizon lock"
             );
         }
@@ -37189,7 +37550,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         {
             let rrig = app.replay_rig.as_mut().unwrap();
             rrig.cam_mode = super::DriveCameraMode::Bumper;
-            rrig.director_active = false;
             let pose = rrig.player.sample_at(rrig.player.time_s).expect("replay pose");
             super::sync_renderer_to_replay_pose_with_cam(
                 &mut r_bmp,
@@ -37573,55 +37933,30 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                         "ChangeReplayCamera during replay pause must update self.camera immediately"
                     );
                     // `R2-A6-3-DIRECTOR-PAUSE-CAM`:
-                    // (a) Cycling `FreeFly -> Director` while paused evaluates `director_track` live!
-                    // (b) When `director_active` is already `true` over `TracksideTv`, `evaluate_active_camera_snapshot`
-                    //     must NOT clobber `self.camera` or set `last_tv_frame`!
+                    // When `directors_cut.core.active` is `true` over `TracksideTv`, `evaluate_active_camera_snapshot`
+                    // must preserve the DC camera pose and leave `last_tv_frame == None`, while
+                    // `ChangeReplayCamera` exits DC back to native `Chase` (`0x1001a810`).
                     {
-                        let director_eye = glam::Vec3::new(123.0, 45.0, -67.0);
-                        let director_look = glam::Vec3::new(0.0, -0.2, -1.0).normalize();
-                        {
-                            let rrig = app_rpl.replay_rig.as_mut().unwrap();
-                            rrig.player.paused = true;
-                            rrig.director_track.keyframes.clear();
-                            rrig.director_track.upsert_keyframe(
-                                rbr_gameplay::director::DirectorKeyframe {
-                                    time_s: 0.0,
-                                    pos_render: director_eye,
-                                    look_dir: director_look,
-                                    fov_deg: 60.0,
-                                    roll_deg: 0.0,
-                                    target_mode: rbr_gameplay::director::DirectorTargetMode::Free,
-                                    focus_dist_m: 12.0,
-                                    dof_strength: 0.0,
-                                },
-                                super::DIRECTOR_MERGE_EPS_S,
-                            );
-                            rrig.director_active = false;
-                            rrig.cam_mode = super::DriveCameraMode::FreeFly;
-                        }
-                        app_rpl.camera.eye = glam::Vec3::new(-99.0, 2.0, 99.0);
-                        assert!(!app_rpl.activate_pause_menu_choice_headless(ch_cam_idx));
-                        assert!(
-                            app_rpl.replay_rig.as_ref().unwrap().director_active,
-                            "R2-A6-3: FreeFly -> ChangeReplayCamera with non-empty track must enter Director"
-                        );
-                        assert!(
-                            (app_rpl.camera.eye - director_eye).length() < 1e-3,
-                            "R2-A6-3: FreeFly -> Director while paused must evaluate director_track immediately, got {:?}",
-                            app_rpl.camera.eye
-                        );
-                        // Now set underlying cam_mode = TracksideTv while director_active = true:
-                        // snapshot evaluation must keep Director pose and leave last_tv_frame = None.
+                        app_rpl.replay_rig.as_mut().unwrap().player.paused = true;
+                        app_rpl.set_replay_director_active(true);
+                        let dc_eye_phys = glam::Vec3::new(123.0, -67.0, 45.0);
+                        app_rpl.directors_cut.core.pose.pos = dc_eye_phys;
+                        let dc_eye_render = rbr_physics::phys_to_render(dc_eye_phys);
                         app_rpl.replay_rig.as_mut().unwrap().cam_mode =
                             super::DriveCameraMode::TracksideTv;
                         app_rpl.evaluate_active_camera_snapshot();
                         assert!(
-                            (app_rpl.camera.eye - director_eye).length() < 1e-3,
-                            "R2-A6-3: director_active over TracksideTv must not clobber camera"
+                            (app_rpl.camera.eye - dc_eye_render).length() < 1e-3,
+                            "R2-A6-3: DirectorsCut active over TracksideTv must not clobber camera"
                         );
                         assert!(
                             app_rpl.replay_rig.as_ref().unwrap().last_tv_frame.is_none(),
-                            "R2-A6-3: director_active snapshot must keep last_tv_frame == None"
+                            "R2-A6-3: DirectorsCut snapshot must keep last_tv_frame == None"
+                        );
+                        assert!(!app_rpl.activate_pause_menu_choice_headless(ch_cam_idx));
+                        assert!(
+                            !app_rpl.directors_cut.core.active,
+                            "R2-A6-3: ChangeReplayCamera must deactivate DirectorsCut back to native RBR cam"
                         );
                     }
                     // Activating ExitToMainMenu tears down replay_rig and lands on MultiplayerHub!
@@ -37782,15 +38117,6 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             max_gear_idx: 7,
             has_turbo: false,
             wheel_radii_m: [0.315; 4],
-            director_active: false,
-            director_track: rbr_gameplay::ReplayDirectorTrack::default(),
-            director_pose_edited: false,
-            director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
-            director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
-            director_roll_deg: 0.0,
-            director_focus_dist_m: 0.0,
-            director_dof_strength: 0.0,
-            director_status_flash: None,
             replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
             pacenotes: None,
             mute_replay_pacenotes: true,

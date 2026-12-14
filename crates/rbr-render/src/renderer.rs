@@ -1869,6 +1869,8 @@ impl Renderer {
             self.hud_renderer.reload_countdown_atlas(&self.queue, root);
             self.hud_renderer
                 .reload_generic_atlas(&self.device, &self.queue, root);
+            self.hud_renderer
+                .reload_directorscut_atlas(&self.device, &self.queue, root);
             let pn_icon_atlas = HudIconAtlas::load(root);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -3174,6 +3176,13 @@ impl Renderer {
     /// Sets retail `CAttractDaemon` pulsing `"DEMO"` / `"PRESS ESCAPE TO CONTINUE"` overlay (`0x00544ad0`).
     pub fn set_attract_overlay(&mut self, overlay: Option<AttractModeOverlay>) {
         self.hud_renderer.set_attract_overlay(overlay);
+    }
+
+    pub fn set_directorscut_overlay(
+        &mut self,
+        overlay: Option<crate::hud_directorscut::DirectorsCutOverlay>,
+    ) {
+        self.hud_renderer.set_directorscut_overlay(overlay);
     }
 
     /// Sets retail 3.0 s screenshot confirmation toast at `(10, 10)` (`RBR!0x0044a954`).

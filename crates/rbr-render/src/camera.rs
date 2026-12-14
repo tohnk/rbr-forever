@@ -54,6 +54,9 @@ pub struct Camera {
     pub near_plane: f32,
     /// Far clip plane in metres (clamped to `[250.0, FAR_PLANE]`, modulated by DLS `prop_kind == 16`).
     pub far_plane: f32,
+    /// Optional orthonormal LH Y-up basis `[right, up, forward]` bypassing Euler zenith clamping
+    /// for 3-DOF rolled/inverted cameras (e.g., `DirectorsCut.dll` camera matrices).
+    explicit_basis: Option<[Vec3; 3]>,
 }
 
 impl Camera {
@@ -82,7 +85,72 @@ impl Camera {
             fov_x_deg,
             near_plane: NEAR_PLANE,
             far_plane: FAR_PLANE,
+            explicit_basis: None,
         }
+    }
+
+    /// Builds a camera from an explicit orthonormal LH Y-up basis `(right, up, forward)` without
+    /// clamping zenith/nadir pitch (used by `DirectorsCut.dll` 3×3 camera matrices).
+    #[must_use]
+    pub fn from_basis(
+        eye: Vec3,
+        right: Vec3,
+        up: Vec3,
+        fwd: Vec3,
+        fov_x_deg: f32,
+        near_plane: f32,
+    ) -> Self {
+        let f = if fwd.is_finite() && fwd.length_squared() > 1e-8 {
+            fwd.normalize()
+        } else {
+            Vec3::Z
+        };
+        let u_hint = if up.is_finite() && up.length_squared() > 1e-8 {
+            up.normalize()
+        } else {
+            Vec3::Y
+        };
+        let r_cand = if right.is_finite() && right.length_squared() > 1e-8 {
+            right.normalize()
+        } else {
+            u_hint.cross(f).normalize_or(Vec3::X)
+        };
+        // Enforce orthonormal LH basis (`up × forward = right`, `forward × right = up`).
+        let r = r_cand.normalize_or(Vec3::X);
+        let u = f.cross(r).normalize_or(u_hint);
+        let r = u.cross(f).normalize_or(r);
+        let pitch = f.y.clamp(-1.0, 1.0).asin();
+        let yaw = f.x.atan2(f.z);
+        Self {
+            eye: if eye.is_finite() { eye } else { Vec3::ZERO },
+            yaw,
+            pitch,
+            up: u,
+            fov_x_deg: if fov_x_deg.is_finite() {
+                fov_x_deg.clamp(0.5, 179.0)
+            } else {
+                60.0
+            },
+            near_plane: if near_plane.is_finite() {
+                near_plane.max(0.01)
+            } else {
+                NEAR_PLANE
+            },
+            far_plane: FAR_PLANE,
+            explicit_basis: Some([r, u, f]),
+        }
+    }
+
+    /// Clears any explicit 3-DOF orthonormal camera basis set via [`Self::from_basis`], returning
+    /// the camera to yaw/pitch + `up` orientation.
+    pub fn clear_explicit_basis(&mut self) {
+        self.explicit_basis = None;
+    }
+
+    /// Returns `true` when this camera is driven by an explicit 3-DOF orthonormal basis.
+    #[must_use]
+    pub const fn has_explicit_basis(&self) -> bool {
+        self.explicit_basis.is_some()
     }
 
     /// Retail Mode 9 Top-Down Overview camera (`RBR!0x00485090`):
@@ -233,6 +301,9 @@ impl Camera {
     /// Unit forward vector in left-handed Y-up space.
     #[must_use]
     pub fn forward(&self) -> Vec3 {
+        if let Some([_, _, f]) = self.explicit_basis {
+            return f;
+        }
         let cp = self.pitch.cos();
         Vec3::new(self.yaw.sin() * cp, self.pitch.sin(), self.yaw.cos() * cp).normalize_or(Vec3::Z)
     }
@@ -240,6 +311,9 @@ impl Camera {
     /// Unit right vector in left-handed Y-up space (`up × forward`), honoring camera roll.
     #[must_use]
     pub fn right(&self) -> Vec3 {
+        if let Some([r, _, _]) = self.explicit_basis {
+            return r;
+        }
         let fwd = self.forward();
         let ref_up = if self.up.is_finite() && self.up.length_squared() > 1e-8 {
             self.up.normalize()
@@ -261,6 +335,9 @@ impl Camera {
     /// Orthonormal camera up vector in left-handed space (`forward × right`).
     #[must_use]
     pub fn up_vector(&self) -> Vec3 {
+        if let Some([_, u, _]) = self.explicit_basis {
+            return u;
+        }
         let fwd = self.forward();
         let right = self.right();
         fwd.cross(right).normalize_or(Vec3::Y)
@@ -269,6 +346,14 @@ impl Camera {
     /// Left-handed view matrix honoring `self.up` roll.
     #[must_use]
     pub fn view_matrix(&self) -> Mat4 {
+        if let Some([r, u, f]) = self.explicit_basis {
+            return Mat4::from_cols(
+                Vec4::new(r.x, u.x, f.x, 0.0),
+                Vec4::new(r.y, u.y, f.y, 0.0),
+                Vec4::new(r.z, u.z, f.z, 0.0),
+                Vec4::new(-r.dot(self.eye), -u.dot(self.eye), -f.dot(self.eye), 1.0),
+            );
+        }
         Mat4::look_to_lh(self.eye, self.forward(), self.up_vector())
     }
 
@@ -281,7 +366,7 @@ impl Camera {
             16.0 / 9.0
         };
         let fov_x_deg = if self.fov_x_deg.is_finite() {
-            self.fov_x_deg.clamp(1.0, 175.0)
+            self.fov_x_deg.clamp(0.5, 179.0)
         } else {
             60.0
         };

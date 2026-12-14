@@ -235,6 +235,7 @@ struct AtomicVehicleParams {
     tv_cam_active: AtomicBool,
     heli_level: AtomicU32,
     heli_use_cockpit_clip: AtomicBool,
+    dc_ambient_slot: AtomicU8,
     service_ambience_level: AtomicU32,
     source_pan: AtomicU32,
     surface_class: AtomicU8,
@@ -309,6 +310,7 @@ impl AtomicVehicleParams {
             tv_cam_active: AtomicBool::new(init.tv_cam_active),
             heli_level: AtomicU32::new(init.heli_level.to_bits()),
             heli_use_cockpit_clip: AtomicBool::new(init.heli_use_cockpit_clip),
+            dc_ambient_slot: AtomicU8::new(init.dc_ambient_slot),
             service_ambience_level: AtomicU32::new(init.service_ambience_level.to_bits()),
             source_pan: AtomicU32::new(init.source_pan.to_bits()),
             surface_class: AtomicU8::new(init.surface_class as u8),
@@ -450,6 +452,8 @@ impl AtomicVehicleParams {
             .store(sanitize_f32(p.heli_level, 0.0).to_bits(), Ordering::Relaxed);
         self.heli_use_cockpit_clip
             .store(p.heli_use_cockpit_clip, Ordering::Relaxed);
+        self.dc_ambient_slot
+            .store(p.dc_ambient_slot, Ordering::Relaxed);
         self.service_ambience_level.store(
             sanitize_f32(p.service_ambience_level, 0.0).to_bits(),
             Ordering::Relaxed,
@@ -668,6 +672,7 @@ impl AtomicVehicleParams {
                 tv_cam_active: self.tv_cam_active.load(Ordering::Relaxed),
                 heli_level: f32::from_bits(self.heli_level.load(Ordering::Relaxed)),
                 heli_use_cockpit_clip: self.heli_use_cockpit_clip.load(Ordering::Relaxed),
+                dc_ambient_slot: self.dc_ambient_slot.load(Ordering::Relaxed),
                 service_ambience_level: f32::from_bits(
                     self.service_ambience_level.load(Ordering::Relaxed),
                 ),
@@ -1380,6 +1385,7 @@ pub struct AudioEngine {
     tv_cam_active: bool,
     heli_level: f32,
     heli_use_cockpit_clip: bool,
+    dc_ambient_slot: u8,
     service_ambience_level: f32,
     gear_grind_volume: f32,
     crunch_pulse_frames: u8,
@@ -1487,7 +1493,8 @@ impl AudioEngine {
             load_ambient_clips(game_root, dat_ctx, car_slot);
         let mut mixer = MixerState::new(48_000.0, engine, normal_clips, skid_clips)
             .with_fmod_oneshots(fmod_oneshots.clone())
-            .with_ambient_clips(ambient_clips);
+            .with_ambient_clips(ambient_clips)
+            .with_dc_ambient_clips(load_dc_ambient_clips(game_root));
         if let Some(cfg) = &audio_ini_opt {
             mixer = mixer.with_audio_ini(cfg, car_slot);
         }
@@ -1568,6 +1575,7 @@ impl AudioEngine {
             tv_cam_active: false,
             heli_level: 0.0,
             heli_use_cockpit_clip: false,
+            dc_ambient_slot: 0,
             service_ambience_level: 0.0,
             gear_grind_volume: 0.85,
             crunch_pulse_frames: 0,
@@ -1896,6 +1904,15 @@ impl AudioEngine {
         self.tv_cam_active = tv_cam_active;
         self.heli_level = sanitize_f32(heli_level, 0.0).clamp(0.0, 1.0);
         self.heli_use_cockpit_clip = heli_cockpit;
+    }
+
+    /// Sets the active `DirectorsCut.dll` looping ambient WAV (`0x10086b30` / `0x10086ec0`):
+    /// `None` = stopped, `Some(0)` = `heli1.wav`, `Some(1)` = `heli2.wav`, `Some(2)` = `crowd1.wav`.
+    pub fn set_dc_ambient_sound(&mut self, slot: Option<u8>) {
+        self.dc_ambient_slot = slot.map_or(0, |s| s.min(2) + 1);
+        self.shared_params
+            .dc_ambient_slot
+            .store(self.dc_ambient_slot, Ordering::Relaxed);
     }
 
     /// Number of loaded `[IMPACT::RANGED]` severity-graded impact clips (`01..20`, `RBR!0x004b2ed0`).
@@ -2644,6 +2661,7 @@ impl AudioEngine {
                 tv_cam_active: self.tv_cam_active,
                 heli_level: self.heli_level,
                 heli_use_cockpit_clip: self.heli_use_cockpit_clip,
+                dc_ambient_slot: self.dc_ambient_slot,
                 service_ambience_level: self.service_ambience_level,
                 surface_class: dominant_surf,
                 interior_view,
@@ -2782,6 +2800,7 @@ impl AudioEngine {
                 tv_cam_active: self.tv_cam_active,
                 heli_level: self.heli_level,
                 heli_use_cockpit_clip: self.heli_use_cockpit_clip,
+                dc_ambient_slot: self.dc_ambient_slot,
                 service_ambience_level: self.service_ambience_level,
                 surface_class: dominant_surf,
                 interior_view: frame.interior_view,
@@ -3133,6 +3152,7 @@ impl AudioEngine {
         self.tv_cam_active = false;
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
+        self.dc_ambient_slot = 0;
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
@@ -3164,6 +3184,7 @@ impl AudioEngine {
         self.tv_cam_active = false;
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
+        self.dc_ambient_slot = 0;
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
@@ -4057,6 +4078,22 @@ fn load_ambient_clips(
         replay_track_paths,
         replay_track_metadata,
     )
+}
+
+/// Loads shipped `Plugins/DirectorsCut/data/sounds/{heli1,heli2,crowd1}.wav` (`0x10086b30`)
+/// into mono `AudioClip`s for zero-allocation looping playback in `MixerState`.
+fn load_dc_ambient_clips(game_root: &Path) -> [Option<Arc<AudioClip>>; 3] {
+    const NAMES: [&str; 3] = ["heli1.wav", "heli2.wav", "crowd1.wav"];
+    let Some(dir) = rbr_formats::vfs::resolve_path_ci(game_root, "Plugins/DirectorsCut/data/sounds")
+    else {
+        return [None, None, None];
+    };
+    NAMES.map(|name| {
+        let p = rbr_formats::vfs::resolve_path_ci(&dir, name)?;
+        let bytes = std::fs::read(&p).ok()?;
+        let clip = decoder::decode_wav(&bytes).ok()?;
+        Some(Arc::new(clip))
+    })
 }
 
 fn load_sound_effect_bank(

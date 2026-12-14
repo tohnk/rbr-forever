@@ -120,9 +120,9 @@ pub enum RetailPageId {
     OptionsPacenotes,
     /// `FE[127]` Gearbox & Driving Aids (`SGearSettings`).
     OptionsGears,
-    /// `FE[132]` Options → Plugins List (`RBR_RX`, `NGP`, `PaceNote`, `RBRHUD / Display`, `RBRControls`).
+    /// `FE[132]` Options → Plugins List (`RBR_RX`, `NGP`, `PaceNote`, `RBRHUD / Display`, `RBRControls`, `Directors Cut`).
     PluginsList,
-    /// `FE[131]` Active Plugin Host Page (`plugin_idx`: 0=RBR_RX, 1=NGP, 2=PaceNote, 3=DisplayPlugins, 4=RBRControls).
+    /// `FE[131]` Active Plugin Host Page (`plugin_idx`: 0=RBR_RX, 1=NGP, 2=PaceNote, 3=DisplayPlugins, 4=RBRControls, 5=DirectorsCut).
     PluginHost { plugin_idx: usize },
     /// `FE[89]` Garage / Car Setup Hub (`Differential`, `Suspension`, `Tyres`, `Brakes`, `Gears`, `Load/Save`, `Symmetry`).
     GarageHub,
@@ -437,6 +437,7 @@ fn page_short_title(menu: &LauncherMenu, page: RetailPageId) -> String {
             1 => "NGP 7.5".to_string(),
             2 => "PACENOTE".to_string(),
             3 => "DISPLAY PLUGINS".to_string(),
+            5 => "DIRECTORS CUT".to_string(),
             _ => "RBRCONTROLS".to_string(),
         },
         RetailPageId::GarageHub | RetailPageId::GarageEditor => {
@@ -1756,6 +1757,7 @@ pub fn build_retail_frontend_view(
                 RetailMenuItem::button("PACENOTE PLUGIN"),
                 RetailMenuItem::button("RBRHUD / TRIPLES / GAUGER / VR"),
                 RetailMenuItem::button("RBRCONTROLS  (SIM-RIG / SHIFTER)"),
+                RetailMenuItem::button("DIRECTORS CUT  (REPLAY CAMERAS)"),
             ];
             let btb_count = menu
                 .catalog
@@ -1784,6 +1786,41 @@ pub fn build_retail_frontend_view(
                     },
                 ],
                 description: Some("RETAIL OPTIONS -> PLUGINS HOST (FE[132] -> FE[131]).".to_string()),
+                gauge: None,
+                feature_sprite: None,
+            });
+        }
+        RetailPageId::PluginHost { plugin_idx: 5 } => {
+            layout_kind = RetailPageLayoutKind::StandardList;
+            backdrop_preset = 17;
+            page_icon = Some(menu_sprites::ICON_OPTIONS);
+            heading = "DIRECTORS CUT".to_string();
+            items = vec![RetailMenuItem::button("BACK")];
+            selected_idx = 0;
+            right_panel = Some(RetailRightPanel::InfoCard {
+                title: "DIRECTORS CUT v1.0.0".to_string(),
+                icon_sprite: Some(menu_sprites::ICON_OPTIONS),
+                rows: vec![
+                    MenuDetailLine {
+                        left: "REPLAY CAMERAS".to_string(),
+                        right: "TAB / SHIFT+TAB".to_string(),
+                        tone: MenuTone::Accent,
+                    },
+                    MenuDetailLine {
+                        left: "FREECAM / MEMORIAL".to_string(),
+                        right: "F9".to_string(),
+                        tone: MenuTone::Good,
+                    },
+                    MenuDetailLine {
+                        left: "HELP / SHORTCUTS".to_string(),
+                        right: "F1 / F2".to_string(),
+                        tone: MenuTone::Normal,
+                    },
+                ],
+                description: Some(
+                    "PRESS F9 TO TOGGLE RIP RICHARD FRONTEND MEMORIAL (TAB CYCLES 5 SCENES)."
+                        .to_string(),
+                ),
                 gauge: None,
                 feature_sprite: None,
             });
@@ -3700,14 +3737,14 @@ fn handle_options_controls_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> Me
 
 fn handle_plugins_list_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::PluginsList;
-    let cur = menu.retail_fe.selected_for(page).min(4);
+    let cur = menu.retail_fe.selected_for(page).min(5);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 5, -1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, 6, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 5, 1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, 6, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
         KeyCode::Enter | KeyCode::Space => {
@@ -3844,6 +3881,13 @@ fn handle_delegated_domain_key(
     if matches!(code, KeyCode::Escape | KeyCode::Backspace) {
         menu.retail_fe.pop_page();
         menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        return MenuCommand::None;
+    }
+    if page == (RetailPageId::PluginHost { plugin_idx: 5 }) {
+        if matches!(code, KeyCode::Enter | KeyCode::Space) {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        }
         return MenuCommand::None;
     }
     // Block legacy 6-tab hotkeys (`Digit1..6`, `BracketLeft/Right`, `Tab`) from leaking on retail pages (`T4A-V-10`),

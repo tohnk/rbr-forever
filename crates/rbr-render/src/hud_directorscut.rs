@@ -1,0 +1,635 @@
+//! Packed GPU atlas & 1:1 overlay renderer for shipped `Plugins/DirectorsCut.dll` v1.0.0
+//! (`compass512.dds`, `logos1024.dds`, `pluginMenu1024.dds`, left menu, mode badge, tooltips,
+//! shortcuts footer, 2.5 s FOV/Near HUD, rotated Car Compass, Notifier toast, `Ctrl+H` Debug Data,
+//! Help/Shortcuts panels, 10-page Tutorial, and RIP Richard FrontEnd Memorial).
+//!
+//! Renders inside the existing `hud.wgsl` pipeline via `@binding(7)` (`mode == 7.0`) with **0**
+//! extra GPU render pipelines.
+//!
+//! Provenance: directorscut_dll:0x10022b10, directorscut_dll:0x10024670, directorscut_dll:0x100248e0, directorscut_dll:0x10027cb0, directorscut_dll:0x10028520, directorscut_dll:0x100546d0, directorscut_dll:0x10054e70, directorscut_dll:0x100554d0, directorscut_dll:0x10055630, directorscut_dll:0x10078c70, directorscut_dll:0x100793b0, directorscut_dll:0x1007bc30, directorscut_dll:0x10087960
+
+use std::fs;
+use std::path::Path;
+
+use rbr_formats::dds::DdsImage;
+use rbr_formats::vfs::resolve_path_ci;
+
+use crate::hud::HudBatch;
+
+const DC_ATLAS_W: u32 = 2560;
+const DC_ATLAS_H: u32 = 1024;
+
+/// UV sub-rectangles inside the packed `2560×1024` [`DirectorsCutHudAtlas`].
+pub mod dc_uv {
+    const W: f32 = 2560.0;
+    const H: f32 = 1024.0;
+    /// Horizontal DC Banner inside `logos1024.dds` (`px 0,149..1024,298`, `0x10054ce5`).
+    pub const BANNER: ([f32; 2], [f32; 2]) = ([0.0 / W, 149.0 / H], [1024.0 / W, 298.0 / H]);
+    /// Square Toast Icon inside `logos1024.dds` (`px 0,350..256,606`, `0x10055473`).
+    pub const ICON: ([f32; 2], [f32; 2]) = ([0.0 / W, 350.0 / H], [256.0 / W, 606.0 / H]);
+    /// Pacenote Illustration inside `logos1024.dds` (`px 310,350..978,606`, `0x100898a1`).
+    pub const PACENOTE_ILLUS: ([f32; 2], [f32; 2]) =
+        ([310.0 / W, 350.0 / H], [978.0 / W, 606.0 / H]);
+    /// FrontEnd Plugins->Directors Cut backdrop inside `pluginMenu1024.dds` (`1024×576`, `0x10028520`).
+    pub const PLUGIN_BACKDROP: ([f32; 2], [f32; 2]) =
+        ([1024.0 / W, 0.0 / H], [2048.0 / W, 576.0 / H]);
+    /// Car Compass dial inside `compass512.dds` (`512×512`, `0x10022b10`).
+    pub const COMPASS: ([f32; 2], [f32; 2]) = ([2048.0 / W, 0.0 / H], [2560.0 / W, 512.0 / H]);
+}
+
+/// Decoded & packed `Rgba8UnormSrgb` GPU atlas for shipped `DirectorsCut` DDS assets.
+pub struct DirectorsCutHudAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub has_logos: bool,
+    pub has_plugin_menu: bool,
+    pub has_compass: bool,
+}
+
+impl DirectorsCutHudAtlas {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 0],
+            has_logos: false,
+            has_plugin_menu: false,
+            has_compass: false,
+        }
+    }
+
+    #[must_use]
+    pub fn available(&self) -> bool {
+        self.has_logos || self.has_plugin_menu || self.has_compass
+    }
+
+    /// Loads and packs `Plugins/DirectorsCut/data/textures/{logos1024,pluginMenu1024,compass512}.dds`.
+    #[must_use]
+    pub fn load(game_root: Option<&Path>) -> Self {
+        let Some(root) = game_root else {
+            return Self::empty();
+        };
+        let Some(tex_dir) = resolve_path_ci(root, "Plugins/DirectorsCut/data/textures") else {
+            return Self::empty();
+        };
+        let load_dds = |name: &str| -> Option<DdsImage> {
+            let p = resolve_path_ci(&tex_dir, name)?;
+            let bytes = fs::read(&p).ok()?;
+            DdsImage::parse(&bytes).ok()
+        };
+        let logos = load_dds("logos1024.dds");
+        let plugin_menu = load_dds("pluginMenu1024.dds");
+        let compass = load_dds("compass512.dds");
+        if logos.is_none() && plugin_menu.is_none() && compass.is_none() {
+            return Self::empty();
+        }
+
+        let mut rgba = vec![0u8; (DC_ATLAS_W as usize) * (DC_ATLAS_H as usize) * 4];
+        let blit = |dst: &mut [u8], img: &DdsImage, dst_x: u32, dst_y: u32, max_w: u32, max_h: u32| -> bool {
+            let Ok(src_rgba) = img.decode_rgba8(0) else {
+                return false;
+            };
+            let copy_w = img.width.min(max_w);
+            let copy_h = img.height.min(max_h);
+            for y in 0..copy_h {
+                let src_row = (y * img.width * 4) as usize;
+                let dst_row = (((dst_y + y) * DC_ATLAS_W + dst_x) * 4) as usize;
+                let len = (copy_w * 4) as usize;
+                if src_row + len <= src_rgba.len() && dst_row + len <= dst.len() {
+                    dst[dst_row..dst_row + len].copy_from_slice(&src_rgba[src_row..src_row + len]);
+                }
+            }
+            true
+        };
+
+        let has_logos = logos.as_ref().is_some_and(|img| blit(&mut rgba, img, 0, 0, 1024, 1024));
+        let has_plugin_menu = plugin_menu
+            .as_ref()
+            .is_some_and(|img| blit(&mut rgba, img, 1024, 0, 1024, 576));
+        let has_compass = compass
+            .as_ref()
+            .is_some_and(|img| blit(&mut rgba, img, 2048, 0, 512, 512));
+
+        Self {
+            width: DC_ATLAS_W,
+            height: DC_ATLAS_H,
+            rgba,
+            has_logos,
+            has_plugin_menu,
+            has_compass,
+        }
+    }
+}
+
+/// Active mode badge rendered by `DirectorsCut` (`0x10054e70`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DcHudModeBadge {
+    Setup,
+    Action,
+    Recording,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcHudMenuRow {
+    pub label: String,
+    pub value: String,
+    pub enabled: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcHudMenuPanel {
+    pub title: String,
+    pub rows: Vec<DcHudMenuRow>,
+    pub tooltip: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcHudHelpPanel {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DcHudTutorialPanel {
+    pub page_idx: usize,
+    pub page_count: usize,
+    pub title: String,
+    pub body: String,
+    pub show_pacenote_illustration: bool,
+    pub show_compass_example: bool,
+    pub show_fov_near_example: bool,
+    pub example_menu: Option<DcHudMenuPanel>,
+    pub example_action_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DcHudDebugData {
+    pub cam_pos: [f32; 3],
+    pub cam_near: f32,
+    pub cam_near_raw: f32,
+    pub cam_fov: f32,
+    pub car_rel_yaw_deg: f32,
+    pub on_screen_ndc: [f32; 2],
+    pub chase_blend: f32,
+    pub helmet_blend: f32,
+    pub main_loop_id: u32,
+    pub replay_loop_id: u32,
+}
+
+/// Per-frame `DirectorsCut` HUD overlay state supplied by `rbr-viewer` to `HudRenderer`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DirectorsCutOverlay {
+    pub active: bool,
+    pub menu_background_opacity: u8,
+    pub mode_badge: Option<DcHudModeBadge>,
+    pub main_menu: Option<DcHudMenuPanel>,
+    pub shortcuts_footer: Vec<(String, String)>,
+    pub fov_near_hud: Option<(f32, f32)>,
+    pub compass: Option<(f32, f32)>,
+    pub toast: Option<String>,
+    pub debug_data: Option<DcHudDebugData>,
+    pub help_or_hotkeys: Option<DcHudHelpPanel>,
+    pub tutorial: Option<DcHudTutorialPanel>,
+    pub frontend_plugin_backdrop: bool,
+    pub memorial_scene_zero_overlay: bool,
+}
+
+// Retail RGBA palette from `DirectorsCut.dll!0x100e5980..0x100e5a00` (linearized via sRGB transfer)
+fn dc_rgba(r: u8, g: u8, b: u8, a: u8) -> [f32; 4] {
+    let lin = |c: u8| {
+        let s = f32::from(c) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [lin(r), lin(g), lin(b), f32::from(a) / 255.0]
+}
+
+fn dc_res_scale(sh: f32) -> f32 {
+    if sh > 640.0 {
+        1.0
+    } else if sh >= 540.0 {
+        1.05
+    } else {
+        1.15
+    }
+}
+
+/// Renders all active `DirectorsCut` overlays (`0x10024670`, `0x10022b10`, `0x10054e70..0x1008e1f0`).
+pub(crate) fn draw_directorscut_overlay(
+    b: &mut HudBatch<'_>,
+    dc: &DirectorsCutOverlay,
+    atlas: &DirectorsCutHudAtlas,
+    sw: f32,
+    sh: f32,
+) {
+    if !dc.active {
+        return;
+    }
+    let rs = dc_res_scale(sh);
+    let unit = (sh / 720.0).max(0.5) * rs;
+    let panel_bg = dc_rgba(0, 0, 0, dc.menu_background_opacity.max(40));
+    let col_white = dc_rgba(255, 255, 255, 220);
+    let col_yellow = dc_rgba(255, 255, 100, 220);
+    let col_green = dc_rgba(100, 255, 120, 220);
+    let col_gray = dc_rgba(135, 135, 135, 220);
+    let col_lavender = dc_rgba(185, 178, 255, 220);
+    let col_selected = dc_rgba(185, 178, 255, 240);
+    let col_crimson = dc_rgba(178, 42, 43, 255);
+
+    // 1. FrontEnd Plugins -> Directors Cut backdrop (`0x10028520`)
+    if dc.frontend_plugin_backdrop && atlas.has_plugin_menu {
+        let aspect = 1024.0 / 576.0;
+        let w = (sh * aspect).min(sw);
+        let h = w / aspect;
+        let x = (sw - w) * 0.5;
+        let y = (sh - h) * 0.5;
+        b.dc_quad(
+            [x, y, w, h],
+            dc_uv::PLUGIN_BACKDROP.0,
+            dc_uv::PLUGIN_BACKDROP.1,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+    }
+
+    // 2. FrontEnd RIP Richard Memorial Scene 0 text (`0x10027cb0`)
+    if dc.memorial_scene_zero_overlay {
+        let sx = sw / 640.0;
+        let sy = sh / 480.0;
+        b.text(8.0 * sx, 88.0 * sy, "REST IN PEACE,", 2.1 * unit, col_white);
+        b.text(8.0 * sx, 109.0 * sy, "RICHARD!", 2.4 * unit, col_yellow);
+        b.text(
+            8.0 * sx,
+            442.0 * sy,
+            "Switch scenes with TAB, or use DC Freecam.",
+            1.4 * unit,
+            col_lavender,
+        );
+    }
+
+    // 3. Mode Badge top-center/left (`0x10054e70`)
+    if let Some(badge) = dc.mode_badge {
+        let (lbl, col) = match badge {
+            DcHudModeBadge::Action => ("ACTION MODE", col_green),
+            DcHudModeBadge::Setup => ("SETUP MODE", col_yellow),
+            DcHudModeBadge::Recording => ("REC", col_crimson),
+        };
+        let bw = b.text_width(lbl, 1.45 * unit) + 22.0 * unit;
+        let bh = 26.0 * unit;
+        let bx = 18.0 * unit;
+        let by = 14.0 * unit;
+        b.rect(bx, by, bw, bh, panel_bg);
+        b.text(bx + 11.0 * unit, by + 6.0 * unit, lbl, 1.45 * unit, col);
+    }
+
+    // 4. Main Left Menu + Banner + Tooltip + Shortcuts Footer (`0x10054ce5`, `0x100570c0`, `0x10078c70`)
+    if let Some(menu) = &dc.main_menu {
+        draw_dc_menu_panel(
+            b,
+            menu,
+            atlas,
+            18.0 * unit,
+            48.0 * unit,
+            310.0 * unit,
+            unit,
+            panel_bg,
+            col_white,
+            col_gray,
+            col_lavender,
+            col_selected,
+        );
+    }
+
+    if !dc.shortcuts_footer.is_empty() {
+        let fh = 26.0 * unit;
+        let fy = sh - fh - 10.0 * unit;
+        let line: String = dc
+            .shortcuts_footer
+            .iter()
+            .map(|(k, d)| format!("[{k}] {d}"))
+            .collect::<Vec<_>>()
+            .join("   ");
+        let fw = (b.text_width(&line, 1.05 * unit) + 24.0 * unit).min(sw - 24.0 * unit);
+        let fx = (sw - fw) * 0.5;
+        b.rect(fx, fy, fw, fh, panel_bg);
+        b.text(fx + 12.0 * unit, fy + 6.5 * unit, &line, 1.05 * unit, col_white);
+    }
+
+    // 5. 2.5 s FOV & Near On-Screen HUD (`0x1007bc30`)
+    if let Some((fov, near)) = dc.fov_near_hud {
+        let txt = format!("FOV: {fov:.2} deg   NEAR: {near:.2} m");
+        let w = b.text_width(&txt, 1.3 * unit) + 24.0 * unit;
+        let h = 28.0 * unit;
+        let x = sw - w - 18.0 * unit;
+        let y = 18.0 * unit;
+        b.rect(x, y, w, h, panel_bg);
+        b.text(x + 12.0 * unit, y + 7.0 * unit, &txt, 1.3 * unit, col_yellow);
+    }
+
+    // 6. Rotated Car Compass (`0x10022b10`, `0x10055630`: right 26%*H, top 70%*H, diam 18%*H)
+    if let Some((angle_deg, dist_m)) = dc.compass {
+        draw_dc_compass(b, atlas, angle_deg, dist_m, sw, sh, unit, panel_bg, col_white, col_green);
+    }
+
+    // 7. Toast Notifier with square DC Icon (`0x100554d0`)
+    if let Some(msg) = &dc.toast {
+        let lines: Vec<&str> = msg.lines().collect();
+        let max_lw = lines
+            .iter()
+            .map(|l| b.text_width(l, 1.25 * unit))
+            .fold(0.0f32, f32::max);
+        let icon_sz = if atlas.has_logos { 40.0 * unit } else { 0.0 };
+        let w = max_lw + icon_sz + 32.0 * unit;
+        let h = (lines.len().max(1) as f32 * 20.0 * unit + 18.0 * unit).max(icon_sz + 14.0 * unit);
+        let x = (sw - w) * 0.5;
+        let y = 18.0 * unit;
+        b.rect(x, y, w, h, panel_bg);
+        if atlas.has_logos {
+            b.dc_quad(
+                [x + 8.0 * unit, y + (h - icon_sz) * 0.5, icon_sz, icon_sz],
+                dc_uv::ICON.0,
+                dc_uv::ICON.1,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        }
+        let tx = x + icon_sz + 18.0 * unit;
+        for (i, line) in lines.iter().enumerate() {
+            b.text(
+                tx,
+                y + 10.0 * unit + i as f32 * 20.0 * unit,
+                line,
+                1.25 * unit,
+                col_white,
+            );
+        }
+    }
+
+    // 8. Debug Data Overlay (`Ctrl+H`, `0x100793b0`)
+    if let Some(dbg) = &dc.debug_data {
+        let rows = [
+            format!("Cam X: {:.2}  Y: {:.2}  Z: {:.2}", dbg.cam_pos[0], dbg.cam_pos[1], dbg.cam_pos[2]),
+            format!("Cam Near: {:.3} (Raw {:.3})", dbg.cam_near, dbg.cam_near_raw),
+            format!("Cam FOV: {:.2} deg", dbg.cam_fov),
+            format!("Car Rel. Yaw: {:.1} deg", dbg.car_rel_yaw_deg),
+            format!("On Screen X: {:.2}  Y: {:.2}", dbg.on_screen_ndc[0], dbg.on_screen_ndc[1]),
+            format!("Chase Blend: {:.2}  Head Blend: {:.2}", dbg.chase_blend, dbg.helmet_blend),
+            format!("Main Loop: {}  Replay Loop: {}", dbg.main_loop_id, dbg.replay_loop_id),
+        ];
+        let w = 290.0 * unit;
+        let h = rows.len() as f32 * 18.0 * unit + 20.0 * unit;
+        let x = sw - w - 18.0 * unit;
+        let y = 56.0 * unit;
+        b.rect(x, y, w, h, panel_bg);
+        for (i, line) in rows.iter().enumerate() {
+            b.text(
+                x + 10.0 * unit,
+                y + 10.0 * unit + i as f32 * 18.0 * unit,
+                line,
+                1.05 * unit,
+                col_lavender,
+            );
+        }
+    }
+
+    // 9. Help / Shortcuts Panel (`F1` / `F2`, `0x10004140`)
+    if let Some(panel) = &dc.help_or_hotkeys {
+        let w = (sw * 0.54).clamp(360.0 * unit, 760.0 * unit);
+        let max_lines = 26;
+        let visible_lines = panel.lines.len().min(max_lines);
+        let h = (visible_lines as f32 * 17.0 * unit + 58.0 * unit).min(sh - 60.0 * unit);
+        let x = sw - w - 24.0 * unit;
+        let y = (sh - h) * 0.5;
+        b.rect(x, y, w, h, dc_rgba(0, 0, 0, dc.menu_background_opacity.max(170)));
+        b.text(x + 16.0 * unit, y + 14.0 * unit, &panel.title, 1.65 * unit, col_yellow);
+        let mut cy = y + 42.0 * unit;
+        for line in panel.lines.iter().take(max_lines) {
+            if cy + 16.0 * unit > y + h - 8.0 * unit {
+                break;
+            }
+            b.text(x + 16.0 * unit, cy, line, 1.05 * unit, col_white);
+            cy += 17.0 * unit;
+        }
+    }
+
+    // 10. 10-Page Tutorial Overlay (`0x10087960`, `0x1008e1f0`)
+    if let Some(tut) = &dc.tutorial {
+        let w = (sw * 0.62).clamp(440.0 * unit, 820.0 * unit);
+        let h = (sh * 0.72).clamp(360.0 * unit, 600.0 * unit);
+        let x = (sw - w) * 0.5;
+        let y = (sh - h) * 0.5;
+        b.rect(x, y, w, h, dc_rgba(0, 0, 0, 210));
+        let mut cy = y + 14.0 * unit;
+        if atlas.has_logos {
+            let bw = (w - 32.0 * unit).min(460.0 * unit);
+            let bh = bw * (149.0 / 1024.0);
+            b.dc_quad(
+                [x + (w - bw) * 0.5, cy, bw, bh],
+                dc_uv::BANNER.0,
+                dc_uv::BANNER.1,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            cy += bh + 12.0 * unit;
+        }
+        let header = format!(
+            "{}  ({}/{})",
+            tut.title,
+            tut.page_idx + 1,
+            tut.page_count
+        );
+        b.text(x + 20.0 * unit, cy, &header, 1.75 * unit, col_yellow);
+        cy += 30.0 * unit;
+        for line in tut.body.lines() {
+            if cy + 18.0 * unit > y + h - 42.0 * unit {
+                break;
+            }
+            b.text(x + 20.0 * unit, cy, line, 1.15 * unit, col_white);
+            cy += 19.0 * unit;
+        }
+        if tut.show_pacenote_illustration && atlas.has_logos {
+            let iw = (w * 0.55).min(380.0 * unit);
+            let ih = iw * (256.0 / 668.0);
+            b.dc_quad(
+                [x + (w - iw) * 0.5, (y + h - ih - 44.0 * unit).max(cy + 8.0 * unit), iw, ih],
+                dc_uv::PACENOTE_ILLUS.0,
+                dc_uv::PACENOTE_ILLUS.1,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        }
+        if let Some(ex_menu) = &tut.example_menu {
+            draw_dc_menu_panel(
+                b,
+                ex_menu,
+                atlas,
+                18.0 * unit,
+                y,
+                260.0 * unit,
+                unit,
+                panel_bg,
+                col_white,
+                col_gray,
+                col_lavender,
+                col_selected,
+            );
+        }
+        if let Some(note) = &tut.example_action_note {
+            let nx = 28.0 * unit;
+            let ny = y + 230.0 * unit;
+            b.rect(nx, ny, 240.0 * unit, 68.0 * unit, dc_rgba(20, 40, 20, 220));
+            for (i, l) in note.lines().enumerate() {
+                b.text(nx + 10.0 * unit, ny + 8.0 * unit + i as f32 * 18.0 * unit, l, 1.1 * unit, col_green);
+            }
+        }
+        if tut.show_compass_example {
+            draw_dc_compass(b, atlas, 35.0, 42.0, sw, sh, unit, panel_bg, col_white, col_green);
+        }
+        if tut.show_fov_near_example {
+            let txt = "FOV: 50.00 deg   NEAR: 0.50 m";
+            let fw = b.text_width(txt, 1.2 * unit) + 20.0 * unit;
+            b.rect(sw - fw - 18.0 * unit, 18.0 * unit, fw, 26.0 * unit, panel_bg);
+            b.text(sw - fw - 8.0 * unit, 24.0 * unit, txt, 1.2 * unit, col_yellow);
+        }
+        b.text(
+            x + 20.0 * unit,
+            y + h - 28.0 * unit,
+            "Press [SPACE] to continue  |  [BACKSPACE] to close",
+            1.1 * unit,
+            col_lavender,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dc_menu_panel(
+    b: &mut HudBatch<'_>,
+    menu: &DcHudMenuPanel,
+    atlas: &DirectorsCutHudAtlas,
+    x: f32,
+    y: f32,
+    w: f32,
+    unit: f32,
+    panel_bg: [f32; 4],
+    col_white: [f32; 4],
+    col_gray: [f32; 4],
+    col_lavender: [f32; 4],
+    col_selected: [f32; 4],
+) {
+    let banner_h = if atlas.has_logos { w * (149.0 / 1024.0) } else { 0.0 };
+    let row_h = 22.0 * unit;
+    let header_h = banner_h + 30.0 * unit;
+    let body_h = menu.rows.len() as f32 * row_h + 12.0 * unit;
+    let tip_lines: Vec<&str> = menu.tooltip.lines().take(5).collect();
+    let tip_h = if tip_lines.is_empty() {
+        0.0
+    } else {
+        tip_lines.len() as f32 * 16.0 * unit + 18.0 * unit
+    };
+    let total_h = header_h + body_h + tip_h;
+
+    b.rect(x, y, w, total_h, panel_bg);
+    let mut cy = y + 4.0 * unit;
+    if atlas.has_logos {
+        b.dc_quad(
+            [x + 4.0 * unit, cy, w - 8.0 * unit, banner_h],
+            dc_uv::BANNER.0,
+            dc_uv::BANNER.1,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        cy += banner_h + 4.0 * unit;
+    }
+    b.text(x + 12.0 * unit, cy + 2.0 * unit, &menu.title, 1.45 * unit, col_lavender);
+    cy += 24.0 * unit;
+
+    for row in &menu.rows {
+        if row.selected {
+            b.rect(x + 4.0 * unit, cy, w - 8.0 * unit, row_h - 2.0 * unit, dc_rgba(185, 178, 255, 55));
+        }
+        let col = if !row.enabled {
+            col_gray
+        } else if row.selected {
+            col_selected
+        } else {
+            col_white
+        };
+        b.text(x + 12.0 * unit, cy + 4.0 * unit, &row.label, 1.2 * unit, col);
+        if !row.value.is_empty() {
+            let vw = b.text_width(&row.value, 1.2 * unit);
+            b.text(x + w - vw - 12.0 * unit, cy + 4.0 * unit, &row.value, 1.2 * unit, col);
+        }
+        cy += row_h;
+    }
+
+    if !tip_lines.is_empty() {
+        cy += 6.0 * unit;
+        b.rect(x + 8.0 * unit, cy, w - 16.0 * unit, 1.0, dc_rgba(185, 178, 255, 90));
+        cy += 6.0 * unit;
+        for line in tip_lines {
+            b.text(x + 12.0 * unit, cy, line, 1.0 * unit, col_lavender);
+            cy += 16.0 * unit;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dc_compass(
+    b: &mut HudBatch<'_>,
+    atlas: &DirectorsCutHudAtlas,
+    angle_deg: f32,
+    dist_m: f32,
+    sw: f32,
+    sh: f32,
+    unit: f32,
+    panel_bg: [f32; 4],
+    col_white: [f32; 4],
+    col_green: [f32; 4],
+) {
+    let diam = 0.18 * sh;
+    let cx = sw - 0.26 * sh;
+    let cy = 0.70 * sh;
+    if atlas.has_compass {
+        b.dc_rotated_quad(
+            [cx, cy],
+            diam,
+            diam,
+            angle_deg.to_radians(),
+            dc_uv::COMPASS.0,
+            dc_uv::COMPASS.1,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+    } else {
+        b.rect(cx - diam * 0.5, cy - diam * 0.5, diam, diam, panel_bg);
+    }
+    let dist_txt = format!("{dist_m:.0}");
+    let dw = b.text_width(&dist_txt, 1.4 * unit);
+    b.text(cx - dw * 0.5, cy - 8.0 * unit, &dist_txt, 1.4 * unit, col_green);
+    let lbl = "Car Compass";
+    let lw = b.text_width(lbl, 1.05 * unit);
+    b.text(cx - lw * 0.5, cy + diam * 0.5 + 4.0 * unit, lbl, 1.05 * unit, col_white);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dc_hud_atlas_loads_shipped_dds_textures_and_subrects() {
+        let game_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !game_root
+            .join("Plugins/DirectorsCut/data/textures/compass512.dds")
+            .is_file()
+        {
+            return;
+        }
+        let atlas = DirectorsCutHudAtlas::load(Some(&game_root));
+        assert!(atlas.available());
+        assert!(atlas.has_logos);
+        assert!(atlas.has_plugin_menu);
+        assert!(atlas.has_compass);
+        assert_eq!((atlas.width, atlas.height), (2560, 1024));
+        assert_eq!(atlas.rgba.len(), 2560 * 1024 * 4);
+    }
+}

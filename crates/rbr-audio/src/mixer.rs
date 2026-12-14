@@ -359,6 +359,8 @@ pub struct AudioVehicleParams {
     pub heli_level: f32,
     /// When true, selects cockpit/interior rotor clip `heli_r.wav` over exterior `heli_g.wav`.
     pub heli_use_cockpit_clip: bool,
+    /// Active `DirectorsCut.dll` ambient WAV slot (`0 = off`, `1 = heli1.wav`, `2 = heli2.wav`, `3 = crowd1.wav`).
+    pub dc_ambient_slot: u8,
     /// Service Park workshop ambient bed + tool FX intensity (`0.0..=1.0`, `RBR!0x004b9410`).
     pub service_ambience_level: f32,
     pub surface_class: SurfaceAudioClass,
@@ -472,6 +474,7 @@ impl Default for AudioVehicleParams {
             tv_cam_active: false,
             heli_level: 0.0,
             heli_use_cockpit_clip: false,
+            dc_ambient_slot: 0,
             service_ambience_level: 0.0,
             surface_class: SurfaceAudioClass::Gravel,
             interior_view: false,
@@ -1320,6 +1323,7 @@ pub struct MixerState {
     ambient_crowd: Option<LoopingVoice>,
     heli_interior: Option<LoopingVoice>,
     heli_exterior: Option<LoopingVoice>,
+    dc_ambient_voices: [Option<LoopingVoice>; 3],
     service_bg: Option<LoopingVoice>,
     music_frontend: Option<StereoLoopingVoice>,
     music_service_park: Option<StereoLoopingVoice>,
@@ -1464,6 +1468,7 @@ impl MixerState {
             ambient_crowd: None,
             heli_interior: None,
             heli_exterior: None,
+            dc_ambient_voices: [None, None, None],
             service_bg: None,
             music_frontend: None,
             music_service_park: None,
@@ -1608,6 +1613,14 @@ impl MixerState {
     /// now render natively inside `FmodBankSynth` with full stereo, bus DSP, and view lifetime.
     #[must_use]
     pub fn with_fmod_oneshots(self, _oneshots: Option<FmodOneShotBank>) -> Self {
+        self
+    }
+
+    /// Attaches shipped `Plugins/DirectorsCut/data/sounds/{heli1,heli2,crowd1}.wav` loops
+    /// (`DirectorsCut.dll!0x10086b30`) for lock-free zero-allocation ambient playback.
+    #[must_use]
+    pub fn with_dc_ambient_clips(mut self, clips: [Option<Arc<AudioClip>>; 3]) -> Self {
+        self.dc_ambient_voices = clips.map(|c| c.and_then(LoopingVoice::new));
         self
     }
 
@@ -2134,6 +2147,9 @@ impl MixerState {
             v.reset();
         }
         if let Some(v) = &mut self.heli_exterior {
+            v.reset();
+        }
+        for v in self.dc_ambient_voices.iter_mut().flatten() {
             v.reset();
         }
         self.rain_synth.reset();
@@ -2713,6 +2729,12 @@ impl MixerState {
                     if let Some(v) = heli_voice {
                         env_mono += v.next_sample(sr, 1.0) * self.smooth_heli_gain * g_effects;
                     }
+                }
+                // `DirectorsCut.dll` ambient WAV bed (`0x10086b30` / `0x10086ec0`: `heli1/heli2/crowd1.wav`)
+                if let Some(slot_idx) = p.dc_ambient_slot.checked_sub(1)
+                    && let Some(Some(v)) = self.dc_ambient_voices.get_mut(slot_idx as usize)
+                {
+                    env_mono += v.next_sample(sr, 1.0) * 0.65 * g_effects;
                 }
                 // Advance exact retail 2-pole impulse resonator rain (`RBR!0x004b76a0`/`0x004d17e0`).
                 if p.rain_intensity > 1e-4 || self.rain_synth.is_active() {
