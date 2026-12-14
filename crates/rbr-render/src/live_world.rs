@@ -401,7 +401,10 @@ fn load_character_cached(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: opts.crew_role,
-                is_player_car: false,
+                // Retail `HedgeHog3D.dll!0x10015530` (`0x10015616..0x10015633`): `Driver` and
+                // `CoDriver` render inside `CHH_Car::Render(car, 1)` AFTER `0x10068a40` shadow
+                // quad so the car roof never self-shadows the cabin crew.
+                is_player_car: opts.crew_role.is_some(),
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
@@ -478,7 +481,10 @@ fn load_character_cached(
                 light_switch: None,
                 detachable_panel: None,
                 crew_role: opts.crew_role,
-                is_player_car: false,
+                // Retail `HedgeHog3D.dll!0x10015530` (`0x10015616..0x10015633`): `Driver` and
+                // `CoDriver` render inside `CHH_Car::Render(car, 1)` AFTER `0x10068a40` shadow
+                // quad so the car roof never self-shadows the cabin crew.
+                is_player_car: opts.crew_role.is_some(),
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
@@ -1640,6 +1646,7 @@ impl LiveWorldRenderer {
         sampler: &wgpu::Sampler,
         white_view: &wgpu::TextureView,
         color_format: wgpu::TextureFormat,
+        depth_stencil_format: wgpu::TextureFormat,
         sample_count: u32,
         draw_uniform_bytes: &[u8],
         clock_draw_uniform_bytes: &[u8],
@@ -1877,7 +1884,7 @@ impl LiveWorldRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
+                format: depth_stencil_format,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: wgpu::StencilState::default(),
@@ -1979,7 +1986,7 @@ impl LiveWorldRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
+                format: depth_stencil_format,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),

@@ -166,14 +166,12 @@ pub(crate) struct EnvCubemapRenderer {
 }
 
 impl EnvCubemapRenderer {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_bgl: &wgpu::BindGroupLayout,
-        shadow_map_view: &wgpu::TextureView,
-        shadow_sampler: &wgpu::Sampler,
         color_format: wgpu::TextureFormat,
+        depth_stencil_format: wgpu::TextureFormat,
         frame_uniform_size: u64,
     ) -> Self {
         let env_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -225,7 +223,7 @@ impl EnvCubemapRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
+            format: depth_stencil_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             texture_binding_view_dimension: None,
             view_formats: &[],
@@ -309,18 +307,10 @@ impl EnvCubemapRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_map_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
                         resource: wgpu::BindingResource::TextureView(&default_cube_view),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 5,
+                        binding: 2,
                         resource: wgpu::BindingResource::Sampler(&env_sampler),
                     },
                 ],

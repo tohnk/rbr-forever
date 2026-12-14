@@ -12337,25 +12337,43 @@ impl ViewerApp {
     fn apply_camera_interior_and_editor_to_renderer(&mut self) {
         let vis = self.menu.cockpit_config.visibility;
         let editor_overlay = self.build_camera_editor_overlay();
-        let (view_state, car_body_mat) = if let Some(rig) = &self.rig {
+        let (view_state, car_body_mat, is_bumper) = if let Some(rig) = &self.rig {
+            let external_cinematic_cam = rig.is_external_cinematic_cam();
+            let eff_cam_mode = effective_drive_camera_mode(
+                rig.cam_mode,
+                rig.last_tv_frame,
+                external_cinematic_cam,
+            );
             (
                 Some(self.resolve_live_camera_view_state(rig)),
                 Some(rig.sim.state.render_body_matrix()),
+                !external_cinematic_cam
+                    && self.active_custom_camera.is_none()
+                    && matches!(eff_cam_mode, DriveCameraMode::Bumper),
             )
         } else if let Some(rrig) = &self.replay_rig {
+            let eff_cam_mode = effective_drive_camera_mode(
+                rrig.cam_mode,
+                rrig.last_tv_frame,
+                rrig.director_active,
+            );
             (
                 Some(self.resolve_replay_camera_view_state(rrig)),
                 rrig.player
                     .sample_at(rrig.player.time_s)
                     .map(|p| p.body_render_mat),
+                !rrig.director_active
+                    && self.active_custom_camera.is_none()
+                    && matches!(eff_cam_mode, DriveCameraMode::Bumper),
             )
         } else {
-            (None, None)
+            (None, None, false)
         };
         if let Some(renderer) = self.renderer.as_mut() {
             if let Some(vs) = view_state {
                 renderer.set_hide_driver_in_cockpit(vs.hide_driver);
                 renderer.set_cockpit_interior_mode(vs.interior_shell);
+                renderer.set_bumper_camera_mode(is_bumper);
                 if let Some(body_mat) = car_body_mat {
                     renderer.update_car_antennas(body_mat, !vs.interior_shell, 0.0);
                 }
@@ -37666,6 +37684,148 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "T4A-R2-F1-HOTSEAT-EXIT-HIJACK: parked active_hotseat must not hijack Quick Rally ExitToMainMenu"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    /// Discriminating regression test for `T4B-C-O1-3`:
+    /// `apply_camera_interior_and_editor_to_renderer` must synchronize `bumper_camera_mode`
+    /// when entering `[O]` PaceNote Editor (`CamBird`) from `DriveCameraMode::Bumper` and when
+    /// cycling cameras in a 0-frame empty replay.
+    #[test]
+    fn tier4b_checkpoint_audit_bumper_camera_mode_sync_in_editor_and_empty_replay() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_viewer_tier4b_bumper_sync");
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let stage = "Maps/track-41_O";
+        if !root.join(format!("{stage}.lbs")).is_file() {
+            return;
+        }
+        let mut launch_cli = test_cli_args(root.clone());
+        launch_cli.stage = Some(stage.to_string());
+        launch_cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        launch_cli.drive = true;
+        launch_cli.no_audio = true;
+        launch_cli.no_countdown = true;
+        launch_cli.saves_dir = tmp_saves.clone();
+        let (_scene, rig) = super::build_scene_and_rig(&launch_cli, None).expect("build rig");
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), launch_cli, rig, None);
+        let mut renderer =
+            rbr_render::Renderer::new_headless(&rbr_render::SceneData::new()).expect("renderer");
+        renderer.set_bumper_camera_mode(true);
+        app.renderer = Some(renderer);
+
+        // 1. Live driving in `Bumper` -> entering `[O]` PaceNote Editor with `CamBird` custom cam
+        //    must clear `bumper_camera_mode` via `apply_camera_interior_and_editor_to_renderer`.
+        app.rig.as_mut().unwrap().cam_mode = super::DriveCameraMode::Bumper;
+        app.active_custom_camera = Some("CamBird".to_string());
+        app.apply_camera_interior_and_editor_to_renderer();
+        assert!(
+            !app.renderer.as_ref().unwrap().bumper_camera_mode(),
+            "T4B-C-O1-3: PaceNote Editor CamBird from Bumper must clear bumper_camera_mode"
+        );
+        // Leaving custom camera back to Bumper must re-enable `bumper_camera_mode`.
+        app.active_custom_camera = None;
+        app.apply_camera_interior_and_editor_to_renderer();
+        assert!(
+            app.renderer.as_ref().unwrap().bumper_camera_mode(),
+            "T4B-C-O1-3: returning to Bumper must restore bumper_camera_mode"
+        );
+
+        // 2. 0-frame empty replay cycling Bumper <-> Chase must keep `bumper_camera_mode` in sync.
+        let dl = app.rig.take().expect("rig").session.driveline;
+        let tv_cam = rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(None, &dl);
+        let empty_rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: stage.to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                sample_hz: 50.0,
+                ..rbr_formats::replay::ReplayHeader::default()
+            },
+            frames: Vec::new(),
+        };
+        let rrig = super::ReplayRig {
+            stage_name: stage.to_string(),
+            stage_condition: "dry".to_string(),
+            stage_wear: super::StageWear::Normal,
+            player: rbr_gameplay::ReplayPlayer::new(empty_rec, false),
+            driveline: dl,
+            tv_driveline_proj: None,
+            tv_driveline_cursor: rbr_gameplay::ReplayDrivelineCursor::default(),
+            tv_cam,
+            dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
+            dls_siren_spheres: Vec::new(),
+            dls_stage_markers: None,
+            siren_state: super::SpectatorSirenState::default(),
+            audio: None,
+            surface_db: rbr_physics::SurfaceDatabase::default(),
+            stage_collision: None,
+            prev_replay_time_s: 0.0,
+            prev_replay_pos_r: None,
+            prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_gear: 2,
+            gear_shift_timer_s: 0.0,
+            prev_world_vel_render: None,
+            filtered_shake_g: [0.0; 3],
+            weather_preset: rbr_formats::ini::TrackWeatherPreset::default_for(
+                rbr_formats::ini::WeatherPresetKind::Clear,
+                0.0,
+            ),
+            night_dusk: 0.0,
+            headlights_on: false,
+            redline_rpm: 7800.0,
+            upshift_rpm: [0.0; 8],
+            max_gear_idx: 7,
+            has_turbo: false,
+            wheel_radii_m: [0.315; 4],
+            director_active: false,
+            director_track: rbr_gameplay::ReplayDirectorTrack::default(),
+            director_pose_edited: false,
+            director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
+            director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
+            director_roll_deg: 0.0,
+            director_focus_dist_m: 0.0,
+            director_dof_strength: 0.0,
+            director_status_flash: None,
+            replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
+            pacenotes: None,
+            mute_replay_pacenotes: true,
+            hgmd_panel_states: [0; 7],
+            car_name: "XSARA".to_string(),
+            active_pacenote_voice: None,
+            replay_just_seeked: true,
+            show_hud: false,
+            dash_mode: super::HudDashMode::Off,
+            clean_video: false,
+            show_restore_pill: false,
+            scrub_dragging: false,
+            scrub_was_paused: false,
+            theater_hovered: None,
+            timeline: super::ReplayTimelineSummary::default(),
+            last_tv_frame: None,
+            digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
+            minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
+            audio_muted: true,
+            cam_mode: super::DriveCameraMode::Chase,
+            smooth_cam_eye: glam::Vec3::ZERO,
+            smooth_cam_target: glam::Vec3::ZERO,
+        };
+        app.replay_rig = Some(rrig);
+        app.apply_camera_interior_and_editor_to_renderer();
+        assert!(
+            !app.renderer.as_ref().unwrap().bumper_camera_mode(),
+            "T4B-C-O1-3: 0-frame replay Chase must clear stale bumper_camera_mode"
+        );
+        app.replay_rig.as_mut().unwrap().cam_mode = super::DriveCameraMode::Bumper;
+        app.apply_camera_interior_and_editor_to_renderer();
+        assert!(
+            app.renderer.as_ref().unwrap().bumper_camera_mode(),
+            "T4B-C-O1-3: 0-frame replay Bumper must set bumper_camera_mode"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

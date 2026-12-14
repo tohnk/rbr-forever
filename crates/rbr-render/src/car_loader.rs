@@ -1159,6 +1159,95 @@ pub fn load_car_into_scene_with_cache(
             });
         }
 
+        // Attach matching `(17, 0)` `CHH_ShadowGeometry` stencil shadow volumes (`HedgeHog3D.dll!0x1001fac0`,
+        // `0x1001fb30`, `0x1003ff50`). Retail `0x1001fb30` (`0x1001fc52..0x1001fc63`) attaches at
+        // most ONE `(17, 0)` per exterior `e_*` mesh (first-match wins, returning immediately while
+        // refcounting `[sv+0x150]`). Ghost cars never load or cast stencil shadows (`0x1001f3f1`).
+        if !opts.as_ghost && mesh_view_scope != CarViewScope::InteriorOnly {
+            for sv in &car_scene.shadow_volumes {
+                if sv.vertices.is_empty()
+                    || sv.faces.is_empty()
+                    || !sv.matches_exterior_geom_name(&mesh.name)
+                {
+                    continue;
+                }
+                let sv_local_rel = Mat4::from_cols_array_2d(&sv.node_matrix_col_major())
+                    * Mat4::from_cols_array_2d(&sv.object_offset.to_col_major_mat4());
+                let inv_transpose_3 = |m: Mat4| -> Mat3 {
+                    let d = m.determinant();
+                    if d.abs() > 1e-8 {
+                        Mat3::from_mat4(m).inverse().transpose()
+                    } else {
+                        Mat3::from_mat4(m)
+                    }
+                };
+                let mut baked_verts = Vec::with_capacity(sv.vertices.len());
+                let mut baked_faces = Vec::with_capacity(sv.faces.len());
+                if let Some((orig_c, target_hub, turn_180)) = wheel_recenter {
+                    let s_car_local =
+                        local_shift * Mat4::from_cols_array_2d(node_arr) * sv_local_rel;
+                    let s_nmat = inv_transpose_3(s_car_local);
+                    let static_nmat = Mat3::from_mat4(static_car_frame);
+                    for &v in &sv.vertices {
+                        let mut lp = s_car_local.transform_point3(Vec3::from(v)) - orig_c;
+                        if turn_180 {
+                            lp = Vec3::new(-lp.x, lp.y, -lp.z);
+                        }
+                        let pos = if is_dynamic {
+                            lp
+                        } else {
+                            static_car_frame.transform_point3(lp + target_hub)
+                        };
+                        baked_verts.push(pos.to_array());
+                    }
+                    for f in &sv.faces {
+                        let mut ln = s_nmat.mul_vec3(Vec3::from(f.normal));
+                        if turn_180 {
+                            ln = Vec3::new(-ln.x, ln.y, -ln.z);
+                        }
+                        let n = if is_dynamic {
+                            ln
+                        } else {
+                            static_nmat.mul_vec3(ln)
+                        };
+                        baked_faces.push(crate::scene::CarShadowFace {
+                            vertices: f.vertices,
+                            normal: n.normalize_or(Vec3::Y).to_array(),
+                        });
+                    }
+                } else {
+                    // Retail `0x100029d0 -> 0x1003ff50`: `M_shadow = M_e_node * sv.node_matrix * sv.object_offset`
+                    // (never double-applying the parent `e_*` mesh's `object_offset`).
+                    let s_mat = if is_dynamic && runtime_node_mat.is_some() {
+                        sv_local_rel
+                    } else {
+                        base_transform * Mat4::from_cols_array_2d(node_arr) * sv_local_rel
+                    };
+                    let s_nmat = inv_transpose_3(s_mat);
+                    for &v in &sv.vertices {
+                        baked_verts.push(s_mat.transform_point3(Vec3::from(v)).to_array());
+                    }
+                    for f in &sv.faces {
+                        let n = s_nmat.mul_vec3(Vec3::from(f.normal)).normalize_or(Vec3::Y);
+                        baked_faces.push(crate::scene::CarShadowFace {
+                            vertices: f.vertices,
+                            normal: n.to_array(),
+                        });
+                    }
+                }
+                scene
+                    .car_shadow_volumes
+                    .push(crate::scene::CarShadowVolumeMesh {
+                        name: sv.name.clone(),
+                        transform_slot,
+                        vertices: baked_verts,
+                        faces: baked_faces,
+                    });
+                // Retail `0x1001fb30` (`0x1001fc63 ret 4`): first matching `(17, 0)` wins per `e_*` mesh.
+                break;
+            }
+        }
+
         // Retain CPU deformation data for deformable non-ghost dynamic car meshes
         // (`HedgeHog3D.dll!0x1000acf0` + `0x10003b80`).
         if opts.dynamic_car
@@ -1271,6 +1360,9 @@ pub fn load_car_into_scene_with_cache(
                 detachable_panel,
                 crew_role: embedded_crew_role,
                 is_player_car: !opts.as_ghost,
+                // Retail `0x1001e430`: only explicit `CarRim`/`CarTire` FaceBlocks enter `[car+0xf4]`
+                // (pre-shadow); empty-FaceBlock fallback meshes never enter `[car+0xf4]`.
+                is_car_wheel_shadow_receiver: false,
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
@@ -1369,6 +1461,8 @@ pub fn load_car_into_scene_with_cache(
             let is_car_transparent = !opts.as_ghost && !is_diffuse_shader && resolved.transparent;
             let is_car_plastic_opacity = is_car_transparent
                 && !is_glass
+                && ini_shader != "carrim"
+                && ini_shader != "cartire"
                 && (ini_shader.contains("plastic") || mat_name_low.contains("plastic"));
 
             let layer = if is_diffuse_shader {
@@ -1690,6 +1784,15 @@ pub fn load_car_into_scene_with_cache(
                 detachable_panel,
                 crew_role: embedded_crew_role,
                 is_player_car: !opts.as_ghost,
+                // Retail `HedgeHog3D.dll!0x1001e090` + `0x1001e430` (`0x1001e564..0x1001e648`):
+                // strictly explicit `CarRim`/`CarTire` shaders on exterior buckets `{1, 2, 3, 8}`
+                // (`e_*`, `pc*`, `ghost_*`, `*_wheel_*`, `*mudflap*`, excluding `i_*`, `d_*`, `k_*`,
+                // `*sparewheel*`, `pc_e_premove`) enter `[car+0xf4]` (pre-shadow at `0x1006ae01`),
+                // bypassing `IsTransparent` (`0x1001e5b8`). Empty/missing shaders fall through to
+                // `[car+0xb4]`/`[+0xc4]` (post-shadow).
+                is_car_wheel_shadow_receiver: !opts.as_ghost
+                    && matches!(retail_hh_car_mesh_bucket(&mesh.name), 1 | 2 | 3 | 8)
+                    && (ini_shader == "carrim" || ini_shader == "cartire"),
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
@@ -2285,6 +2388,38 @@ fn is_cockpit_cluster_mesh(mesh_low: &str) -> bool {
         || trimmed.contains("budík")
         || trimmed.contains("dials")
         || trimmed.contains("displej")
+}
+
+/// Exact retail `HedgeHog3D.dll!0x1001e090` (`hh_classify_car_mesh_bucket`) classifier:
+/// `_stricmp` for exact literals (`"pc_e_premove"`, `"k_windscreen"`), case-sensitive `strstr`
+/// for substrings (`"sparewheel"`, `"mudflap"`, `"_wheel_"`), and `_strnicmp` for prefixes
+/// (`"e_"`, `"pc"`, `"i_"`, `"d_"`, `"ghost_"`, `"k_"`).
+fn retail_hh_car_mesh_bucket(name: &str) -> u8 {
+    let b = name.as_bytes();
+    if name.eq_ignore_ascii_case("pc_e_premove") {
+        10
+    } else if name.contains("sparewheel") {
+        9
+    } else if name.contains("mudflap") {
+        8
+    } else if name.contains("_wheel_") {
+        3
+    } else if b.len() >= 2 && (b[..2].eq_ignore_ascii_case(b"e_") || b[..2].eq_ignore_ascii_case(b"pc"))
+    {
+        1
+    } else if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"i_") {
+        0
+    } else if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"d_") {
+        4
+    } else if b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"ghost_") {
+        2
+    } else if name.eq_ignore_ascii_case("k_windscreen") {
+        5
+    } else if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"k_") {
+        7
+    } else {
+        6
+    }
 }
 
 impl CarPartPresence {
@@ -4403,5 +4538,36 @@ ShineStrength = 0.5
                 "A5-R4-1: 124_Abarth_RGT must emit non-glass non-plastic RenderLayer::Transparent car draws with alpha_ref=0.004"
             );
         }
+    }
+
+    #[test]
+    fn tier4b_r1_retail_hh_car_mesh_bucket_matches_0x1001e090_all_11_buckets() {
+        // Exact retail `HedgeHog3D.dll!0x1001e090` (`0x1001e090..0x1001e228`) buckets 0..=10.
+        assert_eq!(retail_hh_car_mesh_bucket("i_steeringwheel"), 0);
+        assert_eq!(retail_hh_car_mesh_bucket("I_DASH"), 0);
+        assert_eq!(retail_hh_car_mesh_bucket("e_body"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("E_BONNET"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("pc_mirror"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("PC_EXTRA"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("ghost_body"), 2);
+        assert_eq!(retail_hh_car_mesh_bucket("GHOST_WHEEL"), 2);
+        assert_eq!(retail_hh_car_mesh_bucket("e_wheel_tarmac_lf"), 3);
+        assert_eq!(retail_hh_car_mesh_bucket("d_damage"), 4);
+        assert_eq!(retail_hh_car_mesh_bucket("D_CRASH"), 4);
+        assert_eq!(retail_hh_car_mesh_bucket("k_windscreen"), 5);
+        assert_eq!(retail_hh_car_mesh_bucket("K_WINDSCREEN"), 5);
+        // `0x1001e211..0x1001e228`: `_strnicmp(name, "k_", 2); neg eax; sbb eax, eax; add eax, 7`
+        // -> 7 for `k_*`, 6 for all other names (`T4B-R1-G-1`).
+        assert_eq!(retail_hh_car_mesh_bucket("unclassified_mesh"), 6);
+        assert_eq!(retail_hh_car_mesh_bucket("k_crack_f"), 7);
+        assert_eq!(retail_hh_car_mesh_bucket("K_WINDOW_L"), 7);
+        assert_eq!(retail_hh_car_mesh_bucket("e_mudflap_lf"), 8);
+        assert_eq!(retail_hh_car_mesh_bucket("e_sparewheel_gravel"), 9);
+        assert_eq!(retail_hh_car_mesh_bucket("pc_e_premove"), 10);
+        assert_eq!(retail_hh_car_mesh_bucket("PC_E_PREMOVE"), 10);
+        // Case-sensitive `strstr` for `sparewheel` / `mudflap` / `_wheel_`:
+        assert_eq!(retail_hh_car_mesh_bucket("e_WHEEL_tarmac_lf"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("e_MUDFLAP_lf"), 1);
+        assert_eq!(retail_hh_car_mesh_bucket("e_SPAREWHEEL"), 1);
     }
 }

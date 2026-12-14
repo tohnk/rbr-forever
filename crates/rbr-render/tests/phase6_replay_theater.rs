@@ -154,8 +154,12 @@ fn p6_replay_theater_bar_and_clean_video_gpu() {
     let target = start.position + Vec3::Y * 0.85;
     let camera = Camera::look_at(eye, target, 46.0);
 
-    // 1. Baseline frame with NO HUD (`set_hud(None)`).
+    // 1. Warm up cold GPU driver/TBDR tile parameter-buffer pools, then capture the bit-exact
+    //    baseline frame with NO HUD (`set_hud(None)`).
     renderer.set_hud(None);
+    let _ = renderer
+        .render_to_rgba8(1280, 720, &camera)
+        .expect("warm up GPU pipeline/TBDR pools");
     let no_hud_rgba = renderer
         .render_to_rgba8(1280, 720, &camera)
         .expect("render baseline");

@@ -12,7 +12,7 @@ struct FrameUniform {
     fog_params: vec4<f32>,
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
-    // x: shadow_enabled (0/1), y: inv_shadow_res (1/2048), z: stage_shadow_strength, w: normal_bias
+    // x: stencil_shadows_active (0/1), y: reserved, z: Car_Shadow_Alpha (0..1), w: reserved
     shadow_params: vec4<f32>,
     // x: wetness (0..1), y: specular_alpha, z: specular_glossiness, w: terrain_reflectance
     weather_params: vec4<f32>,
@@ -69,11 +69,6 @@ struct FrameUniform {
     car_shadow_params: vec4<f32>,
 };
 
-struct ShadowCascadeUniform {
-    light_view_proj: mat4x4<f32>,
-    cascade_info: vec4<u32>,
-};
-
 struct DrawUniform {
     base_color: vec4<f32>,
     // x: second_tex_mode (0=none, 1=RLDoubleTexture, 2=BTB_VertLerp), y: alpha_cutout, z: alpha_ref, w: lit
@@ -98,14 +93,8 @@ struct DrawUniform {
 @group(0) @binding(0)
 var<uniform> frame: FrameUniform;
 @group(0) @binding(1)
-var shadow_map: texture_depth_2d;
-@group(0) @binding(2)
-var shadow_sampler: sampler_comparison;
-@group(0) @binding(3)
-var<uniform> shadow_cascade: ShadowCascadeUniform;
-@group(0) @binding(4)
 var env_cube: texture_cube<f32>;
-@group(0) @binding(5)
+@group(0) @binding(2)
 var env_sampler: sampler;
 
 @group(1) @binding(0)
@@ -169,33 +158,6 @@ fn apply_foliage_sway(pos: vec3<f32>, uv2: vec2<f32>, uv3: vec2<f32>) -> vec3<f3
     }
     let dx = 0.075 * amp * cos(uv2.y * frame.env_params.w + uv3.x);
     return vec3<f32>(pos.x + dx, pos.y, pos.z);
-}
-
-@vertex
-fn vs_shadow(in: VsIn, inst: InstIn) -> @builtin(position) vec4<f32> {
-    let model = resolve_model_matrix(inst);
-    let local_p = apply_foliage_sway(in.position, in.uv2, in.uv3);
-    let world_p = (model * vec4<f32>(local_p, 1.0)).xyz;
-    return shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
-}
-
-@vertex
-fn vs_shadow_cutout(in: VsIn, inst: InstIn) -> ShadowCutoutOut {
-    let model = resolve_model_matrix(inst);
-    let local_p = apply_foliage_sway(in.position, in.uv2, in.uv3);
-    let world_p = (model * vec4<f32>(local_p, 1.0)).xyz;
-    var out: ShadowCutoutOut;
-    out.clip_pos = shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
-    out.uv0 = in.uv0 + draw.uv_scroll_01.xy * frame.env_params.w;
-    return out;
-}
-
-@fragment
-fn fs_shadow_cutout(in: ShadowCutoutOut) {
-    let a = textureSample(tex0, tex_sampler, in.uv0).a * draw.base_color.a;
-    if (draw.flags.y > 0.5 && a < draw.flags.z) {
-        discard;
-    }
 }
 
 // ---- Retail Hoffman-Preetham Atmospheric Scattering (`HedgeHog3D.dll!0x1007a130..0x1007a487`) ----
@@ -457,54 +419,6 @@ fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
     return out;
 }
 
-// Single-cascade 3x3 hardware-PCF sample via `textureSampleCompareLevel` (explicit mip 0,
-// valid in non-uniform control flow). Returns `vec2(pcf_visibility, coverage_weight)`.
-// Single retail car-only directional shadow map lookup (`2048x2048` ~20 m half-extent, 3x3 PCF).
-fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
-    if (frame.shadow_params.x < 0.5) {
-        return 1.0;
-    }
-    // Match `renderer.rs` lifted `shadow_sun_dir` so normal/sun bias aligns with the actual
-    // shadow-caster direction on low-elevation Arctic winter stages (`sun_dir.y < 0.25`).
-    let shadow_dir = select(
-        sun_dir,
-        normalize(vec3<f32>(sun_dir.x, 0.45, sun_dir.z)),
-        sun_dir.y < 0.25,
-    );
-    let ndl = max(dot(world_n, shadow_dir), 0.0);
-    let bias = frame.shadow_params.w * (1.0 - 0.5 * ndl);
-    let biased_p = world_pos + world_n * bias + shadow_dir * 0.025;
-    let light_clip = frame.shadow_view_proj * vec4<f32>(biased_p, 1.0);
-    let ndc = light_clip.xyz / max(light_clip.w, 1e-5);
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let in_xy = step(0.002, uv.x) * step(uv.x, 0.998) * step(0.002, uv.y) * step(uv.y, 0.998);
-    let in_z = step(0.0005, ndc.z) * step(ndc.z, 0.9995);
-    if (in_xy * in_z < 0.5) {
-        return 1.0;
-    }
-
-    let texel = frame.shadow_params.y;
-    let z_ref = clamp(ndc.z - 0.00035, 0.0, 1.0);
-    let uv_c = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
-
-    var sum = 0.0;
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let off = vec2<f32>(f32(dx), f32(dy)) * texel;
-            sum += textureSampleCompareLevel(
-                shadow_map,
-                shadow_sampler,
-                uv_c + off,
-                z_ref,
-            );
-        }
-    }
-    let pcf = sum * (1.0 / 9.0);
-    let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
-    let fade = 1.0 - smoothstep(0.41, 0.495, edge);
-    return mix(1.0, pcf, fade);
-}
-
 // Cotangent-frame tangent-space normal perturbation (`BTB_DiffuseBump.fx` / `BTB_DiffuseBumpSpecular.fx`).
 fn perturb_normal_tbn(
     n_geom: vec3<f32>,
@@ -708,10 +622,10 @@ fn shade_surface(
         n_len2 > 1e-12,
     );
     let sun_l = normalize(frame.sun_dir.xyz);
-    var shadow_vis = 1.0;
-    if (draw.extra.x < 0.5 && (draw.flags.w > 0.5 || draw.spec_color.w <= 0.0)) {
-        shadow_vis = sample_shadow_pcf(in.world_pos, n_geom, sun_l);
-    }
+    // Car shadows are applied via retail 2-pass Z-pass stencil shadow volumes + multiplicative
+    // shadow quad (`stencil_shadow.wgsl`, `HedgeHog3D.dll!0x10040df0`/`0x10068a40`), never via a
+    // fragment shadow map lookup.
+    let shadow_vis = 1.0;
 
     var surface = surface_in;
     var alpha = alpha_in;
