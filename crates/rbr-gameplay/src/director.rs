@@ -3603,10 +3603,18 @@ impl DcCore {
                     self.fx.autofov_hyst_target_fov.clamp(min_f, max_f);
                 if self.fx.autofov_hyst_active && dt > 0.0 {
                     self.fx.autofov_hyst_elapsed += dt;
-                    let u = (self.fx.autofov_hyst_elapsed / 7.0).clamp(0.0, 1.0);
-                    self.pose.fov_deg = (self.pose.fov_deg
-                        + (self.fx.autofov_hyst_target_fov - self.pose.fov_deg) * u)
-                        .clamp(min_f, max_f);
+                    if self.fx.autofov_hyst_elapsed >= 7.0 {
+                        // Retail `0x1009f96e..0x1009f999`: immediately snap to `target_fov` and
+                        // clear `active` + timer on the exact `elapsed >= 7.0` tick.
+                        self.pose.fov_deg = self.fx.autofov_hyst_target_fov;
+                        self.fx.autofov_hyst_active = false;
+                        self.fx.autofov_hyst_elapsed = 0.0;
+                    } else {
+                        let u = (self.fx.autofov_hyst_elapsed / 7.0).clamp(0.0, 1.0);
+                        self.pose.fov_deg = (self.pose.fov_deg
+                            + (self.fx.autofov_hyst_target_fov - self.pose.fov_deg) * u)
+                            .clamp(min_f, max_f);
+                    }
                 }
             }
             DcAutoFovMode::Pid => {
@@ -4294,7 +4302,7 @@ mod tests {
         c_esdf.pose.pos = Vec3::ZERO;
         c_esdf.pose.fov_deg = 70.0;
         let mut af_ctx = DcFrameContext {
-            dt_s: 0.2,
+            dt_s: 0.25,
             replay_time_s: 1.0,
             replay_paused: false,
             car: sample_car(Vec3::new(0.0, 200.0, 0.0), 0.0, 200.0),
@@ -4306,25 +4314,43 @@ mod tests {
         let el_step1 = c_esdf.fx.autofov_hyst_elapsed;
         assert!(fov_step1 < 70.0 && fov_step1 > 10.0);
         // Second tick while active advances elapsed without retriggering, easing out from fov_step1
-        af_ctx.replay_time_s = 1.2;
+        af_ctx.replay_time_s = 1.25;
         c_esdf.tick(&af_ctx, &DcFreecamInput::default());
         assert!(c_esdf.fx.autofov_hyst_active);
         assert!(
-            c_esdf.fx.autofov_hyst_elapsed > el_step1 + 0.15,
+            c_esdf.fx.autofov_hyst_elapsed > el_step1 + 0.2,
             "hysteresis must not retrigger while active (el1={el_step1}, el2={})",
             c_esdf.fx.autofov_hyst_elapsed
         );
         // Ease-out from fov_step1 toward 10.0 by u=elapsed/7.0 differs strictly from linear 70 -> 10
         assert!(c_esdf.pose.fov_deg < fov_step1);
-        // Once elapsed >= 7.0, FOV reaches target_fov and next tick resets elapsed cleanly (`0x1009f89a`)
-        for i in 0..36 {
-            af_ctx.replay_time_s = 1.4 + i as f32 * 0.2;
-            c_esdf.tick(&af_ctx, &DcFreecamInput::default());
-        }
-        assert!((c_esdf.pose.fov_deg - c_esdf.fx.autofov_hyst_target_fov).abs() < 1e-4);
-        af_ctx.dt_s = 0.0;
-        af_ctx.replay_paused = true;
+        // Advance elapsed to 6.75 while pose.fov_deg != target_fov: one 0.25 s tick hits exact 7.0 s
+        // where DLL (`0x1009f96e..0x1009f999`) snaps to target_fov and clears active + elapsed immediately.
+        c_esdf.fx.autofov_hyst_elapsed = 6.75;
+        af_ctx.replay_time_s = 1.5;
         c_esdf.tick(&af_ctx, &DcFreecamInput::default());
+        assert_eq!(c_esdf.pose.fov_deg, c_esdf.fx.autofov_hyst_target_fov);
+        assert!(
+            !c_esdf.fx.autofov_hyst_active,
+            "hysteresis must clear immediately at elapsed >= 7.0 (`0x1009f98f`)"
+        );
+        assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
+        // Fast-forward replay_dt = 7.0 f32 rounding case (`REG2-L1-1`): exact target_fov snap & clear
+        c_esdf.settings_mut().auto_fov_min = 10.0;
+        c_esdf.settings_mut().auto_fov_max = 180.0;
+        c_esdf.settings_mut().auto_fov_range = 5.0;
+        c_esdf.pose.fov_deg = 10.0;
+        let af_ff = DcFrameContext {
+            dt_s: 0.25,
+            replay_speed: 28.0, // replay_dt = 7.0 s
+            replay_time_s: 9.0,
+            replay_paused: false,
+            car: sample_car(Vec3::new(0.0, 2.0, 0.0), 0.0, 2.0),
+            ..ctx60
+        };
+        c_esdf.tick(&af_ff, &DcFreecamInput::default());
+        assert_eq!(c_esdf.pose.fov_deg, c_esdf.fx.autofov_hyst_target_fov);
+        assert!(!c_esdf.fx.autofov_hyst_active);
         assert_eq!(c_esdf.fx.autofov_hyst_elapsed, 0.0);
     }
 }

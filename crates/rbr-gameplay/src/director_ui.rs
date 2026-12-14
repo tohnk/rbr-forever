@@ -3189,8 +3189,22 @@ mod tests {
             DcHotkeyAction::ToggleShowCompass,
             DcHotkeyAction::ToggleShowCompass.default_binding(),
         );
-        // Group 2 F7 must only be consumed when memorial_active
-        assert!(!ctl.on_key_up(dc_vk::F7, &car, None, 41, true, false));
+        // Group 2 (`in_frontend_dc_page = true`) F7 must only be consumed when memorial_active
+        assert!(!ctl.core.memorial_active);
+        assert!(!ctl.wants_vk_now(dc_vk::F7, true, false));
+        ctl.hotkeys_mgr.on_key_down(dc_vk::F7);
+        assert!(
+            !ctl.on_key_up(dc_vk::F7, &car, None, 41, false, true),
+            "Group 2 F7 must not fire when memorial_active == false"
+        );
+        ctl.core.memorial_active = true;
+        assert!(ctl.wants_vk_now(dc_vk::F7, true, false));
+        assert!(ctl.on_key_down(dc_vk::F7, true, false));
+        assert!(
+            ctl.on_key_up(dc_vk::F7, &car, None, 41, false, true),
+            "Group 2 F7 must fire when memorial_active == true"
+        );
+        ctl.core.memorial_active = false;
         ctl.core.show_main_menu = true;
         ctl.hotkeys_mgr.logged_actions.clear();
         ctl.on_key_down(dc_vk::RIGHT, false, false);

@@ -451,20 +451,46 @@ pub(crate) fn draw_directorscut_overlay(
             tut.page_idx + 1,
             tut.page_count
         );
-        b.text(x + 20.0 * unit, cy, &header, 1.75 * unit, col_yellow);
-        cy += 28.0 * unit;
         let max_text_w = (w - 40.0 * unit).max(120.0 * unit);
-        let avail_h = (y + h - 42.0 * unit - cy).max(40.0 * unit);
+        let mut header_scale = 1.75 * unit;
+        let hw = b.text_width(&header, header_scale);
+        if hw > max_text_w && hw > 1.0 {
+            header_scale *= max_text_w / hw;
+        }
+        b.text(x + 20.0 * unit, cy, &header, header_scale, col_yellow);
+        cy += 28.0 * unit;
+        let footer_y = y + h - 28.0 * unit;
+        let footer_clearance_y = footer_y - 10.0 * unit;
+        let total_body_h = (footer_clearance_y - cy).max(40.0 * unit);
+        let illus_dims = if tut.show_pacenote_illustration && atlas.has_logos {
+            let mut iw = (w * 0.55).min(380.0 * unit);
+            let mut ih = iw * (256.0 / 668.0);
+            let max_ih = (total_body_h * 0.36).max(32.0 * unit);
+            if ih > max_ih {
+                ih = max_ih;
+                iw = ih * (668.0 / 256.0);
+            }
+            Some((iw, ih))
+        } else {
+            None
+        };
+        let illus_reserve = illus_dims.map_or(0.0, |(_, ih)| ih + 10.0 * unit);
+        let text_bottom_limit = (footer_clearance_y - illus_reserve).max(cy + 24.0 * unit);
+        let avail_h = (text_bottom_limit - cy).max(24.0 * unit);
         let mut body_scale = 1.15 * unit;
         let mut wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
         let mut line_step = 18.5 * unit;
         if !wrapped.is_empty() && (wrapped.len() as f32) * line_step > avail_h {
-            body_scale = (body_scale * 0.88).max(0.85 * unit);
+            body_scale = (body_scale * 0.85).max(0.75 * unit);
             wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
-            line_step = (avail_h / wrapped.len() as f32).clamp(12.0 * unit, 17.0 * unit);
+            if (wrapped.len() as f32) * (12.0 * unit) > avail_h {
+                body_scale = (body_scale * 0.82).max(0.62 * unit);
+                wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
+            }
+            line_step = (avail_h / wrapped.len() as f32).clamp(9.5 * unit, 17.0 * unit);
         }
         for line in &wrapped {
-            if cy + line_step * 0.85 > y + h - 38.0 * unit {
+            if cy + line_step > text_bottom_limit + 0.5 {
                 break;
             }
             if !line.is_empty() {
@@ -472,11 +498,11 @@ pub(crate) fn draw_directorscut_overlay(
             }
             cy += line_step;
         }
-        if tut.show_pacenote_illustration && atlas.has_logos {
-            let iw = (w * 0.55).min(380.0 * unit);
-            let ih = iw * (256.0 / 668.0);
+        if let Some((iw, ih)) = illus_dims {
+            let iy_max = (footer_clearance_y - ih).max(cy);
+            let iy = (cy + 6.0 * unit).min(iy_max);
             b.dc_quad(
-                [x + (w - iw) * 0.5, (y + h - ih - 44.0 * unit).max(cy + 8.0 * unit), iw, ih],
+                [x + (w - iw) * 0.5, iy, iw, ih],
                 dc_uv::PACENOTE_ILLUS.0,
                 dc_uv::PACENOTE_ILLUS.1,
                 [1.0, 1.0, 1.0, 1.0],
@@ -715,69 +741,114 @@ mod tests {
             Do not use graphic mods that alter the original appearance of third-party stages or vehicles if the original creators do not want these modifications.\n\n\
             Proper Attribution\n\
             If your videos could imply that you or someone associated with you created third - party content, it's crucial to clearly attribute the original creators to avoid any confusion regarding authorship.";
+        let page3 = "To control the replay, it is recommended to use the Pacenote Plugin, which allows you to jump back and forth, adjust replay speed, or pause the replay.\n\n\
+            To activate the Pacenote Plugin's replay controls, simply double-click with the right mouse button. A user interface will appear, providing convenient options for navigating the replay.\n\n\
+            While this tutorial is active, please pause the replay so you have enough time to read through all the pages and explore the Directors Cut features comfortably.";
+        let page10 = "Congratulation! You've made it!\n\n\
+            Enjoy crafting your cinematic masterpieces!\n\n\
+            Made by\nMister Arek\n\n\
+            Special Thanks\nmika-n\nWorkerBee\n\n\
+            This software uses portions of RBR-PLUGIN-SDK application and other help\nand consultation from mika-n/www.RallySimFans.hu\nCopyright (c) 2024 Mister Arek - RBR Masterclass";
+        let long_token = "https://www.rallysimfans.hu/rbr/directorscut/super_long_unbroken_token_without_any_spaces_at_all_1234567890_extended_extra_segment_end";
 
-        for (sw, sh) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0)] {
-            let unit = (sh / 720.0).clamp(0.75, 2.5);
+        let mut atlas_with_logos = DirectorsCutHudAtlas::empty();
+        atlas_with_logos.has_logos = true;
+
+        for (sw, sh) in [
+            (640.0_f32, 480.0_f32),
+            (800.0, 600.0),
+            (1024.0, 600.0),
+            (1024.0, 768.0),
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+        ] {
+            let unit = (sh / 720.0).max(0.5) * dc_res_scale(sh);
             let w = (sw * 0.62).clamp(440.0 * unit, 820.0 * unit);
             let h = (sh * 0.78).clamp(400.0 * unit, 640.0 * unit);
-            let max_w = w - 40.0 * unit;
-            let scale = 1.15 * unit;
-            // Conservative upper-bound proportional char width (~6.0 px per char at scale=1.0).
-            let measure = |s: &str| s.chars().count() as f32 * 6.0 * scale;
-            let wrapped = wrap_dc_lines(page2, max_w, measure);
-            assert!(
-                wrapped.len() > 14,
-                "long Page 2 paragraphs must wrap into multiple lines"
-            );
-            for ln in &wrapped {
-                assert!(
-                    measure(ln) <= max_w + 1e-3,
-                    "wrapped line exceeds modal width {max_w}: {ln:?}"
-                );
-            }
-            assert!(
-                wrapped.iter().any(|l| l.contains("authorship.")),
-                "last sentence must survive wrapping"
-            );
-            let bw = (w - 32.0 * unit).min(460.0 * unit);
-            let bh = bw * (149.0 / 1024.0);
-            let avail_h = h - (14.0 * unit + bh + 12.0 * unit + 28.0 * unit) - 42.0 * unit;
-            let fitted_step = (avail_h / wrapped.len() as f32).clamp(12.0 * unit, 17.0 * unit);
-            assert!(
-                (wrapped.len() as f32) * fitted_step <= avail_h + 1.0,
-                "wrapped Page 2 must fit vertically inside modal at {sw}x{sh}"
-            );
-
-            // End-to-end HudBatch vertex bounds check with real DejaVuSans.ttf font metrics:
-            let mut verts = Vec::new();
-            let mut inds = Vec::new();
-            let mut batch = HudBatch::new_for_test(sw, sh, &mut verts, &mut inds);
-            let atlas = DirectorsCutHudAtlas::empty();
-            let dc = DirectorsCutOverlay {
-                active: true,
-                tutorial: Some(DcHudTutorialPanel {
-                    page_idx: 1,
-                    page_count: 10,
-                    title: "Important Notes on using RBR Directors Cut".to_string(),
-                    body: page2.to_string(),
-                    show_pacenote_illustration: false,
-                    show_compass_example: false,
-                    show_fov_near_example: false,
-                    example_menu: None,
-                    example_action_note: None,
-                }),
-                ..Default::default()
-            };
-            draw_directorscut_overlay(&mut batch, &dc, &atlas, sw, sh);
-            assert!(!verts.is_empty());
             let modal_left = (sw - w) * 0.5;
             let modal_right = modal_left + w;
-            for v in &verts {
-                let px = (v.pos[0] + 1.0) * 0.5 * sw;
-                assert!(
-                    px >= modal_left - 2.0 && px <= modal_right + 2.0,
-                    "Tutorial Page 2 glyph clipped outside modal [{modal_left}, {modal_right}] at {sw}x{sh}: px={px}"
-                );
+            let modal_top = (sh - h) * 0.5;
+            let modal_bottom = modal_top + h;
+            let footer_y = modal_top + h - 28.0 * unit;
+
+            // Over-long unbroken token must split strictly within max_text_w
+            let max_w = (w - 40.0 * unit).max(120.0 * unit);
+            let measure = |s: &str| s.chars().count() as f32 * 6.0 * (1.15 * unit);
+            let wrapped_tok = wrap_dc_lines(long_token, max_w, measure);
+            assert!(wrapped_tok.len() >= 2);
+            for ln in &wrapped_tok {
+                assert!(measure(ln) <= max_w + 1e-3);
+            }
+
+            // End-to-end HudBatch X+Y bounds & Page 3 illustration/footer clearance with real font metrics:
+            for (page_idx, title, body, show_illus, atlas) in [
+                (
+                    1usize,
+                    "Important Notes on using RBR Directors Cut",
+                    page2,
+                    false,
+                    &atlas_with_logos,
+                ),
+                (
+                    2usize,
+                    "Controlling the Replay (Pacenote Plugin)",
+                    page3,
+                    true,
+                    &atlas_with_logos,
+                ),
+                (9usize, "Special thanks", page10, false, &atlas_with_logos),
+            ] {
+                let mut verts = Vec::new();
+                let mut inds = Vec::new();
+                let mut batch = HudBatch::new_for_test(sw, sh, &mut verts, &mut inds);
+                let dc = DirectorsCutOverlay {
+                    active: true,
+                    tutorial: Some(DcHudTutorialPanel {
+                        page_idx,
+                        page_count: 10,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        show_pacenote_illustration: show_illus,
+                        show_compass_example: false,
+                        show_fov_near_example: false,
+                        example_menu: None,
+                        example_action_note: None,
+                    }),
+                    ..Default::default()
+                };
+                draw_directorscut_overlay(&mut batch, &dc, atlas, sw, sh);
+                assert!(!verts.is_empty());
+                let mut saw_illus_vert = false;
+                for v in &verts {
+                    let px = (v.pos[0] + 1.0) * 0.5 * sw;
+                    let py = (1.0 - v.pos[1]) * 0.5 * sh;
+                    assert!(
+                        px >= modal_left - 2.0 && px <= modal_right + 2.0,
+                        "Page {} clipped horizontally [{modal_left}, {modal_right}] at {sw}x{sh}: px={px}",
+                        page_idx + 1
+                    );
+                    assert!(
+                        py >= modal_top - 2.0 && py <= modal_bottom + 2.0,
+                        "Page {} clipped vertically [{modal_top}, {modal_bottom}] at {sw}x{sh}: py={py}",
+                        page_idx + 1
+                    );
+                    // On Page 3, every PACENOTE_ILLUS quad vertex (`params[0] == 7.0` with PACENOTE_ILLUS UV)
+                    // must stay strictly above the footer baseline (`footer_y - 4.0 * unit`).
+                    if show_illus
+                        && (v.params[0] - 7.0).abs() < 0.1
+                        && v.uv[0] >= dc_uv::PACENOTE_ILLUS.0[0] - 1e-4
+                        && v.uv[1] >= dc_uv::PACENOTE_ILLUS.0[1] - 1e-4
+                    {
+                        saw_illus_vert = true;
+                        assert!(
+                            py <= footer_y - 4.0 * unit,
+                            "Page 3 PACENOTE_ILLUS overlapped footer at {sw}x{sh}: py={py}, footer_y={footer_y}"
+                        );
+                    }
+                }
+                if show_illus {
+                    assert!(saw_illus_vert, "expected PACENOTE_ILLUS quad on Page 3 at {sw}x{sh}");
+                }
             }
         }
     }
