@@ -5962,25 +5962,26 @@ mod tests {
             Some(true),
             "RallySchool return must preserve session_auto_gears across lessons"
         );
-        // `LoadReplay` `[G]` ghost launch on a `.gho` entry clears stale `session_auto_gears`:
+        // `LoadReplay` `[G]` ghost launch on a `.gho` entry clears stale `session_auto_gears` (unconditional):
         menu.active_run_mode = ActiveRunMode::SingleStage;
         menu.refresh_replay_browser();
-        if let Some(gho_idx) = menu.replay_items.iter().position(|it| {
-            matches!(it.source, crate::menu::ReplayBrowserSource::RbzGhost { .. })
-        }) {
-            menu.session_auto_gears = Some(true);
-            menu.selected_replay_row = gho_idx;
-            menu.retail_fe.set_root(RetailPageId::LoadReplay);
-            let cmd = handle_retail_key(&mut menu, KeyCode::KeyG, false, false);
-            assert!(
-                matches!(cmd, MenuCommand::LaunchDrive { .. }),
-                "PT-R3-A6-2: LoadReplay [G] on RbzGhost must emit LaunchDrive"
-            );
-            assert_eq!(
-                menu.session_auto_gears, None,
-                "PT-R3-A6-2: LoadReplay [G] ghost launch must clear stale session_auto_gears"
-            );
-        }
+        let gho_idx = menu
+            .replay_items
+            .iter()
+            .position(|it| matches!(it.source, crate::menu::ReplayBrowserSource::RbzGhost { .. }))
+            .expect("PT-R4-A6-2: ghosts.rbz must expose an RbzGhost entry for LoadReplay [G] test");
+        menu.session_auto_gears = Some(true);
+        menu.selected_replay_row = gho_idx;
+        menu.retail_fe.set_root(RetailPageId::LoadReplay);
+        let cmd = handle_retail_key(&mut menu, KeyCode::KeyG, false, false);
+        assert!(
+            matches!(cmd, MenuCommand::LaunchDrive { .. }),
+            "PT-R3-A6-2: LoadReplay [G] on RbzGhost must emit LaunchDrive"
+        );
+        assert_eq!(
+            menu.session_auto_gears, None,
+            "PT-R3-A6-2: LoadReplay [G] ghost launch must clear stale session_auto_gears"
+        );
 
         // 13. `PT-R1-A6-1`: `Plugins -> RBR_RX` snaps stale classic `selected_stage` into BTB category 6!
         let btb_stages = filtered_stage_indices(&menu, 6);

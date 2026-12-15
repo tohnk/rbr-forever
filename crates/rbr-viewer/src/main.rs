@@ -39411,21 +39411,46 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(!app.pause_menu_open);
         assert_eq!(app.pause_options_scroll, 0);
         assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: Esc unpause must reset menu_wheel_accum");
-        // Verify Hub -> sub-page transition resets `menu_wheel_accum`:
-        app.pause_menu_open = true;
-        app.pause_options_page = Some(super::PauseOptionsPage::Hub);
+        // Verify `open_pause_menu()`, `PauseAction::Options`, `Hub -> ControllerHub`, and
+        // `ControllerHub -> ForceFeedback` ALL reset `menu_wheel_accum = 0.0` (plus capture/scroll):
+        app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Handbrake);
+        app.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
+        app.pause_options_scroll = 4;
+        app.menu_wheel_accum = -17.0;
+        app.open_pause_menu();
+        assert!(
+            app.pause_menu_open
+                && app.pause_options_page.is_none()
+                && app.pause_options_scroll == 0
+                && app.menu_wheel_accum == 0.0
+                && app.menu.awaiting_rebind.is_none(),
+            "PT-R4-A6-2: open_pause_menu() must reset options page, scroll, wheel accum, and capture"
+        );
+        let opts_idx = app
+            .active_pause_actions()
+            .iter()
+            .position(|(a, _)| *a == super::PauseAction::Options)
+            .expect("pause menu must expose Options");
+        app.menu_wheel_accum = -13.0;
+        assert!(!app.activate_pause_menu_choice_headless(opts_idx));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R4-A6-2: PauseAction::Options must reset menu_wheel_accum");
         app.pause_options_selected = 3; // ControllerHub
         app.menu_wheel_accum = -19.0;
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ControllerHub));
         assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: Hub -> ControllerHub must reset menu_wheel_accum");
+        app.pause_options_selected = 0; // ForceFeedback
+        app.menu_wheel_accum = -11.0;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ForceFeedback));
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R4-A6-2: ControllerHub -> ForceFeedback must reset menu_wheel_accum");
         app.pause_menu_open = true;
 
-        // `PT-R2-A6-1` & `PT-R3-A6-1`: REAL sync `MenuCommand::LaunchDrive` AND async
-        // `commit_loaded_payload(Drive)` sync BOTH `rig.auto_shift` and `prev_applied_gear_settings`
-        // from `effective_stage_gear_settings()`, so `ApplyLiveControls` mid-stage NEVER clobbers
-        // `session_auto_gears` — even after switching from a prior `auto_gears = true` profile to
-        // a `DEF_GEARS = MANUAL` profile + pre-stage `TransmissionSelect = AUTOMATIC`!
+        // `PT-R2-A6-1`, `PT-R3-A6-1`, `PT-R4-A6-1`: Discriminating tests for BOTH sync
+        // `MenuCommand::LaunchDrive` AND async `commit_loaded_payload(Drive)` syncing `rig.auto_shift`
+        // and `prev_applied_gear_settings` from `effective_stage_gear_settings()` in BOTH polarities
+        // (`true -> false` AND `false -> true`), plus `ApplyLiveControls` preserving `session_auto_gears`!
         assert!(
             root.join("Maps/track-41_M.col").is_file(),
             "PT-R3-A6-1: track-41_M.col must exist in rbr_game so LaunchDrive gear test cannot skip silently"
@@ -39437,9 +39462,13 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             gcli.no_countdown = true;
             let mut app_g = make_headless_viewer_app(&root, tmp_saves.clone(), gcli, None, None);
             app_g.menu.retail_fe.enabled = true;
-            app_g.prev_applied_gear_settings.auto_gears = true; // prior profile was AUTO
-            app_g.menu.gear_settings.auto_gears = false; // new profile DEF_GEARS = MANUAL
-            app_g.menu.session_auto_gears = Some(true); // pre-stage TransmissionSelect = AUTO
+            // (a) Sync `LaunchDrive` (`true -> false` polarity): `build_scene_and_rig_prepared` starts
+            //     `rig.auto_shift = true` and `prev_applied_gear_settings.auto_gears = true`, while
+            //     `DEF_GEARS = AUTO` (`true`) is overridden by `TransmissionSelect = MANUAL` (`Some(false)`).
+            //     Must flip BOTH `rig.auto_shift` and `prev_applied_gear_settings.auto_gears` to `false`!
+            app_g.prev_applied_gear_settings.auto_gears = true;
+            app_g.menu.gear_settings.auto_gears = true;
+            app_g.menu.session_auto_gears = Some(false);
             app_g.menu.prepare_launch_mode(super::ActiveRunMode::SingleStage);
             app_g.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
                 stage_spec: "Maps/track-41_M".to_string(),
@@ -39458,24 +39487,27 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "PT-R3-A6-1: sync MenuCommand::LaunchDrive must load DrivingRig unconditionally"
             );
             assert!(
-                app_g.rig.as_ref().unwrap().auto_shift
-                    && app_g.prev_applied_gear_settings.auto_gears,
-                "PT-R3-A6-1: sync LaunchDrive must apply effective_stage_gear_settings() to rig & prev_applied_gear_settings"
+                !app_g.rig.as_ref().unwrap().auto_shift
+                    && !app_g.prev_applied_gear_settings.auto_gears,
+                "PT-R4-A6-1: sync LaunchDrive must flip rig.auto_shift & prev_applied_gear_settings true->false!"
             );
-            // Edit Pause Audio -> ApplyLiveControls must preserve `rig.auto_shift == true`!
+            // Edit Pause Audio -> ApplyLiveControls must preserve `rig.auto_shift == false` (not clobber with `DEF_GEARS=true`)!
             app_g.pause_menu_open = true;
             app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
             app_g.pause_options_selected = 0;
             assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowLeft));
             assert!(
-                app_g.rig.as_ref().unwrap().auto_shift,
-                "PT-R2-A6-1: Pause Options ApplyLiveControls must NOT clobber per-stage session_auto_gears!"
+                !app_g.rig.as_ref().unwrap().auto_shift,
+                "PT-R4-A6-1: Pause Options ApplyLiveControls must NOT clobber session_auto_gears=Some(false)!"
             );
 
-            // Async `commit_loaded_payload(Drive)` path (`from_menu_launch: true`) must ALSO sync
-            // `rig.auto_shift` and `prev_applied_gear_settings` from `effective_stage_gear_settings()`!
+            // (b) Async `commit_loaded_payload(Drive)` (`false -> true` polarity): `loaded_rig` starts
+            //     with `auto_shift == false` and `prev_applied_gear_settings.auto_gears == false`, while
+            //     `DEF_GEARS = MANUAL` (`false`) is overridden by `TransmissionSelect = AUTO` (`Some(true)`).
+            //     Must flip BOTH `rig.auto_shift` and `prev_applied_gear_settings.auto_gears` to `true`!
             let loaded_rig = app_g.rig.take().unwrap().map_audio(|_| None);
-            app_g.prev_applied_gear_settings.auto_gears = true;
+            assert!(!loaded_rig.auto_shift, "precondition: loaded_rig starts auto_shift == false");
+            assert!(!app_g.prev_applied_gear_settings.auto_gears, "precondition: prev_applied starts false");
             app_g.menu.gear_settings.auto_gears = false;
             app_g.menu.session_auto_gears = Some(true);
             app_g.menu.prepare_launch_mode(super::ActiveRunMode::SingleStage);
@@ -39487,7 +39519,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             assert!(
                 app_g.rig.as_ref().unwrap().auto_shift
                     && app_g.prev_applied_gear_settings.auto_gears,
-                "PT-R3-A6-1: async commit_loaded_payload(Drive) must sync rig & prev_applied_gear_settings"
+                "PT-R4-A6-1: async commit_loaded_payload(Drive) must flip rig.auto_shift & prev_applied false->true!"
             );
             app_g.pause_menu_open = true;
             app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
@@ -39495,15 +39527,11 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowRight));
             assert!(
                 app_g.rig.as_ref().unwrap().auto_shift,
-                "PT-R3-A6-1: ApplyLiveControls after async commit must preserve session_auto_gears"
+                "PT-R3-A6-1: ApplyLiveControls after async commit must preserve session_auto_gears=Some(true)"
             );
 
-            // `PT-R3-A6-3`: Sync `LaunchReplayRecording` must clear full pause state (incl. options/wheel/capture)!
-            app_g.pause_menu_open = true;
-            app_g.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
-            app_g.pause_options_scroll = 2;
-            app_g.menu_wheel_accum = -15.0;
-            app_g.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Throttle);
+            // `PT-R3-A6-3` & `PT-R4-A6-2`: BOTH sync `LaunchReplayRecording` AND sync `LaunchReplay`
+            // must clear full pause state (incl. options page, scroll, wheel accum, capture)!
             let dummy_rec = rbr_formats::replay::ReplayRecording {
                 header: rbr_formats::replay::ReplayHeader {
                     stage_spec: "Maps/track-41_M".to_string(),
@@ -39533,6 +39561,15 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                     flags: 0,
                 }],
             };
+            let replay_json_path = tmp_saves.join("pt_r4_clear_pause.json");
+            dummy_rec
+                .save_to_file(&replay_json_path)
+                .expect("save temp replay json for PT-R4-A6-2");
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
+            app_g.pause_options_scroll = 2;
+            app_g.menu_wheel_accum = -15.0;
+            app_g.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Throttle);
             app_g.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
                 recording: Box::new(dummy_rec),
                 label: "pt_r3_clear_pause".to_string(),
@@ -39544,6 +39581,22 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                     && app_g.menu_wheel_accum == 0.0
                     && app_g.menu.awaiting_rebind.is_none(),
                 "PT-R3-A6-3: sync LaunchReplayRecording must call clear_pause_state()"
+            );
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
+            app_g.pause_options_scroll = 3;
+            app_g.menu_wheel_accum = -12.0;
+            app_g.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Brake);
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchReplay {
+                replay_path: replay_json_path,
+            });
+            assert!(
+                !app_g.pause_menu_open
+                    && app_g.pause_options_page.is_none()
+                    && app_g.pause_options_scroll == 0
+                    && app_g.menu_wheel_accum == 0.0
+                    && app_g.menu.awaiting_rebind.is_none(),
+                "PT-R4-A6-2: sync LaunchReplay must call clear_pause_state()"
             );
 
             // `PT-R2-A6-2` / `PT-R3-A6-2`: `PauseAction::ExitToMainMenu` clears `session_auto_gears`!
@@ -39560,33 +39613,33 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "PT-R3-A6-2: ExitToMainMenu must clear session_auto_gears"
             );
 
-            // `PT-R3-A6-2`: Async `MenuCommand::LaunchRplReplay { as_ghost: true }` MUST clear
-            // stale `session_auto_gears` (matching the sync branch and `.json`/`.gho` ghost paths)!
-            if let Ok(demo_bytes) =
+            // `PT-R3-A6-2` & `PT-R4-A6-2`: Unconditional async `MenuCommand::LaunchRplReplay { as_ghost: true }`
+            // MUST clear stale `session_auto_gears` (matching the sync branch and `.json`/`.gho` ghost paths)!
+            let demo_bytes =
                 rbr_formats::vfs::read_rbz_entry(&root.join("ghosts.rbz"), "Ghosts/demo1.rpl")
-                && let Ok(demo_rpl) = rbr_formats::replay::RplReplayFile::parse(&demo_bytes)
-            {
-                app_g.async_loading = true;
-                app_g.menu.gear_settings.auto_gears = false;
-                app_g.menu.session_auto_gears = Some(true);
-                app_g.execute_menu_command_headless(super::MenuCommand::LaunchRplReplay {
-                    rpl: Box::new(demo_rpl),
-                    label: "demo1.rpl".to_string(),
-                    as_ghost: true,
-                });
-                assert_eq!(
-                    app_g.menu.session_auto_gears, None,
-                    "PT-R3-A6-2: async LaunchRplReplay {{ as_ghost: true }} must clear stale session_auto_gears!"
-                );
-                assert!(app_g.active_load.is_some());
-                // Cancel background worker cleanly so no thread outlives the test.
-                let _ = app_g.handle_key_input_headless(
-                    KeyCode::Escape,
-                    winit::event::ElementState::Pressed,
-                    false,
-                );
-                assert!(app_g.active_load.is_none());
-            }
+                    .expect("PT-R4-A6-2: ghosts.rbz::Ghosts/demo1.rpl must exist");
+            let demo_rpl = rbr_formats::replay::RplReplayFile::parse(&demo_bytes)
+                .expect("PT-R4-A6-2: demo1.rpl must parse");
+            app_g.async_loading = true;
+            app_g.menu.gear_settings.auto_gears = false;
+            app_g.menu.session_auto_gears = Some(true);
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchRplReplay {
+                rpl: Box::new(demo_rpl),
+                label: "demo1.rpl".to_string(),
+                as_ghost: true,
+            });
+            assert_eq!(
+                app_g.menu.session_auto_gears, None,
+                "PT-R3-A6-2: async LaunchRplReplay {{ as_ghost: true }} must clear stale session_auto_gears!"
+            );
+            assert!(app_g.active_load.is_some());
+            // Cancel background worker cleanly so no thread outlives the test.
+            let _ = app_g.handle_key_input_headless(
+                KeyCode::Escape,
+                winit::event::ElementState::Pressed,
+                false,
+            );
+            assert!(app_g.active_load.is_none());
         }
 
         // `PT-R1-A6-3`: Pause Pacenotes `PN_STACK` allows `0..=4` and `CALLOUTD` steps by `0.5 s`!
