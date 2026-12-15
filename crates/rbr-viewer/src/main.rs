@@ -5822,7 +5822,32 @@ fn build_rbrhud_telemetry_live(
         .unwrap_or(0.0);
     let coolant_c = (st.engine_coolant_temp_k - 273.15).clamp(40.0, 150.0);
     let radiator_coolant_c = (st.radiator_coolant_temp_k - 273.15).clamp(20.0, 150.0);
-    let ground_speed_kph = st.linear_vel_phys.length() * 3.6;
+    // Exact `RBRHUD.dll!0x1041cc00..0x1041cc4c` & `0x1041ccd0..0x1041cd20` (`A5-O7-1`/`A5-O7-2`):
+    // 3D ground speed and signed forward ground speed use `3.559_f64` (`0x1056f140` / `-0x1056f148`),
+    // while RBR `[CHUD+0xc]` (`speed_kph`, `RBR!0x004e982a..0x004e9844`, `0x00504540`, `0x00573cc0`,
+    // `NGP.dll!0x100462ec`) is the signed driven-axle wheel speedometer (`vcu_omega * r * 3.6`).
+    let ground_speed_kph = (f64::from(st.linear_vel_phys.length()) * 3.559_f64) as f32;
+    let car_fwd_phys = st.orientation_phys * Vec3::NEG_Y;
+    let ground_fwd_kph = (f64::from(st.linear_vel_phys.dot(car_fwd_phys)) * 3.559_f64) as f32;
+    let wheel_lin_kmh = |i: usize| {
+        st.wheels[i].angular_velocity * st.wheels[i].effective_radius_m.max(0.20) * 3.6
+    };
+    let wheel_speed_kph = match rig.sim.config.drive.drivetrain {
+        rbr_physics::car_config::DrivetrainType::Fwd => {
+            0.5 * (wheel_lin_kmh(0) + wheel_lin_kmh(1))
+        }
+        rbr_physics::car_config::DrivetrainType::Rwd => {
+            0.5 * (wheel_lin_kmh(2) + wheel_lin_kmh(3))
+        }
+        rbr_physics::car_config::DrivetrainType::Awd => {
+            0.25 * (wheel_lin_kmh(0) + wheel_lin_kmh(1) + wheel_lin_kmh(2) + wheel_lin_kmh(3))
+        }
+    };
+    let wheel_lock = if ground_fwd_kph < 1.0 {
+        0.0
+    } else {
+        ((ground_fwd_kph - wheel_speed_kph) / ground_fwd_kph).clamp(0.0, 1.0)
+    };
     let wheel_slip = st
         .wheels
         .iter()
@@ -5877,7 +5902,7 @@ fn build_rbrhud_telemetry_live(
 
     let engine_off = st.stalled || !st.damage.is_engine_alive();
     let snap = RbrHudTelemetrySnapshot {
-        speed_kph: st.speed_kmh,
+        speed_kph: wheel_speed_kph,
         ground_speed_kph,
         rpm: st.engine_rpm,
         rpm_limit: rig.sim.config.engine.rpm_limit.max(3000.0),
@@ -5899,7 +5924,7 @@ fn build_rbrhud_telemetry_live(
         fuel_liters: 40.0,
         engine_off,
         handbrake_on: rig.last_inputs.handbrake > 0.15,
-        wheel_lock: st.wheels.iter().any(|w| w.angular_velocity.abs() < 0.5) && st.speed_kmh > 12.0,
+        wheel_lock,
         wheel_slip,
         system_time_s,
         headlights_on: st.headlights_on,
@@ -6042,7 +6067,7 @@ fn build_rbrhud_telemetry_replay(
         .map_or(43_200.0, |d| (d.as_secs_f64().rem_euclid(86_400.0)) as f32);
     let snap = RbrHudTelemetrySnapshot {
         speed_kph: f.speed_kmh,
-        ground_speed_kph: f.speed_kmh,
+        ground_speed_kph: (f64::from(f.speed_kmh.abs()) * (3.559_f64 / 3.6_f64)) as f32,
         rpm: f.engine_rpm,
         rpm_limit: rrig.redline_rpm.max(3000.0),
         gear_rbrhud: f.gear_idx,

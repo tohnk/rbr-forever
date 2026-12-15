@@ -173,16 +173,20 @@ pub fn gauger_argb_to_linear(argb: u32) -> [f32; 4] {
     [r, g, b, a]
 }
 
-/// Half-up integer rounding matching `GaugerPlugin.dll!0x10004ea0`.
+/// Half-up integer rounding matching `GaugerPlugin.dll!0x10004ea0..0x10004ef7` (`A5-O7-4`):
+/// promotes `f32` to `f64`, tests `x - floor(x) < 0.5`, and returns `floor(x)` vs `ceil(x)`
+/// (exact at `0.49999997_f32 -> 0` and negative half-integers `-1.5 -> -1` toward `+inf`).
 #[must_use]
 pub fn round_half_up_i32(v: f32) -> i32 {
     if !v.is_finite() {
         return 0;
     }
-    if v >= 0.0 {
-        (v + 0.5).floor() as i32
+    let x = f64::from(v);
+    let fl = x.floor();
+    if x - fl < 0.5 {
+        fl as i32
     } else {
-        (v - 0.5).ceil() as i32
+        x.ceil() as i32
     }
 }
 
@@ -1026,5 +1030,11 @@ mod tests {
         assert_eq!(format_gauger_time(59.9999), "Time  00:59.000");
         assert_eq!(format_gauger_time(60.0), "Time  01:00.000");
         assert_eq!(format_gauger_time(f32::NAN), "Time  00:00.000");
+        // `A5-O7-4` (`GaugerPlugin.dll!0x10004ea0..0x10004ef7`): f64 promotion `x - floor(x) < 0.5`
+        // keeps `0.49999997_f32 -> 0` and rounds negative half-integers toward `+inf` (`-1.5 -> -1`).
+        assert_eq!(round_half_up_i32(0.499_999_97_f32), 0);
+        assert_eq!(round_half_up_i32(0.5_f32), 1);
+        assert_eq!(round_half_up_i32(-1.5_f32), -1);
+        assert_eq!(round_half_up_i32(-1.51_f32), -2);
     }
 }
