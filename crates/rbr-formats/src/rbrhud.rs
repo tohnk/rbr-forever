@@ -117,12 +117,11 @@ pub fn parse_argb_hex(s: &str) -> Option<[f32; 4]> {
     ])
 }
 
-fn parse_bool_loose(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
+/// Retail `RBRHUD.dll!0x10361b56`, `0x10362d10`, `0x10311d45` (`A1-O7-2`): parses base-10 signed
+/// integer via `std::stoi` / `strtol(..., 10)` (`!= 0`), safely returning `None` on non-numeric
+/// strings rather than throwing `std::invalid_argument` (Cat. 3a boundary).
+fn parse_bool_stoi(s: &str) -> Option<bool> {
+    s.trim().parse::<i32>().ok().map(|v| v != 0)
 }
 
 fn parse_f32_csv_4(s: &str) -> Option<[f32; 4]> {
@@ -159,8 +158,20 @@ fn kv_i32(entries: &[(String, String)], key_lower: &str) -> Option<i32> {
     kv_get(entries, key_lower).and_then(|v| v.parse::<i32>().ok())
 }
 
-fn kv_bool(entries: &[(String, String)], key_lower: &str) -> Option<bool> {
-    kv_get(entries, key_lower).and_then(parse_bool_loose)
+fn kv_bool_stoi(entries: &[(String, String)], key_lower: &str) -> Option<bool> {
+    kv_get(entries, key_lower).and_then(parse_bool_stoi)
+}
+
+/// Retail `RBRHUD.dll!0x10326d75..0x10326dd2` (`A1-O7-2`): `digital` requires exact `"1"`
+/// (`len == 1 && byte[0] == '1'`).
+fn kv_bool_exact_one(entries: &[(String, String)], key_lower: &str) -> bool {
+    kv_get(entries, key_lower).is_some_and(|v| v.trim() == "1")
+}
+
+/// Retail `RBRHUD.dll!0x103523cc..0x103523ea` (`A1-O7-2`): `autoHideWhenNoDamage` requires exact
+/// lowercase `"true"` (`len == 4 && *(u32*) == 0x65757274`).
+fn kv_bool_exact_lowercase_true(entries: &[(String, String)], key_lower: &str) -> Option<bool> {
+    kv_get(entries, key_lower).map(|v| v.trim() == "true")
 }
 
 /// Retail `RBRHUD.dll!0x1031a9c1..0x1031b024` (`0x1041a2c0` vs `"true"`): defaults to `false`
@@ -246,7 +257,7 @@ impl RbrHudConfig {
         for (sec, kvs) in parse_ordered_sections(text) {
             match sec.to_ascii_lowercase().as_str() {
                 "gauges" => {
-                    if let Some(b) = kv_bool(&kvs, "enabled") {
+                    if let Some(b) = kv_bool_stoi(&kvs, "enabled") {
                         cfg.gauges_enabled = b;
                     }
                 }
@@ -292,7 +303,7 @@ impl RbrHudConfig {
                     if let Some(o) = kv_f32(&kvs, "opacity") {
                         cfg.windscreen_opacity = o.clamp(0.0, 1.0);
                     }
-                    if let Some(b) = kv_bool(&kvs, "transparentregionsonly") {
+                    if let Some(b) = kv_bool_stoi(&kvs, "transparentregionsonly") {
                         cfg.windscreen_transparent_regions_only = b;
                     }
                     if let Some(th) = kv_f32(&kvs, "transparencythreshold") {
@@ -1335,7 +1346,7 @@ fn parse_damage_disp(raw: &str) -> RbrHudDamageDisp {
     let blink_str = parts.next().unwrap_or("0").trim();
     RbrHudDamageDisp {
         colour: parse_argb_hex(col_str).unwrap_or([1.0, 1.0, 1.0, 1.0]),
-        blink: parse_bool_loose(blink_str).unwrap_or(false),
+        blink: parse_bool_stoi(blink_str).unwrap_or(false),
     }
 }
 
@@ -1497,7 +1508,7 @@ fn parse_section_into_lists(
                         texture: normalize_rel_path(tex),
                         pivot,
                         points: parse_rotation_points(kvs),
-                        digital: kv_bool(kvs, "digital").unwrap_or(false),
+                        digital: kv_bool_exact_one(kvs, "digital"),
                         // Exact `RBRHUD.dll!0x1032704e..0x103270c9`, `0x103273bf`, `0x103276a9`
                         // (`A1-O4-1`): `strtof` stored unclamped (e.g. `bmw_m3_e30` uses `0.05`/`0.02`).
                         rotation_speed: kv_f32(kvs, "rotationspeed").unwrap_or(10.0),
@@ -2057,7 +2068,7 @@ impl RbrHudElement {
                 if let Some(v) = kv_get(&kvs, "atlas") {
                     atlas_rel = normalize_rel_path(v);
                 }
-                if let Some(b) = kv_bool(&kvs, "autohidewhennodamage") {
+                if let Some(b) = kv_bool_exact_lowercase_true(&kvs, "autohidewhennodamage") {
                     auto_hide_when_no_damage = b;
                 }
                 if let Some(t) = kv_f32(&kvs, "autohidetime") {

@@ -2460,12 +2460,12 @@ impl RplInputRecorder {
     /// Provenance: rbr_sse_non4gb:0x00499ff0, rbr_sse_non4gb:0x00499490
     pub fn push_frame(&mut self, ctrl: RplControlFrame, car_pos_phys: [f32; 3]) {
         let q = ctrl.quantize();
-        // Match `FUN_00499ff0`: coalesce identical consecutive 9-byte packets up to `u16::MAX`
-        // (one-shot flags in byte 0 never merge across adjacent ticks if cleared between ticks).
+        // Match `FUN_00499ff0` (`0x0049a058..0x0049a071` -> `0x00499490`, `A1-O7-5`): coalesce any
+        // identical consecutive 9-byte packet (including held `flags != 0` such as `RPL_FLAG_DIRECT_GEAR`)
+        // up to `u16::MAX`; pulsed flags naturally differ on the next tick.
         if let Some(last) = self.packets.last_mut()
             && last.inputs == q
             && last.repeat_count < u16::MAX
-            && ctrl.flags == 0
         {
             last.repeat_count += 1;
         } else {
@@ -4338,20 +4338,17 @@ impl RplReplayFile {
     }
 
     /// Expands all RLE packets into a flat per-tick sequence of decoded [`RplControlFrame`]s
-    /// (with one-shot event flags applied on the first tick of a packet), capped to
-    /// `MAX_RPL_EXPANDED_FRAMES`.
+    /// (preserving byte-0 flags across repeated ticks per `RBR!0x0049a160..0x0049a1c5`, `A1-O7-5`),
+    /// capped to `MAX_RPL_EXPANDED_FRAMES`.
     #[must_use]
     pub fn expand_controls(&self) -> Vec<RplControlFrame> {
         let limit = (self.expanded_frame_count().min(MAX_RPL_EXPANDED_FRAMES)) as usize;
         let mut out = Vec::with_capacity(limit.min(1_000_000));
         for pkt in &self.packets {
-            let mut ctrl = pkt.decode_controls();
-            for rep in 0..pkt.repeat_count {
+            let ctrl = pkt.decode_controls();
+            for _ in 0..pkt.repeat_count {
                 if out.len() >= limit {
                     return out;
-                }
-                if rep > 0 {
-                    ctrl.flags = 0;
                 }
                 out.push(ctrl);
             }

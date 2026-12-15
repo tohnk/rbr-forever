@@ -360,7 +360,9 @@ impl SgcDeformData {
             return 0.0;
         }
         let mut acc = vec![0.0f32; n];
-        for (zi, entries) in self.zone_weights.iter().enumerate() {
+        // Exact `HedgeHog3D.dll!0x10003c7e` (`A1-O7-1`): active evaluation caps at `min(zone_count, 64)`
+        // even when a shipped `.sgc` mesh authors `zone_count = 256`.
+        for (zi, entries) in self.zone_weights.iter().take(64).enumerate() {
             let raw_dmg = zone_damage.get(zi).copied().unwrap_or(0.0);
             if !raw_dmg.is_finite() {
                 continue;
@@ -1801,7 +1803,9 @@ fn parse_car_deform_tail(r: &mut Reader<'_>, expected_verts: usize) -> Option<Sg
     let mut zone_weights = Vec::new();
     if r.remaining() >= 4 {
         let zone_count = r.read_u32().ok()? as usize;
-        if zone_count <= 128 {
+        // Exact `HedgeHog3D.dll!0x1000b38b..0x1000b486` (`A1-O7-1`): no 128 cap (229 shipped `.sgc`
+        // meshes author `zone_count = 256`); bound only by remaining bytes (`4 B/zone` min) & 4096 safety cap.
+        if zone_count <= 4096 && zone_count.saturating_mul(4) <= r.remaining() {
             zone_weights.reserve(zone_count);
             for _ in 0..zone_count {
                 let cnt = r.read_u32().ok()? as usize;

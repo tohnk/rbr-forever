@@ -1200,6 +1200,8 @@ pub struct FmodStudioProject {
     pub event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>>,
     /// Per-instrument `PLST` play modes keyed by event path (`A3b-O1-8`).
     pub event_playlist_modes: HashMap<String, Vec<FmodPlaylistPlayMode>>,
+    /// Per-instrument `INST+28` bit 0 `cut` flags keyed by event path (`A3b-O7-1`).
+    pub event_instrument_cuts: HashMap<String, Vec<bool>>,
     /// Per-playlist-entry child `WAIT`/`MUIT` curves (`pid = 0/1/4`) keyed by event path (`A3b-O1-8`).
     pub event_sample_curves: HashMap<String, Vec<FmodSamplePropCurve>>,
 }
@@ -1666,6 +1668,7 @@ impl FmodStudioProject {
         let mut event_modulators: HashMap<String, Vec<FmodEventModulatorBinding>> = HashMap::new();
         let mut event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>> = HashMap::new();
         let mut event_playlist_modes: HashMap<String, Vec<FmodPlaylistPlayMode>> = HashMap::new();
+        let mut event_instrument_cuts: HashMap<String, Vec<bool>> = HashMap::new();
         let mut event_sample_curves: HashMap<String, Vec<FmodSamplePropCurve>> = HashMap::new();
         if let Some((s, e)) = list_ranges.get(b"EVTS") {
             for ch in iter_riff_chunks(bank_bytes, *s, *e) {
@@ -1688,20 +1691,21 @@ impl FmodStudioProject {
                         }
                     }
                     if let Some(evtb) = evtb_opt
-                        && let Some((ev, ev_mods, ev_extra, ev_modes, ev_scurves)) = resolve_event(
-                            evtb,
-                            &ev_props,
-                            &bank,
-                            &strings,
-                            &pmlos,
-                            &wavs,
-                            &buses,
-                            &seffs,
-                            &bus_effects,
-                            &waits,
-                            &muits,
-                            &modulators,
-                        )
+                        && let Some((ev, ev_mods, ev_extra, ev_modes, ev_cuts, ev_scurves)) =
+                            resolve_event(
+                                evtb,
+                                &ev_props,
+                                &bank,
+                                &strings,
+                                &pmlos,
+                                &wavs,
+                                &buses,
+                                &seffs,
+                                &bus_effects,
+                                &waits,
+                                &muits,
+                                &modulators,
+                            )
                     {
                         if !ev_mods.is_empty() {
                             event_modulators.insert(ev.path.clone(), ev_mods);
@@ -1711,6 +1715,9 @@ impl FmodStudioProject {
                         }
                         if !ev_modes.is_empty() {
                             event_playlist_modes.insert(ev.path.clone(), ev_modes);
+                        }
+                        if !ev_cuts.is_empty() {
+                            event_instrument_cuts.insert(ev.path.clone(), ev_cuts);
                         }
                         if !ev_scurves.is_empty() {
                             event_sample_curves.insert(ev.path.clone(), ev_scurves);
@@ -1731,6 +1738,7 @@ impl FmodStudioProject {
             event_modulators,
             event_extra_prop_curves,
             event_playlist_modes,
+            event_instrument_cuts,
             event_sample_curves,
         })
     }
@@ -2667,6 +2675,8 @@ struct RawInst {
     volume_db: f32,
     pitch_semitones: f32,
     loop_count: i32,
+    /// `INST+28` bit 0 (`cut`, `fmodstudio.dll!0x1800aa226..0x1800aa30e`, `ver < 0x82`).
+    cut: bool,
     probability_pct: f32,
     autopitch_param: Option<String>,
     autopitch_root: f32,
@@ -2684,6 +2694,7 @@ fn parse_inst_chunk(
     let volume_db = f32::from_le_bytes(b[16..20].try_into().ok()?);
     let pitch_semitones = f32::from_le_bytes(b[20..24].try_into().ok()?);
     let loop_count = i32::from_le_bytes(b[24..28].try_into().ok()?);
+    let cut = (b[28] & 1) != 0;
     let raw_prob = f32::from_le_bytes(b[33..37].try_into().ok()?);
     // Exact `fmodstudio.dll!0x1800aa34b` & `0x1800fb708..0x1800fb76f` (`A1-O4-2`):
     // finite `<= 0.0` suppresses triggering (`0%`), `>= 100.0` or `NaN` triggers `100%`.
@@ -2719,6 +2730,7 @@ fn parse_inst_chunk(
             0.0
         },
         loop_count,
+        cut,
         probability_pct,
         autopitch_param,
         autopitch_root,
@@ -2816,7 +2828,11 @@ fn flatten_muit_playlist(
                     weight: w,
                     volume_db: vol_db_offset
                         + effective_automated_db(cw.inst.volume_db, &cw.props.volume_db_curves),
-                    pitch_semitones: pitch_offset + cw.inst.pitch_semitones,
+                    pitch_semitones: pitch_offset
+                        + effective_automated_pitch(
+                            cw.inst.pitch_semitones,
+                            &cw.props.pitch_semitone_curves,
+                        ),
                 });
                 for (pid, mg, map) in &cw.props.modulator_guids {
                     child_mods.push((entry_idx, *pid, *mg, map.clone()));
@@ -2848,7 +2864,11 @@ fn flatten_muit_playlist(
                 1.0,
                 vol_db_offset
                     + effective_automated_db(child_m.inst.volume_db, &child_m.props.volume_db_curves),
-                pitch_offset + child_m.inst.pitch_semitones,
+                pitch_offset
+                    + effective_automated_pitch(
+                        child_m.inst.pitch_semitones,
+                        &child_m.props.pitch_semitone_curves,
+                    ),
                 visited,
                 out,
                 child_mods,
@@ -2896,11 +2916,19 @@ fn effective_automated_db(static_db: f32, curves: &[FmodBoundCurve]) -> f32 {
     if curves.is_empty() { static_db } else { 0.0 }
 }
 
+/// Per `fmodstudio.dll!0x180017b40..0x180017e4f` (`A3b-O7-3`): when `PROP pid=1` (Pitch) has
+/// automation curves (`r13d > 0`), FMOD branches away from static `pitch_semitones` (`0.0 + acc`).
+#[inline]
+fn effective_automated_pitch(static_st: f32, curves: &[FmodBoundCurve]) -> f32 {
+    if curves.is_empty() { static_st } else { 0.0 }
+}
+
 type ResolvedFmodEvent = (
     FmodEventGraph,
     Vec<FmodEventModulatorBinding>,
     Vec<FmodExtraPropCurve>,
     Vec<FmodPlaylistPlayMode>,
+    Vec<bool>,
     Vec<FmodSamplePropCurve>,
 );
 
@@ -2932,6 +2960,8 @@ fn resolve_event(
     // and preserve separate `MBUS` pre-fader and post-fader + `IBUS` DSP chains.
     let mut mixer_bus_volume_db = 0.0f32;
     let mut mixer_bus_volume_curves: Vec<FmodBoundCurve> = Vec::new();
+    let mut mixer_bus_pitch_semitones = 0.0f32;
+    let mut mixer_bus_pitch_curves: Vec<FmodBoundCurve> = Vec::new();
     let mut event_bus_effects: Vec<FmodBusEffect> = Vec::new();
     let mut master_pre_effects: Vec<FmodBusEffect> = Vec::new();
     let mut master_post_effects: Vec<FmodBusEffect> = Vec::new();
@@ -2962,6 +2992,9 @@ fn resolve_event(
         };
         mixer_bus_volume_db += effective_automated_db(b.volume_db, &b.props.volume_db_curves);
         mixer_bus_volume_curves.extend(b.props.volume_db_curves.iter().cloned());
+        mixer_bus_pitch_semitones +=
+            effective_automated_pitch(b.pitch_semitones, &b.props.pitch_semitone_curves);
+        mixer_bus_pitch_curves.extend(b.props.pitch_semitone_curves.iter().cloned());
         collect_effects(&b.pre_effects, &mut master_post_effects);
         collect_effects(&b.post_effects, &mut master_post_effects);
         collect_effects(&b.pre_effects, &mut event_bus_effects);
@@ -3031,6 +3064,7 @@ fn resolve_event(
     let mbus = buses.get(&mbus_g);
     let mut instruments = Vec::new();
     let mut playlist_modes = Vec::new();
+    let mut instrument_cuts = Vec::new();
     let mut ev_sample_curves = Vec::new();
     let mut ev_modulators: Vec<FmodEventModulatorBinding> = Vec::new();
     let mut ev_extra_curves: Vec<FmodExtraPropCurve> = Vec::new();
@@ -3118,8 +3152,11 @@ fn resolve_event(
                 mbus,
                 mixer_bus_volume_db,
                 &mixer_bus_volume_curves,
+                mixer_bus_pitch_semitones,
+                &mixer_bus_pitch_curves,
             ));
             playlist_modes.push(FmodPlaylistPlayMode::Random);
+            instrument_cuts.push(w.inst.cut);
         } else if let Some(m) = muits.get(&ig) {
             let mut playlist = Vec::new();
             let mut child_mods = Vec::new();
@@ -3206,8 +3243,11 @@ fn resolve_event(
                     mbus,
                     mixer_bus_volume_db,
                     &mixer_bus_volume_curves,
+                    mixer_bus_pitch_semitones,
+                    &mixer_bus_pitch_curves,
                 ));
                 playlist_modes.push(m.play_mode);
+                instrument_cuts.push(m.inst.cut);
             }
         }
     }
@@ -3325,6 +3365,7 @@ fn resolve_event(
         ev_modulators,
         ev_extra_curves,
         playlist_modes,
+        instrument_cuts,
         ev_sample_curves,
     ))
 }
@@ -3790,24 +3831,32 @@ fn build_layer_instrument(
     mbus: Option<&RawBus>,
     mixer_bus_volume_db: f32,
     mixer_bus_volume_curves: &[FmodBoundCurve],
+    mixer_bus_pitch_semitones: f32,
+    mixer_bus_pitch_curves: &[FmodBoundCurve],
 ) -> FmodLayerInstrument {
-    // Per `fmodstudio.dll!0x180017b40..0x180017d24` (`A1-O1-2`, `A1-R1-1`): automated `PROP pid=0`
-    // curves replace the static `INST`/`MBUS`/`IBUS` volume knob with `0.0 + sum(curves)`.
+    // Per `fmodstudio.dll!0x180017b40..0x180017e4f` (`A1-O1-2`, `A1-R1-1`, `A3b-O7-3`): automated
+    // `PROP pid=0` (Volume) and `PROP pid=1` (Pitch) curves replace static `INST`/`GBUS`/`MBUS`/`IBUS`
+    // knobs with `0.0 + sum(curves)`.
     let mut base_volume_db =
         effective_automated_db(inst.volume_db, &inst_props.volume_db_curves) + mixer_bus_volume_db;
-    let mut base_pitch_semitones = inst.pitch_semitones;
+    let mut base_pitch_semitones =
+        effective_automated_pitch(inst.pitch_semitones, &inst_props.pitch_semitone_curves)
+            + mixer_bus_pitch_semitones;
     let fade_curves = inst_props.fade_curves.clone();
     let mut volume_db_curves = inst_props.volume_db_curves.clone();
     volume_db_curves.extend(mixer_bus_volume_curves.iter().cloned());
     let mut pitch_semitone_curves = inst_props.pitch_semitone_curves.clone();
+    pitch_semitone_curves.extend(mixer_bus_pitch_curves.iter().cloned());
 
     if let Some(gb) = buses.get(&output_gbus) {
-        base_pitch_semitones += gb.pitch_semitones;
+        base_pitch_semitones +=
+            effective_automated_pitch(gb.pitch_semitones, &gb.props.pitch_semitone_curves);
         pitch_semitone_curves.extend(gb.props.pitch_semitone_curves.iter().cloned());
     }
     if let Some(mb) = mbus {
         base_volume_db += effective_automated_db(mb.volume_db, &mb.props.volume_db_curves);
-        base_pitch_semitones += mb.pitch_semitones;
+        base_pitch_semitones +=
+            effective_automated_pitch(mb.pitch_semitones, &mb.props.pitch_semitone_curves);
         volume_db_curves.extend(mb.props.volume_db_curves.iter().cloned());
         pitch_semitone_curves.extend(mb.props.pitch_semitone_curves.iter().cloned());
     }
@@ -4815,5 +4864,68 @@ mod tests {
         assert!((vol_map.eval_inverse(-90.0) - (-42.0)).abs() < 1e-4);
         assert!((vol_map.eval_inverse(0.0) - 0.0).abs() < 1e-4);
         assert!((vol_map.eval(-21.0) - (-21.428_572)).abs() < 1e-3);
+
+        // `A3b-O7-3`: `effective_automated_pitch` suppresses static pitch when `PROP pid=1` has curves.
+        let dummy_curve = FmodBoundCurve {
+            param_name: "rpm".to_string(),
+            curve: FmodCurve {
+                points: vec![FmodCurvePoint {
+                    x: 0.0,
+                    y: 3.0,
+                    point_type: 0,
+                    shape: 0.0,
+                }],
+            },
+            map: None,
+        };
+        assert_eq!(effective_automated_pitch(-12.0, &[]), -12.0);
+        assert_eq!(effective_automated_pitch(-12.0, std::slice::from_ref(&dummy_curve)), 0.0);
+        let inst = build_layer_instrument(
+            Vec::new(),
+            false,
+            Vec::new(),
+            &RawInst {
+                pitch_semitones: 5.0,
+                cut: true,
+                ..RawInst::default()
+            },
+            &ParsedProps {
+                pitch_semitone_curves: vec![dummy_curve.clone()],
+                ..ParsedProps::default()
+            },
+            FmodGuid::default(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            0.0,
+            &[],
+            2.5,
+            &[dummy_curve],
+        );
+        assert!(
+            (inst.base_pitch_semitones - 2.5).abs() < 1e-5,
+            "A3b-O7-3: automated inst pitch must be suppressed (0.0) while IBUS static pitch (2.5) propagates, got {}",
+            inst.base_pitch_semitones
+        );
+        assert_eq!(inst.pitch_semitone_curves.len(), 2, "A3b-O7-3: IBUS pitch curves must propagate");
+
+        // `A3b-O7-1`: Shipped bank `INST+28` bit 0 `cut` flags populate `event_instrument_cuts`.
+        let bank_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/AudioFMOD/Fabia_R5.bank");
+        let str_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/AudioFMOD/Fabia_R5.strings.bank");
+        if bank_path.is_file() && str_path.is_file() {
+            let proj = FmodStudioProject::parse(
+                &std::fs::read(&bank_path).unwrap(),
+                Some(&std::fs::read(&str_path).unwrap()),
+            )
+            .unwrap();
+            let any_cut = proj
+                .event_instrument_cuts
+                .values()
+                .flat_map(|v| v.iter())
+                .any(|&c| c);
+            assert!(any_cut, "A3b-O7-1: Fabia_R5.bank must expose non-empty INST+28 cut=true flags");
+        }
     }
 }
