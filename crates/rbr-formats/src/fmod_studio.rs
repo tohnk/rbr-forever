@@ -242,6 +242,9 @@ impl FmodCurve {
         let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
         let y_lo = eval_at(x_lo);
         let y_hi = eval_at(x_hi);
+        if !y_lo.is_finite() || !y_hi.is_finite() {
+            return (x_lo, x_hi);
+        }
         let increasing = y_hi >= y_lo;
         if increasing {
             if y_lo >= target_y {
@@ -283,11 +286,13 @@ impl FmodCurve {
                     }
                     let yca = eval_at(ca);
                     let ycb = eval_at(cb);
-                    let ok = if increasing {
-                        yca < target_y && ycb >= target_y
-                    } else {
-                        yca >= target_y && ycb < target_y
-                    };
+                    let ok = yca.is_finite()
+                        && ycb.is_finite()
+                        && if increasing {
+                            yca < target_y && ycb >= target_y
+                        } else {
+                            yca >= target_y && ycb < target_y
+                        };
                     if ok {
                         a = ca;
                         b = cb;
@@ -301,6 +306,9 @@ impl FmodCurve {
                 break;
             }
             let ym = eval_at(mid);
+            if !ym.is_finite() {
+                return (a, b);
+            }
             let go_right = if increasing { ym < target_y } else { ym >= target_y };
             if go_right {
                 a = mid;
@@ -328,6 +336,9 @@ impl FmodCurve {
         let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
         let y_lo = eval_at(x_lo);
         let y_hi = eval_at(x_hi);
+        if !y_lo.is_finite() || !y_hi.is_finite() {
+            return (x_lo, x_hi);
+        }
         let increasing = y_hi >= y_lo;
         if increasing {
             if y_hi <= target_y {
@@ -368,11 +379,13 @@ impl FmodCurve {
                     }
                     let yca = eval_at(ca);
                     let ycb = eval_at(cb);
-                    let ok = if increasing {
-                        yca <= target_y && ycb > target_y
-                    } else {
-                        yca > target_y && ycb <= target_y
-                    };
+                    let ok = yca.is_finite()
+                        && ycb.is_finite()
+                        && if increasing {
+                            yca <= target_y && ycb > target_y
+                        } else {
+                            yca > target_y && ycb <= target_y
+                        };
                     if ok {
                         a = ca;
                         b = cb;
@@ -386,6 +399,9 @@ impl FmodCurve {
                 break;
             }
             let ym = eval_at(mid);
+            if !ym.is_finite() {
+                return (a, b);
+            }
             let go_right = if increasing { ym <= target_y } else { ym > target_y };
             if go_right {
                 a = mid;
@@ -528,6 +544,36 @@ impl FmodMap {
         let dx = x1 - x0;
         let t = ((x - x0) / dx).clamp(0.0, 1.0);
         y0 + (y1 - y0) * t
+    }
+
+    /// Evaluates the inverse piecewise-linear `MAP` table (`y -> x`), matching
+    /// `fmodstudio.dll!0x1800e9d90` (`A3b-O5-2`: maps dB values into fader space for Volume
+    /// `AHDSR`, `LFO`, and `Randomizer` modulators).
+    #[must_use]
+    pub fn eval_inverse(&self, y: f32) -> f32 {
+        if self.points.is_empty() {
+            return if y.is_finite() { y } else { 0.0 };
+        }
+        if !y.is_finite() || y < self.points[0].1 {
+            return self.points[0].0;
+        }
+        let mut prev = 0usize;
+        let mut next = 0usize;
+        while next < self.points.len() && y >= self.points[next].1 {
+            prev = next;
+            next += 1;
+        }
+        if next >= self.points.len() {
+            return self.points[prev].0;
+        }
+        let (x0, y0) = self.points[prev];
+        let (x1, y1) = self.points[next];
+        let dy = y1 - y0;
+        if dy == 0.0 {
+            x0
+        } else {
+            x0 + ((y - y0) / dy) * (x1 - x0)
+        }
     }
 
     #[must_use]
@@ -923,6 +969,8 @@ pub enum FmodDspEffectKind {
         attack_ms: f32,
         release_ms: f32,
         gain_makeup_db: f32,
+        /// `fmod.dll!0x180055c16` param index `6` (`A3b-O5-6`): stereo link flag (default `true`).
+        linked: bool,
     },
     /// `FMOD_DSP_TYPE_SFXREVERB` (19): algorithmic stereo room/cockpit reverb.
     SfxReverb {
@@ -1072,6 +1120,8 @@ pub struct FmodModulator {
     pub guid: FmodGuid,
     pub owner_guid: FmodGuid,
     pub property_id: u32,
+    /// `MODB[42..46]` unit tag (`fmodstudio.dll!0x1800b25cf`: `1` = Volume dB tapered via `MAP`).
+    pub unit: u32,
     pub kind: FmodModulatorKind,
     /// Automation curves targeting this modulator's own parameters (`MODU/LIST[PRPS]`, e.g. `pid = 23, 27`).
     pub param_curves: Vec<(u32, FmodBoundCurve)>,
@@ -1087,6 +1137,8 @@ pub struct FmodEventModulatorBinding {
     pub sample_index: Option<usize>,
     /// Property ID targeted (`0` = volume dB, `1` = pitch semitones, `11` = start offset %, etc.).
     pub property_id: u32,
+    /// Optional `PROP` `MAP` taper curve (`A3b-O5-2`: Volume fader taper for `unit == 1`).
+    pub map: Option<FmodMap>,
     pub modulator: FmodModulator,
 }
 
@@ -2482,8 +2534,8 @@ struct ParsedProps {
     dsp_param_curves: Vec<(u32, FmodBoundCurve)>,
     /// Non-standard `PROP` curves (`pid` outside `{0, 1, 4, >=1000}`, e.g. `8`, `10`, `11`, `23`, `27`).
     extra_curves: Vec<(u32, FmodBoundCurve)>,
-    /// Resolved modulator GUIDs from `PROP` packed array `a2` (`(pid, mod_guid)`).
-    modulator_guids: Vec<(u32, FmodGuid)>,
+    /// Resolved modulator GUIDs from `PROP` packed array `a2` (`(pid, mod_guid, prop_map)`).
+    modulator_guids: Vec<(u32, FmodGuid, Option<FmodMap>)>,
 }
 
 fn parse_modb_chunk(b: &[u8]) -> Option<FmodModulator> {
@@ -2496,6 +2548,7 @@ fn parse_modb_chunk(b: &[u8]) -> Option<FmodModulator> {
     let owner_guid = FmodGuid::from_slice(&b[18..34]).unwrap_or_default();
     let property_id = u32::from_le_bytes(b[34..38].try_into().ok()?);
     let mtype = u32::from_le_bytes(b[38..42].try_into().ok()?);
+    let unit = u32::from_le_bytes(b[42..46].try_into().ok()?);
     let read_f32 = |off: usize, def: f32| -> f32 {
         if off + 4 <= b.len() {
             let v = f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
@@ -2541,6 +2594,7 @@ fn parse_modb_chunk(b: &[u8]) -> Option<FmodModulator> {
         guid,
         owner_guid,
         property_id,
+        unit,
         kind,
         param_curves: Vec::new(),
     })
@@ -2599,7 +2653,7 @@ fn parse_prps_list(
         if let Some((mod_items, _)) = read_packed_fixed_array(b, after_ctrls) {
             for mi in mod_items {
                 if let Some(mg) = FmodGuid::from_slice(mi) {
-                    out.modulator_guids.push((pid, mg));
+                    out.modulator_guids.push((pid, mg, map.clone()));
                 }
             }
         }
@@ -2721,7 +2775,7 @@ fn flatten_muit_playlist(
     pitch_offset: f32,
     visited: &mut Vec<FmodGuid>,
     out: &mut Vec<FmodSampleRef>,
-    child_mods: &mut Vec<(usize, u32, FmodGuid)>,
+    child_mods: &mut Vec<(usize, u32, FmodGuid, Option<FmodMap>)>,
     child_curves: &mut Vec<(usize, u32, FmodBoundCurve)>,
     child_extra_curves: &mut Vec<(u32, FmodBoundCurve)>,
     fallback_gbus: &mut FmodGuid,
@@ -2763,8 +2817,8 @@ fn flatten_muit_playlist(
                         + effective_automated_db(cw.inst.volume_db, &cw.props.volume_db_curves),
                     pitch_semitones: pitch_offset + cw.inst.pitch_semitones,
                 });
-                for &(pid, mg) in &cw.props.modulator_guids {
-                    child_mods.push((entry_idx, pid, mg));
+                for (pid, mg, map) in &cw.props.modulator_guids {
+                    child_mods.push((entry_idx, *pid, *mg, map.clone()));
                 }
                 for c in &cw.props.volume_db_curves {
                     child_curves.push((entry_idx, 0, c.clone()));
@@ -2811,8 +2865,8 @@ fn flatten_muit_playlist(
                 }
             }
             for entry_idx in entry_start..out.len() {
-                for &(pid, mg) in &child_m.props.modulator_guids {
-                    child_mods.push((entry_idx, pid, mg));
+                for (pid, mg, map) in &child_m.props.modulator_guids {
+                    child_mods.push((entry_idx, *pid, *mg, map.clone()));
                 }
                 for c in &child_m.props.volume_db_curves {
                     child_curves.push((entry_idx, 0, c.clone()));
@@ -2980,12 +3034,13 @@ fn resolve_event(
     let mut ev_modulators: Vec<FmodEventModulatorBinding> = Vec::new();
     let mut ev_extra_curves: Vec<FmodExtraPropCurve> = Vec::new();
 
-    for &(pid, mg) in &ev_props.modulator_guids {
-        if let Some(m) = modulators.get(&mg) {
+    for (pid, mg, map) in &ev_props.modulator_guids {
+        if let Some(m) = modulators.get(mg) {
             ev_modulators.push(FmodEventModulatorBinding {
                 instrument_index: None,
                 sample_index: None,
-                property_id: pid,
+                property_id: *pid,
+                map: map.clone(),
                 modulator: m.clone(),
             });
         }
@@ -2998,12 +3053,13 @@ fn resolve_event(
         });
     }
     if let Some(mb) = mbus {
-        for &(pid, mg) in &mb.props.modulator_guids {
-            if let Some(m) = modulators.get(&mg) {
+        for (pid, mg, map) in &mb.props.modulator_guids {
+            if let Some(m) = modulators.get(mg) {
                 ev_modulators.push(FmodEventModulatorBinding {
                     instrument_index: None,
                     sample_index: None,
-                    property_id: pid,
+                    property_id: *pid,
+                    map: map.clone(),
                     modulator: m.clone(),
                 });
             }
@@ -3031,12 +3087,13 @@ fn resolve_event(
                 pitch_semitones: 0.0,
             };
             let inst_idx = instruments.len();
-            for &(pid, mg) in &w.props.modulator_guids {
-                if let Some(m) = modulators.get(&mg) {
+            for (pid, mg, map) in &w.props.modulator_guids {
+                if let Some(m) = modulators.get(mg) {
                     ev_modulators.push(FmodEventModulatorBinding {
                         instrument_index: Some(inst_idx),
                         sample_index: None,
-                        property_id: pid,
+                        property_id: *pid,
+                        map: map.clone(),
                         modulator: m.clone(),
                     });
                 }
@@ -3087,22 +3144,24 @@ fn resolve_event(
             );
             if !playlist.is_empty() {
                 let inst_idx = instruments.len();
-                for &(pid, mg) in &m.props.modulator_guids {
-                    if let Some(mmod) = modulators.get(&mg) {
+                for (pid, mg, map) in &m.props.modulator_guids {
+                    if let Some(mmod) = modulators.get(mg) {
                         ev_modulators.push(FmodEventModulatorBinding {
                             instrument_index: Some(inst_idx),
                             sample_index: None,
-                            property_id: pid,
+                            property_id: *pid,
+                            map: map.clone(),
                             modulator: mmod.clone(),
                         });
                     }
                 }
-                for (entry_idx, pid, mg) in child_mods {
+                for (entry_idx, pid, mg, map) in child_mods {
                     if let Some(mmod) = modulators.get(&mg) {
                         ev_modulators.push(FmodEventModulatorBinding {
                             instrument_index: Some(inst_idx),
                             sample_index: Some(entry_idx),
                             property_id: pid,
+                            map,
                             modulator: mmod.clone(),
                         });
                     }
@@ -3491,6 +3550,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             attack_ms: f(2, 20.0).clamp(0.1, 500.0),
             release_ms: f(3, 200.0).clamp(10.0, 5000.0),
             gain_makeup_db: f(4, 0.0).clamp(-30.0, 30.0),
+            linked: b(6, true),
         },
         19 => FmodDspEffectKind::SfxReverb {
             decay_ms: f(0, 1500.0).clamp(100.0, 20_000.0),
@@ -4715,5 +4775,44 @@ mod tests {
             }
             other => panic!("expected Pan, got {other:?}"),
         }
+
+        // `A1-O5-2`: `bisect_{lower,upper}_x_for_y_with_hint` must return `(x_lo, x_hi)` cleanly
+        // when endpoint or interior curve knots evaluate to `NaN` (never collapse to bogus bracket).
+        let nan_end = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: f32::NAN, point_type: 0, shape: 0.0 },
+                FmodCurvePoint { x: 1.0, y: 1.0, point_type: 0, shape: 0.0 },
+            ],
+        };
+        assert_eq!(nan_end.bisect_lower_x_for_y(0.0, 1.0, 0.5), (0.0, 1.0));
+        assert_eq!(nan_end.bisect_upper_x_for_y_with_hint(0.0, 1.0, 0.5, true), (0.0, 1.0));
+        let nan_mid = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: 0.0, point_type: 0, shape: 0.0 },
+                FmodCurvePoint { x: 0.5, y: f32::NAN, point_type: 0, shape: 0.0 },
+                FmodCurvePoint { x: 1.0, y: 1.0, point_type: 0, shape: 0.0 },
+            ],
+        };
+        let (la, lb) = nan_mid.bisect_lower_x_for_y(0.0, 1.0, 0.5);
+        assert!(la <= 0.0 && lb >= 1.0, "A1-O5-2: interior NaN knot must exit early safely, got ({la}, {lb})");
+
+        // `A3b-O5-2`: `FmodMap::eval_inverse` exact match against `fmodstudio.dll!0x1800e9d90`.
+        let vol_map = FmodMap {
+            points: vec![
+                (-42.0, -80.0),
+                (-39.0, -60.0),
+                (-36.0, -50.0),
+                (-32.0, -40.0),
+                (-27.0, -30.0),
+                (-20.0, -20.0),
+                (-10.0, -10.0),
+                (0.0, 0.0),
+                (10.0, 10.0),
+            ],
+        };
+        assert!((vol_map.eval_inverse(-80.0) - (-42.0)).abs() < 1e-4);
+        assert!((vol_map.eval_inverse(-90.0) - (-42.0)).abs() < 1e-4);
+        assert!((vol_map.eval_inverse(0.0) - 0.0).abs() < 1e-4);
+        assert!((vol_map.eval(-21.0) - (-21.428_572)).abs() < 1e-3);
     }
 }

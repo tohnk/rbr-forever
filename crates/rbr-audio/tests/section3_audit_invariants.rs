@@ -174,6 +174,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     attack_ms: 5.0,
                     release_ms: 40.0,
                     gain_makeup_db: 2.0,
+                    linked: true,
                 },
                 param_curves: Vec::new(),
             }],
@@ -1512,6 +1513,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             attack_ms: 5.0,
             release_ms: 100.0,
             gain_makeup_db: 0.0,
+            linked: true,
         },
         param_curves: Vec::new(),
     }]);
@@ -1536,6 +1538,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     attack_ms: 500.0,
                     release_ms: 500.0,
                     gain_makeup_db: 0.0,
+                    linked: true,
                 },
                 param_curves: Vec::new(),
             }],
@@ -7710,6 +7713,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
                 attack_ms: 0.1,
                 release_ms: 30.0,
                 gain_makeup_db: 0.0,
+                linked: true,
             },
         ),
         fx(
@@ -9113,23 +9117,23 @@ fn heldout_rerbr_wave3_audio_parity() {
             let b = e_tb.next_sample_full(&p_turbo, 48_000.0);
             diff_tb = diff_tb.max((a - b).abs());
         }
-        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0f65`) scales `turbo.wav` by 0.125,
-        // and Chase `cam_scale = 0.05` scales `turbo.wav` by exact `0.05 / 0.125 = 0.40x`!
-        assert!(diff_tb > 0.002, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
-        let p_na_chase = AudioVehicleParams { engine_cam_scale: 0.05, ..p_na };
-        let p_tb_chase = AudioVehicleParams { engine_cam_scale: 0.05, ..p_turbo };
+        // `A3a-O5-1` (`RBR!0x004b0e47..0x004b0ebe -> 0x004ac8c0`): cameras `0..=8` pass `1.0` into
+        // `[esi+0x1d8]` (`CDXTurbo` `0x004b0f65`) while cameras `>= 9` pass `0.8` (`1.0 / 0.8 = 1.25x`).
+        assert!(diff_tb > 0.01, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
+        let p_na_ext9 = AudioVehicleParams { engine_cam_scale: 0.8, ..p_na };
+        let p_tb_ext9 = AudioVehicleParams { engine_cam_scale: 0.8, ..p_turbo };
         let mut e_na_c = eng_stock.clone();
         let mut e_tb_c = eng_stock.clone();
-        let mut diff_tb_chase = 0.0f32;
+        let mut diff_tb_ext9 = 0.0f32;
         for _ in 0..4096 {
-            let a = e_na_c.next_sample_full(&p_na_chase, 48_000.0);
-            let b = e_tb_c.next_sample_full(&p_tb_chase, 48_000.0);
-            diff_tb_chase = diff_tb_chase.max((a - b).abs());
+            let a = e_na_c.next_sample_full(&p_na_ext9, 48_000.0);
+            let b = e_tb_c.next_sample_full(&p_tb_ext9, 48_000.0);
+            diff_tb_ext9 = diff_tb_ext9.max((a - b).abs());
         }
-        let tb_ratio = diff_tb / diff_tb_chase.max(1e-9);
+        let tb_ratio = diff_tb / diff_tb_ext9.max(1e-9);
         assert!(
-            (tb_ratio - 2.5).abs() < 0.05,
-            "A3-O4-4/A3-R4-BLK-2: turbo.wav must scale by cam_scale (0.125 / 0.05 = 2.5x): tv={diff_tb:.5}, chase={diff_tb_chase:.5}, ratio={tb_ratio:.3}"
+            (tb_ratio - 1.25).abs() < 0.05,
+            "A3a-O5-1: turbo.wav must scale by cam_scale (1.0 / 0.8 = 1.25x): drive={diff_tb:.5}, ext9={diff_tb_ext9:.5}, ratio={tb_ratio:.3}"
         );
         // `A3a-O3-4` (`RBR!0x004d3040..0x004d3209`): `trans.wav` plays strictly inside the cabin
         // (`interior_view == true`) and is silent in exterior views (`interior_view == false`).
@@ -9465,7 +9469,9 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
                     refl_dist_l_m: 6.0,
                     refl_dist_r_m: 6.0,
                     wind_ambient: 0.0,
-                    master_volume: 1.0,
+                    // Keep gain in `soft_limit` (`tanh`) linear region at full retail `cam_scale=1.0` (`A3a-O5-1`)
+                    // so Replay's extra tail-on low-shelf boost doesn't compress `tanh(dry+refl) - tanh(dry)`.
+                    master_volume: 0.05,
                     ..AudioVehicleParams::default()
                 });
                 let mut buf = vec![0.0f32; 8192 * 2];
@@ -10171,7 +10177,7 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
     let r_pos = rms(&b_pos);
     let r_neg = rms(&b_neg);
     assert!(
-        r_pos > 0.01 && (r_pos - r_neg).abs() < 1e-5,
+        r_pos > 0.004 && (r_pos - r_neg).abs() < 1e-5,
         "A3a-O1-1: reverse speed_mps=-25 must match +25 tyre rolling RMS ({r_neg:.5} vs {r_pos:.5})"
     );
 

@@ -85,6 +85,63 @@ pub fn retail_surface_tyre_pitch_factor(surface_id: u8) -> f32 {
     }
 }
 
+/// Exact 256-entry retail `RBR!0x00735c80` dual-surface secondary blend weight `d4 / 8192`
+/// (`27` dual-material surface IDs have `d4 != 0`, ALL with `d2 == 0` Gravel; `w2 = entry * 0.125`,
+/// `w1 = 1.0 - w2`; `RBR!0x004d648b..0x004d6513`, `A3a-O5-5`).
+const RETAIL_SURFACE_AUDIO_D4_EIGHTHS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0, 0, 0, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 3, 3, 3, 0, 0, 0, 0, 0, 3, 3, 3, 0, 3, 3, 3, 0, 4, 4, 4, 0, 5, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 7, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Returns `(mat1_idx, w1, mat2_idx, w2)` for `CTireSnd` dual-surface crossfade
+/// (`RBR!0x004d648b..0x004d6513`, `0x00735c80`, `A3a-O5-5`).
+/// Retail `0x00735c80` maps `d1/d2` as `0=Gravel, 1=Tarmac, 2=Snow`, whereas `SurfaceAudioClass`
+/// uses `0=Tarmac, 1=Gravel, 2=Snow`.
+#[inline]
+#[must_use]
+pub fn retail_surface_dual_blend(surface_id: u8, fallback: SurfaceAudioClass) -> (usize, f32, usize, f32) {
+    if surface_id == 0 {
+        let idx = fallback.idx();
+        return (idx, 1.0, idx, 0.0);
+    }
+    let d1_idx = match RETAIL_SURFACE_AUDIO_D1[surface_id as usize] {
+        1 => SurfaceAudioClass::Tarmac.idx(),
+        2 => SurfaceAudioClass::Snow.idx(),
+        _ => SurfaceAudioClass::Gravel.idx(),
+    };
+    let eighths = RETAIL_SURFACE_AUDIO_D4_EIGHTHS[surface_id as usize];
+    if eighths == 0 {
+        (d1_idx, 1.0, d1_idx, 0.0)
+    } else {
+        let w2 = f32::from(eighths) * 0.125;
+        // All 27 dual-material entries in `RBR!0x00735c80` have `d2 == 0` (Gravel).
+        (d1_idx, 1.0 - w2, SurfaceAudioClass::Gravel.idx(), w2)
+    }
+}
+
+/// Retail fallback `GearList[gear].Pinion` teeth (`0` Neutral, `14` Reverse, `13..26` forward 1..6;
+/// `out/rbr_game/physics.rbz` `Physics/*/r_gravel.lsp`, `A3a-O5-2`).
+#[inline]
+#[must_use]
+pub const fn default_retail_gear_pinion(gear_idx: i32) -> u32 {
+    match gear_idx {
+        0 => 14,
+        1 => 0,
+        2 => 13,
+        3 => 16,
+        4 => 19,
+        5 => 22,
+        6 => 24,
+        _ => 26,
+    }
+}
+
 /// Returns true iff `surface_id` is Tarmac (`d1 == 1`) per `RBR!0x00735c80` (`A3a-O4-3`),
 /// falling back to `fallback` when `surface_id == 0` (synthetic tests without authored IDs).
 #[inline]
@@ -535,20 +592,26 @@ pub struct AudioVehicleParams {
     pub trans_teeth_2: u32,
     /// Magnitude of transmitted drivetrain torque (`Nm`, `[ebp+0x18]` at `RBR!0x004ae58e`, `A3a-O4-6`).
     pub trans_torque_nm: f32,
+    /// True when `wheel_hub_speeds_mps` carries exact per-wheel hub ground speeds (`[wheel+0x444]`,
+    /// `RBR!0x00532f35..0x00532f6c`, `A3a-O5-4`).
+    pub has_wheel_hub_speeds: bool,
+    /// Per-wheel hub ground speed magnitudes `|v_hub|` (m/s, `[wheel+0x444]`, `A3a-O5-4`).
+    pub wheel_hub_speeds_mps: [f32; 4],
 }
 
-/// Resolves retail legacy `.eng` camera scale (`RBR!0x004b0e47` `[0x4b1534]`):
-/// `0.65` (`[0x731d14]`) modes `3..=6` Bumper/Bonnet/Cockpit/Backseat, `0.05` (`[0x72dd78]`)
-/// modes `1/2` Chase/ChaseFar, `0.125` (`[0x72ccc0]`) modes `0/7/8/9+` FreeFly/TV/Heli/TopDown.
+/// Resolves retail legacy `.eng` / `CDXTurbo` / wall-reflection camera scale
+/// (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`, `A3a-O5-1`):
+/// `1.0` (`[0x795e14]`) for camera modes `0..=8` (all driving/interior/chase/TV/heli/FreeFly),
+/// `0.8` (`[0x72f610]`) for camera modes `>= 9` (`TopDown`, `DrivelineFlyIn`, external cinematics).
 #[inline]
 #[must_use]
 pub fn retail_engine_cam_scale(p: &AudioVehicleParams) -> f32 {
     if p.interior_view {
-        0.65
+        1.0
     } else if p.engine_cam_scale.is_finite() && p.engine_cam_scale > 0.0 {
         p.engine_cam_scale
     } else {
-        0.125
+        1.0
     }
 }
 
@@ -623,9 +686,11 @@ impl Default for AudioVehicleParams {
             has_trans_telemetry: false,
             trans_omega_in_rad_s: 0.0,
             trans_omega_out_rad_s: 0.0,
-            trans_teeth_1: 24,
-            trans_teeth_2: 13,
+            trans_teeth_1: 0,
+            trans_teeth_2: 9,
             trans_torque_nm: 0.0,
+            has_wheel_hub_speeds: false,
+            wheel_hub_speeds_mps: [0.0; 4],
         }
     }
 }
@@ -1514,7 +1579,11 @@ pub struct MixerState {
     exhaust_seq_id: u8,
     exhaust_seq_step: u8,
     exhaust_seq_countdown_44k: f32,
-    exhaust_seq_prev_rpm: f32,
+    /// Truncated integer RPM (`__ftol2`, `RBR!0x004b0895..0x004b08a6`, `A3a-O5-6`) from the
+    /// previous telemetry update, paired with `exhaust_seq_last_raw_rpm` to ignore duplicate
+    /// RT-block renders of the same physics frame.
+    exhaust_seq_prev_rpm_int: i32,
+    exhaust_seq_last_raw_rpm: f32,
     rain_synth: ProceduralRainSynth,
     interior_lp_l: RetailInteriorLp,
     interior_lp_r: RetailInteriorLp,
@@ -1655,7 +1724,8 @@ impl MixerState {
             exhaust_seq_id: 0,
             exhaust_seq_step: 0,
             exhaust_seq_countdown_44k: 0.0,
-            exhaust_seq_prev_rpm: 1100.0,
+            exhaust_seq_prev_rpm_int: 1100,
+            exhaust_seq_last_raw_rpm: 1100.0,
             rain_synth,
             interior_lp_l: RetailInteriorLp::new(sr, 1000.0),
             interior_lp_r: RetailInteriorLp::new(sr, 1000.0),
@@ -1872,7 +1942,9 @@ impl MixerState {
         self.exhaust_seq_id = seed & 3;
         self.exhaust_seq_step = 0;
         self.exhaust_seq_countdown_44k = 0.0;
-        self.exhaust_seq_prev_rpm = sanitize_f32(self.params.engine_rpm, 1100.0).clamp(500.0, 9000.0);
+        let rpm_init = sanitize_f32(self.params.engine_rpm, 1100.0).clamp(500.0, 9000.0);
+        self.exhaust_seq_prev_rpm_int = rpm_init as i32;
+        self.exhaust_seq_last_raw_rpm = rpm_init;
     }
 
     /// True when the dedicated 1-slot heavy-impact vocal reaction voice is currently playing.
@@ -2356,11 +2428,11 @@ impl MixerState {
         let mut p = sanitize_params(self.params);
         let in_replay = p.in_replay || p.music_mode == MusicMode::Replay;
         let gains = self.mixer_gains.sanitized();
-        // Exact retail `OSND_INCAR` (`RBR!0x004b0de9`, `0x004b0e35`): forces interior acoustics
-        // (`edi = 3`, `cam_scale = 0.65`) in live driving, ignored during Replay (`game_mode == 8`).
+        // Exact retail `OSND_INCAR` (`RBR!0x004b0de9`, `0x004b0e35`, `A3a-O5-1`): forces interior
+        // acoustics (`edi = 3`, `[esi+0x1d8] = 1.0`) in live driving, ignored during Replay (`game_mode == 8`).
         if gains.force_in_car_sound && !in_replay {
             p.interior_view = true;
-            p.engine_cam_scale = 0.65;
+            p.engine_cam_scale = 1.0;
         }
         let g_engine = rbr_slider_to_linear_gain(gains.engine);
         let g_codriver = rbr_slider_to_linear_gain(gains.codriver);
@@ -2426,14 +2498,15 @@ impl MixerState {
         // Exact `RBRControls.dll!0x1000f65f`: fast ~10 ms attack, 150 ms release decay.
         let alpha_grind_att = (1.0 - (-1.0 / (0.010 * f64::from(sr))).exp()) as f32;
         let alpha_grind_rel = (1.0 - (-1.0 / (0.150 * f64::from(sr))).exp()) as f32;
-        // Exact `RBR!0x004aaf50..0x004ab1a0` (`cmpl $0x8, 0x728(%eax); jne 0x4ab19d`, `R1-A3a-4`):
-        // `CAmbientSounds::Update` (sole `wind.wav` driver) runs ONLY in Replay (`game_mode == 8`).
+        // Exact `RBR!0x004aaf50..0x004ab43b` (`cmpl $0x8, 0x728(%eax); jne 0x4ab19d`, `R1-A3a-4`,
+        // `A3a-O5-7`): `CAmbientSounds::Update` (sole `wind.wav` driver) runs ONLY in Replay (`game_mode == 8`).
         // - Live driving (`!in_replay`): ALWAYS silent (`0.0`, both interior and exterior).
-        // - Replay + exterior (`in_replay && !interior_view`): weather `wind_ambient`
-        //   (ducked by `smooth_replay_amb_duck`).
+        // - Replay + exterior (`in_replay && !interior_view`, `wind_enum != -1` i.e. `wind_ambient > 0`):
+        //   full `amp.wind * wind_fmod_mute` (ducked by `smooth_replay_amb_duck`; NO `0.22` and NO
+        //   `wind_ambient` volume multiplier — wind strength controls pitch `(wind_enum + 1) * 0.25`).
         // - Replay + interior (`in_replay && interior_view`): silent during active playback (`0x00499900 != 0`).
-        let target_wind = if in_replay && !p.interior_view {
-            p.wind_ambient * 0.22 * amp.wind * wind_fmod_mute
+        let target_wind = if in_replay && !p.interior_view && p.wind_ambient > 0.0 {
+            amp.wind * wind_fmod_mute
         } else {
             0.0
         };
@@ -2504,12 +2577,17 @@ impl MixerState {
             (1.0, 1.0)
         };
         let exhaust_pop_atten = self.distance_envelopes.exhaust_pop.eval(dist_m, p.interior_view);
-        // Retail `RBR!0x004b086f..0x004b0895`: rising engine RPM immediately cancels active pop sequence.
+        // Retail `RBR!0x004b0835..0x004b08a6` (`A3a-O5-6`): compare clamped RPM against truncated
+        // integer `prev_rpm_int = __ftol2(prev_rpm)` whenever telemetry updates (ignoring unchanged
+        // RT-block repeats of the same frame) so gradual acceleration cancels active pops immediately.
         let cur_clamped_rpm = p.engine_rpm.clamp(p.engine_min_rpm, 9000.0);
-        if self.exhaust_seq_active && cur_clamped_rpm > self.exhaust_seq_prev_rpm + 25.0 {
-            self.exhaust_seq_active = false;
+        if (cur_clamped_rpm - self.exhaust_seq_last_raw_rpm).abs() > 0.0 {
+            if self.exhaust_seq_active && cur_clamped_rpm > self.exhaust_seq_prev_rpm_int as f32 {
+                self.exhaust_seq_active = false;
+            }
+            self.exhaust_seq_prev_rpm_int = cur_clamped_rpm as i32;
+            self.exhaust_seq_last_raw_rpm = cur_clamped_rpm;
         }
-        self.exhaust_seq_prev_rpm = cur_clamped_rpm;
         let inv_sr = 1.0 / sr;
         let step_44k = 44_100.0 / sr;
         // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`, `A3-O4-4`, `A3-R4-BLK-1`): reflection gain
@@ -2633,10 +2711,17 @@ impl MixerState {
         let mut found_gravel_surface = false;
         for wi in 0..4 {
             let sid = p.wheel_surface_ids[wi];
-            let (spd, grounded, surf, slip, normal_load_n, slip_vel_mps, bump_vel_mps) =
+            let (spd, hub_mps, grounded, surf, slip, normal_load_n, slip_vel_rads, bump_vel_mps) =
                 if p.has_per_wheel_state {
+                    let tread_mps = p.wheel_speeds_kmh[wi] / 3.6;
+                    let hub = if p.has_wheel_hub_speeds {
+                        p.wheel_hub_speeds_mps[wi]
+                    } else {
+                        tread_mps.max(p.speed_mps)
+                    };
                     (
-                        p.wheel_speeds_kmh[wi] / 3.6,
+                        tread_mps,
+                        hub,
                         if p.wheel_grounded[wi] { 1.0 } else { 0.0 },
                         p.wheel_surfaces[wi],
                         p.wheel_slips[wi],
@@ -2647,14 +2732,16 @@ impl MixerState {
                 } else {
                     (
                         p.speed_mps,
+                        p.speed_mps,
                         p.grounded_ratio,
                         p.surface_class,
                         p.tyre_slip * 2.0,
                         p.wheel_normal_loads_n[wi],
-                        p.tyre_slip * p.speed_mps,
+                        (p.tyre_slip * p.speed_mps) / 0.315,
                         p.wheel_bump_vel_mps[wi],
                     )
                 };
+            let _ = spd;
             if !found_gravel_surface && grounded > 0.0 && matches!(surf, SurfaceAudioClass::Gravel)
             {
                 gravel_surface_id = sid;
@@ -2662,32 +2749,39 @@ impl MixerState {
             }
             // Exact `RBR!0x004d6453..0x004d6486` (`A3a-O4-2`): base pitch from `0x735c80[sid].d3 / 65536`.
             wheel_tyre_base_pitches[wi] = retail_surface_tyre_pitch_factor(sid);
-            let s_idx = surf.idx();
-            let v_mps = spd.max(p.speed_mps);
             let is_tarmac = retail_surface_is_tarmac(sid, surf);
             let (skidding, retail_gain) = compute_retail_tyre_sound_gain(
                 normal_load_n,
                 slip,
-                v_mps,
-                slip_vel_mps,
+                hub_mps,
+                slip_vel_rads,
                 is_tarmac,
                 p.tarmac_skid_threshold,
                 p.loose_skid_threshold,
             );
+            // Exact `RBR!0x004d648b..0x004d6513` (`A3a-O5-5`): dual-surface `d4` crossfade
+            // across all 27 hybrid surface IDs (`Mat1 = (65536 - d4)/65536`, `Mat2 = d4/65536`).
+            let (mat1_idx, w1, mat2_idx, w2) = retail_surface_dual_blend(sid, surf);
             if skidding {
-                wheel_roll_targets[wi][s_idx] = 0.0;
-                wheel_skid_targets[wi][s_idx] = retail_gain * grounded * 0.105 * tire_atten;
+                let g_skid = retail_gain * grounded * 0.105 * tire_atten;
+                wheel_skid_targets[wi][mat1_idx] += g_skid * w1;
+                if w2 > 0.0 {
+                    wheel_skid_targets[wi][mat2_idx] += g_skid * w2;
+                }
             } else {
-                wheel_roll_targets[wi][s_idx] = retail_gain * grounded * 0.085 * tire_atten;
-                wheel_skid_targets[wi][s_idx] = 0.0;
+                let g_roll = retail_gain * grounded * 0.085 * tire_atten;
+                wheel_roll_targets[wi][mat1_idx] += g_roll * w1;
+                if w2 > 0.0 {
+                    wheel_roll_targets[wi][mat2_idx] += g_roll * w2;
+                }
             }
-            // Exact `RBR!0x004d6750..0x004d685f` (`A3a-O4-3`): `CAR::RUMBLE` is strictly
-            // interior-only (`bInsideCar != 0`) and silenced only on tarmac (`d1 == 1`), treating
-            // gravel (`d1 == 0`) and snow (`d1 == 2`) identically:
-            //   `speed_term = min(1.0, speed_mps * 0.1)`
+            // Exact `RBR!0x004d6750..0x004d685f` (`A3a-O4-3`, `A3a-O5-4`): `CAR::RUMBLE` is strictly
+            // interior-only (`bInsideCar != 0`) and silenced only on tarmac (`d1 == 1`), driven by
+            // per-wheel hub speed (`[ebp+0x24] = [wheel+0x444]`, NOT wheel tread speed):
+            //   `speed_term = min(1.0, hub_mps * 0.1)`
             //   `raw = min(1.0, (bump_vel + 1.0 + Fz_n * 1.5625e-5) * speed_term)`
             //   `pitch = 0.8 + 0.4 * speed_term` (no Doppler), output `* 0.5 * TIRE_VOL`.
-            let rumble_speed_term = (spd * 0.1).min(1.0);
+            let rumble_speed_term = (hub_mps * 0.1).min(1.0);
             wheel_rumble_pitches[wi] = 0.8 + 0.4 * rumble_speed_term;
             wheel_rumble_targets[wi] = if p.interior_view && grounded > 0.0 && !is_tarmac {
                 ((bump_vel_mps + 1.0 + normal_load_n * 1.5625e-5) * rumble_speed_term).min(1.0)
@@ -2789,9 +2883,9 @@ impl MixerState {
                     amp.transmission_diff,
                 );
                 let (pl, pr) = pan_gains(self.smooth_source_pan);
-                // `A3-O4-2` & `A3-O4-4`: preserve unity stereo image (unity at center `pl = pr = 1/sqrt(2)`)
+                // `A3-O4-2` & `A3a-O5-1`: preserve unity stereo image (unity at center `pl = pr = 1/sqrt(2)`)
                 // with zero duplicate `0.62` attenuation or `28%` mid collapse; legacy `.eng` applies
-                // exact retail `cam_scale` (`0.65`/`0.125`/`0.05`) inside `EngineSynth`.
+                // exact retail `cam_scale` (`1.0` for cams `0..=8`, `0.8` for `>= 9`) inside `EngineSynth`.
                 let center_norm = std::f32::consts::SQRT_2;
                 let l_out = el * pl * center_norm;
                 let r_out = er * pr * center_norm;
@@ -3250,12 +3344,15 @@ impl MixerState {
                 }
             }
 
-            // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b11cc..0x004b1434`):
+            // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b11cc..0x004b1434`, `A3a-O5-1`):
             //     taps ONLY the pre-`AMP::Engine` engine signal (`0x004ced33`, `A3a-O3-8`; never
-            //     tyres, wind, rain, helicopter, crowd, or scrape). Dual-tap crossfade
-            //     (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across `.dls` spline
-            //     motion and interior↔exterior switches.
-            let refl_src = self.engine.last_unfiltered_eng() * g_engine * self.smooth_vehicle_gate;
+            //     tyres, wind, rain, helicopter, crowd, or scrape) scaled by `cam_scale` (`[esi+0x1d8]`).
+            //     Dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across `.dls`
+            //     spline motion and interior↔exterior switches.
+            let refl_src = self.engine.last_unfiltered_eng()
+                * retail_engine_cam_scale(&p)
+                * g_engine
+                * self.smooth_vehicle_gate;
             self.wall_refl_buf[self.wall_refl_write] = if refl_src.is_finite() { refl_src } else { 0.0 };
             if self.wall_refl_xfade_l >= 1.0 && self.wall_refl_tap_l_cur != tap_l {
                 self.wall_refl_tap_l_prev = self.wall_refl_tap_l_cur;
@@ -3682,25 +3779,25 @@ fn soft_limit(x: f32) -> f32 {
 /// - `load_t = min(1, Fz_N / 5000)`
 /// - `slip_t = 1.0` if `slip_norm >= 2.0`, else `(slip_norm - threshold) * 1.3333334` if
 ///   `slip_norm >= threshold`, else `0.5` on tarmac / `0.0` on loose surfaces
-/// - `spd_t = min(1, v_mps / 40)`
-/// - `atten = min(1, slip_vel_mps * 0.05 + v_mps * 0.1)`
+/// - `spd_t = min(1, slip_vel_rads / 40)` (`RBR!0x004d613a..0x004d6285`, `[ebp+0x20] = [wheel+0x440]`)
+/// - `atten = min(1, hub_speed_mps * 0.05 + slip_vel_rads * 0.10)` (`RBR!0x004d631d..0x004d6385`, `[ebp+0x24] = [wheel+0x444]`)
 /// - `gain_01 = min(4000, (spd_t + slip_t + load_t) * 2000 * atten) / 4000`
 ///
-/// Provenance: rbr_sse_non4gb:0x004d5fd0, ngp_dll:0x100f1510
+/// Provenance: rbr_sse_non4gb:0x004d5fd0, rbr_sse_non4gb:0x00532ae1, ngp_dll:0x100f1510
 #[must_use]
 pub fn compute_retail_tyre_sound_gain(
     normal_load_n: f32,
     slip_norm: f32,
-    speed_mps: f32,
-    slip_vel_mps: f32,
+    hub_speed_mps: f32,
+    slip_vel_rads: f32,
     is_tarmac: bool,
     tarmac_threshold: f32,
     loose_threshold: f32,
 ) -> (bool, f32) {
     let fz = sanitize_f32(normal_load_n, 0.0).max(0.0);
     let slip = sanitize_f32(slip_norm, 0.0).max(0.0);
-    let v = sanitize_f32(speed_mps, 0.0).max(0.0);
-    let sv = sanitize_f32(slip_vel_mps, 0.0).max(0.0);
+    let v = sanitize_f32(hub_speed_mps, 0.0).max(0.0);
+    let sv = sanitize_f32(slip_vel_rads, 0.0).max(0.0);
     let thresh = sanitize_f32(
         if is_tarmac {
             tarmac_threshold
@@ -3721,8 +3818,10 @@ pub fn compute_retail_tyre_sound_gain(
     } else {
         0.0
     };
-    let spd_t = (v / 40.0).min(1.0);
-    let atten = (sv * 0.05 + v * 0.1).min(1.0);
+    // Exact `RBR!0x004d613a..0x004d6385` (`A3a-O5-4`): `spd_t` uses `slip_vel_rads / 40.0`,
+    // and `atten` uses `hub_speed_mps * 0.05 + slip_vel_rads * 0.10`.
+    let spd_t = (sv / 40.0).min(1.0);
+    let atten = (v * 0.05 + sv * 0.10).min(1.0);
     let gain = (((spd_t + slip_t + load_t) * 2000.0 * atten).min(4000.0) / 4000.0).clamp(0.0, 1.0);
     (is_skidding, gain)
 }
@@ -3773,7 +3872,7 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.turbo_load = sanitize_f32(p.turbo_load, 0.0).max(0.0);
     p.trans_omega_in_rad_s = sanitize_f32(p.trans_omega_in_rad_s, 0.0).abs().clamp(0.0, 10_000.0);
     p.trans_omega_out_rad_s = sanitize_f32(p.trans_omega_out_rad_s, 0.0).abs().clamp(0.0, 10_000.0);
-    p.trans_teeth_1 = p.trans_teeth_1.clamp(1, 256);
+    p.trans_teeth_1 = p.trans_teeth_1.min(256);
     p.trans_teeth_2 = p.trans_teeth_2.clamp(1, 256);
     p.trans_torque_nm = sanitize_f32(p.trans_torque_nm, 0.0).abs().clamp(0.0, 10_000.0);
     const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
@@ -3781,11 +3880,14 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
         p.wheel_speeds_kmh[wi] = sanitize_f32(p.wheel_speeds_kmh[wi], 0.0)
             .abs()
             .clamp(0.0, 350.0);
+        p.wheel_hub_speeds_mps[wi] = sanitize_f32(p.wheel_hub_speeds_mps[wi], 0.0)
+            .abs()
+            .clamp(0.0, 150.0);
         p.wheel_slips[wi] = sanitize_f32(p.wheel_slips[wi], 0.0).clamp(0.0, 4.0);
         p.wheel_normal_loads_n[wi] =
             sanitize_f32(p.wheel_normal_loads_n[wi], 3200.0).clamp(0.0, 30_000.0);
         p.wheel_slip_vels_mps[wi] =
-            sanitize_f32(p.wheel_slip_vels_mps[wi], 0.0).clamp(0.0, 150.0);
+            sanitize_f32(p.wheel_slip_vels_mps[wi], 0.0).clamp(0.0, 500.0);
         p.wheel_bump_vel_mps[wi] =
             sanitize_f32(p.wheel_bump_vel_mps[wi], 0.0).clamp(0.0, 50.0);
         p.wheel_pans[wi] = sanitize_f32(p.wheel_pans[wi], def_pan).clamp(-1.0, 1.0);
@@ -3892,8 +3994,8 @@ mod tests {
     fn outer_r4_a3_r4_mixer_stereo_pan_no_062_refl_ramp_and_exact_brush_bird_voices() {
         // 1. `A3-O4-2` / `A3-R4-BLK-2`: Engine mixer output preserves full stereo separation (`pan = +1.0`
         //    yields `L == 0.0`, no `0.72/0.28` collapse) AND unity center gain (`no 0.62` double attenuation).
-        //    Keep DC small (`0.05`) so `soft_limit` (`tanh`) stays in its linear `< 0.2%` region.
-        let dc_eng = EngineSynth::from_dc_pcm_for_test(0.05);
+        //    Keep DC small (`0.02` -> `0.08` after 4x pre-gain) so `soft_limit` (`tanh`) stays linear (`< 0.3%`).
+        let dc_eng = EngineSynth::from_dc_pcm_for_test(0.02);
         let mut m_pan = MixerState::new(
             48_000.0,
             dc_eng.clone(),
@@ -4794,8 +4896,8 @@ mod tests {
                 &p_below, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
             );
             assert_eq!(t_lo, 0.0, "A3a-O4-6: turbo raw gain < 0.01 must mute to 0.0");
-            // `R1-A3a-3`: Under 1 bar boost (`turbo_load = 2.0`), `6500/13000 * 2.0 = 1.0`,
-            // yielding full `1.0 * cam_scale (0.65) = 0.65` (NOT clamped `turbo_load = 1.0 -> 0.325`)!
+            // `R1-A3a-3` + `A3a-O5-1`: Under 1 bar boost (`turbo_load = 2.0`), `6500/13000 * 2.0 = 1.0`,
+            // yielding full `1.0 * cam_scale (1.0) = 1.0` (NOT clamped `turbo_load = 1.0 -> 0.5`)!
             let p_boost = AudioVehicleParams {
                 turbo_omega_rad_s: 6500.0,
                 turbo_load: 2.0,
@@ -4805,8 +4907,8 @@ mod tests {
                 &p_boost, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
             );
             assert!(
-                (t_boost - 0.65).abs() < 1e-4,
-                "R1-A3a-3: turbo_load=2.0 must multiply before [0,1] clamp -> 0.65, got {t_boost:.5}"
+                (t_boost - 1.0).abs() < 1e-4,
+                "R1-A3a-3+A3a-O5-1: turbo_load=2.0 must multiply before [0,1] clamp -> 1.0, got {t_boost:.5}"
             );
             // `R1-A3a-3` / `R2-A3a-2`: Through `MixerState::mix_interleaved` (including `sanitize_params`),
             // `turbo_load = 2.0` must yield `2x` RMS vs `turbo_load = 1.0` at `turbo_omega = 2600`,
@@ -4820,10 +4922,10 @@ mod tests {
             mx_tb.prepare(sr);
             mx_tb.mixer_gains.engine = 1.0;
             mx_tb.mixer_gains.effects = 1.0;
-            // Use `turbo_omega = 2600` (`raw = 0.20` at `load=1.0`, `0.40` at `load=2.0`) so both
+            // Use `turbo_omega = 1300` (`raw = 0.10` at `load=1.0`, `0.20` at `load=2.0`) so both
             // outputs stay in the strictly linear region below the master soft-clipper knee.
             mx_tb.params = AudioVehicleParams {
-                turbo_omega_rad_s: 2600.0,
+                turbo_omega_rad_s: 1300.0,
                 turbo_load: 1.0,
                 ..p_boost
             };
@@ -4831,7 +4933,7 @@ mod tests {
             mx_tb.mix_interleaved(&mut buf_1x, 2);
             let rms_1x = measure_rms(&buf_1x);
             mx_tb.params = AudioVehicleParams {
-                turbo_omega_rad_s: 2600.0,
+                turbo_omega_rad_s: 1300.0,
                 turbo_load: 2.0,
                 ..p_boost
             };
@@ -4973,6 +5075,208 @@ mod tests {
                 measure_rms(&buf),
                 0.0,
                 "R1-A3a-7: normwater.wav on disk must NOT be loaded or played"
+            );
+        }
+    }
+
+    #[test]
+    fn full_game_outer_r5_a3a_2_3_4_5_6_7_parity_invariants() {
+        let sr = 48_000.0f32;
+        let dc_clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![1.0; 2048],
+        });
+        let ramp_clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: (0..2048).map(|i| (i as f32) / 2048.0).collect(),
+        });
+
+        // `A3a-O5-3`: `!has_trans_telemetry` fallback must emit 0.0 in Neutral (`gear_idx == 1`).
+        {
+            let mut eng = EngineSynth::from_dc_pcm_for_test(0.0);
+            eng.attach_trans_loop_for_test((*dc_clip).clone());
+            let p_neut = AudioVehicleParams {
+                engine_running: true,
+                engine_rpm: 4000.0,
+                throttle: 0.8,
+                speed_mps: 20.0,
+                gear_idx: 1,
+                interior_view: true,
+                has_trans_telemetry: false,
+                ..AudioVehicleParams::default()
+            };
+            let (l_neut, _, _) = eng.next_stereo_sample_attenuated(
+                &p_neut, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+            );
+            assert_eq!(l_neut, 0.0, "A3a-O5-3: Neutral fallback trans must be silent");
+        }
+
+        // `A3a-O5-2`: Neutral `trans_teeth_1 == 0` is preserved (NOT clamped to 1) and
+        // `CDXTransmission` uses raw `wheel_avg_omega` * `FinalDrive.Pinion=9` (NOT `* 4.1` * `13`).
+        {
+            let p_san = sanitize_params(AudioVehicleParams {
+                trans_teeth_1: 0,
+                trans_teeth_2: 9,
+                ..AudioVehicleParams::default()
+            });
+            assert_eq!(p_san.trans_teeth_1, 0, "A3a-O5-2: trans_teeth_1=0 must survive sanitize_params");
+            assert_eq!(default_retail_gear_pinion(1), 0);
+            assert_eq!(default_retail_gear_pinion(2), 13);
+        }
+
+        let measure_rms = |s: &[f32]| -> f32 {
+            if s.is_empty() {
+                0.0
+            } else {
+                (s.iter().map(|&v| v * v).sum::<f32>() / s.len() as f32).sqrt()
+            }
+        };
+        // `A3a-O5-4`: `compute_retail_tyre_sound_gain` uses `spd_t = min(1, sv/40)` &
+        // `atten = min(1, v*0.05 + sv*0.10)`, and locked-wheel `CAR::RUMBLE` uses `hub_speed_mps`.
+        {
+            // At `v = 0, sv = 40`: `spd_t = 1.0, atten = 1.0, load_t = 0.0, slip_t = 0.0 -> gain = 0.5`.
+            let (_, g_spin) = compute_retail_tyre_sound_gain(0.0, 0.5, 0.0, 40.0, false, 1.25, 1.25);
+            assert!(
+                (g_spin - 0.5).abs() < 1e-4,
+                "A3a-O5-4: v=0, sv=40 must yield spd_t=1.0, atten=1.0 -> gain=0.5, got {g_spin:.5}"
+            );
+            // At `v = 10, sv = 0`: `atten = 0.5` (NOT `1.0`), `spd_t = 0.0` (NOT `0.25`), `load_t = 1.0 -> gain = 0.25`.
+            let (_, g_roll) = compute_retail_tyre_sound_gain(5000.0, 0.5, 10.0, 0.0, false, 1.25, 1.25);
+            assert!(
+                (g_roll - 0.25).abs() < 1e-4,
+                "A3a-O5-4: v=10, sv=0, fz=5000 must yield atten=0.5, spd_t=0.0 -> gain=0.25, got {g_roll:.5}"
+            );
+            // Locked wheel (`wheel_speeds_kmh = 0`) at `hub_speed_mps = 20`: `CAR::RUMBLE` stays full!
+            let mut mx = MixerState::new(
+                sr,
+                EngineSynth::from_dc_pcm_for_test(0.0),
+                [None, None, None],
+                [None, None, None],
+            )
+            .with_ambient_clips(AmbientAudioClips {
+                rumble: Some(Arc::clone(&dc_clip)),
+                ..AmbientAudioClips::default()
+            });
+            mx.prepare(sr);
+            mx.params = AudioVehicleParams {
+                engine_running: false,
+                interior_view: true,
+                has_per_wheel_state: true,
+                wheel_speeds_kmh: [0.0; 4], // locked wheels!
+                has_wheel_hub_speeds: true,
+                wheel_hub_speeds_mps: [20.0; 4],
+                wheel_grounded: [true; 4],
+                wheel_surfaces: [SurfaceAudioClass::Gravel; 4],
+                wind_ambient: 0.0,
+                ..AudioVehicleParams::default()
+            };
+            let mut buf = vec![0.0f32; 4096 * 2];
+            mx.mix_interleaved(&mut buf, 2);
+            let r_locked = measure_rms(&buf[2048..]);
+            assert!(
+                r_locked > 0.10,
+                "A3a-O5-4: locked-wheel CAR::RUMBLE at hub=20 m/s must remain audible, got rms={r_locked:.5}"
+            );
+        }
+
+        // `A3a-O5-5`: Dual-surface `d4` crossfade on `sid = 101` (`87.5%` Gravel + `12.5%` Snow)
+        // must emit both Gravel and Snow loops simultaneously!
+        {
+            let (m1, w1, m2, w2) = retail_surface_dual_blend(101, SurfaceAudioClass::Snow);
+            assert_eq!(m1, SurfaceAudioClass::Snow.idx());
+            assert_eq!(m2, SurfaceAudioClass::Gravel.idx());
+            assert!((w1 - 0.125).abs() < 1e-6 && (w2 - 0.875).abs() < 1e-6);
+            // Give ONLY Gravel a DC clip while on `sid = 101` (Snow primary): Gravel must still play at 87.5%!
+            let mut mx = MixerState::new(
+                sr,
+                EngineSynth::from_dc_pcm_for_test(0.0),
+                [None, Some(Arc::clone(&dc_clip)), None],
+                [None, None, None],
+            );
+            mx.prepare(sr);
+            mx.params = AudioVehicleParams {
+                engine_running: false,
+                interior_view: false,
+                has_per_wheel_state: true,
+                speed_mps: 20.0,
+                has_wheel_hub_speeds: true,
+                wheel_hub_speeds_mps: [20.0; 4],
+                wheel_grounded: [true; 4],
+                wheel_surfaces: [SurfaceAudioClass::Snow; 4],
+                wheel_surface_ids: [101; 4],
+                wheel_normal_loads_n: [4000.0; 4],
+                wind_ambient: 0.0,
+                ..AudioVehicleParams::default()
+            };
+            let mut buf = vec![0.0f32; 4096 * 2];
+            mx.mix_interleaved(&mut buf, 2);
+            assert!(
+                measure_rms(&buf[2048..]) > 0.02,
+                "A3a-O5-5: sid=101 must crossfade 87.5% Gravel into wheel roll targets"
+            );
+        }
+
+        // `A3a-O5-6`: Gradual `+8 RPM/block` acceleration (`< 25 RPM`) must cancel active ExhaustPop sequence!
+        {
+            let mut mx = MixerState::new(
+                sr,
+                EngineSynth::from_dc_pcm_for_test(0.0),
+                [None, None, None],
+                [None, None, None],
+            )
+            .with_ambient_clips(AmbientAudioClips {
+                exhaust_pops_new: vec![Arc::clone(&ramp_clip)],
+                ..AmbientAudioClips::default()
+            });
+            mx.prepare(sr);
+            mx.params.engine_rpm = 4000.0;
+            mx.trigger_exhaust_pop_sequence(0);
+            assert!(mx.exhaust_seq_active);
+            let mut blk = vec![0.0f32; 256 * 2];
+            // Repeating same RPM (4000.0) keeps pop sequence alive.
+            mx.mix_interleaved(&mut blk, 2);
+            assert!(mx.exhaust_seq_active, "A3a-O5-6: steady RPM must not cancel pop sequence");
+            // Gradual +8 RPM rise must immediately cancel `exhaust_seq_active` (`RBR!0x004b086f`).
+            mx.params.engine_rpm = 4008.0;
+            mx.mix_interleaved(&mut blk, 2);
+            assert!(
+                !mx.exhaust_seq_active,
+                "A3a-O5-6: gradual +8 RPM rise must immediately cancel active ExhaustPop sequence"
+            );
+        }
+
+        // `A3a-O5-7`: Replay exterior `wind.wav` gain uses full `amp.wind * duck * sfx_vol`
+        // (independent of `wind_ambient` strength and without `* 0.22` attenuation).
+        {
+            let measure_replay_wind = |wind_amb: f32| -> f32 {
+                let mut mx = MixerState::new(
+                    sr,
+                    EngineSynth::from_dc_pcm_for_test(0.0),
+                    [None, None, None],
+                    [None, None, None],
+                )
+                .with_ambient_clips(AmbientAudioClips {
+                    wind: Some(Arc::clone(&dc_clip)),
+                    ..AmbientAudioClips::default()
+                });
+                mx.prepare(sr);
+                mx.params = AudioVehicleParams {
+                    engine_running: false,
+                    in_replay: true,
+                    interior_view: false,
+                    camera_distance_m: 120.0,
+                    wind_ambient: wind_amb,
+                    ..AudioVehicleParams::default()
+                };
+                let mut buf = vec![0.0f32; 8192 * 2];
+                mx.mix_interleaved(&mut buf, 2);
+                measure_rms(&buf[6144..])
+            };
+            let w_low = measure_replay_wind(0.25);
+            let w_hi = measure_replay_wind(1.0);
+            assert!(
+                w_low > 0.40 && (w_low - w_hi).abs() < 0.02,
+                "A3a-O5-7: replay exterior wind gain must be full amp.wind regardless of wind_ambient (0.25->{w_low:.4}, 1.0->{w_hi:.4})"
             );
         }
     }

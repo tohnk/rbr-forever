@@ -1627,26 +1627,27 @@ fn cycle_drive_camera_mode(
     menu.save_player_camera_mode(slot, rig.cam_mode.retail_mode_id());
 }
 
-/// Retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `[0x4b1534]`, `A3-O4-4`):
-/// - `0.65` (`[0x731d14]`) for modes `3..=6` (`Bumper`, `Bonnet`, `Cockpit`, `Backseat`)
-/// - `0.05` (`[0x72dd78]`) for modes `1/2` (`Chase`, `ChaseFar`)
-/// - `0.125` (`[0x72ccc0]`) for modes `0/7/8/9+` (`FreeFly`, `TracksideTv`, `Heli`, `TopDown`, `DrivelineFlyIn`)
-///   and external scripted/cinematic cameras.
+/// Retail legacy `.eng` / `CDXTurbo` / wall-reflection camera loudness scale
+/// (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`, `A3a-O5-1`):
+/// - `1.0` (`[0x795e14]`) for camera modes `0..=8` (`FreeFly`, `Chase`, `ChaseFar`, `Bumper`,
+///   `Bonnet`, `Cockpit`, `Backseat`, `TracksideTv`, `Heli`, and CamHack custom driving cams)
+/// - `0.8` (`[0x72f610]`) for camera modes `>= 9` (`TopDown`, `DrivelineFlyIn`) and external
+///   scripted/cinematic cameras outside modes `0..=8`.
 const fn retail_engine_cam_scale_for_mode(
     eff_cam_mode: DriveCameraMode,
     external_cinematic_cam: bool,
     custom_cam_interior: Option<bool>,
 ) -> f32 {
     if external_cinematic_cam {
-        return 0.125;
+        return 0.8;
     }
-    if let Some(is_int) = custom_cam_interior {
-        return if is_int { 0.65 } else { 0.05 };
+    if custom_cam_interior.is_some() {
+        return 1.0;
     }
-    match eff_cam_mode.retail_mode_id() {
-        3..=6 => 0.65,
-        1 | 2 => 0.05,
-        _ => 0.125,
+    if eff_cam_mode.retail_mode_id() <= 8 {
+        1.0
+    } else {
+        0.8
     }
 }
 
@@ -4334,6 +4335,7 @@ fn build_hud_state_localized(
         distance_remaining_m: sess.distance_to_finish_m(),
         distance_driven_m,
         speed_kmh: st.speed_kmh,
+        speed_mps: Some(st.linear_vel_phys.length()),
         engine_rpm: st.engine_rpm,
         redline_rpm,
         shift_upshift_rpm,
@@ -4572,6 +4574,7 @@ fn build_replay_hud_state_with_dc(
         distance_remaining_m,
         distance_driven_m,
         speed_kmh: f.speed_kmh,
+        speed_mps: None,
         engine_rpm: f.engine_rpm,
         redline_rpm: rig.redline_rpm,
         shift_upshift_rpm: replay_upshift_rpm,
@@ -4642,6 +4645,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig, dc_active: bool) -> HudState {
         distance_remaining_m: rig.driveline.total_length_m(),
         distance_driven_m: 0.0,
         speed_kmh: 0.0,
+        speed_mps: Some(0.0),
         engine_rpm: 0.0,
         redline_rpm: rig.redline_rpm,
         shift_upshift_rpm: None,
@@ -13494,6 +13498,8 @@ impl ViewerApp {
                 new_rrig.show_hud = false;
                 new_rrig.clean_video = true;
                 self.menu.open = false;
+                // `A6-O5-1`: Attract Demo is never Rally School (preserves replay ambient ducking).
+                self.menu.active_run_mode = ActiveRunMode::SingleStage;
                 self.menu_audio = None;
                 self.pause_menu_open = false;
                 self.rig = None;
@@ -18108,6 +18114,7 @@ impl ViewerApp {
                 rig.smooth_cam_target = target;
                 self.camera = cam;
             } else if rig.cam_mode == DriveCameraMode::TracksideTv {
+                rig.chase_cam.look_back_yaw_rad = 0.0;
                 let tv = active_tv_frame.unwrap_or_else(|| {
                     rig.tv_cam.evaluate(
                         rig.session.projection.distance_m,
@@ -18179,9 +18186,14 @@ impl ViewerApp {
                     StagePhase::Countdown { remaining_s } => Some(remaining_s),
                     _ => None,
                 };
+                // `A6-O5-3` (`RBR!0x00488a65`, `0x0048a1f0`): Look-back is disabled during
+                // Countdown and control lockouts (`Finished`/CFH/spectator recovery), and applies
+                // strictly to Chase/ChaseFar + onboard cameras (never TopDown/Trackside/FlyIn).
+                let look_back_allowed =
+                    pad_actions.look_back_held && !controls_locked && countdown_rem.is_none();
                 if matches!(rig.cam_mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar) {
                     rig.chase_cam
-                        .step_look_back_yaw(pad_actions.look_back_held, drive_dt);
+                        .step_look_back_yaw(look_back_allowed, drive_dt);
                 } else {
                     rig.chase_cam.look_back_yaw_rad = 0.0;
                 }
@@ -18223,8 +18235,14 @@ impl ViewerApp {
                     cam = cam.apply_viewport_cutout_offset([0.28, 0.08, 0.68, 0.68], aspect);
                 }
                 self.camera = cam;
-                if pad_actions.look_back_held
-                    && !matches!(rig.cam_mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar)
+                if look_back_allowed
+                    && matches!(
+                        rig.cam_mode,
+                        DriveCameraMode::Bumper
+                            | DriveCameraMode::Bonnet
+                            | DriveCameraMode::Cockpit
+                            | DriveCameraMode::Backseat
+                    )
                 {
                     // Onboard/interior Look Back: mirror view ray 180 deg behind the vehicle cleanly.
                     let car_pos_r = rig.sim.state.render_cog_pos();
@@ -18242,18 +18260,24 @@ impl ViewerApp {
             {
                 self.camera = self.camera.with_far_plane(far_m.max(400.0));
             }
-            let front_bumps = [
-                rig.sim.state.wheels[0].compression_vel.abs(),
-                rig.sim.state.wheels[1].compression_vel.abs(),
-            ];
-            self.input_mgr.update_ffb_with_impact_state(
-                rig.sim.state.ffb_output,
-                rig.sim.state.ffb_di_magnitude,
-                rig.sim.state.last_impact_impulse_ns,
-                rig.sim.config.mass,
-                front_bumps,
-                drive_dt,
-            );
+            // `A6-O5-6` (`RBR!0x004e76c0 -> 0x005293e0`, `NGP!0x100421d0`): mute FFB & rumble
+            // immediately while controls are locked (`Finished` / CFH / spectator / RescueHeli).
+            if controls_locked {
+                self.input_mgr.stop_ffb();
+            } else {
+                let front_bumps = [
+                    rig.sim.state.wheels[0].compression_vel.abs(),
+                    rig.sim.state.wheels[1].compression_vel.abs(),
+                ];
+                self.input_mgr.update_ffb_with_impact_state(
+                    rig.sim.state.ffb_output,
+                    rig.sim.state.ffb_di_magnitude,
+                    rig.sim.state.last_impact_impulse_ns,
+                    rig.sim.config.mass,
+                    front_bumps,
+                    drive_dt,
+                );
+            }
             let wiper_stroke = rig.sim.take_wiper_stroke();
             let (newly_detached_panels, newly_detached_count) = take_newly_detached_panels(
                 &rig.sim.state.damage.panel_detached,
@@ -19334,8 +19358,12 @@ impl ViewerApp {
                     } else {
                         code == KeyCode::KeyC
                     };
-                    if !repeat && is_replay_cycle_cam {
-                        self.cycle_replay_camera();
+                    // `A6-O5-2`: consume matched `CycleCamera` key even on key-repeat (`repeat == true`)
+                    // so rebinding it onto `ArrowRight`/`ArrowLeft`/`Comma`/`Period` never seeks/steps.
+                    if is_replay_cycle_cam {
+                        if !repeat {
+                            self.cycle_replay_camera();
+                        }
                         return false;
                     }
                     match code {
@@ -19584,20 +19612,25 @@ impl ViewerApp {
                             }
                             return false;
                         }
-                        if self.input_mgr.matches_action(BindAction::ShiftUp, code)
-                            && !rig_controls_locked
-                            && let Some(rig) = self.rig.as_mut()
-                            && rig.cam_mode != DriveCameraMode::FreeFly
-                        {
-                            rig.sim.shift_up();
+                        // `A6-O5-2`: consume matched `ShiftUp`/`ShiftDown` unconditionally so
+                        // pressing them while `rig_controls_locked` or in `FreeFly` never falls
+                        // through into hardcoded driving/camera hotkeys (`KeyR`, `KeyM`, etc.).
+                        if self.input_mgr.matches_action(BindAction::ShiftUp, code) {
+                            if !rig_controls_locked
+                                && let Some(rig) = self.rig.as_mut()
+                                && rig.cam_mode != DriveCameraMode::FreeFly
+                            {
+                                rig.sim.shift_up();
+                            }
                             return false;
                         }
-                        if self.input_mgr.matches_action(BindAction::ShiftDown, code)
-                            && !rig_controls_locked
-                            && let Some(rig) = self.rig.as_mut()
-                            && rig.cam_mode != DriveCameraMode::FreeFly
-                        {
-                            rig.sim.shift_down();
+                        if self.input_mgr.matches_action(BindAction::ShiftDown, code) {
+                            if !rig_controls_locked
+                                && let Some(rig) = self.rig.as_mut()
+                                && rig.cam_mode != DriveCameraMode::FreeFly
+                            {
+                                rig.sim.shift_down();
+                            }
                             return false;
                         }
 
@@ -19876,6 +19909,8 @@ impl ViewerApp {
                             }
                             _ => {}
                         }
+                    } else if self.input_mgr.is_any_bound_action(code) {
+                        return false;
                     }
                 }
                 // `A6-O2-5`: `Digit1..Digit4` camera preset teleports belong strictly to stage-only
@@ -37454,27 +37489,28 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
 
     #[test]
     fn outer_r4_a6_o4_1_5_6_and_a3_o4_4_viewer_invariants() {
-        // 1. `A3-O4-4`: retail `RBR!0x004b0e47` `[0x4b1534]` camera engine loudness scale mapping.
+        // 1. `A3a-O5-1` (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`):
+        //    camera modes `0..=8` & custom driving cameras use `1.0`; modes `>= 9` & external cinematics use `0.8`.
         for (mode, ext_cin, custom_int, expected) in [
-            (super::DriveCameraMode::Bumper, false, None, 0.65),
-            (super::DriveCameraMode::Bonnet, false, None, 0.65),
-            (super::DriveCameraMode::Cockpit, false, None, 0.65),
-            (super::DriveCameraMode::Backseat, false, None, 0.65),
-            (super::DriveCameraMode::Chase, false, None, 0.05),
-            (super::DriveCameraMode::ChaseFar, false, None, 0.05),
-            (super::DriveCameraMode::TracksideTv, false, None, 0.125),
-            (super::DriveCameraMode::TracksideHero, false, None, 0.125),
-            (super::DriveCameraMode::FreeFly, false, None, 0.125),
-            (super::DriveCameraMode::TopDown, false, None, 0.125),
-            (super::DriveCameraMode::DrivelineFlyIn, false, None, 0.125),
-            (super::DriveCameraMode::Cockpit, true, None, 0.125),
-            (super::DriveCameraMode::Chase, false, Some(true), 0.65),
-            (super::DriveCameraMode::Cockpit, false, Some(false), 0.05),
+            (super::DriveCameraMode::Bumper, false, None, 1.0),
+            (super::DriveCameraMode::Bonnet, false, None, 1.0),
+            (super::DriveCameraMode::Cockpit, false, None, 1.0),
+            (super::DriveCameraMode::Backseat, false, None, 1.0),
+            (super::DriveCameraMode::Chase, false, None, 1.0),
+            (super::DriveCameraMode::ChaseFar, false, None, 1.0),
+            (super::DriveCameraMode::TracksideTv, false, None, 1.0),
+            (super::DriveCameraMode::TracksideHero, false, None, 1.0),
+            (super::DriveCameraMode::FreeFly, false, None, 1.0),
+            (super::DriveCameraMode::TopDown, false, None, 0.8),
+            (super::DriveCameraMode::DrivelineFlyIn, false, None, 0.8),
+            (super::DriveCameraMode::Cockpit, true, None, 0.8),
+            (super::DriveCameraMode::Chase, false, Some(true), 1.0),
+            (super::DriveCameraMode::Cockpit, false, Some(false), 1.0),
         ] {
             assert!(
                 (super::retail_engine_cam_scale_for_mode(mode, ext_cin, custom_int) - expected).abs()
                     < 1e-6,
-                "A3-O4-4: unexpected engine_cam_scale for ({mode:?}, ext={ext_cin}, custom={custom_int:?})"
+                "A3a-O5-1: unexpected engine_cam_scale for ({mode:?}, ext={ext_cin}, custom={custom_int:?})"
             );
         }
         // Retail `RBR!0x004b0db1..0x004b0de9` & `NGP.dll!0x100b37a5`: `DriveCameraMode::Bumper`
@@ -39567,6 +39603,298 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             (app.menu.audio_mixer.engine - 0.25).abs() < 1e-3,
             "A6-O4-6: KeyR on OptionsAudio/Screen must NOT wipe audio_mixer"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn full_game_outer_r5_a6_1_2_3_6_keybind_lookback_ffb_lockout_and_attract_mode() {
+        use rbr_formats::profile::BindAction;
+        use rbr_formats::replay::{ReplayFrame, ReplayHeader, ReplayRecording};
+        use rbr_gameplay::{StagePhase, StageResult};
+        use winit::event::ElementState;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        let stage = "Maps/track-41_O";
+        if !root.join(format!("{stage}.lbs")).is_file() || !root.join("Cars/cars.ini").is_file() {
+            return;
+        }
+        let tmp_saves =
+            std::env::temp_dir().join(format!("rbr_o5_a6_tests_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        let mut launch_cli = test_cli_args(root.clone());
+        launch_cli.stage = Some(stage.to_string());
+        launch_cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        launch_cli.drive = true;
+        launch_cli.no_audio = true;
+        launch_cli.no_countdown = true;
+        launch_cli.saves_dir = tmp_saves.clone();
+
+        let (_scene, rig_opt) =
+            super::build_scene_and_rig(&launch_cli, None).expect("build test stage");
+        let rig = rig_opt.expect("drive rig");
+        let mut app = make_headless_viewer_app(
+            &root,
+            tmp_saves.clone(),
+            launch_cli.clone(),
+            Some(rig),
+            None,
+        );
+        app.menu.enable_retail_frontend(false, None);
+        app.menu.open = false;
+
+        // 1. `A6-O5-2` (Driving): Rebind `ShiftUp = KeyR` and `ShiftDown = KeyM`.
+        //    Pressing them while `control_lock_remaining_s > 0.0` OR in `FreeFly` must consume
+        //    the key without falling through to hardcoded `KeyR` (full stage restart) or `KeyM`
+        //    (`auto_shift` toggle)!
+        let mut custom_binds = app.menu.bindings.clone();
+        custom_binds.shift_up = "KeyR".to_string();
+        custom_binds.shift_down = "KeyM".to_string();
+        custom_binds.cycle_camera = "ArrowRight".to_string();
+        app.input_mgr.set_bindings(custom_binds.clone());
+        app.menu.bindings = custom_binds;
+
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.auto_shift = false;
+            rig_mut.session.control_lock_remaining_s = 3.0;
+            rig_mut.session.race_time_s = 12.5;
+        }
+        app.handle_key_input_headless(KeyCode::KeyR, ElementState::Pressed, false);
+        app.handle_key_input_headless(KeyCode::KeyM, ElementState::Pressed, false);
+        {
+            let rig_ref = app.rig.as_ref().unwrap();
+            assert!(
+                (rig_ref.session.race_time_s - 12.5).abs() < 1e-4,
+                "A6-O5-2: ShiftUp rebound to KeyR during control lockout must NOT fall through to KeyR stage restart"
+            );
+            assert!(
+                !rig_ref.auto_shift,
+                "A6-O5-2: ShiftDown rebound to KeyM during control lockout must NOT fall through to KeyM auto_shift toggle"
+            );
+        }
+        // Same check in `FreeFly` with controls unlocked:
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.session.control_lock_remaining_s = 0.0;
+            rig_mut.cam_mode = super::DriveCameraMode::FreeFly;
+        }
+        app.handle_key_input_headless(KeyCode::KeyR, ElementState::Pressed, false);
+        app.handle_key_input_headless(KeyCode::KeyM, ElementState::Pressed, false);
+        {
+            let rig_ref = app.rig.as_ref().unwrap();
+            assert!(
+                (rig_ref.session.race_time_s - 12.5).abs() < 1e-4,
+                "A6-O5-2: ShiftUp rebound to KeyR in FreeFly must NOT fall through to KeyR stage restart"
+            );
+            assert!(
+                !rig_ref.auto_shift,
+                "A6-O5-2: ShiftDown rebound to KeyM in FreeFly must NOT fall through to KeyM auto_shift toggle"
+            );
+        }
+
+        // 2. `A6-O5-3` (`RBR!0x00488a65`, `0x0048a1f0`): Look-back is disabled during Countdown
+        //    and control lockouts (`Finished` / CFH), and applies strictly to Chase/ChaseFar +
+        //    onboard cameras (`Bumper`, `Bonnet`, `Cockpit`, `Backseat`), NEVER `TopDown` or
+        //    `TracksideHero`.
+        let lb_pad = crate::input::PadActions {
+            look_back_held: true,
+            ..Default::default()
+        };
+        let idle_pad = crate::input::PadActions::default();
+
+        // 2a. Countdown blocks Chase orbit AND Cockpit onboard flip:
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.cam_mode = super::DriveCameraMode::Chase;
+            rig_mut.chase_cam.look_back_yaw_rad = 0.0;
+            rig_mut.session.phase = StagePhase::Countdown { remaining_s: 3.0 };
+        }
+        app.step_live_drive_frame(0.1, rbr_physics::CarInputs::default(), lb_pad, true);
+        assert!(
+            app.rig.as_ref().unwrap().chase_cam.look_back_yaw_rad.abs() < 1e-6,
+            "A6-O5-3: look-back must be disabled in Chase during Countdown"
+        );
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.cam_mode = super::DriveCameraMode::Cockpit;
+        }
+        app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), idle_pad, true);
+        let cockpit_countdown_fwd = app.camera.forward();
+        app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), lb_pad, true);
+        let cockpit_countdown_lb_fwd = app.camera.forward();
+        assert!(
+            cockpit_countdown_fwd.dot(cockpit_countdown_lb_fwd) > 0.9,
+            "A6-O5-3: look-back must NOT flip Cockpit camera 180 deg during Countdown (dot={})",
+            cockpit_countdown_fwd.dot(cockpit_countdown_lb_fwd)
+        );
+
+        // 2b. `TopDown` and `TracksideHero` during active `Running` must NEVER flip into onboard rearview:
+        for non_onboard in [
+            super::DriveCameraMode::TopDown,
+            super::DriveCameraMode::TracksideHero,
+        ] {
+            {
+                let rig_mut = app.rig.as_mut().unwrap();
+                rig_mut.session.phase = StagePhase::Running;
+                rig_mut.session.control_lock_remaining_s = 0.0;
+                rig_mut.cam_mode = non_onboard;
+            }
+            app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), idle_pad, true);
+            let normal_eye = app.camera.eye;
+            let normal_fwd = app.camera.forward();
+            app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), lb_pad, true);
+            assert!(
+                (app.camera.eye - normal_eye).length() < 1.5
+                    && app.camera.forward().dot(normal_fwd) > 0.85,
+                "A6-O5-3: look-back must NOT snap {non_onboard:?} into 180 deg onboard rearview (dot={})",
+                app.camera.forward().dot(normal_fwd)
+            );
+        }
+
+        // 2c. Active `Running` in `Cockpit` DOES flip 180 deg when look_back_held, and Chase DOES orbit:
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.session.phase = StagePhase::Running;
+            rig_mut.session.control_lock_remaining_s = 0.0;
+            rig_mut.cam_mode = super::DriveCameraMode::Cockpit;
+        }
+        app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), idle_pad, true);
+        let cockpit_fwd = app.camera.forward();
+        app.step_live_drive_frame(0.016, rbr_physics::CarInputs::default(), lb_pad, true);
+        let cockpit_lb_fwd = app.camera.forward();
+        assert!(
+            cockpit_fwd.dot(cockpit_lb_fwd) < -0.7,
+            "A6-O5-3: look-back in active Running Cockpit must mirror view ~180 deg (dot={})",
+            cockpit_fwd.dot(cockpit_lb_fwd)
+        );
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.cam_mode = super::DriveCameraMode::Chase;
+            rig_mut.chase_cam.look_back_yaw_rad = 0.0;
+        }
+        app.step_live_drive_frame(0.1, rbr_physics::CarInputs::default(), lb_pad, true);
+        assert!(
+            app.rig.as_ref().unwrap().chase_cam.look_back_yaw_rad > 0.1,
+            "A6-O5-3: look-back in active Running Chase must advance look_back_yaw_rad"
+        );
+
+        // 3. `A6-O5-6` (`RBR!0x004e76c0 -> 0x005293e0`, `NGP!0x100421d0`): `controls_locked`
+        //    (`control_lock_remaining_s > 0.0` AND `StagePhase::Finished`) mutes FFB via `stop_ffb()`
+        //    instead of driving live steering/impact FFB, and also blocks look-back!
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.session.control_lock_remaining_s = 2.0;
+            rig_mut.cam_mode = super::DriveCameraMode::Chase;
+            rig_mut.chase_cam.look_back_yaw_rad = 0.0;
+        }
+        let stop_calls_before_cfh = app.input_mgr.stop_ffb_call_count();
+        app.step_live_drive_frame(0.05, rbr_physics::CarInputs::default(), lb_pad, true);
+        assert!(
+            app.input_mgr.stop_ffb_call_count() > stop_calls_before_cfh,
+            "A6-O5-6: control_lock_remaining_s > 0 must call stop_ffb()"
+        );
+        assert!(
+            app.rig.as_ref().unwrap().chase_cam.look_back_yaw_rad.abs() < 1e-6,
+            "A6-O5-3: control_lock_remaining_s > 0 must block look-back in Chase"
+        );
+        {
+            let rig_mut = app.rig.as_mut().unwrap();
+            rig_mut.session.control_lock_remaining_s = 0.0;
+            rig_mut.session.phase = StagePhase::Finished(StageResult {
+                raw_time_s: 95.0,
+                penalties_s: 0.0,
+                total_time_s: 95.0,
+                split1_s: Some(30.0),
+                split2_s: Some(60.0),
+                false_start: false,
+                resets_count: 0,
+                impact_count: 0,
+                tyres_changed: 0,
+                max_speed_kmh: 120.0,
+                retired_reason: None,
+            });
+        }
+        let stop_calls_before_fin = app.input_mgr.stop_ffb_call_count();
+        app.step_live_drive_frame(0.05, rbr_physics::CarInputs::default(), idle_pad, true);
+        assert!(
+            app.input_mgr.stop_ffb_call_count() > stop_calls_before_fin,
+            "A6-O5-6: StagePhase::Finished must call stop_ffb() instead of driving live FFB"
+        );
+
+        // 4. `A6-O5-2` (Replay): Rebinding `CycleCamera = ArrowRight` must consume `repeat == true`
+        //    without falling through to `ArrowRight`'s `+5.0s` seek!
+        app.async_loading = false;
+        let frames: Vec<ReplayFrame> = (0..=20)
+            .map(|i| ReplayFrame {
+                time_s: i as f32,
+                car_origin_phys: [0.0, -(i as f32) * 10.0, 0.0],
+                orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                speed_kmh: 36.0,
+                engine_rpm: 3000.0,
+                gear_idx: 2,
+                surface_id: 0,
+                flags: 0,
+                throttle: 0.5,
+                brake: 0.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+            })
+            .collect();
+        let rec = ReplayRecording {
+            header: ReplayHeader {
+                stage_spec: stage.to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                stage_time_s: 20.0,
+                sample_hz: 1.0,
+                stage_condition: Some("dry".to_string()),
+                ..ReplayHeader::default()
+            },
+            frames,
+        };
+        let _ = app.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
+            recording: Box::new(rec),
+            label: "O5-KEYBIND-TEST".to_string(),
+        });
+        assert!(app.replay_rig.is_some(), "replay_rig should be active");
+        assert_eq!(
+            app.input_mgr.binding_name(BindAction::CycleCamera),
+            "ArrowRight"
+        );
+        let t_before = app.replay_rig.as_ref().unwrap().player.time_s;
+        let cam_before = app.replay_rig.as_ref().unwrap().cam_mode;
+        // Key-repeat (`repeat == true`) must neither seek `+5.0s` nor cycle camera:
+        app.handle_key_input_headless(KeyCode::ArrowRight, ElementState::Pressed, true);
+        assert!(
+            (app.replay_rig.as_ref().unwrap().player.time_s - t_before).abs() < 1e-4,
+            "A6-O5-2: CycleCamera rebound to ArrowRight with repeat=true must NOT seek replay +5s"
+        );
+        assert_eq!(
+            app.replay_rig.as_ref().unwrap().cam_mode,
+            cam_before,
+            "A6-O5-2: CycleCamera with repeat=true must NOT cycle replay camera"
+        );
+
+        // 5. `A6-O5-1` (Attract Demo): `try_launch_attract_demo` resets stale `ActiveRunMode::RallySchool`
+        //    to `ActiveRunMode::SingleStage` so replay ambient ducking behaves like retail attract mode.
+        app.replay_rig = None;
+        app.rig = None;
+        app.menu.open = true;
+        app.menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 2 };
+        if app.try_launch_attract_demo() {
+            assert_eq!(
+                app.menu.active_run_mode,
+                super::ActiveRunMode::SingleStage,
+                "A6-O5-1: try_launch_attract_demo must reset stale ActiveRunMode::RallySchool -> SingleStage"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

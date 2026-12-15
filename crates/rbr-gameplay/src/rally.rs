@@ -1818,6 +1818,11 @@ impl ServiceParkSession {
     }
 }
 
+/// Reserved internal key in `RallyCampaign::championship_points` isolating the human player's
+/// accumulated points from any AI driver sharing the same display name (`A4-O5-1`,
+/// `RBR!0x005d365a` / `0x005cf490`).
+pub const PLAYER_POINTS_KEY: &str = "\x1f__player__";
+
 /// Complete offline Multi-Stage Rally / Championship Season state with persistent cross-stage damage.
 #[derive(Debug, Clone)]
 pub struct RallyCampaign {
@@ -1832,6 +1837,10 @@ pub struct RallyCampaign {
     pub itinerary: Vec<RallyStageEntry>,
     pub standings: Vec<StandingEntry>,
     pub championship_points: BTreeMap<String, u32>,
+    /// Authoritative accumulated Championship points for the human player (`A4-O5-1`), kept
+    /// distinct from AI entries in `championship_points` even when `player_name` collides with
+    /// an AI driver name on `ai_roster` (`RBR!0x005d365a` / `0x005d2070`).
+    pub player_championship_points: u32,
     pub persistent_damage: VehicleDamageState,
     /// Persistent 4-wheel × 8-sector tyre tread wear carried across rally legs and preserved
     /// across non-tyre Service Park mechanical repairs (`NGP.dll!0x10063250`).
@@ -2088,6 +2097,7 @@ impl RallyCampaign {
             itinerary,
             standings,
             championship_points: BTreeMap::new(),
+            player_championship_points: 0,
             persistent_damage: VehicleDamageState::default(),
             persistent_tyre_sector_wear: [[0.0; 8]; 4],
             persistent_brake_wear: [0.0; 4],
@@ -2111,11 +2121,32 @@ impl RallyCampaign {
         }
     }
 
+    /// Returns `true` when the human `player_name` matches any AI driver on `self.ai_roster` or
+    /// any non-player entry currently in `self.standings` (`A4-O5-1`).
+    fn player_name_collides_with_ai(&self) -> bool {
+        self.ai_roster
+            .drivers
+            .iter()
+            .any(|d| d.name == self.player_name)
+            || self
+                .standings
+                .iter()
+                .any(|e| !e.is_player && e.driver_name == self.player_name)
+    }
+
     /// Assigns the player to `team_index` inside `self.ai_roster.teams` (`RBR!0x005cf170`,
-    /// `0x005b0f41..0x005b105c`, `0x005d1080`, `A4-O3-4`, `A4-O4-1`), updating `team_name`,
-    /// `team_index`, `mechanic_count`, `mechanic_skill_tier`, and swapping displaced seat-0 AI
-    /// teammates so every team keeps strictly 2 drivers (14 total entrants on retail rosters).
+    /// `0x005b0f41..0x005b105c`, `0x005d1080`, `A4-O3-4`, `A4-O4-1`, `A4-O5-3`), updating
+    /// `team_name`, `team_index`, `mechanic_count`, `mechanic_skill_tier`, and swapping displaced
+    /// seat-0 AI teammates so every team keeps strictly 2 drivers (14 total entrants on retail
+    /// rosters). Refuses mid-rally or post-finish changes matching retail `0x005cf170` (which is
+    /// only invoked during Season / Quick Rally init, never after SS1 starts).
     pub fn set_player_team(&mut self, team_index: usize) -> bool {
+        if self.current_stage_idx > 0
+            || self.rally_finished
+            || self.standings.iter().any(|e| e.total_time_s > 0.0 || e.retired)
+        {
+            return false;
+        }
         let Some(team) = self.ai_roster.teams.get(team_index) else {
             return false;
         };
@@ -2224,13 +2255,41 @@ impl RallyCampaign {
 
     /// Seeds carried-over Championship points from prior rallies in the same season into both the
     /// campaign-level `championship_points` map and each matching entry in `standings`.
+    ///
+    /// Keeps human player points isolated from any AI driver sharing `self.player_name` via
+    /// [`PLAYER_POINTS_KEY`] / [`Self::player_championship_points`] (`A4-O5-1`).
     pub fn seed_championship_points(&mut self, prior_points: &BTreeMap<String, u32>) {
+        let collides = self.player_name_collides_with_ai();
+        let player_pts = prior_points
+            .get(PLAYER_POINTS_KEY)
+            .copied()
+            .unwrap_or_else(|| {
+                if !collides {
+                    prior_points.get(&self.player_name).copied().unwrap_or(0)
+                } else {
+                    0
+                }
+            });
+        self.player_championship_points = player_pts;
         self.championship_points = prior_points.clone();
+        if player_pts > 0 || prior_points.contains_key(PLAYER_POINTS_KEY) {
+            self.championship_points
+                .insert(PLAYER_POINTS_KEY.to_string(), player_pts);
+            if !collides {
+                self.championship_points
+                    .insert(self.player_name.clone(), player_pts);
+            }
+        }
         for entry in &mut self.standings {
-            entry.championship_points = prior_points
-                .get(&entry.driver_name)
-                .copied()
-                .unwrap_or(0);
+            if entry.is_player {
+                entry.championship_points = player_pts;
+            } else {
+                entry.championship_points = self
+                    .championship_points
+                    .get(&entry.driver_name)
+                    .copied()
+                    .unwrap_or(0);
+            }
         }
     }
 
@@ -3527,6 +3586,8 @@ impl RallyCampaign {
         }
         self.rally_finished = true;
         // Award WRC championship points only to classified (non-retired) finishers (`0x005d2070`).
+        // Keep human player points isolated from any namesake AI driver (`A4-O5-1`).
+        let collides = self.player_name_collides_with_ai();
         for (rank, entry) in self
             .standings
             .iter_mut()
@@ -3535,10 +3596,20 @@ impl RallyCampaign {
         {
             let pts = CHAMPIONSHIP_POINTS.get(rank).copied().unwrap_or(0);
             entry.championship_points += pts;
-            *self
-                .championship_points
-                .entry(entry.driver_name.clone())
-                .or_insert(0) += pts;
+            if entry.is_player {
+                self.player_championship_points += pts;
+                self.championship_points
+                    .insert(PLAYER_POINTS_KEY.to_string(), self.player_championship_points);
+                if !collides {
+                    self.championship_points
+                        .insert(entry.driver_name.clone(), self.player_championship_points);
+                }
+            } else {
+                *self
+                    .championship_points
+                    .entry(entry.driver_name.clone())
+                    .or_insert(0) += pts;
+            }
         }
         // Post-rally team sponsor & budget evaluation (`0x005d23d0` + `0x005d6df0`).
         let classified_count = self.standings.iter().filter(|e| !e.retired).count();
@@ -3635,24 +3706,53 @@ impl RallyCampaign {
             .join(",");
         out.push_str(&format!("brake_wear = \"{brakes}\"\n"));
         out.push_str("\n[Standings]\n");
+        let mut active_ai_names = std::collections::BTreeSet::new();
         for (i, s) in self.standings.iter().enumerate() {
             let total_time_s = if s.total_time_s.is_finite() && s.total_time_s >= 0.0 {
                 s.total_time_s
             } else {
                 0.0
             };
+            let role = if s.is_player {
+                "P"
+            } else {
+                active_ai_names.insert(s.driver_name.as_str());
+                "A"
+            };
             out.push_str(&format!(
-                "pos_{:02} = \"{}|{:.2}|{}\"\n",
+                "pos_{:02} = \"{}|{:.2}|{}|{}\"\n",
                 i + 1,
                 s.driver_name,
                 total_time_s,
-                s.championship_points
+                s.championship_points,
+                role,
             ));
+        }
+        // Persist carried-over points for displaced AI drivers not present in `self.standings`
+        // (`A4-O5-2`) and explicit player collision isolation metadata (`A4-O5-1`).
+        let collides = self.player_name_collides_with_ai();
+        out.push_str("\n[CarriedPoints]\n");
+        out.push_str(&format!("player = {}\n", self.player_championship_points));
+        out.push_str(&format!("player_collides_ai = {}\n", u8::from(collides)));
+        let mut extra_idx = 0usize;
+        for (name, &pts) in &self.championship_points {
+            if name == PLAYER_POINTS_KEY
+                || active_ai_names.contains(name.as_str())
+                || (!collides && name == &self.player_name)
+            {
+                continue;
+            }
+            extra_idx += 1;
+            out.push_str(&format!("extra_{extra_idx:02} = \"{name}|{pts}\"\n"));
         }
         fs::write(path, out)
     }
 
     /// Reads the saved championship rally index and points summary if present.
+    ///
+    /// Preserves both active standings (`[Standings]`, supporting both 4-field `P`/`A`-tagged and
+    /// legacy 3-field rows) and carried-over displaced AI points (`[CarriedPoints]`, `A4-O5-2`)
+    /// without merging a human player's score with a namesake AI driver (`A4-O5-1`).
     #[must_use]
     pub fn load_saved_points(path: &Path) -> BTreeMap<String, u32> {
         let Ok(bytes) = fs::read(path) else {
@@ -3660,18 +3760,57 @@ impl RallyCampaign {
         };
         let doc = IniDoc::parse_bytes(&bytes);
         let mut out = BTreeMap::new();
+        let mut ai_names = std::collections::BTreeSet::new();
+        let mut player_entry: Option<(String, u32)> = None;
         if let Some(sec) = doc.section("Standings") {
             for rank in 1..=32 {
                 let Some(raw) = sec.get_unquoted(&format!("pos_{rank:02}")) else {
                     continue;
                 };
                 let parts: Vec<&str> = raw.split('|').collect();
-                if parts.len() == 3
+                if parts.len() == 4
+                    && let Ok(pts) = parts[2].parse::<u32>()
+                {
+                    if parts[3] == "P" {
+                        player_entry = Some((parts[0].to_string(), pts));
+                        out.insert(PLAYER_POINTS_KEY.to_string(), pts);
+                    } else {
+                        ai_names.insert(parts[0].to_string());
+                        out.insert(parts[0].to_string(), pts);
+                    }
+                } else if parts.len() == 3
                     && let Ok(pts) = parts[2].parse::<u32>()
                 {
                     out.insert(parts[0].to_string(), pts);
                 }
             }
+        }
+        let mut player_collides_ai = false;
+        if let Some(sec) = doc.section("CarriedPoints") {
+            if let Some(flag) = sec.get_u32("player_collides_ai") {
+                player_collides_ai = flag != 0;
+            }
+            if let Some(ppts) = sec.get_u32("player") {
+                out.entry(PLAYER_POINTS_KEY.to_string()).or_insert(ppts);
+            }
+            for (k, raw_v) in sec.iter() {
+                if !k.starts_with("extra_") {
+                    continue;
+                }
+                let unquoted = raw_v.trim().trim_matches('"');
+                if let Some((name, pts_s)) = unquoted.rsplit_once('|')
+                    && let Ok(pts) = pts_s.parse::<u32>()
+                {
+                    ai_names.insert(name.to_string());
+                    out.entry(name.to_string()).or_insert(pts);
+                }
+            }
+        }
+        if let Some((pname, ppts)) = player_entry
+            && !player_collides_ai
+            && !ai_names.contains(&pname)
+        {
+            out.insert(pname, ppts);
         }
         out
     }
@@ -6106,6 +6245,195 @@ mod tests {
         assert!(
             !msg.contains("HOTSEAT WINNER"),
             "A4-O4-3: >= 1800 s run must suppress HOTSEAT WINNER announcement, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r5_a4_1_2_3_campaign_collision_displaced_save_and_mid_rally_team_guard() {
+        let mut roster = rbr_formats::season::AiDriverRoster::default();
+        for t in 0..3 {
+            roster.teams.push(rbr_formats::season::AiTeamProfile {
+                name: format!("Team{t}"),
+                engineering_skill: 3,
+                mechanics_count: 4,
+                manager_style: 1,
+                budget: 200,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 0,
+                manager_name: format!("Boss{t}"),
+            });
+            for s in 0..2 {
+                let idx = t * 2 + s;
+                roster.drivers.push(rbr_formats::season::AiDriverProfile {
+                    name: format!("AI_{idx}"),
+                    codriver: format!("Co_{idx}"),
+                    photo_id: 0,
+                    tarmac_skill: 3,
+                    gravel_skill: 3,
+                    snow_skill: 3,
+                    wet_skill: 3,
+                    speed: 3,
+                    technique: 3,
+                    endurance: 3,
+                    temperament: 0,
+                    physical_condition: 9,
+                    history_string_id: 0,
+                    nationality: 0,
+                });
+            }
+        }
+        let rally = rbr_formats::season::SeasonRally {
+            name: "TestRally".into(),
+            setup: Default::default(),
+            stages: vec![
+                rbr_formats::season::SeasonStageSlot {
+                    season_tier: 0,
+                    stage_index: 0,
+                    stage_id: 41,
+                    time_of_day: 0,
+                    tint_set: 0,
+                    hour: 9,
+                    minute: 0,
+                },
+                rbr_formats::season::SeasonStageSlot {
+                    season_tier: 0,
+                    stage_index: 1,
+                    stage_id: 42,
+                    time_of_day: 0,
+                    tint_set: 0,
+                    hour: 10,
+                    minute: 0,
+                },
+            ],
+        };
+
+        // `A4-O5-1`: Player name colliding with an active AI driver (`"AI_1"`, seat 1 on Team 0)
+        // must NOT sum both scores into one key or cross-contaminate across save/load/seed!
+        let mut r0 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            3,
+            0,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster.clone(),
+            "AI_1",
+        );
+        // Force deterministic P1 for Player and P2 for AI `"AI_1"` on both stages.
+        for _ in 0..2 {
+            r0.record_player_stage_finish(60.0, 0.0, VehicleDamageState::default(), None);
+            if r0.active_service_park.is_some() {
+                let _ = r0.commit_service_park();
+            }
+        }
+        assert!(r0.rally_finished);
+        let p_pts = r0.standings.iter().find(|e| e.is_player).unwrap().championship_points;
+        let ai_pts = r0
+            .standings
+            .iter()
+            .find(|e| !e.is_player && e.driver_name == "AI_1")
+            .unwrap()
+            .championship_points;
+        assert_eq!(p_pts, 10);
+        assert_eq!(r0.player_championship_points, 10);
+        assert_eq!(r0.championship_points.get(PLAYER_POINTS_KEY), Some(&10));
+        assert_eq!(
+            r0.championship_points.get("AI_1").copied().unwrap_or(0),
+            ai_pts,
+            "A4-O5-1: colliding player name must not merge into AI_1's championship_points"
+        );
+        let tmp_ini = std::env::temp_dir().join("rbr_outer_r5_a4_o5_1_2.ini");
+        r0.save_summary(&tmp_ini).expect("save_summary");
+        let loaded = RallyCampaign::load_saved_points(&tmp_ini);
+        let r1 = RallyCampaign::from_season_rally(
+            &rally,
+            1,
+            3,
+            0,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster.clone(),
+            "AI_1",
+        )
+        .with_prior_championship_points(&loaded);
+        assert_eq!(
+            r1.standings.iter().find(|e| e.is_player).unwrap().championship_points,
+            10
+        );
+        assert_eq!(
+            r1.standings
+                .iter()
+                .find(|e| !e.is_player && e.driver_name == "AI_1")
+                .unwrap()
+                .championship_points,
+            ai_pts
+        );
+
+        // `A4-O5-2`: Displaced AI driver (`AI_0`) with carried-over points must survive
+        // `save_summary` -> `load_saved_points` round-trip even while omitted from `standings`.
+        let mut prior_disp = BTreeMap::new();
+        prior_disp.insert("AI_0".to_string(), 14u32);
+        prior_disp.insert(PLAYER_POINTS_KEY.to_string(), 10u32);
+        let r2 = RallyCampaign::from_season_rally(
+            &rally,
+            1,
+            3,
+            0,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster.clone(),
+            "HUMAN",
+        )
+        .with_prior_championship_points(&prior_disp);
+        assert!(
+            !r2.standings.iter().any(|e| e.driver_name == "AI_0"),
+            "AI_0 is displaced on Team 0"
+        );
+        r2.save_summary(&tmp_ini).expect("save displaced summary");
+        let loaded_disp = RallyCampaign::load_saved_points(&tmp_ini);
+        let _ = std::fs::remove_file(&tmp_ini);
+        assert_eq!(
+            loaded_disp.get("AI_0"),
+            Some(&14),
+            "A4-O5-2: displaced AI_0 carried-over points must survive save_summary/load_saved_points"
+        );
+
+        // `A4-O5-3`: `set_player_team` must be rejected once SS1 has been run or rally finished.
+        let mut r3 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            3,
+            0,
+            &rbr_formats::catalog::GameCatalog::default(),
+            &rbr_formats::season::StageParTimes::default(),
+            roster,
+            "HUMAN",
+        );
+        assert!(r3.set_player_team(1), "pre-rally set_player_team succeeds");
+        r3.record_player_stage_finish(90.0, 0.0, VehicleDamageState::default(), None);
+        if r3.active_service_park.is_some() {
+            assert!(
+                !r3.set_player_team(2),
+                "A4-O5-3: set_player_team must fail in Service Park after SS1"
+            );
+            let _ = r3.commit_service_park();
+        }
+        assert_eq!(r3.current_stage_idx, 1);
+        let before_standings = r3.standings.clone();
+        assert!(
+            !r3.set_player_team(2),
+            "A4-O5-3: set_player_team must fail mid-rally after SS1"
+        );
+        assert_eq!(
+            r3.standings.len(),
+            before_standings.len(),
+            "A4-O5-3: rejected set_player_team must not mutate standings"
+        );
+        assert!(
+            !r0.set_player_team(2),
+            "A4-O5-3: set_player_team must fail after rally_finished"
         );
     }
 }

@@ -4622,18 +4622,15 @@ pub fn step_powertrain(
         && cfg.drive.center_diff.kind == DiffType::Active
         && handbrake >= cfg.drive.center_diff_handbrake_release;
 
-    // Driven axle speed (`NGP.dll!0x10049572..0x1004958b` + `0x10045ea0`: handbrake center-diff
-    // release opens the center differential rather than disconnecting the rear axle, so AWD
-    // `omega_driven` always remains kinematically coupled across front & rear by `TorqueSplit_NGP`).
+    // Driven axle speed (`NGP.dll!0x100462ef..0x10046366`, `RBR!0x005067e6..0x00506810`, `A2-O5-1`):
+    // retail computes symmetric wheel-count-weighted axle speed `0.5 * (omega_front + omega_rear)`
+    // for AWD propshaft/clutch speed regardless of `TorqueSplit_NGP` (matching `vcu_omega` below).
     let omega_front = 0.5 * (wheel_omega[0] + wheel_omega[1]);
     let omega_rear = 0.5 * (wheel_omega[2] + wheel_omega[3]);
     let omega_driven = match cfg.drive.drivetrain {
         DrivetrainType::Fwd => omega_front,
         DrivetrainType::Rwd => omega_rear,
-        DrivetrainType::Awd => {
-            let r_share = cfg.drive.center_torque_split_rear;
-            (1.0 - r_share) * omega_front + r_share * omega_rear
-        }
+        DrivetrainType::Awd => 0.5 * (omega_front + omega_rear),
     };
 
     // 1. Direct H-shifter gate (`RBR!0x00537a80` `RPL_FLAG_DIRECT_GEAR`) + sequential dog-box
@@ -4947,7 +4944,13 @@ pub fn step_powertrain(
     //    In manual-clutch mode (`!auto_clutch`), a stalled engine requires holding the Ignition
     //    Starter button (`ignition_starter = true`) to crank at `80 Nm` (`0x10045770`).
     let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
-    let stall_omega = idle_omega * 0.5;
+    // Exact `NGP.dll!0x1004ade0..0x1004ae49` (`A2-O5-6`): `DAT_10185aa4` (`stall_omega`) is
+    // `0.5 * idle_omega` ONLY when `EngineType_NGP & 2 != 0`; otherwise vanilla `40.0 rad/s`.
+    let stall_omega = if (cfg.engine.engine_type_ngp & 2) != 0 {
+        idle_omega * 0.5
+    } else {
+        40.0
+    };
     if state.engine_omega < stall_omega {
         // Respect any external pre-stall initialization on `state.low_rpm_steps`.
         if (state.low_rpm_steps as f32) > state.low_rpm_steps_f + 1.0 {
@@ -5100,33 +5103,33 @@ pub fn step_powertrain(
             + starter_torque
     };
 
-    // 6. NGP 7.5 auto-clutch assist (`NGP.dll!0x1004ac30` -> `RBR!0x005375b0`: linear
-    //    `0.85..0.95 * idle_omega` engagement ramp replacing stock `200..275 rad/s`).
+    // 6. NGP 7.5 auto-clutch assist (`RBR!0x00537f5f -> 0x005375b0`, patched by `NGP.dll!0x1004ae0f`,
+    //    `A2-O1-4` / `A2-O5-3`): runs EVERY tick regardless of gear/engaged state so Neutral rev-ups
+    //    and mid-shift transitions slew `auto_clutch_pedal` smoothly and Neutral -> 1st/Reverse raises
+    //    `target_auto_pedal = 1.0` (`0x5375c7..0x53760e`).
     let ratio = cfg.drive.total_ratio(state.current_gear);
     let shaft_omega = omega_driven * ratio;
-    let mut eff_clutch = clutch_in;
-    if !state.gear_engaged || ratio.abs() <= 1e-4 {
-        eff_clutch = 1.0;
-    } else if input.auto_clutch {
-        // Exact `RBR!0x005375b0..0x005376d6` patched by `NGP.dll!0x1004ae12`/`0x1004b47a`/
-        // `0x100f6df9` (`A2-O1-4`): maps ONLY `state.engine_omega` linearly across
-        // `[0.85, 0.95] * idle_omega` (NGP) or `[200.0, 275.0]` rad/s (vanilla) to `[1.0, 0.0]`,
-        // depressing immediately and slew-limiting downward release by `clutch_help_decrement * dt`.
-        let (base_lo, base_hi) = if cfg.engine.is_ngp_engine {
-            let lo = (idle_omega * 0.85).max(10.0);
-            (lo, (idle_omega * 0.95).max(lo + 1.0))
-        } else {
-            (200.0, 275.0)
-        };
-        let target_auto_pedal = if state.engine_omega <= base_lo {
+    if input.auto_clutch {
+        let target_auto_pedal = if state.current_gear == 1
+            && (state.target_gear == 2 || state.target_gear == 0)
+        {
             1.0
-        } else if state.engine_omega < base_hi {
-            ((base_hi - state.engine_omega) / (base_hi - base_lo).max(1.0)).clamp(0.0, 1.0)
         } else {
-            0.0
+            let (base_lo, base_hi) = if cfg.engine.is_ngp_engine {
+                let lo = (idle_omega * 0.85).max(10.0);
+                (lo, (idle_omega * 0.95).max(lo + 1.0))
+            } else {
+                (200.0, 275.0)
+            };
+            if state.engine_omega <= base_lo {
+                1.0
+            } else if state.engine_omega < base_hi {
+                ((base_hi - state.engine_omega) / (base_hi - base_lo).max(1.0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         };
-        // Exact `RBR!0x005375b0` `ClutchHelpDecrement_NGP` slew-rate limit on auto-clutch release:
-        // depressing clutch happens immediately; releasing toward lock decrements at `clutch_help_decrement * dt`.
+        // Depressing clutch happens immediately; releasing decrements at `clutch_help_decrement * dt`.
         if target_auto_pedal < state.auto_clutch_pedal {
             state.auto_clutch_pedal = (state.auto_clutch_pedal
                 - cfg.drive.clutch_help_decrement * dt)
@@ -5134,10 +5137,16 @@ pub fn step_powertrain(
         } else {
             state.auto_clutch_pedal = target_auto_pedal;
         }
-        eff_clutch = eff_clutch.max(state.auto_clutch_pedal);
     } else {
         state.auto_clutch_pedal = 0.0;
     }
+    let eff_clutch = if !state.gear_engaged || ratio.abs() <= 1e-4 {
+        1.0
+    } else if input.auto_clutch {
+        clutch_in.max(state.auto_clutch_pedal)
+    } else {
+        clutch_in
+    };
 
     let clutch_engage = (1.0 - eff_clutch).clamp(0.0, 1.0);
     state.clutch_engagement = clutch_engage;
@@ -5152,7 +5161,9 @@ pub fn step_powertrain(
     let i_eng_total = i_eng + i_in;
     let mut gearbox_out_torque = 0.0f32;
     let mut transmitted_clutch_torque_nm = 0.0f32;
-    let engaged = state.gear_engaged && ratio.abs() > 1e-4 && clutch_engage > 0.01;
+    // `A2-O5-2` (`NGP.dll!0x100473b0..0x10047510`): no `0.01` deadband on `clutch_engage`;
+    // any positive engagement `(0.0, 1.0]` enters the clutch solver with `clutch_capacity`.
+    let engaged = state.gear_engaged && ratio.abs() > 1e-4 && clutch_engage > 0.0;
 
     let mut clutch_slip_power_w = 0.0f32;
     // Exact `NGP.dll!0x100473b0..0x100476fc` (`A2-O2-7`): clutch torque is capped strictly against
@@ -5214,15 +5225,10 @@ pub fn step_powertrain(
         transmitted_clutch_torque_nm = eff_clutch_torque;
 
         let alpha_eng = (engine_torque_nm - eff_clutch_torque) / i_eng_total;
-        // In manual-clutch mode (`!auto_clutch`), allow the clutch load to lug engine RPM down to
-        // `0.0` so dropping the clutch at low speed genuinely stalls the engine (`NGP!0x1004b9d0`)!
-        let min_eng_omega = if engine_alive && !state.stalled && input.auto_clutch {
-            idle_omega * 0.65
-        } else {
-            0.0
-        };
-        state.engine_omega =
-            (state.engine_omega + alpha_eng * dt).clamp(min_eng_omega, rev_limit * 1.12);
+        // Exact `NGP.dll!0x100476bf..0x100476e9` & `RBR!0x005095ad..0x00509660` (`A2-O5-6`):
+        // direct `omega += alpha * dt` integration with zero artificial `[0.5/0.65*idle, 1.08/1.12*rev_limit]`
+        // clamps (flooring only at `0.0` so stalled/dead engines do not spin backwards).
+        state.engine_omega = (state.engine_omega + alpha_eng * dt).max(0.0);
 
         let raw_out = eff_clutch_torque * ratio;
         if popped_out {
@@ -5239,14 +5245,7 @@ pub fn step_powertrain(
     } else {
         state.clutch_slip_dir = 0;
         let alpha_eng = engine_torque_nm / i_eng;
-        state.engine_omega = (state.engine_omega + alpha_eng * dt).clamp(
-            if engine_alive && !state.stalled {
-                idle_omega * 0.5
-            } else {
-                0.0
-            },
-            rev_limit * 1.08,
-        );
+        state.engine_omega = (state.engine_omega + alpha_eng * dt).max(0.0);
     }
     // Exact retail `RBR!0x00508686..0x00508750 -> 0x00505a10` (`[CDrive+0x1b4]`, `A4-R3-1` /
     // `A2-R3-3`): when popped out of an active gear (`!gear_engaged && current_gear == target_gear
@@ -7829,6 +7828,176 @@ mod rpl_damage_snapshot_tests {
         assert!(
             st_stall.stalled,
             "45 ticks at 1/300 s (108/720 s >= 107/720 s) must trigger stall"
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r5_a2_1_2_3_6_drivetrain_invariants() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "OuterR5A2Test".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.drivetrain = DrivetrainType::Awd;
+        cfg.drive.center_torque_split_rear = 0.70;
+
+        // `A2-O5-1` (`NGP!0x100462ef`): AWD `shaft_omega` uses symmetric `0.5 * (front + rear)`
+        // regardless of asymmetric `center_torque_split_rear = 0.70`.
+        let mut st_awd = PowertrainState::new(&cfg);
+        st_awd.current_gear = 2;
+        st_awd.target_gear = 2;
+        st_awd.gear_engaged = true;
+        let ratio = cfg.drive.total_ratio(2);
+        // Put engine at exact symmetric axle speed `(10 + 30) * 0.5 * ratio = 20 * ratio`.
+        st_awd.engine_omega = 20.0 * ratio;
+        let mut dmg_awd = VehicleDamageState::default();
+        let out_awd = step_powertrain(
+            &cfg,
+            &mut st_awd,
+            &mut dmg_awd,
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 0.0,
+                wheel_omega: [10.0, 10.0, 30.0, 30.0],
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        // With `omega_slip == 0.0` (symmetric avg = 20), transmitted torque comes solely from engine
+        // idle/braking torque; with the buggy `0.70`-weighted average (`24.0`), `omega_slip = -4*ratio`
+        // pulls large negative clutch slip torque (< -150 Nm)!
+        assert!(
+            out_awd.transmitted_clutch_torque_nm.abs() < 80.0,
+            "A2-O5-1: symmetric AWD shaft_omega must have ~0 slip, got T_clutch={:.2}",
+            out_awd.transmitted_clutch_torque_nm
+        );
+
+        // `A2-O5-2` (`NGP!0x100473b0`): `clutch_engage = 0.005` (`clutch = 0.995`) must enter clutch
+        // solver with non-zero transmitted torque instead of deadbanding to `0.0`.
+        let mut st_cl = PowertrainState::new(&cfg);
+        st_cl.current_gear = 2;
+        st_cl.target_gear = 2;
+        st_cl.gear_engaged = true;
+        st_cl.engine_omega = 400.0;
+        let mut dmg_cl = VehicleDamageState::default();
+        let out_cl = step_powertrain(
+            &cfg,
+            &mut st_cl,
+            &mut dmg_cl,
+            PowertrainStepInput {
+                throttle: 0.8,
+                clutch: 0.995,
+                wheel_omega: [0.0; 4],
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            out_cl.transmitted_clutch_torque_nm > 1.0,
+            "A2-O5-2: clutch_engage=0.005 must transmit torque, got {}",
+            out_cl.transmitted_clutch_torque_nm
+        );
+
+        // `A2-O5-3` (`RBR!0x005375b0`): auto_clutch must update `auto_clutch_pedal` even in Neutral:
+        // (a) Neutral revving above `base_hi` must slew `auto_clutch_pedal` down from `1.0`;
+        // (b) Neutral -> 1st (`target_gear = 2`) must raise `auto_clutch_pedal` to `1.0`.
+        let mut st_ac = PowertrainState::new(&cfg);
+        st_ac.current_gear = 1;
+        st_ac.target_gear = 1;
+        st_ac.gear_engaged = true;
+        st_ac.auto_clutch_pedal = 1.0;
+        st_ac.engine_omega = 400.0;
+        let mut dmg_ac = VehicleDamageState::default();
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_ac,
+            &mut dmg_ac,
+            PowertrainStepInput {
+                auto_clutch: true,
+                dt: 0.1,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_ac.auto_clutch_pedal < 0.95,
+            "A2-O5-3: Neutral high-RPM must slew auto_clutch_pedal down, got {}",
+            st_ac.auto_clutch_pedal
+        );
+        st_ac.target_gear = 2;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_ac,
+            &mut dmg_ac,
+            PowertrainStepInput {
+                auto_clutch: true,
+                dt: 0.01,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            (st_ac.auto_clutch_pedal - 1.0).abs() < 1e-5,
+            "A2-O5-3: Neutral -> 1st must set auto_clutch_pedal = 1.0, got {}",
+            st_ac.auto_clutch_pedal
+        );
+
+        // `A2-O5-6`: Unloaded engine under severe oil-starvation friction in Neutral must drop below
+        // `stall_omega` and genuinely stall (not pin at `idle_omega * 0.5`), and non-NGP
+        // (`engine_type_ngp & 2 == 0`) uses `stall_omega = 40.0 rad/s`.
+        let mut st_un = PowertrainState::new(&cfg);
+        st_un.current_gear = 1;
+        st_un.target_gear = 1;
+        st_un.engine_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM * 0.55;
+        let mut dmg_un = VehicleDamageState {
+            oil_level: 0.05, // triggers severe oil starvation friction
+            oil_pump_health: 0.2,
+            cylinder_damage: [0.8, 0.8, 0.0, 0.0], // weak power while staying engine_alive
+            ..VehicleDamageState::default()
+        };
+        for _ in 0..300 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut st_un,
+                &mut dmg_un,
+                PowertrainStepInput {
+                    throttle: 0.0,
+                    clutch: 1.0,
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+        }
+        assert!(
+            st_un.stalled && st_un.engine_omega < cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM * 0.5,
+            "A2-O5-6: Neutral starved engine must drop below stall_omega and stall (stalled={}, omega={:.2})",
+            st_un.stalled,
+            st_un.engine_omega
+        );
+        // Non-NGP (`engine_type_ngp = 0`, `idle_rpm = 1200 -> 0.5*idle = 62.8 > 40.0`): at `omega = 50.0`,
+        // `low_rpm_steps` must stay `0` because `50.0 >= 40.0`.
+        let mut cfg_van = cfg.clone();
+        cfg_van.engine.engine_type_ngp = 0;
+        cfg_van.engine.idle_rpm = 1200.0;
+        let mut st_van = PowertrainState::new(&cfg_van);
+        st_van.engine_omega = 50.0;
+        let mut dmg_van = VehicleDamageState::default();
+        let _ = step_powertrain(
+            &cfg_van,
+            &mut st_van,
+            &mut dmg_van,
+            PowertrainStepInput {
+                clutch: 1.0,
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            st_van.low_rpm_steps, 0,
+            "A2-O5-6: non-NGP engine at 50 rad/s (>= 40.0) must not count stall steps"
         );
     }
 }

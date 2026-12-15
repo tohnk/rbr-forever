@@ -2107,30 +2107,26 @@ pub fn select_profile_by_index(menu: &mut LauncherMenu, idx: usize) {
     }
 }
 
-/// Creates a brand-new driver profile from `COnScreenKeyboard` input and selects it.
+/// Creates a brand-new driver profile from `COnScreenKeyboard` input and selects it (`A6-O5-5`).
 fn create_and_select_profile(menu: &mut LauncherMenu, raw_name: &str) {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
         menu.status_message = Some("PROFILE NAME CANNOT BE EMPTY".to_string());
         return;
     }
+    let mut prof = DriverProfile::new(trimmed);
     if let Some(existing) = menu
         .profiles
         .iter()
-        .position(|p| p.name.eq_ignore_ascii_case(trimmed))
+        .position(|p| p.name.eq_ignore_ascii_case(&prof.name))
     {
         select_profile_by_index(menu, existing);
         return;
     }
-    let mut prof = DriverProfile {
-        name: trimmed.to_string(),
-        voice_pack: menu.active_voice_pack_id(),
-        pacenote_style: menu.active_pacenote_style(),
-        pacenote_lead_s: menu.pacenote_lead_s,
-        preferred_camera_mode: menu.player_preferred_cameras[0],
-        mulligatawny_unlocked: trimmed.eq_ignore_ascii_case("MULLIGATAWNY"),
-        ..DriverProfile::default()
-    };
+    prof.voice_pack = menu.active_voice_pack_id();
+    prof.pacenote_style = menu.active_pacenote_style();
+    prof.pacenote_lead_s = menu.pacenote_lead_s;
+    prof.preferred_camera_mode = menu.player_preferred_cameras[0];
     let pro_path = menu
         .saves_dir
         .join("profiles")
@@ -2651,8 +2647,10 @@ fn execute_modal_button(
                 MenuCommand::None
             }
             1 => {
-                // Discard & exit Garage
+                // Discard & exit Garage (`A6-O5-4`: clear `setup_car_key` so `reload_setup_for_selected_car`
+                // reloads stock defaults instead of fast-returning on matching key).
                 menu.retail_fe.garage_dirty = false;
+                menu.setup_car_key.clear();
                 menu.reload_setup_for_selected_car();
                 menu.retail_fe.pop_page();
                 MenuCommand::None
@@ -2732,20 +2730,32 @@ fn handle_main_menu_key(menu: &mut LauncherMenu, code: KeyCode, can_resume: bool
                     menu.retail_fe.push_page(RetailPageId::RallySchoolHub);
                 }
                 1 => {
+                    if matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                        menu.active_run_mode = ActiveRunMode::SingleStage;
+                    }
                     menu.active_tab = MenuTab::SingleStage;
                     menu.retail_fe.push_page(RetailPageId::QuickRallyCountry);
                 }
                 2 => {
+                    if matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                        menu.active_run_mode = ActiveRunMode::SingleStage;
+                    }
                     menu.active_tab = MenuTab::Rally;
                     menu.rally_sub_page = RallySubPage::CampaignAndHotseat;
                     menu.retail_fe.push_page(RetailPageId::RallySeasonHub);
                 }
                 3 => {
+                    if matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                        menu.active_run_mode = ActiveRunMode::SingleStage;
+                    }
                     menu.active_tab = MenuTab::Rally;
                     menu.rally_sub_page = RallySubPage::CampaignAndHotseat;
                     menu.retail_fe.push_page(RetailPageId::MultiplayerHub);
                 }
                 4 => {
+                    if matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                        menu.active_run_mode = ActiveRunMode::SingleStage;
+                    }
                     menu.active_tab = MenuTab::SingleStage;
                     menu.retail_fe.push_page(RetailPageId::RbcWelcome);
                 }
@@ -2823,6 +2833,11 @@ fn handle_school_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
             }
         }
         KeyCode::Escape | KeyCode::Backspace => {
+            // `A6-O5-1`: Leaving Rally School back to MainMenu clears stale RallySchool run mode
+            // so Attract Demo audio ducking and non-School Garage editing are never locked out.
+            if matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                menu.active_run_mode = ActiveRunMode::SingleStage;
+            }
             menu.retail_fe.pop_page();
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
         }
@@ -2863,6 +2878,11 @@ fn handle_school_lessons_key(
         }
         KeyCode::Escape | KeyCode::Backspace => {
             menu.retail_fe.pop_page();
+            if menu.retail_fe.current_page() == RetailPageId::MainMenu
+                && matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. })
+            {
+                menu.active_run_mode = ActiveRunMode::SingleStage;
+            }
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
@@ -3193,6 +3213,11 @@ fn handle_stage_setup_key(menu: &mut LauncherMenu, code: KeyCode, is_rbc: bool) 
                     }
                 }
                 1 => {
+                    // `A6-O5-1`: Entering non-School Quick Rally / RBC Garage clears any stale
+                    // `RallySchool` run mode so setup editing is never falsely locked out.
+                    if matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                        menu.active_run_mode = ActiveRunMode::SingleStage;
+                    }
                     menu.reload_setup_for_selected_car();
                     menu.retail_fe.garage_dirty = false;
                     menu.retail_fe.push_page(RetailPageId::GarageHub);
@@ -3970,6 +3995,8 @@ fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
                     return menu.load_current_garage_setup();
                 }
                 _ => {
+                    // `A6-O5-4`: clear `setup_car_key` so `DEFAULT SETUP` actually reloads stock `.lsp`!
+                    menu.setup_car_key.clear();
                     menu.reload_setup_for_selected_car();
                     menu.retail_fe.garage_dirty = false;
                     menu.status_message = Some("CAR SETUP RESET TO DEFAULT".to_string());
@@ -5207,6 +5234,104 @@ mod tests {
             menu.active_tab,
             MenuTab::SingleStage,
             "R1-A6-2: mouse ModalButton page transition must invoke sync_page_cursor"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn full_game_outer_r5_a6_1_4_5_school_exit_garage_reset_discard_and_mulligatawny() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        if !root.join("Audio/Sound.ini").exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_o5_a6_fe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut menu = LauncherMenu::new(&root, tmp.clone(), None, None, "dry", true, true);
+
+        // 1. `A6-O5-1`: Backing out of RallySchoolHub clears stale `RallySchool` run mode, AND
+        //    entering QuickRallySetup -> Car Setup clears any stale `RallySchool` mode so Garage edits work!
+        menu.active_run_mode = ActiveRunMode::RallySchool { lesson_idx: 2 };
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::RallySchoolHub);
+        let _ = handle_retail_key(&mut menu, KeyCode::Escape, false, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::MainMenu);
+        assert_eq!(
+            menu.active_run_mode,
+            ActiveRunMode::SingleStage,
+            "A6-O5-1: Escape from RallySchoolHub must clear stale ActiveRunMode::RallySchool"
+        );
+        menu.active_run_mode = ActiveRunMode::RallySchool { lesson_idx: 1 };
+        menu.retail_fe.set_root(RetailPageId::QuickRallySetup);
+        menu.retail_fe.set_selected(RetailPageId::QuickRallySetup, 1);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::GarageHub);
+        assert_eq!(
+            menu.active_run_mode,
+            ActiveRunMode::SingleStage,
+            "A6-O5-1: Quick Rally Car Setup entry must clear stale RallySchool mode"
+        );
+
+        // 2. `A6-O5-4`: Both `GarageHub -> DEFAULT SETUP` (row 9) and `ConfirmUnsavedGarage -> DISCARD`
+        //    actually reload stock `.lsp` parameters (not fast-returning NO-OP on matching `setup_car_key`)!
+        menu.setup_car_key.clear();
+        assert!(menu.reload_setup_for_selected_car());
+        let orig_brake_front = menu.setup_doc.max_brake_pressure_front;
+        menu.setup_doc.max_brake_pressure_front = orig_brake_front + 123456.0;
+        menu.retail_fe.garage_dirty = true;
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.push_page(RetailPageId::GarageHub);
+        menu.retail_fe.set_selected(RetailPageId::GarageHub, 9);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert!(
+            (menu.setup_doc.max_brake_pressure_front - orig_brake_front).abs() < 1e-3,
+            "A6-O5-4: GarageHub DEFAULT SETUP must reload stock max_brake_pressure_front ({orig_brake_front}, got {})",
+            menu.setup_doc.max_brake_pressure_front
+        );
+        menu.setup_doc.max_brake_pressure_front = orig_brake_front + 654321.0;
+        menu.retail_fe.garage_dirty = true;
+        let _ = handle_retail_key(&mut menu, KeyCode::Escape, false, false);
+        assert!(menu.retail_fe.modal.is_some());
+        if let Some(m) = menu.retail_fe.modal.as_mut() {
+            m.selected_btn = 1; // DISCARD
+        }
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert!(
+            (menu.setup_doc.max_brake_pressure_front - orig_brake_front).abs() < 1e-3,
+            "A6-O5-4: ConfirmUnsavedGarage DISCARD must reload stock max_brake_pressure_front ({orig_brake_front}, got {})",
+            menu.setup_doc.max_brake_pressure_front
+        );
+
+        // 3. `A6-O5-5`: Creating `"MULLIGATAWNY"` via `create_and_select_profile` populates full
+        //    `unlocked_mask` (100/100) and `school_medals` (17/17 Gold) immediately in memory & on disk,
+        //    and creating a normal profile populates retail starter unlocks (`A1-O5-5`)!
+        create_and_select_profile(&mut menu, "MULLIGATAWNY");
+        let mull = menu
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case("MULLIGATAWNY"))
+            .expect("created MULLIGATAWNY profile");
+        assert!(mull.mulligatawny_unlocked);
+        assert!(
+            mull.unlocked_mask.iter().all(|&b| b == 1) && mull.school_medals.iter().all(|&m| m == 4),
+            "A6-O5-5: OSK-created MULLIGATAWNY must immediately unlock all 100 slots and 17 gold school medals"
+        );
+        create_and_select_profile(&mut menu, "ROOKIE");
+        let rookie = menu
+            .profiles
+            .iter()
+            .find(|p| p.name == "ROOKIE")
+            .expect("created ROOKIE profile");
+        assert!(
+            !rookie.mulligatawny_unlocked && rookie.unlocked_mask[3] == 1 && rookie.unlocked_mask[73] == 1,
+            "A6-O5-5: OSK-created normal profile must receive retail starter unlocks via DriverProfile::new"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

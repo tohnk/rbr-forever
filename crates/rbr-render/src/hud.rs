@@ -1435,6 +1435,10 @@ pub struct HudState {
     pub distance_remaining_m: f32,
     pub distance_driven_m: f32,
     pub speed_kmh: f32,
+    /// Optional raw vehicle speed magnitude in m/s (`[car + 0x8]` in `RBR!0x00573cc0..0x00573ce9`).
+    /// When `Some`, Digidash & Minidash convert directly via retail `0x40666666` (`3.5999999f32`) /
+    /// `0x400f29f7` (`2.2369363f32`) with 0-ULP parity; falls back to `speed_kmh` when `None` (`A5-O5-3`).
+    pub speed_mps: Option<f32>,
     pub engine_rpm: f32,
     pub redline_rpm: f32,
     /// Optional gear-specific NGP upshift RPM (`CarPhysicsConfig::engine.upshift_rpm[gear.max(2)]`);
@@ -1707,6 +1711,30 @@ pub fn format_digidash_trip_distances(
         // driven `* 0.001`, rem `* f32::from_bits(0x3a23_80b6)` (`0.000_623_713_6`).
         let r_str = format_retail_xx_x_floor(r_m * f32::from_bits(0x3a23_80b6));
         (format!("{d_str}MI"), format!("-{r_str}"))
+    }
+}
+
+/// Computes retail Digidash/Minidash display speed (`RBR!0x00573cc0..0x00573ce9`, `A5-O5-3`):
+/// multiplies raw `speed_mps` directly by `[0x72dcd8] = 0x40666666` (`3.5999999f32`, metric) or
+/// `[0x746834] = 0x400f29f7` (`2.2369363f32`, imperial), avoiding `(v_mps * 3.6) * 0.6213712`
+/// double-rounding drops below integer `floor()` thresholds (`52/249` MPH crossings).
+#[inline]
+#[must_use]
+pub fn hud_display_speed_value(hud: &HudState) -> f32 {
+    if let Some(mps) = hud.speed_mps {
+        let mps_clamped = finite_clamp(mps, 0.0, 2777.5, 0.0);
+        if hud.hud_config.metric_units {
+            mps_clamped * f32::from_bits(0x4066_6666)
+        } else {
+            mps_clamped * f32::from_bits(0x400f_29f7)
+        }
+    } else {
+        let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
+        if hud.hud_config.metric_units {
+            spd_kmh
+        } else {
+            spd_kmh * 0.621_371_2
+        }
     }
 }
 
@@ -4645,12 +4673,12 @@ fn draw_digidash_cluster(
     );
 
     // 6. Digital Speedometer (`speed_pos`) & Engine Temp (`engine_temp_pos`)
-    // Exact `RBR!0x0055b670..0x0055b746` (`A5-O4-2`): zero-padded `floor()` mod-1000 (`000..999`).
-    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
-    let (spd_val, spd_unit) = if hud.hud_config.metric_units {
-        (spd_kmh, "KM/H")
+    // Exact `RBR!0x0055b670..0x0055b746` (`A5-O4-2`, `A5-O5-3`): zero-padded `floor()` mod-1000 (`000..999`).
+    let spd_val = hud_display_speed_value(hud);
+    let spd_unit = if hud.hud_config.metric_units {
+        "KM/H"
     } else {
-        (spd_kmh * 0.621_371_2, "MPH")
+        "MPH"
     };
     let spd_txt = format_retail_3digit_floor(spd_val);
     let spd_w = b.text_width(&spd_txt, 3.3 * s);
@@ -5056,12 +5084,7 @@ fn draw_digidash_cluster_sprites(
     let digit_h = spr_sz(hud_sprites::DIGIT_0).map_or(24.0 * s, |z| z[1]);
     let digit_gap = (1.0 * unit_x).max(0.5);
 
-    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
-    let spd_val = if hud.hud_config.metric_units {
-        spd_kmh
-    } else {
-        spd_kmh * 0.621_371_2
-    };
+    let spd_val = hud_display_speed_value(hud);
     let spd_txt = format_retail_3digit_floor(spd_val);
     if (0..450).contains(&layout.speed_pos[0]) && (0..450).contains(&layout.speed_pos[1]) {
         let sw_d = b.digidash_digits_width(&spd_txt, digit_h, digit_gap);
@@ -5095,12 +5118,12 @@ fn draw_digidash_cluster_sprites(
 
     // Retail trip distances formatted as `XX.X` (`0x0055b750`, `A5-O4-2` floored zero-padded):
     // `0x0055c0f4` always scales driven distance by `0.001` (`[0x795e94]`), while `0x0055c170`
-    // scales remaining distance by `0.001` (metric) or `0.000623714` (`[0x7456ac]`, imperial).
+    // scales remaining distance by `0.001` (metric) or `f32::from_bits(0x3a23_80b6)` (`[0x7456ac]`, imperial, `A5-O5-2`).
     let d1_val = finite_clamp(hud.distance_driven_m, 0.0, 999_999.0, 0.0) * 0.001;
     let d2_scale = if hud.hud_config.metric_units {
         0.001
     } else {
-        0.000_623_714
+        f32::from_bits(0x3a23_80b6)
     };
     let d2_val = finite_clamp(hud.distance_remaining_m, 0.0, 999_999.0, 0.0) * d2_scale;
     let d1_txt = format_retail_xx_x_floor(d1_val);
@@ -5461,11 +5484,11 @@ fn draw_minidash_cluster(
     );
 
     // 4. Speedometer + label positioned from `speed_pos` / `speed_label_pos` (with offscreen fallback)
-    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
-    let (spd_val, spd_unit) = if hud.hud_config.metric_units {
-        (spd_kmh, "KM/H")
+    let spd_val = hud_display_speed_value(hud);
+    let spd_unit = if hud.hud_config.metric_units {
+        "KM/H"
     } else {
-        (spd_kmh * 0.621_371_2, "MPH")
+        "MPH"
     };
     let spd_txt = format_retail_3digit_floor(spd_val);
     let spd_w = b.text_width(&spd_txt, 3.0 * s);
@@ -5814,12 +5837,7 @@ fn draw_minidash_cluster_sprites(
     // 5. Amber LCD Speedometer (`0x0055acb0`, `spr[249..=258]`) at `layout.speed_pos`.
     let digit_h = spr_sz(hud_sprites::DIGIT_0).map_or(20.0 * s, |z| z[1]);
     let digit_gap = (1.0 * unit_x).max(0.5);
-    let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
-    let spd_val = if hud.hud_config.metric_units {
-        spd_kmh
-    } else {
-        spd_kmh * 0.621_371_2
-    };
+    let spd_val = hud_display_speed_value(hud);
     let spd_txt = format_retail_3digit_floor(spd_val);
     if (0..600).contains(&layout.speed_pos[0]) && (0..600).contains(&layout.speed_pos[1]) {
         let sw_d = b.digidash_digits_width(&spd_txt, digit_h, digit_gap);
@@ -11378,6 +11396,7 @@ mod tests {
             distance_remaining_m: 1500.0,
             distance_driven_m: 500.0,
             speed_kmh: 128.0,
+            speed_mps: None,
             engine_rpm: 7100.0,
             redline_rpm: 7500.0,
             shift_upshift_rpm: None,
@@ -11484,6 +11503,7 @@ mod tests {
                 distance_remaining_m: bad_val,
                 distance_driven_m: bad_val,
                 speed_kmh: bad_val,
+                speed_mps: None,
                 engine_rpm: bad_val,
                 redline_rpm: bad_val,
                 shift_upshift_rpm: None,
@@ -11650,6 +11670,7 @@ mod tests {
                     distance_remaining_m: 1500.0,
                     distance_driven_m: 500.0,
                     speed_kmh: 120.0,
+                    speed_mps: None,
                     engine_rpm: 6200.0,
                     redline_rpm: 7500.0,
             shift_upshift_rpm: None,
@@ -11870,6 +11891,7 @@ mod tests {
                 distance_remaining_m: 2400.0,
                 distance_driven_m: 1600.0,
                 speed_kmh: 95.0,
+                speed_mps: None,
                 engine_rpm: 5000.0,
                 redline_rpm: 7500.0,
             shift_upshift_rpm: None,
@@ -12024,6 +12046,7 @@ mod tests {
                 distance_remaining_m: 1000.0,
                 distance_driven_m: 1000.0,
                 speed_kmh: 125.0,
+                speed_mps: None,
                 engine_rpm: 6800.0,
                 redline_rpm: 7500.0,
             shift_upshift_rpm: None,
@@ -12110,6 +12133,7 @@ mod tests {
                 distance_remaining_m: 2400.0,
                 distance_driven_m: 1600.0,
                 speed_kmh: 95.0,
+                speed_mps: None,
                 engine_rpm: 5000.0,
                 redline_rpm: 7500.0,
             shift_upshift_rpm: None,
@@ -13491,6 +13515,7 @@ mod tests {
             distance_remaining_m: 1000.0,
             distance_driven_m: 0.0,
             speed_kmh: 90.0,
+            speed_mps: None,
             engine_rpm: 6000.0,
             redline_rpm: 6500.0,
             shift_upshift_rpm: Some(6400.0),
@@ -13566,6 +13591,7 @@ mod tests {
                 distance_remaining_m: 1000.0,
                 distance_driven_m: 0.0,
                 speed_kmh: 0.0,
+                speed_mps: None,
                 engine_rpm: 1000.0,
                 redline_rpm: 6500.0,
                 shift_upshift_rpm: None,
@@ -13633,6 +13659,7 @@ mod tests {
                 distance_remaining_m: 1000.0,
                 distance_driven_m: 0.0,
                 speed_kmh: 0.0,
+                speed_mps: None,
                 engine_rpm: 1000.0,
                 redline_rpm: 6500.0,
                 shift_upshift_rpm: None,
@@ -13734,6 +13761,7 @@ mod tests {
             distance_remaining_m: 3420.0,
             distance_driven_m: 2480.0,
             speed_kmh: 138.0,
+            speed_mps: None,
             engine_rpm: 6750.0,
             redline_rpm: 7800.0,
             shift_upshift_rpm: Some(7000.0),
@@ -13903,6 +13931,7 @@ mod tests {
             distance_remaining_m: 2000.0,
             distance_driven_m: 1600.0,
             speed_kmh: 95.0,
+            speed_mps: None,
             engine_rpm: 4500.0,
             redline_rpm: 8000.0,
             shift_upshift_rpm: Some(7500.0),
@@ -14005,6 +14034,7 @@ mod tests {
             distance_remaining_m: 2000.0,
             distance_driven_m: 1600.0,
             speed_kmh: 95.0,
+            speed_mps: None,
             engine_rpm: 4500.0,
             redline_rpm: 8000.0,
             shift_upshift_rpm: Some(7500.0),
@@ -14363,6 +14393,7 @@ mod tests {
             distance_remaining_m: 1000.0,
             distance_driven_m: 500.0,
             speed_kmh: 85.0,
+            speed_mps: None,
             engine_rpm: 6500.0,
             redline_rpm: 8000.0,
             shift_upshift_rpm: Some(7500.0),
@@ -14482,6 +14513,7 @@ mod tests {
             distance_remaining_m: 1000.0,
             distance_driven_m: 500.0,
             speed_kmh: 0.0,
+            speed_mps: None,
             engine_rpm: 1200.0,
             redline_rpm: 8000.0,
             shift_upshift_rpm: None,
@@ -14613,6 +14645,7 @@ mod tests {
             distance_remaining_m: 609.0, // "-00.6" (5 chars)
             distance_driven_m: 5_780.0,  // "05.7KM" (6 chars)
             speed_kmh: 100.0,
+            speed_mps: None,
             engine_rpm: 4000.0,
             redline_rpm: 8000.0,
             shift_upshift_rpm: None,
@@ -14673,6 +14706,33 @@ mod tests {
             vs_short.len(),
             vs_wrap.len(),
             "R1-A5-2: vector fallback draw_digidash_cluster must wrap 105.78 km mod-100 to identical glyph count as 5.78 km"
+        );
+
+        // `A5-O5-3` (`RBR!0x00573cc0..0x00573ce9`): exact 0-ULP imperial & metric speed conversion
+        // directly from raw `speed_mps` (`0x400f29f7` / `0x40666666`) prevents double-rounding drops
+        // below integer `floor()` MPH thresholds on all `1..=249` retail integer MPH speeds!
+        let mut h_mph = hud_a.clone();
+        h_mph.hud_config.metric_units = false;
+        let mut exact_matches = 0usize;
+        for mph in 1u32..=249 {
+            let v_mps = (mph as f32) / f32::from_bits(0x400f_29f7);
+            h_mph.speed_kmh = v_mps * 3.6;
+            h_mph.speed_mps = Some(v_mps);
+            let retail_val = v_mps * f32::from_bits(0x400f_29f7);
+            let expected = super::format_retail_3digit_floor(retail_val);
+            let actual = super::format_retail_3digit_floor(super::hud_display_speed_value(&h_mph));
+            assert_eq!(actual, expected, "A5-O5-3: mismatch at {mph} MPH (v_mps={v_mps})");
+            exact_matches += 1;
+        }
+        assert_eq!(exact_matches, 249);
+        // Specifically verify `1.0000000 MPH` (`v_mps = 0.44704f32`): retail -> `"001"`,
+        // whereas double-rounded `(v_mps * 3.6) * 0.6213712 = 0.99999994` -> `"000"`.
+        h_mph.speed_mps = Some(0.447_04_f32);
+        h_mph.speed_kmh = 0.447_04_f32 * 3.6;
+        assert_eq!(
+            super::format_retail_3digit_floor(super::hud_display_speed_value(&h_mph)),
+            "001",
+            "A5-O5-3: exact retail 1.0 MPH must floor to 001 (not 000)"
         );
     }
 }

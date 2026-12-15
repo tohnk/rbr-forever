@@ -416,6 +416,7 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
                 attack_ms: 10.0,
                 release_ms: 80.0,
                 gain_makeup_db: 2.0,
+                linked: true,
             },
             bypassed: false,
             param_curves: Vec::new(),

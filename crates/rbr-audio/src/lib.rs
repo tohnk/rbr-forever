@@ -297,6 +297,8 @@ struct AtomicVehicleParams {
     trans_teeth_1: AtomicU32,
     trans_teeth_2: AtomicU32,
     trans_torque_nm: AtomicU32,
+    has_wheel_hub_speeds: AtomicBool,
+    wheel_hub_speeds_mps: [AtomicU32; 4],
     mixer_engine: AtomicU32,
     mixer_codriver: AtomicU32,
     mixer_effects: AtomicU32,
@@ -394,6 +396,10 @@ impl AtomicVehicleParams {
             trans_teeth_1: AtomicU32::new(init.trans_teeth_1),
             trans_teeth_2: AtomicU32::new(init.trans_teeth_2),
             trans_torque_nm: AtomicU32::new(init.trans_torque_nm.to_bits()),
+            has_wheel_hub_speeds: AtomicBool::new(init.has_wheel_hub_speeds),
+            wheel_hub_speeds_mps: init
+                .wheel_hub_speeds_mps
+                .map(|v| AtomicU32::new(v.to_bits())),
             mixer_engine: AtomicU32::new(1.0f32.to_bits()),
             mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
             mixer_effects: AtomicU32::new(1.0f32.to_bits()),
@@ -678,6 +684,14 @@ impl AtomicVehicleParams {
             sanitize_f32(p.trans_torque_nm, 0.0).to_bits(),
             Ordering::Relaxed,
         );
+        self.has_wheel_hub_speeds
+            .store(p.has_wheel_hub_speeds, Ordering::Relaxed);
+        for wi in 0..4 {
+            self.wheel_hub_speeds_mps[wi].store(
+                sanitize_f32(p.wheel_hub_speeds_mps[wi], 0.0).to_bits(),
+                Ordering::Relaxed,
+            );
+        }
         // `R1-A3a-1` / `R2-A3a-1`: Publish `gear_token` inside the seqlock right before closing
         // `params_seq` (`Release`) so RT readers observe a strictly tear-free snapshot.
         self.gear_token
@@ -955,6 +969,10 @@ impl AtomicVehicleParams {
                 trans_teeth_1: self.trans_teeth_1.load(Ordering::Relaxed),
                 trans_teeth_2: self.trans_teeth_2.load(Ordering::Relaxed),
                 trans_torque_nm: f32::from_bits(self.trans_torque_nm.load(Ordering::Relaxed)),
+                has_wheel_hub_speeds: self.has_wheel_hub_speeds.load(Ordering::Relaxed),
+                wheel_hub_speeds_mps: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_hub_speeds_mps[i].load(Ordering::Relaxed))
+                }),
             },
             param_gen,
         )
@@ -1878,9 +1896,9 @@ impl AudioEngine {
         self.engine_min_rpm
     }
 
-    /// Sets retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `[0x4b1534]` `A3-O4-4`:
-    /// `0.65` modes `3..=6` Bumper/Bonnet/Cockpit/Backseat, `0.05` modes `1/2` Chase/ChaseFar,
-    /// `0.125` modes `0/7/8/9+` FreeFly/TracksideTV/Heli/TopDown).
+    /// Sets retail legacy `.eng` / `CDXTurbo` / wall-reflection camera loudness scale
+    /// (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`, `A3a-O5-1`:
+    /// `1.0` modes `0..=8`, `0.8` modes `>= 9` & external cinematics).
     pub fn set_engine_cam_scale(&mut self, scale: f32) {
         self.engine_cam_scale = sanitize_f32(scale, 0.0).clamp(0.0, 2.0);
         self.shared_params
@@ -2742,6 +2760,7 @@ impl AudioEngine {
         let mut wheel_slips = [0.0f32; 4];
         let mut wheel_normal_loads_n = [0.0f32; 4];
         let mut wheel_slip_vels_mps = [0.0f32; 4];
+        let mut wheel_hub_speeds_mps = [0.0f32; 4];
         let mut wheel_surface_ids = [0u8; 4];
         let mut wheel_bump_vel_mps = [0.0f32; 4];
         let mut wheel_surfaces = [SurfaceAudioClass::Gravel; 4];
@@ -2778,9 +2797,20 @@ impl AudioEngine {
                 let slip_norm = (sr / 0.12).hypot(sa / 0.14).clamp(0.0, 4.0);
                 wheel_slips[i] = slip_norm;
                 wheel_normal_loads_n[i] = sanitize_f32(w.normal_load, 0.0).clamp(0.0, 30_000.0);
-                let v_long_slip = (tread_mps - speed_mps).abs();
-                let v_lat_slip = speed_mps * sa.min(std::f32::consts::FRAC_PI_2).sin();
-                wheel_slip_vels_mps[i] = v_long_slip.hypot(v_lat_slip).clamp(0.0, 150.0);
+                // Exact `RBR!0x00532ae1..0x00532f6c` (`A3a-O5-4`): `[wheel+0x444]` hub ground speed
+                // and `[wheel+0x440]` angular slip velocity `|v_hub_x / R - omega|` in rad/s.
+                let hub_mps = if w.hub_speed_mps.is_finite() && w.hub_speed_mps > 0.0 {
+                    w.hub_speed_mps.clamp(0.0, 150.0)
+                } else {
+                    speed_mps
+                };
+                wheel_hub_speeds_mps[i] = hub_mps;
+                let slip_rads = if w.audio_slip_vel_rads.is_finite() && w.audio_slip_vel_rads > 0.0 {
+                    w.audio_slip_vel_rads
+                } else {
+                    ((hub_mps / r_eff) - omega).abs()
+                };
+                wheel_slip_vels_mps[i] = slip_rads.clamp(0.0, 500.0);
                 slip_sum += (slip_norm * 0.5).clamp(0.0, 1.0);
             }
         }
@@ -3031,12 +3061,17 @@ impl AudioEngine {
                 has_trans_telemetry: true,
                 trans_omega_in_rad_s: sanitize_f32(vehicle.engine_rpm, 0.0).max(0.0)
                     * (std::f32::consts::TAU / 60.0),
-                trans_omega_out_rad_s: (wheel_omega_sum * 0.25) * 4.1,
-                trans_teeth_1: 24,
-                trans_teeth_2: 13,
+                // Exact `RBR!0x004ae640` (`A3a-O5-2`): `[ebp+0x08]` is raw wheel average omega
+                // `[car+0x384]` (NO `* 4.1`), paired with active `GearList[gear].Pinion` and
+                // `FinalDrive.Pinion` (default `9`).
+                trans_omega_out_rad_s: wheel_omega_sum * 0.25,
+                trans_teeth_1: vehicle.trans_gear_pinion_teeth,
+                trans_teeth_2: vehicle.trans_final_drive_pinion_teeth.max(1),
                 // Exact `RBR!0x005093b9..0x005095f1` / `NGP!0x100473b0..0x1004755d` (`R1-A3a-2`):
                 // transmitted clutch torque (`0.0` in Neutral or disengaged clutch), NOT flywheel torque.
                 trans_torque_nm: sanitize_f32(vehicle.transmitted_clutch_torque_nm, 0.0).abs(),
+                has_wheel_hub_speeds: true,
+                wheel_hub_speeds_mps,
             },
             cur_gen,
         );
@@ -3072,12 +3107,15 @@ impl AudioEngine {
         let mut wheel_slips = [0.0f32; 4];
         let mut wheel_normal_loads_n = [0.0f32; 4];
         let mut wheel_slip_vels_mps = [0.0f32; 4];
+        let mut wheel_hub_speeds_mps = [0.0f32; 4];
         let mut replay_slip_sum = 0.0f32;
         for i in 0..4 {
             if frame.wheel_grounded[i] {
                 let tread_mps = wheel_speeds_kmh[i] / 3.6;
                 let dv = (tread_mps - speed_mps).abs();
-                wheel_slip_vels_mps[i] = dv.clamp(0.0, 150.0);
+                wheel_hub_speeds_mps[i] = speed_mps;
+                // `A3a-O5-4`: angular slip velocity `|(v_hub_x / R) - omega|` in rad/s.
+                wheel_slip_vels_mps[i] = (dv / 0.315).clamp(0.0, 500.0);
                 let denom = speed_mps.max(tread_mps);
                 let slip_ratio = if denom > 1.5 {
                     (dv / denom).clamp(0.0, 1.5)
@@ -3200,15 +3238,18 @@ impl AudioEngine {
                 },
                 has_trans_telemetry: true,
                 trans_omega_in_rad_s: rpm * (std::f32::consts::TAU / 60.0),
-                trans_omega_out_rad_s: (speed_mps / 0.315) * 4.1,
-                trans_teeth_1: 24,
-                trans_teeth_2: 13,
+                // `A3a-O5-2`: raw wheel avg omega (`speed_mps / 0.315`), per-gear pinion, diff pinion 9.
+                trans_omega_out_rad_s: speed_mps / 0.315,
+                trans_teeth_1: mixer::default_retail_gear_pinion(frame.gear_idx),
+                trans_teeth_2: 9,
                 // `R1-A3a-2`: Neutral (`gear_idx == 1`) transmits zero torque through the gearbox.
                 trans_torque_nm: if frame.gear_idx != 1 && (speed_mps > 0.0 || throttle > 0.0) {
                     (0.15 + 0.85 * throttle) * 450.0
                 } else {
                     0.0
                 },
+                has_wheel_hub_speeds: true,
+                wheel_hub_speeds_mps,
             },
             cur_gen,
         );
@@ -7005,24 +7046,25 @@ OutsideVolume = 0.0
         assert_eq!(evp.get("car_speed"), 95.0);
         assert_eq!(evp.get("speed"), 0.0);
 
-        // A3-O4-4: retail `cam_scale` ratios Interior/Bumper/Bonnet (0.65) > FreeFly/TV/Heli (0.125) > Chase/ChaseFar (0.05).
+        // A3a-O5-1 (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`):
+        // cameras `0..=8` (Interior, Chase, TV, FreeFly, Heli) use `1.0`, cameras `>= 9` use `0.8`.
         let p_int = AudioVehicleParams {
             interior_view: true,
             ..Default::default()
         };
-        let p_tv = AudioVehicleParams {
+        let p_drive = AudioVehicleParams {
             interior_view: false,
-            engine_cam_scale: 0.125,
+            engine_cam_scale: 1.0,
             ..Default::default()
         };
-        let p_chase = AudioVehicleParams {
+        let p_ext9 = AudioVehicleParams {
             interior_view: false,
-            engine_cam_scale: 0.05,
+            engine_cam_scale: 0.8,
             ..Default::default()
         };
-        assert!((mixer::retail_engine_cam_scale(&p_int) - 0.65).abs() < 1e-6);
-        assert!((mixer::retail_engine_cam_scale(&p_tv) - 0.125).abs() < 1e-6);
-        assert!((mixer::retail_engine_cam_scale(&p_chase) - 0.05).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_int) - 1.0).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_drive) - 1.0).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_ext9) - 0.8).abs() < 1e-6);
 
         // A3-R4-BLK-1 + parked replay leads:
         // - `update_replay_frame` sets `in_replay = true` (even when `music_mode == Off`) and

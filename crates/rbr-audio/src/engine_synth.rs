@@ -850,10 +850,11 @@ impl EngineSynth {
             //    `MixScale` applies `[1.0, 2.5]` Q8 load+RPM pre-gain and 4:1 peak compression above `±0.5`.
             let eqed = self.car_eq.process(raw, load);
             let compressed = mix_scale_compress(eqed, load, rpm_clamped);
-            // Retail `RBR!0x004ced33..0x004ced49` & `0x004b12eb..0x004b1509` (`A3a-O3-8`): capture
-            // pre-cabin-LP, pre-`AMP::Engine` MixScale PCM (`CDXEngine+0x20df8` / `+0xdf8`) scaled by
-            // `cam_scale` (`[esi+0x1d8]`) for trackside wall reflections and detached-door bleed.
-            self.last_unfiltered_eng = compressed * cam_scale;
+            // Retail `RBR!0x004ced33..0x004ced49` & `0x004b12eb..0x004b1509` (`A3a-O3-8`, `A3a-O5-1`):
+            // capture raw pre-cabin-LP, pre-`AMP::Engine` MixScale PCM (`CDXEngine+0x20df8` / `+0xdf8`).
+            // Trackside wall reflections apply `cam_scale` (`[esi+0x1d8]`) in `mixer.rs`; detached-door
+            // bleed (`0x004b13a1..0x004b14d0`) uses raw PCM * `ENG_VOL` without `cam_scale`.
+            self.last_unfiltered_eng = compressed;
 
             // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
             //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
@@ -949,27 +950,32 @@ impl EngineSynth {
                 (
                     sanitize_f32(params.trans_omega_in_rad_s, 0.0).abs(),
                     sanitize_f32(params.trans_omega_out_rad_s, 0.0).abs(),
-                    params.trans_teeth_1.max(1) as f32,
-                    params.trans_teeth_2.max(1) as f32,
+                    // `A3a-O5-2` (`RBR!0x004ae640`): Neutral `GearList02Pinion == 0` yields `raw_hz1 = 0 -> 1 -> 0.125`.
+                    params.trans_teeth_1.min(256) as f32,
+                    params.trans_teeth_2.clamp(1, 256) as f32,
                     sanitize_f32(params.trans_torque_nm, 0.0).abs(),
                 )
             } else if eng_active {
                 let speed_mps = sanitize_f32(params.speed_mps, 0.0)
                     .abs()
                     .max(sanitize_f32(params.wheel_speed_kmh, 0.0).abs() / 3.6);
+                let fallback_t1 = crate::mixer::default_retail_gear_pinion(params.gear_idx) as f32;
                 (
                     raw_rpm.max(0.0) * (std::f32::consts::TAU / 60.0),
-                    (speed_mps / 0.315) * 4.1,
-                    24.0,
-                    13.0,
-                    if speed_mps > 0.0 || load > 0.0 {
+                    // `A3a-O5-2`: retail `[car+0x384]` is raw wheel average omega (NO `* 4.1`),
+                    // paired with `FinalDrive.Pinion = 9` (`GearList09Pinion`).
+                    speed_mps / 0.315,
+                    fallback_t1,
+                    9.0,
+                    // `A3a-O5-3`: Neutral (`gear_idx == 1`) transmits zero torque through the gearbox.
+                    if params.gear_idx != 1 && (speed_mps > 0.0 || load > 0.0) {
                         (0.15 + 0.85 * load) * 450.0
                     } else {
                         0.0
                     },
                 )
             } else {
-                (0.0, 0.0, 24.0, 13.0, 0.0)
+                (0.0, 0.0, 0.0, 9.0, 0.0)
             };
             let norm_torque = torque_nm.min(600.0) / 600.0;
             const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
@@ -1214,34 +1220,35 @@ mod tests {
                 .next_eng_or_fallback(&p_dc, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
                 .0;
         }
-        // Expected: `0.59375 * 2.0 * 0.65 (interior cam_scale) = 0.771875`
-        // (pre-fix without `[1.0, 2.5]` pre-gain: `0.35 * 2.0 * 0.65 = 0.455`).
+        // Expected: `0.59375 * 2.0 * 1.0 (interior cam_scale = 1.0 per A3a-O5-1 / RBR!0x004b0e47) = 1.1875`
+        // (pre-fix without `[1.0, 2.5]` pre-gain: `0.35 * 2.0 * 1.0 = 0.70`).
         assert!(
-            (y_dc - 0.771_875).abs() < 0.04,
-            "M2: MixScale [1.0, 2.5] load+RPM pre-gain at 8000 RPM full load must drive 0.35 -> 0.59375 (*2 * 0.65 cam_scale = 0.7719), got {y_dc:.4}"
+            (y_dc - 1.1875).abs() < 0.05,
+            "M2/A3a-O5-1: MixScale [1.0, 2.5] load+RPM pre-gain at 8000 RPM full load must drive 0.35 -> 0.59375 (*2 * 1.0 cam_scale = 1.1875), got {y_dc:.4}"
         );
-        // `A3-O4-4` / `A3-R4-BLK-2`: exterior TV (`0.125`) vs Chase (`0.05`) produces exact `2.5x` output ratio.
-        let mut s_tv = EngineSynth::from_dc_pcm_for_test(0.35);
-        let mut s_ch = EngineSynth::from_dc_pcm_for_test(0.35);
-        let p_tv = AudioVehicleParams {
+        // `A3a-O5-1` (`RBR!0x004b0e47..0x004b0ebe -> 0x004ac8c0`): cameras `0..=8` pass `1.0` into
+        // `[esi+0x1d8]` while cameras `>= 9` pass `0.8`, giving exact `1.25x` ratio (`1.0 / 0.8`).
+        let mut s_drive = EngineSynth::from_dc_pcm_for_test(0.35);
+        let mut s_ext9 = EngineSynth::from_dc_pcm_for_test(0.35);
+        let p_drive = AudioVehicleParams {
             engine_rpm: 2000.0,
             throttle: 0.5,
             interior_view: false,
-            engine_cam_scale: 0.125,
+            engine_cam_scale: 1.0,
             ..AudioVehicleParams::default()
         };
-        let p_ch = AudioVehicleParams {
-            engine_cam_scale: 0.05,
-            ..p_tv
+        let p_ext9 = AudioVehicleParams {
+            engine_cam_scale: 0.8,
+            ..p_drive
         };
-        let (mut y_tv, mut y_ch) = (0.0f32, 0.0f32);
+        let (mut y_drive, mut y_ext9) = (0.0f32, 0.0f32);
         for _ in 0..2000 {
-            y_tv = s_tv.next_eng_or_fallback(&p_tv, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0).0;
-            y_ch = s_ch.next_eng_or_fallback(&p_ch, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0).0;
+            y_drive = s_drive.next_eng_or_fallback(&p_drive, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0).0;
+            y_ext9 = s_ext9.next_eng_or_fallback(&p_ext9, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0).0;
         }
         assert!(
-            y_ch.abs() > 1e-3 && ((y_tv / y_ch) - 2.5).abs() < 1e-4,
-            "A3-O4-4: exterior TV (0.125) / Chase (0.05) must equal 2.5x (tv={y_tv:.5}, ch={y_ch:.5})"
+            y_ext9.abs() > 1e-3 && ((y_drive / y_ext9) - 1.25).abs() < 1e-4,
+            "A3a-O5-1: cams 0..=8 (1.0) / cams >=9 (0.8) must equal 1.25x (drive={y_drive:.5}, ext9={y_ext9:.5})"
         );
     }
 }

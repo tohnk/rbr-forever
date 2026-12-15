@@ -1526,8 +1526,11 @@ impl BusDspChain {
         }
     }
 
-    /// Clears all filter/envelope/delay states without reallocating memory (RT-safe).
+    /// Clears all filter/envelope/delay states and restores all automated DSP parameters +
+    /// dirty-check caches back to authored baseline without reallocating memory (RT-safe, `A3b-O5-4`).
     pub fn reset(&mut self) {
+        let sr = normalize_sample_rate(self.built_sr);
+        let sr64 = f64::from(sr);
         for stage in &mut self.stages {
             match stage {
                 DspStage::Biquad(bq) => bq.reset(),
@@ -1567,13 +1570,215 @@ impl BusDspChain {
                 DspStage::Convolution(conv) => conv.reset(),
             }
         }
-        // `R2-A3b-4`: Restore mono `Pan` stage gains to their `d = 0.0` baseline on reset
-        // (matching `StereoBusDspChain::reset`).
-        for autom in &self.automations {
-            if let StageAutomKind::Pan(base) = &autom.kind
-                && let Some(DspStage::Gain(g)) = self.stages.get_mut(autom.stage_idx)
-            {
-                *g = base.eval_mono_gain(0.0);
+        // `A3b-O5-4`: Restore EVERY automated stage parameter and its `last_*` cache to authored
+        // baseline so restart/seek/car reload never inherits stale gains, cutoffs, or Echo slew!
+        for autom in &mut self.automations {
+            let Some(stage) = self.stages.get_mut(autom.stage_idx) else {
+                continue;
+            };
+            match (&mut autom.kind, stage) {
+                (
+                    StageAutomKind::Lowpass {
+                        base_hz,
+                        base_res,
+                        last_hz,
+                        last_res,
+                    },
+                    DspStage::Lowpass24(bqs),
+                ) => {
+                    *last_hz = *base_hz;
+                    *last_res = *base_res;
+                    if *base_hz < (0.5 * sr - 10.0) {
+                        set_fmod_lowpass24_pair(bqs, sr, *base_hz, *base_res);
+                    } else {
+                        bqs[0] = Biquad::identity();
+                        bqs[1] = Biquad::identity();
+                    }
+                    bqs[0].reset();
+                    bqs[1].reset();
+                }
+                (
+                    StageAutomKind::Highpass {
+                        base_hz,
+                        base_res,
+                        last_hz,
+                        last_res,
+                    },
+                    DspStage::Biquad(bq),
+                ) => {
+                    *last_hz = *base_hz;
+                    *last_res = *base_res;
+                    bq.set_highpass_fmod(sr, *base_hz, *base_res);
+                    bq.reset();
+                }
+                (
+                    StageAutomKind::LowpassSimple { base_hz, last_hz },
+                    DspStage::OnePoleLp { alpha, .. },
+                ) => {
+                    *last_hz = *base_hz;
+                    *alpha = fmod_lowpass_simple_alpha(*base_hz, sr);
+                }
+                (
+                    StageAutomKind::HighpassSimple { base_hz, last_hz },
+                    DspStage::OnePoleHp { alpha, .. },
+                ) => {
+                    *last_hz = *base_hz;
+                    *alpha = fmod_highpass_simple_alpha(*base_hz, sr);
+                }
+                (
+                    StageAutomKind::ThreeEq {
+                        base_lo_db,
+                        base_mid_db,
+                        base_hi_db,
+                        base_lo_hz,
+                        base_hi_hz,
+                        last_vals,
+                    },
+                    DspStage::ThreeEq(eq),
+                ) => {
+                    *last_vals = [*base_lo_db, *base_mid_db, *base_hi_db, *base_lo_hz, *base_hi_hz];
+                    eq.update_params(*base_lo_db, *base_mid_db, *base_hi_db, *base_lo_hz, *base_hi_hz);
+                    eq.reset();
+                }
+                (
+                    StageAutomKind::ParamEq {
+                        base_hz,
+                        base_bw,
+                        base_db,
+                        last_vals,
+                    },
+                    DspStage::Biquad(bq),
+                ) => {
+                    *last_vals = [*base_hz, *base_bw, *base_db];
+                    if base_db.abs() > 0.05 {
+                        bq.set_peaking_eq(sr, *base_hz, *base_bw, *base_db);
+                    } else {
+                        *bq = Biquad::identity();
+                    }
+                    bq.reset();
+                }
+                (StageAutomKind::Fader { base_db, last_db }, DspStage::Gain(g)) => {
+                    *last_db = *base_db;
+                    *g = if *base_db <= -79.5 {
+                        0.0
+                    } else {
+                        db_to_lin(*base_db)
+                    };
+                }
+                (
+                    StageAutomKind::SfxReverb {
+                        base_ls_db,
+                        base_hc_hz,
+                        base_wet_db,
+                        last_ls_db,
+                        last_hc_hz,
+                        last_wet_db,
+                    },
+                    DspStage::Reverb(rev),
+                ) => {
+                    *last_ls_db = *base_ls_db;
+                    *last_hc_hz = *base_hc_hz;
+                    *last_wet_db = *base_wet_db;
+                    rev.set_low_shelf_gain_db(*base_ls_db);
+                    rev.set_high_cut_hz(*base_hc_hz);
+                    rev.set_wet_db(*base_wet_db);
+                    rev.reset();
+                }
+                (
+                    StageAutomKind::Distortion {
+                        base_level,
+                        last_level,
+                    },
+                    DspStage::Distortion { k },
+                ) => {
+                    *last_level = *base_level;
+                    *k = fmod_distortion_k(*base_level);
+                }
+                (
+                    StageAutomKind::Compressor {
+                        base_vals,
+                        last_vals,
+                    },
+                    DspStage::Compressor {
+                        thresh_sq,
+                        gain_exp,
+                        att_a,
+                        rel_a,
+                        makeup,
+                        ..
+                    },
+                ) => {
+                    *last_vals = *base_vals;
+                    *thresh_sq = 10.0f64.powf(f64::from(base_vals[0]) * 0.1).max(1e-12);
+                    *gain_exp = 0.5 / f64::from(base_vals[1]) - 0.5;
+                    *att_a = fmod_compressor_coef(base_vals[2], sr64);
+                    *rel_a = fmod_compressor_coef(base_vals[3], sr64);
+                    *makeup = db_to_lin(base_vals[4]);
+                }
+                (
+                    StageAutomKind::Limiter {
+                        base_vals,
+                        last_vals,
+                    },
+                    DspStage::Limiter {
+                        ceiling,
+                        max_gain,
+                        decay,
+                        ..
+                    },
+                ) => {
+                    *last_vals = *base_vals;
+                    *decay = fmod_limiter_decay(base_vals[0], sr64);
+                    *ceiling = f64::from(db_to_lin(base_vals[1]).max(1e-4));
+                    *max_gain = f64::from(db_to_lin(base_vals[2]));
+                }
+                (
+                    StageAutomKind::Echo {
+                        base_vals,
+                        last_vals,
+                    },
+                    DspStage::Echo {
+                        buf,
+                        cur_delay,
+                        target_delay,
+                        delay_step,
+                        feedback,
+                        dry,
+                        wet,
+                        ..
+                    },
+                ) => {
+                    *last_vals = *base_vals;
+                    let max_d = (buf.len().saturating_sub(1)).max(1) as f64;
+                    let base_delay = (f64::from(base_vals[0]) * 0.001 * sr64).clamp(1.0, max_d);
+                    *cur_delay = base_delay;
+                    *target_delay = base_delay;
+                    *delay_step = 0.0;
+                    *feedback = (base_vals[1] * 0.01).clamp(0.0, 1.0);
+                    *dry = db_to_lin(base_vals[2]);
+                    *wet = db_to_lin(base_vals[3]);
+                }
+                (
+                    StageAutomKind::ChannelMix {
+                        output_grouping,
+                        output_ch,
+                        base_gain_db,
+                        last_gain_db,
+                    },
+                    DspStage::Gain(g),
+                ) => {
+                    *last_gain_db = *base_gain_db;
+                    let m = build_channel_mix_stereo_matrix(
+                        *output_grouping,
+                        base_gain_db,
+                        *output_ch,
+                    );
+                    *g = 0.5 * (m[0][0] + m[0][1] + m[1][0] + m[1][1]);
+                }
+                (StageAutomKind::Pan(base), DspStage::Gain(g)) => {
+                    *g = base.eval_mono_gain(0.0, 0.0);
+                }
+                _ => {}
             }
         }
     }
@@ -1905,7 +2110,8 @@ impl BusDspChain {
                 (StageAutomKind::Pan(base), DspStage::Gain(g)) => {
                     let cur = base.eval_automated(&autom.curves, eval_param);
                     let dist = eval_param("distance");
-                    *g = cur.eval_mono_gain(dist);
+                    let az = eval_param("azimuth");
+                    *g = cur.eval_mono_gain(dist, az);
                 }
                 _ => {}
             }
@@ -2202,6 +2408,7 @@ impl BusDspChain {
                     attack_ms,
                     release_ms,
                     gain_makeup_db,
+                    ..
                 } => {
                     let th = sanitize_f32(threshold_db, 0.0).clamp(-60.0, 0.0);
                     let ra = sanitize_f32(ratio, 2.5).clamp(1.0, 50.0);
@@ -2472,7 +2679,7 @@ impl BusDspChain {
                         surround_speaker_mode,
                     };
                     let uses_3d = base.mode == 2 && base.pan_blend > 0.0;
-                    let g = base.eval_mono_gain(0.0);
+                    let g = base.eval_mono_gain(0.0, 0.0);
                     if uses_3d || (g - 1.0).abs() > 1e-4 || has_autom {
                         let stage_idx = self.stages.len();
                         self.stages.push(DspStage::Gain(g));
@@ -2665,8 +2872,9 @@ impl BusDspChain {
                     let s0 = if buf[idx0].is_finite() { buf[idx0] } else { 0.0 };
                     let s1 = if buf[idx1].is_finite() { buf[idx1] } else { 0.0 };
                     let delayed = s0 * (1.0 - frac) + s1 * frac;
-                    // Bounded delay feedback line (matching `fmod.dll!0x180068518` saturation at 100% feedback).
-                    let next_buf = (x + delayed * *feedback).clamp(-4.0, 4.0);
+                    // Exact `fmod.dll!0x180068147..0x18006816a` (`A3b-O5-5`): hard-clip delay-line
+                    // writes to `[-1.0, +1.0]` (matching FMOD's `i16` ring-buffer full-scale saturation).
+                    let next_buf = (x + delayed * *feedback).clamp(-1.0, 1.0);
                     buf[*write_pos] = if next_buf.is_finite() { next_buf } else { 0.0 };
                     *write_pos = if *write_pos + 1 >= len { 0 } else { *write_pos + 1 };
                     if *delay_step != 0.0 {
@@ -2782,13 +2990,13 @@ fn is_identity_2x2(m: &[[f32; 2]; 2]) -> bool {
 
 /// Exact `fmod.dll!0x1800f6300..0x1800f63c8` distance rolloff (`modes 0..=4`),
 /// `fmod.dll!0x1800e8918..0x1800e8941` + `0x1800eb00d..0x1800eb37e` 2D/3D `pan_blend` mix, and
-/// `fmod.dll!0x1800e89c0..0x1800e8a89` / `0x1800e9210` stereo extent spread (`360 / (1 + 4 d^2/r^2)`
-/// for `d < 5r`; `A3-O2-1`, `A3-R2-1`, `A3-R2-2`).
-/// Returns `(gain_2d, gain_3d, width_3d)` in `[0.0, 1.0]`.
+/// `fmod.dll!0x1800e89c0..0x1800e8a89` / `0x1800e9210` 3D surround extent in degrees
+/// (`360 / (1 + 4 d^2/r^2)` for `d < 5r`; `A3-O2-1`, `A3-R2-1`, `A3-R2-2`, `A3b-O5-1`).
+/// Returns `(gain_2d, gain_3d, extent_deg)` where `extent_deg` is in `[0.0, 360.0]`.
 #[inline]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fmod_pan_gains_and_width(
+pub(crate) fn fmod_pan_gains_and_extent(
     rolloff: i32,
     min_distance: f32,
     max_distance: f32,
@@ -2867,8 +3075,35 @@ pub(crate) fn fmod_pan_gains_and_width(
     };
     let gain_2d = 1.0 - blend;
     let gain_3d = blend * rolloff_gain;
-    let width_3d = (extent_deg / 360.0).clamp(0.0, 1.0);
-    (gain_2d, gain_3d, width_3d)
+    (gain_2d, gain_3d, extent_deg.clamp(0.0, 360.0))
+}
+
+/// Convenience wrapper over [`fmod_pan_gains_and_extent`] returning normalized `width_3d = extent_deg / 360.0`.
+#[cfg(test)]
+#[inline]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fmod_pan_gains_and_width(
+    rolloff: i32,
+    min_distance: f32,
+    max_distance: f32,
+    extent_mode: i32,
+    sound_size: f32,
+    min_extent: f32,
+    pan_blend: f32,
+    distance_m: f32,
+) -> (f32, f32, f32) {
+    let (gain_2d, gain_3d, extent_deg) = fmod_pan_gains_and_extent(
+        rolloff,
+        min_distance,
+        max_distance,
+        extent_mode,
+        sound_size,
+        min_extent,
+        pan_blend,
+        distance_m,
+    );
+    (gain_2d, gain_3d, (extent_deg / 360.0).clamp(0.0, 1.0))
 }
 
 #[inline]
@@ -3208,9 +3443,68 @@ fn fmod_downmix_ring_to_stereo(ring: &[(f32, usize)], g: &[f32; 8], smode: i32) 
     [l, r]
 }
 
+// Base speaker rings sorted ascending in `(-180°, +180°]` (`fmod.dll!0x1801005a9..0x180100697`,
+// `R2-A3b-2`: in FMOD 7.1, `ch 4/5 = SL/SR (±90°)` and `ch 6/7 = BL/BR (±150°)`).
+const FMOD_PAN_RING_MONO: [(f32, usize); 1] = [(0.0, 0)];
+const FMOD_PAN_RING_QUAD: [(f32, usize); 4] =
+    [(-135.0, 2), (-45.0, 0), (45.0, 1), (135.0, 3)];
+const FMOD_PAN_RING_5_0: [(f32, usize); 5] =
+    [(-110.0, 3), (-30.0, 0), (0.0, 2), (30.0, 1), (110.0, 4)];
+const FMOD_PAN_RING_5_1: [(f32, usize); 5] =
+    [(-110.0, 4), (-30.0, 0), (0.0, 2), (30.0, 1), (110.0, 5)];
+const FMOD_PAN_RING_7_1: [(f32, usize); 7] = [
+    (-150.0, 6),
+    (-90.0, 4),
+    (-30.0, 0),
+    (0.0, 2),
+    (30.0, 1),
+    (90.0, 5),
+    (150.0, 7),
+];
+
+/// Exact `fmod.dll!0x1800ea8b1 -> 0x1800f8e50 -> 0x1800f8ed0` Mono-input 3D surround panner
+/// (`normalize = true`, downmixed to 2ch Stereo via `0x180057be0`, `A3b-O5-1`).
+fn fmod_pan_mono_to_stereo_gains(
+    azimuth_deg: f32,
+    extent_deg: f32,
+    enabled_speakers: i32,
+    surround_speaker_mode: i32,
+) -> [f32; 2] {
+    let smode = if surround_speaker_mode == 0 {
+        3
+    } else {
+        surround_speaker_mode.clamp(2, 8)
+    };
+    let remapped = fmod_remap_enabled_speakers(enabled_speakers, smode);
+    if smode == 3 {
+        return fmod_pan_mono_to_stereo_2ch(azimuth_deg, extent_deg, 1.0, true, remapped & 3);
+    }
+    let base_ring: &[(f32, usize)] = match smode {
+        2 => &FMOD_PAN_RING_MONO,
+        4 => &FMOD_PAN_RING_QUAD,
+        5 => &FMOD_PAN_RING_5_0,
+        6 => &FMOD_PAN_RING_5_1,
+        _ => &FMOD_PAN_RING_7_1,
+    };
+    let mut active = [(0.0f32, 0usize); 7];
+    let mut active_len = 0usize;
+    for &(ang, ch) in base_ring {
+        if (remapped & (1 << ch)) != 0 {
+            active[active_len] = (ang, ch);
+            active_len += 1;
+        }
+    }
+    let ring = &active[..active_len];
+    if ring.is_empty() {
+        return [0.0, 0.0];
+    }
+    let g = fmod_pan_mono_to_ring(ring, azimuth_deg, extent_deg, 1.0, true);
+    fmod_downmix_ring_to_stereo(ring, &g, smode)
+}
+
 /// Exact `fmod.dll!0x1800eaf61..0x1800eb6d2` + `0x1800ea890` + `0x1800f79d0` + `0x1800f7ed0` +
 /// `0x1800f81d0` 2D stereo panning matrix `[[L<-L, L<-R], [R<-L, R<-R]]` for `FMOD_DSP_TYPE_PAN`
-/// (`A3b-O4-4`, `R1-A3b-1`).
+/// (`A3b-O4-4`, `R1-A3b-1`, `A3b-O5-7`).
 ///
 /// Provenance: fmod_dll:0x1800eaf61, fmod_dll:0x1800ea890, fmod_dll:0x1800f79d0, fmod_dll:0x1800f7ed0, fmod_dll:0x1800f81d0
 #[allow(clippy::too_many_arguments)]
@@ -3228,7 +3522,7 @@ pub(crate) fn fmod_pan_2d_stereo_matrix(
     pan_blend: f32,
     surround_speaker_mode: i32,
 ) -> [[f32; 2]; 2] {
-    let _ = surround_lfe_level; // Stereo output has `lfe_idx == -1` (`fmod.dll!0x1800f7b71..0x1800f7b90`).
+    let lfe_db = sanitize_f32(surround_lfe_level, 0.0);
     match mode {
         // Mode 0 (`FMOD_DSP_PAN_MODE_MONO`, `0x1800eb5d6`, `0x1800f7da0`, `0x180057be0`):
         // 2 -> 1 -> 2 mono downmix (`0.5 * (L + R)` to both channels).
@@ -3260,56 +3554,30 @@ pub(crate) fn fmod_pan_2d_stereo_matrix(
             };
             let remapped = fmod_remap_enabled_speakers(enabled_speakers, smode);
 
-            // Base speaker rings sorted ascending in `(-180°, +180°]` (`fmod.dll!0x1801005a9..0x180100697`,
-            // `R2-A3b-2`: in FMOD 7.1, `ch 4/5 = SL/SR (±90°)` and `ch 6/7 = BL/BR (±150°)`).
-            const RING_MONO: [(f32, usize); 1] = [(0.0, 0)];
-            const RING_QUAD: [(f32, usize); 4] =
-                [(-135.0, 2), (-45.0, 0), (45.0, 1), (135.0, 3)];
-            const RING_5_0: [(f32, usize); 5] =
-                [(-110.0, 3), (-30.0, 0), (0.0, 2), (30.0, 1), (110.0, 4)];
-            const RING_5_1: [(f32, usize); 5] =
-                [(-110.0, 4), (-30.0, 0), (0.0, 2), (30.0, 1), (110.0, 5)];
-            const RING_7_1: [(f32, usize); 7] = [
-                (-150.0, 6),
-                (-90.0, 4),
-                (-30.0, 0),
-                (0.0, 2),
-                (30.0, 1),
-                (90.0, 5),
-                (150.0, 7),
-            ];
             // Exact `fmod.dll!0x1800ea1a7..0x1800ea256` (`shouldIProcess`, `R2-A3b-3`) validates
             // ALL speakers of `smode`, INCLUDING LFE bit 3 (`0x3F` for 5.1, `0xFF` for 7.1, `0xFFF` for 7.1.4).
             let (full_bypass_mask, base_ring): (i32, &[(f32, usize)]) = match smode {
-                2 => (0x1, &RING_MONO),
+                2 => (0x1, &FMOD_PAN_RING_MONO),
                 3 => (0x3, &[]),
-                4 => (0xF, &RING_QUAD),
-                5 => (0x1F, &RING_5_0),
-                6 => (0x3F, &RING_5_1),
-                7 => (0xFF, &RING_7_1),
-                _ => (0xFFF, &RING_7_1),
+                4 => (0xF, &FMOD_PAN_RING_QUAD),
+                5 => (0x1F, &FMOD_PAN_RING_5_0),
+                6 => (0x3F, &FMOD_PAN_RING_5_1),
+                7 => (0xFF, &FMOD_PAN_RING_7_1),
+                _ => (0xFFF, &FMOD_PAN_RING_7_1),
             };
 
-            // Exact `fmod.dll!0x1800ea17a..0x1800ea256` (`shouldIProcess`) identity short-circuit:
-            // requires ALL speakers of `smode` enabled (including LFE bit 3), `pan_blend == 0`,
-            // and either Distributed `(dir=0, ext=360, rot=0)` (LFE `pid 5` has zero Stereo output
-            // per `0x1800f7b71..0x1800f7b90`) OR Discrete `(sep=60, axis=0)` on `±30°` layouts.
-            if blend == 0.0 && (remapped & full_bypass_mask) == full_bypass_mask {
-                if stereo_surround_mode == 0
-                    && dir.abs() < 1e-4
-                    && (ext - 360.0).abs() < 1e-4
-                    && rot.abs() < 1e-4
-                {
-                    return [[1.0, 0.0], [0.0, 1.0]];
-                }
-                if stereo_surround_mode == 1
-                    && smode != 2
-                    && smode != 4
-                    && (sep - 60.0).abs() < 1e-4
-                    && axis.abs() < 1e-4
-                {
-                    return [[1.0, 0.0], [0.0, 1.0]];
-                }
+            // Exact `fmod.dll!0x1800ea17a..0x1800ea256` (`shouldIProcess`, `A3b-O5-7`):
+            // returns identity bypass (`FMOD_ERR_DSP_DONTPROCESS`) for Surround (`mode == 2`) iff
+            // `pan_blend == 0`, ALL speakers of `smode` enabled (including LFE bit 3),
+            // `extent == 360.0`, `rotation == 0.0`, and `lfe == 0.0`, WITHOUT checking `direction`,
+            // `stereo_surround_mode`, `sep`, `axis`, or `smode != 4`.
+            if blend == 0.0
+                && (remapped & full_bypass_mask) == full_bypass_mask
+                && (ext - 360.0).abs() < 1e-4
+                && rot.abs() < 1e-4
+                && lfe_db.abs() < 1e-4
+            {
+                return [[1.0, 0.0], [0.0, 1.0]];
             }
 
             if smode == 3 {
@@ -3618,9 +3886,9 @@ impl PanBaseParams {
     }
 
     #[inline]
-    fn gains_and_width(&self, distance_m: f32) -> (f32, f32, f32) {
+    fn gains_and_extent(&self, distance_m: f32) -> (f32, f32, f32) {
         if self.mode == 2 {
-            fmod_pan_gains_and_width(
+            fmod_pan_gains_and_extent(
                 self.rolloff,
                 self.min_distance,
                 self.max_distance,
@@ -3631,16 +3899,54 @@ impl PanBaseParams {
                 distance_m,
             )
         } else {
-            (1.0, 0.0, 1.0)
+            (1.0, 0.0, 360.0)
         }
     }
 
+    /// Exact `fmod.dll!0x1800eb00d..0x1800eb0c6 -> 0x1800ea890 -> 0x1800f81d0` 3D Stereo
+    /// Distributed surround matrix (`stereo_surround_mode = 0`, `rotation = 0`, `A3b-O5-1`).
     #[inline]
-    fn eval_mono_gain(&self, distance_m: f32) -> f32 {
+    fn matrix_3d(&self, azimuth_3d: f32, extent_deg: f32) -> [[f32; 2]; 2] {
+        fmod_pan_2d_stereo_matrix(
+            2,
+            0.0,
+            azimuth_3d,
+            extent_deg,
+            0.0,
+            0.0,
+            0,
+            60.0,
+            0.0,
+            self.enabled_speakers,
+            1.0,
+            self.surround_speaker_mode,
+        )
+    }
+
+    /// Exact `fmod.dll!0x1800ea8b1 -> 0x1800f8e50 -> 0x1800f8ed0` Mono-input 3D surround gain
+    /// downmixed to mono (`0.5 * (L + R)`, `A3b-O5-1`).
+    #[inline]
+    fn mono_gain_3d(&self, azimuth_3d: f32, extent_deg: f32) -> f32 {
+        let lr = fmod_pan_mono_to_stereo_gains(
+            azimuth_3d,
+            extent_deg,
+            self.enabled_speakers,
+            self.surround_speaker_mode,
+        );
+        0.5 * (lr[0] + lr[1])
+    }
+
+    #[inline]
+    fn eval_mono_gain(&self, distance_m: f32, azimuth_3d: f32) -> f32 {
         let m2d = self.matrix_2d();
         let g2d_mono = 0.5 * (m2d[0][0] + m2d[0][1] + m2d[1][0] + m2d[1][1]);
-        let (g2d, g3d, _) = self.gains_and_width(distance_m);
-        g2d_mono * g2d + g3d
+        let (g2d, g3d, ext_deg) = self.gains_and_extent(distance_m);
+        let g3d_mono = if g3d > 0.0 {
+            self.mono_gain_3d(azimuth_3d, ext_deg)
+        } else {
+            0.0
+        };
+        g2d_mono * g2d + g3d_mono * g3d
     }
 }
 
@@ -3649,9 +3955,9 @@ struct StereoPanState {
     base: PanBaseParams,
     curves: Vec<(u32, FmodBoundCurve)>,
     matrix_2d: [[f32; 2]; 2],
+    matrix_3d: [[f32; 2]; 2],
     gain_2d: f32,
     gain_3d: f32,
-    width_3d: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -3852,6 +4158,7 @@ impl StereoBusDspChain {
                     attack_ms,
                     release_ms,
                     gain_makeup_db,
+                    linked: true,
                 } => {
                     let sr64 = f64::from(sr);
                     let th = sanitize_f32(*threshold_db, 0.0).clamp(-60.0, 0.0);
@@ -3974,16 +4281,17 @@ impl StereoBusDspChain {
                     let uses_3d = base.mode == 2 && base.pan_blend > 0.0;
                     let has_autom = !eff.param_curves.is_empty();
                     if uses_3d || !is_identity_2x2(&m2d) || has_autom {
-                        let (g2d, g3d, w3d) = base.gains_and_width(0.0);
+                        let (g2d, g3d, ext_deg) = base.gains_and_extent(0.0);
+                        let m3d = base.matrix_3d(0.0, ext_deg);
                         self.flush_pending_dual_mono(&mut pending, sr);
                         self.segments
                             .push(StereoDspSegment::Pan(Box::new(StereoPanState {
                                 base,
                                 curves: eff.param_curves.clone(),
                                 matrix_2d: m2d,
+                                matrix_3d: m3d,
                                 gain_2d: g2d,
                                 gain_3d: g3d,
-                                width_3d: w3d,
                             })));
                     }
                     idx += 1;
@@ -4007,18 +4315,48 @@ impl StereoBusDspChain {
                 StereoDspSegment::Compressor(c) => {
                     c.env1 = 0.0;
                     c.env2 = 0.0;
+                    // `A3b-O5-4`: restore automated params & dirty-check cache to baseline.
+                    c.last_vals = c.base_vals;
+                    c.thresh_sq = 10.0f64.powf(f64::from(c.base_vals[0]) * 0.1).max(1e-12);
+                    c.gain_exp = 0.5 / f64::from(c.base_vals[1]) - 0.5;
+                    c.att_a = fmod_compressor_coef(c.base_vals[2], c.sr64);
+                    c.rel_a = fmod_compressor_coef(c.base_vals[3], c.sr64);
+                    c.makeup = db_to_lin(c.base_vals[4]);
                 }
                 StereoDspSegment::Limiter(lim) => {
                     lim.env = 1.0;
+                    // `A3b-O5-4`: restore automated params & dirty-check cache to baseline.
+                    lim.last_vals = lim.base_vals;
+                    lim.decay = fmod_limiter_decay(lim.base_vals[0], lim.sr64);
+                    lim.ceiling = f64::from(db_to_lin(lim.base_vals[1]).max(1e-4));
+                    lim.max_gain = f64::from(db_to_lin(lim.base_vals[2]));
                 }
                 StereoDspSegment::Convolution(conv) => conv.reset(),
-                StereoDspSegment::ChannelMix { .. } => {}
+                StereoDspSegment::ChannelMix {
+                    matrix,
+                    output_grouping,
+                    output_ch,
+                    base_gain_db,
+                    last_gain_db,
+                    curves,
+                } => {
+                    // `A3b-O5-4`: restore automated ChannelMix matrix & cache to baseline
+                    // (preserve synthetic static matrices when `curves.is_empty()`).
+                    if !curves.is_empty() {
+                        *last_gain_db = *base_gain_db;
+                        *matrix = build_channel_mix_stereo_matrix(
+                            *output_grouping,
+                            base_gain_db,
+                            *output_ch,
+                        );
+                    }
+                }
                 StereoDspSegment::Pan(pan) => {
                     pan.matrix_2d = pan.base.matrix_2d();
-                    let (g2d, g3d, w3d) = pan.base.gains_and_width(0.0);
+                    let (g2d, g3d, ext_deg) = pan.base.gains_and_extent(0.0);
                     pan.gain_2d = g2d;
                     pan.gain_3d = g3d;
-                    pan.width_3d = w3d;
+                    pan.matrix_3d = pan.base.matrix_3d(0.0, ext_deg);
                 }
             }
         }
@@ -4117,10 +4455,13 @@ impl StereoBusDspChain {
                         pan.matrix_2d = cur.matrix_2d();
                     }
                     let dist = eval_param("distance");
-                    let (g2d, g3d, w3d) = cur.gains_and_width(dist);
+                    let az = eval_param("azimuth");
+                    let (g2d, g3d, ext_deg) = cur.gains_and_extent(dist);
                     pan.gain_2d = g2d;
                     pan.gain_3d = g3d;
-                    pan.width_3d = w3d;
+                    if g3d > 0.0 {
+                        pan.matrix_3d = cur.matrix_3d(az, ext_deg);
+                    }
                 }
             }
         }
@@ -4294,11 +4635,10 @@ impl StereoBusDspChain {
                     let l2d = (m[0][0] * xl + m[0][1] * xr) * pan.gain_2d;
                     let r2d = (m[1][0] * xl + m[1][1] * xr) * pan.gain_2d;
                     let (nl, nr) = if pan.gain_3d > 0.0 {
-                        let mid = 0.5 * (xl + xr);
-                        let side = 0.5 * (xl - xr) * pan.width_3d;
+                        let m3 = &pan.matrix_3d;
                         (
-                            l2d + (mid + side) * pan.gain_3d,
-                            r2d + (mid - side) * pan.gain_3d,
+                            l2d + (m3[0][0] * xl + m3[0][1] * xr) * pan.gain_3d,
+                            r2d + (m3[1][0] * xl + m3[1][1] * xr) * pan.gain_3d,
                         )
                     } else {
                         (l2d, r2d)
@@ -5165,9 +5505,9 @@ mod tests {
             param_curves: Vec::new(),
         };
 
-        // 1. `A3-R2-1`: Linear rolloff (`rolloff=1`) at `pan_blend=0.7` blends 3D rolloff with
-        //    additive 2D direct stereo pass-through (`(1 - blend) + blend * rolloff_gain`) per
-        //    `fmod.dll!0x1800e8918..0x1800e8941` & `0x1800eb00d..0x1800eb37e`.
+        // 1. `A3-R2-1` + `A3b-O5-1`: Linear rolloff (`rolloff=1`) at `pan_blend=0.7` blends
+        //    exact Distributed 3D surround matrix (`fmod.dll!0x1800eb00d..0x1800eb0c6 -> 0x1800f81d0`)
+        //    with additive 2D direct stereo pass-through (`(1 - blend)`).
         let mut chain = StereoBusDspChain::from_effects_for_sr(&[make_pan(1, 0, 0.7)], 48_000.0);
         chain.update_params(|n| if n == "distance" { 1.0 } else { 0.0 });
         let (l_near, r_near) = chain.process_stereo(1.0, 1.0, 48_000.0);
@@ -5178,11 +5518,22 @@ mod tests {
         chain.update_params(|n| if n == "distance" { 25.0 } else { 0.0 });
         let (l_far, r_far) = chain.process_stereo(1.0, 1.0, 48_000.0);
         let (sl_far, sr_far) = chain.process_stereo(1.0, -1.0, 48_000.0);
-        assert!((l_near - 1.0).abs() < 1e-4 && (r_near - 1.0).abs() < 1e-4, "near mono must stay unity");
-        // At d=11 m (`rolloff=0.5`), `0.30 + 0.70 * 0.50 = 0.65`.
+        // At d=1 m (`rolloff=1.0`, `ext=288°`), Distributed constant-power stereo pan gives
+        // `m3 = fmod_pan_2d_stereo_matrix(2, 0, 0, 288, 0, 0, 0, 60, 0, 0xFFF, 1.0, 0)`:
+        let m3_near = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 288.0, 0.0, 0.0, 0, 60.0, 0.0, 0xFFF, 1.0, 0);
+        let exp_near = 0.30 + 0.70 * (m3_near[0][0] + m3_near[0][1]);
         assert!(
-            (l_mid - 0.65).abs() < 1e-3 && (r_mid - 0.65).abs() < 1e-3,
-            "A3-R2-1: mid distance (11 m, blend=0.7) must blend to 0.65 (got l={l_mid}, r={r_mid})"
+            (l_near - exp_near).abs() < 1e-4 && (r_near - exp_near).abs() < 1e-4,
+            "A3b-O5-1: near Distributed 3D stereo sum must match {exp_near:.5}, got ({l_near:.5}, {r_near:.5})"
+        );
+        // At d=11 m (`rolloff=0.5`, `ext=360/(1+4*121/16)=11.52°`), 3D Distributed pan approaches
+        // center point-source (`FRAC_1_SQRT_2 * 2 = SQRT_2`) -> `0.30 + 0.35 * (m3[0][0]+m3[0][1])`.
+        let ext_mid = 360.0 / (1.0 + 4.0 * 121.0 / 16.0);
+        let m3_mid = fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, ext_mid, 0.0, 0.0, 0, 60.0, 0.0, 0xFFF, 1.0, 0);
+        let exp_mid = 0.30 + 0.35 * (m3_mid[0][0] + m3_mid[0][1]);
+        assert!(
+            (l_mid - exp_mid).abs() < 1e-3 && (r_mid - exp_mid).abs() < 1e-3,
+            "A3-R2-1+A3b-O5-1: mid distance (11 m, blend=0.7) must blend to {exp_mid:.5} (got l={l_mid}, r={r_mid})"
         );
         // At d=25 m > max_distance (`rolloff=0.0`), 2D bed `(1 - 0.7) = 0.30` survives on BOTH mono and stereo side!
         assert!(
@@ -5553,6 +5904,7 @@ mod tests {
                 attack_ms: 0.5,
                 release_ms: 50.0,
                 gain_makeup_db: 0.0,
+                linked: true,
             },
             Vec::new(),
         );
@@ -5846,6 +6198,204 @@ mod tests {
             "R3-A3b-1: Quad 0x003 dead-zone interior +67.5° must snap [0, 1], got [{:.5}, {:.5}]",
             g_dz[0],
             g_dz[1]
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r5_a3b_1_4_5_6_7_dsp_pan_reset_echo_compressor() {
+        use rbr_formats::fmod_studio::{
+            FmodBoundCurve, FmodBusEffect, FmodCurve, FmodCurvePoint, FmodDspEffectKind, FmodGuid,
+        };
+        let sr = 48_000.0f32;
+        let mk_fx = |dsp_type: u32, kind: FmodDspEffectKind, curves: Vec<(u32, FmodBoundCurve)>| {
+            FmodBusEffect {
+                guid: FmodGuid::default(),
+                dsp_type,
+                bypassed: false,
+                kind,
+                param_curves: curves,
+            }
+        };
+        let mk_lin = |pname: &str, y0: f32, y1: f32| FmodBoundCurve {
+            param_name: pname.into(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: y0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 1.0, y: y1, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+
+        // A3b-O5-1: 3D Pan Distributed surround matrix + 3D azimuth + mono 3D downmix gain.
+        let pan_3d = mk_fx(
+            27,
+            FmodDspEffectKind::Pan {
+                mode: 2,
+                stereo_position: 0.0,
+                surround_direction: 0.0,
+                surround_extent: 360.0,
+                surround_rotation: 0.0,
+                surround_lfe_level: 0.0,
+                stereo_surround_mode: 0,
+                stereo_separation: 60.0,
+                stereo_axis: 0.0,
+                enabled_speakers: 0xFFF,
+                rolloff: 4,
+                min_distance: 1.0,
+                max_distance: 20.0,
+                extent_mode: 2, // Off -> point source (extent_deg = 0)
+                sound_size: 0.0,
+                min_extent: 0.0,
+                pan_blend: 1.0,
+                surround_speaker_mode: 3, // Stereo
+            },
+            Vec::new(),
+        );
+        let mut st_pan = StereoBusDspChain::from_effects_for_sr(std::slice::from_ref(&pan_3d), sr);
+        // Center point-source (`azimuth=0, extent=0`): both L & R pan to `0°` (`FRAC_1_SQRT_2`),
+        // outputting `SQRT_2` for `(1.0, 1.0)` (NOT `1.0` Mid/Side `-3.01 dB`!).
+        let (l0, r0) = st_pan.process_stereo(1.0, 1.0, sr);
+        assert!(
+            (l0 - std::f32::consts::SQRT_2).abs() < 1e-4 && (r0 - std::f32::consts::SQRT_2).abs() < 1e-4,
+            "A3b-O5-1: Stereo 3D point-source at az=0 must output SQRT_2 (1.4142), got ({l0:.5}, {r0:.5})"
+        );
+        // Hard-right 3D azimuth (`+30°` = FR speaker) must steer all energy to Right channel!
+        st_pan.update_params(|p| if p == "azimuth" { 30.0 } else { 0.0 });
+        let (l_r, r_r) = st_pan.process_stereo(1.0, 0.0, sr);
+        assert!(
+            l_r.abs() < 1e-4 && (r_r - 1.0).abs() < 1e-4,
+            "A3b-O5-1: Stereo 3D point-source at az=+30° must pan to R=[0, 1], got ({l_r:.5}, {r_r:.5})"
+        );
+        // Mono 3D point-source at `az=0` downmixes `[FRAC_1_SQRT_2, FRAC_1_SQRT_2]` -> `FRAC_1_SQRT_2`.
+        let mut mono_pan = BusDspChain::from_effects_for_sr(&[pan_3d], sr);
+        let ym = mono_pan.process(1.0, sr);
+        assert!(
+            (ym - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4,
+            "A3b-O5-1: Mono 3D point-source at az=0 must output FRAC_1_SQRT_2, got {ym:.5}"
+        );
+
+        // A3b-O5-4: `BusDspChain::reset()` and `StereoBusDspChain::reset()` restore automated
+        // Fader, Echo (delay + no stale slew!), ChannelMix, and Compressor back to baseline!
+        let fader_auto = mk_fx(
+            7,
+            FmodDspEffectKind::Fader { gain_db: 0.0 },
+            vec![(1000, mk_lin("vol", 0.0, -20.0))],
+        );
+        let echo_auto = mk_fx(
+            6,
+            FmodDspEffectKind::Echo {
+                delay_ms: 2.0,
+                feedback_pct: 0.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+            vec![(1000, mk_lin("dly", 2.0, 10.0))],
+        );
+        let mut mono_rst = BusDspChain::from_effects_for_sr(&[fader_auto, echo_auto], sr);
+        mono_rst.update_params(&|_| 1.0); // Fader -> -20 dB (0.1x), Echo target -> 10 ms (480 samps)
+        let _ = mono_rst.process(1.0, sr);
+        mono_rst.reset();
+        // Immediately after reset, Fader must be 0 dB (`1.0x`) and Echo tap must arrive at 2 ms (96 samps)!
+        let _ = mono_rst.process(1.0, sr);
+        let mut tap_96 = 0.0f32;
+        for i in 1..=100 {
+            let y = mono_rst.process(0.0, sr);
+            if i == 96 {
+                tap_96 = y;
+            }
+        }
+        assert!(
+            (tap_96 - 1.0).abs() < 0.02,
+            "A3b-O5-4: BusDspChain::reset() must restore automated Fader (1.0x) and Echo delay (96 samps), got tap96={tap_96:.4}"
+        );
+
+        let cm_auto = mk_fx(
+            33,
+            FmodDspEffectKind::ChannelMix {
+                output_grouping: 0,
+                gain_db: [0.0; 8],
+                output_ch: [0, 1],
+            },
+            vec![(1001, mk_lin("trim", 0.0, -20.0))],
+        );
+        let mut st_rst = StereoBusDspChain::from_effects_for_sr(&[cm_auto], sr);
+        st_rst.update_params(|_: &str| 1.0);
+        let (cl_mut, _) = st_rst.process_stereo(1.0, 1.0, sr);
+        assert!(cl_mut < 0.2);
+        st_rst.reset();
+        let (cl_rst, cr_rst) = st_rst.process_stereo(1.0, 1.0, sr);
+        assert!(
+            (cl_rst - 1.0).abs() < 1e-4 && (cr_rst - 1.0).abs() < 1e-4,
+            "A3b-O5-4: StereoBusDspChain::reset() must restore automated ChannelMix to unity, got ({cl_rst:.4}, {cr_rst:.4})"
+        );
+
+        // A3b-O5-5: Echo delay line hard-clips writes at `[-1.0, +1.0]` (`fmod.dll!0x180068147`).
+        let echo_sat = mk_fx(
+            6,
+            FmodDspEffectKind::Echo {
+                delay_ms: 1.0,
+                feedback_pct: 100.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+            Vec::new(),
+        );
+        let mut sat_c = BusDspChain::from_effects_for_sr(&[echo_sat], sr);
+        let _ = sat_c.process(3.0, sr);
+        let mut delayed_48 = 0.0f32;
+        for _ in 1..=48 {
+            delayed_48 = sat_c.process(0.0, sr);
+        }
+        assert!(
+            (delayed_48 - 1.0).abs() < 1e-4,
+            "A3b-O5-5: Echo ring buffer must saturate input 3.0 to +1.0 (not 3.0), got {delayed_48:.5}"
+        );
+
+        // A3b-O5-6: Stereo `Compressor` with `linked: false` runs independent L/R envelopes
+        // (`fmod.dll!0x180056d67..0x180056e69`) so loud L does NOT compress quiet R!
+        let comp_unlinked = mk_fx(
+            18,
+            FmodDspEffectKind::Compressor {
+                threshold_db: -20.0,
+                ratio: 10.0,
+                attack_ms: 0.5,
+                release_ms: 50.0,
+                gain_makeup_db: 0.0,
+                linked: false,
+            },
+            Vec::new(),
+        );
+        let mut comp_u = StereoBusDspChain::from_effects_for_sr(&[comp_unlinked], sr);
+        let (mut last_l, mut last_r) = (0.0f32, 0.0f32);
+        for _ in 0..480 {
+            let (ol, or) = comp_u.process_stereo(0.9, 0.05, sr);
+            last_l = ol;
+            last_r = or;
+        }
+        assert!(
+            last_l < 0.25 && (last_r - 0.05).abs() < 1e-4,
+            "A3b-O5-6: Unlinked stereo Compressor must compress L ({last_l:.4}) while leaving quiet R=0.05 untouched ({last_r:.5})"
+        );
+
+        // A3b-O5-7: Exact `fmod.dll!0x1800ea17a..0x1800ea256` (`shouldIProcess`) identity bypass:
+        // (a) `dir=45°, ext=360°, rot=0°, lfe=0, blend=0, all speakers` -> BYPASS `[[1,0],[0,1]]`!
+        let m_dir45_byp =
+            fmod_pan_2d_stereo_matrix(2, 0.0, 45.0, 360.0, 0.0, 0.0, 0, 60.0, 0.0, 0xFFF, 0.0, 7);
+        assert_eq!(m_dir45_byp, [[1.0, 0.0], [0.0, 1.0]], "A3b-O5-7: dir=45, ext=360, rot=0, lfe=0 must bypass");
+        // (b) `lfe=-12 dB != 0` disables `shouldIProcess` bypass even when `dir=0, ext=360, rot=0`!
+        let m_lfe_nobyp =
+            fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, -12.0, 0, 60.0, 0.0, 0xFFF, 0.0, 7);
+        assert!(
+            (m_lfe_nobyp[0][0] - 1.0).abs() > 0.2,
+            "A3b-O5-7: lfe=-12 dB must NOT bypass shouldIProcess (got {m_lfe_nobyp:?})"
+        );
+        // (c) `stereo_surround_mode=1` with `ext=360, rot=0, lfe=0, all speakers` on Quad MUST bypass!
+        let m_disc_rot90_byp =
+            fmod_pan_2d_stereo_matrix(2, 0.0, 0.0, 360.0, 0.0, 0.0, 1, 0.0, 90.0, 0xFFF, 0.0, 4);
+        assert_eq!(
+            m_disc_rot90_byp, [[1.0, 0.0], [0.0, 1.0]],
+            "A3b-O5-7: Quad Discrete with ext=360, rot=0, lfe=0, all speakers MUST bypass shouldIProcess!"
         );
     }
 }

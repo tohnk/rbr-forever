@@ -516,8 +516,10 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
             let side_area = contact_len * sink;
             let raw_plow = -input.v_lat * input.v_lat.abs() * surface.soil_density * side_area;
             let lat_share = ((1.0 - deflect_ratio) * inclination_cos).clamp(0.0, 1.0);
-            let plow_l = (raw_plow * lat_share).clamp(-fz_in * 0.45, fz_in * 0.45);
-            let plow_v = (raw_plow.abs() * (1.0 - lat_share)).clamp(0.0, fz_in * 0.45);
+            // `A2-O5-5` (`RBR!0x005338a0..0x00533a70`, wrapped unmodified by `NGP!0x1005be00`):
+            // retail writes `plow_lat` and adds `plow_vert` directly to `Fz` with no `0.45 * Fz` clamp.
+            let plow_l = raw_plow * lat_share;
+            let plow_v = raw_plow.abs() * (1.0 - lat_share);
             (sink, mu_s, mu_k, plow_l, plow_v)
         } else {
             (
@@ -600,13 +602,11 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let w_dyn = (v_total - 1.0).clamp(0.0, 1.0);
     let w_low = 1.0 - w_dyn;
 
-    // 6. Exact RBR rolling resistance torque (`0x00531ba0`):
-    // `T_rr = -0.5 * contact_len * mat.rolling_resistance * Fz * w_dyn * sign(spin)`.
+    // 6. Exact RBR rolling resistance torque (`0x00531ba0`, `A2-O5-4`):
+    // `T_rr = -0.5 * contact_len * mat.rolling_resistance * Fz * w_dyn * sign(spin)` (no wet mult).
     // Enters the wheel-spin torque balance ONCE (`0x005366d4–0x005366fb`); callers must NOT add
     // `rolling_resistance` a second time on top of `force_long`.
-    let wet_rr_mult = 1.0 + 0.25 * eff_wetness;
-    let rr_torque_mag =
-        0.5 * contact_len * surface.rolling_resistance * wet_rr_mult * fz * w_dyn;
+    let rr_torque_mag = 0.5 * contact_len * surface.rolling_resistance * fz * w_dyn;
     let roll_sign = if input.wheel_omega > 1e-4 {
         1.0
     } else if input.wheel_omega < -1e-4 {
@@ -1713,5 +1713,83 @@ mod wave6_low_tests {
         );
         assert_eq!(mz_fast, 0.0);
         assert!((st.scrub_heading_world - rear_s).length() < 1e-5);
+    }
+
+    #[test]
+    fn full_game_outer_r5_a2_4_5_rolling_resistance_and_soil_plowing_parity() {
+        let tyre = TyreCompound::default_for(crate::surface::StageSurface::Tarmac);
+        let dry_surf = SurfaceMaterial::synthetic_tarmac();
+        let mut wet_surf = dry_surf.clone();
+        wet_surf.wetness = 1.0;
+
+        let r = tyre.carcass_radius;
+        let v = 20.0f32;
+        fn make_in<'a>(
+            tyre: &'a TyreCompound,
+            surface: &'a SurfaceMaterial,
+            r: f32,
+            normal_load_n: f32,
+            v_long: f32,
+            v_lat: f32,
+            weather_wetness: f32,
+        ) -> TyreStepInput<'a> {
+            TyreStepInput {
+                tyre,
+                surface,
+                normal_load_n,
+                v_long,
+                v_lat,
+                wheel_omega: v_long / r,
+                spin_angle: 0.0,
+                spin_inertia: 1.1,
+                drive_torque_nm: 0.0,
+                brake_torque_max_nm: 0.0,
+                radius: r,
+                pressure_pa: 200_000.0,
+                ambient_temp_k: 293.15,
+                weather_wetness,
+                tyre_heat_scale: 1.0,
+                camber_sin_left: 0.0,
+                inclination_sin_outward: 0.0,
+                dt: 1.0 / 300.0,
+            }
+        }
+
+        let mut st_dry = TyreDynamicState::new(293.15);
+        let mut st_wet = TyreDynamicState::new(293.15);
+        let out_dry = step_tyre_forces(&make_in(&tyre, &dry_surf, r, 3500.0, v, 0.0, 0.0), &mut st_dry);
+        let out_wet = step_tyre_forces(&make_in(&tyre, &wet_surf, r, 3500.0, v, 0.0, 1.0), &mut st_wet);
+        // `A2-O5-4` (`RBR!0x00531ba0`): wetness must NOT multiply rolling resistance torque by 1.25x.
+        assert!(
+            (out_dry.rolling_resistance_torque - out_wet.rolling_resistance_torque).abs() < 1e-3,
+            "A2-O5-4: rolling resistance torque must match dry vs wet (dry={:.4}, wet={:.4})",
+            out_dry.rolling_resistance_torque,
+            out_wet.rolling_resistance_torque
+        );
+
+        // `A2-O5-5` (`RBR!0x005338a0`): loose soil plowing must NOT clamp `plow_lat`/`plow_vert`
+        // at `0.45 * fz_in`. With `camber_sin_left = 0` and fresh `carcass_deflect_lat = 0`,
+        // `lat_share = 1.0` so `plow_vert = 0` and comparing `soil_density = 1800` vs `0` isolates
+        // `plow_lat` directly; at `fz_in = 800 N` and `v_lat = 25 m/s`, `|plow_lat| > 0.45 * 800 = 360 N`.
+        let mut loose = SurfaceMaterial::synthetic_gravel();
+        loose.soil_thickness = 0.08;
+        loose.sink_factor = 5e-6;
+        loose.soil_density = 1800.0;
+        let mut loose_no_density = loose.clone();
+        loose_no_density.soil_density = 0.0;
+
+        let mut st_loose = TyreDynamicState::new(293.15);
+        let mut st_no_density = TyreDynamicState::new(293.15);
+        let out_loose = step_tyre_forces(&make_in(&tyre, &loose, r, 800.0, 5.0, 25.0, 0.0), &mut st_loose);
+        let out_no_density = step_tyre_forces(
+            &make_in(&tyre, &loose_no_density, r, 800.0, 5.0, 25.0, 0.0),
+            &mut st_no_density,
+        );
+        let plow_lat_isolated = (out_loose.force_lat - out_no_density.force_lat).abs();
+        assert!(
+            plow_lat_isolated > 800.0 * 0.45,
+            "A2-O5-5: unclamped soil plowing lateral drag must exceed 0.45*fz_in (360 N), got {:.2}",
+            plow_lat_isolated
+        );
     }
 }

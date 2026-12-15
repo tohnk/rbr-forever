@@ -439,7 +439,19 @@ fn decode_fsb5_vorbis(
 
     // Reconstruct standard Vorbis Identification (type 1) & Comment (type 3) packets.
     // FMOD FSB5 Vorbis uses blocksize_0 = 256 (2^8) and blocksize_1 = 2048 (2^11).
-    let ident_pkt = build_vorbis_ident_packet(smp.channels as u8, smp.sample_rate, 8, 11);
+    // `A1-O5-4`: Reject out-of-range Vorbis `audio_channels` (1-byte `1..=255`) rather than
+    // truncating `u32 as u8` (e.g. `256 -> 0 -> 1`).
+    let vorbis_channels = u8::try_from(smp.channels)
+        .ok()
+        .filter(|&c| c >= 1)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "FSB5 Vorbis",
+            detail: format!(
+                "invalid Vorbis channel count {} for sample '{}' (expected 1..=255)",
+                smp.channels, smp.name
+            ),
+        })?;
+    let ident_pkt = build_vorbis_ident_packet(vorbis_channels, smp.sample_rate, 8, 11);
     let comment_pkt = build_vorbis_comment_packet();
 
     let ident = read_header_ident(&ident_pkt).map_err(|e| FormatError::InvalidData {
@@ -1053,5 +1065,29 @@ mod tests {
         assert_eq!(s.sample_rate, 12_000, "FSB5_FREQUENCIES[3] must be 12_000 per fmod.dll:0x180149ae0");
         assert_eq!(s.sample_count, 4242, "chunk type 0 must override sample_count per fmod.dll:0x18001679c");
         assert_eq!(s.peak_volume, Some(0.75), "chunk type 13 must parse peak_volume float per fmod.dll:0x180016811");
+
+        // `A1-O5-4`: FSB5 Vorbis sample with `channels >= 256` must return `Err(InvalidData)`,
+        // never wrap `256u32 as u8 == 0 -> 1`.
+        let mut cb_table = FmodVorbisCodebookTable {
+            headers: std::collections::HashMap::new(),
+        };
+        cb_table.headers.insert(0x1234_5678, vec![5u8, b'v', b'o', b'r', b'b', b'i', b's']);
+        let bad_smp = Fsb5Sample {
+            index: 0,
+            name: "bad_ch256".to_string(),
+            sample_count: 64,
+            sample_rate: 48_000,
+            channels: 256,
+            loop_points: None,
+            vorbis_crc32: Some(0x1234_5678),
+            peak_volume: None,
+            data_start: 0,
+            data_end: 4,
+        };
+        let err = decode_fsb5_vorbis(&[0u8; 4], &bad_smp, &cb_table);
+        assert!(
+            matches!(err, Err(FormatError::InvalidData { context: "FSB5 Vorbis", .. })),
+            "A1-O5-4: channels=256 must fail with InvalidData, got {err:?}"
+        );
     }
 }

@@ -156,6 +156,9 @@ pub struct TrophyCabinetState {
     pub walls: Vec<TrophyWall>,
     pub wall_idx: usize,
     pub shelf_idx: usize,
+    /// Fractional vertical shelf position preserved across wall transitions (`RBR!0x005b4bd1`,
+    /// `0x005b4cdd` `[esi+0x4]`, `A4-O5-4`).
+    pub shelf_f: f32,
     pub col_idx: usize,
     /// Fractional horizontal shelf position preserved across vertical shelf transitions
     /// (`RBR!0x005b4e60` `[esi+0x8]`).
@@ -379,6 +382,7 @@ impl TrophyCabinetState {
             // Retail `0x005b4af5` enters on Wall 7 (`"Season"`) with `"Enter_Season"` (`0x005b50f2`).
             wall_idx: 7,
             shelf_idx: 0,
+            shelf_f: 0.0,
             col_idx: 0,
             col_f: 0.0,
             last_dls_transition: Some("Enter_Season".to_string()),
@@ -416,10 +420,11 @@ impl TrophyCabinetState {
         format!("{}_Exit", self.current_wall().dls_name)
     }
 
-    /// Sets cursor indices explicitly and synchronizes fractional horizontal state `col_f`.
+    /// Sets cursor indices explicitly and synchronizes fractional vertical/horizontal state.
     pub fn set_cursor(&mut self, wall_idx: usize, shelf_idx: usize, col_idx: usize) {
         self.wall_idx = wall_idx.min(self.walls.len().saturating_sub(1));
         self.shelf_idx = shelf_idx.min(self.current_wall().shelves.len().saturating_sub(1));
+        self.shelf_f = self.shelf_idx as f32;
         self.col_idx = col_idx.min(self.current_shelf().slots.len().saturating_sub(1));
         self.col_f = self.col_idx as f32;
     }
@@ -435,6 +440,15 @@ impl TrophyCabinetState {
         (scaled, idx)
     }
 
+    /// Synchronizes `shelf_f` if an external caller directly mutated `shelf_idx` (`A4-O5-4`).
+    fn sync_shelf_f(&mut self) {
+        let max_shelf = self.current_wall().shelves.len().saturating_sub(1);
+        self.shelf_idx = self.shelf_idx.min(max_shelf);
+        if (self.shelf_f.floor() as usize).min(max_shelf) != self.shelf_idx {
+            self.shelf_f = self.shelf_idx as f32;
+        }
+    }
+
     /// Synchronizes `col_f` if an external caller directly mutated `col_idx`.
     fn sync_col_f(&mut self) {
         let max_col = self.current_shelf().slots.len().saturating_sub(1);
@@ -445,12 +459,13 @@ impl TrophyCabinetState {
     }
 
     /// Moves cursor up one shelf, proportionally remapping fractional column (`0x005b4d20`/`0x005b4e60`).
-    /// Note: retail `0x005b4d20` increments its bottom-up shelf index (`[ecx+4] += 1.0`), equivalent
-    /// to decrementing Rust's top-down `shelf_idx`.
+    /// Note: retail `0x005b4d80` decrements `[ecx+4]` by `1.0` preserving the fractional offset.
     pub fn move_up(&mut self) {
+        self.sync_shelf_f();
         if self.shelf_idx > 0 {
             self.sync_col_f();
             let old_cols = self.current_shelf().slots.len();
+            self.shelf_f = (self.shelf_f - 1.0).max(0.0);
             self.shelf_idx -= 1;
             let new_cols = self.current_shelf().slots.len();
             let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
@@ -460,13 +475,14 @@ impl TrophyCabinetState {
     }
 
     /// Moves cursor down one shelf, proportionally remapping fractional column (`0x005b4d80`/`0x005b4e60`).
-    /// Note: retail `0x005b4d80` decrements its bottom-up shelf index (`[ecx+4] -= 1.0`), equivalent
-    /// to incrementing Rust's top-down `shelf_idx`.
+    /// Note: retail `0x005b4d20` increments `[ecx+4]` by `1.0` preserving the fractional offset.
     pub fn move_down(&mut self) {
+        self.sync_shelf_f();
         let max_shelf = self.current_wall().shelves.len().saturating_sub(1);
         if self.shelf_idx < max_shelf {
             self.sync_col_f();
             let old_cols = self.current_shelf().slots.len();
+            self.shelf_f = (self.shelf_f + 1.0).min((max_shelf as f32) + 0.9999);
             self.shelf_idx += 1;
             let new_cols = self.current_shelf().slots.len();
             let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
@@ -482,8 +498,6 @@ impl TrophyCabinetState {
             self.col_f = self.col_idx as f32;
         } else if self.wall_idx > 0 {
             self.prev_wall();
-            self.col_idx = self.current_shelf().slots.len().saturating_sub(1);
-            self.col_f = self.col_idx as f32;
         }
     }
 
@@ -495,51 +509,51 @@ impl TrophyCabinetState {
             self.col_f = self.col_idx as f32;
         } else if self.wall_idx + 1 < self.walls.len() {
             self.next_wall();
-            self.col_idx = 0;
-            self.col_f = 0.0;
         }
     }
 
-    /// Transitions to the next trophy wall clamped to `[0, 7]` with proportional shelf/col remap
-    /// and `"%s_%s"` DLS event (`0x005b4b20`, `0x005b4b47: cmp edx, 8; jge`).
+    /// Transitions to the next trophy wall clamped to `[0, 7]` with continuous fractional shelf
+    /// remap (`0x005b4bd1`, `A4-O5-4`), `col = 0` reset (`0x005b4bb4`, `A4-O5-5`), and `"%s_%s"`
+    /// DLS event (`0x005b4b20`, `0x005b4b47: cmp edx, 8; jge`).
     pub fn next_wall(&mut self) {
         if self.wall_idx + 1 >= self.walls.len() {
             return;
         }
-        self.sync_col_f();
+        self.sync_shelf_f();
         let from_name = self.current_wall().dls_name;
         let old_shelves = self.current_wall().shelves.len();
-        let old_cols = self.current_shelf().slots.len();
         self.wall_idx += 1;
         let new_shelves = self.current_wall().shelves.len();
-        let (_, new_si) = Self::remap_proportional_f32(self.shelf_idx as f32, old_shelves, new_shelves);
+        let (sf, new_si) = Self::remap_proportional_f32(self.shelf_f, old_shelves, new_shelves);
+        self.shelf_f = sf;
         self.shelf_idx = new_si;
-        let new_cols = self.current_shelf().slots.len();
-        let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
-        self.col_f = cf;
-        self.col_idx = ci;
+        // `RBR!0x005b4bb4` (`NextWall(0)`): all live callers pass `arg0 = 0`, resetting `col = 0`.
+        self.col_idx = 0;
+        self.col_f = 0.0;
         let to_name = self.current_wall().dls_name;
         self.last_dls_transition = Some(format!("{from_name}_{to_name}"));
     }
 
-    /// Transitions to the previous trophy wall clamped to `[0, 7]` with proportional shelf/col remap
-    /// and `"%s_%s"` DLS event (`0x005b4c10`, `0x005b4c34: test edx, edx; je`).
+    /// Transitions to the previous trophy wall clamped to `[0, 7]` with continuous fractional shelf
+    /// remap (`0x005b4cdd`, `A4-O5-4`), `col = new_cols - 1` reset (`0x005b4ca1..0x005b4cb5`,
+    /// `A4-O5-5`), and `"%s_%s"` DLS event (`0x005b4c10`, `0x005b4c34: test edx, edx; je`).
     pub fn prev_wall(&mut self) {
         if self.wall_idx == 0 {
             return;
         }
-        self.sync_col_f();
+        self.sync_shelf_f();
         let from_name = self.current_wall().dls_name;
         let old_shelves = self.current_wall().shelves.len();
-        let old_cols = self.current_shelf().slots.len();
         self.wall_idx -= 1;
         let new_shelves = self.current_wall().shelves.len();
-        let (_, new_si) = Self::remap_proportional_f32(self.shelf_idx as f32, old_shelves, new_shelves);
+        let (sf, new_si) = Self::remap_proportional_f32(self.shelf_f, old_shelves, new_shelves);
+        self.shelf_f = sf;
         self.shelf_idx = new_si;
+        // `RBR!0x005b4ca1..0x005b4cb5` (`PrevWall(0)`): all live callers pass `arg0 = 0`,
+        // resetting `col = new_cols - 1`.
         let new_cols = self.current_shelf().slots.len();
-        let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
-        self.col_f = cf;
-        self.col_idx = ci;
+        self.col_idx = new_cols.saturating_sub(1);
+        self.col_f = self.col_idx as f32;
         let to_name = self.current_wall().dls_name;
         self.last_dls_transition = Some(format!("{from_name}_{to_name}"));
     }
@@ -621,7 +635,37 @@ mod tests {
         // Wall step & DLS event string `"School_Australia"` / `"Australia_Exit"`.
         cab.next_wall();
         assert_eq!(cab.wall_idx, 1);
+        assert_eq!(cab.col_idx, 0, "A4-O5-5: next_wall() resets col_idx to 0");
         assert_eq!(cab.last_dls_transition.as_deref(), Some("School_Australia"));
         assert_eq!(cab.exit_event_name(), "Australia_Exit");
+
+        // `A4-O5-4`: Fractional `shelf_f` preserved across 3-shelf Wall 7 <-> 4-shelf Wall 6
+        // round-trip (`2.0 -> 2.6667 -> 2.0`, landing back on shelf 2, NOT truncated to shelf 1).
+        cab.set_cursor(7, 2, 0);
+        cab.prev_wall();
+        assert_eq!(cab.wall_idx, 6);
+        assert_eq!(cab.shelf_idx, 2);
+        assert!(
+            (cab.shelf_f - (8.0 / 3.0)).abs() < 1e-4,
+            "A4-O5-4: shelf_f must retain 2.6667, got {}",
+            cab.shelf_f
+        );
+        // `A4-O5-5`: `prev_wall()` resets `col_idx` to `new_cols - 1` (`0x005b4ca1`).
+        let w6_s2_cols = cab.current_shelf().slots.len();
+        assert_eq!(
+            cab.col_idx,
+            w6_s2_cols - 1,
+            "A4-O5-5: prev_wall() must land on rightmost slot (new_cols - 1)"
+        );
+        cab.next_wall();
+        assert_eq!(cab.wall_idx, 7);
+        assert_eq!(
+            cab.shelf_idx, 2,
+            "A4-O5-4: Wall 7 shelf 2 -> Wall 6 -> Wall 7 must return to shelf 2"
+        );
+        assert_eq!(
+            cab.col_idx, 0,
+            "A4-O5-5: next_wall() must land on leftmost slot 0"
+        );
     }
 }

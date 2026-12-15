@@ -177,6 +177,7 @@ fn make_editor_hud() -> HudState {
         distance_remaining_m: 5820.0,
         distance_driven_m: 280.0,
         speed_kmh: 0.0,
+        speed_mps: None,
         engine_rpm: 1100.0,
         redline_rpm: 7800.0,
         shift_upshift_rpm: None,

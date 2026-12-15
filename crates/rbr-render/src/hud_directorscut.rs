@@ -263,19 +263,46 @@ pub(crate) fn draw_directorscut_overlay(
     if dc.memorial_scene_zero_overlay {
         let sx = sw / 640.0;
         let sy = sh / 480.0;
-        b.text(8.0 * sx, 88.0 * sy, "REST IN PEACE,", 2.1 * unit, col_white);
-        b.text(8.0 * sx, 109.0 * sy, "RICHARD!", 2.4 * unit, col_yellow);
-        b.text(
-            8.0 * sx,
-            442.0 * sy,
-            "Switch scenes with TAB, or use DC Freecam.",
+        let tx = (8.0 * sx).clamp(0.0, sw);
+        let avail_w = (sw - tx).max(0.0);
+        dc_draw_fitted_line(
+            b,
+            tx,
+            (88.0 * sy).clamp(0.0, sh),
+            avail_w,
+            (21.0 * sy).min((sh - (88.0 * sy).clamp(0.0, sh)).max(0.0)),
+            2.1 * unit,
+            "REST IN PEACE,",
+            col_white,
+            DcTextAlign::Left,
+        );
+        dc_draw_fitted_line(
+            b,
+            tx,
+            (109.0 * sy).clamp(0.0, sh),
+            avail_w,
+            (28.0 * sy).min((sh - (109.0 * sy).clamp(0.0, sh)).max(0.0)),
+            2.4 * unit,
+            "RICHARD!",
+            col_yellow,
+            DcTextAlign::Left,
+        );
+        let y3 = (442.0 * sy).clamp(0.0, sh);
+        dc_draw_fitted_line(
+            b,
+            tx,
+            y3,
+            avail_w,
+            (sh - y3).max(0.0),
             1.4 * unit,
+            "Switch scenes with TAB, or use DC Freecam.",
             col_lavender,
+            DcTextAlign::Left,
         );
     }
 
     // 3. Mode Badge bottom-right (`DirectorsCut.dll!0x10051350`, `0x10054e70..0x10055079`,
-    //    `0x10055270..0x1005536f`, `A5-O1-2`, `A5-O4-1`):
+    //    `0x10055270..0x1005536f`, `A5-O1-2`, `A5-O4-1`, `A5-O5-1`):
     //    - `ACTION MODE`/`SETUP MODE`: `left = (W/H)*100 - 49.0`, `w = 35.0`, `h = 7.0`, `top = 86.0% H`
     //    - `REC`: `left = (W/H)*100 - 14.25`, `w = 8.0`, `h = 7.0`, `top = 86.0% H`
     if let Some(badge) = dc.mode_badge {
@@ -284,27 +311,42 @@ pub(crate) fn draw_directorscut_overlay(
             DcHudModeBadge::Setup => ("SETUP MODE", col_yellow, 0.49_f32, 0.35_f32),
             DcHudModeBadge::Recording => ("REC", col_crimson, 0.1425_f32, 0.08_f32),
         };
-        let bw = (w_h * sh).min(sw);
-        let bh = 0.07 * sh;
+        let bw = (w_h * sh).min(sw).max(0.0);
+        let bh = (0.07 * sh).min(sh).max(0.0);
         let bx = (sw - right_off_h * sh).clamp(0.0, (sw - bw).max(0.0));
-        let by = 0.86 * sh;
-        b.rect(bx, by, bw, bh, panel_bg);
-        let tw = b.text_width(lbl, 1.45 * unit);
-        let tx = bx + ((bw - tw) * 0.5).max(8.0 * unit);
-        let ty = by + ((bh - 14.0 * unit) * 0.5).max(4.0 * unit);
-        b.text(tx, ty, lbl, 1.45 * unit, col);
+        let by = (0.86 * sh).clamp(0.0, (sh - bh).max(0.0));
+        if bw > 0.0 && bh > 0.0 {
+            b.rect(bx, by, bw, bh, panel_bg);
+            let pad_x = (8.0 * unit).min(bw * 0.10);
+            dc_draw_fitted_line(
+                b,
+                bx + pad_x,
+                by,
+                (bw - 2.0 * pad_x).max(0.0),
+                bh,
+                1.45 * unit,
+                lbl,
+                col,
+                DcTextAlign::Center,
+            );
+        }
     }
 
     // 4. Main Left Menu + Banner + Tooltip + Shortcuts Footer (`0x10054ce5`, `0x10057123..0x10057168`,
-    //    `0x100e6660 = [20.0, 3.3, 5.5, 46.0]` -> `top = 20.0% H`, `left = 5.5% H`, `w = 46.0% H`, `A5-O4-1`)
+    //    `0x100e6660 = [20.0, 3.3, 5.5, 46.0]` -> `top = 20.0% H`, `left = 5.5% H`, `w = 46.0% H`,
+    //    `A5-O4-1`, `A5-O5-1`)
     if let Some(menu) = &dc.main_menu {
+        let mx = (0.055 * sh).min(sw * 0.5);
+        let mw = (0.46 * sh).min((sw - mx).max(0.0));
         draw_dc_menu_panel(
             b,
             menu,
             atlas,
-            0.055 * sh,
+            mx,
             0.20 * sh,
-            (0.46 * sh).min((sw - 0.055 * sh).max(160.0 * unit)),
+            mw,
+            sw,
+            sh,
             unit,
             panel_bg,
             col_white,
@@ -315,18 +357,35 @@ pub(crate) fn draw_directorscut_overlay(
     }
 
     if !dc.shortcuts_footer.is_empty() {
-        let fh = 26.0 * unit;
-        let fy = sh - fh - 10.0 * unit;
+        let fh = (26.0 * unit).min(sh).max(0.0);
+        let margin_b = (10.0 * unit).min((sh - fh).max(0.0));
+        let fy = (sh - fh - margin_b).clamp(0.0, (sh - fh).max(0.0));
         let line: String = dc
             .shortcuts_footer
             .iter()
             .map(|(k, d)| format!("[{k}] {d}"))
             .collect::<Vec<_>>()
             .join("   ");
-        let fw = (b.text_width(&line, 1.05 * unit) + 24.0 * unit).min(sw - 24.0 * unit);
-        let fx = (sw - fw) * 0.5;
-        b.rect(fx, fy, fw, fh, panel_bg);
-        b.text(fx + 12.0 * unit, fy + 6.5 * unit, &line, 1.05 * unit, col_white);
+        let pad_outer = (12.0 * unit).min(sw * 0.10);
+        let max_fw = (sw - 2.0 * pad_outer).max(0.0);
+        let desired_w = b.text_width_unfloored(&line, 1.05 * unit) + 24.0 * unit;
+        let fw = desired_w.min(max_fw).max(0.0);
+        let fx = ((sw - fw) * 0.5).clamp(0.0, (sw - fw).max(0.0));
+        if fw > 0.0 && fh > 0.0 {
+            b.rect(fx, fy, fw, fh, panel_bg);
+            let pad_x = (12.0 * unit).min(fw * 0.10);
+            dc_draw_fitted_line(
+                b,
+                fx + pad_x,
+                fy,
+                (fw - 2.0 * pad_x).max(0.0),
+                fh,
+                1.05 * unit,
+                &line,
+                col_white,
+                DcTextAlign::Left,
+            );
+        }
     }
 
     // 5. 2.5 s FOV & Near On-Screen HUD (`0x1007bc30..0x1007be31`, `0x1007bf50..0x1007c49b`,
@@ -379,40 +438,64 @@ pub(crate) fn draw_directorscut_overlay(
         draw_dc_compass(b, atlas, angle_deg, dist_m, sw, sh, unit, panel_bg, col_white, col_green);
     }
 
-    // 7. Toast Notifier with square DC Icon (`0x100554d0`)
+    // 7. Toast Notifier with square DC Icon (`0x100554d0`, `A5-O5-1`)
     if let Some(msg) = &dc.toast {
         let lines: Vec<&str> = msg.lines().collect();
         let max_lw = lines
             .iter()
-            .map(|l| b.text_width(l, 1.25 * unit))
+            .map(|l| b.text_width_unfloored(l, 1.25 * unit))
             .fold(0.0f32, f32::max);
-        let icon_sz = if atlas.has_logos { 40.0 * unit } else { 0.0 };
-        let w = max_lw + icon_sz + 32.0 * unit;
-        let h = (lines.len().max(1) as f32 * 20.0 * unit + 18.0 * unit).max(icon_sz + 14.0 * unit);
-        let x = (sw - w) * 0.5;
-        let y = 18.0 * unit;
-        b.rect(x, y, w, h, panel_bg);
-        if atlas.has_logos {
-            b.dc_quad(
-                [x + 8.0 * unit, y + (h - icon_sz) * 0.5, icon_sz, icon_sz],
-                dc_uv::ICON.0,
-                dc_uv::ICON.1,
-                [1.0, 1.0, 1.0, 1.0],
-            );
-        }
-        let tx = x + icon_sz + 18.0 * unit;
-        for (i, line) in lines.iter().enumerate() {
-            b.text(
-                tx,
-                y + 10.0 * unit + i as f32 * 20.0 * unit,
-                line,
-                1.25 * unit,
-                col_white,
-            );
+        let icon_sz = if atlas.has_logos {
+            (40.0 * unit).min(sw * 0.25).min(sh * 0.60)
+        } else {
+            0.0
+        };
+        let w = (max_lw + icon_sz + 32.0 * unit).min(sw).max(0.0);
+        let h = (lines.len().max(1) as f32 * 20.0 * unit + 18.0 * unit)
+            .max(icon_sz + 14.0 * unit)
+            .min(sh)
+            .max(0.0);
+        let x = ((sw - w) * 0.5).clamp(0.0, (sw - w).max(0.0));
+        let y = (18.0 * unit).clamp(0.0, (sh - h).max(0.0));
+        if w > 0.0 && h > 0.0 {
+            b.rect(x, y, w, h, panel_bg);
+            let pad_x = (8.0 * unit).min(w * 0.08);
+            let mut tx = x + pad_x;
+            if atlas.has_logos && icon_sz > 0.0 && icon_sz <= h && x + pad_x + icon_sz <= x + w {
+                b.dc_quad(
+                    [x + pad_x, y + (h - icon_sz) * 0.5, icon_sz, icon_sz],
+                    dc_uv::ICON.0,
+                    dc_uv::ICON.1,
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+                tx = x + pad_x + icon_sz + (10.0 * unit).min(w * 0.06);
+            }
+            let avail_w = (x + w - pad_x - tx).max(0.0);
+            let pad_y = (9.0 * unit).min(h * 0.12);
+            let avail_h = (h - 2.0 * pad_y).max(0.0);
+            let n_lines = lines.len().max(1);
+            let row_h = (20.0 * unit).min(avail_h / n_lines as f32);
+            for (i, line) in lines.iter().enumerate() {
+                let ry = y + pad_y + i as f32 * row_h;
+                if ry + row_h > y + h + 0.1 {
+                    break;
+                }
+                dc_draw_fitted_line(
+                    b,
+                    tx,
+                    ry,
+                    avail_w,
+                    row_h,
+                    1.25 * unit,
+                    line,
+                    col_white,
+                    DcTextAlign::Left,
+                );
+            }
         }
     }
 
-    // 8. Debug Data Overlay (`Ctrl+H`, `0x10079634..0x1007bb6a`: exact 16 rows + header)
+    // 8. Debug Data Overlay (`Ctrl+H`, `0x10079634..0x1007bb6a`: exact 16 rows + header, `A5-O5-1`)
     if let Some(dbg) = &dc.debug_data {
         let rows: [(&str, String); 16] = [
             ("Cam X [m]", format!("{:.2}", dbg.cam_pos[0])),
@@ -434,134 +517,259 @@ pub(crate) fn draw_directorscut_overlay(
         ];
         // Exact `DirectorsCut.dll!0x1007944d..0x1007969c` (`A5-O4-1`): full-height right panel
         // `left = (W/H)*100 - 29.0`, `w = 27.0% H`, `top = 0.0`, `bottom = 100.0% H`.
-        let w = (0.27 * sh).min(sw);
-        let row_h = 17.0 * unit;
-        let h = sh;
+        let w = (0.27 * sh).min(sw).max(0.0);
+        let h = sh.max(0.0);
         let x = (sw - 0.29 * sh).clamp(0.0, (sw - w).max(0.0));
         let y = 0.0;
-        b.rect(x, y, w, h, panel_bg);
-        b.text(x + 10.0 * unit, y + 8.0 * unit, "Debug Data", 1.15 * unit, col_yellow);
-        for (i, (lbl, val)) in rows.iter().enumerate() {
-            let ry = y + 28.0 * unit + i as f32 * row_h;
-            b.text(x + 10.0 * unit, ry, lbl, 1.0 * unit, col_lavender);
-            let vw = b.text_width(val, 1.0 * unit);
-            b.text(x + w - vw - 10.0 * unit, ry, val, 1.0 * unit, col_white);
+        if w > 0.0 && h > 0.0 {
+            b.rect(x, y, w, h, panel_bg);
+            let pad_x = (10.0 * unit).min(w * 0.08);
+            let inner_w = (w - 2.0 * pad_x).max(0.0);
+            let top_pad = (6.0 * unit).min(h * 0.04);
+            let hdr_h = (22.0 * unit).min((h - top_pad).max(0.0) * 0.14);
+            dc_draw_fitted_line(
+                b,
+                x + pad_x,
+                y + top_pad,
+                inner_w,
+                hdr_h,
+                1.15 * unit,
+                "Debug Data",
+                col_yellow,
+                DcTextAlign::Left,
+            );
+            let rows_y0 = y + top_pad + hdr_h;
+            let avail_rows_h = (y + h - rows_y0).max(0.0);
+            let row_h = (17.0 * unit).min(avail_rows_h / rows.len() as f32);
+            for (i, (lbl, val)) in rows.iter().enumerate() {
+                let ry = rows_y0 + i as f32 * row_h;
+                if ry + row_h > y + h + 0.1 {
+                    break;
+                }
+                dc_draw_fitted_pair(
+                    b,
+                    x + pad_x,
+                    ry,
+                    inner_w,
+                    row_h,
+                    1.0 * unit,
+                    lbl,
+                    val,
+                    col_lavender,
+                    col_white,
+                );
+            }
         }
     }
 
-    // 9. Help / Shortcuts Panel (`F1` / `F2`, `0x10004140`)
+    // 9. Help / Shortcuts Panel (`F1` / `F2`, `0x10004140`, `A5-O5-1`)
     if let Some(panel) = &dc.help_or_hotkeys {
-        let w = (sw * 0.54).clamp(360.0 * unit, 760.0 * unit);
+        let min_w = (360.0 * unit).min(sw);
+        let max_w = (760.0 * unit).min(sw).max(min_w);
+        let w = (sw * 0.54).clamp(min_w, max_w).min(sw).max(0.0);
         let max_lines = 26;
         let visible_lines = panel.lines.len().min(max_lines);
-        let h = (visible_lines as f32 * 17.0 * unit + 58.0 * unit).min(sh - 60.0 * unit);
-        let x = sw - w - 24.0 * unit;
-        let y = (sh - h) * 0.5;
-        b.rect(x, y, w, h, dc_rgba(0, 0, 0, dc.menu_background_opacity.max(170)));
-        b.text(x + 16.0 * unit, y + 14.0 * unit, &panel.title, 1.65 * unit, col_yellow);
-        let mut cy = y + 42.0 * unit;
-        for line in panel.lines.iter().take(max_lines) {
-            if cy + 16.0 * unit > y + h - 8.0 * unit {
-                break;
+        let v_margin = (60.0 * unit).min(sh * 0.15);
+        let max_h = (sh - v_margin).max(0.0).min(sh);
+        let h = (visible_lines as f32 * 17.0 * unit + 58.0 * unit)
+            .min(max_h)
+            .max(0.0);
+        let r_margin = (24.0 * unit).min((sw - w).max(0.0));
+        let x = (sw - w - r_margin).clamp(0.0, (sw - w).max(0.0));
+        let y = ((sh - h) * 0.5).clamp(0.0, (sh - h).max(0.0));
+        if w > 0.0 && h > 0.0 {
+            b.rect(x, y, w, h, dc_rgba(0, 0, 0, dc.menu_background_opacity.max(170)));
+            let pad_x = (16.0 * unit).min(w * 0.08);
+            let inner_w = (w - 2.0 * pad_x).max(0.0);
+            let pad_top = (10.0 * unit).min(h * 0.10);
+            let pad_bot = (8.0 * unit).min(h * 0.08);
+            let title_h = (28.0 * unit).min((h - pad_top - pad_bot).max(0.0));
+            dc_draw_fitted_line(
+                b,
+                x + pad_x,
+                y + pad_top,
+                inner_w,
+                title_h,
+                1.65 * unit,
+                &panel.title,
+                col_yellow,
+                DcTextAlign::Left,
+            );
+            let mut cy = y + pad_top + title_h + (4.0 * unit).min(h * 0.04);
+            let row_h = 17.0 * unit;
+            for line in panel.lines.iter().take(max_lines) {
+                if cy + row_h > y + h - pad_bot + 0.1 {
+                    break;
+                }
+                dc_draw_fitted_line(
+                    b,
+                    x + pad_x,
+                    cy,
+                    inner_w,
+                    row_h,
+                    1.05 * unit,
+                    line,
+                    col_white,
+                    DcTextAlign::Left,
+                );
+                cy += row_h;
             }
-            b.text(x + 16.0 * unit, cy, line, 1.05 * unit, col_white);
-            cy += 17.0 * unit;
         }
     }
 
-    // 10. 10-Page Tutorial Overlay (`0x10087960`, `0x1008798c..0x10087ab4`, `0x1008e1f0`, `A5-O1-1`):
+    // 10. 10-Page Tutorial Overlay (`0x10087960`, `0x1008798c..0x10087ab4`, `0x1008e1f0`,
+    //     `A5-O1-1`, `A5-O5-1`):
     // Retail sizes the centered modal as `76% * sh` wide by `68% * sh` tall (`x = 0.5*sw - 0.38*sh`,
     // `y = 0.16*sh`), clearing both the left Example Menu and the right Page 8 Car Compass across
-    // all widescreen resolutions (clamped to `sw - 16` only as a narrow/portrait safety floor).
+    // all widescreen resolutions (strictly clamped to `[0, sw] x [0, sh]` on narrow/tiny viewports).
     if let Some(tut) = &dc.tutorial {
-        let w = (sh * 0.76).min((sw - 16.0).max(160.0));
-        let h = sh * 0.68;
-        let x = (sw - w) * 0.5;
-        let y = sh * 0.16;
-        b.rect(x, y, w, h, dc_rgba(0, 0, 0, 210));
-        let mut cy = y + 14.0 * unit;
-        if atlas.has_logos {
-            let bw = (w - 32.0 * unit).min(460.0 * unit);
-            let bh = bw * (149.0 / 1024.0);
-            b.dc_quad(
-                [x + (w - bw) * 0.5, cy, bw, bh],
-                dc_uv::BANNER.0,
-                dc_uv::BANNER.1,
-                [1.0, 1.0, 1.0, 1.0],
+        let side_margin = 16.0f32.min(sw * 0.10);
+        let w = (sh * 0.76).min((sw - side_margin).max(0.0)).max(0.0);
+        let h = (sh * 0.68).min(sh).max(0.0);
+        let x = ((sw - w) * 0.5).clamp(0.0, (sw - w).max(0.0));
+        let y = (sh * 0.16).clamp(0.0, (sh - h).max(0.0));
+        if w > 0.0 && h > 0.0 {
+            b.rect(x, y, w, h, dc_rgba(0, 0, 0, 210));
+            let pad_x = (20.0 * unit).min(w * 0.08);
+            let max_text_w = (w - 2.0 * pad_x).max(0.0);
+            let pad_y = (14.0 * unit).min(h * 0.06);
+            let footer_h = (28.0 * unit).min(h * 0.20);
+            let footer_y = (y + h - footer_h).max(y);
+            let footer_clearance_y = (footer_y - (8.0 * unit).min(h * 0.04)).max(y);
+            let mut cy = y + pad_y;
+            if atlas.has_logos && max_text_w > 0.0 {
+                let bw = (w - 2.0 * pad_x).min(460.0 * unit).max(0.0);
+                let bh = bw * (149.0 / 1024.0);
+                if bw > 0.0 && bh > 0.0 && cy + bh <= footer_clearance_y {
+                    b.dc_quad(
+                        [x + (w - bw) * 0.5, cy, bw, bh],
+                        dc_uv::BANNER.0,
+                        dc_uv::BANNER.1,
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                    cy += bh + (12.0 * unit).min(h * 0.04);
+                }
+            }
+            let header = format!(
+                "{}  ({}/{})",
+                tut.title,
+                tut.page_idx + 1,
+                tut.page_count
             );
-            cy += bh + 12.0 * unit;
-        }
-        let header = format!(
-            "{}  ({}/{})",
-            tut.title,
-            tut.page_idx + 1,
-            tut.page_count
-        );
-        let max_text_w = (w - 40.0 * unit).max(120.0 * unit);
-        let mut header_scale = 1.75 * unit;
-        let hw = b.text_width(&header, header_scale);
-        if hw > max_text_w && hw > 1.0 {
-            header_scale *= max_text_w / hw;
-        }
-        b.text(x + 20.0 * unit, cy, &header, header_scale, col_yellow);
-        cy += 28.0 * unit;
-        let footer_y = y + h - 28.0 * unit;
-        let footer_clearance_y = footer_y - 10.0 * unit;
-        let total_body_h = (footer_clearance_y - cy).max(40.0 * unit);
-        let illus_dims = if tut.show_pacenote_illustration && atlas.has_logos {
-            let mut iw = (w * 0.55).min(380.0 * unit);
-            let mut ih = iw * (256.0 / 668.0);
-            let max_ih = (total_body_h * 0.36).max(32.0 * unit);
-            if ih > max_ih {
-                ih = max_ih;
-                iw = ih * (668.0 / 256.0);
+            let hdr_h = (28.0 * unit).min((footer_clearance_y - cy).max(0.0));
+            if hdr_h > 0.0 {
+                dc_draw_fitted_line(
+                    b,
+                    x + pad_x,
+                    cy,
+                    max_text_w,
+                    hdr_h,
+                    1.75 * unit,
+                    &header,
+                    col_yellow,
+                    DcTextAlign::Left,
+                );
+                cy += hdr_h;
             }
-            Some((iw, ih))
-        } else {
-            None
-        };
-        let illus_reserve = illus_dims.map_or(0.0, |(_, ih)| ih + 10.0 * unit);
-        let text_bottom_limit = (footer_clearance_y - illus_reserve).max(cy + 24.0 * unit);
-        let avail_h = (text_bottom_limit - cy).max(24.0 * unit);
-        let mut body_scale = 1.15 * unit;
-        let mut wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
-        let mut line_step = 18.5 * unit;
-        if !wrapped.is_empty() && (wrapped.len() as f32) * line_step > avail_h {
-            body_scale = (body_scale * 0.85).max(0.75 * unit);
-            wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
-            if (wrapped.len() as f32) * (12.0 * unit) > avail_h {
-                body_scale = (body_scale * 0.82).max(0.62 * unit);
-                wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width(s, body_scale));
+            let total_body_h = (footer_clearance_y - cy).max(0.0);
+            let illus_dims = if tut.show_pacenote_illustration && atlas.has_logos && total_body_h > 0.0 {
+                let mut iw = (w * 0.55).min(380.0 * unit).min(max_text_w);
+                let mut ih = iw * (256.0 / 668.0);
+                let max_ih = total_body_h * 0.36;
+                if ih > max_ih && max_ih > 0.0 {
+                    ih = max_ih;
+                    iw = (ih * (668.0 / 256.0)).min(max_text_w);
+                }
+                if iw > 0.0 && ih > 0.0 && ih <= total_body_h {
+                    Some((iw, ih))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let illus_reserve = illus_dims.map_or(0.0, |(_, ih)| ih + (10.0 * unit).min(total_body_h * 0.10));
+            let text_bottom_limit = (footer_clearance_y - illus_reserve).max(cy);
+            let avail_h = (text_bottom_limit - cy).max(0.0);
+            if max_text_w > 0.0 && avail_h > 0.0 {
+                let mut body_scale = (1.15 * unit).min((avail_h * 0.82) / 12.0);
+                let mut wrapped =
+                    wrap_dc_lines(&tut.body, max_text_w, |s| b.text_width_unfloored(s, body_scale));
+                let mut line_step = 18.5 * unit;
+                if !wrapped.is_empty() && (wrapped.len() as f32) * line_step > avail_h {
+                    body_scale = (body_scale * 0.85).max(0.15);
+                    wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| {
+                        b.text_width_unfloored(s, body_scale)
+                    });
+                    if (wrapped.len() as f32) * (12.0 * unit) > avail_h {
+                        body_scale = (body_scale * 0.82).max(0.15);
+                        wrapped = wrap_dc_lines(&tut.body, max_text_w, |s| {
+                            b.text_width_unfloored(s, body_scale)
+                        });
+                    }
+                    line_step = (avail_h / wrapped.len() as f32).clamp(2.5, 17.0 * unit);
+                }
+                for line in &wrapped {
+                    if cy + line_step > text_bottom_limit + 0.1 {
+                        break;
+                    }
+                    if !line.is_empty() {
+                        dc_draw_fitted_line(
+                            b,
+                            x + pad_x,
+                            cy,
+                            max_text_w,
+                            line_step,
+                            body_scale,
+                            line,
+                            col_white,
+                            DcTextAlign::Left,
+                        );
+                    }
+                    cy += line_step;
+                }
             }
-            line_step = (avail_h / wrapped.len() as f32).clamp(9.5 * unit, 17.0 * unit);
-        }
-        for line in &wrapped {
-            if cy + line_step > text_bottom_limit + 0.5 {
-                break;
+            if let Some((iw, ih)) = illus_dims
+                && cy + ih <= footer_clearance_y + 0.1
+            {
+                let iy_max = (footer_clearance_y - ih).max(cy);
+                let iy = (cy + (6.0 * unit).min((iy_max - cy).max(0.0))).min(iy_max);
+                b.dc_quad(
+                    [x + (w - iw) * 0.5, iy, iw, ih],
+                    dc_uv::PACENOTE_ILLUS.0,
+                    dc_uv::PACENOTE_ILLUS.1,
+                    [1.0, 1.0, 1.0, 1.0],
+                );
             }
-            if !line.is_empty() {
-                b.text(x + 20.0 * unit, cy, line, body_scale, col_white);
-            }
-            cy += line_step;
-        }
-        if let Some((iw, ih)) = illus_dims {
-            let iy_max = (footer_clearance_y - ih).max(cy);
-            let iy = (cy + 6.0 * unit).min(iy_max);
-            b.dc_quad(
-                [x + (w - iw) * 0.5, iy, iw, ih],
-                dc_uv::PACENOTE_ILLUS.0,
-                dc_uv::PACENOTE_ILLUS.1,
-                [1.0, 1.0, 1.0, 1.0],
+            let footer = if tut.page_idx + 1 >= tut.page_count {
+                "Press Space to finish"
+            } else {
+                "Press Space to continue"
+            };
+            dc_draw_fitted_line(
+                b,
+                x + pad_x,
+                footer_y,
+                max_text_w,
+                footer_h,
+                1.1 * unit,
+                footer,
+                col_lavender,
+                DcTextAlign::Left,
             );
         }
         if let Some(ex_menu) = &tut.example_menu {
+            let ex_x = (18.0 * unit).min(sw * 0.25);
+            let ex_w = (260.0 * unit).min((sw - ex_x).max(0.0));
             draw_dc_menu_panel(
                 b,
                 ex_menu,
                 atlas,
-                18.0 * unit,
+                ex_x,
                 y,
-                260.0 * unit,
+                ex_w,
+                sw,
+                sh,
                 unit,
                 panel_bg,
                 col_white,
@@ -571,28 +779,127 @@ pub(crate) fn draw_directorscut_overlay(
             );
         }
         if let Some(note) = &tut.example_action_note {
-            let nx = 28.0 * unit;
-            let ny = y + 230.0 * unit;
-            b.rect(nx, ny, 240.0 * unit, 68.0 * unit, dc_rgba(20, 40, 20, 220));
-            for (i, l) in note.lines().enumerate() {
-                b.text(nx + 10.0 * unit, ny + 8.0 * unit + i as f32 * 18.0 * unit, l, 1.1 * unit, col_green);
+            let nx = (28.0 * unit).min(sw * 0.25);
+            let nw = (240.0 * unit).min((sw - nx).max(0.0));
+            let nh = (68.0 * unit).min(sh).max(0.0);
+            let ny = (y + 230.0 * unit).clamp(0.0, (sh - nh).max(0.0));
+            if nw > 0.0 && nh > 0.0 {
+                b.rect(nx, ny, nw, nh, dc_rgba(20, 40, 20, 220));
+                let pad_x = (10.0 * unit).min(nw * 0.08);
+                let pad_y = (8.0 * unit).min(nh * 0.12);
+                let lines: Vec<&str> = note.lines().collect();
+                let n_lines = lines.len().max(1);
+                let row_h = (18.0 * unit).min(((nh - 2.0 * pad_y).max(0.0)) / n_lines as f32);
+                for (i, l) in lines.iter().enumerate() {
+                    let ry = ny + pad_y + i as f32 * row_h;
+                    if ry + row_h > ny + nh + 0.1 {
+                        break;
+                    }
+                    dc_draw_fitted_line(
+                        b,
+                        nx + pad_x,
+                        ry,
+                        (nw - 2.0 * pad_x).max(0.0),
+                        row_h,
+                        1.1 * unit,
+                        l,
+                        col_green,
+                        DcTextAlign::Left,
+                    );
+                }
             }
         }
         // Page 7 (`0x1008e138`) activates live `dc.fov_near_hud` and Page 8 (`0x1008e187`) activates
         // live `dc.compass` in `build_overlay_snapshot`, drawn in sections 5 & 6 above.
-        let footer = if tut.page_idx + 1 >= tut.page_count {
-            "Press Space to finish"
-        } else {
-            "Press Space to continue"
-        };
-        b.text(
-            x + 20.0 * unit,
-            y + h - 28.0 * unit,
-            footer,
-            1.1 * unit,
-            col_lavender,
-        );
     }
+}
+
+#[derive(Clone, Copy)]
+enum DcTextAlign {
+    Left,
+    Center,
+}
+
+/// Computes an unfloored SDF scale fitting `text` strictly inside `avail_w x avail_h`
+/// (`[-1.5*sc, +10.3*sc]` vertically and `[x - 1.3*sc, x + w1*sc + 1.3*sc]` horizontally),
+/// returning `None` when the resulting scale falls below the `0.15` readability cutoff (`A5-O5-1`).
+fn dc_fit_scale(
+    b: &HudBatch<'_>,
+    text: &str,
+    desired_scale: f32,
+    avail_w: f32,
+    avail_h: f32,
+) -> Option<f32> {
+    if text.is_empty() || avail_w <= 0.0 || avail_h <= 0.0 {
+        return None;
+    }
+    let w1 = b.text_width_unfloored(text, 1.0);
+    let max_scale_h = (avail_h * 0.82) / 12.0;
+    let max_scale_w = avail_w / (w1 + 2.6).max(1e-3);
+    let sc = desired_scale.min(max_scale_h).min(max_scale_w).min(64.0);
+    (sc >= 0.15).then_some(sc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dc_draw_fitted_line(
+    b: &mut HudBatch<'_>,
+    x: f32,
+    y: f32,
+    avail_w: f32,
+    avail_h: f32,
+    desired_scale: f32,
+    text: &str,
+    color: [f32; 4],
+    align: DcTextAlign,
+) {
+    let Some(sc) = dc_fit_scale(b, text, desired_scale, avail_w, avail_h) else {
+        return;
+    };
+    let tw = b.text_width_unfloored(text, sc);
+    let tx = match align {
+        DcTextAlign::Left => x + 1.3 * sc,
+        DcTextAlign::Center => x + ((avail_w - tw) * 0.5).clamp(1.3 * sc, (avail_w - tw - 1.3 * sc).max(1.3 * sc)),
+    };
+    let ty = y + 0.5 * avail_h - 4.4 * sc;
+    b.text_unfloored(tx, ty, text, sc, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dc_draw_fitted_pair(
+    b: &mut HudBatch<'_>,
+    x: f32,
+    y: f32,
+    avail_w: f32,
+    avail_h: f32,
+    desired_scale: f32,
+    lbl: &str,
+    val: &str,
+    lbl_col: [f32; 4],
+    val_col: [f32; 4],
+) {
+    if avail_w <= 0.0 || avail_h <= 0.0 {
+        return;
+    }
+    if val.is_empty() {
+        dc_draw_fitted_line(b, x, y, avail_w, avail_h, desired_scale, lbl, lbl_col, DcTextAlign::Left);
+        return;
+    }
+    let w_lbl = b.text_width_unfloored(lbl, 1.0);
+    let w_val = b.text_width_unfloored(val, 1.0);
+    // Reserve `2.6*sc` SDF pad per side + `2.0*sc` inter-column gap (`7.2*sc` total) so label
+    // and value glyph quads never overlap horizontally even on narrow panels (`A5-O5-1`).
+    let max_scale_h = (avail_h * 0.82) / 12.0;
+    let max_scale_w = avail_w / (w_lbl + w_val + 7.2).max(1e-3);
+    let sc = desired_scale.min(max_scale_h).min(max_scale_w).min(64.0);
+    if sc < 0.15 {
+        return;
+    }
+    let ty = y + 0.5 * avail_h - 4.4 * sc;
+    if !lbl.is_empty() {
+        b.text_unfloored(x + 1.3 * sc, ty, lbl, sc, lbl_col);
+    }
+    let vw = w_val * sc;
+    b.text_unfloored(x + avail_w - vw - 1.3 * sc, ty, val, sc, val_col);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -603,6 +910,8 @@ fn draw_dc_menu_panel(
     x: f32,
     y: f32,
     w: f32,
+    sw: f32,
+    sh: f32,
     unit: f32,
     panel_bg: [f32; 4],
     col_white: [f32; 4],
@@ -610,7 +919,20 @@ fn draw_dc_menu_panel(
     col_lavender: [f32; 4],
     col_selected: [f32; 4],
 ) {
-    let banner_h = if atlas.has_logos { w * (149.0 / 1024.0) } else { 0.0 };
+    let x = x.clamp(0.0, sw);
+    let y = y.clamp(0.0, sh);
+    let w = w.min((sw - x).max(0.0)).max(0.0);
+    let max_h = (sh - y).max(0.0);
+    if w <= 0.0 || max_h <= 0.0 {
+        return;
+    }
+    let pad_outer = (4.0 * unit).min(w * 0.08);
+    let banner_w = (w - 2.0 * pad_outer).max(0.0);
+    let banner_h = if atlas.has_logos && banner_w > 0.0 {
+        banner_w * (149.0 / 1024.0)
+    } else {
+        0.0
+    };
     let row_h = 22.0 * unit;
     let header_h = banner_h + 30.0 * unit;
     let body_h = menu.rows.len() as f32 * row_h + 12.0 * unit;
@@ -620,25 +942,46 @@ fn draw_dc_menu_panel(
     } else {
         tip_lines.len() as f32 * 16.0 * unit + 18.0 * unit
     };
-    let total_h = header_h + body_h + tip_h;
+    let total_h = (header_h + body_h + tip_h).min(max_h);
 
     b.rect(x, y, w, total_h, panel_bg);
-    let mut cy = y + 4.0 * unit;
-    if atlas.has_logos {
+    let pad_x = (12.0 * unit).min(w * 0.08);
+    let inner_w = (w - 2.0 * pad_x).max(0.0);
+    let mut cy = y + (4.0 * unit).min(total_h * 0.05);
+    if atlas.has_logos && banner_w > 0.0 && banner_h > 0.0 && cy + banner_h <= y + total_h {
         b.dc_quad(
-            [x + 4.0 * unit, cy, w - 8.0 * unit, banner_h],
+            [x + pad_outer, cy, banner_w, banner_h],
             dc_uv::BANNER.0,
             dc_uv::BANNER.1,
             [1.0, 1.0, 1.0, 1.0],
         );
-        cy += banner_h + 4.0 * unit;
+        cy += banner_h + (4.0 * unit).min(total_h * 0.04);
     }
-    b.text(x + 12.0 * unit, cy + 2.0 * unit, &menu.title, 1.45 * unit, col_lavender);
-    cy += 24.0 * unit;
+    let title_h = (24.0 * unit).min((y + total_h - cy).max(0.0));
+    if title_h > 0.0 {
+        dc_draw_fitted_line(
+            b,
+            x + pad_x,
+            cy,
+            inner_w,
+            title_h,
+            1.45 * unit,
+            &menu.title,
+            col_lavender,
+            DcTextAlign::Left,
+        );
+        cy += title_h;
+    }
 
     for row in &menu.rows {
-        if row.selected {
-            b.rect(x + 4.0 * unit, cy, w - 8.0 * unit, row_h - 2.0 * unit, dc_rgba(185, 178, 255, 55));
+        if cy + row_h > y + total_h + 0.1 {
+            break;
+        }
+        if row.selected && banner_w > 0.0 {
+            let sel_h = (row_h - 2.0 * unit).max(0.0).min(y + total_h - cy);
+            if sel_h > 0.0 {
+                b.rect(x + pad_outer, cy, banner_w, sel_h, dc_rgba(185, 178, 255, 55));
+            }
         }
         let col = if !row.enabled {
             col_gray
@@ -647,21 +990,45 @@ fn draw_dc_menu_panel(
         } else {
             col_white
         };
-        b.text(x + 12.0 * unit, cy + 4.0 * unit, &row.label, 1.2 * unit, col);
-        if !row.value.is_empty() {
-            let vw = b.text_width(&row.value, 1.2 * unit);
-            b.text(x + w - vw - 12.0 * unit, cy + 4.0 * unit, &row.value, 1.2 * unit, col);
-        }
+        dc_draw_fitted_pair(
+            b,
+            x + pad_x,
+            cy,
+            inner_w,
+            row_h,
+            1.2 * unit,
+            &row.label,
+            &row.value,
+            col,
+            col,
+        );
         cy += row_h;
     }
 
     if !tip_lines.is_empty() {
-        cy += 6.0 * unit;
-        b.rect(x + 8.0 * unit, cy, w - 16.0 * unit, 1.0, dc_rgba(185, 178, 255, 90));
-        cy += 6.0 * unit;
-        for line in tip_lines {
-            b.text(x + 12.0 * unit, cy, line, 1.0 * unit, col_lavender);
-            cy += 16.0 * unit;
+        let sep_y = cy + 6.0 * unit;
+        if sep_y + 1.0 <= y + total_h && w > 2.0 * pad_outer {
+            let sep_pad = (8.0 * unit).min(w * 0.10);
+            b.rect(x + sep_pad, sep_y, (w - 2.0 * sep_pad).max(0.0), 1.0, dc_rgba(185, 178, 255, 90));
+            cy = sep_y + 6.0 * unit;
+            let tip_row_h = 16.0 * unit;
+            for line in tip_lines {
+                if cy + tip_row_h > y + total_h + 0.1 {
+                    break;
+                }
+                dc_draw_fitted_line(
+                    b,
+                    x + pad_x,
+                    cy,
+                    inner_w,
+                    tip_row_h,
+                    1.0 * unit,
+                    line,
+                    col_lavender,
+                    DcTextAlign::Left,
+                );
+                cy += tip_row_h;
+            }
         }
     }
 }
@@ -679,15 +1046,32 @@ fn draw_dc_compass(
     col_white: [f32; 4],
     col_green: [f32; 4],
 ) {
-    let diam = 0.18 * sh;
-    let cx = sw - 0.26 * sh;
-    let cy = 0.70 * sh;
+    let angle_rad = if angle_deg.is_finite() {
+        angle_deg.to_radians()
+    } else {
+        0.0
+    };
+    let dist_s = if dist_m.is_finite() { dist_m } else { 0.0 };
+    // Bounding half-extent for a rotated square of side `diam`: `0.5 * diam * (|cos| + |sin|) <= 0.5 * SQRT_2 * diam`.
+    let rot_factor = if atlas.has_compass {
+        angle_rad.cos().abs() + angle_rad.sin().abs()
+    } else {
+        1.0
+    };
+    let max_diam = (sw.min(sh) / rot_factor.max(1.0)).max(0.0);
+    let diam = (0.18 * sh).min(max_diam).max(0.0);
+    if diam <= 0.0 {
+        return;
+    }
+    let half_ext = 0.5 * diam * rot_factor;
+    let cx = (sw - 0.26 * sh).clamp(half_ext, (sw - half_ext).max(half_ext));
+    let cy = (0.70 * sh).clamp(half_ext, (sh - half_ext).max(half_ext));
     if atlas.has_compass {
         b.dc_rotated_quad(
             [cx, cy],
             diam,
             diam,
-            angle_deg.to_radians(),
+            angle_rad,
             dc_uv::COMPASS.0,
             dc_uv::COMPASS.1,
             [1.0, 1.0, 1.0, 1.0],
@@ -695,16 +1079,49 @@ fn draw_dc_compass(
     } else {
         b.rect(cx - diam * 0.5, cy - diam * 0.5, diam, diam, panel_bg);
     }
-    let dist_txt = format!("{dist_m:.0}");
-    let dw = b.text_width(&dist_txt, 1.4 * unit);
-    b.text(cx - dw * 0.5, cy - 11.0 * unit, &dist_txt, 1.4 * unit, col_green);
+    let inner_w = diam * 0.85;
+    let half_h = diam * 0.42;
+    let dist_txt = format!("{dist_s:.0}");
+    dc_draw_fitted_line(
+        b,
+        cx - inner_w * 0.5,
+        cy - half_h,
+        inner_w,
+        half_h,
+        1.4 * unit,
+        &dist_txt,
+        col_green,
+        DcTextAlign::Center,
+    );
     // Retail `0x10022847..0x100228d6`: separate `"m"` unit label in `0xdcffffff` below distance integer.
-    let unit_txt = "m";
-    let uw = b.text_width(unit_txt, 1.0 * unit);
-    b.text(cx - uw * 0.5, cy + 7.0 * unit, unit_txt, 1.0 * unit, col_white);
-    let lbl = "Car Compass";
-    let lw = b.text_width(lbl, 1.05 * unit);
-    b.text(cx - lw * 0.5, cy + diam * 0.5 + 4.0 * unit, lbl, 1.05 * unit, col_white);
+    dc_draw_fitted_line(
+        b,
+        cx - inner_w * 0.5,
+        cy,
+        inner_w,
+        half_h,
+        1.0 * unit,
+        "m",
+        col_white,
+        DcTextAlign::Center,
+    );
+    let lbl_y = cy + half_ext + (4.0 * unit).min(sh * 0.02);
+    let lbl_h = (16.0 * unit).min((sh - lbl_y).max(0.0));
+    if lbl_h > 0.0 {
+        let lbl_x = (cx - inner_w * 0.5).clamp(0.0, sw);
+        let lbl_w = inner_w.min((sw - lbl_x).max(0.0));
+        dc_draw_fitted_line(
+            b,
+            lbl_x,
+            lbl_y,
+            lbl_w,
+            lbl_h,
+            1.05 * unit,
+            "Car Compass",
+            col_white,
+            DcTextAlign::Center,
+        );
+    }
 }
 
 /// Word-wraps multi-paragraph text to `max_w` using the caller's font-width metric
@@ -1275,5 +1692,128 @@ mod tests {
                 && (mw - 0.46 * 1080.0).abs() < 1.5,
             "A5-O4-1: Main Left Menu rect mismatch ({mx:.1}, {my:.1}, {mw:.1})"
         );
+
+        // `A5-O5-1`: All 7 non-FOV/Near DirectorsCut panels must keep every emitted vertex strictly
+        // inside `[0, sw] x [0, sh]` (and panel text inside its panel box) across narrow, portrait,
+        // short-wide, and tiny viewports (`20x20`, `10x480`, `120x480`, `320x200`, `640x480`).
+        let full_dc = DirectorsCutOverlay {
+            active: true,
+            memorial_scene_zero_overlay: true,
+            mode_badge: Some(DcHudModeBadge::Action),
+            main_menu: Some(DcHudMenuPanel {
+                title: "DIRECTORS CUT MAIN MENU".into(),
+                rows: vec![
+                    DcHudMenuRow {
+                        label: "Free Camera Mode".into(),
+                        value: "ENABLED".into(),
+                        enabled: true,
+                        selected: true,
+                    },
+                    DcHudMenuRow {
+                        label: "Follow Distance".into(),
+                        value: "12.5 m".into(),
+                        enabled: true,
+                        selected: false,
+                    },
+                ],
+                tooltip: "Tooltip line 1\nTooltip line 2".into(),
+            }),
+            shortcuts_footer: vec![
+                ("F1".into(), "Help".into()),
+                ("F2".into(), "Hotkeys".into()),
+                ("Tab".into(), "Switch Camera".into()),
+            ],
+            compass: Some((45.0, 123.0)),
+            toast: Some("Saved camera preset to slot 1\nSecond line of notification".into()),
+            debug_data: Some(DcHudDebugData::default()),
+            help_or_hotkeys: Some(DcHudHelpPanel {
+                title: "DIRECTORS CUT HELP & SHORTCUTS".into(),
+                lines: vec![
+                    "Use WASD to move the camera around the stage freely".into(),
+                    "Press F1 to toggle this help panel at any time".into(),
+                ],
+            }),
+            tutorial: Some(DcHudTutorialPanel {
+                title: "Welcome to Directors Cut Tutorial".into(),
+                body: "Long tutorial paragraph explaining camera controls and replay editing.".into(),
+                page_idx: 0,
+                page_count: 10,
+                show_pacenote_illustration: true,
+                show_fov_near_example: false,
+                show_compass_example: false,
+                example_menu: Some(DcHudMenuPanel {
+                    title: "EXAMPLE MENU".into(),
+                    rows: vec![DcHudMenuRow {
+                        label: "Camera Speed".into(),
+                        value: "100%".into(),
+                        enabled: true,
+                        selected: true,
+                    }],
+                    tooltip: "Example tip".into(),
+                }),
+                example_action_note: Some("Action note line 1\nAction note line 2".into()),
+            }),
+            ..Default::default()
+        };
+        let atlas_with_logos = DirectorsCutHudAtlas {
+            has_logos: true,
+            has_compass: true,
+            has_plugin_menu: false,
+            rgba: vec![0u8; 4],
+            width: 1,
+            height: 1,
+        };
+        for (sw, sh) in [
+            (20.0_f32, 20.0_f32),
+            (10.0, 480.0),
+            (120.0, 480.0),
+            (320.0, 200.0),
+            (640.0, 480.0),
+        ] {
+            let mut vs = Vec::new();
+            let mut is = Vec::new();
+            let mut bt = HudBatch::new_for_test(sw, sh, &mut vs, &mut is);
+            draw_directorscut_overlay(&mut bt, &full_dc, &atlas_with_logos, sw, sh);
+            assert!(!vs.is_empty(), "A5-O5-1: expected clamped panel geometry at {sw}x{sh}");
+            for v in &vs {
+                assert!(
+                    v.pos[0].is_finite() && v.pos[1].is_finite(),
+                    "A5-O5-1: non-finite vertex at {sw}x{sh}"
+                );
+                let px = (v.pos[0] + 1.0) * 0.5 * sw;
+                let py = (1.0 - v.pos[1]) * 0.5 * sh;
+                assert!(
+                    px >= -0.25 && px <= sw + 0.25 && py >= -0.25 && py <= sh + 0.25,
+                    "A5-O5-1: vertex ({px:.2}, {py:.2}) escaped viewport {sw}x{sh}"
+                );
+            }
+            // Specifically verify Debug Data text at `320x200` stays inside its `w = 54.0` right panel!
+            if (sw - 320.0).abs() < 1.0 && (sh - 200.0).abs() < 1.0 {
+                let mut vs_d = Vec::new();
+                let mut is_d = Vec::new();
+                let mut bd = HudBatch::new_for_test(sw, sh, &mut vs_d, &mut is_d);
+                draw_directorscut_overlay(
+                    &mut bd,
+                    &DirectorsCutOverlay {
+                        active: true,
+                        debug_data: Some(DcHudDebugData::default()),
+                        ..Default::default()
+                    },
+                    &atlas,
+                    sw,
+                    sh,
+                );
+                let dx0 = (sw - 0.29 * sh).clamp(0.0, sw - (0.27 * sh).min(sw));
+                let dx1 = dx0 + (0.27 * sh).min(sw);
+                for v in &vs_d {
+                    let px = (v.pos[0] + 1.0) * 0.5 * sw;
+                    let py = (1.0 - v.pos[1]) * 0.5 * sh;
+                    assert!(
+                        px >= dx0 - 0.25 && px <= dx1 + 0.25 && py >= -0.25 && py <= sh + 0.25,
+                        "A5-O5-1: Debug Data vertex ({px:.2}, {py:.2}) escaped panel [{dx0:.2}..{dx1:.2}] at 320x200"
+                    );
+                }
+            }
+        }
     }
 }
