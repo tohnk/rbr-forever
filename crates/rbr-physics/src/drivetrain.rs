@@ -7945,22 +7945,30 @@ mod rpl_damage_snapshot_tests {
             st_ac.auto_clutch_pedal
         );
 
-        // `A2-O5-6`: Unloaded engine under severe oil-starvation friction in Neutral must drop below
-        // `stall_omega` and genuinely stall (not pin at `idle_omega * 0.5`), and non-NGP
-        // (`engine_type_ngp & 2 == 0`) uses `stall_omega = 40.0 rad/s`.
-        let mut st_un = PowertrainState::new(&cfg);
+        // `A2-O5-6` / `R1-A2-1`: Alive unloaded NGP engine (`engine_type_ngp = 2`, `oil_level = 0.20 >= 0.101`,
+        // `damage.engine_alive == true`) under severe oil-starvation friction in Neutral must drop below
+        // `stall_omega = 0.5 * idle_omega` and genuinely stall (not pin at `idle_omega * 0.5` as pre-599a975
+        // did while `engine_alive && !stalled`), over-rev above `1.12 * rev_limit` must not be clamped,
+        // and non-NGP (`engine_type_ngp & 2 == 0`) uses `stall_omega = 40.0 rad/s`.
+        let mut cfg_ngp = cfg.clone();
+        cfg_ngp.engine.engine_type_ngp = 2;
+        cfg_ngp.engine.is_ngp_engine = true;
+        cfg_ngp.engine.idle_rpm = 1200.0;
+        let idle_omega_ngp = cfg_ngp.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
+        let mut st_un = PowertrainState::new(&cfg_ngp);
         st_un.current_gear = 1;
         st_un.target_gear = 1;
-        st_un.engine_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM * 0.55;
+        st_un.engine_omega = idle_omega_ngp * 0.55;
+        st_un.omega_smooth = st_un.engine_omega;
         let mut dmg_un = VehicleDamageState {
-            oil_level: 0.05, // triggers severe oil starvation friction
-            oil_pump_health: 0.2,
-            cylinder_damage: [0.8, 0.8, 0.0, 0.0], // weak power while staying engine_alive
+            oil_level: 0.20, // >= 0.101 so `damage.engine_alive` stays `true`!
+            oil_pump_health: 0.12, // triggers severe oil-starvation drag while staying >= 0.10
+            cylinder_damage: [0.8, 0.8, 0.0, 0.0], // 2 dead cyls (< 3) so `engine_alive` stays true
             ..VehicleDamageState::default()
         };
         for _ in 0..300 {
             let _ = step_powertrain(
-                &cfg,
+                &cfg_ngp,
                 &mut st_un,
                 &mut dmg_un,
                 PowertrainStepInput {
@@ -7972,10 +7980,67 @@ mod rpl_damage_snapshot_tests {
             );
         }
         assert!(
-            st_un.stalled && st_un.engine_omega < cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM * 0.5,
-            "A2-O5-6: Neutral starved engine must drop below stall_omega and stall (stalled={}, omega={:.2})",
+            dmg_un.engine_alive,
+            "R1-A2-1: test precondition violated — engine_alive must remain true (oil_level={:.3})",
+            dmg_un.oil_level
+        );
+        assert!(
+            st_un.stalled && st_un.engine_omega < idle_omega_ngp * 0.5,
+            "A2-O5-6/R1-A2-1: alive Neutral starved NGP engine must drop below 0.5*idle_omega and stall (stalled={}, omega={:.2}, half_idle={:.2})",
             st_un.stalled,
-            st_un.engine_omega
+            st_un.engine_omega,
+            idle_omega_ngp * 0.5
+        );
+        // Mechanical over-rev above `rev_limit * 1.12` must NOT be clipped by artificial `1.08`/`1.12` clamps:
+        let rev_lim_omega = cfg_ngp.engine.rpm_limit * RAD_PER_SEC_PER_RPM;
+        let mut st_or_dis = PowertrainState::new(&cfg_ngp);
+        st_or_dis.current_gear = 1;
+        st_or_dis.target_gear = 1;
+        st_or_dis.engine_omega = rev_lim_omega * 1.25;
+        st_or_dis.omega_smooth = st_or_dis.engine_omega;
+        let mut dmg_or = VehicleDamageState::default();
+        let _ = step_powertrain(
+            &cfg_ngp,
+            &mut st_or_dis,
+            &mut dmg_or,
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 1.0,
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_or_dis.engine_omega > rev_lim_omega * 1.15,
+            "R1-A2-1: disengaged mechanical over-rev must not be clipped to 1.08*rev_limit (omega={:.2}, limit*1.15={:.2})",
+            st_or_dis.engine_omega,
+            rev_lim_omega * 1.15
+        );
+        let mut st_or_eng = PowertrainState::new(&cfg_ngp);
+        st_or_eng.current_gear = 2;
+        st_or_eng.target_gear = 2;
+        st_or_eng.gear_engaged = true;
+        st_or_eng.engine_omega = rev_lim_omega * 1.25;
+        st_or_eng.omega_smooth = st_or_eng.engine_omega;
+        let ratio_1 = cfg_ngp.drive.gear_ratios[2].abs() * cfg_ngp.drive.final_drive_ratio;
+        let w_fast = st_or_eng.engine_omega / ratio_1;
+        let _ = step_powertrain(
+            &cfg_ngp,
+            &mut st_or_eng,
+            &mut dmg_or,
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 0.0,
+                wheel_omega: [w_fast; 4],
+                dt: 1.0 / 300.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_or_eng.engine_omega > rev_lim_omega * 1.15,
+            "R1-A2-1: engaged mechanical over-rev must not be clipped to 1.12*rev_limit (omega={:.2}, limit*1.15={:.2})",
+            st_or_eng.engine_omega,
+            rev_lim_omega * 1.15
         );
         // Non-NGP (`engine_type_ngp = 0`, `idle_rpm = 1200 -> 0.5*idle = 62.8 > 40.0`): at `omega = 50.0`,
         // `low_rpm_steps` must stay `0` because `50.0 >= 40.0`.

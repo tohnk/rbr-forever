@@ -1024,6 +1024,23 @@ impl<A> DrivingRig<A> {
                 && self.session.outside_assistance_flip_mode.is_some())
             || self.redbull_cam_active
     }
+
+    /// Returns the exact retail camera mode ID (`RBR!0x0049bc9f` Mode 8 Rescue Heli,
+    /// `RBR!0x00487faa` Mode 13 Spectator Car-Flip, `RBR!0x0059fcb0` Mode 7 `"redbull_cam"`)
+    /// when a scripted/cinematic camera owns the view (`R1-A3a-1`).
+    fn cinematic_retail_camera_mode_id(&self) -> Option<u32> {
+        if self.session.is_rescue_helicopter_active() {
+            Some(8)
+        } else if self.session.outside_assistance_flip_active
+            && self.session.outside_assistance_flip_mode.is_some()
+        {
+            Some(13)
+        } else if self.redbull_cam_active {
+            Some(7)
+        } else {
+            None
+        }
+    }
 }
 
 struct ReplayRig<A = Option<AudioEngine>> {
@@ -1628,18 +1645,19 @@ fn cycle_drive_camera_mode(
 }
 
 /// Retail legacy `.eng` / `CDXTurbo` / wall-reflection camera loudness scale
-/// (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`, `A3a-O5-1`):
+/// (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`, `A3a-O5-1`, `R1-A3a-1`):
 /// - `1.0` (`[0x795e14]`) for camera modes `0..=8` (`FreeFly`, `Chase`, `ChaseFar`, `Bumper`,
-///   `Bonnet`, `Cockpit`, `Backseat`, `TracksideTv`, `Heli`, and CamHack custom driving cams)
-/// - `0.8` (`[0x72f610]`) for camera modes `>= 9` (`TopDown`, `DrivelineFlyIn`) and external
-///   scripted/cinematic cameras outside modes `0..=8`.
+///   `Bonnet`, `Cockpit`, `Backseat`, `TracksideTv`, Mode-7 `"redbull_cam"`, Mode-8 Rescue Heli,
+///   and CamHack custom driving cams)
+/// - `0.8` (`[0x72f610]`) strictly for camera modes `>= 9` (`TopDown` 9, `DrivelineFlyIn` 11,
+///   Mode-13 Spectator Car-Flip).
 const fn retail_engine_cam_scale_for_mode(
     eff_cam_mode: DriveCameraMode,
-    external_cinematic_cam: bool,
+    cinematic_mode_override: Option<u32>,
     custom_cam_interior: Option<bool>,
 ) -> f32 {
-    if external_cinematic_cam {
-        return 0.8;
+    if let Some(mode_id) = cinematic_mode_override {
+        return if mode_id <= 8 { 1.0 } else { 0.8 };
     }
     if custom_cam_interior.is_some() {
         return 1.0;
@@ -16643,7 +16661,7 @@ impl ViewerApp {
                         );
                     let replay_engine_cam_scale = retail_engine_cam_scale_for_mode(
                         eff_replay_cam_mode,
-                        dc_active,
+                        dc_active.then_some(0),
                         replay_custom_cam.as_ref().map(|c| !c.show_exterior),
                     );
                     audio.set_engine_cam_scale(replay_engine_cam_scale);
@@ -17474,6 +17492,7 @@ impl ViewerApp {
 
             let wheel_surfs = wheel_surface_types(rig);
             let external_cinematic_cam = rig.is_external_cinematic_cam();
+            let cinematic_mode_id = rig.cinematic_retail_camera_mode_id();
             let drive_custom_cam_pre = self
                 .active_custom_camera
                 .as_deref()
@@ -18424,7 +18443,7 @@ impl ViewerApp {
                 ));
                 let live_engine_cam_scale = retail_engine_cam_scale_for_mode(
                     eff_live_cam_mode,
-                    external_cinematic_cam,
+                    cinematic_mode_id,
                     drive_custom_cam.map(|c| !c.show_exterior),
                 );
                 audio.set_engine_cam_scale(live_engine_cam_scale);
@@ -19527,6 +19546,28 @@ impl ViewerApp {
                     // `SteerRight`, `Handbrake`, `Clutch`, `IgnitionStarter`) MUST always enter
                     // `keys_down` and take precedence over `Digit1..4` and hardcoded hotkeys!
                     if self.input_mgr.is_bound_held_action(code) {
+                        self.keys_down.insert(code);
+                        return false;
+                    }
+                    // `R1-A6-1`: In `FreeFly`, camera movement keys (`W/A/S/D/E/Q`, where default
+                    // `ShiftUp = KeyE` / `ShiftDown = KeyQ`) MUST enter `keys_down` so vertical
+                    // and planar fly movement work without triggering discrete driving actions
+                    // (except `CycleCamera`, which still exits `FreeFly` on `!repeat`).
+                    if self
+                        .rig
+                        .as_ref()
+                        .is_some_and(|r| r.cam_mode == DriveCameraMode::FreeFly)
+                        && matches!(
+                            code,
+                            KeyCode::KeyW
+                                | KeyCode::KeyA
+                                | KeyCode::KeyS
+                                | KeyCode::KeyD
+                                | KeyCode::KeyE
+                                | KeyCode::KeyQ
+                        )
+                        && !self.input_mgr.matches_action(BindAction::CycleCamera, code)
+                    {
                         self.keys_down.insert(code);
                         return false;
                     }
@@ -37489,28 +37530,31 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
 
     #[test]
     fn outer_r4_a6_o4_1_5_6_and_a3_o4_4_viewer_invariants() {
-        // 1. `A3a-O5-1` (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`):
-        //    camera modes `0..=8` & custom driving cameras use `1.0`; modes `>= 9` & external cinematics use `0.8`.
-        for (mode, ext_cin, custom_int, expected) in [
-            (super::DriveCameraMode::Bumper, false, None, 1.0),
-            (super::DriveCameraMode::Bonnet, false, None, 1.0),
-            (super::DriveCameraMode::Cockpit, false, None, 1.0),
-            (super::DriveCameraMode::Backseat, false, None, 1.0),
-            (super::DriveCameraMode::Chase, false, None, 1.0),
-            (super::DriveCameraMode::ChaseFar, false, None, 1.0),
-            (super::DriveCameraMode::TracksideTv, false, None, 1.0),
-            (super::DriveCameraMode::TracksideHero, false, None, 1.0),
-            (super::DriveCameraMode::FreeFly, false, None, 1.0),
-            (super::DriveCameraMode::TopDown, false, None, 0.8),
-            (super::DriveCameraMode::DrivelineFlyIn, false, None, 0.8),
-            (super::DriveCameraMode::Cockpit, true, None, 0.8),
-            (super::DriveCameraMode::Chase, false, Some(true), 1.0),
-            (super::DriveCameraMode::Cockpit, false, Some(false), 1.0),
+        // 1. `A3a-O5-1` / `R1-A3a-1` (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`):
+        //    camera modes `0..=8` (incl. Mode-7 `redbull_cam`, Mode-8 Rescue Heli, custom cams)
+        //    use `1.0`; strictly modes `>= 9` (`TopDown` 9, `DrivelineFlyIn` 11, Mode-13 Car-Flip) use `0.8`.
+        for (mode, cin_mode, custom_int, expected) in [
+            (super::DriveCameraMode::Bumper, None, None, 1.0),
+            (super::DriveCameraMode::Bonnet, None, None, 1.0),
+            (super::DriveCameraMode::Cockpit, None, None, 1.0),
+            (super::DriveCameraMode::Backseat, None, None, 1.0),
+            (super::DriveCameraMode::Chase, None, None, 1.0),
+            (super::DriveCameraMode::ChaseFar, None, None, 1.0),
+            (super::DriveCameraMode::TracksideTv, None, None, 1.0),
+            (super::DriveCameraMode::TracksideHero, None, None, 1.0),
+            (super::DriveCameraMode::FreeFly, None, None, 1.0),
+            (super::DriveCameraMode::TopDown, None, None, 0.8),
+            (super::DriveCameraMode::DrivelineFlyIn, None, None, 0.8),
+            (super::DriveCameraMode::TopDown, Some(7), None, 1.0), // Mode-7 `redbull_cam`
+            (super::DriveCameraMode::TopDown, Some(8), None, 1.0), // Mode-8 Rescue Heli
+            (super::DriveCameraMode::Cockpit, Some(13), None, 0.8), // Mode-13 Spectator Car-Flip
+            (super::DriveCameraMode::Chase, None, Some(true), 1.0),
+            (super::DriveCameraMode::Cockpit, None, Some(false), 1.0),
         ] {
             assert!(
-                (super::retail_engine_cam_scale_for_mode(mode, ext_cin, custom_int) - expected).abs()
+                (super::retail_engine_cam_scale_for_mode(mode, cin_mode, custom_int) - expected).abs()
                     < 1e-6,
-                "A3a-O5-1: unexpected engine_cam_scale for ({mode:?}, ext={ext_cin}, custom={custom_int:?})"
+                "A3a-O5-1/R1-A3a-1: unexpected engine_cam_scale for ({mode:?}, cin={cin_mode:?}, custom={custom_int:?})"
             );
         }
         // Retail `RBR!0x004b0db1..0x004b0de9` & `NGP.dll!0x100b37a5`: `DriveCameraMode::Bumper`
@@ -39695,6 +39739,40 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 !rig_ref.auto_shift,
                 "A6-O5-2: ShiftDown rebound to KeyM in FreeFly must NOT fall through to KeyM auto_shift toggle"
             );
+        }
+        // `R1-A6-1`: On default keybinds (`ShiftUp = KeyE`, `ShiftDown = KeyQ`), pressing `KeyE`/`KeyQ`
+        // in `FreeFly` MUST enter `app.keys_down` and move `app.camera.eye.y` up/down!
+        {
+            let def_binds = rbr_formats::profile::ControlBindings::default();
+            let saved_binds = app.menu.bindings.clone();
+            app.input_mgr.set_bindings(def_binds.clone());
+            app.keys_down.clear();
+            let y0 = app.camera.eye.y;
+            app.handle_key_input_headless(KeyCode::KeyE, ElementState::Pressed, false);
+            assert!(
+                app.keys_down.contains(&KeyCode::KeyE),
+                "R1-A6-1: default ShiftUp=KeyE in FreeFly must enter keys_down for +Y fly movement"
+            );
+            app.update_free_camera(0.2);
+            let y1 = app.camera.eye.y;
+            assert!(
+                y1 > y0 + 0.5,
+                "R1-A6-1: holding KeyE in FreeFly must move camera upward ({y0:.3} -> {y1:.3})"
+            );
+            app.handle_key_input_headless(KeyCode::KeyE, ElementState::Released, false);
+            app.handle_key_input_headless(KeyCode::KeyQ, ElementState::Pressed, false);
+            assert!(
+                app.keys_down.contains(&KeyCode::KeyQ),
+                "R1-A6-1: default ShiftDown=KeyQ in FreeFly must enter keys_down for -Y fly movement"
+            );
+            app.update_free_camera(0.2);
+            let y2 = app.camera.eye.y;
+            assert!(
+                y2 < y1 - 0.5,
+                "R1-A6-1: holding KeyQ in FreeFly must move camera downward ({y1:.3} -> {y2:.3})"
+            );
+            app.handle_key_input_headless(KeyCode::KeyQ, ElementState::Released, false);
+            app.input_mgr.set_bindings(saved_binds);
         }
 
         // 2. `A6-O5-3` (`RBR!0x00488a65`, `0x0048a1f0`): Look-back is disabled during Countdown

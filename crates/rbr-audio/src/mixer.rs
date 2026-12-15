@@ -527,7 +527,8 @@ pub struct AudioVehicleParams {
     pub wheel_slips: [f32; 4],
     /// Per-wheel vertical contact patch normal load in Newtons (`RBR!0x004d61be`, `Fz_N / 5000.0`).
     pub wheel_normal_loads_n: [f32; 4],
-    /// Per-wheel contact-patch slip velocity in m/s (`RBR!0x004d6245`, `slip_vel * 0.05 + v_mps * 0.1`).
+    /// Per-wheel longitudinal angular slip velocity in rad/s (`RBR!0x00532b31..0x00532f6c`:
+    /// `|v_hub_x / R - omega|`, feeding `CTireSnd` `spd_t = min(1, sv/40)` and `atten = min(1, hub*0.05 + sv*0.1)`).
     pub wheel_slip_vels_mps: [f32; 4],
     /// NGP `[NGP] tarmacSkidSoundThreshold` (`clamp(val, 10, 200) / 100.0`, static default `1.25`).
     pub tarmac_skid_threshold: f32,
@@ -556,10 +557,9 @@ pub struct AudioVehicleParams {
     /// Battery health scalar `[0.0, 1.0]` (`RBR!0x00506c90..0x00506d59` -> `NgpFmodDaemon.exe!0x14000b1eb`
     /// `A3-O4-3`): latched into FMOD `"battery"` only while engine is stopped & cranking.
     pub battery_health: f32,
-    /// Explicit retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `[0x4b1534]`, `A3-O4-4`:
-    /// `0.65` modes `3..=6` Bumper/Bonnet/Cockpit/Backseat, `0.05` modes `1/2` Chase/ChaseFar,
-    /// `0.125` modes `0/7/8/9+` FreeFly/TracksideTV/Heli/TopDown;
-    /// `<= 0.0` auto-derives `0.65` for `interior_view` and `0.125` for exterior).
+    /// Explicit retail legacy `.eng` camera loudness scale (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0`
+    /// `[esi+0x1d8]`, `A3a-O5-1`: `1.0` for modes `0..=8`, `0.8` for modes `>= 9` such as TopDown/FlyIn/
+    /// Mode-13 Car-Flip; `<= 0.0` defaults to `1.0`).
     pub engine_cam_scale: f32,
     /// True while playing back a Replay (`RBR!0x004aaf75` `[eax+0x728] == 8`, `A3-R4-BLK-1`),
     /// independent of `music_mode == MusicMode::Replay` (which is `MusicMode::Off` while unpaused
@@ -1942,7 +1942,8 @@ impl MixerState {
         self.exhaust_seq_id = seed & 3;
         self.exhaust_seq_step = 0;
         self.exhaust_seq_countdown_44k = 0.0;
-        let rpm_init = sanitize_f32(self.params.engine_rpm, 1100.0).clamp(500.0, 9000.0);
+        let min_rpm = sanitize_f32(self.params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
+        let rpm_init = sanitize_f32(self.params.engine_rpm, 1100.0).clamp(min_rpm, 9000.0);
         self.exhaust_seq_prev_rpm_int = rpm_init as i32;
         self.exhaust_seq_last_raw_rpm = rpm_init;
     }
@@ -5111,8 +5112,10 @@ mod tests {
             assert_eq!(l_neut, 0.0, "A3a-O5-3: Neutral fallback trans must be silent");
         }
 
-        // `A3a-O5-2`: Neutral `trans_teeth_1 == 0` is preserved (NOT clamped to 1) and
-        // `CDXTransmission` uses raw `wheel_avg_omega` * `FinalDrive.Pinion=9` (NOT `* 4.1` * `13`).
+        // `A3a-O5-2` / `R1-A3a-4`: Neutral `trans_teeth_1 == 0` is preserved (NOT clamped to 1),
+        // driving `EngineSynth` Ch1 at minimum `0.125` pitch (`raw_hz1 = 0 -> 1 -> 0.125`), and
+        // Ch2 uses raw `wheel_avg_omega * FinalDrive.Pinion` (NOT `* 4.1` * `13`, so high speeds
+        // do not prematurely saturate to `4.0`!).
         {
             let p_san = sanitize_params(AudioVehicleParams {
                 trans_teeth_1: 0,
@@ -5122,6 +5125,94 @@ mod tests {
             assert_eq!(p_san.trans_teeth_1, 0, "A3a-O5-2: trans_teeth_1=0 must survive sanitize_params");
             assert_eq!(default_retail_gear_pinion(1), 0);
             assert_eq!(default_retail_gear_pinion(2), 13);
+
+            // Use a 1-cycle ramp clip so step-to-step phase advance directly reveals playback pitch ratio!
+            let trans_clip = AudioClip {
+                sample_rate: 48_000,
+                samples: (0..1024).map(|i| i as f32 / 1024.0).collect(),
+            };
+            let mut synth_t0 = EngineSynth::from_dc_pcm_for_test(0.0);
+            synth_t0.attach_trans_loop_for_test(trans_clip.clone());
+            let mut synth_t24 = EngineSynth::from_dc_pcm_for_test(0.0);
+            synth_t24.attach_trans_loop_for_test(trans_clip.clone());
+            let p_base = AudioVehicleParams {
+                engine_rpm: 6000.0,
+                interior_view: true,
+                has_trans_telemetry: true,
+                trans_torque_nm: 300.0,
+                trans_omega_in_rad_s: 6000.0 * std::f32::consts::TAU / 60.0,
+                trans_omega_out_rad_s: 0.0, // isolate Ch1 (`trans_eng_loop`) pitch!
+                trans_teeth_1: 0,
+                trans_teeth_2: 0,
+                ..AudioVehicleParams::default()
+            };
+            let mut p_24 = p_base;
+            p_24.trans_teeth_1 = 24;
+            let mut prev0 = 0.0f32;
+            let mut prev24 = 0.0f32;
+            let mut sum_d0 = 0.0f32;
+            let mut sum_d24 = 0.0f32;
+            for i in 0..64 {
+                let (s0, _, _) = synth_t0.next_stereo_sample_attenuated(
+                    &p_base, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+                );
+                let (s24, _, _) = synth_t24.next_stereo_sample_attenuated(
+                    &p_24, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+                );
+                if i > 4 {
+                    sum_d0 += (s0 - prev0).abs();
+                    sum_d24 += (s24 - prev24).abs();
+                }
+                prev0 = s0;
+                prev24 = s24;
+            }
+            // At `trans_teeth_1 = 0`, Ch1 pitch is `0.125`, whereas at `24` & `6000 RPM` it is `~1.62` (>5x faster!).
+            assert!(
+                sum_d24 > sum_d0 * 5.0,
+                "R1-A3a-4: trans_teeth_1=0 must step Ch1 at 0.125x pitch vs trans_teeth_1=24 (d0={sum_d0:.5}, d24={sum_d24:.5})"
+            );
+            // Ch2 (`trans_diff_loop`): isolate Ch2 with `trans_teeth_1 = 0, trans_omega_in_rad_s = 0`
+            // and sweep raw `wheel_avg_omega = 120 -> 240 rad/s` at `FinalDrive = 9` (pitch `0.23 -> 0.46`,
+            // NOT saturated at `4.0` as the old `* 4.1 * 13` bug did!).
+            let mut synth_d_lo = EngineSynth::from_dc_pcm_for_test(0.0);
+            synth_d_lo.attach_trans_loop_for_test(trans_clip.clone());
+            let mut synth_d_hi = EngineSynth::from_dc_pcm_for_test(0.0);
+            synth_d_hi.attach_trans_loop_for_test(trans_clip);
+            let p_d_lo = AudioVehicleParams {
+                interior_view: true,
+                has_trans_telemetry: true,
+                trans_torque_nm: 300.0,
+                trans_omega_in_rad_s: 0.0,
+                trans_omega_out_rad_s: 120.0,
+                trans_teeth_1: 0,
+                trans_teeth_2: 9,
+                ..AudioVehicleParams::default()
+            };
+            let p_d_hi = AudioVehicleParams {
+                trans_omega_out_rad_s: 240.0,
+                ..p_d_lo
+            };
+            let mut d_lo = 0.0f32;
+            let mut d_hi = 0.0f32;
+            let (mut pl, mut ph) = (0.0f32, 0.0f32);
+            for i in 0..64 {
+                let (sl, _, _) = synth_d_lo.next_stereo_sample_attenuated(
+                    &p_d_lo, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+                );
+                let (sh, _, _) = synth_d_hi.next_stereo_sample_attenuated(
+                    &p_d_hi, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+                );
+                if i > 4 {
+                    d_lo += (sl - pl).abs();
+                    d_hi += (sh - ph).abs();
+                }
+                pl = sl;
+                ph = sh;
+            }
+            assert!(
+                d_hi > d_lo * 1.4,
+                "R1-A3a-4: Ch2 diff pitch must scale linearly from 120->240 rad/s (not saturate at 4.0): lo={d_lo:.5}, hi={d_hi:.5}"
+            );
         }
 
         let measure_rms = |s: &[f32]| -> f32 {
@@ -5216,7 +5307,9 @@ mod tests {
             );
         }
 
-        // `A3a-O5-6`: Gradual `+8 RPM/block` acceleration (`< 25 RPM`) must cancel active ExhaustPop sequence!
+        // `A3a-O5-6` / `R1-A3a-3` / `R1-A3a-4`: Fractional steady RPM (`4000.6`) across repeated RT
+        // blocks must NOT self-cancel, NGP `engine_min_rpm = 900.0` trigger at `750.0` must NOT
+        // self-cancel (`R1-A3a-3`), and gradual `+8 RPM/block` acceleration (`< 25 RPM`) MUST cancel!
         {
             let mut mx = MixerState::new(
                 sr,
@@ -5229,15 +5322,28 @@ mod tests {
                 ..AmbientAudioClips::default()
             });
             mx.prepare(sr);
-            mx.params.engine_rpm = 4000.0;
+            mx.params.engine_min_rpm = 900.0; // NGP 1200 RPM idle -> 0.75 * 1200 = 900
+            mx.params.engine_rpm = 750.0;
             mx.trigger_exhaust_pop_sequence(0);
             assert!(mx.exhaust_seq_active);
             let mut blk = vec![0.0f32; 256 * 2];
-            // Repeating same RPM (4000.0) keeps pop sequence alive.
             mx.mix_interleaved(&mut blk, 2);
-            assert!(mx.exhaust_seq_active, "A3a-O5-6: steady RPM must not cancel pop sequence");
+            assert!(
+                mx.exhaust_seq_active,
+                "R1-A3a-3: triggering below engine_min_rpm=900 must clamp rpm_init to engine_min_rpm and not self-cancel"
+            );
+
+            mx.exhaust_seq_active = false;
+            mx.params.engine_rpm = 4000.6;
+            mx.trigger_exhaust_pop_sequence(0);
+            assert!(mx.exhaust_seq_active);
+            // Repeating fractional `4000.6` (`> 4000`) across multiple RT blocks keeps pop sequence alive
+            // (`R1-A3a-4`: discriminates `exhaust_seq_last_raw_rpm` RT-repeat guard!).
+            mx.mix_interleaved(&mut blk, 2);
+            mx.mix_interleaved(&mut blk, 2);
+            assert!(mx.exhaust_seq_active, "A3a-O5-6/R1-A3a-4: repeated fractional 4000.6 RPM must not cancel pop sequence");
             // Gradual +8 RPM rise must immediately cancel `exhaust_seq_active` (`RBR!0x004b086f`).
-            mx.params.engine_rpm = 4008.0;
+            mx.params.engine_rpm = 4008.6;
             mx.mix_interleaved(&mut blk, 2);
             assert!(
                 !mx.exhaust_seq_active,

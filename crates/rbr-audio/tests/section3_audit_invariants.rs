@@ -2006,8 +2006,8 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         };
         let (pl_i, pl_v) = find_refl_peak(0, exp_l - 64, exp_l + 64);
         let (pr_i, pr_v) = find_refl_peak(1, exp_r - 64, exp_r + 64);
-        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0e47`) scales legacy engine+reflection
-        // amplitude by `0.125` vs `1.0`, yielding ~`0.00117` peak at exact `(1632, 2208)` arrival taps.
+        // Retail `RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` (`A3a-O5-1`): camera modes `0..=8` use
+        // `cam_scale = 1.0`, yielding clear reflection arrival peaks at exact `(1632, 2208)` taps.
         assert!(
             pl_v > 0.0005 && pr_v > 0.0005 && (pl_i as isize - exp_l as isize).abs() <= 16 && (pr_i as isize - exp_r as isize).abs() <= 16,
             "engine wall reflections @ {sr} Hz must arrive at ~({exp_l}, {exp_r}), got L=({pl_i}, {pl_v:.5}) R=({pr_i}, {pr_v:.5})"
@@ -9524,8 +9524,8 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
         m_door.mix_interleaved(&mut dbuf, 2);
         let dl = rms(&dbuf[4096..].iter().step_by(2).copied().collect::<Vec<_>>());
         let dr = rms(&dbuf[4096..].iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
-        // `A3-O4-2`/`A3-O4-4`: removing spurious `0.62` on `eng_l/eng_r` keeps both cabin engine and
-        // detached-door bleed on the same `0.65` interior `cam_scale` (`L/R ≈ 1.10`).
+        // `A3-O4-2`/`A3a-O5-1`: removing spurious `0.62` on `eng_l/eng_r` keeps cabin engine and
+        // detached-door bleed aligned at retail `cam_scale = 1.0` (`L/R > 1.05`).
         assert!(
             dl > dr * 1.05,
             "RA2-4: detached left door must leak engine into left cabin channel (L={dl:.4}, R={dr:.4})"

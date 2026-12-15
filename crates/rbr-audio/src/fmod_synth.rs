@@ -847,7 +847,7 @@ impl FmodVoiceLayer {
             }
             self.mod_parent_rand_vol_db = parent_vol_db;
             self.mod_parent_rand_pitch_st = parent_pitch_st;
-            self.mod_rand_vol_db = (parent_vol_db + child_vol_db).clamp(-80.0, 12.0);
+            self.mod_rand_vol_db = clamp_mod_vol_db(parent_vol_db + child_vol_db);
             self.mod_rand_pitch_st = (parent_pitch_st + child_pitch_st).clamp(-24.0, 24.0);
             start_offset_pct = so_pct;
         } else if !self.prob_passed {
@@ -915,7 +915,7 @@ impl FmodVoiceLayer {
         mods.reset_variant_child_ahdsrs(self.instrument_index, next_si);
         let (child_vol_db, child_pitch_st, child_so_pct) =
             mods.sample_variant_child_randomizers(self.instrument_index, next_si);
-        self.mod_rand_vol_db = (self.mod_parent_rand_vol_db + child_vol_db).clamp(-80.0, 12.0);
+        self.mod_rand_vol_db = clamp_mod_vol_db(self.mod_parent_rand_vol_db + child_vol_db);
         self.mod_rand_pitch_st =
             (self.mod_parent_rand_pitch_st + child_pitch_st).clamp(-24.0, 24.0);
         child_so_pct
@@ -1851,6 +1851,7 @@ struct CompiledAhdsrMod {
     final_db: f32,
     vol_map: Option<FmodMap>,
     vol_map_zero: f32,
+    is_unit_db: bool,
     base_attack_s: f32,
     attack_s: f32,
     hold_s: f32,
@@ -1925,14 +1926,20 @@ impl CompiledAhdsrMod {
     }
 
     /// Converts internal fader-space envelope value back to output dB via `MAP(x) - MAP(0.0)`
-    /// (`fmodstudio.dll!0x1800182cf..0x1800182ec`, `0x1800178a7..0x18001791d`, `A3b-O5-2`).
+    /// and applies FMOD's `-80 dB -> -FLT_MAX (-1000 dB)` silence clamp unconditionally whenever
+    /// `is_unit_db` (`unit == 1`), regardless of whether `vol_map` is present
+    /// (`fmodstudio.dll!0x1800182cf..0x1800182ec`, `0x1800178a7..0x18001791d`, `A3b-O5-2`, `R1-A3b-1`).
     #[inline]
     fn map_to_output(&self, raw_val: f32) -> f32 {
-        if let Some(m) = &self.vol_map {
-            let out = m.eval(raw_val) - self.vol_map_zero;
-            if out <= -80.0 { -1000.0 } else { out }
+        let out = if let Some(m) = &self.vol_map {
+            m.eval(raw_val) - self.vol_map_zero
         } else {
             raw_val
+        };
+        if self.is_unit_db && out <= -80.0 {
+            -1000.0
+        } else {
+            out
         }
     }
 
@@ -1956,6 +1963,7 @@ struct CompiledLfoMod {
     direction: f32,
     vol_map: Option<FmodMap>,
     vol_map_zero: f32,
+    is_unit_db: bool,
     initial_phase: f32,
     phase: f32,
     /// Last output value computed by `step_layer_mod` on the current sample (reused by
@@ -1986,11 +1994,15 @@ impl CompiledLfoMod {
             _ => 0.0,
         };
         let fader = (raw + self.direction * 0.01) * self.depth * 0.5;
-        if let Some(m) = &self.vol_map {
-            let out = m.eval(fader) - self.vol_map_zero;
-            if out <= -80.0 { -1000.0 } else { out }
+        let out = if let Some(m) = &self.vol_map {
+            m.eval(fader) - self.vol_map_zero
         } else {
             fader
+        };
+        if self.is_unit_db && out <= -80.0 {
+            -1000.0
+        } else {
+            out
         }
     }
 
@@ -2007,6 +2019,7 @@ struct CompiledRandomMod {
     property_id: u32,
     vol_map: Option<FmodMap>,
     vol_map_zero: f32,
+    is_unit_db: bool,
     min_val: f32,
     max_val: f32,
 }
@@ -2027,6 +2040,7 @@ impl CompiledRandomMod {
                 property_id: b.property_id,
                 vol_map,
                 vol_map_zero,
+                is_unit_db: true,
                 min_val,
                 max_val,
             }
@@ -2039,6 +2053,7 @@ impl CompiledRandomMod {
                 property_id: b.property_id,
                 vol_map: None,
                 vol_map_zero: 0.0,
+                is_unit_db: false,
                 min_val: -0.5 * amt,
                 max_val: 0.5 * amt,
             }
@@ -2048,12 +2063,28 @@ impl CompiledRandomMod {
     #[inline]
     fn draw_value(&self, u: f32) -> f32 {
         let x = self.min_val + (self.max_val - self.min_val) * u;
-        if let Some(m) = &self.vol_map {
-            let out = m.eval(x) - self.vol_map_zero;
-            if out <= -80.0 { -1000.0 } else { out }
+        let out = if let Some(m) = &self.vol_map {
+            m.eval(x) - self.vol_map_zero
         } else {
             x
+        };
+        if self.is_unit_db && out <= -80.0 {
+            -1000.0
+        } else {
+            out
         }
+    }
+}
+
+/// Preserves FMOD Studio's `-FLT_MAX` (`-1000.0`) silence sentinel across Volume Randomizer
+/// accumulators so positive base/trim/co-modulator dB never resurrects a `-80 dB` silence draw
+/// (`fmodstudio.dll!0x1800178d0..0x1800178f0`, `R1-A3b-1`).
+#[inline]
+fn clamp_mod_vol_db(db: f32) -> f32 {
+    if db <= -80.0 {
+        -1000.0
+    } else {
+        db.clamp(-80.0, 12.0)
     }
 }
 
@@ -2156,6 +2187,7 @@ impl EventModulatorRuntime {
                         final_db,
                         vol_map,
                         vol_map_zero,
+                        is_unit_db: b.modulator.unit == 1,
                         base_attack_s,
                         attack_s: base_attack_s,
                         hold_s: (sanitize_f32(hold_time_ms, 0.0).max(0.0)) * 0.001,
@@ -2225,6 +2257,7 @@ impl EventModulatorRuntime {
                             direction: sanitize_f32(direction, 0.0),
                             vol_map,
                             vol_map_zero,
+                            is_unit_db: b.modulator.unit == 1,
                             initial_phase,
                             phase: initial_phase,
                             last_step_val: None,
@@ -2261,7 +2294,7 @@ impl EventModulatorRuntime {
                 _ => {}
             }
         }
-        self.cont_rand_vol_db = vol_db.clamp(-80.0, 12.0);
+        self.cont_rand_vol_db = clamp_mod_vol_db(vol_db);
         self.cont_rand_pitch_st = pitch_st.clamp(-12.0, 12.0);
     }
 
@@ -2278,6 +2311,7 @@ impl EventModulatorRuntime {
             a.last_step_db = None;
         }
         for l in &mut self.lfos {
+            l.live_rate_hz = l.base_rate_hz;
             l.phase = l.initial_phase;
             l.last_step_val = None;
         }
@@ -2437,7 +2471,7 @@ impl EventModulatorRuntime {
             }
         }
         (
-            vol_db.clamp(-80.0, 12.0),
+            clamp_mod_vol_db(vol_db),
             pitch_st.clamp(-24.0, 24.0),
             start_offset_pct.clamp(0.0, 99.0),
         )
@@ -2539,9 +2573,9 @@ impl EventModulatorRuntime {
         }
         (
             prob_pct,
-            parent_vol_db.clamp(-80.0, 12.0),
+            clamp_mod_vol_db(parent_vol_db),
             parent_pitch_st.clamp(-24.0, 24.0),
-            child_vol_db.clamp(-80.0, 12.0),
+            clamp_mod_vol_db(child_vol_db),
             child_pitch_st.clamp(-24.0, 24.0),
             start_offset_pct.clamp(0.0, 99.0),
         )
@@ -2559,7 +2593,7 @@ impl EventModulatorRuntime {
             self.sample_layer_trigger_split(inst_idx, sample_idx, p, base_prob_pct);
         (
             prob,
-            (pv + cv).clamp(-80.0, 12.0),
+            clamp_mod_vol_db(pv + cv),
             (pp + cp).clamp(-24.0, 24.0),
             so,
         )
@@ -2602,7 +2636,7 @@ impl EventModulatorRuntime {
         }
         (
             prob_pct,
-            vol_db.clamp(-80.0, 12.0),
+            clamp_mod_vol_db(vol_db),
             pitch_st.clamp(-24.0, 24.0),
             start_offset_pct.clamp(0.0, 99.0),
         )
@@ -2873,19 +2907,33 @@ impl EventModulatorRuntime {
         (gain, pitch)
     }
 
-    /// Returns initial per-voice LFO phases copied from `l.initial_phase` for a newly triggered
-    /// discrete voice (`A3b-O5-3`, zero RT heap allocations).
+    /// Returns initial per-voice LFO phases packed over LFOs matching `(inst_idx, sample_idx)`
+    /// (`A3b-O5-3`, `R1-A3b-2`: zero RT heap allocations and supports >8 total event LFOs cleanly).
     #[inline]
-    fn initial_discrete_lfo_phases(&self) -> [f32; MAX_DISCRETE_VOICE_LFOS] {
+    fn initial_discrete_lfo_phases(
+        &self,
+        inst_idx: usize,
+        sample_idx: usize,
+    ) -> [f32; MAX_DISCRETE_VOICE_LFOS] {
         let mut phases = [0.0f32; MAX_DISCRETE_VOICE_LFOS];
-        for (slot, l) in phases.iter_mut().zip(&self.lfos) {
-            *slot = l.initial_phase;
+        let mut slot = 0usize;
+        for l in &self.lfos {
+            if (l.instrument_index.is_none() || l.instrument_index == Some(inst_idx))
+                && l.sample_index.is_none_or(|si| si == sample_idx)
+            {
+                if slot < MAX_DISCRETE_VOICE_LFOS {
+                    phases[slot] = l.initial_phase;
+                    slot += 1;
+                } else {
+                    break;
+                }
+            }
         }
         phases
     }
 
     /// Evaluates active discrete-voice AHDSR (`pid=0,1`) and independent per-voice LFO (`pid=0,1`)
-    /// modulators and advances the voice's own LFO phases by one sample (`A3b-O1-2`, `A3b-O5-3`).
+    /// modulators and advances the voice's own LFO phases by one sample (`A3b-O1-2`, `A3b-O5-3`, `R1-A3b-2`).
     #[inline]
     fn eval_and_step_discrete_mod_gain_pitch(
         &self,
@@ -2913,13 +2961,15 @@ impl EventModulatorRuntime {
                 }
             }
         }
-        for (idx, l) in self.lfos.iter().enumerate() {
+        let mut lfo_slot = 0usize;
+        for l in &self.lfos {
             if (l.instrument_index.is_none() || l.instrument_index == Some(inst_idx))
                 && l.sample_index.is_none_or(|si| si == sample_idx)
             {
-                let ph = if idx < MAX_DISCRETE_VOICE_LFOS {
-                    let cur = voice_lfo_phases[idx];
-                    voice_lfo_phases[idx] = (cur + l.live_rate_hz * dt).rem_euclid(1.0);
+                let ph = if lfo_slot < MAX_DISCRETE_VOICE_LFOS {
+                    let cur = voice_lfo_phases[lfo_slot];
+                    voice_lfo_phases[lfo_slot] = (cur + l.live_rate_hz * dt).rem_euclid(1.0);
+                    lfo_slot += 1;
                     cur
                 } else {
                     (l.initial_phase + elapsed_s * l.live_rate_hz).rem_euclid(1.0)
@@ -5752,7 +5802,8 @@ impl FmodDiscreteRuntime {
                 output_track: inst.output_track,
                 trigger_params: *p,
                 trigger_gen,
-                lfo_phases: modulators.initial_discrete_lfo_phases(),
+                lfo_phases: modulators
+                    .initial_discrete_lfo_phases(inst.instrument_index, sample_idx),
             });
             triggered = true;
             if gain > 1e-5 {
@@ -8150,6 +8201,7 @@ mod unsorted_lookup_tests {
             direction,
             vol_map: None,
             vol_map_zero: 0.0,
+            is_unit_db: true,
             initial_phase: (phase_deg / 360.0).rem_euclid(1.0),
             phase: (phase_deg / 360.0).rem_euclid(1.0),
             last_step_val: None,
@@ -10033,6 +10085,7 @@ mod unsorted_lookup_tests {
                     property_id: 1,
                     vol_map: None,
                     vol_map_zero: 0.0,
+                    is_unit_db: false,
                     min_val: -6.0,
                     max_val: 6.0,
                 }], // targets raw_sample_idx=1 (pitch +/-6 st)
@@ -11614,6 +11667,189 @@ mod unsorted_lookup_tests {
         assert!(
             (ph1 - 0.75).abs() < 1e-5 && (ph0 - ph1).abs() > 0.2,
             "A3b-O5-3: discrete voices must hold independent per-voice LFO phases (v0={ph0:.4}, v1={ph1:.4})"
+        );
+
+        // 6. `R1-A3b-1`: (a) Unmapped (`map: None`) `unit == 1` AHDSR / LFO / Volume Randomizer
+        //    hitting `-80.0 dB` MUST return `-1000.0` silence sentinel;
+        //    (b) Randomizer accumulators preserve `-1000.0` so `+6 dB` trim/co-modulator stays silent!
+        let unmapped_rand = FmodEventModulatorBinding {
+            instrument_index: None,
+            sample_index: None,
+            property_id: 0,
+            map: None,
+            modulator: FmodModulator {
+                guid: FmodGuid([0xB1; 16]),
+                owner_guid: FmodGuid([0xB0; 16]),
+                property_id: 0,
+                unit: 1,
+                kind: FmodModulatorKind::Randomizer { amount: 80.0 },
+                param_curves: Vec::new(),
+            },
+        };
+        let unmapped_ahdsr = FmodEventModulatorBinding {
+            instrument_index: None,
+            sample_index: None,
+            property_id: 0,
+            map: None,
+            modulator: FmodModulator {
+                guid: FmodGuid([0xB2; 16]),
+                owner_guid: FmodGuid([0xB0; 16]),
+                property_id: 0,
+                unit: 1,
+                kind: FmodModulatorKind::Ahdsr {
+                    initial_value: -80.0,
+                    peak_value: 0.0,
+                    sustain_value: 0.0,
+                    final_value: -80.0,
+                    attack_time_ms: 100.0,
+                    hold_time_ms: 0.0,
+                    decay_time_ms: 0.0,
+                    release_time_ms: 0.0,
+                    attack_shape: 0.0,
+                    decay_shape: 0.0,
+                    release_shape: 0.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let unmapped_lfo = FmodEventModulatorBinding {
+            instrument_index: None,
+            sample_index: None,
+            property_id: 0,
+            map: None,
+            modulator: FmodModulator {
+                guid: FmodGuid([0xB3; 16]),
+                owner_guid: FmodGuid([0xB0; 16]),
+                property_id: 0,
+                unit: 1,
+                kind: FmodModulatorKind::Lfo {
+                    shape: 0,
+                    rate_hz: 1.0,
+                    depth: 80.0,
+                    phase_deg: -90.0, // sin = -1, direction = -100 -> -80 dB
+                    direction: -100.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let rt_unmapped =
+            EventModulatorRuntime::from_bindings(&[unmapped_rand, unmapped_ahdsr, unmapped_lfo], &[]);
+        assert_eq!(
+            rt_unmapped.randomizers[0].draw_value(0.0),
+            -1000.0,
+            "R1-A3b-1: unmapped unit==1 Randomizer at -80 dB must emit -1000.0 sentinel"
+        );
+        assert_eq!(
+            rt_unmapped.ahdsrs[0].eval_db(0.0),
+            -1000.0,
+            "R1-A3b-1: unmapped unit==1 AHDSR at -80 dB must emit -1000.0 sentinel"
+        );
+        assert_eq!(
+            rt_unmapped.lfos[0].sample_value(),
+            -1000.0,
+            "R1-A3b-1: unmapped unit==1 LFO at -80 dB must emit -1000.0 sentinel"
+        );
+        assert_eq!(
+            clamp_mod_vol_db(-1000.0),
+            -1000.0,
+            "R1-A3b-1: clamp_mod_vol_db must preserve -1000.0 silence sentinel"
+        );
+        // Verify positive +6 dB co-modulator / base_volume cannot resurrect `-1000.0` Randomizer draw!
+        let mut rt_sil = EventModulatorRuntime::from_bindings(&[], &[]);
+        rt_sil.cont_rand_vol_db = clamp_mod_vol_db(-1000.0);
+        rt_sil.ahdsrs.push(CompiledAhdsrMod {
+            instrument_index: None,
+            sample_index: None,
+            property_id: 0,
+            initial_db: 6.0,
+            peak_db: 6.0,
+            sustain_db: 6.0,
+            final_db: 6.0,
+            vol_map: None,
+            vol_map_zero: 0.0,
+            is_unit_db: true,
+            base_attack_s: 0.0,
+            attack_s: 0.0,
+            hold_s: 0.0,
+            decay_s: 0.0,
+            release_s: 0.0,
+            attack_k: 0.0,
+            attack_inv: 0.0,
+            decay_k: 0.0,
+            decay_inv: 0.0,
+            release_k: 0.0,
+            release_inv: 0.0,
+            attack_curves: Vec::new(),
+            elapsed_s: 0.0,
+            was_active: true,
+            releasing: false,
+            finished_release: false,
+            release_elapsed_s: 0.0,
+            release_start_db: 6.0,
+            last_db: 6.0,
+            last_step_db: None,
+        });
+        let (sil_gain, _, _) = rt_sil.step_continuous(sr);
+        assert_eq!(
+            sil_gain, 0.0,
+            "R1-A3b-1: -80 dB Randomizer silence sentinel must remain 0.0 even with +6 dB AHDSR"
+        );
+
+        // 7. `R1-A3b-2`: (a) `EventModulatorRuntime::reset()` restores `live_rate_hz = base_rate_hz`;
+        //    (b) Discrete event with >8 total LFOs packs matched voice LFOs into per-voice slots so
+        //        an LFO at global index >= 8 integrates statefully without jumping when `live_rate_hz` changes!
+        let mut rt_rst = EventModulatorRuntime::from_bindings(&[], &[]);
+        for inst_i in 0..9usize {
+            rt_rst.lfos.push(CompiledLfoMod {
+                instrument_index: Some(inst_i),
+                sample_index: Some(0),
+                property_id: 0,
+                shape: 0,
+                base_rate_hz: 2.0,
+                live_rate_hz: 20.0, // mutated by rate_curves before reset!
+                depth: 6.0,
+                direction: 0.0,
+                vol_map: None,
+                vol_map_zero: 0.0,
+                is_unit_db: true,
+                initial_phase: 0.25,
+                phase: 0.9,
+                last_step_val: Some(-1.0),
+                rate_curves: Vec::new(),
+            });
+        }
+        rt_rst.reset();
+        assert!(
+            (rt_rst.lfos[8].live_rate_hz - 2.0).abs() < 1e-6,
+            "R1-A3b-2: reset() must restore live_rate_hz = base_rate_hz (got {})",
+            rt_rst.lfos[8].live_rate_hz
+        );
+        // Discrete voice for instrument 8 (global LFO idx = 8 >= MAX_DISCRETE_VOICE_LFOS = 8):
+        let mut v_phases = rt_rst.initial_discrete_lfo_phases(8, 0);
+        assert!(
+            (v_phases[0] - 0.25).abs() < 1e-6,
+            "R1-A3b-2: packed per-voice slot 0 for inst 8 must initialize to 0.25 (got {})",
+            v_phases[0]
+        );
+        // Step 0.1 s at 2 Hz -> phase = 0.25 + 0.2 = 0.45; then jump `live_rate_hz` to 20 Hz and
+        // step 1 sample -> stateful slot advances smoothly (~0.4504), NOT jumping to `0.25 + 0.1*20 = 0.25`!
+        let n_step = (sr * 0.1) as usize;
+        for s in 0..n_step {
+            let _ = rt_rst.eval_and_step_discrete_mod_gain_pitch(
+                8,
+                0,
+                s as f32 / sr,
+                &mut v_phases,
+                sr,
+            );
+        }
+        let ph_before = v_phases[0];
+        rt_rst.lfos[8].live_rate_hz = 20.0;
+        let _ = rt_rst.eval_and_step_discrete_mod_gain_pitch(8, 0, 0.1, &mut v_phases, sr);
+        assert!(
+            (v_phases[0] - (ph_before + 20.0 / sr)).abs() < 1e-4,
+            "R1-A3b-2: >8 LFO discrete voice must integrate smoothly in packed slot 0 (before={ph_before:.5}, after={:.5})",
+            v_phases[0]
         );
     }
 }

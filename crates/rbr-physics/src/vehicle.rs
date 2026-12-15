@@ -1145,33 +1145,8 @@ impl VehicleSim {
             self.auto_reverse_pedal_swap = self.powertrain.target_gear == 0;
         }
         self.state.gear_idx = self.powertrain.current_gear;
-        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`).
-        self.state.trans_gear_pinion_teeth = if self.powertrain.current_gear == 1 {
-            0
-        } else {
-            let slot = self
-                .config
-                .drive
-                .gear_ids
-                .get(self.powertrain.current_gear)
-                .copied()
-                .map(|id| id as usize);
-            slot.and_then(|s| self.config.drive.gear_table.get(s))
-                .and_then(|&(p, _)| (p.is_finite() && p >= 0.0).then_some(p.round() as u32))
-                .unwrap_or_else(|| {
-                    [14u32, 0, 13, 16, 19, 22, 24, 26]
-                        .get(self.powertrain.current_gear)
-                        .copied()
-                        .unwrap_or(16)
-                })
-        };
-        self.state.trans_final_drive_pinion_teeth = self
-            .config
-            .drive
-            .gear_table
-            .get(self.config.drive.final_drive_id as usize)
-            .and_then(|&(p, _)| (p.is_finite() && p > 0.0).then_some(p.round() as u32))
-            .unwrap_or(9);
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -1299,6 +1274,7 @@ impl VehicleSim {
         self.state.stalled = self.powertrain.stalled;
         self.state.starter_active = self.powertrain.starter_active;
         self.state.is_mechanically_drivable = self.is_mechanically_drivable();
+        self.sync_trans_pinion_teeth();
     }
 
     /// Exact retail `CEngine::IsRunning` (`rbr_sse_non4gb:0x0050e980`: `omega > 40.0 rad/s`, ~382 RPM).
@@ -1605,33 +1581,8 @@ impl VehicleSim {
         self.powertrain.cyl_backfire = [false; 4];
         self.state = snap.state.clone();
         self.state.gear_idx = self.powertrain.current_gear;
-        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`).
-        self.state.trans_gear_pinion_teeth = if self.powertrain.current_gear == 1 {
-            0
-        } else {
-            let slot = self
-                .config
-                .drive
-                .gear_ids
-                .get(self.powertrain.current_gear)
-                .copied()
-                .map(|id| id as usize);
-            slot.and_then(|s| self.config.drive.gear_table.get(s))
-                .and_then(|&(p, _)| (p.is_finite() && p >= 0.0).then_some(p.round() as u32))
-                .unwrap_or_else(|| {
-                    [14u32, 0, 13, 16, 19, 22, 24, 26]
-                        .get(self.powertrain.current_gear)
-                        .copied()
-                        .unwrap_or(16)
-                })
-        };
-        self.state.trans_final_drive_pinion_teeth = self
-            .config
-            .drive
-            .gear_table
-            .get(self.config.drive.final_drive_id as usize)
-            .and_then(|&(p, _)| (p.is_finite() && p > 0.0).then_some(p.round() as u32))
-            .unwrap_or(9);
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.road_wetness = self.road_wetness;
         self.state.last_shift_crunched = false;
@@ -1968,6 +1919,38 @@ impl VehicleSim {
             ..VehicleState::default()
         };
         self.state.is_mechanically_drivable = self.is_mechanically_drivable();
+        self.sync_trans_pinion_teeth();
+    }
+
+    /// Synchronizes `state.trans_gear_pinion_teeth` and `state.trans_final_drive_pinion_teeth`
+    /// from `config.drive.gear_table` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+    fn sync_trans_pinion_teeth(&mut self) {
+        self.state.trans_gear_pinion_teeth = if self.powertrain.current_gear == 1 {
+            0
+        } else {
+            let slot = self
+                .config
+                .drive
+                .gear_ids
+                .get(self.powertrain.current_gear)
+                .copied()
+                .map(|id| id as usize);
+            slot.and_then(|s| self.config.drive.gear_table.get(s))
+                .and_then(|&(p, _)| (p.is_finite() && p >= 0.0).then_some(p.round() as u32))
+                .unwrap_or_else(|| {
+                    [14u32, 0, 13, 16, 19, 22, 24, 26]
+                        .get(self.powertrain.current_gear)
+                        .copied()
+                        .unwrap_or(16)
+                })
+        };
+        self.state.trans_final_drive_pinion_teeth = self
+            .config
+            .drive
+            .gear_table
+            .get(self.config.drive.final_drive_id as usize)
+            .and_then(|&(p, _)| (p.is_finite() && p > 0.0).then_some(p.round() as u32))
+            .unwrap_or(9);
     }
 
     /// Requests a manual upshift via RBR's dog-box shift actuator (clamped to top gear).
@@ -2069,33 +2052,8 @@ impl VehicleSim {
             false,
         );
         self.state.gear_idx = self.powertrain.current_gear;
-        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`).
-        self.state.trans_gear_pinion_teeth = if self.powertrain.current_gear == 1 {
-            0
-        } else {
-            let slot = self
-                .config
-                .drive
-                .gear_ids
-                .get(self.powertrain.current_gear)
-                .copied()
-                .map(|id| id as usize);
-            slot.and_then(|s| self.config.drive.gear_table.get(s))
-                .and_then(|&(p, _)| (p.is_finite() && p >= 0.0).then_some(p.round() as u32))
-                .unwrap_or_else(|| {
-                    [14u32, 0, 13, 16, 19, 22, 24, 26]
-                        .get(self.powertrain.current_gear)
-                        .copied()
-                        .unwrap_or(16)
-                })
-        };
-        self.state.trans_final_drive_pinion_teeth = self
-            .config
-            .drive
-            .gear_table
-            .get(self.config.drive.final_drive_id as usize)
-            .and_then(|&(p, _)| (p.is_finite() && p > 0.0).then_some(p.round() as u32))
-            .unwrap_or(9);
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -2176,33 +2134,8 @@ impl VehicleSim {
             true,
         );
         self.state.gear_idx = self.powertrain.current_gear;
-        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`).
-        self.state.trans_gear_pinion_teeth = if self.powertrain.current_gear == 1 {
-            0
-        } else {
-            let slot = self
-                .config
-                .drive
-                .gear_ids
-                .get(self.powertrain.current_gear)
-                .copied()
-                .map(|id| id as usize);
-            slot.and_then(|s| self.config.drive.gear_table.get(s))
-                .and_then(|&(p, _)| (p.is_finite() && p >= 0.0).then_some(p.round() as u32))
-                .unwrap_or_else(|| {
-                    [14u32, 0, 13, 16, 19, 22, 24, 26]
-                        .get(self.powertrain.current_gear)
-                        .copied()
-                        .unwrap_or(16)
-                })
-        };
-        self.state.trans_final_drive_pinion_teeth = self
-            .config
-            .drive
-            .gear_table
-            .get(self.config.drive.final_drive_id as usize)
-            .and_then(|&(p, _)| (p.is_finite() && p > 0.0).then_some(p.round() as u32))
-            .unwrap_or(9);
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -3528,33 +3461,8 @@ impl VehicleSim {
         self.state.intake_pressure_pa = self.powertrain.intake_chamber.pressure;
         self.state.clutch_engagement = self.powertrain.clutch_engagement;
         self.state.gear_idx = self.powertrain.current_gear;
-        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`).
-        self.state.trans_gear_pinion_teeth = if self.powertrain.current_gear == 1 {
-            0
-        } else {
-            let slot = self
-                .config
-                .drive
-                .gear_ids
-                .get(self.powertrain.current_gear)
-                .copied()
-                .map(|id| id as usize);
-            slot.and_then(|s| self.config.drive.gear_table.get(s))
-                .and_then(|&(p, _)| (p.is_finite() && p >= 0.0).then_some(p.round() as u32))
-                .unwrap_or_else(|| {
-                    [14u32, 0, 13, 16, 19, 22, 24, 26]
-                        .get(self.powertrain.current_gear)
-                        .copied()
-                        .unwrap_or(16)
-                })
-        };
-        self.state.trans_final_drive_pinion_teeth = self
-            .config
-            .drive
-            .gear_table
-            .get(self.config.drive.final_drive_id as usize)
-            .and_then(|&(p, _)| (p.is_finite() && p > 0.0).then_some(p.round() as u32))
-            .unwrap_or(9);
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -6752,6 +6660,63 @@ mod snapshot_tests {
         assert_eq!(
             sim_as.powertrain.target_gear, 2,
             "A2-R4-2: authored upshift_rpm[2] == 0.0 must suppress upshift even when cur_gear < max_gear"
+        );
+    }
+
+    #[test]
+    fn outer_r5_r1_a2_2_vehicle_new_and_reset_sync_trans_pinion_teeth() {
+        let empty = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "outer_r5_r1_pinions".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.gear_ids = [0, 1, 3, 4, 5, 6, 7, 8];
+        cfg.drive.final_drive_id = 9;
+        cfg.drive.gear_table = vec![
+            (14.0, 38.0),
+            (0.0, 0.0),
+            (13.0, 41.0),
+            (12.0, 39.0), // GearId2 = 3 -> 12 teeth (e.g. VW Polo GTI R5)
+            (16.0, 35.0),
+            (19.0, 32.0),
+            (22.0, 29.0),
+            (24.0, 27.0),
+            (26.0, 25.0),
+            (63.0, 234.0), // FinalDriveId = 9 -> 63 teeth
+        ];
+        let stage = flat_test_stage(0);
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 12,
+            "R1-A2-2: VehicleSim::new must sync 1st-gear pinion teeth immediately (got {})",
+            sim.state.trans_gear_pinion_teeth
+        );
+        assert_eq!(
+            sim.state.trans_final_drive_pinion_teeth, 63,
+            "R1-A2-2: VehicleSim::new must sync final-drive pinion teeth immediately (got {})",
+            sim.state.trans_final_drive_pinion_teeth
+        );
+        sim.state.trans_gear_pinion_teeth = 99;
+        sim.state.trans_final_drive_pinion_teeth = 99;
+        sim.reset(&stage);
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 12,
+            "R1-A2-2: VehicleSim::reset must re-sync 1st-gear pinion teeth"
+        );
+        assert_eq!(
+            sim.state.trans_final_drive_pinion_teeth, 63,
+            "R1-A2-2: VehicleSim::reset must re-sync final-drive pinion teeth"
         );
     }
 }

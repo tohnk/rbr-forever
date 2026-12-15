@@ -2799,13 +2799,21 @@ impl AudioEngine {
                 wheel_normal_loads_n[i] = sanitize_f32(w.normal_load, 0.0).clamp(0.0, 30_000.0);
                 // Exact `RBR!0x00532ae1..0x00532f6c` (`A3a-O5-4`): `[wheel+0x444]` hub ground speed
                 // and `[wheel+0x440]` angular slip velocity `|v_hub_x / R - omega|` in rad/s.
-                let hub_mps = if w.hub_speed_mps.is_finite() && w.hub_speed_mps > 0.0 {
+                let has_live_hub = w.hub_speed_mps.is_finite() && w.hub_speed_mps > 0.0;
+                let hub_mps = if has_live_hub {
                     w.hub_speed_mps.clamp(0.0, 150.0)
                 } else {
                     speed_mps
                 };
                 wheel_hub_speeds_mps[i] = hub_mps;
-                let slip_rads = if w.audio_slip_vel_rads.is_finite() && w.audio_slip_vel_rads > 0.0 {
+                // `R1-A3a-2`: When live `VehicleSim` populates `hub_speed_mps > 0` and
+                // `audio_slip_vel_rads >= 0` (including exact `0.0` during pure lateral slide
+                // `v_long = 0, omega = 0` or pure longitudinal rolling), use `w.audio_slip_vel_rads`
+                // directly without overwriting it with total `|v_hub|/R`.
+                let slip_rads = if w.audio_slip_vel_rads.is_finite()
+                    && (w.audio_slip_vel_rads > 0.0
+                        || (has_live_hub && w.audio_slip_vel_rads >= 0.0))
+                {
                     w.audio_slip_vel_rads
                 } else {
                     ((hub_mps / r_eff) - omega).abs()
@@ -7633,5 +7641,107 @@ OutsideVolume = 0.0
             // Must never hang on even seq.
             let _ = eng.mixer_gains();
         }
+    }
+
+    #[test]
+    fn outer_r5_r1_a3a_2_4_live_and_replay_trans_pinions_and_wheel_kinematics() {
+        // `R1-A3a-2` & `R1-A3a-4`: Verify `update_vehicle_spatial` & `update_replay_frame`
+        // plumb `trans_omega_out_rad_s` (raw wheel avg omega, NO `* 4.1`), `trans_teeth_{1,2}`
+        // (including Neutral `0` and custom final-drive pinion), `has_wheel_hub_speeds`,
+        // `wheel_hub_speeds_mps`, `wheel_slip_vels_mps` (rad/s), AND preserve exact `0.0`
+        // `audio_slip_vel_rads` on pure lateral slide (`hub_speed_mps = 20, omega = 0`)!
+        let mut eng = AudioEngine::new(&PathBuf::from("nonexistent"), "synthetic", true);
+        let mut vs = rbr_physics::VehicleState {
+            gear_idx: 2,
+            trans_gear_pinion_teeth: 12,
+            trans_final_drive_pinion_teeth: 63,
+            engine_rpm: 3600.0,
+            ..rbr_physics::VehicleState::default()
+        };
+        vs.linear_vel_phys = glam::Vec3::new(20.0, 0.0, 0.0); // pure lateral slide at 20 m/s
+        for w in &mut vs.wheels {
+            w.grounded = true;
+            w.effective_radius_m = 0.315;
+            w.angular_velocity = 0.0;
+            w.hub_speed_mps = 20.0;
+            w.audio_slip_vel_rads = 0.0; // exact retail `|v_long/R - omega| = 0`
+        }
+        // Wheel 0 spinning at 40 rad/s while grounded -> avg_wheel_omega = 10 rad/s:
+        vs.wheels[0].angular_velocity = 40.0;
+        vs.wheels[0].audio_slip_vel_rads = 40.0;
+        eng.update_vehicle_spatial(
+            &vs,
+            &rbr_physics::CarInputs::default(),
+            [rbr_physics::SurfaceType::Gravel; 4],
+            true,
+            0.0,
+            0.0,
+            0.0,
+            [0.0; 4],
+        );
+        let (p_live, _) = eng.shared_params.load_with_gen();
+        assert!(p_live.has_wheel_hub_speeds, "R1-A3a-4: live update must set has_wheel_hub_speeds");
+        assert!(
+            (p_live.wheel_hub_speeds_mps[1] - 20.0).abs() < 1e-3,
+            "R1-A3a-4: live hub_speed_mps must propagate (got {})",
+            p_live.wheel_hub_speeds_mps[1]
+        );
+        assert!(
+            p_live.wheel_slip_vels_mps[1].abs() < 1e-4,
+            "R1-A3a-2: pure lateral slide with audio_slip_vel_rads == 0.0 must stay 0.0 (not |v_hub|/R = 63.5), got {}",
+            p_live.wheel_slip_vels_mps[1]
+        );
+        assert!(
+            (p_live.wheel_slip_vels_mps[0] - 40.0).abs() < 1e-3,
+            "R1-A3a-4: live audio_slip_vel_rads must pass in rad/s (got {})",
+            p_live.wheel_slip_vels_mps[0]
+        );
+        assert_eq!(p_live.trans_teeth_1, 12, "R1-A3a-4: live trans_teeth_1 must propagate");
+        assert_eq!(p_live.trans_teeth_2, 63, "R1-A3a-4: live trans_teeth_2 must propagate");
+        assert!(
+            (p_live.trans_omega_out_rad_s - 10.0).abs() < 1e-3,
+            "R1-A3a-4: live trans_omega_out_rad_s must be raw avg_wheel_omega=10.0 (NOT *4.1), got {}",
+            p_live.trans_omega_out_rad_s
+        );
+
+        // Replay path (`update_replay_frame`): Neutral `gear_idx = 1 -> trans_teeth_1 = 0`,
+        // `trans_teeth_2 = 9`, `trans_omega_out_rad_s = wheel_omega` (no `* 4.1`), and
+        // `wheel_slip_vels_mps` in `rad/s` (`|v_mps / 0.315 - omega|` for locked wheel at 15.75 m/s = 50 rad/s)!
+        eng.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 2400.0,
+            throttle: 0.0,
+            brake: 0.0,
+            speed_mps: 15.75, // 15.75 / 0.315 = 50.0 rad/s
+            gear_idx: 1,      // Neutral -> Pinion = 0
+            wheel_speeds_kmh: [0.0; 4], // locked wheels -> omega = 0
+            wheel_grounded: [true; 4],
+            wheel_surfaces: [SurfaceAudioClass::Tarmac; 4],
+            interior_view: true,
+            paused: false,
+            camera_distance_m: 0.0,
+            camera_cone_deg: 0.0,
+            doppler_ratio: 1.0,
+            source_pan: 0.0,
+            wheel_pans: [0.0; 4],
+            has_turbo: false,
+            all_wheels_offroad: false,
+            door_open_l: false,
+            door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
+        });
+        let (p_rep, _) = eng.shared_params.load_with_gen();
+        assert_eq!(p_rep.trans_teeth_1, 0, "R1-A3a-4: Replay Neutral must set trans_teeth_1 = 0");
+        assert_eq!(p_rep.trans_teeth_2, 9, "R1-A3a-4: Replay must use retail FinalDrive pinion 9");
+        assert!(
+            p_rep.has_wheel_hub_speeds && (p_rep.wheel_hub_speeds_mps[0] - 15.75).abs() < 1e-2,
+            "R1-A3a-4: Replay must populate wheel_hub_speeds_mps = 15.75 (got {})",
+            p_rep.wheel_hub_speeds_mps[0]
+        );
+        assert!(
+            (p_rep.wheel_slip_vels_mps[0] - 50.0).abs() < 0.2,
+            "R1-A3a-4: Replay locked wheel at 15.75 m/s must report ~50 rad/s (not 15.75 m/s), got {}",
+            p_rep.wheel_slip_vels_mps[0]
+        );
     }
 }
