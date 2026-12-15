@@ -627,7 +627,8 @@ fn t1_5_finite_instruments_and_weighted_playlists_in_continuous_events() {
     let retrigger = ev0.next_stereo_sample(48_000.0, 0.25, 1.0).0;
     assert!(retrigger > 0.5, "reopening gate must retrigger one-shot, got {retrigger}");
 
-    // B. `loop_count == 2` (2 finite plays = 256 samples): active at 200, silent at 400!
+    // B. `loop_count == 2` (`fmodstudio.dll!0x1800f762a..0x1800f5e85`, `A3b-O6-1`): 2 repeats
+    // AFTER Play #1 = 3 finite plays = 384 samples -> active at 200 & 300, silent at 400!
     let mut ev2 = make_event(2, single_ref.clone(), &pool);
     ev2.fluctuation = 0.8;
     ev2.update_targets(open);
@@ -636,7 +637,8 @@ fn t1_5_finite_instruments_and_weighted_playlists_in_continuous_events() {
         out2.push(ev2.next_stereo_sample(48_000.0, 0.25, 1.0).0);
     }
     assert!(out2[200] > 0.5, "loop_count=2 must still play during 2nd pass (sample 200)");
-    assert_eq!(out2[300], 0.0, "loop_count=2 must silence after 2nd pass");
+    assert!(out2[300] > 0.5, "loop_count=2 must still play during 3rd pass (sample 300)");
+    assert_eq!(out2[400], 0.0, "loop_count=2 must silence after 3rd pass (sample 400)");
 
     // C. `loop_count == -1` (infinite loop): still audible at sample 1023!
     let mut ev_inf = make_event(-1, single_ref, &pool);
@@ -3023,9 +3025,48 @@ fn r2_6_listener_relative_wheel_pan_flips_front_vs_rear_camera() {
         };
         let (f_rl, f_rr) = measure_fmod_fl(rear_pans);
         let (f_fl, f_fr) = measure_fmod_fl(front_pans);
+        // `A3b-O6-2` (`fmodstudio.dll!0x1800649f6..0x180064cbd`): `Fabia_R5.bank` `event:/wheel`
+        // authors `MBUS post = [3D Pan (mode=2, blend=1.0), Output Pan (mode=0 MONO)]` into a Mono
+        // `IBUS` (`in_fmt=2`), so retail FMOD collapses `Fabia_R5` `event:/wheel` to mono (`L == R`)
+        // rather than double-panning it post-bank.
         assert!(
-            f_rl > 1e-4 && f_rl > f_rr * 1.15 && f_fr > f_fl * 1.15,
-            "FMOD event:/wheel FL must flip L/R between rear ({f_rl:.5},{f_rr:.5}) and front ({f_fl:.5},{f_fr:.5})"
+            f_rl > 1e-4
+                && f_fl > 1e-4
+                && (f_rl - f_rr).abs() <= f_rl * 1e-4
+                && (f_fl - f_fr).abs() <= f_fl * 1e-4,
+            "Fabia_R5 event:/wheel authored trailing mode=0 Mono Pan must stay mono: rear=({f_rl:.5},{f_rr:.5}) front=({f_fl:.5},{f_fr:.5})"
+        );
+        // Meanwhile, stereo/7.1 3D-panned events in the same shipped bank (`event:/engine_ext`
+        // with `BEFB 27` `mode=2, pan_blend=0.675, smode=7` and no trailing Mono downmix) MUST
+        // flip L/R dominance cleanly when listener bearing (`source_pan`) flips left vs right (`A3b-O6-2`).
+        let measure_fabia_ext = |source_pan: f32| {
+            let mut s = FmodBankSynth::load(&root, &resolved).unwrap().0;
+            let p = AudioVehicleParams {
+                engine_rpm: 4500.0,
+                engine_running: true,
+                throttle: 0.7,
+                speed_mps: 20.0,
+                camera_distance_m: 12.0,
+                source_pan,
+                interior_view: false,
+                ..AudioVehicleParams::default()
+            };
+            let mut ls = Vec::with_capacity(4800);
+            let mut rs = Vec::with_capacity(4800);
+            for i in 0..9600 {
+                let (l, r) = s.next_stereo_sample(&p, 48_000.0, 1.0);
+                if i >= 4800 {
+                    ls.push(l);
+                    rs.push(r);
+                }
+            }
+            (rms(&ls), rms(&rs))
+        };
+        let (ext_ll, ext_lr) = measure_fabia_ext(-0.9);
+        let (ext_rl, ext_rr) = measure_fabia_ext(0.9);
+        assert!(
+            ext_ll > 1e-3 && ext_ll > ext_lr * 1.15 && ext_rr > ext_rl * 1.15,
+            "A3b-O6-2: Fabia_R5 event:/engine_ext must flip L/R via BEFB 27 3D Pan between left ({ext_ll:.5},{ext_lr:.5}) and right ({ext_rl:.5},{ext_rr:.5})"
         );
         // `A3-O4-2` / `A3-R4-BLK-2`: airborne (`wheel_grounded = false`) vs grounded (`wheel_grounded = true`)
         // must produce IDENTICAL `event:/wheel` RMS (proving zero synthetic `0.14` airborne penalty).

@@ -371,9 +371,15 @@ impl SgcDeformData {
             }
             let dmg_pct = dmg * 100.0;
             for entry in entries {
+                if !entry.weight.is_finite() {
+                    continue;
+                }
                 let vi = entry.vertex_index as usize;
                 if vi < n {
-                    acc[vi] = (acc[vi] + entry.weight * dmg_pct).min(100.0);
+                    let next = acc[vi] + entry.weight * dmg_pct;
+                    if next.is_finite() {
+                        acc[vi] = if next > 100.0 { 100.0 } else { next };
+                    }
                 }
             }
         }
@@ -388,13 +394,24 @@ impl SgcDeformData {
             let base = base_positions[vi];
             if a > 1e-5 {
                 let d = self.displacements[vi];
-                let dx = d[0] * a;
-                let dy = d[1] * a;
-                let dz = d[2] * a;
-                out_positions[vi] = [base[0] + dx, base[1] + dy, base[2] + dz];
-                let mag = (dx * dx + dy * dy + dz * dz).sqrt();
-                if mag > max_disp {
-                    max_disp = mag;
+                if d[0].is_finite() && d[1].is_finite() && d[2].is_finite() {
+                    let dx = d[0] * a;
+                    let dy = d[1] * a;
+                    let dz = d[2] * a;
+                    let px = base[0] + dx;
+                    let py = base[1] + dy;
+                    let pz = base[2] + dz;
+                    if px.is_finite() && py.is_finite() && pz.is_finite() {
+                        out_positions[vi] = [px, py, pz];
+                        let mag = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if mag.is_finite() && mag > max_disp {
+                            max_disp = mag;
+                        }
+                    } else {
+                        out_positions[vi] = base;
+                    }
+                } else {
+                    out_positions[vi] = base;
                 }
             } else {
                 out_positions[vi] = base;
@@ -1761,7 +1778,12 @@ fn parse_car_deform_tail(r: &mut Reader<'_>, expected_verts: usize) -> Option<Sg
         if mi == 0 {
             displacements.reserve(morph_verts);
             for _ in 0..morph_verts {
-                displacements.push(r.read_vec3().ok()?);
+                let v = r.read_vec3().ok()?;
+                displacements.push([
+                    if v[0].is_finite() { v[0] } else { 0.0 },
+                    if v[1].is_finite() { v[1] } else { 0.0 },
+                    if v[2].is_finite() { v[2] } else { 0.0 },
+                ]);
             }
         } else {
             r.skip(need).ok()?;
@@ -1782,7 +1804,8 @@ fn parse_car_deform_tail(r: &mut Reader<'_>, expected_verts: usize) -> Option<Sg
                 let mut entries = Vec::with_capacity(cnt);
                 for _ in 0..cnt {
                     let vertex_index = r.read_u32().ok()?;
-                    let weight = r.read_f32().ok()?;
+                    let raw_weight = r.read_f32().ok()?;
+                    let weight = if raw_weight.is_finite() { raw_weight } else { 0.0 };
                     entries.push(SgcDeformZoneWeight {
                         vertex_index,
                         weight,
@@ -2216,5 +2239,44 @@ mod tests {
             }
             assert!(total_chunks >= 2000, "expected >= 2000 shadow volume chunks, got {total_chunks}");
         }
+    }
+
+    #[test]
+    fn a1_o6_4_deform_nonfinite_weight_and_displacement_do_not_crumple_or_emit_nan() {
+        let deform = SgcDeformData {
+            displacements: vec![[0.01, 0.0, 0.0], [f32::NAN, f32::INFINITY, 0.0]],
+            zone_weights: vec![vec![
+                SgcDeformZoneWeight { vertex_index: 0, weight: f32::NAN },
+                SgcDeformZoneWeight { vertex_index: 1, weight: 1.0 },
+            ]],
+        };
+        let base = vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let mut out = vec![[0.0; 3]; 2];
+        let mut scrape = vec![0.0; 2];
+        let mut zone_dmg = [0.0f32; 64];
+        zone_dmg[0] = 0.5;
+        let max_disp = deform.evaluate_with_scrape(&base, &zone_dmg, &mut out, &mut scrape);
+        assert!(max_disp.is_finite());
+        assert_eq!(out[0], base[0], "NaN weight must NOT clamp acc[0] to 100.0 crumple");
+        assert_eq!(scrape[0], 0.0, "NaN weight must NOT set scrape to 1.0");
+        assert_eq!(out[1], base[1], "NaN/Inf displacement must NOT write NaN to GPU vertex buffer");
+        assert!(out.iter().all(|p| p.iter().all(|v| v.is_finite())));
+
+        // Verify `parse_car_deform_tail` also sanitizes NaN displacement and NaN weight on parse.
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&1u32.to_le_bytes()); // morph_count = 1
+        tail.extend_from_slice(&1u32.to_le_bytes()); // morph_verts = 1
+        tail.push(0u8); // flag
+        tail.extend_from_slice(&f32::NAN.to_le_bytes());
+        tail.extend_from_slice(&1.0f32.to_le_bytes());
+        tail.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        tail.extend_from_slice(&1u32.to_le_bytes()); // zone_count = 1
+        tail.extend_from_slice(&1u32.to_le_bytes()); // entry cnt = 1
+        tail.extend_from_slice(&0u32.to_le_bytes()); // vertex_index = 0
+        tail.extend_from_slice(&f32::NAN.to_le_bytes()); // weight = NaN
+        let mut reader = Reader::new(&tail);
+        let parsed = parse_car_deform_tail(&mut reader, 1).expect("parse deform tail");
+        assert_eq!(parsed.displacements[0], [0.0, 1.0, 0.0]);
+        assert_eq!(parsed.zone_weights[0][0].weight, 0.0);
     }
 }

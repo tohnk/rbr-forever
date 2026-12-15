@@ -163,6 +163,12 @@ fn kv_bool(entries: &[(String, String)], key_lower: &str) -> Option<bool> {
     kv_get(entries, key_lower).and_then(parse_bool_loose)
 }
 
+/// Retail `RBRHUD.dll!0x1031a9c1..0x1031b024` (`0x1041a2c0` vs `"true"`): defaults to `false`
+/// when omitted and accepts strictly case-insensitive `"true"`.
+fn kv_bool_strict_true(entries: &[(String, String)], key_lower: &str) -> bool {
+    kv_get(entries, key_lower).is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
 // ---------------------------------------------------------------------------
 // 1. Optional `Plugins/RBRHUD/rbrhud.ini`
 // ---------------------------------------------------------------------------
@@ -1592,13 +1598,13 @@ fn parse_section_into_lists(
                 let justification = kv_get(kvs, "justification")
                     .map(RbrHudJustification::parse)
                     .unwrap_or(RbrHudJustification::Left);
-                let prefix_enabled = kv_bool(kvs, "prefixenabled");
-                let suffix_enabled = kv_bool(kvs, "suffixenabled");
+                let prefix_enabled = kv_bool_strict_true(kvs, "prefixenabled");
+                let suffix_enabled = kv_bool_strict_true(kvs, "suffixenabled");
                 let prefix = kv_get(kvs, "prefix")
-                    .filter(|s| !s.is_empty() && prefix_enabled != Some(false))
+                    .filter(|s| !s.is_empty() && prefix_enabled)
                     .map(str::to_string);
                 let suffix = kv_get(kvs, "suffix")
-                    .filter(|s| !s.is_empty() && suffix_enabled != Some(false))
+                    .filter(|s| !s.is_empty() && suffix_enabled)
                     .map(str::to_string);
                 drawables.push(RbrHudDrawable {
                     common: parse_common(sec_name, kvs),
@@ -2514,5 +2520,22 @@ mod tests {
             }
             other => panic!("expected Rotating, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a1_o6_3_number_prefix_suffix_default_false_and_strict_true() {
+        let ini = "[main]\natlas = test.atlas\n\
+                   [n_omitted]\ntype = Number\ndata = RPM\nfont = f\nprefix = RPM\nsuffix = !\n\
+                   [n_loose]\ntype = Number\ndata = RPM\nfont = f\nprefixEnabled = 1\nsuffixEnabled = yes\nprefix = A\nsuffix = B\n\
+                   [n_true]\ntype = Number\ndata = RPM\nfont = f\nprefixEnabled = TRUE\nsuffixEnabled = true\nprefix = P\nsuffix = S\n";
+        let elem = RbrHudElement::parse(ini).expect("parse element");
+        assert_eq!(elem.drawables.len(), 3);
+        let extract = |i: usize| match &elem.drawables[i].kind {
+            RbrHudDrawableKind::Number { prefix, suffix, .. } => (prefix.as_deref(), suffix.as_deref()),
+            other => panic!("expected Number, got {other:?}"),
+        };
+        assert_eq!(extract(0), (None, None), "omitted prefixEnabled/suffixEnabled must default false");
+        assert_eq!(extract(1), (None, None), "RBRHUD.dll compares strictly to 'true', rejecting '1'/'yes'");
+        assert_eq!(extract(2), (Some("P"), Some("S")));
     }
 }

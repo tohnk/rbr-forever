@@ -4569,6 +4569,20 @@ ShineStrength = 0.5
             main_wgsl.contains("fpow <= 1e-4"),
             "shader.wgsl must guard pow(0.0, 0.0) when FresnelPower == 0.0"
         );
+        // `A5-O6-4`: `RLDoubleTexture.pso` outputs `mix(t0.a * v0.a, t1.a * v0.a, t1.a * v0.a)`
+        // rather than unconditionally forcing `alpha = 1.0;` in cutout/double-tex paths.
+        let cutout_section = main_wgsl
+            .split("fn fs_cutout_depth")
+            .nth(1)
+            .expect("fs_cutout_depth present in shader.wgsl");
+        assert!(
+            !cutout_section.contains("alpha = 1.0;"),
+            "A5-O6-4: fs_cutout_depth / fs_main_cutout must not force double-textured alpha to 1.0"
+        );
+        assert!(
+            cutout_section.contains("clamp(mix(a0, a1, w) * draw.base_color.a, 0.0, 1.0)"),
+            "A5-O6-4: fs_cutout_depth / fs_main_cutout must compute RLDoubleTexture.pso alpha lerp"
+        );
     }
 
     #[test]

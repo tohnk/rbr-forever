@@ -2399,7 +2399,8 @@ impl MixerState {
         self.smooth_refl_r = 0.0;
         self.smooth_vehicle_gate = if self.params.vehicle_paused { 0.0 } else { 1.0 };
         self.smooth_duck = 1.0;
-        self.prev_music_mode = MusicMode::Off;
+        // `A3a-O6-2`: preserve `self.prev_music_mode` across stage/replay-seek audio resets so
+        // active `Replay`/`Frontend`/`ServicePark` music continues smoothly without rewinding to 0.
     }
 
     /// Complete stage reset using `self.params.gear_idx`.
@@ -2871,6 +2872,10 @@ impl MixerState {
                 // `FmodBankSynth::next_stereo_sample` renders continuous events AND stereo/DSP/view-aware
                 // discrete gear/backfire/blowoff runtimes with zero RT heap allocs or Arc refcount drops.
                 // `A3a-O4-6`: pass `amp.engine_transmission` and `amp.transmission_diff` separately!
+                // `A3b-O6-2`: pass smoothed `source_pan` into `FmodBankSynth` so its 3D `Pan` DSPs
+                // receive click-free `azimuth_deg`, and skip the blanket post-mix `smooth_source_pan`
+                // on FMOD banks (which already localize per-event and pin `event:/wind` to listener).
+                engine_params.source_pan = self.smooth_source_pan;
                 let (el, er, turbo_m) = self.engine.next_stereo_sample_attenuated(
                     &engine_params,
                     sr,
@@ -2883,16 +2888,20 @@ impl MixerState {
                     amp.engine_transmission,
                     amp.transmission_diff,
                 );
-                let (pl, pr) = pan_gains(self.smooth_source_pan);
-                // `A3-O4-2` & `A3a-O5-1`: preserve unity stereo image (unity at center `pl = pr = 1/sqrt(2)`)
-                // with zero duplicate `0.62` attenuation or `28%` mid collapse; legacy `.eng` applies
-                // exact retail `cam_scale` (`1.0` for cams `0..=8`, `0.8` for `>= 9`) inside `EngineSynth`.
-                let center_norm = std::f32::consts::SQRT_2;
-                let l_out = el * pl * center_norm;
-                let r_out = er * pr * center_norm;
-                let tl_out = turbo_m * pl * center_norm;
-                let tr_out = turbo_m * pr * center_norm;
-                (l_out, r_out, tl_out, tr_out)
+                if self.engine.is_fmod_active() {
+                    (el, er, 0.0, 0.0)
+                } else {
+                    let (pl, pr) = pan_gains(self.smooth_source_pan);
+                    // `A3-O4-2` & `A3a-O5-1`: preserve unity stereo image (unity at center `pl = pr = 1/sqrt(2)`)
+                    // with zero duplicate `0.62` attenuation or `28%` mid collapse; legacy `.eng` applies
+                    // exact retail `cam_scale` (`1.0` for cams `0..=8`, `0.8` for `>= 9`) inside `EngineSynth`.
+                    let center_norm = std::f32::consts::SQRT_2;
+                    let l_out = el * pl * center_norm;
+                    let r_out = er * pr * center_norm;
+                    let tl_out = turbo_m * pl * center_norm;
+                    let tr_out = turbo_m * pr * center_norm;
+                    (l_out, r_out, tl_out, tr_out)
+                }
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
@@ -5175,7 +5184,7 @@ mod tests {
                 "R2-A3a-2: trans_teeth_1=0 must step Ch1 at 0.125x pitch vs trans_teeth_1=1 at 0.430x (d0={sum_d0:.5}, d1={sum_d1:.5})"
             );
             // `R2-A3a-2` Ch2 (`!has_trans_telemetry` fallback in `engine_synth.rs`):
-            // At `engine_rpm = 0, gear_idx = 2, throttle = 0.8` (isolating Ch2 while Ch1 sits at 0.125),
+            // At `engine_rpm = 600, gear_idx = 2, throttle = 0.8` (isolating Ch2 while Ch1 sits at 0.125),
             // sweep `speed_mps = 100 -> 200 m/s`:
             // - Post-fix (`wheel_omega = speed/0.315`, `FinalDrive = 9`): Ch2 pitch `0.614 -> 1.227` (2x!).
             // - Pre-fix (`* 4.1` & `teeth = 13`): Ch2 pitch `3.633 -> 4.0` (clamped, only ~1.10x!).
@@ -5388,6 +5397,48 @@ mod tests {
             assert!(
                 w_low > 0.40 && (w_low - w_hi).abs() < 0.02,
                 "A3a-O5-7: replay exterior wind gain must be full amp.wind regardless of wind_ambient (0.25->{w_low:.4}, 1.0->{w_hi:.4})"
+            );
+        }
+
+        // `A3a-O6-2`: `reset_stage_state_with_gear` must preserve `prev_music_mode` so active
+        // Replay/Frontend/ServicePark music does NOT rewind to sample 0 on paused replay seeks.
+        {
+            let mut ramp_music = Vec::with_capacity(4096);
+            for i in 0..4096 {
+                ramp_music.push((i as f32) / 4096.0);
+            }
+            let music_clip = Arc::new(AudioClip {
+                sample_rate: 48_000,
+                samples: ramp_music,
+            });
+            let mut mx = MixerState::new(
+                sr,
+                EngineSynth::from_dc_pcm_for_test(0.0),
+                [None, None, None],
+                [None, None, None],
+            )
+            .with_ambient_clips(AmbientAudioClips {
+                music_replay: Some(music_clip),
+                ..AmbientAudioClips::default()
+            });
+            mx.prepare(sr);
+            mx.params = AudioVehicleParams {
+                engine_running: false,
+                music_mode: MusicMode::Replay,
+                master_volume: 1.0,
+                ..AudioVehicleParams::default()
+            };
+            let mut b1 = vec![0.0f32; 1024 * 2];
+            mx.mix_interleaved(&mut b1, 2);
+            let before_reset_pos = mx.music_replay_tracks[0].phase;
+            assert!(before_reset_pos > 500.0, "music must advance during replay");
+            mx.reset_stage_state_with_gear(1);
+            let mut b2 = vec![0.0f32; 64 * 2];
+            mx.mix_interleaved(&mut b2, 2);
+            assert!(
+                mx.music_replay_tracks[0].phase > before_reset_pos,
+                "A3a-O6-2: stage reset while MusicMode::Replay is active must not rewind music cursor (before={before_reset_pos}, after={})",
+                mx.music_replay_tracks[0].phase
             );
         }
     }

@@ -1125,6 +1125,11 @@ struct ReplayRig<A = Option<AudioEngine>> {
     /// When launched as a Rally School instructor `.arp` demo (`A6-O3-11`), preserves the originating
     /// lesson index so `PauseAction::ExitToMainMenu` returns cleanly to `RallySchoolLessons`.
     school_demo_lesson: Option<usize>,
+    /// Stage FX resources synced to `Renderer` on replay GPU commit (`A6-O6-1`).
+    part2d_config: Part2DConfig,
+    skidmark_table: Option<SkidmarkTable>,
+    dls_emitters: Vec<DlsStageEmitterSpec>,
+    weather_daemon: DynamicWeatherDaemon,
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -1187,6 +1192,10 @@ impl<A> ReplayRig<A> {
             active_pacenote_voice: self.active_pacenote_voice,
             is_hotseat_replay: self.is_hotseat_replay,
             school_demo_lesson: self.school_demo_lesson,
+            part2d_config: self.part2d_config,
+            skidmark_table: self.skidmark_table,
+            dls_emitters: self.dls_emitters,
+            weather_daemon: self.weather_daemon,
         }
     }
 }
@@ -1842,6 +1851,213 @@ fn sync_stage_fx_resources_to_renderer<A>(renderer: &mut Renderer, rig: &Driving
         rig.weather_daemon.snow_emitter,
     );
     prime_car_shadow_for_rig(renderer, rig);
+}
+
+/// Pushes replay stage-level FX resources (`Part2DConfig`, `SkidmarkTable`, DLS Section-4 emitters,
+/// `track_w.ini` precipitation emitters, and static `.rpl` precip intensity) to the GPU renderer
+/// across both `reload_gpu_scene` and `resumed` (`A6-O6-1`).
+fn sync_replay_fx_resources_to_renderer<A>(renderer: &mut Renderer, rrig: &ReplayRig<A>) {
+    renderer.set_part2d_config(rrig.part2d_config);
+    renderer.set_skidmark_table(rrig.skidmark_table.clone());
+    renderer.set_dls_stage_emitters(rrig.dls_emitters.clone());
+    renderer.set_precip_emitter_configs(
+        rrig.weather_daemon.rain_emitter,
+        rrig.weather_daemon.snow_emitter,
+    );
+    renderer.set_precipitation_intensity(
+        rrig.weather_daemon.is_snow_precip(),
+        rrig.weather_daemon.precip_intensity_01(),
+    );
+}
+
+/// Retail `.rpl` header weather/environment settings decoded per `RBR!0x00499ac0..0x00499b48` (`A6-O6-1`).
+#[derive(Debug, Clone, Copy)]
+struct RplHeaderWeather {
+    sky: u8,
+    cloud: u8,
+    weather: u8,
+    tod: u8,
+    surface_age: u8,
+    surface_cond: u8,
+    /// Native `RainAmount` (`0.0..=100.0` at `+0x3c`) when present (not a legacy `30..=600` Hz tag).
+    rain_amount_pct: Option<f32>,
+    /// Native temperature in Celsius (`+0x40`) when non-zero & finite.
+    temperature_c: Option<f32>,
+}
+
+impl RplHeaderWeather {
+    fn from_rpl(rpl: &RplReplayFile) -> Self {
+        let raw_rain = rpl.metadata_words[4];
+        let is_legacy_hz_tag = rpl.input_hz_override.is_none() && (30..=600).contains(&raw_rain);
+        let rain_amount_pct = if is_legacy_hz_tag {
+            None
+        } else {
+            let f = f32::from_bits(raw_rain);
+            (f.is_finite() && (0.0..=100.0).contains(&f)).then_some(f)
+        };
+        let raw_temp = rpl.metadata_words[5];
+        let temperature_c = if raw_temp == 0 {
+            None
+        } else {
+            let f = f32::from_bits(raw_temp);
+            (f.is_finite() && (-50.0..=60.0).contains(&f)).then_some(f)
+        };
+        Self {
+            sky: (rpl.weather_mode.min(4)) as u8,
+            cloud: (rpl.surface_mode.min(3)) as u8,
+            weather: (rpl.metadata_words[0].min(9)) as u8,
+            tod: (rpl.metadata_words[1].min(2)) as u8,
+            surface_age: (rpl.metadata_words[2].min(2)) as u8,
+            surface_cond: (rpl.wetness_mode().min(2)) as u8,
+            rain_amount_pct,
+            temperature_c,
+        }
+    }
+
+    const fn stage_wear(self) -> StageWear {
+        match self.surface_age {
+            0 => StageWear::New,
+            2 => StageWear::Worn,
+            _ => StageWear::Normal,
+        }
+    }
+
+    fn apply_to_daemon(self, daemon: &mut DynamicWeatherDaemon) {
+        daemon.sky = self.sky;
+        daemon.cloud = self.cloud;
+        daemon.weather = self.weather;
+        daemon.tod = self.tod;
+        daemon.surface_age = self.surface_age;
+        daemon.surface_cond = self.surface_cond;
+        if let Some(t) = self.temperature_c {
+            daemon.temperature_c = t;
+        }
+        if let Some(rain) = self.rain_amount_pct {
+            // Retail `0x00499ac0 -> 0x004aa560`: static replay `RainAmount` (`start == target`).
+            daemon.set_precip_ramp(rain, rain, 0.0);
+        }
+        daemon.init_stage_clock_from_tod();
+    }
+}
+
+/// Maps retail `CWeatherDaemon` `(weather: 0..=9, cloud: 0..=3)` to [`WeatherPresetKind`]
+/// (`RBR!0x004a9360`, `0x004a9c90`, `0x004a9e60`, `A6-O6-1`, `A6-O6-2`).
+const fn retail_weather_to_preset_kind(weather: u8, cloud: u8) -> WeatherPresetKind {
+    match weather {
+        0 => match cloud {
+            0 => WeatherPresetKind::Clear,
+            1 => WeatherPresetKind::PartlyCloudy,
+            _ => WeatherPresetKind::Overcast,
+        },
+        1 => {
+            if cloud >= 2 {
+                WeatherPresetKind::Overcast
+            } else {
+                WeatherPresetKind::PartlyCloudy
+            }
+        }
+        2 | 8 => WeatherPresetKind::LightFog,
+        3 | 4 => WeatherPresetKind::LightRain,
+        5 => WeatherPresetKind::HeavyRain,
+        6 => WeatherPresetKind::LightSnow,
+        7 => WeatherPresetKind::HeavySnow,
+        _ => WeatherPresetKind::HeavyFog,
+    }
+}
+
+/// Inverse mapping from [`WeatherPresetKind`] into retail `CWeatherDaemon` `(weather, cloud)`.
+const fn preset_kind_to_retail_weather_and_cloud(kind: WeatherPresetKind) -> (u8, u8) {
+    match kind {
+        WeatherPresetKind::Clear => (0, 0),
+        WeatherPresetKind::PartlyCloudy => (0, 1),
+        WeatherPresetKind::Overcast => (0, 3),
+        WeatherPresetKind::LightFog => (8, 2),
+        WeatherPresetKind::HeavyFog => (9, 3),
+        WeatherPresetKind::LightRain => (3, 2),
+        WeatherPresetKind::HeavyRain => (5, 3),
+        WeatherPresetKind::LightSnow => (6, 2),
+        WeatherPresetKind::HeavySnow => (7, 3),
+    }
+}
+
+fn stamp_weather_daemon_from_preset(
+    daemon: &mut DynamicWeatherDaemon,
+    preset: &TrackWeatherPreset,
+    condition: &str,
+    wear: StageWear,
+    random_drift: bool,
+) {
+    let (weather, cloud) = preset_kind_to_retail_weather_and_cloud(preset.kind);
+    daemon.weather = weather;
+    daemon.cloud = cloud;
+    daemon.surface_cond = if condition.eq_ignore_ascii_case("wet") {
+        2
+    } else if condition.eq_ignore_ascii_case("damp") {
+        1
+    } else {
+        0
+    };
+    daemon.surface_age = match wear {
+        StageWear::New => 0,
+        StageWear::Normal => 1,
+        StageWear::Worn => 2,
+    };
+    let pct = (preset.precipitation_intensity * 100.0).clamp(0.0, 100.0);
+    if random_drift {
+        daemon.set_precip_with_random_drift(pct);
+    } else {
+        daemon.set_precip_ramp(pct, pct, 0.0);
+    }
+}
+
+/// Re-synchronizes `scene.atmosphere`, `rig.weather_preset`, collision wet-water flag, physics
+/// road wetness & ambient temperature, headlights, wipers, and audio environment levels from
+/// `rig.weather_daemon` after Season or Richard Burns Challenge overrides (`A6-O6-2`).
+fn sync_scene_and_rig_from_weather_daemon(
+    game_root: &Path,
+    scene: &mut SceneData,
+    rig: &mut DrivingRig,
+) {
+    let kind = retail_weather_to_preset_kind(rig.weather_daemon.weather, rig.weather_daemon.cloud);
+    let cond_wet = match rig.weather_daemon.surface_cond {
+        2 => 0.95,
+        1 => 0.45,
+        _ => 0.0,
+    };
+    let mut preset = load_track_weather_preset(game_root, &rig.stage_spec, kind, cond_wet);
+    let precip_01 = rig.weather_daemon.precip_intensity_01();
+    preset.precipitation_intensity = precip_01;
+    scene.atmosphere.apply_weather_preset(&preset);
+    scene.atmosphere.night_dusk_factor = rig.night_dusk;
+
+    let weather_wants_lights =
+        rig.weather_daemon.surface_cond >= 2 || weather_preset_wants_headlights(preset.kind);
+    let lights_on = rig.night_dusk >= 0.45 || weather_wants_lights;
+    rig.sim.set_headlights(lights_on);
+    rig.headlights_auto_night = rig.night_dusk >= 0.45 && !weather_wants_lights;
+    rig.headlights_auto_weather = weather_wants_lights;
+    rig.sim.set_wipers(precip_01 > 0.01);
+
+    let (preset_wet, _) = weather_physics_conditions(&preset);
+    let road_wet = if rig.weather_daemon.surface_cond == 0 {
+        // Retail RBC Track 53/13 & dry-road light rain: keep dry road surface below full wet.
+        (precip_01 * 0.5).clamp(0.0, 0.48)
+    } else {
+        cond_wet.max(preset_wet).clamp(0.0, 1.0)
+    };
+    let temp_off_k = (rig.weather_daemon.temperature_c - 20.0).clamp(-40.0, 30.0);
+    rig.sim.set_weather_conditions(road_wet, temp_off_k);
+    rig.stage_collision
+        .set_wet_weather_active(rig.weather_daemon.surface_cond >= 2);
+    if let Some(audio) = rig.audio.as_mut() {
+        let rain_lvl = if rig.weather_daemon.is_snow_precip() {
+            0.0
+        } else {
+            precip_01
+        };
+        audio.set_environment_audio(rain_lvl, rig.weather_daemon.wind_audio_level(), 0.0);
+    }
+    rig.weather_preset = preset;
 }
 
 /// Resolves timestamped `.arp` replay animation events (`0xf000_0000..=0xf000_0013`,
@@ -3434,11 +3650,17 @@ fn resimulate_rpl_to_recording_with_vfs(
     };
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
     let rpl_condition = resolve_rpl_condition(cli, rpl);
+    let rpl_wx = RplHeaderWeather::from_rpl(rpl);
+    let rpl_wear = if cli.wear_explicit {
+        cli.wear
+    } else {
+        rpl_wx.stage_wear()
+    };
     let ngp_disable_colx = load_ngp_ini_settings(&cli.game_root).ngp_disable_colx;
     let mut stage_collision = StageCollision::load_stage_with_colx(
         &stage_base,
         rpl_condition,
-        cli.wear.as_folder(),
+        rpl_wear.as_folder(),
         surfaces.as_ref().clone(),
         ngp_disable_colx,
     )?;
@@ -3459,20 +3681,25 @@ fn resimulate_rpl_to_recording_with_vfs(
 
     let mut cfg = DeterministicReplayConfig::new(&stage_spec, &car_sgc, &pack_name);
     cfg.stage_condition = Some(rpl_condition.to_string());
-    cfg.stage_wear = Some(cli.wear);
+    cfg.stage_wear = Some(rpl_wear);
     let is_snow = cli
         .tyre
         .map_or(dominant == StageSurface::Snow, |t| t == TyreKind::Snow);
+    let effective_kind = cli
+        .weather
+        .or_else(|| Some(retail_weather_to_preset_kind(rpl_wx.weather, rpl_wx.cloud)));
     let weather_preset = resolve_stage_weather_preset(
         &cli.game_root,
         &stage_spec,
-        cli.weather,
+        effective_kind,
         rpl_condition,
         is_snow,
     );
-    let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
+    let (road_wet, default_temp_off_k) = weather_physics_conditions(&weather_preset);
     cfg.road_wetness = road_wet;
-    cfg.ambient_temp_offset_k = temp_off_k;
+    cfg.ambient_temp_offset_k = rpl_wx
+        .temperature_c
+        .map_or(default_temp_off_k, |t| (t - 20.0).clamp(-40.0, 30.0));
     let dl = DrivelineTrack::load_for_stage(&stage_base);
     if !dl.is_empty() {
         cfg.driveline = Some(dl);
@@ -3551,13 +3778,14 @@ fn build_replay_scene_and_rig_prepared(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
-    let (rec, resolved_condition, hgmd_panel_states) = if is_rpl {
+    let (rec, resolved_condition, hgmd_panel_states, rpl_weather) = if is_rpl {
         progress(0.05, "PARSING RETAIL .RPL REPLAY");
         let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
         let cond = resolve_rpl_condition(cli, &rpl).to_string();
+        let rpl_wx = RplHeaderWeather::from_rpl(&rpl);
         let panel_states = rpl
             .damage_snapshot
             .as_ref()
@@ -3569,7 +3797,7 @@ fn build_replay_scene_and_rig_prepared(
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
-        (rec, cond, panel_states)
+        (rec, cond, panel_states, Some(rpl_wx))
     } else {
         progress(0.08, "READING REPLAY RECORDING");
         (
@@ -3577,13 +3805,15 @@ fn build_replay_scene_and_rig_prepared(
                 .map_err(|e| AsyncLoadError::Failed(e.to_string()))?,
             cli.condition.clone(),
             [0u8; 7],
+            None,
         )
     };
-    let (scene, mut prep) = build_replay_scene_from_recording_prepared(
+    let (scene, mut prep) = build_replay_scene_from_recording_prepared_with_rpl_weather(
         cli,
         rec,
         &label,
         &resolved_condition,
+        rpl_weather.as_ref(),
         pacenote_opts,
         asset_cache,
         vfs_cache,
@@ -3793,9 +4023,36 @@ fn build_replay_scene_from_recording(
 #[allow(clippy::too_many_arguments)]
 fn build_replay_scene_from_recording_prepared(
     cli: &CliArgs,
+    rec: ReplayRecording,
+    label: &str,
+    stage_condition: &str,
+    pacenote_opts: Option<(&str, &str, f32)>,
+    asset_cache: &AssetCache,
+    vfs_cache: Option<&WarmVfsCache>,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<(SceneData, PreparedReplayRig), AsyncLoadError> {
+    build_replay_scene_from_recording_prepared_with_rpl_weather(
+        cli,
+        rec,
+        label,
+        stage_condition,
+        None,
+        pacenote_opts,
+        asset_cache,
+        vfs_cache,
+        progress,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_replay_scene_from_recording_prepared_with_rpl_weather(
+    cli: &CliArgs,
     mut rec: ReplayRecording,
     label: &str,
     stage_condition: &str,
+    rpl_weather: Option<&RplHeaderWeather>,
     pacenote_opts: Option<(&str, &str, f32)>,
     asset_cache: &AssetCache,
     vfs_cache: Option<&WarmVfsCache>,
@@ -3843,6 +4100,8 @@ fn build_replay_scene_from_recording_prepared(
     };
     let effective_wear = if cli.wear_explicit {
         cli.wear
+    } else if let Some(wx) = rpl_weather {
+        wx.stage_wear()
     } else {
         rec.header.stage_wear.unwrap_or(cli.wear)
     };
@@ -3885,13 +4144,50 @@ fn build_replay_scene_from_recording_prepared(
         .tyre
         .unwrap_or_else(|| stage_surface_to_tyre(dominant_surface));
     let is_snow = chosen_tyre == TyreKind::Snow;
-    let weather_preset = resolve_stage_weather_preset(
+    let effective_weather_kind = cli.weather.or_else(|| {
+        rpl_weather.map(|wx| retail_weather_to_preset_kind(wx.weather, wx.cloud))
+    });
+    let mut weather_preset = resolve_stage_weather_preset(
         &cli.game_root,
         &rec.header.stage_spec,
-        cli.weather,
+        effective_weather_kind,
         effective_condition,
         is_snow,
     );
+    let mut b4_res = load_stage_bundle4_resources(
+        &cli.game_root,
+        &stage_base,
+        &rec.header.stage_spec,
+        &surface_db,
+        dominant_surface,
+    );
+    if let Some(wx) = rpl_weather {
+        stamp_weather_daemon_from_preset(
+            &mut b4_res.weather_daemon,
+            &weather_preset,
+            effective_condition,
+            effective_wear,
+            false,
+        );
+        wx.apply_to_daemon(&mut b4_res.weather_daemon);
+        if cli.weather.is_some() {
+            let (w, c) = preset_kind_to_retail_weather_and_cloud(weather_preset.kind);
+            b4_res.weather_daemon.weather = w;
+            b4_res.weather_daemon.cloud = c;
+            let pct = (weather_preset.precipitation_intensity * 100.0).clamp(0.0, 100.0);
+            b4_res.weather_daemon.set_precip_ramp(pct, pct, 0.0);
+        } else if let Some(rain_pct) = wx.rain_amount_pct {
+            weather_preset.precipitation_intensity = (rain_pct * 0.01).clamp(0.0, 1.0);
+        }
+    } else {
+        stamp_weather_daemon_from_preset(
+            &mut b4_res.weather_daemon,
+            &weather_preset,
+            effective_condition,
+            effective_wear,
+            false,
+        );
+    }
     scene.atmosphere.apply_weather_preset(&weather_preset);
     scene.atmosphere.night_dusk_factor = cli.night_dusk;
     let headlights_on = cli.night_dusk >= 0.45
@@ -3978,12 +4274,12 @@ fn build_replay_scene_from_recording_prepared(
         .wrapping_add(rec.frames.len() as u32)
         .wrapping_add(7);
     let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
-    let rain_lvl = if weather_preset.kind.is_rain() {
-        weather_preset.precipitation_intensity
-    } else {
+    let rain_lvl = if b4_res.weather_daemon.is_snow_precip() {
         0.0
+    } else {
+        b4_res.weather_daemon.precip_intensity_01()
     };
-    let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
+    let wind_lvl = b4_res.weather_daemon.wind_audio_level();
     let (
         replay_redline_rpm,
         replay_idle_rpm,
@@ -4109,6 +4405,10 @@ fn build_replay_scene_from_recording_prepared(
                 .map(|(voice, style, _)| (voice.to_string(), style.to_string())),
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: b4_res.part2d_config,
+            skidmark_table: b4_res.skidmark_table,
+            dls_emitters: b4_res.dls_emitters,
+            weather_daemon: b4_res.weather_daemon,
             replay_just_seeked: true,
             show_hud: replay_show_hud,
             dash_mode: if replay_show_hud {
@@ -5795,8 +6095,9 @@ fn sync_renderer_to_replay_pose_with_dc(
         reverse: pose.frame.gear_idx == 0,
         headlights: rrig.headlights_on,
     });
-    let wipers_active =
-        rrig.weather_preset.kind.is_rain() || rrig.weather_preset.kind.is_snow();
+    let replay_precip = rrig.weather_daemon.precip_intensity_01();
+    let replay_is_snow = rrig.weather_daemon.is_snow_precip();
+    let wipers_active = replay_precip > 0.01;
     let wiper_angle_rad = if wipers_active {
         let phase = (rrig.player.time_s.max(0.0) * 0.95 * std::f32::consts::TAU)
             .rem_euclid(std::f32::consts::TAU);
@@ -5806,6 +6107,7 @@ fn sync_renderer_to_replay_pose_with_dc(
     };
     renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
+    renderer.set_precipitation_intensity(replay_is_snow, replay_precip);
     renderer.update_precipitation(dt_precip, car_vel_render);
     // Apply recorded `HGMD` body-panel states in replay (`E2-L3`) and reset hot brake discs (`E3-L1`).
     let replay_panels: [DetachedPanelPose; 7] = std::array::from_fn(|pi| {
@@ -5889,7 +6191,7 @@ fn sync_renderer_to_replay_pose_with_dc(
     let wet_scale = rrig
         .weather_preset
         .wetness
-        .max(rrig.weather_preset.precipitation_intensity)
+        .max(replay_precip)
         .clamp(0.0, 1.0);
     let lens_dirt_rate = if lens_active && wet_scale > 0.01 && speed_mps > 1.0 {
         (wet_scale * (speed_mps / 20.0).clamp(0.2, 2.5) * 2.0).clamp(0.0, 10.0)
@@ -5901,8 +6203,8 @@ fn sync_renderer_to_replay_pose_with_dc(
         dt_precip,
         WindscreenOverlayInput {
             visible: cam_view.show_windscreen || lens_active,
-            precip_intensity: rrig.weather_preset.precipitation_intensity,
-            is_snow: rrig.weather_preset.kind.is_snow(),
+            precip_intensity: replay_precip,
+            is_snow: replay_is_snow,
             speed_mps,
             water_depth_m: 0.0,
             wiper_angle_rad,
@@ -6714,23 +7016,27 @@ fn build_scene_and_rig_prepared(
         if weather_preset.kind.is_rain() || weather_preset.kind.is_snow() {
             built_rig.sim.set_wipers(true);
         }
+        stamp_weather_daemon_from_preset(
+            &mut built_rig.weather_daemon,
+            &weather_preset,
+            &cli.condition,
+            cli.wear,
+            true,
+        );
         if let Some(audio) = built_rig.audio.as_mut() {
-            audio.rain_lvl = if weather_preset.kind.is_rain() {
-                weather_preset.precipitation_intensity
-            } else {
+            audio.rain_lvl = if built_rig.weather_daemon.is_snow_precip() {
                 0.0
+            } else {
+                built_rig.weather_daemon.precip_intensity_01()
             };
-            audio.wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
-            audio.crowd_lvl = 0.55;
+            audio.wind_lvl = built_rig.weather_daemon.wind_audio_level();
+            audio.crowd_lvl = 0.0;
         }
         let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
         built_rig.sim.set_weather_conditions(road_wet, temp_off_k);
         built_rig
             .stage_collision
             .set_wet_weather_active(resolve_drive_wet_water(cli, &weather_preset));
-        built_rig
-            .weather_daemon
-            .set_precip_with_random_drift(weather_preset.precipitation_intensity * 100.0);
         built_rig.initial_weather_daemon = built_rig.weather_daemon.clone();
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
@@ -9520,7 +9826,8 @@ fn configure_session_rules_for_menu(session: &mut StageSession, menu: &LauncherM
     session.set_stop_control_enabled(!is_school);
 }
 
-fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu) {
+fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu) -> bool {
+    let mut weather_overridden = false;
     configure_session_rules_for_menu(&mut rig.session, menu);
     // Exact retail `RBR!0x00567640` stage damage difficulty mode switch:
     // 1=QuickRally, 2=RBC (`0x005a792b` `SetGameMode(2)` honors `FE[17]` `CARDAM` `[0x1660850]`!),
@@ -9574,7 +9881,9 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         rig.weather_daemon.temperature_c = rbc_wx.temperature_c;
         rig.weather_daemon
             .set_precip_ramp(rbc_wx.rain_intensity_pct, rbc_wx.rain_intensity_pct, 300.0);
+        rig.weather_daemon.init_stage_clock_from_tod();
         rig.initial_weather_daemon = rig.weather_daemon.clone();
+        weather_overridden = true;
     }
     // Apply explicit Service Park tyre compound selection (`FE[86..88]`, `T4A-V-3`, `R1-A6-7`)
     // strictly when it belongs to the active Season rally.
@@ -9600,8 +9909,11 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         }
         rig.weather_daemon.temperature_c = temp_c;
         rig.weather_daemon.set_precip_ramp(start_p, target_p, 300.0);
+        rig.weather_daemon.init_stage_clock_from_tod();
         rig.initial_weather_daemon = rig.weather_daemon.clone();
+        weather_overridden = true;
     }
+    weather_overridden
 }
 
 /// Updates the active Rally School exercise tracker on a `Running` physics tick (passing the 3D
@@ -13669,6 +13981,7 @@ impl ViewerApp {
                         Some(&self.menu),
                     );
                 } else if let Some(rrig) = self.replay_rig.as_mut() {
+                    sync_replay_fx_resources_to_renderer(&mut renderer, rrig);
                     // Audit L13: Sync replay frame-0 pose, camera, and HUD immediately on GPU scene
                     // commit so async replay entry never flashes 1 unposed frame at `start_pose`.
                     if let Some(pose) = rrig.player.advance(0.0) {
@@ -14161,7 +14474,7 @@ impl ViewerApp {
                 rig,
                 from_menu_launch,
             } => {
-                let scene = *scene;
+                let mut scene = *scene;
                 let mut new_rig = rig
                     .map(|r| r.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate)));
                 if from_menu_launch {
@@ -14174,7 +14487,13 @@ impl ViewerApp {
                         r.launched_setup_name = self.menu.setup_slot_label();
                         r.run_attempt_token = committed_token;
                         apply_gear_settings_to_rig(r, self.menu.gear_settings);
-                        configure_rig_rules_for_menu(r, &self.menu);
+                        if configure_rig_rules_for_menu(r, &self.menu) {
+                            sync_scene_and_rig_from_weather_daemon(
+                                &self.cli.game_root,
+                                &mut scene,
+                                r,
+                            );
+                        }
                     }
                 } else {
                     self.stage_results_dismissed = false;
@@ -14834,7 +15153,13 @@ impl ViewerApp {
                         // Stamp mode damage_difficulty & Season weather AFTER `set_stage_start_damage`
                         // so Campaign damage carry-over does not overwrite `Safe`/`Reduced` back to
                         // `Realistic` (`BN-1`).
-                        configure_rig_rules_for_menu(rig, &self.menu);
+                        if configure_rig_rules_for_menu(rig, &self.menu) {
+                            sync_scene_and_rig_from_weather_daemon(
+                                &self.cli.game_root,
+                                &mut new_scene,
+                                rig,
+                            );
+                        }
                         if let Some(grec) = ghost_recording {
                             let (gcar, gtyre) = resolve_ghost_car_and_tyre(
                                 &self.cli.game_root,
@@ -14960,11 +15285,12 @@ impl ViewerApp {
                         .is_launching_hotseat_replay(force_bonnet_demo || school_demo_lesson.is_some());
                     rcli.tv_cam = !force_bonnet_demo;
                     rcli.wear = self.menu.current_wear();
-                    let rec_cond = recording
+                    let rec_cond_owned = recording
                         .header
                         .stage_condition
-                        .as_deref()
-                        .unwrap_or("dry");
+                        .clone()
+                        .unwrap_or_else(|| "dry".to_string());
+                    let rec_cond = rec_cond_owned.as_str();
                     let rec_wear = recording.header.stage_wear.unwrap_or(rcli.wear);
                     let (stage_name, cond) =
                         self.resolve_stage_loading_meta(&recording.header.stage_spec, rec_cond, rec_wear);
@@ -14999,7 +15325,7 @@ impl ViewerApp {
                                 &rcli,
                                 *recording,
                                 &label,
-                                "dry",
+                                &rec_cond_owned,
                                 Some((&voice_pack, &pn_style, pn_lead)),
                                 &asset_cache,
                                 Some(&vfs_cache),
@@ -15039,11 +15365,16 @@ impl ViewerApp {
                 let voice_pack = self.menu.active_voice_pack_id();
                 let pn_style = self.menu.active_pacenote_style();
                 let pn_lead = self.menu.pacenote_lead_s;
+                let rec_cond_sync = recording
+                    .header
+                    .stage_condition
+                    .clone()
+                    .unwrap_or_else(|| "dry".to_string());
                 match build_replay_scene_from_recording_prepared(
                     &rcli,
                     *recording,
                     &label,
-                    "dry",
+                    &rec_cond_sync,
                     Some((&voice_pack, &pn_style, pn_lead)),
                     &self.asset_cache,
                     Some(&self.vfs_cache),
@@ -17915,9 +18246,11 @@ impl ViewerApp {
                     renderer.update_car_antennas(body_r, exterior_antennas, drive_dt);
                 }
                 // Drive 3D rain/snow, windscreen, and rain audio directly from live `CWeatherDaemon`
-                // (`RBR!0x004a9b80`) without a synthetic floor so Track 68 stays strictly 0.0.
+                // (`RBR!0x004a9b80`, `0x004a9e60`, `A6-O6-2`) without a synthetic floor so Track 68
+                // stays strictly 0.0 and Season/RBC overrides take effect immediately.
                 let live_precip = rig.weather_daemon.precip_intensity_01();
-                renderer.set_precipitation_intensity(rig.weather_preset.kind.is_snow(), live_precip);
+                let live_is_snow = rig.weather_daemon.is_snow_precip();
+                renderer.set_precipitation_intensity(live_is_snow, live_precip);
                 renderer.update_precipitation(
                     drive_dt,
                     phys_to_render(rig.sim.state.linear_vel_phys),
@@ -17987,7 +18320,7 @@ impl ViewerApp {
                     WindscreenOverlayInput {
                         visible: live_cam_view.show_windscreen || lens_active,
                         precip_intensity: live_precip,
-                        is_snow: rig.weather_preset.kind.is_snow(),
+                        is_snow: live_is_snow,
                         speed_mps: rig.sim.state.forward_speed_mps,
                         water_depth_m: rig.sim.state.water_depth_m,
                         wiper_angle_rad: rig.sim.state.wiper_angle_rad,
@@ -18456,12 +18789,12 @@ impl ViewerApp {
                 // Retail `RichardBurnsRally_SSE.exe` has 0 references to `crowd.wav` (`A3a-O3-9`).
                 let crowd_lvl = 0.0;
                 let live_rain = rig.weather_daemon.precip_intensity_01();
-                let rain_lvl = if rig.weather_preset.kind.is_rain() {
-                    live_rain
-                } else {
+                let rain_lvl = if rig.weather_daemon.is_snow_precip() {
                     0.0
+                } else {
+                    live_rain
                 };
-                let wind_lvl = 0.22 + 0.50 * live_rain.max(rig.weather_preset.precipitation_intensity * 0.5);
+                let wind_lvl = rig.weather_daemon.wind_audio_level();
                 audio.set_environment_audio(rain_lvl, wind_lvl, crowd_lvl);
                 audio.set_is_rally_school(matches!(
                     self.menu.active_run_mode,
@@ -19893,6 +20226,12 @@ impl ViewerApp {
                                         preset.kind,
                                         WeatherPresetKind::HeavyRain
                                     ));
+                                    let (w, c) = preset_kind_to_retail_weather_and_cloud(preset.kind);
+                                    rig.weather_daemon.weather = w;
+                                    rig.weather_daemon.cloud = c;
+                                    rig.weather_daemon.set_precip_with_random_drift(
+                                        preset.precipitation_intensity * 100.0,
+                                    );
                                     rig.weather_preset = preset;
                                 }
                                 return false;
@@ -20213,6 +20552,8 @@ impl ApplicationHandler for ViewerApp {
                 self.input_mgr.bindings(),
                 Some(&self.menu),
             );
+        } else if let Some(rrig) = &self.replay_rig {
+            sync_replay_fx_resources_to_renderer(&mut renderer, rrig);
         }
         if let Some(load) = &self.active_load {
             renderer.set_hud(None);
@@ -25430,6 +25771,19 @@ mod tests {
             probe_menu.cancel_pending_launch();
         }
 
+        // Seed a fresh uncompleted `.pro` profile in `tmp_saves/profiles/` so `discover_profiles`
+        // selects it ahead of the shipped `out/rbr_game/SavedGames/pfMulligatawny.rbr` (`[4; 17]`).
+        let seed_fresh_school_profile = || {
+            let _ = std::fs::remove_file(tmp_saves.join("school.ini"));
+            let _ = std::fs::remove_dir_all(tmp_saves.join("profiles"));
+            let fresh = rbr_formats::profile::DriverProfile::new("SchoolTest");
+            let pro_path = tmp_saves
+                .join("profiles")
+                .join(fresh.canonical_rbr_filename(0));
+            fresh.save_pro(&pro_path).expect("save fresh SchoolTest.pro");
+        };
+        seed_fresh_school_profile();
+
         // Helper: load a real headless `ViewerApp` for a shipped Rally School stage & lesson.
         let build_school_app = |stage_spec: &str, lesson_code: &str| {
             let mut cli = test_cli_args(root.clone());
@@ -25514,8 +25868,8 @@ mod tests {
                 "AX3-4: A5 completion must persist backfilled Gold medal for B3 across reload"
             );
         }
-        // Reset `school.ini` before Step 3 so B3 is tested from a fresh uncompleted profile.
-        let _ = std::fs::remove_file(tmp_saves.join("school.ini"));
+        // Reset `school.ini` and profile `.pro` before Step 3 so B3 is tested from a fresh uncompleted profile.
+        seed_fresh_school_profile();
 
         // 3. Production `ViewerApp::update_frame` on B3 (`track-83_M`):
         //    drive through speed window `[113.31..115.91]` and stop at `162.0 m` (`9.5 s`):
@@ -25707,7 +26061,11 @@ mod tests {
                 car_name: "Car".to_string(),
                 active_pacenote_voice: None,
                 is_hotseat_replay: false,
-            school_demo_lesson: None,
+                school_demo_lesson: None,
+                part2d_config: rbr_formats::ini::Part2DConfig::default(),
+                skidmark_table: None,
+                dls_emitters: Vec::new(),
+                weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -29327,8 +29685,8 @@ mod tests {
             assert_eq!(r.gear_shift_timer_s, 0.0);
             assert_eq!(r.prev_gear_idx, r.sim.state.gear_idx);
             assert_eq!(
-                r.sim.state.gear_idx, 2,
-                "CFH reset_to_pose must reset 5th gear back to 1st gear (gear_idx = 2)"
+                r.sim.state.gear_idx, 1,
+                "A2-O6-4: CFH reset_to_pose must reset 5th gear back to Neutral (gear_idx = 1) per RBR!0x004e6e6c"
             );
             let next_events = r.session.update(
                 &r.sim.state,
@@ -30524,7 +30882,7 @@ mod tests {
         }
         {
             let rig = app.rig.as_ref().unwrap();
-            assert_eq!(rig.sim.state.gear_idx, 2);
+            assert_eq!(rig.sim.state.gear_idx, 1);
             assert!(
                 rig.sim.state.damage.radiator_damage >= 0.44
                     && rig.sim.state.damage.turbo_damage >= 0.29,
@@ -30852,6 +31210,13 @@ mod tests {
             app.menu.active_run_mode,
             super::ActiveRunMode::RallySchool { lesson_idx } if lesson_idx == b1_idx
         ));
+
+        // Select a fresh uncompleted profile so shipped `pfMulligatawny.rbr` (`[4; 17]`) does not
+        // pre-fill B1 with Gold before testing fail-then-pass (`A6-O6-3`).
+        let fresh_soak = rbr_formats::profile::DriverProfile::new("SchoolSoak");
+        app.menu.profiles.push(fresh_soak);
+        let soak_prof_idx = app.menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut app.menu, soak_prof_idx);
 
         // 2. Fail attempt -> submit Failed outcome -> verify no medal awarded -> Retry via `R`
         //    clears school tracker outcome cleanly.
@@ -31441,6 +31806,10 @@ mod tests {
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -31728,6 +32097,10 @@ mod tests {
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -35240,6 +35613,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
         };
         let pose = rrig.player.sample_at(0.0).expect("sample replay pose");
         let (rep, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -36931,6 +37308,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: Some(("janne".into(), "numeric".into())),
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
         };
         let pose = rrig.player.sample_at(0.0).unwrap();
         let (snap, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -38766,6 +39147,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: false,
             dash_mode: super::HudDashMode::Off,
@@ -39079,6 +39464,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None, // Free Replay (NOT Hotseat!)
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: false,
             dash_mode: super::HudDashMode::Off,
@@ -40064,6 +40453,177 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "A6-O5-1: try_launch_attract_demo must reset stale ActiveRunMode::RallySchool -> SingleStage"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn full_game_outer_r6_a6_1_2_3_rpl_weather_season_rbc_sync_and_profile_school_medals() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("physics.rbz").is_file() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_outer_r6_a6_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        // 1. `A6-O6-1`: `RplHeaderWeather` decodes native `.rpl` sky, cloud, weather, tod,
+        //    surface_age (New/Normal/Worn), surface_cond, float RainAmount, and temp, while
+        //    ignoring legacy clean-room integer Hz tags (`30..=600`) in `metadata_words[4]`.
+        let mut rpl = rbr_formats::replay::RplReplayFile {
+            checksum: 0,
+            declared_size: 0,
+            version: 8,
+            name: "test".to_string(),
+            stage_id: 41,
+            car_slot: 0,
+            weather_mode: 2,                                      // sky = E
+            surface_mode: 3,                                      // cloud = heavycloud -> wind 1.0
+            metadata_words: [
+                9,                                                // HeavyFog
+                2,                                                // tod = Evening
+                2,                                                // surface_age = Worn
+                1,                                                // surface_cond = Damp
+                45.0f32.to_bits(),                                // RainAmount = 45.0%
+                (-8.0f32).to_bits(),                              // temperature_c = -8.0 C
+            ],
+            total_frames: 1,
+            packets: Vec::new(),
+            has_damage_block: false,
+            damage_snapshot: None,
+            replay_info: [0.0; 6],
+            embedded_setup_lsp: None,
+            mr_replay_trailer: None,
+            wet_water_override: None,
+            input_hz_override: None,
+        };
+        let wx = super::RplHeaderWeather::from_rpl(&rpl);
+        assert_eq!(wx.stage_wear(), rbr_formats::StageWear::Worn);
+        assert_eq!(
+            super::retail_weather_to_preset_kind(wx.weather, wx.cloud),
+            rbr_formats::ini::WeatherPresetKind::HeavyFog
+        );
+        assert_eq!(wx.rain_amount_pct, Some(45.0));
+        assert_eq!(wx.temperature_c, Some(-8.0));
+        let mut wd = rbr_gameplay::DynamicWeatherDaemon::new(41, None, 1);
+        wx.apply_to_daemon(&mut wd);
+        assert_eq!(wd.weather, 9);
+        assert_eq!(wd.cloud, 3);
+        assert!((wd.precip_intensity_01() - 0.45).abs() < 1e-4);
+        assert!((wd.wind_audio_level() - 1.0).abs() < 1e-6);
+        assert_eq!(wd.clock_hour, 17.0);
+        // Legacy integer Hz tag `100` in `metadata_words[4]` must not decode as float RainAmount.
+        rpl.metadata_words[4] = 100;
+        assert_eq!(super::RplHeaderWeather::from_rpl(&rpl).rain_amount_pct, None);
+
+        // 2. `A6-O6-2`: `DynamicWeatherDaemon::is_snow_precip()` matches retail `RBR!0x004a9e60`
+        //    (`6 = LightSnow`, `7 = HeavySnow`), and `sync_scene_and_rig_from_weather_daemon`
+        //    propagates Season snowstorms & RBC Track 53 dry-road light rain into `scene.atmosphere`,
+        //    `rig.weather_preset`, `stage_collision.wet_weather_active`, and `sim.state.road_wetness`.
+        let mut wd_snow = rbr_gameplay::DynamicWeatherDaemon::new(53, None, 1);
+        wd_snow.weather = 5;
+        assert!(!wd_snow.is_snow_precip());
+        wd_snow.weather = 6;
+        assert!(wd_snow.is_snow_precip());
+        wd_snow.weather = 7;
+        assert!(wd_snow.is_snow_precip());
+
+        let mut cli = super::CliArgs::desktop_defaults();
+        cli.game_root = root.clone();
+        cli.stage = Some("Maps/track-41_M".to_string());
+        cli.car = Some("Cars/xsara/xsara.sgc".to_string());
+        cli.condition = "dry".to_string();
+        cli.no_audio = true;
+        cli.no_countdown = true;
+        cli.drive = true;
+        let (mut scene, rig_opt) = super::build_scene_and_rig(&cli, None).expect("build drive rig");
+        let mut rig = rig_opt.expect("rig");
+        let mut menu = super::LauncherMenu::new(&root, tmp_saves.clone(), None, None, "dry", false, true);
+        // RBC Track 53 (`weather=3 LightRain, rain=10%, surface_cond=0 dry, cloud=1`).
+        menu.active_run_mode = super::ActiveRunMode::RichardBurnsChallenge { stage_id: 53 };
+        assert!(super::configure_rig_rules_for_menu(&mut rig, &menu));
+        super::sync_scene_and_rig_from_weather_daemon(&root, &mut scene, &mut rig);
+        assert_eq!(rig.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::LightRain);
+        assert!((rig.weather_daemon.precip_intensity_01() - 0.10).abs() < 1e-4);
+        assert!((rig.weather_daemon.wind_audio_level() - 0.50).abs() < 1e-6);
+        assert!(rig.sim.state.wiper_active, "A6-O6-2: RBC Track 53 10% rain must enable wipers");
+        assert!(
+            !rig.stage_collision.wet_weather_active(),
+            "A6-O6-2: RBC Track 53 has surface_cond=0 (dry road) -> wet_weather_active must stay false"
+        );
+        // Season snowstorm override (`weather=7 HeavySnow, precip=85%, temp=-10 C, surface_cond=2`).
+        rig.weather_daemon.weather = 7;
+        rig.weather_daemon.cloud = 3;
+        rig.weather_daemon.surface_cond = 2;
+        rig.weather_daemon.temperature_c = -10.0;
+        rig.weather_daemon.set_precip_ramp(85.0, 85.0, 300.0);
+        super::sync_scene_and_rig_from_weather_daemon(&root, &mut scene, &mut rig);
+        assert_eq!(rig.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
+        assert!(rig.weather_daemon.is_snow_precip());
+        assert_eq!(scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
+        assert!(rig.sim.state.headlights_on);
+        assert!(rig.stage_collision.wet_weather_active());
+
+        // 3. `A6-O6-3`: Rally School medals sync bidirectionally with `DriverProfile::school_medals`
+        //    (`RBR!0x00599740`/`0x00599790`), immediately updating Trophy Room & `.pro` persistence,
+        //    and switching between Mulligatawny (`[4; 17]`) and a fresh profile isolates medals!
+        let fresh_driver = rbr_formats::profile::DriverProfile::new("SchoolTester");
+        menu.profiles.push(fresh_driver);
+        let tester_idx = menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut menu, tester_idx);
+        assert!(
+            menu.school.lessons.iter().all(|l| l.medal == rbr_gameplay::SchoolMedal::None),
+            "A6-O6-3: selecting fresh SchoolTester profile must zero Rally School medals"
+        );
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 2 }; // B3
+        let _ = menu.submit_finish_for_context_with_wear(
+            "Maps/track-83_M",
+            9.5,
+            0.0,
+            None,
+            None,
+            "Xsara",
+            Some("Cars/xsara/xsara.sgc"),
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            Some(Ok(rbr_gameplay::SchoolMedal::Silver)),
+            None,
+        );
+        assert_eq!(
+            menu.active_profile().unwrap().school_medals[2],
+            3,
+            "A6-O6-3: B3 Silver pass must persist retail grade 3 into active profile school_medals[2]"
+        );
+        assert!(
+            menu.trophy_cabinet.walls[0].shelves[1].slots[2].earned
+                && menu.trophy_cabinet.walls[0].shelves[1].slots[2].tier
+                    == rbr_gameplay::TrophyTier::Silver,
+            "A6-O6-3: Trophy Room must immediately show Silver certificate for B3"
+        );
+        // Create Mulligatawny (`school_medals = [4; 17]`) and switch to it -> all 17 lessons Gold!
+        let mut mull = rbr_formats::profile::DriverProfile::new("Mulligatawny");
+        let mull_path = tmp_saves.join("profiles").join(mull.canonical_rbr_filename(0));
+        let _ = mull.save_pro(&mull_path);
+        mull.source_path = Some(mull_path);
+        menu.profiles.push(mull);
+        let mull_idx = menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut menu, mull_idx);
+        assert!(
+            menu.school.lessons.iter().all(|l| l.medal == rbr_gameplay::SchoolMedal::Gold),
+            "A6-O6-3: switching to Mulligatawny must populate all 17 Rally School lessons with Gold"
+        );
+        // Switch to a brand-new profile -> zero medals (no leakage from Mulligatawny or school.ini)!
+        let fresh = rbr_formats::profile::DriverProfile::new("FreshDriver");
+        menu.profiles.push(fresh);
+        let fresh_idx = menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut menu, fresh_idx);
+        assert!(
+            menu.school.lessons.iter().all(|l| l.medal == rbr_gameplay::SchoolMedal::None),
+            "A6-O6-3: switching to fresh profile must reset Rally School lessons to None"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

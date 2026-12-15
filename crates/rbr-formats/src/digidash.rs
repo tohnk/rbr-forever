@@ -353,21 +353,22 @@ impl LmDriverConfig {
             doc.get(sec, key)
                 .and_then(|v| v.split_whitespace().next())
                 .and_then(|t| t.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
                 .unwrap_or(default)
         };
         let v3_or = |sec: &str, key: &str, default: [f32; 3]| -> [f32; 3] {
             let Some(raw) = doc.get(sec, key) else {
                 return default;
             };
-            let nums: Vec<f32> = raw
-                .split_whitespace()
-                .filter_map(|t| t.parse::<f32>().ok())
-                .collect();
-            if nums.len() >= 3 {
-                [nums[0], nums[1], nums[2]]
-            } else {
-                default
-            }
+            let mut it = raw.split_whitespace();
+            let (Some(a), Some(b), Some(c)) = (
+                it.next().and_then(|t| t.parse::<f32>().ok()).filter(|v| v.is_finite()),
+                it.next().and_then(|t| t.parse::<f32>().ok()).filter(|v| v.is_finite()),
+                it.next().and_then(|t| t.parse::<f32>().ok()).filter(|v| v.is_finite()),
+            ) else {
+                return default;
+            };
+            [a, b, c]
         };
 
         cfg.max_steeringwheel_deg = f_or("Settings", "Max Steeringwheel degrees", cfg.max_steeringwheel_deg);
@@ -638,10 +639,17 @@ impl<'a> TokenCursor<'a> {
 
     fn next_f32(&mut self) -> Result<f32> {
         let s = self.next_str()?;
-        s.parse::<f32>().map_err(|_| FormatError::InvalidData {
+        let v = s.parse::<f32>().map_err(|_| FormatError::InvalidData {
             context: self.ctx,
             detail: format!("expected float token at #{}, got '{s}'", self.pos - 1),
-        })
+        })?;
+        if !v.is_finite() {
+            return Err(FormatError::InvalidData {
+                context: self.ctx,
+                detail: format!("non-finite float token at #{}, got '{s}'", self.pos - 1),
+            });
+        }
+        Ok(v)
     }
 }
 
@@ -749,5 +757,21 @@ Elbow From Handbrake to Gear = 25 26 27
         assert_eq!(cfg.tangent_hand_handbrake_to_gear, [19.0, 20.0, 21.0]);
         assert_eq!(cfg.tangent_elbow_gear_to_handbrake, [22.0, 23.0, 24.0]);
         assert_eq!(cfg.tangent_elbow_handbrake_to_gear, [25.0, 26.0, 27.0]);
+    }
+
+    #[test]
+    fn a1_o6_5_rejects_nonfinite_floats_in_lm_driver_and_digidash_layout() {
+        let def = LmDriverConfig::default();
+        let bad_lm = "[Settings]\nMax Steeringwheel degrees = NaN\n\
+                      [Animation Tangents]\nHand From Gear Pushed to Gear = NaN 2.0 3.0\n";
+        let cfg = LmDriverConfig::parse(bad_lm);
+        assert_eq!(cfg.max_steeringwheel_deg, def.max_steeringwheel_deg);
+        assert_eq!(cfg.tangent_hand_pushed_to_gear, def.tangent_hand_pushed_to_gear);
+
+        let bad_dash = DEFAULT_DIGIDASH_1280.replace("0.2 0.25 0.45", "NaN 0.25 0.45");
+        assert!(
+            DigidashLayout::parse(&bad_dash).is_err(),
+            "A1-O6-5: LayoutCursor::next_f32 must reject NaN tokens"
+        );
     }
 }

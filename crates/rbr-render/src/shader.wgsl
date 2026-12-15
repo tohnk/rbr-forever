@@ -1356,8 +1356,13 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         let s1 = textureSample(tex1, tex_sampler, uv1_eff);
         let w = clamp(s1.a * in.color.a, 0.0, 1.0);
         surface = mix(surface, s1.rgb, w);
+        // Retail `RLDoubleTexture.pso` (`lrp r0.rgba, r1.a, r1, r0`, `A5-O6-4`):
+        // `r0.a = mix(t0.a * v0.a, t1.a * v0.a, t1.a * v0.a)` (while `btb_mode == 6u || mod_vcol_alpha`
+        // preserves `in.color.a * s0.a * draw.base_color.a` for BTB water/blend draws).
+        let a0 = s0.a * in.color.a;
+        let a1 = s1.a * in.color.a;
         alpha = select(
-            1.0,
+            clamp(mix(a0, a1, w) * draw.base_color.a, 0.0, 1.0),
             clamp(in.color.a * s0.a * draw.base_color.a, 0.0, 1.0),
             btb_mode == 6u || mod_vcol_alpha,
         );
@@ -1430,9 +1435,14 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
 // Equal`, `depth_write = false`) shades only the single visible frontmost foliage surface per pixel.
 @fragment
 fn fs_cutout_depth(in: VsOut) -> @location(0) vec4<f32> {
-    var alpha = textureSample(tex0, tex_sampler, in.uv0).a * draw.base_color.a;
+    let s0_a = textureSample(tex0, tex_sampler, in.uv0).a;
+    var alpha = s0_a * draw.base_color.a;
     if (draw.flags.x > 0.5 && draw.flags.x <= 1.5) {
-        alpha = 1.0;
+        let s1_a = textureSample(tex1, tex_sampler, in.uv1).a;
+        let w = clamp(s1_a * in.color.a, 0.0, 1.0);
+        let a0 = s0_a * in.color.a;
+        let a1 = s1_a * in.color.a;
+        alpha = clamp(mix(a0, a1, w) * draw.base_color.a, 0.0, 1.0);
     }
     if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
         discard;
@@ -1457,7 +1467,9 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         let s1 = textureSample(tex1, tex_sampler, in.uv1);
         let w = clamp(s1.a * in.color.a, 0.0, 1.0);
         surface = mix(surface, s1.rgb, w);
-        alpha = 1.0;
+        let a0 = s0.a * in.color.a;
+        let a1 = s1.a * in.color.a;
+        alpha = clamp(mix(a0, a1, w) * draw.base_color.a, 0.0, 1.0);
     }
 
     let btb_mode = u32(draw.extra.w + 0.5);

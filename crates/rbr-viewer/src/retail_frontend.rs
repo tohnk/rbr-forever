@@ -2101,6 +2101,7 @@ pub fn select_profile_by_index(menu: &mut LauncherMenu, idx: usize) {
             } else {
                 4
             };
+        menu.sync_school_from_active_profile();
         menu.refresh_trophy_cabinet();
         let _ = menu.persist_controls_ini();
         menu.status_message = Some(format!("ACTIVE PROFILE: {}", p.name.to_uppercase()));

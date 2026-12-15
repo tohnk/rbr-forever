@@ -1656,6 +1656,7 @@ impl LauncherMenu {
                 rbr_formats::generic_bnk::RetailMenuColors::load(Some(game_root)),
             ),
         };
+        menu.sync_school_from_active_profile();
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
         menu
@@ -1696,6 +1697,10 @@ impl LauncherMenu {
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
         let mut school = RallySchoolCurriculum::build(None);
         school.load_progress(&saves_dir.join("school.ini"));
+        for lesson in &mut school.lessons {
+            lesson.medal = SchoolMedal::None;
+            lesson.best_time_s = None;
+        }
         Self {
             open: false,
             active_tab: MenuTab::SingleStage,
@@ -4194,7 +4199,9 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
-                                // Persist retail `CProfile::UnlockItem` (`RBR!0x0059a250`) into profile `unlocked_mask`.
+                                // Persist retail `CProfile::SetSchoolMedal` (`RBR!0x00599740`, `A6-O6-3`)
+                                // and `CProfile::UnlockItem` (`RBR!0x0059a250`) into active profile `.pro`.
+                                self.sync_school_to_active_profile();
                                 if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
                                     if let Some(sid) = outcome.unlocked_stage_id {
                                         let _ = prof.unlock_item(sid as usize);
@@ -4204,6 +4211,7 @@ impl LauncherMenu {
                                     }
                                 }
                                 self.save_active_profile();
+                                self.refresh_trophy_cabinet();
                             }
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
@@ -4231,6 +4239,7 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
+                                self.sync_school_to_active_profile();
                                 if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
                                     if let Some(sid) = outcome.unlocked_stage_id {
                                         let _ = prof.unlock_item(sid as usize);
@@ -4240,6 +4249,7 @@ impl LauncherMenu {
                                     }
                                 }
                                 self.save_active_profile();
+                                self.refresh_trophy_cabinet();
                             }
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
@@ -6607,6 +6617,7 @@ impl LauncherMenu {
                                     } else {
                                         4
                                     };
+                                self.sync_school_from_active_profile();
                                 self.refresh_trophy_cabinet();
                                 let _ = self.persist_controls_ini();
                                 self.status_message = Some(format!(
@@ -9089,6 +9100,36 @@ impl LauncherMenu {
             },
             center_menu_4_3: self.center_menu_4_3,
             retail_style: self.retail_fe.enabled,
+        }
+    }
+
+    /// Syncs `self.school.lessons[0..17].medal` from the active `DriverProfile::school_medals`
+    /// (`RBR!0x00599790`, `CProfile+0x424`, `A6-O6-3`), clearing `best_time_s` on unmedaled lessons
+    /// so switching profiles never leaks another profile's Rally School progress.
+    pub(crate) fn sync_school_from_active_profile(&mut self) {
+        let medals = self
+            .active_profile()
+            .map_or([0u8; 17], |p| p.school_medals);
+        for (lesson, &grade) in self.school.lessons.iter_mut().zip(medals.iter()) {
+            let decoded = SchoolMedal::from_retail_grade_0_4(grade);
+            lesson.medal = decoded;
+            if decoded == SchoolMedal::None {
+                lesson.best_time_s = None;
+            }
+        }
+    }
+
+    /// Writes `self.school.lessons[0..17].medal` monotonically (`max`) into the active profile's
+    /// `school_medals` (`RBR!0x00599740`, `CProfile+0x424`, `A6-O6-3`) before saving `.pro` and
+    /// refreshing the Trophy Room cabinet.
+    fn sync_school_to_active_profile(&mut self) {
+        if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
+            for (slot, lesson) in prof.school_medals.iter_mut().zip(self.school.lessons.iter()) {
+                let g = lesson.medal.retail_grade_0_4();
+                if g > *slot {
+                    *slot = g;
+                }
+            }
         }
     }
 

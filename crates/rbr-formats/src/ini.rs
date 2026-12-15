@@ -1189,7 +1189,12 @@ pub fn parse_ps_color_keyframe_block(lines: &[String]) -> Option<PsColorKeyframe
     let mut vals = Vec::with_capacity(13);
     for line in &lines[..4] {
         for tok in line.split_whitespace() {
-            vals.push(tok.parse::<f32>().unwrap_or(0.0));
+            vals.push(
+                tok.parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0),
+            );
         }
     }
     if vals.len() < 13 {
@@ -1565,12 +1570,16 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         out
     };
 
+    let parse_fin = |s: &str| -> Option<f32> {
+        s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    };
+    let parse_fin0 = |s: &str| -> f32 { parse_fin(s).unwrap_or(0.0) };
     let parse_f2 = |s: &str| -> [f32; 2] {
-        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        let mut it = s.split_whitespace().filter_map(parse_fin);
         [it.next().unwrap_or(0.0), it.next().unwrap_or(0.0)]
     };
     let parse_f3 = |s: &str| -> [f32; 3] {
-        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        let mut it = s.split_whitespace().filter_map(parse_fin);
         [
             it.next().unwrap_or(0.0),
             it.next().unwrap_or(0.0),
@@ -1578,7 +1587,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         ]
     };
     let parse_f4 = |s: &str| -> [f32; 4] {
-        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        let mut it = s.split_whitespace().filter_map(parse_fin);
         [
             it.next().unwrap_or(0.0),
             it.next().unwrap_or(0.0),
@@ -1595,7 +1604,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         for (dst, line) in result.leaf_colors.iter_mut().zip(gen_lines.iter()) {
             *dst = parse_f4(line);
         }
-        result.air_friction = gen_lines[4].parse::<f32>().unwrap_or(0.0);
+        result.air_friction = parse_fin0(&gen_lines[4]);
     }
 
     // 2. `; Particle Classes` (`0x005e0154..0x005e0552`, `0x005dfb50`, 22 lines/entry)
@@ -1611,7 +1620,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             let sprite_id = pc_lines[idx + 1].parse::<u32>().unwrap_or(0);
             let color =
                 parse_ps_color_keyframe_block(&pc_lines[idx + 2..idx + 6]).unwrap_or_default();
-            let f = |off: usize| pc_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&pc_lines[idx + off]);
             result.particle_classes.push(PsParticleClassDef {
                 name,
                 sprite_id,
@@ -1716,8 +1725,8 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 break;
             }
             let only_emit_in_view_frustum = ec_lines[idx].parse::<i32>().unwrap_or(0) != 0;
-            let cam_back_plane_kill_dist = ec_lines[idx + 1].parse::<f32>().unwrap_or(0.0);
-            let emitter_force_variance = ec_lines[idx + 2].parse::<f32>().unwrap_or(0.0);
+            let cam_back_plane_kill_dist = parse_fin0(&ec_lines[idx + 1]);
+            let emitter_force_variance = parse_fin0(&ec_lines[idx + 2]);
             let n_pc = ec_lines[idx + 3].parse::<usize>().unwrap_or(0);
             idx += 4;
             // `A1-O1-9`: Bound preallocation by remaining lines so a malformed `n_pc` cannot OOM-panic.
@@ -1752,8 +1761,8 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             let name = em_lines[idx].clone();
             let class_name = em_lines[idx + 1].clone();
             let max_particles = em_lines[idx + 2].parse::<u32>().unwrap_or(0);
-            let emit_rate = em_lines[idx + 3].parse::<f32>().unwrap_or(0.0);
-            let cam_speed_mod = em_lines[idx + 4].parse::<f32>().unwrap_or(0.0);
+            let emit_rate = parse_fin0(&em_lines[idx + 3]);
+            let cam_speed_mod = parse_fin0(&em_lines[idx + 4]);
             idx += 5;
             let mut wind_strength = None;
             for _ in 0..4 {
@@ -1763,12 +1772,13 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 let ftype = em_lines[idx]
                     .trim()
                     .parse::<i32>()
-                    .or_else(|_| em_lines[idx].trim().parse::<f32>().map(|v| v as i32))
+                    .ok()
+                    .or_else(|| parse_fin(&em_lines[idx]).map(|v| v as i32))
                     .unwrap_or(0);
                 idx += 1;
                 if ftype != 0 && idx < em_lines.len() {
                     if ftype == 4 {
-                        wind_strength = em_lines[idx].parse::<f32>().ok();
+                        wind_strength = parse_fin(&em_lines[idx]);
                     }
                     idx += 1;
                 }
@@ -1796,7 +1806,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 9 > p3d_lines.len() {
                 break;
             }
-            let f = |off: usize| p3d_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&p3d_lines[idx + off]);
             result.particles_3d.push(PsParticle3DDef {
                 lifetime: f(0),
                 weight: f(1),
@@ -1820,7 +1830,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 16 > sh_lines.len() {
                 break;
             }
-            let f = |off: usize| sh_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&sh_lines[idx + off]);
             result.signal_handlers.push(PsSignalHandler {
                 material_id: sh_lines[idx].parse::<u32>().unwrap_or(0),
                 emitter_name: sh_lines[idx + 1].clone(),
@@ -1853,14 +1863,14 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             }
             let rgb_parts: Vec<f32> = sk_lines[idx + 2]
                 .split_whitespace()
-                .filter_map(|t| t.parse::<f32>().ok())
+                .filter_map(parse_fin)
                 .collect();
             let rgb = if rgb_parts.len() >= 3 {
                 [rgb_parts[0], rgb_parts[1], rgb_parts[2]]
             } else {
                 [0.5, 0.5, 0.5]
             };
-            let f = |off: usize| sk_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&sk_lines[idx + off]);
             let mat_id = sk_lines[idx].parse::<u32>().unwrap_or(0);
             if mat_id < 256 {
                 result.skidmark_alias_lut[mat_id as usize] = mat_id as u8;
@@ -1922,7 +1932,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 9 > fs_lines.len() {
                 break;
             }
-            let f = |off: usize| fs_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&fs_lines[idx + off]);
             result.fake_smoke_handlers.push(PsFakeSmokeHandler {
                 material_id: fs_lines[idx].parse::<u32>().unwrap_or(0),
                 dirt_add: f(1),
@@ -1946,7 +1956,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 5 > damp_lines.len() {
                 break;
             }
-            let f = |off: usize| damp_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&damp_lines[idx + off]);
             result.damping_signal_handlers.push(PsDampingSignalHandler {
                 material_id: damp_lines[idx].parse::<u32>().unwrap_or(0),
                 emitter_name: damp_lines[idx + 1].clone(),
@@ -6156,6 +6166,50 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].slot, 0);
         assert_eq!(slots[0].model_file, r"Cars\xsara\xsara.sgc");
+        assert_eq!(slots[0].rsf_car_id, None);
+
+        // `A1-O6-1`: direct `parse_cars_ini` `RSFCarID` parity (`RBRControls.dll!0x1001a539..0x1001a5cb`):
+        // positive/zero IDs parse to `Some`, `-1` / non-numeric / empty / omitted parse to `None`.
+        let rsf_cars = IniDoc::parse_str(
+            "[Car00]\nFileName = \"Cars\\a\\a.sgc\"\nRSFCarID = 42\n\
+             [Car01]\nFileName = \"Cars\\b\\b.sgc\"\nRSFCarID = 0\n\
+             [Car02]\nFileName = \"Cars\\c\\c.sgc\"\nRSFCarID = -1\n\
+             [Car03]\nFileName = \"Cars\\d\\d.sgc\"\nRSFCarID = nope\n\
+             [Car04]\nFileName = \"Cars\\e\\e.sgc\"\nRSFCarID = \n",
+        );
+        let rsf_slots = parse_cars_ini(&rsf_cars);
+        assert_eq!(rsf_slots.len(), 5);
+        assert_eq!(rsf_slots[0].rsf_car_id, Some(42));
+        assert_eq!(rsf_slots[1].rsf_car_id, Some(0));
+        assert_eq!(rsf_slots[2].rsf_car_id, None);
+        assert_eq!(rsf_slots[3].rsf_car_id, None);
+        assert_eq!(rsf_slots[4].rsf_car_id, None);
+
+        // `A1-O6-6`: `parse_ps_color_keyframe_block` & `parse_particle_system_ini` reject NaN/Inf.
+        let bad_color_lines: Vec<String> = [
+            "NaN inf -inf 0.5",
+            "NaN",
+            "1.0 2.0 NaN 1.0",
+            "0.25 0.5 0.75 inf",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let cb = parse_ps_color_keyframe_block(&bad_color_lines).expect("color block");
+        assert!(cb.start_rgba.iter().all(|v| v.is_finite()));
+        assert!(cb.im_color_setin.is_finite());
+        assert!(cb.im_rgba.iter().all(|v| v.is_finite()));
+        assert!(cb.end_rgba.iter().all(|v| v.is_finite()));
+        assert!((cb.start_rgba[3] - 0.5).abs() < 1e-6);
+
+        let ps_nan = "; General Settings\n1 1 1 NaN\n1 1 1 1\n1 1 1 1\n1 1 1 1\ninf\n\
+                      ; Skidmarks\n1\n2\n0\nNaN inf 0.5\nNaN\nNaN\nNaN\n0\n1\n0\n1\n0\n1\n";
+        let parsed_ps = parse_particle_system_ini(ps_nan.as_bytes());
+        assert!(parsed_ps.air_friction.is_finite());
+        assert!(parsed_ps.leaf_colors[0].iter().all(|v| v.is_finite()));
+        assert_eq!(parsed_ps.skidmarks.len(), 1);
+        assert_eq!(parsed_ps.skidmarks[0].rgb, [0.5, 0.5, 0.5]);
+        assert!(parsed_ps.skidmarks[0].eval_alpha(0.5, 0.5, 0.5).is_finite());
 
         let tracks = IniDoc::parse_str(
             "[Map127]\nTrackName=\"Maps\\127-Loch Ard\\track-127\"\nStageName=\"Loch Ard\"\n",

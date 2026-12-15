@@ -45,7 +45,8 @@ pub struct FmodParameterDef {
     pub name: String,
     /// `PRMB` `@16` parameter flags (`bit 2 = 0x4` enables asymmetric `seek_speed_descending`).
     pub flags: u32,
-    /// `PRMB` `@20` parameter type (`0` = User, `1` = Distance, `2` = Direction, `7` = EventConeAngle).
+    /// `PRMB` `@20` parameter type (`0` = User, `1` = Distance, `2` = EventConeAngle,
+    /// `7` -> `8` = SpeedAbsolute; verified `fmodstudio.dll!0x1800ab05b..0x1800ab0cb`).
     pub param_type: u32,
     pub min: f32,
     pub max: f32,

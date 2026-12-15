@@ -233,6 +233,18 @@ impl SchoolMedal {
             Self::Gold => 4,
         }
     }
+
+    /// Decodes a retail `CProfile+0x424` numeric Rally School grade (`RBR!0x00599790`,
+    /// `0x00498387..0x004983ab`: `0=None, 2=Bronze, 3=Silver, 4=Gold`; tolerates legacy `1=Bronze`).
+    #[must_use]
+    pub const fn from_retail_grade_0_4(grade: u8) -> Self {
+        match grade {
+            0 => Self::None,
+            1 | 2 => Self::Bronze,
+            3 => Self::Silver,
+            _ => Self::Gold,
+        }
+    }
 }
 
 /// One structured Rally School exercise backed by shipped RBR text, setups, and instructor ghosts.

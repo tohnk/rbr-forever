@@ -5163,7 +5163,8 @@ pub fn step_powertrain(
     let mut transmitted_clutch_torque_nm = 0.0f32;
     // `A2-O5-2` (`NGP.dll!0x100473b0..0x10047510`): no `0.01` deadband on `clutch_engage`;
     // any positive engagement `(0.0, 1.0]` enters the clutch solver with `clutch_capacity`.
-    let engaged = state.gear_engaged && ratio.abs() > 1e-4 && clutch_engage > 0.0;
+    let in_gear_connected = state.gear_engaged && ratio.abs() > 1e-4;
+    let engaged = in_gear_connected && clutch_engage > 0.0;
 
     let mut clutch_slip_power_w = 0.0f32;
     // Exact `NGP.dll!0x100473b0..0x100476fc` (`A2-O2-7`): clutch torque is capped strictly against
@@ -5244,7 +5245,13 @@ pub fn step_powertrain(
         }
     } else {
         state.clutch_slip_dir = 0;
-        let alpha_eng = engine_torque_nm / i_eng;
+        // Exact `NGP.dll!0x100475be` vs `0x100476bf..0x100476f7` & `RBR!0x005095ad..0x005095f1`
+        // (`A2-O6-2`): when in-gear with clutch fully open (`in_gear_connected`), engine accelerates
+        // against `EngineInertia` (`i_eng`, `+0x664`) alone; in Neutral (`ratio == 0`) or
+        // `!gear_engaged` (mid-shift/popout), gearbox input shaft spins freely with flywheel so
+        // engine accelerates against `EngineInertia + GearBoxInertiaIn` (`i_eng_total`).
+        let eff_inertia = if in_gear_connected { i_eng } else { i_eng_total };
+        let alpha_eng = engine_torque_nm / eff_inertia;
         state.engine_omega = (state.engine_omega + alpha_eng * dt).max(0.0);
     }
     // Exact retail `RBR!0x00508686..0x00508750 -> 0x00505a10` (`[CDrive+0x1b4]`, `A4-R3-1` /
@@ -7901,6 +7908,88 @@ mod rpl_damage_snapshot_tests {
             out_cl.transmitted_clutch_torque_nm > 1.0,
             "A2-O5-2: clutch_engage=0.005 must transmit torque, got {}",
             out_cl.transmitted_clutch_torque_nm
+        );
+
+        // `A2-O6-1`: `transmitted_clutch_torque_nm` parity across Neutral, `!gear_engaged`,
+        // clutch depressed, popout-to-zero, positive drive, and negative overrun.
+        let run_clutch_regime = |gear: usize,
+                                 engaged: bool,
+                                 throttle: f32,
+                                 clutch: f32,
+                                 eng_omega: f32,
+                                 wheel_omega: f32,
+                                 car_speed_mps: f32,
+                                 gearbox_health: f32| {
+            let mut st = PowertrainState::new(&cfg);
+            st.current_gear = gear;
+            st.target_gear = gear;
+            st.gear_engaged = engaged;
+            st.engine_omega = eng_omega;
+            let mut dmg = VehicleDamageState {
+                gearbox_health,
+                ..VehicleDamageState::default()
+            };
+            let out = step_powertrain(
+                &cfg,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    throttle,
+                    clutch,
+                    car_speed_mps,
+                    wheel_omega: [wheel_omega; 4],
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            (st, out)
+        };
+        assert_eq!(run_clutch_regime(1, true, 1.0, 0.0, 400.0, 0.0, 0.0, 1.0).1.transmitted_clutch_torque_nm, 0.0, "Neutral must transmit 0 Nm");
+        assert_eq!(run_clutch_regime(2, false, 1.0, 0.0, 400.0, 0.0, 0.0, 1.0).1.transmitted_clutch_torque_nm, 0.0, "!gear_engaged must transmit 0 Nm");
+        assert_eq!(run_clutch_regime(2, true, 1.0, 1.0, 400.0, 0.0, 0.0, 1.0).1.transmitted_clutch_torque_nm, 0.0, "full clutch depression must transmit 0 Nm");
+        assert!(run_clutch_regime(2, true, 0.0, 0.0, 300.0, 45.0, 15.0, 1.0).1.transmitted_clutch_torque_nm < -10.0, "overrun (wheels driving slower engine) must transmit negative torque");
+        let (st_pop, out_pop) = run_clutch_regime(2, true, 1.0, 0.0, 600.0, 0.0, 5.0, 0.05);
+        if st_pop.gear_popped_out {
+            assert_eq!(out_pop.transmitted_clutch_torque_nm, 0.0, "popped-out gear must zero transmitted clutch torque");
+        }
+
+        // `A2-O6-2` (`NGP.dll!0x100475be` vs `0x100476bf`, `RBR!0x005095ad`):
+        // Neutral and `!gear_engaged` divide by `EngineInertia + GearBoxInertiaIn` (`0.1 + 0.1 = 0.2`),
+        // whereas in-gear with clutch depressed divides by `EngineInertia` (`0.1`) alone -> exact 2.0x ratio.
+        let mut cfg_in = cfg.clone();
+        cfg_in.engine.inertia = 0.1;
+        cfg_in.drive.gearbox_inertia_in = 0.1;
+        let step_omega_delta = |gear: usize, engaged: bool, clutch: f32| -> f32 {
+            let mut st = PowertrainState::new(&cfg_in);
+            st.current_gear = gear;
+            st.target_gear = gear;
+            st.gear_engaged = engaged;
+            st.engine_omega = 300.0;
+            let mut dmg = VehicleDamageState::default();
+            let _ = step_powertrain(
+                &cfg_in,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    throttle: 1.0,
+                    clutch,
+                    wheel_omega: [0.0; 4],
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            st.engine_omega - 300.0
+        };
+        let d_clutch_open = step_omega_delta(2, true, 1.0); // in-gear clutch open -> / 0.1
+        let d_neutral = step_omega_delta(1, true, 0.0); // Neutral -> / 0.2
+        let d_midshift = step_omega_delta(2, false, 0.0); // !gear_engaged -> / 0.2
+        assert!(
+            d_neutral > 0.1 && (d_clutch_open / d_neutral - 2.0).abs() < 1e-4,
+            "A2-O6-2: in-gear clutch-open ({d_clutch_open:.5}) must be 2.0x Neutral ({d_neutral:.5})"
+        );
+        assert!(
+            (d_midshift - d_neutral).abs() < 1e-5,
+            "A2-O6-2: !gear_engaged ({d_midshift:.5}) must match Neutral inertia ({d_neutral:.5})"
         );
 
         // `A2-O5-3` (`RBR!0x005375b0`): auto_clutch must update `auto_clutch_pedal` even in Neutral:

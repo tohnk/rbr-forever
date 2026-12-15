@@ -308,6 +308,22 @@ impl DynamicWeatherDaemon {
         self.precip_intensity() * 0.01
     }
 
+    /// Returns `true` iff the active retail `CWeatherDaemon` weather enum (`+0x28`, `0..=9`)
+    /// selects snow precipitation (`6 = LightSnow`, `7 = HeavySnow`, `RBR!0x004a9e60..0x004a9ea6`).
+    #[must_use]
+    pub const fn is_snow_precip(&self) -> bool {
+        matches!(self.weather, 6 | 7)
+    }
+
+    /// Ambient wind audio pitch/strength scalar matching retail `CWeatherDaemon::GetWindStrength`
+    /// (`RBR!0x004a9c90..0x004a9cd4` -> `CAmbientSounds::Update` `0x004ab310`: `(cloud + 1) * 0.25`
+    /// over `cloud in 0..=3`, yielding `0.25 / 0.50 / 0.75 / 1.00`).
+    #[must_use]
+    pub const fn wind_audio_level(&self) -> f32 {
+        let clamped = if self.cloud > 3 { 3 } else { self.cloud };
+        (clamped as f32 + 1.0) * 0.25
+    }
+
     /// Interpolated current wind vector in RBR RH Z-up m/s (`RBR!0x004a8fb0`).
     ///
     /// Provenance: rbr_sse_non4gb:0x004a8fb0

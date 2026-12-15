@@ -1786,7 +1786,7 @@ impl BusDspChain {
     /// Updates live automated DSP parameters (`Lowpass`, `Highpass`, `LowpassSimple`,
     /// `HighpassSimple`, `ThreeEq`, `ParamEq`, `Fader`, `SfxReverb`, and `ConvolutionReverb`)
     /// off the per-sample inner loop at control-block rate (zero RT heap allocations).
-    pub(crate) fn update_params(&mut self, eval_param: &impl Fn(&str) -> f32) {
+    pub fn update_params(&mut self, eval_param: &impl Fn(&str) -> f32) {
         let sr = normalize_sample_rate(self.built_sr);
         let sr64 = f64::from(sr);
         for autom in &mut self.automations {
@@ -2121,6 +2121,17 @@ impl BusDspChain {
                 conv.update_params(eval_param);
             }
         }
+    }
+
+    /// True iff any active DSP stage in this mono chain is a 3D surround `Pan` (`mode == 2`).
+    #[must_use]
+    pub fn has_active_3d_pan(&self) -> bool {
+        self.automations.iter().any(|a| {
+            matches!(
+                &a.kind,
+                StageAutomKind::Pan(base) if base.mode == 2 && (base.pan_blend > 0.0 || !a.curves.is_empty())
+            )
+        })
     }
 
     #[must_use]
@@ -4013,7 +4024,7 @@ enum StereoDspSegment {
 /// on `SfxReverb`), native stereo UPOLS convolution reverb stages, and stereo `ChannelMix` (`33`)
 /// gain/routing matrices (`0` RT heap allocations).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StereoBusDspChain {
+pub struct StereoBusDspChain {
     defs: Vec<FmodBusEffect>,
     built_sr: f32,
     segments: Vec<StereoDspSegment>,
@@ -4465,6 +4476,17 @@ impl StereoBusDspChain {
                 }
             }
         }
+    }
+
+    /// True iff any segment in this stereo chain is an active 3D surround `Pan` (`mode == 2`).
+    #[must_use]
+    pub fn has_active_3d_pan(&self) -> bool {
+        self.segments.iter().any(|seg| {
+            matches!(
+                seg,
+                StereoDspSegment::Pan(p) if p.base.mode == 2 && (p.base.pan_blend > 0.0 || !p.curves.is_empty())
+            )
+        })
     }
 
     pub fn stage_count(&self) -> usize {

@@ -14464,6 +14464,52 @@ mod tests {
             "A5-O3-3: digidash_640 interior sprites must span the bezel (> {:.1}), got max_x={max_sprite_x:.1}",
             ox + 260.0
         );
+
+        // `A5-O6-2`: exercise `draw_digidash_cluster_sprites` with `metric_units = false`
+        // verifying the Imperial `MI` unit sprite swap and exact `0x3a23_80b6` distance scaling.
+        let mut hud_imp = hud;
+        hud_imp.hud_config.metric_units = false;
+        hud_imp.distance_remaining_m = 10_000.0; // 10_000 * 0x3a23_80b6 = 6.2371 -> "06.2"
+        hud_imp.speed_mps = Some(0.447_04); // retail 1.0 MPH -> "001"
+        let (mut verts_imp, mut inds_imp) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut verts_imp,
+                &mut inds_imp,
+                Some(&atlas),
+            );
+            super::draw_digidash_cluster(&mut b, &hud_imp, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        let mut hud_met = hud_imp.clone();
+        hud_met.hud_config.metric_units = true;
+        let (mut verts_met, mut inds_met) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut verts_met,
+                &mut inds_met,
+                Some(&atlas),
+            );
+            super::draw_digidash_cluster(&mut b, &hud_met, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        let uvs_imp: Vec<[u32; 2]> = verts_imp
+            .iter()
+            .filter(|v| (v.params[0] - 6.0).abs() < 1e-4)
+            .map(|v| [v.uv[0].to_bits(), v.uv[1].to_bits()])
+            .collect();
+        let uvs_met: Vec<[u32; 2]> = verts_met
+            .iter()
+            .filter(|v| (v.params[0] - 6.0).abs() < 1e-4)
+            .map(|v| [v.uv[0].to_bits(), v.uv[1].to_bits()])
+            .collect();
+        assert!(!uvs_imp.is_empty());
+        assert_ne!(
+            uvs_imp, uvs_met,
+            "A5-O6-2: Imperial sprite digidash must swap KM->MI and 0x3a23_80b6 remaining digits"
+        );
     }
 
     #[test]

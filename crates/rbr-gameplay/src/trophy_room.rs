@@ -172,7 +172,7 @@ impl TrophyCabinetState {
     /// Derives all 8 walls (`151` total slots) from career profile & record-book progression
     /// matching `0x005b48e0`, `0x005b4760`, `0x005b44c0`, `0x005b43f0`, and `0x005b4940`.
     ///
-    /// - `school_medals`: 17 lesson medal values (`0`=none, `1`=bronze, `2`=silver, `3+`=gold).
+    /// - `school_medals`: 17 lesson medal values (`RBR!0x00599790`: `0`=none, `2`=bronze [legacy `1`], `3`=silver, `4`=gold).
     /// - `completed_stage_ids`: numeric stage IDs finished at least once.
     /// - `record_stage_ids`: numeric stage IDs where the player beat par / holds a stage record.
     /// - `rally_best_pos`: best finishing position (`Some(1)`..`Some(15)`) per rally wall `0..6`
@@ -221,8 +221,8 @@ impl TrophyCabinetState {
                 let m = school_medals[idx];
                 let tier = match m {
                     0 => TrophyTier::Locked,
-                    1 => TrophyTier::Bronze,
-                    2 => TrophyTier::Silver,
+                    1 | 2 => TrophyTier::Bronze,
+                    3 => TrophyTier::Silver,
                     _ => TrophyTier::Gold,
                 };
                 slots.push(TrophySlot {
@@ -491,22 +491,27 @@ impl TrophyCabinetState {
         }
     }
 
-    /// Moves cursor left across the shelf, stepping to the previous wall when not at Wall 0 (`0x005b4e30`).
+    /// Moves cursor left across the shelf, stepping to the previous wall when `col_f < 1.0`
+    /// (`RBR!0x005b4e30`: preserves fractional `col_f` across horizontal moves).
     pub fn move_left(&mut self) {
-        if self.col_idx > 0 {
-            self.col_idx -= 1;
-            self.col_f = self.col_idx as f32;
+        self.sync_col_f();
+        let max_col = self.current_shelf().slots.len().saturating_sub(1);
+        if self.col_f >= 1.0 {
+            self.col_f -= 1.0;
+            self.col_idx = (self.col_f.floor() as usize).min(max_col);
         } else if self.wall_idx > 0 {
             self.prev_wall();
         }
     }
 
-    /// Moves cursor right across the shelf, stepping to the next wall when not at Wall 7 (`0x005b4de0`).
+    /// Moves cursor right across the shelf, stepping to the next wall when `col_f >= n_cols - 1`
+    /// (`RBR!0x005b4de0`: preserves fractional `col_f` across horizontal moves).
     pub fn move_right(&mut self) {
+        self.sync_col_f();
         let max_col = self.current_shelf().slots.len().saturating_sub(1);
-        if self.col_idx < max_col {
-            self.col_idx += 1;
-            self.col_f = self.col_idx as f32;
+        if (max_col as f32) > self.col_f {
+            self.col_f += 1.0;
+            self.col_idx = (self.col_f.floor() as usize).min(max_col);
         } else if self.wall_idx + 1 < self.walls.len() {
             self.next_wall();
         }
@@ -567,10 +572,10 @@ mod tests {
     fn bundle4_trophy_cabinet_8_walls_151_slots_proportional_nav_and_awards() {
         let mut medals = [0u8; RALLY_SCHOOL_LESSON_COUNT];
         for m in &mut medals[..6] {
-            *m = 3; // Basic gold -> unlocks Basic Diploma + 6 gold certificates
+            *m = 4; // Retail Gold (4) -> unlocks Basic Diploma + 6 gold certificates
         }
-        medals[6] = 2; // Silver
-        medals[7] = 1; // Bronze
+        medals[6] = 3; // Retail Silver (3)
+        medals[7] = 2; // Retail Bronze (2)
 
         let mut cab = TrophyCabinetState::from_progress(
             &medals,
@@ -667,5 +672,25 @@ mod tests {
             cab.col_idx, 0,
             "A4-O5-5: next_wall() must land on leftmost slot 0"
         );
+
+        // `A4-O6-1`: `move_right` / `move_left` (`RBR!0x005b4de0..0x005b4e53`) add/subtract `1.0`
+        // directly on fractional `col_f` without snapping to integer `col_idx`.
+        // Wall 0 (`Rally School`): shelf 2 has 6 slots, shelf 3 has 5 slots.
+        cab.set_cursor(0, 2, 2);
+        cab.move_down(); // col_f = 2.0 * (5 / 6) = 1.6667, col_idx = 1
+        assert_eq!((cab.shelf_idx, cab.col_idx), (3, 1));
+        assert!((cab.col_f - (5.0 / 3.0)).abs() < 1e-4);
+        cab.move_right(); // col_f = 2.6667, col_idx = 2 (preserved fractional remainder)
+        assert_eq!(cab.col_idx, 2);
+        assert!((cab.col_f - (8.0 / 3.0)).abs() < 1e-4);
+        cab.move_up(); // 2.6667 * (6 / 5) = 3.2 -> col_idx = 3 (snapped 2.0 would land on 2!)
+        assert_eq!(
+            (cab.shelf_idx, cab.col_idx),
+            (2, 3),
+            "A4-O6-1: move_right must preserve fractional col_f across vertical round-trip"
+        );
+        cab.move_left(); // 3.2 - 1.0 = 2.2 -> col_idx = 2
+        assert_eq!(cab.col_idx, 2);
+        assert!((cab.col_f - 2.2).abs() < 1e-3);
     }
 }
