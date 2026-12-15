@@ -116,14 +116,18 @@ pub enum RetailPageId {
     DriverProfileHub,
     /// `FE[83]` Driver Profile Browser (`driverprofile2`).
     ProfileBrowser,
-    /// `FE[85]` / `FE[126]` Load Replay / Ghost Browser.
+    /// `FE[85]` Load Replay Theater Browser.
     LoadReplay,
+    /// `FE[126]` Quick Rally Load Pacecar Ghost Picker (`RBR!0x0056fed0`, `A6-O7-10`).
+    LoadPacecar,
     /// `FE[110]` Options Main (exact 7 retail items `0x005936f0`: Screen, Audio, Controls, Pacenotes, Gears, Defaults, Plugins).
     OptionsMain,
     /// `FE[111]` Screen Options (`DIGIDASH`, `DIGIDASH_SZ`, `CHKP_TIMES`, NGP `LANGUAGE`; `0x00594820` + `NGP!0x10022d80`).
     OptionsScreen,
-    /// `FE[1]` Language Selection (7 retail flags `0x11e..0x128`).
+    /// `FE[1]` UI `bstrings` Language Selection (`RBR!0x00593250`, `NGP!0x10022d80`, `A6-O7-8`).
     OptionsLanguage,
+    /// `FE[124]` Co-Driver Speech Language Selection (`[0x01660e30]`, `RBR!0x005968a0`, `A6-O7-8`).
+    OptionsPacenoteLanguage,
     /// `FE[112]` Audio 6-Channel Mixer & `OSND_INCAR` (`0x00595690`).
     OptionsAudio,
     /// `FE[114]` Controls Hub (`FILT_SETT`, `CONT_CONFIG`, `FRCFEEDBK`; `0x00593a50`).
@@ -388,7 +392,9 @@ impl RetailFrontendState {
                 target: TransmissionTarget::Rbc,
             } => "richardburnschallenge",
             RetailPageId::DriverProfileHub => "driver_profile1",
-            RetailPageId::ProfileBrowser | RetailPageId::LoadReplay => "driverprofile2",
+            RetailPageId::ProfileBrowser
+            | RetailPageId::LoadReplay
+            | RetailPageId::LoadPacecar => "driverprofile2",
             RetailPageId::GarageHub
             | RetailPageId::GarageDifferentialHub
             | RetailPageId::GarageSuspensionHub
@@ -396,6 +402,7 @@ impl RetailFrontendState {
             RetailPageId::OptionsMain
             | RetailPageId::OptionsScreen
             | RetailPageId::OptionsLanguage
+            | RetailPageId::OptionsPacenoteLanguage
             | RetailPageId::OptionsAudio
             | RetailPageId::OptionsControlsHub
             | RetailPageId::OptionsFilterHub
@@ -449,9 +456,12 @@ fn page_short_title(menu: &LauncherMenu, page: RetailPageId) -> String {
         RetailPageId::DriverProfileHub => menu.tr_ui("DRIVER_PROFILE", "DRIVER PROFILE"),
         RetailPageId::ProfileBrowser => menu.tr_ui("PROFILES", "PROFILES"),
         RetailPageId::LoadReplay => menu.tr_ui("LD_REPLAY", "LOAD REPLAY"),
+        RetailPageId::LoadPacecar => menu.tr_ui("LD_GHOSTCAR", "LOAD PACECAR"),
         RetailPageId::OptionsMain => menu.tr_ui("OPTIONS", "OPTIONS"),
         RetailPageId::OptionsScreen => menu.tr_ui("SCREEN", "SCREEN"),
-        RetailPageId::OptionsLanguage => menu.tr_ui("LANGUAGE", "LANGUAGE"),
+        RetailPageId::OptionsLanguage | RetailPageId::OptionsPacenoteLanguage => {
+            menu.tr_ui("LANGUAGE", "LANGUAGE")
+        }
         RetailPageId::OptionsAudio => menu.tr_ui("AUDIO", "AUDIO"),
         RetailPageId::OptionsControlsHub => menu.tr_ui("INPUT", "CONTROLS"),
         RetailPageId::OptionsFilterHub => menu.tr_ui("FILT_SETT", "FILTER SETTINGS"),
@@ -579,7 +589,7 @@ pub fn filtered_car_indices(menu: &LauncherMenu, filter_idx: usize) -> Vec<usize
 /// (`A6-O2-1`), even when displaying right-column value hints or live axis meters.
 fn is_enter_confirm_row(menu: &LauncherMenu, page: RetailPageId, idx: usize) -> bool {
     match page {
-        RetailPageId::LoadReplay => true,
+        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => true,
         RetailPageId::RallySeasonHub => {
             if let Some(sp) = menu
                 .active_campaign
@@ -1056,6 +1066,9 @@ pub fn build_retail_frontend_view(
             };
             let mut ld_ghost = RetailMenuItem::button(menu.tr_ui("LD_GHOSTCAR", "LOAD PACECAR"));
             ld_ghost.icon_sprite = Some(menu_sprites::ICON_SAVE);
+            if let Some((_, title)) = &menu.selected_pacecar {
+                ld_ghost.value_text = title.clone();
+            }
             let mut ghost_it = RetailMenuItem::button(menu.tr_ui("GHOSTCARS", "PACECARS"));
             ghost_it.kind = RetailMenuItemKind::ListCycle;
             ghost_it.value_text = if menu.ghost_enabled {
@@ -1437,11 +1450,15 @@ pub fn build_retail_frontend_view(
                 feature_sprite: None,
             });
         }
-        RetailPageId::LoadReplay => {
+        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => {
             layout_kind = RetailPageLayoutKind::StageSelect;
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_SAVE);
-            heading = menu.tr_ui("LD_REPLAY", "LOAD REPLAY");
+            heading = if page == RetailPageId::LoadPacecar {
+                menu.tr_ui("LD_GHOSTCAR", "LOAD PACECAR")
+            } else {
+                menu.tr_ui("LD_REPLAY", "LOAD REPLAY")
+            };
             let panel = menu.build_replays_panel();
             let (it, _) = panel_to_retail_items_and_right(&panel, page_icon, None);
             items = it;
@@ -1457,7 +1474,11 @@ pub fn build_retail_frontend_view(
                 screenshot_sprite: shot,
                 map_preview: stage_minimap,
                 stats: panel.right_lines,
-                description: Some("ENTER: WATCH REPLAY  |  G: DRIVE AGAINST GHOST".to_string()),
+                description: Some(if page == RetailPageId::LoadPacecar {
+                    "ENTER: SELECT PACECAR FOR QUICK RALLY  |  ESC: BACK".to_string()
+                } else {
+                    "ENTER: WATCH REPLAY  |  G: DRIVE AGAINST GHOST".to_string()
+                }),
             });
         }
         RetailPageId::OptionsMain => {
@@ -1503,12 +1524,12 @@ pub fn build_retail_frontend_view(
             };
             chkp_it.value_text = if h.show_checkpoint_times { on_txt } else { off_txt };
             let mut lang_it = RetailMenuItem::button(menu.tr_ui("LANGUAGE", "LANGUAGE"));
-            lang_it.value_text = menu.locale_code.native_label().to_string();
+            lang_it.value_text = menu.speech_locale_code.native_label().to_string();
             lang_it.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[0]);
             items = vec![digidash_it, digi_sz_it, chkp_it, lang_it];
             selected_idx = selected_idx.min(items.len().saturating_sub(1));
         }
-        RetailPageId::OptionsLanguage => {
+        RetailPageId::OptionsLanguage | RetailPageId::OptionsPacenoteLanguage => {
             layout_kind = RetailPageLayoutKind::StandardList;
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_OPTIONS);
@@ -1518,13 +1539,18 @@ pub fn build_retail_frontend_view(
                 it.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[i % menu_sprites::LANGUAGE_FLAGS.len()]);
                 items.push(it);
             }
+            let active_lang = if page == RetailPageId::OptionsPacenoteLanguage {
+                menu.speech_locale_code
+            } else {
+                menu.locale_code
+            };
             let flag_spr = menu_sprites::LANGUAGE_FLAGS[selected_idx % menu_sprites::LANGUAGE_FLAGS.len()];
             right_panel = Some(RetailRightPanel::InfoCard {
                 title: menu.tr_ui("LANGUAGE", "LANGUAGE"),
                 icon_sprite: Some(menu_sprites::ICON_OPTIONS),
                 rows: vec![MenuDetailLine {
                     left: "ACTIVE".to_string(),
-                    right: menu.locale_code.native_label().to_string(),
+                    right: active_lang.native_label().to_string(),
                     tone: MenuTone::Good,
                 }],
                 description: None,
@@ -1616,12 +1642,12 @@ pub fn build_retail_frontend_view(
                         slider_row(
                             menu.tr_ui("I_RISERATE", "RISE RATE"),
                             format!("{:.1} /S", flt.steer_digital.rise_rate),
-                            flt.steer_digital.rise_rate / 10.0,
+                            ((flt.steer_digital.rise_rate - 2.0) / 8.0).clamp(0.0, 1.0),
                         ),
                         slider_row(
                             menu.tr_ui("I_FALLRATE", "FALL RATE"),
                             format!("{:.1} /S", flt.steer_digital.fall_rate),
-                            flt.steer_digital.fall_rate / 10.0,
+                            ((flt.steer_digital.fall_rate - 2.0) / 8.0).clamp(0.0, 1.0),
                         ),
                     ]
                 }
@@ -1652,12 +1678,12 @@ pub fn build_retail_frontend_view(
                         slider_row(
                             menu.tr_ui("I_RISERATE", "RISE RATE"),
                             format!("{:.1} /S", ch.rise_rate),
-                            ch.rise_rate / 10.0,
+                            ((ch.rise_rate - 2.0) / 8.0).clamp(0.0, 1.0),
                         ),
                         slider_row(
                             menu.tr_ui("I_FALLRATE", "FALL RATE"),
                             format!("{:.1} /S", ch.fall_rate),
-                            ch.fall_rate / 10.0,
+                            ((ch.fall_rate - 2.0) / 8.0).clamp(0.0, 1.0),
                         ),
                     ]
                 }
@@ -1702,9 +1728,9 @@ pub fn build_retail_frontend_view(
             en_it.value_text = if ffb.enabled { on_txt.clone() } else { off_txt.clone() };
             let str_it = RetailMenuItem {
                 label: menu.tr_ui("STRENGTH", "STRENGTH"),
-                value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.5) * 100.0).round()),
+                value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.0) * 100.0).round()),
                 kind: RetailMenuItemKind::Slider {
-                    fill_01: (ffb.gain / 1.5).clamp(0.0, 1.0),
+                    fill_01: ffb.gain.clamp(0.0, 1.0),
                 },
                 icon_sprite: None,
                 checked: None,
@@ -1752,7 +1778,7 @@ pub fn build_retail_frontend_view(
             };
             lead_it.value_text = format!("{:.2} S", menu.pacenote_lead_s);
             let mut lang_it = RetailMenuItem::button(menu.tr_ui("LANGUAGE", "LANGUAGE"));
-            lang_it.value_text = menu.locale_code.native_label().to_string();
+            lang_it.value_text = menu.speech_locale_code.native_label().to_string();
             lang_it.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[0]);
             // Exact 9 retail `FE[124]` items in exact push order (`0x005961f0`):
             // `PACENOTES`, `DISTANCE`, `DIST_CNTDWN`, `IG_CLOCK`, `CHKP_TIMES`,
@@ -2297,9 +2323,11 @@ pub fn handle_retail_key(
         }
         RetailPageId::DriverProfileHub => handle_driver_profile_hub_key(menu, code),
         RetailPageId::ProfileBrowser => handle_profile_browser_key(menu, code),
+        RetailPageId::LoadPacecar => handle_load_pacecar_key(menu, code),
         RetailPageId::OptionsMain => handle_options_main_key(menu, code),
         RetailPageId::OptionsScreen => handle_options_screen_key(menu, code),
-        RetailPageId::OptionsLanguage => handle_options_language_key(menu, code),
+        RetailPageId::OptionsLanguage => handle_options_language_key(menu, code, false),
+        RetailPageId::OptionsPacenoteLanguage => handle_options_language_key(menu, code, true),
         RetailPageId::OptionsAudio => handle_options_audio_key(menu, code, can_resume),
         RetailPageId::OptionsControlsHub => handle_options_controls_hub_key(menu, code),
         RetailPageId::OptionsFilterHub => handle_options_filter_hub_key(menu, code),
@@ -2375,7 +2403,7 @@ fn sync_legacy_tab_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
         | RetailPageId::GarageEditor => {
             menu.active_tab = MenuTab::Garage;
         }
-        RetailPageId::LoadReplay => {
+        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => {
             menu.active_tab = MenuTab::Replays;
         }
         RetailPageId::OptionsScreen | RetailPageId::OptionsAudio => {
@@ -2422,7 +2450,8 @@ fn sync_legacy_tab_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
         | RetailPageId::PluginHost { plugin_idx: 5 }
         | RetailPageId::OptionsMain
         | RetailPageId::OptionsControlsHub
-        | RetailPageId::OptionsLanguage => {
+        | RetailPageId::OptionsLanguage
+        | RetailPageId::OptionsPacenoteLanguage => {
             menu.active_tab = MenuTab::SingleStage;
         }
         _ => {}
@@ -2975,11 +3004,16 @@ fn handle_qr_weather_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
         }
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            menu.quick_rally_weather_choice = Some(match cur {
+                0 => rbr_gameplay::QuickWeatherSelection::Nice,
+                2 => rbr_gameplay::QuickWeatherSelection::Bad,
+                _ => rbr_gameplay::QuickWeatherSelection::Random,
+            });
             menu.condition_idx = match cur {
                 0 => 0, // `W_NICE`: Good Conditions
                 2 => 2, // `W_BAD`: Bad Conditions
                 _ => {
-                    // `W_RANDOM`: Random Weather across Good / Overcast / Bad.
+                    // `W_RANDOM`: Random Weather across Good / Overcast / Bad (fallback for BTB stages).
                     let nanos = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0u64, |d| d.subsec_nanos() as u64);
@@ -3220,7 +3254,7 @@ fn handle_stage_setup_key(menu: &mut LauncherMenu, code: KeyCode, is_rbc: bool) 
                 }
                 3 if !is_rbc => {
                     menu.refresh_replay_browser();
-                    menu.retail_fe.push_page(RetailPageId::LoadReplay);
+                    menu.retail_fe.push_page(RetailPageId::LoadPacecar);
                     MenuCommand::None
                 }
                 4 if !is_rbc => {
@@ -3540,6 +3574,11 @@ fn handle_multiplayer_setup_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuC
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             } else if cur == weather_row {
                 menu.condition_idx = wrap_step(menu.condition_idx, 3, dir);
+                menu.quick_rally_weather_choice = Some(match menu.condition_idx {
+                    0 => rbr_gameplay::QuickWeatherSelection::Nice,
+                    2 => rbr_gameplay::QuickWeatherSelection::Bad,
+                    _ => rbr_gameplay::QuickWeatherSelection::Random,
+                });
                 menu.reload_setup_for_selected_car();
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             }
@@ -3578,6 +3617,11 @@ fn handle_multiplayer_setup_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuC
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             } else if cur == weather_row {
                 menu.condition_idx = wrap_step(menu.condition_idx, 3, 1);
+                menu.quick_rally_weather_choice = Some(match menu.condition_idx {
+                    0 => rbr_gameplay::QuickWeatherSelection::Nice,
+                    2 => rbr_gameplay::QuickWeatherSelection::Bad,
+                    _ => rbr_gameplay::QuickWeatherSelection::Random,
+                });
                 menu.reload_setup_for_selected_car();
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             }
@@ -3609,6 +3653,9 @@ fn handle_options_screen_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComm
         }
         KeyCode::Enter | KeyCode::Space if cur == 3 => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            if let Some(pos) = LocaleCode::ALL.iter().position(|&c| c == menu.locale_code) {
+                menu.retail_fe.set_selected(RetailPageId::OptionsLanguage, pos);
+            }
             menu.retail_fe.push_page(RetailPageId::OptionsLanguage);
             MenuCommand::None
         }
@@ -3729,7 +3776,14 @@ fn handle_options_pacenotes_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuC
         }
         KeyCode::Enter | KeyCode::Space if cur == 8 => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
-            menu.retail_fe.push_page(RetailPageId::OptionsLanguage);
+            if let Some(pos) = LocaleCode::ALL
+                .iter()
+                .position(|&c| c == menu.speech_locale_code)
+            {
+                menu.retail_fe
+                    .set_selected(RetailPageId::OptionsPacenoteLanguage, pos);
+            }
+            menu.retail_fe.push_page(RetailPageId::OptionsPacenoteLanguage);
             MenuCommand::None
         }
         KeyCode::Escape | KeyCode::Backspace => {
@@ -3825,8 +3879,63 @@ fn handle_options_gears_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComma
     }
 }
 
-fn handle_options_language_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
-    let page = RetailPageId::OptionsLanguage;
+fn handle_load_pacecar_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
+    let page = RetailPageId::LoadPacecar;
+    let len = menu.replay_items.len();
+    let cur = menu.selected_replay_row.min(len.saturating_sub(1));
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW if len > 0 => {
+            let next = wrap_step(cur, len, -1);
+            menu.selected_replay_row = next;
+            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS if len > 0 => {
+            let next = wrap_step(cur, len, 1);
+            menu.selected_replay_row = next;
+            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+        }
+        KeyCode::PageUp if len > 0 => {
+            let next = cur.saturating_sub(8);
+            menu.selected_replay_row = next;
+            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+        }
+        KeyCode::PageDown if len > 0 => {
+            let next = (cur + 8).min(len - 1);
+            menu.selected_replay_row = next;
+            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            if menu.select_current_replay_as_pacecar() {
+                menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+                menu.retail_fe.pop_page();
+            } else {
+                menu.status_message = Some("NO REPLAYS OR GHOSTS AVAILABLE".to_string());
+                menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+            }
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        }
+        _ => {}
+    }
+    MenuCommand::None
+}
+
+fn handle_options_language_key(
+    menu: &mut LauncherMenu,
+    code: KeyCode,
+    is_pacenote_speech: bool,
+) -> MenuCommand {
+    let page = if is_pacenote_speech {
+        RetailPageId::OptionsPacenoteLanguage
+    } else {
+        RetailPageId::OptionsLanguage
+    };
     let len = LocaleCode::ALL.len();
     let cur = menu.retail_fe.selected_for(page).min(len - 1);
     match code {
@@ -3840,11 +3949,15 @@ fn handle_options_language_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCo
         }
         KeyCode::Enter | KeyCode::Space => {
             let lc = LocaleCode::ALL[cur];
-            menu.set_locale(lc);
+            // `A6-O7-8`: Retail `FE[1]` / `NGP!0x10022d80` mutates UI `bstrings` (`0x00496b90`) only;
+            // `FE[124]` Pacenotes `LANGUAGE` (`0x005968a0`) mutates co-driver speech `[0x01660e30]` only.
+            if is_pacenote_speech {
+                menu.set_speech_locale(lc);
+            } else {
+                menu.set_locale(lc);
+            }
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             menu.retail_fe.pop_page();
-            // `A6-O4-2` (`RBR!0x00593250..0x0059338f`): emit `ApplyLiveControls` so renderer UI
-            // labels and `menu_audio` speech locale immediately update to the new language.
             return menu.apply_controls_cmd();
         }
         KeyCode::Escape | KeyCode::Backspace => {
@@ -3988,13 +4101,13 @@ fn handle_options_filter_editor_key(
                     4 => {
                         menu.input_filter.steer_digital.rise_rate =
                             ((menu.input_filter.steer_digital.rise_rate * 5.0).round() + dir)
-                                .clamp(0.0, 50.0)
+                                .clamp(10.0, 50.0)
                                 / 5.0;
                     }
                     _ => {
                         menu.input_filter.steer_digital.fall_rate =
                             ((menu.input_filter.steer_digital.fall_rate * 5.0).round() + dir)
-                                .clamp(0.0, 50.0)
+                                .clamp(10.0, 50.0)
                                 / 5.0;
                     }
                 },
@@ -4024,11 +4137,11 @@ fn handle_options_filter_editor_key(
                         }
                         2 => {
                             ch.rise_rate =
-                                ((ch.rise_rate * 5.0).round() + dir).clamp(0.0, 50.0) / 5.0;
+                                ((ch.rise_rate * 5.0).round() + dir).clamp(10.0, 50.0) / 5.0;
                         }
                         _ => {
                             ch.fall_rate =
-                                ((ch.fall_rate * 5.0).round() + dir).clamp(0.0, 50.0) / 5.0;
+                                ((ch.fall_rate * 5.0).round() + dir).clamp(10.0, 50.0) / 5.0;
                         }
                     }
                 }
@@ -4141,7 +4254,7 @@ fn handle_options_force_feedback_key(
                 0 => menu.ffb_settings.enabled = !menu.ffb_settings.enabled,
                 1 => {
                     let steps = (menu.ffb_settings.gain / 0.05).round() + dir;
-                    menu.ffb_settings.gain = steps.clamp(0.0, 30.0) * 0.05;
+                    menu.ffb_settings.gain = steps.clamp(0.0, 20.0) * 0.05;
                 }
                 2 => menu.ffb_settings.invert = !menu.ffb_settings.invert,
                 3 => menu.ffb_settings.autocenter = !menu.ffb_settings.autocenter,
@@ -4679,6 +4792,7 @@ fn dispatch_retail_menu_hit(
                     | RetailPageId::DriverProfileHub
                     | RetailPageId::OptionsMain
                     | RetailPageId::OptionsLanguage
+                    | RetailPageId::OptionsPacenoteLanguage
                     | RetailPageId::OptionsControlsHub
                     | RetailPageId::OptionsFilterHub
                     | RetailPageId::PluginsList
@@ -4743,7 +4857,7 @@ fn current_selected_index_for_page(menu: &LauncherMenu, page: RetailPageId) -> u
             .as_ref()
             .map_or_else(|| menu.retail_fe.selected_for(page), |hs| hs.active_driver_idx),
         RetailPageId::GarageEditor => menu.selected_setup_row,
-        RetailPageId::LoadReplay => menu.selected_replay_row,
+        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => menu.selected_replay_row,
         RetailPageId::OptionsAudio
         | RetailPageId::OptionsScreen
         | RetailPageId::OptionsKeyBindings
@@ -4790,7 +4904,7 @@ fn select_item_for_click(menu: &mut LauncherMenu, page: RetailPageId, idx: usize
             menu.selected_lesson = (base + idx).min(menu.school.lessons.len().saturating_sub(1));
         }
         RetailPageId::GarageEditor => menu.selected_setup_row = idx,
-        RetailPageId::LoadReplay => menu.selected_replay_row = idx,
+        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => menu.selected_replay_row = idx,
         RetailPageId::OptionsAudio => menu.selected_audio_hud_row = idx,
         RetailPageId::OptionsKeyBindings => {
             menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + idx;
@@ -5237,20 +5351,36 @@ mod tests {
         let _ = menu.handle_key(KeyCode::Tab, true);
         assert!(menu.open, "Tab must not leak legacy close-resume inside GarageEditor");
 
-        // 6. `T4A-V-2`: Standalone RBC launch uses fixed RBC weather (`track 13` -> wet) & `rb_13.gho` ghost!
+        // 6. `T4A-V-2` + `A6-O7-1` + `A6-O7-10`: Standalone RBC launch uses fixed 0x007d2898 RBC weather
+        //    (`track 22` -> `cond=2 "wet"`, `track 13` -> `cond=0 "dry", weather=6 LightSnow, tod=2`)
+        //    and loads `rb_{stage_id}.gho` unconditionally even when Quick Rally `ghost_enabled = false`!
         menu.condition_idx = 0; // dry in Quick Rally
-        menu.ghost_enabled = true;
+        menu.ghost_enabled = false;
         menu.retail_fe.set_root(RetailPageId::MainMenu);
-        menu.retail_fe.rbc_stage_idx = 0; // track 13 (Harwood, wet 30%, -10C in 0x007d2898)
+        if let Some(pos) = menu.catalog.stages.iter().position(|s| stage_track_id(s) == Some(22)) {
+            menu.selected_stage = pos;
+            let cmd = menu.launch_current_stage_with_mode(ActiveRunMode::RichardBurnsChallenge { stage_id: 22 });
+            match cmd {
+                MenuCommand::LaunchDrive { condition, ghost_replay, ghost_recording, .. } => {
+                    assert_eq!(condition, "wet", "RBC track 22 must use fixed 0x007d2898 wet weather, not QuickRally dry");
+                    assert!(ghost_replay.is_none(), "RBC must load rb_22.gho ghost_recording, not PB ghost_replay");
+                    if menu.game_root.join("ghosts.rbz").is_file() {
+                        assert!(ghost_recording.is_some(), "A6-O7-10: RBC track 22 must load rb_22.gho even with ghost_enabled=false");
+                    }
+                }
+                other => panic!("expected LaunchDrive for RBC track 22, got {other:?}"),
+            }
+        }
+        menu.retail_fe.rbc_stage_idx = 0; // track 13 (Harwood: cond=0 dry, lightsnow, -10C, tod=2)
         if let Some(pos) = menu.catalog.stages.iter().position(|s| stage_track_id(s) == Some(13)) {
             menu.selected_stage = pos;
             let cmd = menu.launch_current_stage_with_mode(ActiveRunMode::RichardBurnsChallenge { stage_id: 13 });
             match cmd {
                 MenuCommand::LaunchDrive { condition, ghost_replay, ghost_recording, .. } => {
-                    assert_eq!(condition, "wet", "RBC track 13 must use fixed 0x007d2898 wet weather, not QuickRally dry");
+                    assert_eq!(condition, "dry", "A6-O7-1: RBC track 13 has surface_cond=0 (dry) in 0x007d2898");
                     assert!(ghost_replay.is_none(), "RBC must load rb_13.gho ghost_recording, not PB ghost_replay");
                     if menu.game_root.join("ghosts.rbz").is_file() {
-                        assert!(ghost_recording.is_some(), "RBC track 13 must load ghosts.rbz::Ghosts/rb_13.gho");
+                        assert!(ghost_recording.is_some(), "A6-O7-10: RBC track 13 must load rb_13.gho even with ghost_enabled=false");
                     }
                 }
                 other => panic!("expected LaunchDrive for RBC, got {other:?}"),
@@ -6014,6 +6144,165 @@ mod tests {
         menu.retail_fe.set_selected(RetailPageId::GarageSuspensionHub, 3);
         let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
         assert_eq!(menu.selected_setup_row, 4, "PT-R1-A6-4: GarageSuspensionHub CS_GEOMETRY_R must select row 4 (REAR STEERING ROD)");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outer_round7_a6_frontend_pacecar_language_ffb_filter_weather_parity() {
+        let (mut menu, tmp) = make_retail_menu("outer_r7_a6_fe");
+
+        // 1. `A6-O7-7`: `OptionsForceFeedback` (`FE[120]`) caps `STRENGTH` at 100% (`1.0`, 20 steps of 0.05)
+        //    and normalizes slider `fill_01 = gain.clamp(0.0, 1.0)`.
+        menu.ffb_settings.gain = 0.95;
+        menu.retail_fe.set_root(RetailPageId::OptionsForceFeedback);
+        menu.retail_fe.set_selected(RetailPageId::OptionsForceFeedback, 1);
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowRight, false, false);
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowRight, false, false);
+        assert!(
+            (menu.ffb_settings.gain - 1.0).abs() < 1e-4,
+            "A6-O7-7: OptionsForceFeedback STRENGTH must cap at 1.0, got {}",
+            menu.ffb_settings.gain
+        );
+        let ffb_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(ffb_view.items[1].value_text.trim(), "100%");
+        assert!(
+            matches!(ffb_view.items[1].kind, RetailMenuItemKind::Slider { fill_01 } if (fill_01 - 1.0).abs() < 1e-4),
+            "A6-O7-7: 100% STRENGTH slider fill_01 must equal 1.0, got {:?}",
+            ffb_view.items[1].kind
+        );
+
+        // 2. `A6-O7-8`: `OptionsScreen` `LANGUAGE` (`FE[1]`) mutates UI `locale_code` ONLY;
+        //    `OptionsPacenotes` `LANGUAGE` (`FE[124]`) pushes `OptionsPacenoteLanguage` and mutates
+        //    `speech_locale_code` ONLY, persisting `[UI] speech_language` independently.
+        menu.set_locale(LocaleCode::Eng);
+        menu.set_speech_locale(LocaleCode::Eng);
+        menu.retail_fe.set_root(RetailPageId::OptionsScreen);
+        menu.retail_fe.set_selected(RetailPageId::OptionsScreen, 3);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::OptionsLanguage);
+        let ger_idx = LocaleCode::ALL.iter().position(|&c| c == LocaleCode::Ger).unwrap();
+        menu.retail_fe.set_selected(RetailPageId::OptionsLanguage, ger_idx);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.locale_code, LocaleCode::Ger);
+        assert_eq!(
+            menu.speech_locale_code,
+            LocaleCode::Eng,
+            "A6-O7-8: changing UI language on FE[111] must NOT mutate co-driver speech_locale_code"
+        );
+
+        menu.retail_fe.set_root(RetailPageId::OptionsPacenotes);
+        menu.retail_fe.set_selected(RetailPageId::OptionsPacenotes, 8);
+        let pn_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(
+            pn_view.items[8].value_text,
+            LocaleCode::Eng.native_label(),
+            "A6-O7-8: FE[124] row 8 must display speech_locale_code, not UI locale_code"
+        );
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::OptionsPacenoteLanguage);
+        let fre_idx = LocaleCode::ALL.iter().position(|&c| c == LocaleCode::Fre).unwrap();
+        menu.retail_fe.set_selected(RetailPageId::OptionsPacenoteLanguage, fre_idx);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.speech_locale_code, LocaleCode::Fre);
+        assert_eq!(
+            menu.locale_code,
+            LocaleCode::Ger,
+            "A6-O7-8: changing Pacenotes speech language must NOT mutate UI locale_code"
+        );
+        let reloaded = LauncherMenu::new(&menu.game_root, tmp.clone(), None, None, "dry", false, true);
+        assert_eq!(reloaded.locale_code, LocaleCode::Ger);
+        assert_eq!(
+            reloaded.speech_locale_code,
+            LocaleCode::Fre,
+            "A6-O7-8: controls.ini must persist speech_language independently of UI language"
+        );
+
+        // 3. `A6-O7-9`: `QuickRallyWeather` (`FE[10]`) stores `QuickWeatherSelection` for `0x004aab40`.
+        menu.retail_fe.set_root(RetailPageId::QuickRallyWeather);
+        menu.retail_fe.set_selected(RetailPageId::QuickRallyWeather, 2); // W_BAD
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(
+            menu.quick_rally_weather_choice,
+            Some(rbr_gameplay::QuickWeatherSelection::Bad)
+        );
+        menu.retail_fe.set_root(RetailPageId::QuickRallyWeather);
+        menu.retail_fe.set_selected(RetailPageId::QuickRallyWeather, 1); // W_RANDOM
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(
+            menu.quick_rally_weather_choice,
+            Some(rbr_gameplay::QuickWeatherSelection::Random)
+        );
+
+        // 4. `A6-O7-10`: `FE[12]` `LOAD PACECAR` opens `LoadPacecar` (`FE[126]`), selects pacecar
+        //    and pops back to `FE[12]` without launching Replay Theater, preserving `session_auto_gears`
+        //    and `quick_rally_damage` when `DRIVE STAGE` is confirmed.
+        menu.refresh_replay_browser();
+        if !menu.replay_items.is_empty() {
+            menu.selected_pacecar = None;
+            menu.session_auto_gears = Some(true);
+            menu.quick_rally_damage = 1; // Safe
+            menu.retail_fe.set_root(RetailPageId::QuickRallySetup);
+            menu.retail_fe.set_selected(RetailPageId::QuickRallySetup, 3); // LOAD PACECAR
+            let cmd_open = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+            assert!(matches!(cmd_open, MenuCommand::None));
+            assert_eq!(menu.retail_fe.current_page(), RetailPageId::LoadPacecar);
+            let cmd_pick = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+            assert!(
+                matches!(cmd_pick, MenuCommand::None),
+                "A6-O7-10: FE[126] Enter must select pacecar and return to FE[12], not launch replay"
+            );
+            assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallySetup);
+            assert!(menu.selected_pacecar.is_some());
+            let setup_view = build_retail_frontend_view(&menu, None);
+            assert!(
+                !setup_view.items[3].value_text.is_empty(),
+                "A6-O7-10: FE[12] LOAD PACECAR row must show chosen pacecar label"
+            );
+            assert_eq!(menu.session_auto_gears, Some(true));
+            assert_eq!(menu.quick_rally_damage, 1);
+        }
+
+        // 5. `A6-O7-13`: `OptionsFilterEditor` (`FE[116]`) enforces retail `2.0..=10.0` floor on
+        //    Steer & Pedal `I_RISERATE`/`I_FALLRATE` and normalizes `fill_01 = (val - 2.0) / 8.0`.
+        menu.input_filter.steer_digital.rise_rate = 2.0;
+        menu.input_filter.throttle_axis.fall_rate = 2.0;
+        menu.retail_fe
+            .set_root(RetailPageId::OptionsFilterEditor { channel: FilterChannel::Steer });
+        menu.retail_fe.set_selected(
+            RetailPageId::OptionsFilterEditor { channel: FilterChannel::Steer },
+            4,
+        );
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowLeft, false, false);
+        assert!(
+            (menu.input_filter.steer_digital.rise_rate - 2.0).abs() < 1e-4,
+            "A6-O7-13: Steer I_RISERATE must floor at 2.0, got {}",
+            menu.input_filter.steer_digital.rise_rate
+        );
+        let steer_view = build_retail_frontend_view(&menu, None);
+        assert!(
+            matches!(steer_view.items[4].kind, RetailMenuItemKind::Slider { fill_01 } if fill_01.abs() < 1e-4),
+            "A6-O7-13: Steer I_RISERATE=2.0 fill_01 must be 0.0, got {:?}",
+            steer_view.items[4].kind
+        );
+        menu.retail_fe
+            .set_root(RetailPageId::OptionsFilterEditor { channel: FilterChannel::Throttle });
+        menu.retail_fe.set_selected(
+            RetailPageId::OptionsFilterEditor { channel: FilterChannel::Throttle },
+            3,
+        );
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowLeft, false, false);
+        assert!(
+            (menu.input_filter.throttle_axis.fall_rate - 2.0).abs() < 1e-4,
+            "A6-O7-13: Pedal I_FALLRATE must floor at 2.0, got {}",
+            menu.input_filter.throttle_axis.fall_rate
+        );
+        let pedal_view = build_retail_frontend_view(&menu, None);
+        assert!(
+            matches!(pedal_view.items[3].kind, RetailMenuItemKind::Slider { fill_01 } if fill_01.abs() < 1e-4),
+            "A6-O7-13: Pedal I_FALLRATE=2.0 fill_01 must be 0.0, got {:?}",
+            pedal_view.items[3].kind
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

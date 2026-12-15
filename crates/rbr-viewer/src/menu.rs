@@ -945,16 +945,22 @@ pub struct LauncherMenu {
     pub selected_car: usize,
     pub focus: MenuFocusPane,
     pub condition_idx: usize,
+    /// Selected retail Quick Rally / Hotseat weather bucket (`W_NICE`/`W_RANDOM`/`W_BAD`, `RBR!0x004aab40`, `A6-O7-9`).
+    pub quick_rally_weather_choice: Option<rbr_gameplay::QuickWeatherSelection>,
     /// Active retail stage surface wear selector (`RR2-5`: 0=New, 1=Normal, 2=Worn).
     pub wear_idx: usize,
     pub countdown_enabled: bool,
     pub ghost_enabled: bool,
+    /// Explicitly chosen pacecar from `FE[126]` (`RBR!0x0056fed0 -> 0x0057fa70`, `A6-O7-10`).
+    pub selected_pacecar: Option<(ReplayBrowserSource, String)>,
     pub status_message: Option<String>,
     pub hovered_tab: Option<MenuTab>,
     pub hovered_row: Option<(MenuFocusPane, usize)>,
 
     // Shipped Pillar #4 datasets
     pub locale_code: LocaleCode,
+    /// Co-driver speech locale (`[0x01660e30]`, `RBR!0x005968a0`, `A6-O7-8`), independent of UI `bstrings` `locale_code`.
+    pub speech_locale_code: LocaleCode,
     pub locale: Option<LocaleStringTable>,
     pub season: SeasonData,
     /// Stock `Misc/times.ini` fallback table (kept separate so theme switches recompute `par_times` cleanly).
@@ -1162,7 +1168,7 @@ pub struct LauncherMenu {
 }
 
 /// Exact retail fixed Richard Burns Challenge stage weather parameters from
-/// `rbr_sse_non4gb:0x007d2898` (`0x005a7850`, 7 entries × 40 bytes).
+/// `rbr_sse_non4gb:0x007d2898` (`0x005a7850`, 7 entries × 40 bytes, `A6-O7-1`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RbcStageWeatherSpec {
     pub track_id: u32,
@@ -1174,6 +1180,7 @@ pub(crate) struct RbcStageWeatherSpec {
     pub sky: u32,
     pub temperature_c: f32,
     pub cloud: u32,
+    pub tod: u8,
 }
 
 /// Resolves the exact retail fixed RBC stage weather (`rbr_sse_non4gb:0x007d2898`) for `stage_id`.
@@ -1190,17 +1197,19 @@ pub(crate) const fn rbc_stage_weather_spec(stage_id: u32) -> Option<RbcStageWeat
             sky: 0,
             temperature_c: 20.0,
             cloud: 0,
+            tod: 0,
         }),
         53 => Some(RbcStageWeatherSpec {
             track_id: 53,
-            condition_label: "wet",
-            weather: 3,
+            condition_label: "dry",
+            weather: 2,
             rain_intensity_pct: 10.0,
             wetness: 0,
             surface_age: 0,
-            sky: 2,
+            sky: 3,
             temperature_c: 20.0,
-            cloud: 1,
+            cloud: 2,
+            tod: 1,
         }),
         41 => Some(RbcStageWeatherSpec {
             track_id: 41,
@@ -1212,17 +1221,19 @@ pub(crate) const fn rbc_stage_weather_spec(stage_id: u32) -> Option<RbcStageWeat
             sky: 0,
             temperature_c: 20.0,
             cloud: 0,
+            tod: 0,
         }),
         22 => Some(RbcStageWeatherSpec {
             track_id: 22,
             condition_label: "wet",
-            weather: 3,
+            weather: 4,
             rain_intensity_pct: 90.0,
-            wetness: 1,
-            surface_age: 2,
+            wetness: 2,
+            surface_age: 1,
             sky: 3,
             temperature_c: 20.0,
-            cloud: 1,
+            cloud: 3,
+            tod: 1,
         }),
         62 => Some(RbcStageWeatherSpec {
             track_id: 62,
@@ -1234,28 +1245,31 @@ pub(crate) const fn rbc_stage_weather_spec(stage_id: u32) -> Option<RbcStageWeat
             sky: 0,
             temperature_c: 20.0,
             cloud: 0,
+            tod: 0,
         }),
         13 => Some(RbcStageWeatherSpec {
             track_id: 13,
-            condition_label: "wet",
-            weather: 3,
+            condition_label: "dry",
+            weather: 6,
             rain_intensity_pct: 30.0,
             wetness: 0,
             surface_age: 0,
             sky: 3,
             temperature_c: -10.0,
-            cloud: 2,
+            cloud: 3,
+            tod: 2,
         }),
         33 => Some(RbcStageWeatherSpec {
             track_id: 33,
-            condition_label: "damp",
-            weather: 1,
+            condition_label: "dry",
+            weather: 0,
             rain_intensity_pct: 0.0,
             wetness: 0,
             surface_age: 0,
-            sky: 0,
+            sky: 1,
             temperature_c: 20.0,
-            cloud: 1,
+            cloud: 0,
+            tod: 1,
         }),
         _ => None,
     }
@@ -1510,13 +1524,16 @@ impl LauncherMenu {
             selected_car,
             focus: MenuFocusPane::Stages,
             condition_idx,
+            quick_rally_weather_choice: None,
             wear_idx: 1,
             countdown_enabled,
             ghost_enabled: true,
+            selected_pacecar: None,
             status_message: None,
             hovered_tab: None,
             hovered_row: None,
             locale_code,
+            speech_locale_code: saved_extras.speech_locale.unwrap_or(locale_code),
             locale,
             season,
             times_ini_fallback,
@@ -1715,13 +1732,16 @@ impl LauncherMenu {
             selected_car: 0,
             focus: MenuFocusPane::Stages,
             condition_idx: 0,
+            quick_rally_weather_choice: None,
             wear_idx: 1,
             countdown_enabled: true,
             ghost_enabled: true,
+            selected_pacecar: None,
             status_message: None,
             hovered_tab: None,
             hovered_row: None,
             locale_code,
+            speech_locale_code: saved_extras.speech_locale.unwrap_or(locale_code),
             locale: None,
             season: SeasonData::default(),
             times_ini_fallback: StageParTimes::default(),
@@ -1968,6 +1988,18 @@ impl LauncherMenu {
         self.handle_garage_key(KeyCode::KeyL, false)
     }
 
+    /// Selects the currently highlighted replay browser entry as the Quick Rally pacecar
+    /// (`FE[126]`, `RBR!0x0056fed0 -> 0x0056fe60 -> 0x0057fa70`, `A6-O7-10`) without launching playback.
+    pub(crate) fn select_current_replay_as_pacecar(&mut self) -> bool {
+        let Some(item) = self.replay_items.get(self.selected_replay_row).cloned() else {
+            return false;
+        };
+        self.selected_pacecar = Some((item.source, item.title.clone()));
+        self.ghost_enabled = true;
+        self.status_message = Some(format!("PACECAR SELECTED: {}", item.title));
+        true
+    }
+
     /// Launches the currently selected stage & car under `mode` (`SingleStage` or `RichardBurnsChallenge`).
     pub(crate) fn launch_current_stage_with_mode(&mut self, mode: ActiveRunMode) -> MenuCommand {
         if let (Some(st), Some(car)) = (self.current_stage().cloned(), self.current_car().cloned()) {
@@ -1977,33 +2009,49 @@ impl LauncherMenu {
             let car_sgc = car.sgc_rel_path;
             let (condition, ghost_replay, ghost_recording) = match mode {
                 ActiveRunMode::RichardBurnsChallenge { stage_id } => {
-                    // Retail `0x005a7850` (`T4A-V-2`): fixed per-stage RBC weather from `0x007d2898`
-                    // and shipped `ghosts.rbz::Ghosts/rb_{stage_id}.gho` Richard Burns ghost car!
+                    // Retail `0x005a7850` & `0x005a7932..0x005a7982` (`T4A-V-2`, `A6-O7-10`):
+                    // fixed per-stage RBC weather from `0x007d2898` and UNCONDITIONAL
+                    // `ghosts.rbz::Ghosts/rb_{stage_id}.gho` Richard Burns ghost (`FE[17]` has no toggle).
                     let cond = rbc_stage_weather_spec(stage_id)
                         .map_or_else(|| self.current_condition().to_string(), |w| w.condition_label.to_string());
-                    let rb_ghost = if self.ghost_enabled {
-                        let rbz_path = rbr_formats::vfs::resolve_path_ci(&self.game_root, "ghosts.rbz")
-                            .unwrap_or_else(|| self.game_root.join("ghosts.rbz"));
-                        let entry = format!("Ghosts/rb_{stage_id}.gho");
-                        read_rbz_entry(&rbz_path, &entry)
-                            .and_then(|b| GhoGhostFile::parse(&b))
-                            .ok()
-                            .map(|gho| {
-                                let gho_car = format!("car-slot-{}", gho.car_slot);
-                                Box::new(gho.to_replay_recording(&stage_spec, &gho_car))
-                            })
-                    } else {
-                        None
-                    };
+                    let rbz_path = rbr_formats::vfs::resolve_path_ci(&self.game_root, "ghosts.rbz")
+                        .unwrap_or_else(|| self.game_root.join("ghosts.rbz"));
+                    let entry = format!("Ghosts/rb_{stage_id}.gho");
+                    let rb_ghost = read_rbz_entry(&rbz_path, &entry)
+                        .and_then(|b| GhoGhostFile::parse(&b))
+                        .ok()
+                        .map(|gho| {
+                            let gho_car = format!("car-slot-{}", gho.car_slot);
+                            Box::new(gho.to_replay_recording(&stage_spec, &gho_car))
+                        });
                     (cond, None, rb_ghost)
                 }
                 _ => {
-                    let ghost = if self.ghost_enabled {
-                        self.pb_replay_for_selected_stage()
+                    let (g_path, g_rec) = if self.ghost_enabled {
+                        if let Some((src, _)) = self.selected_pacecar.clone() {
+                            match src {
+                                ReplayBrowserSource::File(p) => (Some(p), None),
+                                ReplayBrowserSource::RbzGhost { rbz_path, entry } => {
+                                    let rec = read_rbz_entry(&rbz_path, &entry)
+                                        .and_then(|b| GhoGhostFile::parse(&b))
+                                        .ok()
+                                        .map(|gho| {
+                                            let gho_car = format!("car-slot-{}", gho.car_slot);
+                                            Box::new(gho.to_replay_recording(&stage_spec, &gho_car))
+                                        });
+                                    (None, rec)
+                                }
+                                ReplayBrowserSource::RbzRpl { .. } => {
+                                    (self.pb_replay_for_selected_stage(), None)
+                                }
+                            }
+                        } else {
+                            (self.pb_replay_for_selected_stage(), None)
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
-                    (self.current_condition().to_string(), ghost, None)
+                    (self.current_condition().to_string(), g_path, g_rec)
                 }
             };
             let countdown = self.countdown_enabled;
@@ -2186,6 +2234,13 @@ impl LauncherMenu {
         let _ = self.persist_controls_ini();
     }
 
+    /// Switches the co-driver speech locale (`[0x01660e30]`, `RBR!0x005968a0`, `A6-O7-8`)
+    /// independently of UI `bstrings` `locale_code`, persisting `[UI] speech_language`.
+    pub fn set_speech_locale(&mut self, code: LocaleCode) {
+        self.speech_locale_code = code;
+        let _ = self.persist_controls_ini();
+    }
+
     /// Returns the currently selected [`AiThemePack`] (`Stock RBR 2004` or a shipped/custom RSF theme).
     #[must_use]
     pub fn active_ai_theme(&self) -> &AiThemePack {
@@ -2285,6 +2340,7 @@ impl LauncherMenu {
             &self.input_filter,
             &self.ffb_settings,
             self.locale_code,
+            self.speech_locale_code,
             &self.hud_config,
             &self.sim_rig_config,
             &self.telemetry_config,
@@ -6555,8 +6611,9 @@ impl LauncherMenu {
                                 .clamp(0.0, 0.85);
                     }
                     4 => {
+                        // Retail `RBR!0x00595de7` (`A6-O7-7`): FFB `STRENGTH` capped at `0.0..=1.0`.
                         self.ffb_settings.gain =
-                            (self.ffb_settings.gain + dir * 0.05).clamp(0.0, 1.5);
+                            (self.ffb_settings.gain + dir * 0.05).clamp(0.0, 1.0);
                     }
                     5 => {
                         self.ffb_settings.sensitivity_tarmac_pct =
@@ -7389,8 +7446,9 @@ impl LauncherMenu {
                         self.ffb_settings.enabled = !self.ffb_settings.enabled;
                     }
                     CAM_FFB_ROW_STRENGTH => {
+                        // Retail `RBR!0x00595de7`, `0x0056e455` (`A6-O7-7`): `0.0..=1.0` step `0.05`.
                         let steps = (self.ffb_settings.gain / 0.05).round() + dir;
-                        self.ffb_settings.gain = (steps.clamp(0.0, 30.0)) * 0.05;
+                        self.ffb_settings.gain = (steps.clamp(0.0, 20.0)) * 0.05;
                     }
                     CAM_FFB_ROW_DIRECTION => {
                         self.ffb_settings.invert = !self.ffb_settings.invert;
@@ -7816,17 +7874,18 @@ impl LauncherMenu {
                                 let rec = gho.to_replay_recording(&stage_spec, &gho_car);
                                 self.open = false;
                                 if as_ghost {
+                                    let cond = self.current_condition().to_string();
                                     let setup_override = self.garage_setup_override_for(
                                         &car_sgc,
                                         &stage_spec,
-                                        "dry",
+                                        &cond,
                                     );
                                     self.session_auto_gears = None;
                                     self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                     return MenuCommand::LaunchDrive {
                                         stage_spec,
                                         car_sgc,
-                                        condition: "dry".to_string(),
+                                        condition: cond,
                                         wet_water_override: None,
                                         countdown: self.countdown_enabled,
                                         ghost_replay: None,
@@ -8401,8 +8460,8 @@ impl LauncherMenu {
                             let mut rem = idx;
                             for (si, shelf) in self.trophy_cabinet.current_wall().shelves.iter().enumerate() {
                                 if rem < shelf.slots.len() {
-                                    self.trophy_cabinet.shelf_idx = si;
-                                    self.trophy_cabinet.col_idx = rem;
+                                    let w = self.trophy_cabinet.wall_idx;
+                                    self.trophy_cabinet.set_cursor(w, si, rem);
                                     break;
                                 }
                                 rem -= shelf.slots.len();
@@ -11616,10 +11675,10 @@ impl LauncherMenu {
                 } else {
                     ffb_lbl.clone()
                 },
-                value_text: format!("{:.0}%", ffb.gain * 100.0),
+                value_text: format!("{:.0}%", ffb.gain.clamp(0.0, 1.0) * 100.0),
                 badge: None,
                 badge_tone: MenuTone::Good,
-                bar_01: Some((ffb.gain / 1.5).clamp(0.0, 1.0)),
+                bar_01: Some(ffb.gain.clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -12710,10 +12769,10 @@ impl LauncherMenu {
             ),
             MenuPanelRow {
                 label: self.tr_ui("STRENGTH", "FFB STRENGTH"),
-                value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.5) * 100.0).round()),
+                value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.0) * 100.0).round()),
                 badge: Some("FFB".to_string()),
                 badge_tone: MenuTone::Accent,
-                bar_01: Some((ffb.gain / 1.5).clamp(0.0, 1.0)),
+                bar_01: Some(ffb.gain.clamp(0.0, 1.0)),
                 checked: None,
             },
             row(
@@ -13478,6 +13537,7 @@ struct SavedControlsExtras {
     has_gauger_scale: bool,
     display_plugins: DisplayPluginsConfig,
     active_profile_name: Option<String>,
+    speech_locale: Option<LocaleCode>,
 }
 
 impl Default for SavedControlsExtras {
@@ -13498,6 +13558,7 @@ impl Default for SavedControlsExtras {
             has_gauger_scale: false,
             display_plugins: DisplayPluginsConfig::default(),
             active_profile_name: None,
+            speech_locale: None,
         }
     }
 }
@@ -13541,11 +13602,17 @@ fn load_saved_controls(
         );
     };
     let doc = IniDoc::parse_utf8_or_latin1(&bytes);
-    if let Some(sec) = doc.section("UI")
-        && let Some(raw_lang) = sec.get_unquoted("language")
-        && let Some(parsed) = LocaleCode::from_code(raw_lang)
-    {
-        locale = parsed;
+    if let Some(sec) = doc.section("UI") {
+        if let Some(raw_lang) = sec.get_unquoted("language")
+            && let Some(parsed) = LocaleCode::from_code(raw_lang)
+        {
+            locale = parsed;
+        }
+        if let Some(raw_sp) = sec.get_unquoted("speech_language")
+            && let Some(parsed) = LocaleCode::from_code(raw_sp)
+        {
+            extras.speech_locale = Some(parsed);
+        }
     }
     if let Some(sec) = doc.section("PROFILE")
         && let Some(raw_prof) = sec.get_unquoted("active_profile")
@@ -13668,7 +13735,8 @@ fn load_saved_controls(
         if let Some(v) = sec.get_f32("gain")
             && v.is_finite()
         {
-            ffb.gain = v.clamp(0.0, 1.5);
+            // Retail `RBR!0x00595de7`, `0x0056e455` (`A6-O7-7`): FFB `STRENGTH` max is `1.0`.
+            ffb.gain = v.clamp(0.0, 1.0);
         }
         if let Some(v) = sec.get_f32("tarmac_pct")
             && v.is_finite()
@@ -13805,6 +13873,7 @@ fn save_controls(
     f: &InputFilterConfig,
     ffb: &FfbSettings,
     locale: LocaleCode,
+    speech_locale: LocaleCode,
     hud: &HudCustomization,
     sim_rig: &SimRigConfig,
     telemetry: &TelemetryConfig,
@@ -13855,8 +13924,9 @@ fn save_controls(
         f.clutch_axis.fall_rate,
     );
     let text = format!(
-        "[UI]\nlanguage = {}\n\n{}[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n{}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\nspeech_language = {}\n\n{}[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n{}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
         locale.ext(),
+        speech_locale.ext(),
         profile_section,
         safe_theme,
         ai_difficulty_level.min(33),

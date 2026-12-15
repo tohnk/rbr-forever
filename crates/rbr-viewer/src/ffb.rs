@@ -154,11 +154,10 @@ impl FfbTestSequence {
             self.stop();
             return None;
         }
-        // Exact retail `RBR!0x004c5de0`, `0x005407b2`, `0x004c5f90` (`A6-O3-3`): `FF_TEST`
-        // diagnostic pulses run even when `FRCFEEDBK = OFF` (`!ffb.enabled`), still honoring
-        // `ffb.gain` (`[0x1660ed8]`) and `ffb.invert` (`[0x1660edc]`).
+        // Exact retail `RBR!0x004c5de0`, `0x005407b2`, `0x004c5f90`, `0x00595de7` (`A6-O3-3`, `A6-O7-7`):
+        // `FF_TEST` runs even when `FRCFEEDBK = OFF`, honoring `ffb.gain` (`0.0..=1.0`, `[0x1660ed8]`).
         let gain = if ffb.gain.is_finite() {
-            ffb.gain.clamp(0.0, 1.5)
+            ffb.gain.clamp(0.0, 1.0)
         } else {
             1.0
         };
