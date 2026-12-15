@@ -639,9 +639,12 @@ pub(crate) fn emit_gauger_hud(
                         (f, format!("{:>4}{unit}", round_half_up_i32(water_val)))
                     }
                     GaugerChannel::Speed => {
-                        let f = (speed_val.abs() / cfg.max_speed.max(1.0)).clamp(0.0, 1.0);
+                        // Exact `GaugerPlugin.dll!0x10004b94 -> 0x100043c1..0x10004917` (`R1-A5-3`):
+                        // display signed `round_half_up_i32(speed_val)` without `.abs()` and clamp
+                        // negative reverse bar fill to `0.0`.
+                        let f = (speed_val / cfg.max_speed.max(1.0)).clamp(0.0, 1.0);
                         let unit = if cfg.use_mile_per_hour { " mph" } else { " km/h" };
-                        (f, format!("{:>4}{unit}", round_half_up_i32(speed_val.abs())))
+                        (f, format!("{:>4}{unit}", round_half_up_i32(speed_val)))
                     }
                     GaugerChannel::Revolutions => {
                         let f = (input.rpm.max(0.0) / cfg.max_revolutions.max(1.0)).clamp(0.0, 1.0);
@@ -1036,5 +1039,52 @@ mod tests {
         assert_eq!(round_half_up_i32(0.5_f32), 1);
         assert_eq!(round_half_up_i32(-1.5_f32), -1);
         assert_eq!(round_half_up_i32(-1.51_f32), -2);
+
+        // `R1-A5-3` (`GaugerPlugin.dll!0x10004b94 -> 0x100043c1..0x10004917`): reverse negative
+        // wheel speed renders zero bar fill (fewer solid rects than +50 km/h) AND signed `-50`
+        // (one extra glyph quad for the leading `-` sign compared to ` 50`).
+        let mut cfg_spd = GaugerConfig {
+            positions: [-1; 16],
+            ..Default::default()
+        };
+        cfg_spd.positions[GaugerChannel::Speed as usize] = 0;
+        let st_spd = GaugerOverlayState {
+            enabled: true,
+            test_mode: false,
+            preset_name: "Spd".to_string(),
+            config: cfg_spd,
+        };
+        let (mut v_neg, mut i_neg) = (Vec::new(), Vec::new());
+        let (mut v_pos, mut i_pos) = (Vec::new(), Vec::new());
+        let in_neg = GaugerTelemetryInput {
+            speed_kmh: -50.0,
+            in_race: true,
+            ..Default::default()
+        };
+        let in_pos = GaugerTelemetryInput {
+            speed_kmh: 50.0,
+            in_race: true,
+            ..Default::default()
+        };
+        {
+            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut v_neg, &mut i_neg);
+            emit_gauger_hud(&mut b, &st_spd, &in_neg, 1280.0, 720.0);
+        }
+        {
+            let mut b = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut v_pos, &mut i_pos);
+            emit_gauger_hud(&mut b, &st_spd, &in_pos, 1280.0, 720.0);
+        }
+        let neg_rects = v_neg.iter().filter(|v| v.params[0] == 0.0).count();
+        let pos_rects = v_pos.iter().filter(|v| v.params[0] == 0.0).count();
+        let neg_glyphs = v_neg.iter().filter(|v| v.params[0] == 1.0).count();
+        let pos_glyphs = v_pos.iter().filter(|v| v.params[0] == 1.0).count();
+        assert!(
+            neg_rects < pos_rects,
+            "R1-A5-3: negative reverse speed must render 0 bar fill vs +50 km/h (neg rects={neg_rects}, pos rects={pos_rects})"
+        );
+        assert!(
+            neg_glyphs > pos_glyphs,
+            "R1-A5-3: negative reverse speed must render signed `-50` (extra minus glyph vs ` 50`; neg glyphs={neg_glyphs}, pos glyphs={pos_glyphs})"
+        );
     }
 }

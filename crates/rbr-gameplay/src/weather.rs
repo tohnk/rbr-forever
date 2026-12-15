@@ -123,10 +123,11 @@ impl DynamicWeatherDaemon {
         (self.rng_seed >> 16) & 0x7FFF
     }
 
-    /// Applies `0x004a9eb0` stage wall-clock initialization from `self.tod`:
+    /// Applies `0x004a9eb0` stage wall-clock initialization from `self.effective_tod()` (`R1-A4-3`,
+    /// `0x004a9f05 -> 0x004a9cf0` Track 68 exclusion -> `08:15:00`):
     /// `0 (M) -> 08:15:00`, `1 (N) -> 12:22:00`, `2 (E) -> 17:23:00`.
     pub fn init_stage_clock_from_tod(&mut self) {
-        let (h, m) = match self.tod {
+        let (h, m) = match self.effective_tod() {
             0 => (8.0, 15.0),
             2 => (17.0, 23.0),
             _ => (12.0, 22.0),
@@ -978,6 +979,13 @@ mod tests {
     fn r1_a4_2_track_68_exclusion_clamps_wind_audio_level_to_0_25() {
         let mut d68 = DynamicWeatherDaemon::new(68, None, 1);
         d68.cloud = 3;
+        d68.tod = 2;
+        d68.init_stage_clock_from_tod();
+        assert_eq!(
+            (d68.clock_hour, d68.clock_min),
+            (8.0, 15.0),
+            "R1-A4-3 (RBR!0x004a9eb0): Track 68 init_stage_clock_from_tod must use effective_tod()=0 (08:15)"
+        );
         assert!(
             (d68.wind_audio_level() - 0.25).abs() < 1e-6,
             "R1-A4-2 (RBR!0x004a9c98): Track 68 GetCloud returns 0 -> wind_audio_level must be 0.25, got {}",

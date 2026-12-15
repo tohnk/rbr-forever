@@ -2144,11 +2144,9 @@ fn resolve_menu_launch_weather_daemon(
             {
                 return None;
             }
-            let sel = menu.quick_rally_weather_choice.unwrap_or(match menu.condition_idx {
-                0 => rbr_gameplay::QuickWeatherSelection::Nice,
-                2 => rbr_gameplay::QuickWeatherSelection::Bad,
-                _ => rbr_gameplay::QuickWeatherSelection::Random,
-            });
+            // `R1-A6-4` (`RBR!0x00562957..0x00562a50` -> `[0x1660848]`): Hotseat reads its own
+            // `W_NICE`/`W_RANDOM`/`W_BAD` selector, never stale Quick Rally `quick_rally_weather_choice`.
+            let sel = menu.hotseat_weather_choice;
             let (nice_pool, bad_pool) = load_weather_pools(game_root);
             // Deterministic per-Hotseat-session seed so every driver in the Hotseat drives the
             // exact same rolled weather (`RBR!0x00568770 -> 0x004aab40`).
@@ -3261,7 +3259,15 @@ fn build_driving_rig_prepared(
                 .map_err(|e| e.to_string())
                 .and_then(|rpl| {
                     let lbl = gp.display().to_string();
-                    resimulate_rpl_to_recording_with_vfs(cli, &rpl, &lbl, vfs_cache)
+                    // `R1-A6-5`: sanitize player drive flags (`--car`, `--stage`, `--physics`,
+                    // `--setup`, `--condition`, `--wear`, `--weather`) so `.rpl` ghost resimulation
+                    // stays isolated from player CLI overrides (parity with `LaunchRplReplay`).
+                    let mut gcli = sanitize_cli_for_menu_launch(cli);
+                    gcli.wear = RplHeaderWeather::from_rpl(&rpl).stage_wear();
+                    if rpl.stage_id == 0 {
+                        gcli.stage = cli.stage.clone();
+                    }
+                    resimulate_rpl_to_recording_with_vfs(&gcli, &rpl, &lbl, vfs_cache)
                         .map_err(|e| e.to_string())
                 })
         } else {
@@ -3956,9 +3962,16 @@ fn resimulate_rpl_to_recording_with_vfs(
     let is_snow = cli
         .tyre
         .map_or(dominant == StageSurface::Snow, |t| t == TyreKind::Snow);
-    let effective_kind = cli
-        .weather
-        .or_else(|| Some(retail_weather_to_preset_kind(rpl_wx.weather, rpl_wx.cloud)));
+    let rpl_track_id = resolve_stage_id_from_spec(&stage_spec);
+    let effective_kind = cli.weather.or_else(|| {
+        // `R1-A4-1` (`RBR!0x004a9360`, `0x004a9c90`, `0x00731560 = 68`): Track 68 forces
+        // `effective_weather = 0`, `effective_cloud = 0` (`Clear`) while preserving `rpl_condition`.
+        if rpl_track_id == 68 {
+            Some(WeatherPresetKind::Clear)
+        } else {
+            Some(retail_weather_to_preset_kind(rpl_wx.weather, rpl_wx.cloud))
+        }
+    });
     let weather_preset = resolve_stage_weather_preset(
         &cli.game_root,
         &stage_spec,
@@ -4464,8 +4477,6 @@ fn build_replay_scene_from_recording_prepared_with_rpl_weather(
             b4_res.weather_daemon.cloud = c;
             let pct = (weather_preset.precipitation_intensity * 100.0).clamp(0.0, 100.0);
             b4_res.weather_daemon.set_precip_ramp(pct, pct, 0.0);
-        } else if wx.rain_amount_pct.is_some() {
-            weather_preset.precipitation_intensity = b4_res.weather_daemon.precip_intensity_01();
         }
     } else {
         stamp_weather_daemon_from_preset(
@@ -4476,9 +4487,30 @@ fn build_replay_scene_from_recording_prepared_with_rpl_weather(
             false,
         );
     }
+    if cli.weather.is_none() {
+        // `R1-A4-1` (`RBR!0x00482d70`, `0x004a9360`, `0x004a9c90`, `0x004a9b80`, `0x00731560 = 68`):
+        // apply Track 68 effective weather/cloud exclusion & `precip_intensity_01()` uniformly for
+        // BOTH `.rpl` (with or without `rain_amount_pct`) AND non-`.rpl` replays before deriving
+        // atmosphere, headlights, and car overcast shading.
+        if b4_res.weather_daemon.track_id == 68 {
+            let kind = retail_weather_to_preset_kind(
+                b4_res.weather_daemon.effective_weather(),
+                b4_res.weather_daemon.effective_cloud(),
+            );
+            let cond_wet = match b4_res.weather_daemon.surface_cond {
+                2 => 0.95,
+                1 => 0.45,
+                _ => 0.0,
+            };
+            weather_preset =
+                load_track_weather_preset(&cli.game_root, &rec.header.stage_spec, kind, cond_wet);
+        }
+        weather_preset.precipitation_intensity = b4_res.weather_daemon.precip_intensity_01();
+    }
     scene.atmosphere.apply_weather_preset(&weather_preset);
     scene.atmosphere.night_dusk_factor = cli.night_dusk;
     let headlights_on = cli.night_dusk >= 0.45
+        || b4_res.weather_daemon.surface_cond >= 2
         || effective_condition.eq_ignore_ascii_case("wet")
         || weather_preset_wants_headlights(weather_preset.kind);
 
@@ -7415,6 +7447,21 @@ fn build_scene_and_rig_prepared(
                     cli.wear,
                     true,
                 );
+                if cli.weather.is_none() && built_rig.weather_daemon.track_id == 68 {
+                    // `R1-A4-2` (`RBR!0x004a9360`, `0x004a9c90`, `0x004a9bf0`, `0x00731560 = 68`):
+                    // Track 68 keeps `surface_cond` (`cond_wet`/`wet_water`) while forcing `Clear`
+                    // atmosphere, non-storm headlights, physics wetness/temp, and `car_opts.weather_overcast`.
+                    let kind = retail_weather_to_preset_kind(
+                        built_rig.weather_daemon.effective_weather(),
+                        built_rig.weather_daemon.effective_cloud(),
+                    );
+                    let cond_wet = match built_rig.weather_daemon.surface_cond {
+                        2 => 0.95,
+                        1 => 0.45,
+                        _ => 0.0,
+                    };
+                    preset = load_track_weather_preset(&cli.game_root, stem, kind, cond_wet);
+                }
                 let precip_01 = built_rig.weather_daemon.precip_intensity_01();
                 preset.precipitation_intensity = precip_01;
                 scene.atmosphere.apply_weather_preset(&preset);
@@ -8470,7 +8517,7 @@ fn run_window_app(
     cli: CliArgs,
     scene: SceneData,
     mut rig: Option<DrivingRig>,
-    replay_rig: Option<ReplayRig>,
+    mut replay_rig: Option<ReplayRig>,
     mut menu: LauncherMenu,
     initial_cam: Camera,
     initial_async: Option<InitialAsyncRequest>,
@@ -8515,6 +8562,16 @@ fn run_window_app(
         );
         r.launching_profile_name = menu.active_profile_name().to_string();
         r.launched_setup_name = menu.setup_slot_label();
+        // `R1-A6-2` (`RBR!0x004b8030..0x004b8057`): apply `[UI] speech_language` unconditionally on
+        // CLI direct drive startup so `applied_speech_locale_code` never hides a stale voice-pack locale.
+        if let Some(audio) = r.audio.as_mut() {
+            audio.set_speech_locale_code(&cli.game_root, menu.speech_locale_code);
+        }
+    }
+    if let Some(rr) = replay_rig.as_mut()
+        && let Some(audio) = rr.audio.as_mut()
+    {
+        audio.set_speech_locale_code(&cli.game_root, menu.speech_locale_code);
     }
     // Lightweight frontend AudioEngine when opening directly into `--menu` or async startup with no
     // stage AudioEngine active yet (deferred while unconfigured first-run Setup screen is active).
@@ -14653,6 +14710,9 @@ impl ViewerApp {
         .map(|(s, p)| (s, p.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate))))
         {
             Ok((new_scene, mut new_rrig)) => {
+                if let Some(audio) = new_rrig.audio.as_mut() {
+                    audio.set_speech_locale_code(&self.cli.game_root, self.menu.speech_locale_code);
+                }
                 new_rrig.cam_mode = DriveCameraMode::TracksideTv;
                 new_rrig.show_hud = false;
                 new_rrig.clean_video = true;
@@ -15322,9 +15382,9 @@ impl ViewerApp {
                                 r,
                             );
                         }
-                        if self.menu.speech_locale_code != rbr_formats::locale::LocaleCode::Eng
-                            && let Some(audio) = r.audio.as_mut()
-                        {
+                        if let Some(audio) = r.audio.as_mut() {
+                            // `R1-A6-2` (`RBR!0x004b8030..0x004b8057`): apply `speech_locale_code`
+                            // unconditionally (including `Eng`) so `[0x01660e30]` overrides `voice_pack`.
                             audio.set_speech_locale_code(
                                 &self.cli.game_root,
                                 self.menu.speech_locale_code,
@@ -15337,6 +15397,12 @@ impl ViewerApp {
                         let gs = self.menu.effective_stage_gear_settings();
                         apply_gear_settings_to_rig(r, gs);
                         self.prev_applied_gear_settings = gs;
+                        if let Some(audio) = r.audio.as_mut() {
+                            audio.set_speech_locale_code(
+                                &self.cli.game_root,
+                                self.menu.speech_locale_code,
+                            );
+                        }
                     }
                 }
                 let preset = if from_menu_launch {
@@ -15370,8 +15436,11 @@ impl ViewerApp {
                 initial_title,
             } => {
                 let scene = *scene;
-                let new_rrig =
+                let mut new_rrig =
                     replay_rig.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                if let Some(audio) = new_rrig.audio.as_mut() {
+                    audio.set_speech_locale_code(&self.cli.game_root, self.menu.speech_locale_code);
+                }
                 // `REG-A6-1`: `new_rrig.is_hotseat_replay` is stamped at replay launch origin
                 // (`is_launching_hotseat_replay`), never derived from stale `active_run_mode`.
                 if new_rrig.player.recording.frames.is_empty() {
@@ -15678,9 +15747,11 @@ impl ViewerApp {
                         if let Some(audio) = rig.audio.as_mut() {
                             audio.clear_codriver_queue();
                             audio.clear_codriver_preview();
-                            audio.set_speech_locale_for_voice_pack(
+                            // `R1-A6-2`: `speech_locale_code` (`FE[124]` `[0x01660e30]`) always
+                            // governs Broken/Incident/RS speech independent of PaceNote voice pack.
+                            audio.set_speech_locale_code(
                                 &self.cli.game_root,
-                                Some(&voice_pack),
+                                self.menu.speech_locale_code,
                             );
                         }
                         rig.active_pacenote_voice =
@@ -15716,9 +15787,9 @@ impl ViewerApp {
                         if let Some(audio) = rrig.audio.as_mut() {
                             audio.clear_codriver_queue();
                             audio.clear_codriver_preview();
-                            audio.set_speech_locale_for_voice_pack(
+                            audio.set_speech_locale_code(
                                 &self.cli.game_root,
-                                Some(&voice_pack),
+                                self.menu.speech_locale_code,
                             );
                         }
                         rrig.active_pacenote_voice = Some((voice_pack, pacenote_style));
@@ -16030,9 +16101,8 @@ impl ViewerApp {
                                 rig,
                             );
                         }
-                        if self.menu.speech_locale_code != rbr_formats::locale::LocaleCode::Eng
-                            && let Some(audio) = rig.audio.as_mut()
-                        {
+                        if let Some(audio) = rig.audio.as_mut() {
+                            // `R1-A6-2`: apply `speech_locale_code` unconditionally (including `Eng`).
                             audio.set_speech_locale_code(
                                 &self.cli.game_root,
                                 self.menu.speech_locale_code,
@@ -16119,6 +16189,12 @@ impl ViewerApp {
                         }
                         let mut new_rrig = prepared_rrig
                             .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                        if let Some(audio) = new_rrig.audio.as_mut() {
+                            audio.set_speech_locale_code(
+                                &self.cli.game_root,
+                                self.menu.speech_locale_code,
+                            );
+                        }
                         new_rrig.is_hotseat_replay = self.is_launching_hotseat_replay(false);
                         let initial_title = format_replay_window_title(
                             &new_rrig,
@@ -16268,6 +16344,12 @@ impl ViewerApp {
                         }
                         let mut new_rrig = prepared_rrig
                             .map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate));
+                        if let Some(audio) = new_rrig.audio.as_mut() {
+                            audio.set_speech_locale_code(
+                                &self.cli.game_root,
+                                self.menu.speech_locale_code,
+                            );
+                        }
                         new_rrig.is_hotseat_replay = self.is_launching_hotseat_replay(
                             force_bonnet_demo || school_demo_lesson.is_some(),
                         );
@@ -16344,6 +16426,7 @@ impl ViewerApp {
                         let asset_cache = Arc::clone(&self.asset_cache);
                         let vfs_cache = self.vfs_cache.clone();
                         self.menu.session_auto_gears = None;
+                        self.menu.quick_rally_weather_choice = None;
                         self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                         let splash_tid =
                             rbr_formats::splash::track_id_from_stage_spec(&stage_spec_hint);
@@ -16577,6 +16660,7 @@ impl ViewerApp {
                                 setup_override,
                             );
                             self.menu.session_auto_gears = None;
+                            self.menu.quick_rally_weather_choice = None;
                             self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                             self.execute_menu_command_headless(drive_cmd);
                         } else {
@@ -16612,6 +16696,12 @@ impl ViewerApp {
                                     let mut new_rrig = prepared_rrig.map_audio(|spec| {
                                         spec.map(DeferredStageAudioSpec::instantiate)
                                     });
+                                    if let Some(audio) = new_rrig.audio.as_mut() {
+                                        audio.set_speech_locale_code(
+                                            &self.cli.game_root,
+                                            self.menu.speech_locale_code,
+                                        );
+                                    }
                                     new_rrig.is_hotseat_replay =
                                         self.is_launching_hotseat_replay(false);
                                     let initial_title = format_replay_window_title(
@@ -42512,7 +42602,17 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!((qr_nice.temperature_c - 15.0).abs() < 1e-4, "A6-O7-9: W_NICE temp must be 15.0 C");
 
         menu.active_run_mode = super::ActiveRunMode::Hotseat;
+        // `R1-A6-4`: stale `quick_rally_weather_choice = Some(Bad)` MUST NOT hijack Hotseat
+        // when `hotseat_weather_choice` is `Nice`!
         menu.quick_rally_weather_choice = Some(rbr_gameplay::QuickWeatherSelection::Bad);
+        menu.hotseat_weather_choice = rbr_gameplay::QuickWeatherSelection::Nice;
+        let hs_nice = super::resolve_menu_launch_weather_daemon(&root, &menu, "Maps/track-10_M")
+            .expect("R1-A6-4: Hotseat W_NICE must resolve independently of stale QR choice");
+        assert_eq!(
+            hs_nice.surface_age, 0,
+            "R1-A6-4: Hotseat W_NICE must not be hijacked by stale Quick Rally W_BAD"
+        );
+        menu.hotseat_weather_choice = rbr_gameplay::QuickWeatherSelection::Bad;
         let hs_a = super::resolve_menu_launch_weather_daemon(&root, &menu, "Maps/track-10_M")
             .expect("A6-O7-9: Hotseat W_BAD on track 10 must resolve via 0x004aab40");
         let hs_b = super::resolve_menu_launch_weather_daemon(&root, &menu, "Maps/track-10_M")
@@ -42674,27 +42774,46 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             cam_def.fov_x_deg
         );
 
-        // Verify `ReplayRig.stage_dls` is populated from real stage `.dls` (`A6-O7-12`) AND CLI
-        // `--ghost <file.rpl>` decodes native `.rpl` ghosts cleanly!
+        // Verify `ReplayRig.stage_dls` is populated from real stage `.dls` (`A6-O7-12`), AND CLI
+        // `--ghost <file.rpl>` decodes native `.rpl` ghosts cleanly in isolation from player flags (`R1-A6-5`)!
         let tmp_rpl = tmp_saves.join("demo1_ghost_test.rpl");
         let _ = std::fs::create_dir_all(&tmp_saves);
         std::fs::write(&tmp_rpl, &demo_rpl_bytes).expect("write temp demo1.rpl");
         let mut cli_rpl = super::CliArgs::desktop_defaults();
         cli_rpl.game_root = root.clone();
-        cli_rpl.stage = Some("Maps/track-41_M".to_string());
+        cli_rpl.stage = Some("Maps/track-10_O".to_string());
         cli_rpl.car = Some("Cars/xsara/xsara.sgc".to_string());
+        cli_rpl.condition = "wet".to_string();
+        cli_rpl.condition_explicit = true;
+        cli_rpl.wear = rbr_formats::StageWear::Worn;
+        cli_rpl.wear_explicit = true;
+        cli_rpl.weather = Some(rbr_formats::ini::WeatherPresetKind::HeavyRain);
         cli_rpl.ghost_path = Some(tmp_rpl.clone());
         cli_rpl.no_audio = true;
         cli_rpl.no_countdown = true;
         cli_rpl.drive = true;
         let (_, rig_ghost) = super::build_scene_and_rig(&cli_rpl, None).expect("build with --ghost .rpl");
+        let ghost_player = rig_ghost
+            .expect("rig_ghost")
+            .ghost
+            .expect("CLI --ghost <file.rpl> must decode and attach native .rpl ghost replay");
         assert!(
-            rig_ghost.expect("rig_ghost").ghost.is_some(),
-            "CLI --ghost <file.rpl> must decode and attach native .rpl ghost replay"
+            !ghost_player.recording.header.car_path.to_ascii_lowercase().contains("xsara")
+                && ghost_player.recording.header.stage_spec.to_ascii_lowercase().contains("track-71")
+                && ghost_player.recording.header.stage_condition.as_deref() == Some("dry")
+                && ghost_player.recording.header.stage_wear == Some(rbr_formats::StageWear::New),
+            "R1-A6-5: CLI --ghost .rpl resimulation must ignore player --stage/--car/--condition/--wear overrides (stage={}, car={}, cond={:?}, wear={:?})",
+            ghost_player.recording.header.stage_spec,
+            ghost_player.recording.header.car_path,
+            ghost_player.recording.header.stage_condition,
+            ghost_player.recording.header.stage_wear
         );
 
+        let mut cli_rpl_clean = super::CliArgs::desktop_defaults();
+        cli_rpl_clean.game_root = root.clone();
+        cli_rpl_clean.no_audio = true;
         let (_, replay_rig) =
-            super::build_replay_scene_and_rig(&cli_rpl, &tmp_rpl).expect("build replay rig");
+            super::build_replay_scene_and_rig(&cli_rpl_clean, &tmp_rpl).expect("build replay rig");
         assert!(
             replay_rig.stage_dls.is_some(),
             "A6-O7-12: ReplayRig must retain stage_dls for dynamic far_clip_channel evaluation"
@@ -42706,6 +42825,134 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         rpl_worn.metadata_words[2] = 2; // Worn
         let wx_worn = super::RplHeaderWeather::from_rpl(&rpl_worn);
         assert_eq!(wx_worn.stage_wear(), rbr_formats::StageWear::Worn);
+
+        // 6. `R1-A4-2`: Track 68 `build_scene_and_rig` without `retail_weather_override` keeps
+        //    `surface_cond` (`wet_weather_active = true`) while forcing `Clear` atmosphere/preset/initial_weather
+        //    and OFF wipers (`RBR!0x004a9360`, `0x004a9c90`, `0x004a9bf0`, `0x00731560 = 68`).
+        let mut cli_t68_wet = super::CliArgs::desktop_defaults();
+        cli_t68_wet.game_root = root.clone();
+        cli_t68_wet.stage = Some("Maps/track-68_M".to_string());
+        cli_t68_wet.car = Some("Cars/xsara/xsara.sgc".to_string());
+        cli_t68_wet.condition = "wet".to_string();
+        cli_t68_wet.no_audio = true;
+        cli_t68_wet.no_countdown = true;
+        cli_t68_wet.drive = true;
+        let (scene_t68_wet, rig_t68_wet) =
+            super::build_scene_and_rig(&cli_t68_wet, None).expect("build track-68 wet");
+        let rig_t68_wet = rig_t68_wet.expect("rig_t68_wet");
+        assert_eq!(
+            rig_t68_wet.weather_preset.kind,
+            rbr_formats::ini::WeatherPresetKind::Clear,
+            "R1-A4-2: Track 68 wet launch must resolve weather_preset to Clear"
+        );
+        assert_eq!(
+            scene_t68_wet.atmosphere.weather_kind,
+            rbr_formats::ini::WeatherPresetKind::Clear,
+            "R1-A4-2: Track 68 wet launch must set scene.atmosphere to Clear"
+        );
+        assert!(
+            scene_t68_wet.atmosphere.overcast_factor <= 0.35,
+            "R1-A4-2: Track 68 wet launch must not set overcast_factor > 0.35"
+        );
+        assert_eq!(
+            rig_t68_wet.initial_weather.weather_preset.kind,
+            rbr_formats::ini::WeatherPresetKind::Clear,
+            "R1-A4-2: Track 68 initial_weather snapshot must store Clear"
+        );
+        assert!(
+            rig_t68_wet.stage_collision.wet_weather_active(),
+            "R1-A4-2: Track 68 wet launch must still preserve wet surface_cond"
+        );
+        assert!(!rig_t68_wet.sim.state.wiper_active);
+
+        // 7. `R1-A4-1`: Track 68 Replay (`rpl_weather = Some(HeavyRain, rain_amount_pct = None)` AND
+        //    `rpl_weather = None` with `--condition wet`) forces `Clear` atmosphere & `0.0` precip!
+        let mut t68_rec = replay_rig.player.recording.clone();
+        t68_rec.header.stage_spec = "Maps/track-68_M".to_string();
+        let legacy_rain_wx = super::RplHeaderWeather {
+            sky: 1,
+            cloud: 3,
+            weather: 4,
+            tod: 2,
+            surface_age: 1,
+            surface_cond: 0,
+            rain_amount_pct: None,
+            temperature_c: Some(12.0),
+        };
+        let (sc_rpl68, rrig_rpl68) = super::build_replay_scene_from_recording_prepared_with_rpl_weather(
+            &cli_rpl_clean,
+            t68_rec.clone(),
+            "T68_RPL",
+            "dry",
+            Some(&legacy_rain_wx),
+            None,
+            super::global_asset_cache(),
+            None,
+            &mut |_, _| {},
+            None,
+        )
+        .expect("build Track 68 legacy rpl replay");
+        assert_eq!(
+            rrig_rpl68.weather_preset.kind,
+            rbr_formats::ini::WeatherPresetKind::Clear,
+            "R1-A4-1: Track 68 .rpl replay must clamp weather_preset to Clear"
+        );
+        assert_eq!(sc_rpl68.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::Clear);
+        assert!(rrig_rpl68.weather_preset.precipitation_intensity.abs() < 1e-6);
+        assert_eq!(
+            rrig_rpl68.weather_daemon.clock_hms(),
+            (8, 15, 0),
+            "R1-A4-3: Track 68 apply_to_daemon must keep 08:15:00 stage clock even when raw tod=2"
+        );
+        let (sc_none68, rrig_none68) = super::build_replay_scene_from_recording_prepared_with_rpl_weather(
+            &cli_rpl_clean,
+            t68_rec,
+            "T68_NONE",
+            "wet",
+            None,
+            None,
+            super::global_asset_cache(),
+            None,
+            &mut |_, _| {},
+            None,
+        )
+        .expect("build Track 68 non-rpl wet replay");
+        assert_eq!(
+            rrig_none68.weather_preset.kind,
+            rbr_formats::ini::WeatherPresetKind::Clear,
+            "R1-A4-1: Track 68 non-.rpl wet replay must clamp weather_preset to Clear"
+        );
+        assert!(rrig_none68.weather_preset.precipitation_intensity.abs() < 1e-6);
+        assert!(sc_none68.atmosphere.overcast_factor <= 0.35);
+
+        // 8. `R1-A6-2`: `speech_locale_code = Eng` overrides a non-English PaceNote voice pack on
+        //    BOTH Drive/Replay commits AND `ApplyControls` voice-pack switches!
+        let mut eng_audio = rbr_audio::AudioEngine::new(&root, "synthetic", true);
+        eng_audio.set_speech_locale_for_voice_pack(&root, Some("French_Test"));
+        assert_eq!(eng_audio.speech_locale(), "Fre");
+        let mut app_loc = make_headless_viewer_app(&root, tmp_saves.clone(), cli_rpl_clean.clone(), None, None);
+        app_loc.menu.set_speech_locale(rbr_formats::locale::LocaleCode::Eng);
+        app_loc.applied_speech_locale_code = rbr_formats::locale::LocaleCode::Eng;
+        let mut rrig_loc = replay_rig;
+        rrig_loc.audio = Some(eng_audio);
+        rrig_loc.active_pacenote_voice = Some(("InitialPack".to_string(), "descriptive".to_string()));
+        app_loc.replay_rig = Some(rrig_loc);
+        app_loc.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
+            filter: app_loc.menu.input_filter,
+            ffb: app_loc.menu.ffb_settings,
+            bindings: Box::new(app_loc.menu.bindings.clone()),
+            voice_pack: "French_New".to_string(),
+            pacenote_style: "descriptive".to_string(),
+            pacenote_lead_s: app_loc.menu.pacenote_lead_s,
+            hud_config: app_loc.menu.hud_config,
+            sim_rig: Box::new(app_loc.menu.sim_rig_config.clone()),
+            telemetry: app_loc.menu.telemetry_config.clone(),
+        });
+        assert_eq!(
+            app_loc.replay_rig.as_ref().unwrap().audio.as_ref().unwrap().speech_locale(),
+            "Eng",
+            "R1-A6-2: ApplyControls voice-pack switch must keep menu.speech_locale_code (Eng) active"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

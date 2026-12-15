@@ -945,14 +945,20 @@ pub struct LauncherMenu {
     pub selected_car: usize,
     pub focus: MenuFocusPane,
     pub condition_idx: usize,
-    /// Selected retail Quick Rally / Hotseat weather bucket (`W_NICE`/`W_RANDOM`/`W_BAD`, `RBR!0x004aab40`, `A6-O7-9`).
+    /// Selected retail `FE[10]` Quick Rally weather bucket (`W_NICE`/`W_RANDOM`/`W_BAD`, `RBR!0x004aab40`,
+    /// `A6-O7-9`, `R1-A6-4`), cleared outside Quick Rally `FE[10]..FE[12]`.
     pub quick_rally_weather_choice: Option<rbr_gameplay::QuickWeatherSelection>,
+    /// Selected retail `FE[57]` Hotseat weather bucket (`W_NICE`/`W_RANDOM`/`W_BAD`,
+    /// `RBR!0x00562957..0x00562a50`, `R1-A6-4`), independent of Quick Rally.
+    pub hotseat_weather_choice: rbr_gameplay::QuickWeatherSelection,
     /// Active retail stage surface wear selector (`RR2-5`: 0=New, 1=Normal, 2=Worn).
     pub wear_idx: usize,
     pub countdown_enabled: bool,
     pub ghost_enabled: bool,
     /// Explicitly chosen pacecar from `FE[126]` (`RBR!0x0056fed0 -> 0x0057fa70`, `A6-O7-10`).
     pub selected_pacecar: Option<(ReplayBrowserSource, String)>,
+    /// Stage spec bound to `selected_pacecar` (`R1-A6-3` stage-match invariant).
+    selected_pacecar_stage_spec: Option<String>,
     pub status_message: Option<String>,
     pub hovered_tab: Option<MenuTab>,
     pub hovered_row: Option<(MenuFocusPane, usize)>,
@@ -1525,10 +1531,12 @@ impl LauncherMenu {
             focus: MenuFocusPane::Stages,
             condition_idx,
             quick_rally_weather_choice: None,
+            hotseat_weather_choice: rbr_gameplay::QuickWeatherSelection::Nice,
             wear_idx: 1,
             countdown_enabled,
             ghost_enabled: true,
             selected_pacecar: None,
+            selected_pacecar_stage_spec: None,
             status_message: None,
             hovered_tab: None,
             hovered_row: None,
@@ -1733,10 +1741,12 @@ impl LauncherMenu {
             focus: MenuFocusPane::Stages,
             condition_idx: 0,
             quick_rally_weather_choice: None,
+            hotseat_weather_choice: rbr_gameplay::QuickWeatherSelection::Nice,
             wear_idx: 1,
             countdown_enabled: true,
             ghost_enabled: true,
             selected_pacecar: None,
+            selected_pacecar_stage_spec: None,
             status_message: None,
             hovered_tab: None,
             hovered_row: None,
@@ -1970,10 +1980,16 @@ impl LauncherMenu {
         }
         let names = self.hotseat_draft.active_driver_names();
         let cars = self.hotseat_draft.car_indices[..count].to_vec();
+        let hs_cond = match self.hotseat_weather_choice {
+            rbr_gameplay::QuickWeatherSelection::Nice => "dry",
+            rbr_gameplay::QuickWeatherSelection::Random => "damp",
+            rbr_gameplay::QuickWeatherSelection::Bad => "wet",
+        }
+        .to_string();
         self.active_hotseat = Some(HotseatSession::new_hotseat_with_cars(
             st.spec,
             st.display_name,
-            self.current_condition().to_string(),
+            hs_cond,
             names,
             &cars,
         ));
@@ -1988,13 +2004,96 @@ impl LauncherMenu {
         self.handle_garage_key(KeyCode::KeyL, false)
     }
 
-    /// Selects the currently highlighted replay browser entry as the Quick Rally pacecar
-    /// (`FE[126]`, `RBR!0x0056fed0 -> 0x0056fe60 -> 0x0057fa70`, `A6-O7-10`) without launching playback.
-    pub(crate) fn select_current_replay_as_pacecar(&mut self) -> bool {
-        let Some(item) = self.replay_items.get(self.selected_replay_row).cloned() else {
+    /// Returns the localized retail `W_NICE` / `W_RANDOM` / `W_BAD` label (`R1-A6-4`).
+    #[must_use]
+    pub(crate) fn quick_weather_label(&self, sel: rbr_gameplay::QuickWeatherSelection) -> String {
+        match sel {
+            rbr_gameplay::QuickWeatherSelection::Nice => self.tr_ui("W_NICE", "GOOD CONDITIONS"),
+            rbr_gameplay::QuickWeatherSelection::Random => {
+                self.tr_ui("W_RANDOM", "RANDOM WEATHER")
+            }
+            rbr_gameplay::QuickWeatherSelection::Bad => self.tr_ui("W_BAD", "BAD CONDITIONS"),
+        }
+    }
+
+    /// Selects a stage index, clearing any stale `selected_pacecar` when the stage changes
+    /// (`R1-A6-3`, `RBR!0x0056fe60 -> 0x0057fa70`) and reloading the garage setup.
+    pub(crate) fn set_selected_stage(&mut self, idx: usize) {
+        if self.selected_stage != idx {
+            self.selected_stage = idx;
+            self.selected_pacecar = None;
+            self.selected_pacecar_stage_spec = None;
+        }
+        self.reload_setup_for_selected_car();
+    }
+
+    /// Returns whether a replay browser item matches `stage` (`R1-A6-3`, `RBR!0x004540c0`/`0x00454120`).
+    #[must_use]
+    pub(crate) fn replay_item_matches_stage(
+        item: &ReplayBrowserItem,
+        stage: &CatalogStage,
+    ) -> bool {
+        if let Some(tid) = rbr_formats::splash::track_id_from_stage_spec(&stage.spec) {
+            if let Some(item_tid) = item.stage_id {
+                return item_tid == tid;
+            }
+            if let Some(spec) = item.stage_spec.as_deref() {
+                if let Some(spec_tid) = rbr_formats::splash::track_id_from_stage_spec(spec) {
+                    return spec_tid == tid;
+                }
+                return spec.eq_ignore_ascii_case(&stage.spec);
+            }
+            false
+        } else {
+            item.stage_id.is_none()
+                && item
+                    .stage_spec
+                    .as_deref()
+                    .is_some_and(|sp| sp.eq_ignore_ascii_case(&stage.spec))
+        }
+    }
+
+    /// Returns indices into `self.replay_items` matching the currently selected stage (`FE[126]`, `R1-A6-3`).
+    #[must_use]
+    pub(crate) fn pacecar_indices_for_selected_stage(&self) -> Vec<usize> {
+        let Some(stage) = self.current_stage() else {
+            return Vec::new();
+        };
+        self.replay_items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| Self::replay_item_matches_stage(item, stage).then_some(i))
+            .collect()
+    }
+
+    /// Returns `selected_pacecar` only if it matches the currently selected stage (`R1-A6-3`).
+    #[must_use]
+    pub(crate) fn active_pacecar_for_selected_stage(
+        &self,
+    ) -> Option<&(ReplayBrowserSource, String)> {
+        let stage = self.current_stage()?;
+        let bound_spec = self.selected_pacecar_stage_spec.as_deref()?;
+        bound_spec
+            .eq_ignore_ascii_case(&stage.spec)
+            .then_some(self.selected_pacecar.as_ref())
+            .flatten()
+    }
+
+    /// Selects a specific `self.replay_items[replay_idx]` entry as the Quick Rally pacecar
+    /// (`FE[126]`, `RBR!0x0056fed0 -> 0x0056fe60 -> 0x0057fa70`, `A6-O7-10`, `R1-A6-3`) if it
+    /// belongs to the currently selected stage.
+    pub(crate) fn select_replay_index_as_pacecar(&mut self, replay_idx: usize) -> bool {
+        let Some(stage) = self.current_stage().cloned() else {
             return false;
         };
+        let Some(item) = self.replay_items.get(replay_idx).cloned() else {
+            return false;
+        };
+        if !Self::replay_item_matches_stage(&item, &stage) {
+            return false;
+        }
         self.selected_pacecar = Some((item.source, item.title.clone()));
+        self.selected_pacecar_stage_spec = Some(stage.spec);
         self.ghost_enabled = true;
         self.status_message = Some(format!("PACECAR SELECTED: {}", item.title));
         true
@@ -2028,7 +2127,7 @@ impl LauncherMenu {
                 }
                 _ => {
                     let (g_path, g_rec) = if self.ghost_enabled {
-                        if let Some((src, _)) = self.selected_pacecar.clone() {
+                        if let Some((src, _)) = self.active_pacecar_for_selected_stage().cloned() {
                             match src {
                                 ReplayBrowserSource::File(p) => (Some(p), None),
                                 ReplayBrowserSource::RbzGhost { rbz_path, entry } => {
@@ -2041,8 +2140,10 @@ impl LauncherMenu {
                                         });
                                     (None, rec)
                                 }
-                                ReplayBrowserSource::RbzRpl { .. } => {
-                                    (self.pb_replay_for_selected_stage(), None)
+                                // `R1-A6-3`: preserve `ghosts.rbz` `.rpl` pacecars (`load_rpl_file_or_rbz`
+                                // resolves relative entry names like `Ghosts/demo1.rpl` inside `ghosts.rbz`).
+                                ReplayBrowserSource::RbzRpl { entry, .. } => {
+                                    (Some(PathBuf::from(entry)), None)
                                 }
                             }
                         } else {
@@ -4718,6 +4819,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyV => {
                 self.condition_idx = (self.condition_idx + 1) % CONDITIONS.len();
+                self.quick_rally_weather_choice = None;
                 self.reload_setup_for_selected_car();
                 MenuCommand::None
             }
@@ -4736,8 +4838,9 @@ impl LauncherMenu {
                 }
             }
             KeyCode::Enter | KeyCode::Space => {
-                // Legacy Tab 1 skips retail TransmissionSelect -> use persistent `DEF_GEARS` (`PT-R2-A6-2`).
+                // Legacy Tab 1 skips retail TransmissionSelect & QuickRallyWeather (`PT-R2-A6-2`, `R1-A6-4`).
                 self.session_auto_gears = None;
+                self.quick_rally_weather_choice = None;
                 self.launch_current_stage_with_mode(ActiveRunMode::SingleStage)
             }
             _ => MenuCommand::None,
@@ -5121,6 +5224,11 @@ impl LauncherMenu {
                     self.hotseat_draft.active_slot = 0;
                     let names = self.hotseat_draft.active_driver_names();
                     let cars = self.hotseat_draft.car_indices[..count].to_vec();
+                    self.hotseat_weather_choice = match self.condition_idx {
+                        0 => rbr_gameplay::QuickWeatherSelection::Nice,
+                        2 => rbr_gameplay::QuickWeatherSelection::Bad,
+                        _ => rbr_gameplay::QuickWeatherSelection::Random,
+                    };
                     self.active_hotseat = Some(HotseatSession::new_hotseat_with_cars(
                         st.spec,
                         st.display_name,
@@ -7836,6 +7944,7 @@ impl LauncherMenu {
                                     &condition,
                                 );
                                 self.session_auto_gears = None;
+                                self.quick_rally_weather_choice = None;
                                 self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                 self.open = false;
                                 return MenuCommand::LaunchDrive {
@@ -7881,6 +7990,7 @@ impl LauncherMenu {
                                         &cond,
                                     );
                                     self.session_auto_gears = None;
+                                    self.quick_rally_weather_choice = None;
                                     self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                     return MenuCommand::LaunchDrive {
                                         stage_spec,
@@ -7935,8 +8045,7 @@ impl LauncherMenu {
                 let len = self.catalog.stages.len();
                 if len > 0 {
                     let next = (self.selected_stage as isize + delta).clamp(0, (len - 1) as isize);
-                    self.selected_stage = next as usize;
-                    self.reload_setup_for_selected_car();
+                    self.set_selected_stage(next as usize);
                 }
             }
             MenuFocusPane::Cars => {
@@ -8430,8 +8539,7 @@ impl LauncherMenu {
                 let already = self.selected_stage == idx && self.focus == MenuFocusPane::Stages;
                 self.focus = MenuFocusPane::Stages;
                 if idx < self.catalog.stages.len() {
-                    self.selected_stage = idx;
-                    self.reload_setup_for_selected_car();
+                    self.set_selected_stage(idx);
                 }
                 if already {
                     (self.handle_single_stage_key(KeyCode::Enter), true)
@@ -13313,9 +13421,27 @@ impl LauncherMenu {
     }
 
     pub(crate) fn build_replays_panel(&self) -> MenuPanelView {
-        let left_rows: Vec<MenuPanelRow> = self
-            .replay_items
+        let all_indices: Vec<usize> = (0..self.replay_items.len()).collect();
+        self.build_replays_panel_from_indices(&all_indices, self.selected_replay_row, false)
+    }
+
+    /// Builds the `FE[126]` (`LoadPacecar`) panel filtered strictly to ghosts/replays matching the
+    /// currently selected stage (`R1-A6-3`, `RBR!0x0056fe60 -> 0x0057fa70`).
+    pub(crate) fn build_pacecar_panel(&self, selected_row: usize) -> MenuPanelView {
+        let matching = self.pacecar_indices_for_selected_stage();
+        self.build_replays_panel_from_indices(&matching, selected_row, true)
+    }
+
+    fn build_replays_panel_from_indices(
+        &self,
+        indices: &[usize],
+        selected_row: usize,
+        pacecar_mode: bool,
+    ) -> MenuPanelView {
+        let clamped_sel = selected_row.min(indices.len().saturating_sub(1));
+        let left_rows: Vec<MenuPanelRow> = indices
             .iter()
+            .filter_map(|&i| self.replay_items.get(i))
             .map(|it| MenuPanelRow {
                 label: it.title.clone(),
                 value_text: it.duration_hint.clone(),
@@ -13331,11 +13457,18 @@ impl LauncherMenu {
             .collect();
 
         let mut right_lines = vec![MenuDetailLine {
-            left: "COMPATIBLE REPLAY & GHOST FORMATS".to_string(),
-            right: format!("{} FOUND", self.replay_items.len()),
+            left: if pacecar_mode {
+                "STAGE PACECARS & GHOSTS".to_string()
+            } else {
+                "COMPATIBLE REPLAY & GHOST FORMATS".to_string()
+            },
+            right: format!("{} FOUND", left_rows.len()),
             tone: MenuTone::Heading,
         }];
-        if let Some(it) = self.replay_items.get(self.selected_replay_row) {
+        if let Some(it) = indices
+            .get(clamped_sel)
+            .and_then(|&i| self.replay_items.get(i))
+        {
             right_lines.push(MenuDetailLine {
                 left: it.title.to_uppercase(),
                 right: it.format_badge.clone(),
@@ -13381,15 +13514,23 @@ impl LauncherMenu {
         MenuPanelView {
             header_right: format!(
                 "{} {}",
-                self.replay_items.len(),
+                left_rows.len(),
                 self.tr_ui("REPLAYS", "REPLAYS & GHOSTS")
             ),
-            left_title: self.tr_ui("REPLAYS", "USER REPLAYS + GHOSTS.RBZ (.GHO/.RPL)"),
+            left_title: if pacecar_mode {
+                self.tr_ui("LD_GHOSTCAR", "LOAD PACECAR")
+            } else {
+                self.tr_ui("REPLAYS", "USER REPLAYS + GHOSTS.RBZ (.GHO/.RPL)")
+            },
             sub_tabs: Vec::new(),
             active_sub_tab: 0,
             left_rows,
-            selected_row: self.selected_replay_row,
-            right_title: self.tr_ui("VIEWREPLAY", "REPLAY DETAILS & TV CAMERAS"),
+            selected_row: clamped_sel,
+            right_title: if pacecar_mode {
+                self.tr_ui("LD_GHOSTCAR", "PACECAR DETAILS")
+            } else {
+                self.tr_ui("VIEWREPLAY", "REPLAY DETAILS & TV CAMERAS")
+            },
             right_lines,
             right_gauge: None,
             footer_summary: "SUPPORTS .RBRRPL, AUTHENTIC RBR .GHO (GHOSTCAR V2), .GHC & .RPL"

@@ -1801,7 +1801,7 @@ impl VehicleSim {
             self.powertrain.front_diff_lock_nm = 0.0;
             self.powertrain.rear_diff_lock_nm = 0.0;
             self.powertrain.reset_transient_exhaust_and_stroke_state();
-            self.powertrain.cyl_firing = [true; 4];
+            self.state.cyl_firing = [true; 4];
             self.powertrain.reset_clutch_bite_runtime();
             self.powertrain.last_rejected_gear = None;
             self.powertrain.held_direct_gear = None;
@@ -2755,7 +2755,8 @@ impl VehicleSim {
                         v_lat,
                         wheel_omega: self.state.wheels[i].angular_velocity,
                         spin_angle: self.state.wheels[i].spin_angle,
-                        spin_inertia: wcfg.spin_inertia + drv_out.wheel_reflected_inertia[i],
+                        spin_inertia: (wcfg.spin_inertia + drv_out.wheel_reflected_inertia[i])
+                            .max(0.4),
                         drive_torque_nm: drv_out.wheel_drive_torque[i],
                         brake_torque_max_nm: drv_out.wheel_brake_torque_max[i],
                         radius: rolling_r_for_tyre,
@@ -2964,7 +2965,9 @@ impl VehicleSim {
             )) = grounded_tyre_opt
             {
                 wstate.angular_velocity = next_omega_step;
-                let i_w = i_w_step;
+                // `R1-A2-1` (`RBR!0x00505b4c`, `NGP.dll!0x10049072..0x1004909a`): `base_rx` subtracts
+                // bare wheel `[CDriveWheel+0x6c]` (`wcfg.spin_inertia`), NOT drivetrain reflected inertia.
+                let i_w = wcfg.spin_inertia;
                 let alpha_w = alpha_w_step;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
@@ -3098,7 +3101,9 @@ impl VehicleSim {
                 self.tyre_states[i].puncture_state = TyrePunctureState::Intact;
                 self.tyre_states[i].pressure_loss_pa = 0.0;
                 wstate.angular_velocity = next_omega_step;
-                let i_w = i_w_step;
+                // `R1-A2-1` (`RBR!0x00505b4c`, `NGP.dll!0x10049072..0x1004909a`): `base_rx` subtracts
+                // bare wheel `[CDriveWheel+0x6c]` (`wcfg.spin_inertia`), NOT drivetrain reflected inertia.
+                let i_w = wcfg.spin_inertia;
                 let alpha_w = alpha_w_step;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
@@ -7020,5 +7025,59 @@ mod snapshot_tests {
         sim_r.state.forward_speed_mps = 15.0;
         sim_r.select_gear(0);
         assert_eq!(sim_r.powertrain.target_gear, 0, "A2-O7-6: direct Reverse admitted above 3.0 m/s");
+
+        // 4. `R1-A2-1`: `base_rx` (`long_reaction_torque_nm`) uses bare `wcfg.spin_inertia`, NOT
+        //    `(wcfg.spin_inertia + wheel_reflected_inertia)` (which inflated airborne/grounded `-I_w*alpha_w` 15-40x).
+        let mut sim_air = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 12.0), // airborne
+            Vec3::NEG_Y,
+        );
+        sim_air.powertrain.current_gear = 2; // 1st gear -> large reflected inertia (~20+ kg*m^2)
+        sim_air.powertrain.target_gear = 2;
+        sim_air.powertrain.gear_engaged = true;
+        sim_air.powertrain.clutch_slip_dir = 0;
+        sim_air.powertrain.gear_sync_dirty = false;
+        sim_air.powertrain.auto_clutch_pedal = 0.0;
+        sim_air.powertrain.engine_omega = 400.0;
+        let w_before = sim_air.state.wheels[0].angular_velocity;
+        sim_air.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                manual_clutch: true,
+                ..CarInputs::default()
+            },
+        );
+        let alpha0 = (sim_air.state.wheels[0].angular_velocity - w_before) / FIXED_DT;
+        let expected_rx = -cfg.wheels[0].spin_inertia * alpha0;
+        assert!(
+            alpha0.abs() > 0.5,
+            "R1-A2-1: airborne 1st-gear throttle test must produce non-zero alpha_w (got {alpha0})"
+        );
+        assert!(
+            (sim_air.state.wheels[0].long_reaction_torque_nm - expected_rx).abs() < 1e-2,
+            "R1-A2-1: airborne long_reaction_torque_nm must equal -bare_I_w*alpha_w ({expected_rx}), got {}",
+            sim_air.state.wheels[0].long_reaction_torque_nm
+        );
+
+        // 5. `R1-A2-2`: Call-for-Help (`reset_to_pose(..., false)`) resets BOTH `cyl_firing` AND
+        //    `cyl_stroke_firing`, so post-CFH steps with `omega == 0` never leak stale false flags.
+        sim_air.powertrain.cyl_firing = [false, true, false, true];
+        sim_air.powertrain.cyl_stroke_firing = [false, true, false, true];
+        sim_air.state.cyl_firing = [false, true, false, true];
+        sim_air.reset_to_pose(&stage, Vec3::new(0.0, 0.0, 0.2), Vec3::NEG_Y, false);
+        assert_eq!(sim_air.powertrain.cyl_firing, [true; 4]);
+        assert_eq!(sim_air.powertrain.cyl_stroke_firing, [true; 4]);
+        assert_eq!(sim_air.state.cyl_firing, [true; 4]);
+        sim_air.powertrain.engine_omega = 0.0;
+        sim_air.step_fixed_once(&stage, CarInputs::default());
+        assert_eq!(
+            sim_air.state.cyl_firing,
+            [true; 4],
+            "R1-A2-2: post-CFH step must not re-leak stale pre-CFH cyl_stroke_firing flags"
+        );
     }
 }

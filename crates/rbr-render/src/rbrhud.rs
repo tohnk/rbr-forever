@@ -933,6 +933,37 @@ pub fn eval_colour_stops(stops: &[(f32, [f32; 4])], val: f32, fallback: [f32; 4]
     stops[stops.len() - 1].1
 }
 
+/// Formats a rounded `f64` matching MSVC `snprintf("%.0f"/"%0N.0f"/" %N.0f")`, preserving `-0`
+/// when `rounded.is_sign_negative()` (`RBRHUD.dll!0x1038f99f..0x1038fab7`, `R1-A5-1`).
+fn format_msvc_rounded_zero_f64(
+    rounded: f64,
+    width: usize,
+    zero_pad: bool,
+    lead_space: bool,
+) -> String {
+    let neg = rounded.is_sign_negative();
+    let abs_i = rounded.abs() as u64;
+    if zero_pad {
+        if neg {
+            let digits = width.saturating_sub(1);
+            format!("-{abs_i:0digits$}")
+        } else {
+            format!("{abs_i:0width$}")
+        }
+    } else if lead_space {
+        let s = if neg {
+            format!("-{abs_i}")
+        } else {
+            format!("{abs_i}")
+        };
+        format!(" {s:>width$}")
+    } else if neg {
+        format!("-{abs_i}")
+    } else {
+        format!("{abs_i}")
+    }
+}
+
 /// Formats a numeric telemetry value according to `RbrHudNumberFormat` matching
 /// `RBRHUD.dll!0x1038f810`, `0x103b5d70`, and `0x1037ae50..0x1037b110`.
 ///
@@ -940,22 +971,30 @@ pub fn eval_colour_stops(stops: &[(f32, [f32; 4])], val: f32, fallback: [f32; 4]
 #[must_use]
 pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
     let v = if val.is_finite() { val } else { 0.0 };
-    // Exact `RBRHUD.dll!0x1038f99f..0x1038f9f5` (`A5-O7-9`): MSVC `snprintf("%.0f"/"%02.0f"/...)`
-    // uses round-half-to-even (`round_ties_even`) and signed zero-padding without `.max(0.0)`.
-    let v_int = v.round_ties_even() as i64;
+    // Exact `RBRHUD.dll!0x1038f837` vs `0x1038f99f..0x1038fab7` (`A5-O7-9`, `R1-A5-1`):
+    // - `RoundedWhole` calls `roundf` (round-half-away-from-zero) before `"%.0f"`.
+    // - `Whole` / `Padded1..4` / `PaddedSpace2..4` / `Percentage` use MSVC `snprintf` round-half-to-even.
+    // - All preserve `-0.0` sign for `v in (-0.5, -0.0)` and signed zero-padding without `.max(0.0)`.
+    let v_even = f64::from(v).round_ties_even();
     match fmt {
-        RbrHudNumberFormat::Whole
-        | RbrHudNumberFormat::Padded1
-        | RbrHudNumberFormat::RoundedWhole => format!("{v_int}"),
+        RbrHudNumberFormat::Whole | RbrHudNumberFormat::Padded1 => {
+            format_msvc_rounded_zero_f64(v_even, 0, false, false)
+        }
+        RbrHudNumberFormat::RoundedWhole => {
+            format_msvc_rounded_zero_f64(f64::from(v.round()), 0, false, false)
+        }
         RbrHudNumberFormat::Decimal1 => format!("{v:.1}"),
         RbrHudNumberFormat::Decimal2 => format!("{v:.2}"),
-        RbrHudNumberFormat::Percentage => format!("{}%", (v * 100.0).round_ties_even() as i64),
-        RbrHudNumberFormat::Padded2 => format!("{v_int:02}"),
-        RbrHudNumberFormat::Padded3 => format!("{v_int:03}"),
-        RbrHudNumberFormat::Padded4 => format!("{v_int:04}"),
-        RbrHudNumberFormat::PaddedSpace2 => format!(" {v_int:2}"),
-        RbrHudNumberFormat::PaddedSpace3 => format!(" {v_int:3}"),
-        RbrHudNumberFormat::PaddedSpace4 => format!(" {v_int:4}"),
+        RbrHudNumberFormat::Percentage => {
+            let pct = (f64::from(v) * 100.0).round_ties_even();
+            format!("{}%", format_msvc_rounded_zero_f64(pct, 0, false, false))
+        }
+        RbrHudNumberFormat::Padded2 => format_msvc_rounded_zero_f64(v_even, 2, true, false),
+        RbrHudNumberFormat::Padded3 => format_msvc_rounded_zero_f64(v_even, 3, true, false),
+        RbrHudNumberFormat::Padded4 => format_msvc_rounded_zero_f64(v_even, 4, true, false),
+        RbrHudNumberFormat::PaddedSpace2 => format_msvc_rounded_zero_f64(v_even, 2, false, true),
+        RbrHudNumberFormat::PaddedSpace3 => format_msvc_rounded_zero_f64(v_even, 3, false, true),
+        RbrHudNumberFormat::PaddedSpace4 => format_msvc_rounded_zero_f64(v_even, 4, false, true),
         RbrHudNumberFormat::TimeMinSec => {
             let neg = v < 0.0;
             let total = v.abs().floor() as u64;
@@ -1134,6 +1173,38 @@ pub fn emit_drawables_triangles(
     let inv_ah = 1.0 / params.atlas_h.max(1.0);
 
     for (idx, d) in drawables.iter().enumerate() {
+        // `RBRHUD.dll!0x10337f50 -> 0x10338020..0x1033803c` & `0x10352960` (`R1-A5-2`): update ALL
+        // `Pulse` effect timers BEFORE `CMode::Update` (`0x10341839`) skips inactive-mode drawables
+        // so hidden-mode pulses keep advancing/resetting instead of freezing stale phase.
+        let mut pulse_alpha = 1.0f32;
+        if !d.common.effects.is_empty() {
+            for (eff_idx, eff_key) in d.common.effects.iter().enumerate() {
+                let Some(eff) = effects.get(eff_key) else {
+                    continue;
+                };
+                if eff.flags.has(RbrHudEffectFlags::PULSE) {
+                    let cond = telem.eval_predicate(&eff.data, &eff.predicate);
+                    // Exact `RBRHUD.dll!0x10332750..0x103327cf` (`A5-O7-8`): linear triangle wave
+                    // with half-period `pulsespeed / 1000` (full period `2 * pulsespeed`), resetting
+                    // to `(accum=0.0, dir=1)` (`1.0 -> 0.0` downward) whenever `!cond`.
+                    let entry = state.pulse_state.entry((idx, eff_idx)).or_insert((0.0, 1));
+                    if cond {
+                        let half = (eff.pulse_speed_ms * 0.001).max(1e-4);
+                        entry.0 += dt;
+                        if entry.0 > half {
+                            entry.0 = 0.0;
+                            entry.1 ^= 1;
+                        }
+                        let u = (entry.0 / half).clamp(0.0, 1.0);
+                        let p = if (entry.1 & 1) != 0 { 1.0 - u } else { u };
+                        pulse_alpha *= p;
+                    } else {
+                        *entry = (0.0, 1);
+                    }
+                }
+            }
+        }
+
         // Mode filter (`RBRHUD.dll!0x10341839`): `mode == 0` draws on all modes;
         // `mode >= 1` draws iff `active_mode == mode`.
         if d.common.mode != 0 && d.common.mode != params.active_mode {
@@ -1146,7 +1217,7 @@ pub fn emit_drawables_triangles(
             let mut vis_any_defined = false;
             let mut vis_and = true;
             let mut vis_or = false;
-            for (eff_idx, eff_key) in d.common.effects.iter().enumerate() {
+            for eff_key in &d.common.effects {
                 let Some(eff) = effects.get(eff_key) else {
                     continue;
                 };
@@ -1177,26 +1248,8 @@ pub fn emit_drawables_triangles(
                 if cond && eff.flags.has(RbrHudEffectFlags::COLOUR_CHANGE) {
                     color = eff.new_colour;
                 }
-                if eff.flags.has(RbrHudEffectFlags::PULSE) {
-                    // Exact `RBRHUD.dll!0x10332750..0x103327cf` (`A5-O7-8`): linear triangle wave
-                    // with half-period `pulsespeed / 1000` (full period `2 * pulsespeed`), resetting
-                    // to `(accum=0.0, dir=1)` (`1.0 -> 0.0` downward) whenever `!cond`.
-                    let entry = state.pulse_state.entry((idx, eff_idx)).or_insert((0.0, 1));
-                    if cond {
-                        let half = (eff.pulse_speed_ms * 0.001).max(1e-4);
-                        entry.0 += dt;
-                        if entry.0 > half {
-                            entry.0 = 0.0;
-                            entry.1 ^= 1;
-                        }
-                        let u = (entry.0 / half).clamp(0.0, 1.0);
-                        let p = if (entry.1 & 1) != 0 { 1.0 - u } else { u };
-                        color[3] *= p;
-                    } else {
-                        *entry = (0.0, 1);
-                    }
-                }
             }
+            color[3] *= pulse_alpha;
             if vis_any_defined {
                 let visible = if d.common.effect_eval_or {
                     vis_or
@@ -3920,13 +3973,47 @@ mod tests {
             verts[0].color[3]
         );
 
-        // 7. `A5-O7-9`: `Padded2/3/4` preserve negative signs & round-half-to-even (`2.5 -> 2`, `3.5 -> 4`).
+        // 7. `A5-O7-9` & `R1-A5-1`: `Whole`/`Padded*` round-half-to-even (`2.5 -> 2`, `3.5 -> 4`),
+        //    `RoundedWhole` calls `roundf` half-away-from-zero (`0.5 -> 1`, `2.5 -> 3`, `-2.5 -> -3`),
+        //    and `(-0.5, -0.0)` preserves negative `-0` sign matching MSVC `snprintf`!
         assert_eq!(format_rbrhud_number(-5.0, RbrHudNumberFormat::Padded3), "-05");
         assert_eq!(format_rbrhud_number(-5.0, RbrHudNumberFormat::Padded2), "-5");
         assert_eq!(format_rbrhud_number(-5.0, RbrHudNumberFormat::Padded4), "-005");
         assert_eq!(format_rbrhud_number(2.5, RbrHudNumberFormat::Whole), "2");
         assert_eq!(format_rbrhud_number(3.5, RbrHudNumberFormat::Whole), "4");
+        assert_eq!(format_rbrhud_number(0.5, RbrHudNumberFormat::RoundedWhole), "1");
+        assert_eq!(format_rbrhud_number(2.5, RbrHudNumberFormat::RoundedWhole), "3");
+        assert_eq!(format_rbrhud_number(-2.5, RbrHudNumberFormat::RoundedWhole), "-3");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::Whole), "-0");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::Padded2), "-0");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::Padded3), "-00");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::PaddedSpace2), " -0");
         assert_eq!(format_rbrhud_number(2.5, RbrHudNumberFormat::Padded3), "002");
         assert_eq!(format_rbrhud_number(3.5, RbrHudNumberFormat::Padded3), "004");
+
+        // 8. `R1-A5-2`: Hidden-mode (`mode != active_mode`) drawables still update/reset `Pulse`
+        //    state every frame so switching back to that mode never resumes a stale frozen phase.
+        let mut drawables_m = drawables.clone();
+        drawables_m[0].common.mode = 3;
+        let mut st_m = RbrHudEvalState::new(1);
+        let mut p_m3 = base_params();
+        p_m3.active_mode = 3;
+        let mut p_m1 = base_params();
+        p_m1.active_mode = 1;
+        verts.clear();
+        emit_drawables_triangles(&drawables_m, &effects, &atlas, &on, &mut st_m, 0.2, p_m3, &mut verts);
+        assert!((verts[0].color[3] - 0.5).abs() < 1e-3);
+        // Switch away to Mode 1 while `cond == false` -> must reset hidden Mode 3 pulse!
+        verts.clear();
+        emit_drawables_triangles(&drawables_m, &effects, &atlas, &off, &mut st_m, 0.1, p_m1, &mut verts);
+        assert!(verts.is_empty());
+        // Return to Mode 3 while `cond == true` for +0.1 s -> fresh downward leg -> alpha = 0.75!
+        verts.clear();
+        emit_drawables_triangles(&drawables_m, &effects, &atlas, &on, &mut st_m, 0.1, p_m3, &mut verts);
+        assert!(
+            (verts[0].color[3] - 0.75).abs() < 1e-3,
+            "R1-A5-2: hidden-mode pulse must reset while active_mode != mode so returning yields 0.75 (got {:.4})",
+            verts[0].color[3]
+        );
     }
 }

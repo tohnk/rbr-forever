@@ -3611,6 +3611,12 @@ impl AudioEngine {
                 StageEvent::TurboBlowOff { intensity } => {
                     let draw = self.next_draw_01();
                     let inten = sanitize_f32(*intensity, 0.0).clamp(0.0, 1.0);
+                    // Exact `RBR!0x004acad0..0x004acafc` (`[0x0072f440] = 0.01f`, `R1-A3a-1`):
+                    // suppress non-finite / sub-0.01 boost blowoff so `svf_cutoff_hz = 0.0`
+                    // never hits the `mixer.rs:1166` `svf_cutoff_hz > 0.0` bypass sentinel.
+                    if inten < 0.01 {
+                        continue;
+                    }
                     if self
                         .fmod_oneshots
                         .as_ref()

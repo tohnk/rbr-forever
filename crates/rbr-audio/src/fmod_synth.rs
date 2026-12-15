@@ -7031,10 +7031,50 @@ pub struct FmodBankSynth {
     /// Latched FMOD `"battery"` parameter (`NgpFmodDaemon.exe!0x14000b1eb..0x14000b269`, `A3-O4-3`):
     /// defaults to `1.0` and updates ONLY while engine is stopped and cranking (`startup = 1.0`).
     latched_battery: f32,
-    /// Per-event discrete trigger dwell mask (bit 0=gear, bit 1=backfire, bit 2=blowoff; `A3b-O7-1`)
-    /// so freshly triggered `cut=true` instruments dwell for at least one control block before
-    /// `NgpFmodDaemon`-style idle parameter reset (`0.0`) runs `update_discrete_params`.
-    discrete_triggered_mask: u8,
+    /// Held discrete trigger parameter dwell state (`NgpFmodDaemon.exe!0x140009c30`, `0x14000b11f`,
+    /// `NGP.dll!0x100b3909`, `R1-A3b-1`) so `cut=true, loop_count=0, 0-AHDSR` discrete `MUIT`s
+    /// (`Audi_Quattro_*` backfire, `Skoda_Fabia_R5_evo_L` blowoff/downshift) play out instead of
+    /// being hard-killed after a single `16`-sample control block (`0.33 ms`).
+    discrete_dwell: DiscreteParamDwell,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DiscreteParamDwell {
+    gear_state: f32,
+    gear_state_rem_s: f32,
+    exhaustpop: f32,
+    exhaustpop_rem_s: f32,
+    valve: f32,
+    valve_peak: f32,
+    valve_rem_s: f32,
+    valve_dur_s: f32,
+}
+
+impl DiscreteParamDwell {
+    fn step(&mut self, dt_s: f32) {
+        if self.gear_state_rem_s > 0.0 {
+            self.gear_state_rem_s = (self.gear_state_rem_s - dt_s).max(0.0);
+            if self.gear_state_rem_s <= 0.0 {
+                self.gear_state = 0.0;
+            }
+        }
+        if self.exhaustpop_rem_s > 0.0 {
+            self.exhaustpop_rem_s = (self.exhaustpop_rem_s - dt_s).max(0.0);
+            if self.exhaustpop_rem_s <= 0.0 {
+                self.exhaustpop = 0.0;
+            }
+        }
+        if self.valve_rem_s > 0.0 {
+            self.valve_rem_s = (self.valve_rem_s - dt_s).max(0.0);
+            self.valve = if self.valve_dur_s > 1e-4 && self.valve_rem_s > 0.0 {
+                self.valve_peak * (self.valve_rem_s / self.valve_dur_s)
+            } else {
+                0.0
+            };
+        } else {
+            self.valve = 0.0;
+        }
+    }
 }
 
 impl FmodBankSynth {
@@ -7253,7 +7293,7 @@ impl FmodBankSynth {
             smooth_int_mix: 0.0,
             control_countdown: 0,
             latched_battery: 1.0,
-            discrete_triggered_mask: 0,
+            discrete_dwell: DiscreteParamDwell::default(),
         };
 
         Some((synth, summary, oneshots))
@@ -7286,7 +7326,7 @@ impl FmodBankSynth {
             smooth_int_mix: 1.0,
             control_countdown: 0,
             latched_battery: 1.0,
-            discrete_triggered_mask: 0,
+            discrete_dwell: DiscreteParamDwell::default(),
         }
     }
 
@@ -7336,7 +7376,7 @@ impl FmodBankSynth {
         self.pending_accepted_shift = None;
         self.discrete_rng = 0x5A17_39C1;
         self.latched_battery = 1.0;
-        self.discrete_triggered_mask = 0;
+        self.discrete_dwell = DiscreteParamDwell::default();
         self.last_eval = FmodEvalParams {
             distance_m: 4.5,
             cone_angle_deg: 15.0,
@@ -7440,7 +7480,10 @@ impl FmodBankSynth {
         // Exact `NgpFmodDaemon.exe` (`A3b-O1-1`): zero `EventInstance::setVolume` attenuation.
         let ok = rt.trigger(&p, draw, 1.0);
         if ok {
-            self.discrete_triggered_mask |= 1;
+            // `NgpFmodDaemon.exe!0x140009c30` (`R1-A3b-1`): hold shift `state` across the 200 ms
+            // shift window (updated immediately on any subsequent shift).
+            self.discrete_dwell.gear_state = state;
+            self.discrete_dwell.gear_state_rem_s = if state > 0.0 { 0.20 } else { 0.0 };
         }
         ok
     }
@@ -7474,7 +7517,10 @@ impl FmodBankSynth {
         // Exact `NgpFmodDaemon.exe` (`A3b-O1-1`): zero `EventInstance::setVolume` attenuation.
         let ok = rt.trigger(&p, random_draw_01, 1.0);
         if ok {
-            self.discrete_triggered_mask |= 2;
+            // `NgpFmodDaemon.exe!0x14000b11f` (`R1-A3b-1`): hold `exhaustpop` across pop duration
+            // so `cut=true, loop_count=0` backfire `MUIT`s (`Audi_Quattro_*`) play out cleanly.
+            self.discrete_dwell.exhaustpop = exhaustpop;
+            self.discrete_dwell.exhaustpop_rem_s = if exhaustpop >= 0.9 { 0.30 } else { 0.0 };
         }
         ok
     }
@@ -7502,7 +7548,14 @@ impl FmodBankSynth {
         // parameter curves with unity instance gain (no extra `0.85 * inten.clamp(0.3, 1.0)`).
         let ok = rt.trigger(&p, random_draw_01, 1.0);
         if ok {
-            self.discrete_triggered_mask |= 4;
+            // `NGP.dll!0x100b3909..0x100b392c` (`R1-A3b-1`): smoothly decay `valve` over the
+            // blowoff duration so `cut=true` `valve [0.1, 1.0]` BOVs (`Skoda_Fabia_R5_evo_L`)
+            // play naturally and cut cleanly once `valve < 0.1`.
+            let dur = (inten * 0.65).clamp(0.25, 0.65);
+            self.discrete_dwell.valve = inten;
+            self.discrete_dwell.valve_peak = inten;
+            self.discrete_dwell.valve_rem_s = if inten >= 0.01 { dur } else { 0.0 };
+            self.discrete_dwell.valve_dur_s = dur;
         }
         ok
     }
@@ -7761,25 +7814,27 @@ impl FmodBankSynth {
             };
             self.last_eval = eval;
 
-            // `A3-R2-3` & `A3b-O7-1`: advance discrete runtime slewers, listener/bus gains, and
-            // continuous discrete parameter exits (`state`/`exhaustpop`/`valve`/`gear` -> `0.0`
-            // after trigger dwell) BEFORE `step_shift_recurrence` -> `trigger_gear_shift`.
-            let trig_mask = self.discrete_triggered_mask;
-            self.discrete_triggered_mask = 0;
-            for (bit, drt) in [
-                (1u8, self.gear_int_rt.as_mut()),
-                (1u8, self.gear_ext_rt.as_mut()),
-                (2u8, self.backfire_int_rt.as_mut()),
-                (2u8, self.backfire_ext_rt.as_mut()),
-                (4u8, self.blowoff_int_rt.as_mut()),
-                (4u8, self.blowoff_ext_rt.as_mut()),
-            ] {
-                if let Some(drt) = drt {
-                    drt.update_listener_bus_gains_with_dt(&eval, block_dt);
-                    if (trig_mask & bit) == 0 {
-                        drt.update_discrete_params(&eval);
-                    }
-                }
+            // `A3-R2-3`, `A3b-O7-1`, `R1-A3b-1`: advance discrete runtime slewers, listener/bus gains,
+            // and continuous/held discrete parameter exits (`state`/`exhaustpop`/`valve` held across
+            // retail telemetry dwell windows, `gear` live) BEFORE `step_shift_recurrence`.
+            self.discrete_dwell.step(block_dt);
+            let mut discrete_eval = eval;
+            discrete_eval.state = self.discrete_dwell.gear_state;
+            discrete_eval.exhaustpop = self.discrete_dwell.exhaustpop;
+            discrete_eval.valve = self.discrete_dwell.valve;
+            for drt in [
+                self.gear_int_rt.as_mut(),
+                self.gear_ext_rt.as_mut(),
+                self.backfire_int_rt.as_mut(),
+                self.backfire_ext_rt.as_mut(),
+                self.blowoff_int_rt.as_mut(),
+                self.blowoff_ext_rt.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                drt.update_listener_bus_gains_with_dt(&discrete_eval, block_dt);
+                drt.update_discrete_params(&discrete_eval);
             }
 
             if let Some((old_g, new_g)) = self.step_shift_recurrence(params.gear_idx, block_dt) {
@@ -8425,7 +8480,7 @@ mod unsorted_lookup_tests {
             smooth_int_mix: 1.0,
             control_countdown: 0,
             latched_battery: 1.0,
-            discrete_triggered_mask: 0,
+            discrete_dwell: DiscreteParamDwell::default(),
         };
         let p_run = AudioVehicleParams {
             engine_rpm: 4500.0,
@@ -9519,7 +9574,7 @@ mod unsorted_lookup_tests {
             smooth_int_mix: 1.0,
             control_countdown: 0,
             latched_battery: 1.0,
-            discrete_triggered_mask: 0,
+            discrete_dwell: DiscreteParamDwell::default(),
         };
         // Running with degraded battery (`0.35`): MUST NOT latch `"battery"`, `"startup" == 0.0`.
         // Wheel speed `0.8 km/h < 1.0 km/h` must deadband to `0.0`.
@@ -12993,5 +13048,99 @@ mod unsorted_lookup_tests {
             (84..=92).contains(&zc_a),
             "A3b-O7-4: MBUS-level Pitch AHDSR (+12 st) must double 440 Hz -> ~88 crossings (got {zc_a})"
         );
+
+        // ------------------------------------------------------------------------
+        // 5. `R1-A3b-1`: Real shipped `cut=true, loop_count=0, 0-AHDSR` discrete `MUIT`s
+        //    (`Audi_Quattro_A1.bank` backfire & `Skoda_Fabia_R5_evo_L.bank` blowoff/downshift)
+        //    must play sustained audio across multiple 16-sample control blocks instead of being
+        //    hard-killed after `< 1 ms` by a 1-block parameter reset!
+        // ------------------------------------------------------------------------
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let quattro_path = root.join("AudioFMOD/Audi_Quattro_A1.bank");
+        if quattro_path.is_file() {
+            let resolved = ResolvedFmodBank {
+                bank_name: "Audi_Quattro_A1".to_string(),
+                bank_path: quattro_path,
+                strings_path: Some(root.join("AudioFMOD/Master.strings.bank")),
+                master_volume: 1.0,
+            };
+            if let Some((mut synth, _, _)) = FmodBankSynth::load(&root, &resolved) {
+                synth.prepare(sr);
+                let idle_p = AudioVehicleParams {
+                    engine_running: false,
+                    interior_view: false,
+                    gear_idx: 2,
+                    ..AudioVehicleParams::default()
+                };
+                synth.reset_with_gear(2);
+                assert!(synth.trigger_backfire(false, 0.95, 0.0, 0.5));
+                // Step past 40 ms (1920 samples = 120 control blocks) and check energy in [20..60 ms]!
+                let mut late_sq = 0.0f64;
+                for n in 0..2880 {
+                    let (l, r) = synth.next_stereo_sample(&idle_p, sr, 1.0);
+                    if n >= 960 {
+                        late_sq += f64::from(l * l + r * r);
+                    }
+                }
+                let late_rms = (late_sq / (1920.0 * 2.0)).sqrt();
+                assert!(
+                    late_rms > 0.005,
+                    "R1-A3b-1: Audi_Quattro_A1 cut=true backfire_ext must sustain past 20 ms (not die at 0.33 ms; rms={late_rms:.6})"
+                );
+            }
+        }
+        let fabia_path = root.join("AudioFMOD/Skoda_Fabia_R5_evo_L.bank");
+        if fabia_path.is_file() {
+            let resolved = ResolvedFmodBank {
+                bank_name: "Skoda_Fabia_R5_evo_L".to_string(),
+                bank_path: fabia_path,
+                strings_path: Some(root.join("AudioFMOD/Master.strings.bank")),
+                master_volume: 1.0,
+            };
+            if let Some((mut synth, _, _)) = FmodBankSynth::load(&root, &resolved) {
+                synth.prepare(sr);
+                let idle_p = AudioVehicleParams {
+                    engine_running: false,
+                    interior_view: true,
+                    gear_idx: 2,
+                    ..AudioVehicleParams::default()
+                };
+                synth.reset_with_gear(2);
+                assert!(synth.trigger_blowoff(true, 0.85, 0.5));
+                let mut bov_sq = 0.0f64;
+                for n in 0..2880 {
+                    let (l, r) = synth.next_stereo_sample(&idle_p, sr, 1.0);
+                    if n >= 960 {
+                        bov_sq += f64::from(l * l + r * r);
+                    }
+                }
+                let bov_rms = (bov_sq / (1920.0 * 2.0)).sqrt();
+                assert!(
+                    bov_rms > 0.005,
+                    "R1-A3b-1: Skoda_Fabia_R5_evo_L cut=true blowoff_int must sustain past 20 ms (rms={bov_rms:.6})"
+                );
+                synth.reset_with_gear(3);
+                assert!(synth.trigger_gear_shift(true, 3, 2, 0.5));
+                let mut gear_sq = 0.0f64;
+                let gear_p = AudioVehicleParams {
+                    engine_running: false,
+                    interior_view: true,
+                    gear_idx: 2,
+                    ..AudioVehicleParams::default()
+                };
+                synth.last_gear_idx = 2;
+                for n in 0..2400 {
+                    let (l, r) = synth.next_stereo_sample(&gear_p, sr, 1.0);
+                    if n >= 480 {
+                        gear_sq += f64::from(l * l + r * r);
+                    }
+                }
+                let gear_rms = (gear_sq / (1920.0 * 2.0)).sqrt();
+                assert!(
+                    gear_rms > 0.002,
+                    "R1-A3b-1: Skoda_Fabia_R5_evo_L cut=true downshift gear_int must sustain past 10 ms (rms={gear_rms:.6})"
+                );
+            }
+        }
     }
 }

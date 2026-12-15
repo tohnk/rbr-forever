@@ -3017,14 +3017,27 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
             res_same.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
             "{hz} Hz same-sample queued+held Reverse must match single queued Reverse bit-for-bit"
         );
+        // `A2-O3-3` & `R1-A2-3`: Reverse requests have no fabricated `-0.08` lockout penalty (old
+        // 0.92 / 0.84), while re-engaging 1st gear from Neutral applies genuine tiny `RBR!0x00509210`
+        // synchro wear consistently across all equivalent sample patterns (> 0.985, never 0.92/0.84).
         assert!(
-            (res_q1.summary.final_gearbox_health - 1.0).abs() < 1e-4
-                && (res_same.summary.final_gearbox_health - 1.0).abs() < 1e-4
-                && (res_q2.summary.final_gearbox_health - 1.0).abs() < 1e-4
-                && (res_q_then_h.summary.final_gearbox_health - 1.0).abs() < 1e-4
-                && (res_h_rel_on.summary.final_gearbox_health - 1.0).abs() < 1e-4
-                && (res_h_rel_before.summary.final_gearbox_health - 1.0).abs() < 1e-4,
-            "{hz} Hz Reverse lockouts must keep gearbox_health = 1.0 per RBR!0x005093f2 / NGP!0x1004740e"
+            res_q1.summary.final_gearbox_health > 0.985
+                && (res_same.summary.final_gearbox_health - res_q1.summary.final_gearbox_health)
+                    .abs()
+                    < 1e-6
+                && res_q2.summary.final_gearbox_health > 0.985
+                && (res_q_then_h.summary.final_gearbox_health - res_q2.summary.final_gearbox_health)
+                    .abs()
+                    < 1e-6
+                && res_h_rel_on.summary.final_gearbox_health > 0.985
+                && (res_h_rel_on.summary.final_gearbox_health
+                    - res_h_rel_before.summary.final_gearbox_health)
+                    .abs()
+                    < 1e-6,
+            "{hz} Hz Reverse sequences must avoid fabricated -0.08 wear and match identically under RBR!0x00509210 (q1={}, q2={}, rel_on={})",
+            res_q1.summary.final_gearbox_health,
+            res_q2.summary.final_gearbox_health,
+            res_h_rel_on.summary.final_gearbox_health,
         );
         assert_eq!(
             res_q_then_h.summary.trajectory_hash_u64, res_q2.summary.trajectory_hash_u64,

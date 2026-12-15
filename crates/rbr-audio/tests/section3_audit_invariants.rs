@@ -10536,6 +10536,82 @@ fn outer_round7_a3a_core_audio_parity() {
         bov_2m_lo < bov_2m_hi * 0.25,
         "A3a-O7-3: BlowOffValve Chamberlin SVF at 1002.5 Hz must strongly attenuate 4 kHz tone vs 9524 Hz: lo={bov_2m_lo:.4}, hi={bov_2m_hi:.4}"
     );
+    // `R1-A3a-1` & `R1-A3a-3`: Verify BOTH `MixerState::with_ingame_sound_defs` keeps retail
+    // hardcoded `2.0..40.0 m` even when `Ingame.ini` authors `MinDist = 10.0, MaxDist = 50.0`, AND
+    // `AudioEngine::handle_stage_events(TurboBlowOff)` on real `audio.dat` suppresses `0.0`/`NaN`
+    // (zero SVF bypass!) while attenuating at `8 m` vs `2 m`.
+    let bov_ini_defs = rbr_formats::ini::IngameSoundDefs::from_ini(
+        &rbr_formats::ini::IniDoc::parse_str(
+            "[SOUNDDEF::BLOWOFFVALVE]\nVolume = 1.0\nOutsideVolume = 0.0\nMinDistance = 10.0\nMaxDistance = 50.0\n",
+        ),
+    );
+    let run_bov_with_ini = |dist_m: f32| {
+        let synth = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut m = MixerState::new(sr, synth, [None, None, None], [None, None, None])
+            .with_ingame_sound_defs(&bov_ini_defs);
+        m.set_params(AudioVehicleParams {
+            engine_running: false,
+            interior_view: false,
+            camera_distance_m: dist_m,
+            ..AudioVehicleParams::default()
+        });
+        let _ = m.try_play_one_shot_filtered(
+            Arc::clone(&tone_4k),
+            0.8,
+            1.0,
+            0.0,
+            VoiceBus::Stage,
+            false,
+            DistanceBus::BlowOffValve,
+            0.95 * 10_025.0,
+        );
+        let mut out = vec![0.0f32; 4800 * 2];
+        m.mix_interleaved(&mut out, 2);
+        rms(&out[1024..])
+    };
+    let ini_bov_2m = run_bov_with_ini(2.0);
+    let ini_bov_8m = run_bov_with_ini(8.0);
+    assert!(
+        ini_bov_8m < ini_bov_2m * 0.45,
+        "R1-A3a-3: IngameDistanceEnvelopes::from_ini must override Ingame.ini 10..50m with retail 2..40m (2m={ini_bov_2m:.4}, 8m={ini_bov_8m:.4})"
+    );
+    let root_bov = game_root();
+    if root_bov.join("audio.dat").is_file() {
+        let run_ae_bov = |dist_m: f32, intensity: f32| {
+            let mut ae = AudioEngine::new(&root_bov, "synthetic", true);
+            ae.set_music_mode(MusicMode::Off);
+            let v_idle = VehicleState {
+                engine_rpm: 0.0,
+                stalled: true,
+                ..VehicleState::default()
+            };
+            ae.update_vehicle_spatial(
+                &v_idle,
+                &CarInputs::default(),
+                [SurfaceType::Tarmac; 4],
+                false,
+                dist_m,
+                0.0,
+                0.0,
+                [0.0; 4],
+            );
+            ae.handle_stage_events(&[rbr_gameplay::StageEvent::TurboBlowOff { intensity }]);
+            let out = ae.mix_offline(9600);
+            rms(&out)
+        };
+        let ae_bov_zero = run_ae_bov(2.0, 0.0);
+        let ae_bov_nan = run_ae_bov(2.0, f32::NAN);
+        assert!(
+            ae_bov_zero < 1e-6 && ae_bov_nan < 1e-6,
+            "R1-A3a-1: TurboBlowOff intensity 0.0/NaN must be silent (never bypass SVF; zero={ae_bov_zero:.6}, nan={ae_bov_nan:.6})"
+        );
+        let ae_bov_2m = run_ae_bov(2.0, 0.95);
+        let ae_bov_8m = run_ae_bov(8.0, 0.95);
+        assert!(
+            ae_bov_2m > 0.01 && ae_bov_8m < ae_bov_2m * 0.45,
+            "R1-A3a-3: AudioEngine TurboBlowOff must apply hardcoded 2..40m rolloff via from_ini (2m={ae_bov_2m:.5}, 8m={ae_bov_8m:.5})"
+        );
+    }
 
     // ------------------------------------------------------------------------
     // 3. `A3a-O7-4`: Legacy `.eng` per-cylinder misfire applies exact `0.25x` stroke attenuation!
@@ -10708,8 +10784,8 @@ fn outer_round7_a3a_core_audio_parity() {
         let r_hi = rms(&out_hi);
         let r_sub = rms(&out_sub);
         assert!(
-            r_lo > r_sub * 1.4 && (r_hi - r_lo).abs() < r_lo * 0.15,
-            "A3a-O7-9: CAR::SUSPENSION at 0.81 must match 1.00 at unity 1.0*AMP and clearly exceed sub-0.80 (sub={r_sub:.5}, 0.81={r_lo:.5}, 1.00={r_hi:.5})"
+            r_lo > r_sub * 1.80 && r_hi > r_sub * 1.75 && (r_hi - r_lo).abs() < r_lo * 0.15,
+            "A3a-O7-9 / R1-A3a-2: CAR::SUSPENSION at 0.81 & 1.00 must play at unity 1.0*AMP (>1.8x sub-0.80, discriminating pre-fix 1.448x; sub={r_sub:.5}, 0.81={r_lo:.5}, 1.00={r_hi:.5})"
         );
     }
 }

@@ -1066,7 +1066,7 @@ pub fn build_retail_frontend_view(
             };
             let mut ld_ghost = RetailMenuItem::button(menu.tr_ui("LD_GHOSTCAR", "LOAD PACECAR"));
             ld_ghost.icon_sprite = Some(menu_sprites::ICON_SAVE);
-            if let Some((_, title)) = &menu.selected_pacecar {
+            if let Some((_, title)) = menu.active_pacecar_for_selected_stage() {
                 ld_ghost.value_text = title.clone();
             }
             let mut ghost_it = RetailMenuItem::button(menu.tr_ui("GHOSTCARS", "PACECARS"));
@@ -1270,7 +1270,7 @@ pub fn build_retail_frontend_view(
 
                 let mut wx_it = RetailMenuItem::button(menu.tr_ui("WEATHER", "WEATHER"));
                 wx_it.kind = RetailMenuItemKind::ListCycle;
-                wx_it.value_text = menu.current_condition().to_uppercase();
+                wx_it.value_text = menu.quick_weather_label(menu.hotseat_weather_choice);
                 wx_it.icon_sprite = Some(menu_sprites::ICON_WEATHER);
                 items.push(wx_it);
 
@@ -1290,7 +1290,7 @@ pub fn build_retail_frontend_view(
                     },
                     MenuDetailLine {
                         left: "WEATHER".to_string(),
-                        right: menu.current_condition().to_uppercase(),
+                        right: menu.quick_weather_label(menu.hotseat_weather_choice),
                         tone: MenuTone::Normal,
                     },
                 ];
@@ -1450,15 +1450,11 @@ pub fn build_retail_frontend_view(
                 feature_sprite: None,
             });
         }
-        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => {
+        RetailPageId::LoadReplay => {
             layout_kind = RetailPageLayoutKind::StageSelect;
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_SAVE);
-            heading = if page == RetailPageId::LoadPacecar {
-                menu.tr_ui("LD_GHOSTCAR", "LOAD PACECAR")
-            } else {
-                menu.tr_ui("LD_REPLAY", "LOAD REPLAY")
-            };
+            heading = menu.tr_ui("LD_REPLAY", "LOAD REPLAY");
             let panel = menu.build_replays_panel();
             let (it, _) = panel_to_retail_items_and_right(&panel, page_icon, None);
             items = it;
@@ -1474,11 +1470,34 @@ pub fn build_retail_frontend_view(
                 screenshot_sprite: shot,
                 map_preview: stage_minimap,
                 stats: panel.right_lines,
-                description: Some(if page == RetailPageId::LoadPacecar {
-                    "ENTER: SELECT PACECAR FOR QUICK RALLY  |  ESC: BACK".to_string()
-                } else {
-                    "ENTER: WATCH REPLAY  |  G: DRIVE AGAINST GHOST".to_string()
-                }),
+                description: Some("ENTER: WATCH REPLAY  |  G: DRIVE AGAINST GHOST".to_string()),
+            });
+        }
+        RetailPageId::LoadPacecar => {
+            layout_kind = RetailPageLayoutKind::StageSelect;
+            backdrop_preset = 17;
+            page_icon = Some(menu_sprites::ICON_SAVE);
+            heading = menu.tr_ui("LD_GHOSTCAR", "LOAD PACECAR");
+            let matching = menu.pacecar_indices_for_selected_stage();
+            let sel = fe.selected_for(page).min(matching.len().saturating_sub(1));
+            let panel = menu.build_pacecar_panel(sel);
+            let (it, _) = panel_to_retail_items_and_right(&panel, page_icon, None);
+            items = it;
+            selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
+            let shot = matching
+                .get(selected_idx)
+                .and_then(|&ri| menu.replay_items.get(ri))
+                .and_then(|r| r.stage_id)
+                .and_then(menu_sprites::stage_screenshot_sprite_for_track_id);
+            right_panel = Some(RetailRightPanel::StagePreview {
+                title: panel.right_title,
+                icon_sprite: Some(menu_sprites::ICON_SAVE),
+                screenshot_sprite: shot,
+                map_preview: stage_minimap,
+                stats: panel.right_lines,
+                description: Some(
+                    "ENTER: SELECT PACECAR FOR QUICK RALLY  |  ESC: BACK".to_string(),
+                ),
             });
         }
         RetailPageId::OptionsMain => {
@@ -1524,7 +1543,9 @@ pub fn build_retail_frontend_view(
             };
             chkp_it.value_text = if h.show_checkpoint_times { on_txt } else { off_txt };
             let mut lang_it = RetailMenuItem::button(menu.tr_ui("LANGUAGE", "LANGUAGE"));
-            lang_it.value_text = menu.speech_locale_code.native_label().to_string();
+            // `R1-A6-1` (`NGP!0x10022d80` -> `FE[1]`): Screen Language edits UI `bstrings` `locale_code`,
+            // distinct from `FE[124]` Pacenotes speech `speech_locale_code`.
+            lang_it.value_text = menu.locale_code.native_label().to_string();
             lang_it.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[0]);
             items = vec![digidash_it, digi_sz_it, chkp_it, lang_it];
             selected_idx = selected_idx.min(items.len().saturating_sub(1));
@@ -2735,6 +2756,9 @@ fn handle_main_menu_key(menu: &mut LauncherMenu, code: KeyCode, can_resume: bool
         }
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            // `R1-A6-4` (`RBR!0x005abed8..0x005abf23`): clear any stale Quick Rally weather choice
+            // whenever starting a fresh flow from `MainMenu`.
+            menu.quick_rally_weather_choice = None;
             match cur {
                 0 => {
                     menu.active_tab = MenuTab::School;
@@ -2912,8 +2936,7 @@ fn handle_qr_country_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
             if let Some(&first) = indices.first()
                 && !indices.contains(&menu.selected_stage)
             {
-                menu.selected_stage = first;
-                menu.reload_setup_for_selected_car();
+                menu.set_selected_stage(first);
             }
             let pos = indices
                 .iter()
@@ -2944,36 +2967,32 @@ fn handle_qr_stage_key(menu: &mut LauncherMenu, code: KeyCode, category_idx: usi
         KeyCode::ArrowUp | KeyCode::KeyW => {
             let next = wrap_step(cur, len, -1);
             if let Some(&st_idx) = indices.get(next) {
-                menu.selected_stage = st_idx;
+                menu.set_selected_stage(st_idx);
                 menu.retail_fe.set_selected(page, next);
-                menu.reload_setup_for_selected_car();
             }
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
             let next = wrap_step(cur, len, 1);
             if let Some(&st_idx) = indices.get(next) {
-                menu.selected_stage = st_idx;
+                menu.set_selected_stage(st_idx);
                 menu.retail_fe.set_selected(page, next);
-                menu.reload_setup_for_selected_car();
             }
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
         KeyCode::PageUp => {
             let next = cur.saturating_sub(10);
             if let Some(&st_idx) = indices.get(next) {
-                menu.selected_stage = st_idx;
+                menu.set_selected_stage(st_idx);
                 menu.retail_fe.set_selected(page, next);
-                menu.reload_setup_for_selected_car();
             }
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::PageDown => {
             let next = (cur + 10).min(len.saturating_sub(1));
             if let Some(&st_idx) = indices.get(next) {
-                menu.selected_stage = st_idx;
+                menu.set_selected_stage(st_idx);
                 menu.retail_fe.set_selected(page, next);
-                menu.reload_setup_for_selected_car();
             }
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
@@ -3254,6 +3273,7 @@ fn handle_stage_setup_key(menu: &mut LauncherMenu, code: KeyCode, is_rbc: bool) 
                 }
                 3 if !is_rbc => {
                     menu.refresh_replay_browser();
+                    menu.retail_fe.set_selected(RetailPageId::LoadPacecar, 0);
                     menu.retail_fe.push_page(RetailPageId::LoadPacecar);
                     MenuCommand::None
                 }
@@ -3569,16 +3589,22 @@ fn handle_multiplayer_setup_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuC
             } else if cur >= 2 && cur < stage_row {
                 cycle_player_car(menu, cur - 2, dir);
             } else if cur == stage_row && !menu.catalog.stages.is_empty() {
-                menu.selected_stage = wrap_step(menu.selected_stage, menu.catalog.stages.len(), dir);
-                menu.reload_setup_for_selected_car();
+                let next = wrap_step(menu.selected_stage, menu.catalog.stages.len(), dir);
+                menu.set_selected_stage(next);
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             } else if cur == weather_row {
-                menu.condition_idx = wrap_step(menu.condition_idx, 3, dir);
-                menu.quick_rally_weather_choice = Some(match menu.condition_idx {
+                let cur_idx = match menu.hotseat_weather_choice {
+                    rbr_gameplay::QuickWeatherSelection::Nice => 0,
+                    rbr_gameplay::QuickWeatherSelection::Random => 1,
+                    rbr_gameplay::QuickWeatherSelection::Bad => 2,
+                };
+                let next_idx = wrap_step(cur_idx, 3, dir);
+                menu.hotseat_weather_choice = match next_idx {
                     0 => rbr_gameplay::QuickWeatherSelection::Nice,
                     2 => rbr_gameplay::QuickWeatherSelection::Bad,
                     _ => rbr_gameplay::QuickWeatherSelection::Random,
-                });
+                };
+                menu.condition_idx = next_idx;
                 menu.reload_setup_for_selected_car();
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             }
@@ -3612,16 +3638,22 @@ fn handle_multiplayer_setup_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuC
                 });
                 menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             } else if cur == stage_row && !menu.catalog.stages.is_empty() {
-                menu.selected_stage = wrap_step(menu.selected_stage, menu.catalog.stages.len(), 1);
-                menu.reload_setup_for_selected_car();
+                let next = wrap_step(menu.selected_stage, menu.catalog.stages.len(), 1);
+                menu.set_selected_stage(next);
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             } else if cur == weather_row {
-                menu.condition_idx = wrap_step(menu.condition_idx, 3, 1);
-                menu.quick_rally_weather_choice = Some(match menu.condition_idx {
+                let cur_idx = match menu.hotseat_weather_choice {
+                    rbr_gameplay::QuickWeatherSelection::Nice => 0,
+                    rbr_gameplay::QuickWeatherSelection::Random => 1,
+                    rbr_gameplay::QuickWeatherSelection::Bad => 2,
+                };
+                let next_idx = wrap_step(cur_idx, 3, 1);
+                menu.hotseat_weather_choice = match next_idx {
                     0 => rbr_gameplay::QuickWeatherSelection::Nice,
                     2 => rbr_gameplay::QuickWeatherSelection::Bad,
                     _ => rbr_gameplay::QuickWeatherSelection::Random,
-                });
+                };
+                menu.condition_idx = next_idx;
                 menu.reload_setup_for_selected_car();
                 menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             }
@@ -3881,39 +3913,38 @@ fn handle_options_gears_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComma
 
 fn handle_load_pacecar_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::LoadPacecar;
-    let len = menu.replay_items.len();
-    let cur = menu.selected_replay_row.min(len.saturating_sub(1));
+    let matching = menu.pacecar_indices_for_selected_stage();
+    let len = matching.len();
+    let cur = menu.retail_fe.selected_for(page).min(len.saturating_sub(1));
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW if len > 0 => {
             let next = wrap_step(cur, len, -1);
-            menu.selected_replay_row = next;
             menu.retail_fe.set_selected(page, next);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowDown | KeyCode::KeyS if len > 0 => {
             let next = wrap_step(cur, len, 1);
-            menu.selected_replay_row = next;
             menu.retail_fe.set_selected(page, next);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
         KeyCode::PageUp if len > 0 => {
             let next = cur.saturating_sub(8);
-            menu.selected_replay_row = next;
             menu.retail_fe.set_selected(page, next);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::PageDown if len > 0 => {
             let next = (cur + 8).min(len - 1);
-            menu.selected_replay_row = next;
             menu.retail_fe.set_selected(page, next);
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
         KeyCode::Enter | KeyCode::Space => {
-            if menu.select_current_replay_as_pacecar() {
+            if let Some(&ri) = matching.get(cur)
+                && menu.select_replay_index_as_pacecar(ri)
+            {
                 menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
                 menu.retail_fe.pop_page();
             } else {
-                menu.status_message = Some("NO REPLAYS OR GHOSTS AVAILABLE".to_string());
+                menu.status_message = Some("NO PACECARS AVAILABLE FOR THIS STAGE".to_string());
                 menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             }
         }
@@ -4355,8 +4386,7 @@ fn handle_plugins_list_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
                 if let Some(&first) = stages.first()
                     && !stages.contains(&menu.selected_stage)
                 {
-                    menu.selected_stage = first;
-                    menu.reload_setup_for_selected_car();
+                    menu.set_selected_stage(first);
                 }
                 menu.retail_fe
                     .push_page(RetailPageId::QuickRallyStage { category_idx: 6 });
@@ -4857,7 +4887,8 @@ fn current_selected_index_for_page(menu: &LauncherMenu, page: RetailPageId) -> u
             .as_ref()
             .map_or_else(|| menu.retail_fe.selected_for(page), |hs| hs.active_driver_idx),
         RetailPageId::GarageEditor => menu.selected_setup_row,
-        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => menu.selected_replay_row,
+        RetailPageId::LoadReplay => menu.selected_replay_row,
+        RetailPageId::LoadPacecar => menu.retail_fe.selected_for(page),
         RetailPageId::OptionsAudio
         | RetailPageId::OptionsScreen
         | RetailPageId::OptionsKeyBindings
@@ -4880,8 +4911,7 @@ fn select_item_for_click(menu: &mut LauncherMenu, page: RetailPageId, idx: usize
         RetailPageId::QuickRallyStage { category_idx } => {
             let indices = filtered_stage_indices(menu, category_idx);
             if let Some(&st_idx) = indices.get(idx) {
-                menu.selected_stage = st_idx;
-                menu.reload_setup_for_selected_car();
+                menu.set_selected_stage(st_idx);
             }
         }
         RetailPageId::QuickRallyCar | RetailPageId::RbcCarSelect => {
@@ -4904,7 +4934,8 @@ fn select_item_for_click(menu: &mut LauncherMenu, page: RetailPageId, idx: usize
             menu.selected_lesson = (base + idx).min(menu.school.lessons.len().saturating_sub(1));
         }
         RetailPageId::GarageEditor => menu.selected_setup_row = idx,
-        RetailPageId::LoadReplay | RetailPageId::LoadPacecar => menu.selected_replay_row = idx,
+        RetailPageId::LoadReplay => menu.selected_replay_row = idx,
+        RetailPageId::LoadPacecar => menu.retail_fe.set_selected(page, idx),
         RetailPageId::OptionsAudio => menu.selected_audio_hud_row = idx,
         RetailPageId::OptionsKeyBindings => {
             menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + idx;
@@ -6210,6 +6241,14 @@ mod tests {
             LocaleCode::Ger,
             "A6-O7-8: changing Pacenotes speech language must NOT mutate UI locale_code"
         );
+        // `R1-A6-1`: `OptionsScreen` (`FE[111]`) row 3 MUST display UI `locale_code`, NOT `speech_locale_code`!
+        menu.retail_fe.set_root(RetailPageId::OptionsScreen);
+        let screen_view = build_retail_frontend_view(&menu, None);
+        assert_eq!(
+            screen_view.items[3].value_text,
+            LocaleCode::Ger.native_label(),
+            "R1-A6-1: FE[111] OptionsScreen Language row must display UI locale_code (Ger), not speech_locale_code (Fre)"
+        );
         let reloaded = LauncherMenu::new(&menu.game_root, tmp.clone(), None, None, "dry", false, true);
         assert_eq!(reloaded.locale_code, LocaleCode::Ger);
         assert_eq!(
@@ -6234,11 +6273,22 @@ mod tests {
             Some(rbr_gameplay::QuickWeatherSelection::Random)
         );
 
-        // 4. `A6-O7-10`: `FE[12]` `LOAD PACECAR` opens `LoadPacecar` (`FE[126]`), selects pacecar
-        //    and pops back to `FE[12]` without launching Replay Theater, preserving `session_auto_gears`
-        //    and `quick_rally_damage` when `DRIVE STAGE` is confirmed.
+        // 4. `A6-O7-10` + `R1-A6-3`: `FE[12]` `LOAD PACECAR` opens `LoadPacecar` (`FE[126]`), filters
+        //    strictly to pacecars matching the selected stage, supports `RbzRpl` (`Ghosts/demo1.rpl`),
+        //    clears stale pacecar on stage switch, and preserves `session_auto_gears` & `quick_rally_damage`.
         menu.refresh_replay_browser();
-        if !menu.replay_items.is_empty() {
+        if let Some(rpl_item_idx) = menu
+            .replay_items
+            .iter()
+            .position(|it| matches!(it.source, crate::menu::ReplayBrowserSource::RbzRpl { .. }))
+            && let Some(rpl_tid) = menu.replay_items[rpl_item_idx].stage_id
+            && let Some(rpl_stage_idx) = menu
+                .catalog
+                .stages
+                .iter()
+                .position(|s| stage_track_id(s) == Some(rpl_tid))
+        {
+            menu.set_selected_stage(rpl_stage_idx);
             menu.selected_pacecar = None;
             menu.session_auto_gears = Some(true);
             menu.quick_rally_damage = 1; // Safe
@@ -6247,13 +6297,32 @@ mod tests {
             let cmd_open = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
             assert!(matches!(cmd_open, MenuCommand::None));
             assert_eq!(menu.retail_fe.current_page(), RetailPageId::LoadPacecar);
+            let matching = menu.pacecar_indices_for_selected_stage();
+            let pc_view = build_retail_frontend_view(&menu, None);
+            assert_eq!(
+                pc_view.items.len(),
+                matching.len(),
+                "R1-A6-3: FE[126] must filter items strictly to selected stage #{rpl_tid}"
+            );
+            assert!(
+                pc_view.items.len() < menu.replay_items.len(),
+                "R1-A6-3: FE[126] filtered count ({}) must exclude other stages ({})",
+                pc_view.items.len(),
+                menu.replay_items.len()
+            );
+            let rpl_pos_in_filtered = matching
+                .iter()
+                .position(|&ri| ri == rpl_item_idx)
+                .expect("demo1.rpl must appear in LoadPacecar for its own stage");
+            menu.retail_fe
+                .set_selected(RetailPageId::LoadPacecar, rpl_pos_in_filtered);
             let cmd_pick = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
             assert!(
                 matches!(cmd_pick, MenuCommand::None),
                 "A6-O7-10: FE[126] Enter must select pacecar and return to FE[12], not launch replay"
             );
             assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallySetup);
-            assert!(menu.selected_pacecar.is_some());
+            assert!(menu.active_pacecar_for_selected_stage().is_some());
             let setup_view = build_retail_frontend_view(&menu, None);
             assert!(
                 !setup_view.items[3].value_text.is_empty(),
@@ -6261,7 +6330,66 @@ mod tests {
             );
             assert_eq!(menu.session_auto_gears, Some(true));
             assert_eq!(menu.quick_rally_damage, 1);
+            // Launching Quick Rally with `RbzRpl` pacecar MUST pass its `ghosts.rbz` entry path, not discard it!
+            let cmd_drive = menu.launch_current_stage_with_mode(ActiveRunMode::SingleStage);
+            match cmd_drive {
+                MenuCommand::LaunchDrive { ghost_replay, .. } => {
+                    assert!(
+                        ghost_replay
+                            .as_ref()
+                            .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().ends_with(".rpl")),
+                        "R1-A6-3: RbzRpl pacecar must launch as ghost_replay .rpl, got {ghost_replay:?}"
+                    );
+                }
+                other => panic!("expected LaunchDrive, got {other:?}"),
+            }
+            // Changing stage MUST clear `selected_pacecar` (`R1-A6-3`).
+            let alt_stage = (rpl_stage_idx + 1) % menu.catalog.stages.len();
+            menu.set_selected_stage(alt_stage);
+            assert!(
+                menu.selected_pacecar.is_none() && menu.active_pacecar_for_selected_stage().is_none(),
+                "R1-A6-3: switching stage must clear stale selected_pacecar"
+            );
         }
+
+        // 4b. `R1-A6-4`: Hotseat `FE[57]` displays `W_NICE`/`W_RANDOM`/`W_BAD`, edits `hotseat_weather_choice`
+        //     independently of `quick_rally_weather_choice`, and `MainMenu` / Legacy Tab 1 clear stale QR choice.
+        menu.set_locale(LocaleCode::Eng);
+        menu.quick_rally_weather_choice = Some(rbr_gameplay::QuickWeatherSelection::Bad);
+        menu.hotseat_weather_choice = rbr_gameplay::QuickWeatherSelection::Nice;
+        menu.retail_fe.set_root(RetailPageId::MultiplayerHub);
+        let hs_view0 = build_retail_frontend_view(&menu, None);
+        let wx_row = hs_view0.items.len() - 1;
+        assert_eq!(
+            hs_view0.items[wx_row].value_text,
+            menu.quick_weather_label(rbr_gameplay::QuickWeatherSelection::Nice),
+            "R1-A6-4: FE[57] Hotseat Weather must display retail W_NICE label"
+        );
+        menu.retail_fe.set_selected(RetailPageId::MultiplayerHub, wx_row);
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowRight, false, false);
+        assert_eq!(
+            menu.hotseat_weather_choice,
+            rbr_gameplay::QuickWeatherSelection::Random
+        );
+        assert_eq!(
+            menu.quick_rally_weather_choice,
+            Some(rbr_gameplay::QuickWeatherSelection::Bad),
+            "R1-A6-4: cycling Hotseat weather must not mutate quick_rally_weather_choice"
+        );
+        let hs_view1 = build_retail_frontend_view(&menu, None);
+        assert_eq!(
+            hs_view1.items[wx_row].value_text,
+            menu.quick_weather_label(rbr_gameplay::QuickWeatherSelection::Random),
+            "R1-A6-4: FE[57] Hotseat Weather must display retail W_RANDOM label"
+        );
+        // Entering from MainMenu clears stale Quick Rally weather choice (`RBR!0x005abed8..0x005abf23`).
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        menu.retail_fe.set_selected(RetailPageId::MainMenu, 5); // Driver Profile
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(
+            menu.quick_rally_weather_choice, None,
+            "R1-A6-4: leaving MainMenu into another mode must clear stale quick_rally_weather_choice"
+        );
 
         // 5. `A6-O7-13`: `OptionsFilterEditor` (`FE[116]`) enforces retail `2.0..=10.0` floor on
         //    Steer & Pedal `I_RISERATE`/`I_FALLRATE` and normalizes `fill_01 = (val - 2.0) / 8.0`.
