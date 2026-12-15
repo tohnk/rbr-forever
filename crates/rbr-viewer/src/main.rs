@@ -7293,16 +7293,23 @@ fn resolve_stage_weather_preset(
     is_snow_stage: bool,
 ) -> TrackWeatherPreset {
     let cond_wet = condition_wetness_factor(condition);
-    let kind = cli_weather.unwrap_or(if cond_wet >= 0.8 {
-        if is_snow_stage {
-            WeatherPresetKind::HeavySnow
+    // `R2-A4-1` (`RBR!0x004a9360`, `0x004a9c90`, `0x00731560 = 68`): Track 68 excludes weather &
+    // cloud (`Clear`) unless explicitly overridden via `--weather`, covering `!wants_drive`
+    // (`--free-cam` / `--screenshot`) previews alongside driving/replay paths.
+    let kind = cli_weather.unwrap_or_else(|| {
+        if resolve_stage_id_from_spec(stage_stem) == 68 {
+            WeatherPresetKind::Clear
+        } else if cond_wet >= 0.8 {
+            if is_snow_stage {
+                WeatherPresetKind::HeavySnow
+            } else {
+                WeatherPresetKind::HeavyRain
+            }
+        } else if cond_wet >= 0.3 {
+            WeatherPresetKind::Overcast
         } else {
-            WeatherPresetKind::HeavyRain
+            WeatherPresetKind::Clear
         }
-    } else if cond_wet >= 0.3 {
-        WeatherPresetKind::Overcast
-    } else {
-        WeatherPresetKind::Clear
     });
     load_track_weather_preset(game_root, stage_stem, kind, cond_wet)
 }
@@ -42864,6 +42871,102 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "R1-A4-2: Track 68 wet launch must still preserve wet surface_cond"
         );
         assert!(!rig_t68_wet.sim.state.wiper_active);
+
+        // `R2-A4-1`: Static non-drive (`!wants_drive`: `--free-cam` / `--screenshot`) Track 68 wet
+        // preview also clamps to `Clear` atmosphere (zero overcast) while preserving explicit `--weather`.
+        let mut cli_t68_preview = cli_t68_wet.clone();
+        cli_t68_preview.drive = false;
+        cli_t68_preview.free_cam = true;
+        let (scene_t68_prev, rig_t68_prev) =
+            super::build_scene_and_rig(&cli_t68_preview, None).expect("build track-68 preview wet");
+        assert!(rig_t68_prev.is_none());
+        assert_eq!(
+            scene_t68_prev.atmosphere.weather_kind,
+            rbr_formats::ini::WeatherPresetKind::Clear,
+            "R2-A4-1: Track 68 non-drive wet preview must clamp atmosphere to Clear"
+        );
+        assert!(scene_t68_prev.atmosphere.overcast_factor <= 0.35);
+
+        // `R2-A4-2`: Discriminating test for `resimulate_rpl_to_recording_with_vfs` Track 68 clamp:
+        // HeavyRain vs Clear `.rpl` header on dry Track 68 must resimulate identically (`Clear`
+        // physics wetness/temp), whereas explicit `cli.weather = Some(HeavyRain)` diverges, and
+        // `surface_cond = 2` preserves `stage_condition = Some("wet")`!
+        let mut rpl_t68_clear =
+            rbr_formats::replay::RplReplayFile::parse(&demo_rpl_bytes).expect("parse demo1.rpl");
+        rpl_t68_clear.stage_id = 68;
+        rpl_t68_clear.total_frames = rpl_t68_clear.total_frames.min(180);
+        rpl_t68_clear.metadata_words[0] = 0; // sky=0
+        rpl_t68_clear.metadata_words[1] = 0; // cloud=0
+        rpl_t68_clear.metadata_words[3] = 0; // surface_cond=0 (dry)
+        rpl_t68_clear.metadata_words[4] = 0; // weather=0 (Clear)
+        rpl_t68_clear.metadata_words[5] = f32::NAN.to_bits(); // temperature_c = None -> weather_physics_conditions temp
+        let mut rpl_t68_rain = rpl_t68_clear.clone();
+        rpl_t68_rain.metadata_words[1] = 3; // cloud=3
+        rpl_t68_rain.metadata_words[4] = 4; // weather=4 (HeavyRain)
+        let rec_68_clear = super::resimulate_rpl_to_recording_with_vfs(
+            &cli_rpl_clean,
+            &rpl_t68_clear,
+            "T68_CLR",
+            None,
+        )
+        .expect("resim Track 68 clear");
+        let rec_68_rain = super::resimulate_rpl_to_recording_with_vfs(
+            &cli_rpl_clean,
+            &rpl_t68_rain,
+            "T68_RAIN",
+            None,
+        )
+        .expect("resim Track 68 heavyrain");
+        assert_eq!(
+            rec_68_clear.frames.len(),
+            rec_68_rain.frames.len(),
+            "R2-A4-2: Track 68 Clear vs HeavyRain .rpl frame counts must match"
+        );
+        let pos_diff_clamped = rec_68_clear
+            .frames
+            .last()
+            .zip(rec_68_rain.frames.last())
+            .map_or(f32::INFINITY, |(a, b)| {
+                glam::Vec3::from(a.car_origin_phys).distance(glam::Vec3::from(b.car_origin_phys))
+            });
+        assert!(
+            pos_diff_clamped < 1e-6,
+            "R2-A4-2: Track 68 .rpl resimulation must clamp HeavyRain to Clear (identical trajectory; diff={pos_diff_clamped})"
+        );
+        let mut cli_rpl_explicit_rain = cli_rpl_clean.clone();
+        cli_rpl_explicit_rain.weather = Some(rbr_formats::ini::WeatherPresetKind::HeavyRain);
+        let rec_68_explicit = super::resimulate_rpl_to_recording_with_vfs(
+            &cli_rpl_explicit_rain,
+            &rpl_t68_rain,
+            "T68_EXP_RAIN",
+            None,
+        )
+        .expect("resim Track 68 explicit HeavyRain");
+        let pos_diff_explicit = rec_68_clear
+            .frames
+            .last()
+            .zip(rec_68_explicit.frames.last())
+            .map_or(0.0, |(a, b)| {
+                glam::Vec3::from(a.car_origin_phys).distance(glam::Vec3::from(b.car_origin_phys))
+            });
+        assert!(
+            pos_diff_explicit > 1e-3,
+            "R2-A4-2: explicit --weather HeavyRain must diverge from clamped Clear on Track 68 (proving test discriminates; diff={pos_diff_explicit})"
+        );
+        let mut rpl_t68_wet_cond = rpl_t68_rain.clone();
+        rpl_t68_wet_cond.metadata_words[3] = 2; // surface_cond = 2 (wet)
+        let rec_68_wet_cond = super::resimulate_rpl_to_recording_with_vfs(
+            &cli_rpl_clean,
+            &rpl_t68_wet_cond,
+            "T68_WET_COND",
+            None,
+        )
+        .expect("resim Track 68 wet surface_cond");
+        assert_eq!(
+            rec_68_wet_cond.header.stage_condition.as_deref(),
+            Some("wet"),
+            "R2-A4-2: Track 68 .rpl resimulation must preserve wet surface_cond"
+        );
 
         // 7. `R1-A4-1`: Track 68 Replay (`rpl_weather = Some(HeavyRain, rain_amount_pct = None)` AND
         //    `rpl_weather = None` with `--condition wet`) forces `Clear` atmosphere & `0.0` precip!

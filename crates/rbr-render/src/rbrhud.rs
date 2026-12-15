@@ -986,7 +986,9 @@ pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
         RbrHudNumberFormat::Decimal1 => format!("{v:.1}"),
         RbrHudNumberFormat::Decimal2 => format!("{v:.2}"),
         RbrHudNumberFormat::Percentage => {
-            let pct = (f64::from(v) * 100.0).round_ties_even();
+            // Exact `RBRHUD.dll!0x1038f921..0x1038f929` (`R2-A5-1`): `mulss xmm0, 100.0f` in `f32`
+            // BEFORE `cvtss2sd` -> `"%.0f%%"`, preserving `f32` half-to-even ties (`0.015f -> "2%"`).
+            let pct = f64::from(v * 100.0).round_ties_even();
             format!("{}%", format_msvc_rounded_zero_f64(pct, 0, false, false))
         }
         RbrHudNumberFormat::Padded2 => format_msvc_rounded_zero_f64(v_even, 2, true, false),
@@ -3990,6 +3992,14 @@ mod tests {
         assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::PaddedSpace2), " -0");
         assert_eq!(format_rbrhud_number(2.5, RbrHudNumberFormat::Padded3), "002");
         assert_eq!(format_rbrhud_number(3.5, RbrHudNumberFormat::Padded3), "004");
+        // `R2-A5-1` (`RBRHUD.dll!0x1038f921..0x1038f929`): `Percentage` multiplies by `100.0_f32`
+        // before widening to `f64` (`0.015_f32 -> "2%"`, `0.025_f32 -> "2%"`, `-0.004_f32 -> "-0%"`).
+        assert_eq!(format_rbrhud_number(0.015_f32, RbrHudNumberFormat::Percentage), "2%");
+        assert_eq!(format_rbrhud_number(0.025_f32, RbrHudNumberFormat::Percentage), "2%");
+        assert_eq!(format_rbrhud_number(-0.015_f32, RbrHudNumberFormat::Percentage), "-2%");
+        assert_eq!(format_rbrhud_number(0.045_f32, RbrHudNumberFormat::Percentage), "4%");
+        assert_eq!(format_rbrhud_number(0.055_f32, RbrHudNumberFormat::Percentage), "6%");
+        assert_eq!(format_rbrhud_number(-0.004_f32, RbrHudNumberFormat::Percentage), "-0%");
 
         // 8. `R1-A5-2`: Hidden-mode (`mode != active_mode`) drawables still update/reset `Pulse`
         //    state every frame so switching back to that mode never resumes a stale frozen phase.

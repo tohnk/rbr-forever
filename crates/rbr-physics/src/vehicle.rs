@@ -7063,6 +7063,57 @@ mod snapshot_tests {
             sim_air.state.wheels[0].long_reaction_torque_nm
         );
 
+        // 4b. `R2-A2-3`: Grounded `vehicle.rs:2970` `base_rx` also subtracts bare `wcfg.spin_inertia`,
+        //     NOT `(wcfg.spin_inertia + wheel_reflected_inertia)` (comparing 1st gear with large
+        //     `alpha_w` against low-friction/high-throttle wheelspin where `i_w_step * alpha_w`
+        //     would inflate `long_reaction_torque_nm` by >200 N*m beyond `-T_road - bare_I_w * alpha_w`).
+        let mut sim_gnd = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Snow), // lower road grip -> strong wheelspin alpha_w
+            &stage,
+            Vec3::new(0.0, 0.0, 0.45),
+            Vec3::NEG_Y,
+        );
+        for _ in 0..40 {
+            sim_gnd.step_fixed_once(&stage, CarInputs::default());
+        }
+        assert!(sim_gnd.state.wheels[0].grounded, "R2-A2-3: car must settle grounded");
+        sim_gnd.powertrain.current_gear = 2; // 1st gear -> ~20+ kg*m^2 reflected inertia
+        sim_gnd.powertrain.target_gear = 2;
+        sim_gnd.powertrain.gear_engaged = true;
+        sim_gnd.powertrain.clutch_slip_dir = 0;
+        sim_gnd.powertrain.gear_sync_dirty = false;
+        sim_gnd.powertrain.auto_clutch_pedal = 0.0;
+        sim_gnd.powertrain.engine_omega = 500.0;
+        let w0_before = sim_gnd.state.wheels[0].angular_velocity;
+        sim_gnd.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                manual_clutch: true,
+                ..CarInputs::default()
+            },
+        );
+        assert!(sim_gnd.state.wheels[0].grounded);
+        let alpha_gnd = (sim_gnd.state.wheels[0].angular_velocity - w0_before) / FIXED_DT;
+        let rx_gnd = sim_gnd.state.wheels[0].long_reaction_torque_nm;
+        let max_road_torque = sim_gnd.state.wheels[0].normal_load * 1.2 * cfg.wheels[0].radius;
+        let bare_inertia_term = cfg.wheels[0].spin_inertia * alpha_gnd.abs();
+        assert!(
+            alpha_gnd.abs() > 15.0,
+            "R2-A2-3: grounded snow wheelspin must produce strong alpha_w (got {alpha_gnd})"
+        );
+        // Under bare `wcfg.spin_inertia` (~1.2), `|base_rx| <= max_road_torque + bare_I_w * |alpha|`.
+        // Reverting `:2970` to `i_w_step` (~20+) inflates `|base_rx|` far above that physical bound!
+        assert!(
+            rx_gnd.abs() < max_road_torque + bare_inertia_term + 150.0,
+            "R2-A2-3: grounded base_rx must use bare I_w (got |rx|={:.1}, max_road={:.1}, bare_I*a={:.1}, alpha={:.1})",
+            rx_gnd.abs(),
+            max_road_torque,
+            bare_inertia_term,
+            alpha_gnd
+        );
+
         // 5. `R1-A2-2`: Call-for-Help (`reset_to_pose(..., false)`) resets BOTH `cyl_firing` AND
         //    `cyl_stroke_firing`, so post-CFH steps with `omega == 0` never leak stale false flags.
         sim_air.powertrain.cyl_firing = [false, true, false, true];
