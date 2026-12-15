@@ -190,7 +190,9 @@ impl TrophyCabinetState {
         let mut walls = Vec::with_capacity(8);
 
         // Wall 0: Rally School (`[2, 6, 6, 5]` = 19 awards, `0x005b48e0` + `0x005b4760`).
-        let basic_done = school_medals[..6].iter().all(|&m| m >= 1);
+        // Exact `RBR!0x00565a80..0x00565adc` (`A4-O7-1`): Basic diploma gates on `B1..B5` (`0..5`;
+        // `B6 TAKE_A_RIDE` is a demo ride with no diploma gate).
+        let basic_done = school_medals[..5].iter().all(|&m| m >= 1);
         let adv_done = school_medals[6..].iter().all(|&m| m >= 1);
         let mut school_shelves = vec![TrophyShelf {
             title: "Diplomas".to_string(),
@@ -620,6 +622,24 @@ mod tests {
         cab.set_cursor(7, 0, 3);
         cab.move_right();
         assert_eq!((cab.wall_idx, cab.col_idx), (7, 3));
+
+        // A4-O7-1 (`RBR!0x00565a80..0x00565adc`): Basic Diploma requires ONLY `B1..B5` (`..5`),
+        // NOT `B6 TAKE_A_RIDE` (`[5]`).
+        let mut medals_b1_b5 = [0u8; RALLY_SCHOOL_LESSON_COUNT];
+        for m in &mut medals_b1_b5[..5] {
+            *m = 2; // Bronze on B1..B5; B6 left at 0
+        }
+        let cab_b5 = TrophyCabinetState::from_progress(&medals_b1_b5, &[], &[], &[None; 6], &[None; 3]);
+        assert!(
+            cab_b5.walls[0].shelves[0].slots[0].earned,
+            "A4-O7-1: B1..B5 completion must unlock Basic Diploma even when B6 == 0"
+        );
+        medals_b1_b5[4] = 0; // Missing B5
+        let cab_b4 = TrophyCabinetState::from_progress(&medals_b1_b5, &[], &[], &[None; 6], &[None; 3]);
+        assert!(
+            !cab_b4.walls[0].shelves[0].slots[0].earned,
+            "A4-O7-1: missing B5 must keep Basic Diploma locked"
+        );
 
         // Navigate to School (wall 0) and verify left-edge clamp + fractional col round-trip.
         cab.set_cursor(0, 0, 0);

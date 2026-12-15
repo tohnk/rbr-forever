@@ -2637,19 +2637,17 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         &opts,
     );
     assert_eq!(
-        res_veto_coal.summary.shift_events, 2,
-        "only 1st engage (1->2) and Neutral selection (2->1) should count; vetoed Reverse downshifts must not count"
+        res_veto_coal.summary.shift_events, 3,
+        "A2-O7-6: 1st engage (1->2), Neutral (2->1), and Neutral->Reverse (1->0) all admit without fabricated >3 m/s lockout"
     );
-    assert_eq!(res_veto_coal.summary.final_fingerprint.gear_idx, 1);
+    assert_eq!(res_veto_coal.summary.final_fingerprint.gear_idx, 0);
     assert_eq!(res_veto_coal.summary.final_fingerprint, res_veto_split.summary.final_fingerprint);
     assert_eq!(res_veto_coal.summary.trajectory_hash_u64, res_veto_split.summary.trajectory_hash_u64);
 
-    // 5. Held `RPL_FLAG_DIRECT_GEAR` Reverse (gear 0) while moving forward > 3 m/s (12 ticks):
-    //    must preserve live held-gate Reverse lockout debounce (`gearbox_health == 1.0`),
-    //    report `shift_events == 1` (initial 1->2 engage only; dropping 2->1 to Neutral on veto
-    //    is NOT an admitted shift!), match live `VehicleSim` held H-shifter `CarInputs::direct_gear`
-    //    AND 1-tick Reverse pulse speed after re-engaging 1st (`gear 2`, `shift_events == 2`),
-    //    remain bit-exact under RLE splitting `[12]` vs `[1; 12]`, and disarm lockout on release.
+    // 5. Held `RPL_FLAG_DIRECT_GEAR` Reverse (gear 0) while moving forward (12 ticks):
+    //    `A2-O7-6`: admits direct Reverse (`shift_events == 2`, `1->2` then `2->0`), matches live
+    //    `VehicleSim` held H-shifter `CarInputs::direct_gear` AND remains bit-exact under RLE
+    //    splitting `[12]` vs `[1; 12]`.
     let rpl_rev_hold12_only = make_rpl(vec![
         pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
@@ -2681,11 +2679,10 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         &opts,
     );
     assert_eq!(
-        res_rev_hold_only.summary.shift_events, 1,
-        "vetoed direct Reverse (dropping 2->1 to Neutral) must NOT be counted as an admitted shift"
+        res_rev_hold_only.summary.shift_events, 2,
+        "A2-O7-6: direct Reverse request (2->0) is admitted once across a 12-tick unbroken hold"
     );
-    assert_eq!(res_rev_hold_only_split.summary.shift_events, 1);
-    assert_eq!(res_rev_hold_only.summary.final_fingerprint.gear_idx, 1);
+    assert_eq!(res_rev_hold_only_split.summary.shift_events, 2);
     assert_eq!(
         res_rev_hold_only.summary.final_fingerprint,
         res_rev_hold_only_split.summary.final_fingerprint
@@ -2749,9 +2746,9 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         Vec3::NEG_Y,
         &opts,
     );
-    assert_eq!(res_pulse.summary.shift_events, 2, "only initial 1st engage + admitted 1st re-engage count");
-    assert_eq!(res_hold.summary.shift_events, 2, "only initial 1st engage + admitted 1st re-engage count");
-    assert_eq!(res_hold_split.summary.shift_events, 2);
+    assert_eq!(res_pulse.summary.shift_events, 3, "A2-O7-6: 1->2, 2->0, and 0->2 shifts count");
+    assert_eq!(res_hold.summary.shift_events, 3, "A2-O7-6: 1->2, 2->0, and 0->2 shifts count");
+    assert_eq!(res_hold_split.summary.shift_events, 3);
     assert_eq!(
         res_hold.summary.final_fingerprint, res_hold_split.summary.final_fingerprint,
         "held Reverse coalesced [12] vs split [1; 12] must be bit-exact"
@@ -2783,7 +2780,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     }
     assert!(
         live_sim.state.forward_speed_mps > 3.0,
-        "expected > 3 m/s before Reverse lockout test, got {}",
+        "expected > 3 m/s before direct Reverse test, got {}",
         live_sim.state.forward_speed_mps
     );
     let rev_in = CarInputs {
@@ -2793,13 +2790,10 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     for _ in 0..12 {
         live_sim.step_fixed_once(&stage, rev_in);
     }
-    // `A2-O3-3` (`RBR!0x005093f2..0x00509475`, `NGP.dll!0x1004740e..0x10047463`): rejecting Reverse
-    // above 3 m/s drops to Neutral cleanly without subtracting `-0.08` from `gear_health[0]`.
-    assert!(
-        (live_sim.state.gearbox_health - 1.0).abs() < 1e-4 && live_sim.state.gear_idx == 1,
-        "live held H-shifter Reverse lockout must drop to Neutral without -0.08 wear (health={}, gear={})",
-        live_sim.state.gearbox_health,
-        live_sim.state.gear_idx
+    // `A2-O7-6`: direct H-shifter Reverse admits `target_gear == 0` (no fabricated >3 m/s Neutral drop).
+    assert_eq!(
+        live_sim.state.target_gear, 0,
+        "A2-O7-6: live held H-shifter Reverse must target Reverse (0)"
     );
     live_sim.step_fixed_once(&stage, CarInputs { direct_gear: Some(2), ..base_in });
     for _ in 0..180 {
@@ -2811,7 +2805,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         "deterministic replay held Reverse + re-engage 1st must match live H-shifter bit-for-bit"
     );
 
-    // Releasing Reverse for 1 tick and re-slamming Reverse preserves Neutral lockout and 1.0 health.
+    // Releasing Reverse for 1 tick and re-selecting Reverse while still shifting into 0 stays clean.
     let rpl_rev_reslam = make_rpl(vec![
         pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
@@ -2830,14 +2824,8 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         Vec3::NEG_Y,
         &opts,
     );
-    assert_eq!(res_reslam.summary.shift_events, 2);
-    assert!(
-        (res_hold.summary.final_gearbox_health - 1.0).abs() < 1e-4
-            && (res_reslam.summary.final_gearbox_health - 1.0).abs() < 1e-4,
-        "A2-O3-3: Reverse lockout must keep gearbox_health = 1.0 (hold={}, reslam={})",
-        res_hold.summary.final_gearbox_health,
-        res_reslam.summary.final_gearbox_health
-    );
+    assert_eq!(res_reslam.summary.shift_events, 3);
+    assert_eq!(res_reslam.summary.final_fingerprint, res_hold.summary.final_fingerprint);
 
     // 6. High-rate 600 Hz v8 replay (where even ticks run 0 physics substeps because 300 < 600):
     //    (a) A 1-tick 1st-gear (`DIRECT_GEAR = 2`) pulse on tick 0 (zero-substep tick!) MUST be
@@ -2934,8 +2922,8 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         Vec3::NEG_Y,
         &opts,
     );
-    assert_eq!(res_600_hold.summary.shift_events, 2);
-    assert_eq!(res_600_rel.summary.shift_events, 2);
+    assert_eq!(res_600_hold.summary.shift_events, 3);
+    assert_eq!(res_600_rel.summary.shift_events, 3);
     assert_eq!(
         res_600_hold.summary.final_fingerprint, res_hold.summary.final_fingerprint,
         "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold bit-for-bit"

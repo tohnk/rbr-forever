@@ -2898,6 +2898,7 @@ mod tests {
         sim_pop.powertrain.current_gear = 2;
         sim_pop.powertrain.target_gear = 2;
         sim_pop.powertrain.gear_engaged = true;
+        sim_pop.powertrain.gear_sync_dirty = false;
         sim_pop.powertrain.engine_omega = 400.0;
         let pop_in = CarInputs {
             throttle: 1.0,

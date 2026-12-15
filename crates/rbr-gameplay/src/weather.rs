@@ -79,13 +79,14 @@ impl DynamicWeatherDaemon {
             ..TrackWindConfig::default()
         });
         let period = cfg.wind_period_s.max(0.05);
+        let is_excluded_68 = track_id == 68;
         let mut daemon = Self {
             track_id,
-            sky: 1,
+            sky: if is_excluded_68 { 0 } else { 1 },
             cloud: 0,
             surface_cond: 0,
-            surface_age: 1,
-            tod: 1,
+            surface_age: if is_excluded_68 { 0 } else { 1 },
+            tod: if is_excluded_68 { 0 } else { 1 },
             weather: 0,
             temperature_c: 15.0,
             precip_start: 0.0,
@@ -308,11 +309,39 @@ impl DynamicWeatherDaemon {
         self.precip_intensity() * 0.01
     }
 
+    /// Retail `CWeatherDaemon::GetWeather` (`RBR!0x004a9360..0x004a9368`, `A4-O7-2`):
+    /// Track `68` (`0x00731560` exclusion table) always returns `0`.
+    #[must_use]
+    pub const fn effective_weather(&self) -> u8 {
+        if self.track_id == 68 { 0 } else { self.weather }
+    }
+
+    /// Retail `CWeatherDaemon::GetCloud` (`RBR!0x004a9ca0`, `A4-O7-2`):
+    /// Track `68` (`0x00731560` exclusion table) always returns `0`.
+    #[must_use]
+    pub const fn effective_cloud(&self) -> u8 {
+        if self.track_id == 68 { 0 } else { self.cloud }
+    }
+
+    /// Retail `CWeatherDaemon::GetSky` (`RBR!0x004a9cf0..0x004a9d06`, `A4-O7-2`):
+    /// Track `68` (`0x00731560` exclusion table) always returns `0`.
+    #[must_use]
+    pub const fn effective_sky(&self) -> u8 {
+        if self.track_id == 68 { 0 } else { self.sky }
+    }
+
+    /// Retail `CWeatherDaemon::GetToD` (`RBR!0x004a9d50..0x004a9d66`, `A4-O7-2`):
+    /// Track `68` (`0x00731560` exclusion table) always returns `0`.
+    #[must_use]
+    pub const fn effective_tod(&self) -> u8 {
+        if self.track_id == 68 { 0 } else { self.tod }
+    }
+
     /// Returns `true` iff the active retail `CWeatherDaemon` weather enum (`+0x28`, `0..=9`)
     /// selects snow precipitation (`6 = LightSnow`, `7 = HeavySnow`, `RBR!0x004a9e60..0x004a9ea6`).
     #[must_use]
     pub const fn is_snow_precip(&self) -> bool {
-        matches!(self.weather, 6 | 7)
+        matches!(self.effective_weather(), 6 | 7)
     }
 
     /// Ambient wind audio pitch/strength scalar matching retail `CWeatherDaemon::GetWindStrength`
@@ -776,6 +805,20 @@ mod tests {
             .expect("random row");
         assert!(matches!(drift.surface_age, 1 | 2));
         assert_eq!(drift.precip_rate, 0.0);
+
+        // 6. A4-O7-2 (`RBR!0x00731560`, `0x004a9368`, `0x004a9ca0`, `0x004a9d00`, `0x004a9d62`):
+        //    Track `68` initializes `sky/surface_age/tod == 0` and forces all effective getters to `0`.
+        let mut d68 = DynamicWeatherDaemon::new(68, None, 1);
+        assert_eq!((d68.weather, d68.cloud, d68.sky, d68.surface_age, d68.tod), (0, 0, 0, 0, 0));
+        d68.weather = 6;
+        d68.cloud = 4;
+        d68.sky = 2;
+        d68.tod = 3;
+        assert_eq!(d68.effective_weather(), 0);
+        assert_eq!(d68.effective_cloud(), 0);
+        assert_eq!(d68.effective_sky(), 0);
+        assert_eq!(d68.effective_tod(), 0);
+        assert!(!d68.is_snow_precip());
     }
 
     #[test]

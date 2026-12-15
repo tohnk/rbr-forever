@@ -2050,13 +2050,19 @@ impl CarPhysicsConfig {
             .map(LspDocument::parse_bytes)
             .transpose()?;
 
-        let mut cfg = Self::from_documents(
+        let base_physics_doc = vfs
+            .read("Physics/physics.lsp")
+            .ok()
+            .and_then(|b| LspDocument::parse_bytes(&b).ok());
+
+        let mut cfg = Self::from_documents_with_base_physics(
             name,
             surface,
             &common_doc,
             &surf_doc,
             range_doc.as_ref(),
             setup_doc.as_ref(),
+            base_physics_doc.as_ref(),
         )?;
         cfg.source = Some(resolved_source);
         cfg.identity = Some(loaded.identity);
@@ -2950,6 +2956,28 @@ impl CarPhysicsConfig {
         range_doc: Option<&LspDocument>,
         setup_doc: Option<&LspDocument>,
     ) -> Result<Self> {
+        Self::from_documents_with_base_physics(
+            name,
+            surface,
+            common_doc,
+            surf_doc,
+            range_doc,
+            setup_doc,
+            None,
+        )
+    }
+
+    /// Parses and merges `.lsp` documents with optional base `Physics/physics.lsp` (`CAR_ROOT`
+    /// `ControlUnit` inheritance matching `RBR!0x005377a0 -> 0x0052fea0`, `A2-O7-5`).
+    pub fn from_documents_with_base_physics(
+        name: String,
+        surface: StageSurface,
+        common_doc: &LspDocument,
+        surf_doc: &LspDocument,
+        range_doc: Option<&LspDocument>,
+        setup_doc: Option<&LspDocument>,
+        base_physics_doc: Option<&LspDocument>,
+    ) -> Result<Self> {
         let mut cfg = Self::from_documents_inner(
             name.clone(),
             surface,
@@ -2957,6 +2985,7 @@ impl CarPhysicsConfig {
             surf_doc,
             range_doc,
             setup_doc,
+            base_physics_doc,
         )?;
         let (
             base_defaults,
@@ -2965,7 +2994,15 @@ impl CarPhysicsConfig {
             base_front_bs_active,
             base_rear_bs_active,
         ) = if setup_doc.is_some() {
-            match Self::from_documents_inner(name, surface, common_doc, surf_doc, range_doc, None) {
+            match Self::from_documents_inner(
+                name,
+                surface,
+                common_doc,
+                surf_doc,
+                range_doc,
+                None,
+                base_physics_doc,
+            ) {
                 Ok(base) => {
                     let bs = std::array::from_fn(|i| {
                         let w = &base.wheels[i];
@@ -3021,9 +3058,13 @@ impl CarPhysicsConfig {
         surf_doc: &LspDocument,
         range_doc: Option<&LspDocument>,
         setup_doc: Option<&LspDocument>,
+        base_physics_doc: Option<&LspDocument>,
     ) -> Result<Self> {
         let common_defs = common_doc.def_entries();
         let surf_defs = surf_doc.def_entries();
+        let base_defs = base_physics_doc
+            .map(LspDocument::def_entries)
+            .unwrap_or_default();
         let range_root = range_doc.and_then(LspDocument::root_block);
         let setup_root = setup_doc.and_then(LspDocument::root_block);
 
@@ -3105,6 +3146,13 @@ impl CarPhysicsConfig {
         let engine_surf = car_surf.and_then(|b| b.sub_block("Engine"));
         let engine_opts = range_root.and_then(|r| r.sub_block("EngineOptions"));
         let engine_setup = setup_root.and_then(|r| r.sub_block("Engine"));
+        let ctrl_base = base_defs
+            .iter()
+            .find(|d| {
+                d.def_type.eq_ignore_ascii_case("Car")
+                    && d.def_name.eq_ignore_ascii_case("CAR_ROOT")
+            })
+            .and_then(|d| d.as_block().sub_block("ControlUnit"));
         let ctrl_common = car_common.and_then(|b| b.sub_block("ControlUnit"));
         let ctrl_surf = car_surf.and_then(|b| b.sub_block("ControlUnit"));
         let vcu_setup = setup_root.and_then(|r| r.sub_block("VehicleControlUnit"));
@@ -3119,6 +3167,7 @@ impl CarPhysicsConfig {
             engine_opts,
             engine_setup,
             car_options,
+            ctrl_base,
             ctrl_common,
             ctrl_surf,
             drive_common,
@@ -3896,6 +3945,7 @@ fn parse_engine(
     engine_opts: Option<LspBlock<'_>>,
     engine_setup: Option<LspBlock<'_>>,
     car_options: Option<LspBlock<'_>>,
+    ctrl_base: Option<LspBlock<'_>>,
     ctrl_common: Option<LspBlock<'_>>,
     ctrl_surf: Option<LspBlock<'_>>,
     drive_common: Option<LspBlock<'_>>,
@@ -3912,6 +3962,7 @@ fn parse_engine(
         ctrl_surf
             .and_then(|b| b.field_f64(key))
             .or_else(|| ctrl_common.and_then(|b| b.field_f64(key)))
+            .or_else(|| ctrl_base.and_then(|b| b.field_f64(key)))
     };
 
     let rpm_limit = f64_ctrl("RPMLimit")
@@ -4029,24 +4080,19 @@ fn parse_engine(
         .unwrap_or_else(|| curve.iter().map(|&(_, t)| t).fold(0.0f32, f32::max))
         .clamp(120.0, 5_000.0);
 
-    // Vanilla `Physics/physics.lsp` base `ControlUnit` auto-gear thresholds inherited by
-    // stock cars (`c_xsara`, `h_accent`, `m_lancer`, `s_i2000`, `s_i2003`, `t_coroll`) and
-    // `school/`. RSF/NGP empties the base `ControlUnit` block in `physics.rbz`, so fall back
-    // to vanilla's table ONLY when a key is omitted (explicitly authored `0.0` still wins).
-    const VANILLA_DEFAULT_UPSHIFT_RPM: [f32; 8] =
-        [0.0, 0.0, 6200.0, 6200.0, 6200.0, 6200.0, 6200.0, 0.0];
-    const VANILLA_DEFAULT_DOWNSHIFT_RPM: [f32; 8] =
-        [0.0, 0.0, 0.0, 3000.0, 3200.0, 3400.0, 3400.0, 3800.0];
+    // Exact `RBR!0x005377a0 -> 0x00536a90 -> 0x0052fea0` (`A2-O7-5`): omitted `Gear*Upshift`/
+    // `Downshift` default to `0.0` (inheriting from `Physics/physics.lsp` `CAR_ROOT -> ControlUnit`
+    // when authored, e.g. `6200` on vanilla `physics.rbz` vs `0.0` on RSF/NGP's emptied base block).
     let mut upshift_rpm = [0.0f32; 8];
     let mut downshift_rpm = [0.0f32; 8];
     for g in 0..8 {
         upshift_rpm[g] = f64_ctrl(&format!("Gear{g}Upshift"))
             .and_then(finite_f32)
-            .unwrap_or(VANILLA_DEFAULT_UPSHIFT_RPM[g])
+            .unwrap_or(0.0)
             .clamp(0.0, 20_000.0);
         downshift_rpm[g] = f64_ctrl(&format!("Gear{g}Downshift"))
             .and_then(finite_f32)
-            .unwrap_or(VANILLA_DEFAULT_DOWNSHIFT_RPM[g])
+            .unwrap_or(0.0)
             .clamp(0.0, 20_000.0);
     }
 
