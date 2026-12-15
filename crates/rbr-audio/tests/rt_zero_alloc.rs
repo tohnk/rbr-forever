@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rbr_audio::decoder::{AudioClip, decode_ogg, load_audio_file};
-use rbr_audio::dsp::BusDspChain;
+use rbr_audio::dsp::{BusDspChain, StereoBusDspChain};
 use rbr_audio::engine_synth::EngineSynth;
 use rbr_audio::mixer::{AudioVehicleParams, MAX_RETIRED_CLIPS, MixerState, MusicMode, VoiceBus};
 use rbr_audio::{
@@ -1914,4 +1914,105 @@ fn stage1d_b3_rt_callback_zero_allocs_with_all_new_car_sfx_rain_and_replay_duck(
         counts,
     );
     assert_eq!(mixer.retired_count(), 0);
+}
+
+#[test]
+fn a3a_o6_1_rt_zero_alloc_rumble_mechanical_loops_and_synthetic_pan_dsp_chains() {
+    let sr = 48_000.0f32;
+    let synth_clip = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: (0..1024).map(|i| (i as f32 * 0.07).sin() * 0.25).collect(),
+    });
+    let engine = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic")
+        .with_mechanical_loops_for_rt_test((*synth_clip).clone());
+    let mut mixer = MixerState::new(sr, engine, [None, None, None], [None, None, None])
+        .with_ambient_clips(rbr_audio::AmbientAudioClips {
+            rumble: Some(Arc::clone(&synth_clip)),
+            ..rbr_audio::AmbientAudioClips::default()
+        });
+    mixer.prepare(sr);
+    mixer.set_params(AudioVehicleParams {
+        engine_rpm: 5600.0,
+        engine_running: true,
+        throttle: 0.9,
+        gear_idx: 3,
+        speed_mps: 32.0,
+        has_turbo_telemetry: true,
+        turbo_omega_rad_s: 12_000.0,
+        turbo_load: 1.8,
+        has_trans_telemetry: true,
+        trans_omega_in_rad_s: 580.0,
+        trans_omega_out_rad_s: 145.0,
+        trans_teeth_1: 17,
+        trans_teeth_2: 11,
+        trans_torque_nm: 280.0,
+        interior_view: true,
+        has_per_wheel_state: true,
+        wheel_speeds_kmh: [115.0; 4],
+        wheel_grounded: [true; 4],
+        wheel_surface_ids: [3; 4],
+        wheel_bump_vel_mps: [1.5; 4],
+        all_wheels_offroad: true,
+        master_volume: 0.85,
+        ..AudioVehicleParams::default()
+    });
+    let mut out = vec![0.0f32; 512 * 2];
+
+    let pan_effect = FmodBusEffect {
+        guid: FmodGuid::default(),
+        dsp_type: 27,
+        bypassed: false,
+        kind: FmodDspEffectKind::Pan {
+            mode: 2,
+            stereo_position: 0.0,
+            surround_direction: 0.0,
+            surround_extent: 0.0,
+            surround_rotation: 0.0,
+            surround_lfe_level: 0.0,
+            stereo_surround_mode: 0,
+            stereo_separation: 60.0,
+            stereo_axis: 0.0,
+            enabled_speakers: 0xFFF,
+            rolloff: 1,
+            min_distance: 1.0,
+            max_distance: 200.0,
+            extent_mode: 1,
+            sound_size: 2.0,
+            min_extent: 30.0,
+            pan_blend: 1.0,
+            surround_speaker_mode: 3,
+        },
+        param_curves: Vec::new(),
+    };
+    let mut mono_pan = BusDspChain::from_effects_for_sr(std::slice::from_ref(&pan_effect), sr);
+    mono_pan.prepare(sr);
+    let mut stereo_pan = StereoBusDspChain::from_effects_for_sr(std::slice::from_ref(&pan_effect), sr);
+    stereo_pan.prepare(sr);
+
+    let counts = measure_allocs(|| {
+        for step in 0..8 {
+            mixer.mix_interleaved(&mut out, 2);
+            let az = -90.0 + (step as f32) * 25.0;
+            let eval = |name: &str| match name {
+                "distance" => 12.0,
+                "azimuth" => az,
+                _ => 0.0,
+            };
+            mono_pan.update_params(&eval);
+            stereo_pan.update_params(eval);
+            for i in 0..128 {
+                let s = (i as f32 * 0.05).sin();
+                let ym = mono_pan.process(s, sr);
+                let (yl, yr) = stereo_pan.process_stereo(s, s, sr);
+                assert!(ym.is_finite() && yl.is_finite() && yr.is_finite());
+            }
+        }
+        mono_pan.reset();
+        stereo_pan.reset();
+        mixer.reset_stage_state_with_gear(3);
+    });
+    assert_zero_rt_allocs(
+        "A3a-O6-1: rumble + turbo/trans_eng/trans_diff mechanical loops + synthetic mono/stereo Pan DSP",
+        counts,
+    );
 }

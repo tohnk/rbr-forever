@@ -1189,7 +1189,12 @@ pub fn parse_ps_color_keyframe_block(lines: &[String]) -> Option<PsColorKeyframe
     let mut vals = Vec::with_capacity(13);
     for line in &lines[..4] {
         for tok in line.split_whitespace() {
-            vals.push(tok.parse::<f32>().unwrap_or(0.0));
+            vals.push(
+                tok.parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0),
+            );
         }
     }
     if vals.len() < 13 {
@@ -1565,25 +1570,32 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         out
     };
 
+    let parse_fin = |s: &str| -> Option<f32> {
+        s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    };
+    let parse_fin0 = |s: &str| -> f32 { parse_fin(s).unwrap_or(0.0) };
     let parse_f2 = |s: &str| -> [f32; 2] {
-        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
-        [it.next().unwrap_or(0.0), it.next().unwrap_or(0.0)]
+        let mut it = s.split_whitespace();
+        [
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+        ]
     };
     let parse_f3 = |s: &str| -> [f32; 3] {
-        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        let mut it = s.split_whitespace();
         [
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
         ]
     };
     let parse_f4 = |s: &str| -> [f32; 4] {
-        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        let mut it = s.split_whitespace();
         [
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
         ]
     };
 
@@ -1595,7 +1607,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         for (dst, line) in result.leaf_colors.iter_mut().zip(gen_lines.iter()) {
             *dst = parse_f4(line);
         }
-        result.air_friction = gen_lines[4].parse::<f32>().unwrap_or(0.0);
+        result.air_friction = parse_fin0(&gen_lines[4]);
     }
 
     // 2. `; Particle Classes` (`0x005e0154..0x005e0552`, `0x005dfb50`, 22 lines/entry)
@@ -1611,7 +1623,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             let sprite_id = pc_lines[idx + 1].parse::<u32>().unwrap_or(0);
             let color =
                 parse_ps_color_keyframe_block(&pc_lines[idx + 2..idx + 6]).unwrap_or_default();
-            let f = |off: usize| pc_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&pc_lines[idx + off]);
             result.particle_classes.push(PsParticleClassDef {
                 name,
                 sprite_id,
@@ -1716,8 +1728,8 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 break;
             }
             let only_emit_in_view_frustum = ec_lines[idx].parse::<i32>().unwrap_or(0) != 0;
-            let cam_back_plane_kill_dist = ec_lines[idx + 1].parse::<f32>().unwrap_or(0.0);
-            let emitter_force_variance = ec_lines[idx + 2].parse::<f32>().unwrap_or(0.0);
+            let cam_back_plane_kill_dist = parse_fin0(&ec_lines[idx + 1]);
+            let emitter_force_variance = parse_fin0(&ec_lines[idx + 2]);
             let n_pc = ec_lines[idx + 3].parse::<usize>().unwrap_or(0);
             idx += 4;
             // `A1-O1-9`: Bound preallocation by remaining lines so a malformed `n_pc` cannot OOM-panic.
@@ -1752,8 +1764,8 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             let name = em_lines[idx].clone();
             let class_name = em_lines[idx + 1].clone();
             let max_particles = em_lines[idx + 2].parse::<u32>().unwrap_or(0);
-            let emit_rate = em_lines[idx + 3].parse::<f32>().unwrap_or(0.0);
-            let cam_speed_mod = em_lines[idx + 4].parse::<f32>().unwrap_or(0.0);
+            let emit_rate = parse_fin0(&em_lines[idx + 3]);
+            let cam_speed_mod = parse_fin0(&em_lines[idx + 4]);
             idx += 5;
             let mut wind_strength = None;
             for _ in 0..4 {
@@ -1763,12 +1775,13 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 let ftype = em_lines[idx]
                     .trim()
                     .parse::<i32>()
-                    .or_else(|_| em_lines[idx].trim().parse::<f32>().map(|v| v as i32))
+                    .ok()
+                    .or_else(|| parse_fin(&em_lines[idx]).map(|v| v as i32))
                     .unwrap_or(0);
                 idx += 1;
                 if ftype != 0 && idx < em_lines.len() {
                     if ftype == 4 {
-                        wind_strength = em_lines[idx].parse::<f32>().ok();
+                        wind_strength = parse_fin(&em_lines[idx]);
                     }
                     idx += 1;
                 }
@@ -1796,7 +1809,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 9 > p3d_lines.len() {
                 break;
             }
-            let f = |off: usize| p3d_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&p3d_lines[idx + off]);
             result.particles_3d.push(PsParticle3DDef {
                 lifetime: f(0),
                 weight: f(1),
@@ -1820,7 +1833,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 16 > sh_lines.len() {
                 break;
             }
-            let f = |off: usize| sh_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&sh_lines[idx + off]);
             result.signal_handlers.push(PsSignalHandler {
                 material_id: sh_lines[idx].parse::<u32>().unwrap_or(0),
                 emitter_name: sh_lines[idx + 1].clone(),
@@ -1851,16 +1864,12 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 12 > sk_lines.len() {
                 break;
             }
-            let rgb_parts: Vec<f32> = sk_lines[idx + 2]
-                .split_whitespace()
-                .filter_map(|t| t.parse::<f32>().ok())
-                .collect();
-            let rgb = if rgb_parts.len() >= 3 {
-                [rgb_parts[0], rgb_parts[1], rgb_parts[2]]
-            } else {
-                [0.5, 0.5, 0.5]
+            let mut rgb_it = sk_lines[idx + 2].split_whitespace();
+            let rgb = match (rgb_it.next(), rgb_it.next(), rgb_it.next()) {
+                (Some(r), Some(g), Some(b)) => [parse_fin0(r), parse_fin0(g), parse_fin0(b)],
+                _ => [0.5, 0.5, 0.5],
             };
-            let f = |off: usize| sk_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&sk_lines[idx + off]);
             let mat_id = sk_lines[idx].parse::<u32>().unwrap_or(0);
             if mat_id < 256 {
                 result.skidmark_alias_lut[mat_id as usize] = mat_id as u8;
@@ -1922,7 +1931,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 9 > fs_lines.len() {
                 break;
             }
-            let f = |off: usize| fs_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&fs_lines[idx + off]);
             result.fake_smoke_handlers.push(PsFakeSmokeHandler {
                 material_id: fs_lines[idx].parse::<u32>().unwrap_or(0),
                 dirt_add: f(1),
@@ -1946,7 +1955,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 5 > damp_lines.len() {
                 break;
             }
-            let f = |off: usize| damp_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            let f = |off: usize| parse_fin0(&damp_lines[idx + off]);
             result.damping_signal_handlers.push(PsDampingSignalHandler {
                 material_id: damp_lines[idx].parse::<u32>().unwrap_or(0),
                 emitter_name: damp_lines[idx + 1].clone(),
@@ -3208,6 +3217,29 @@ pub struct InputFilterConfig {
     pub steer_digital: InputFilterChannelConfig,
     pub steer_stick: InputFilterChannelConfig,
     pub steer_axis: InputFilterChannelConfig,
+    /// Per-pedal filter channels (`FE[116]` `RBR!0x0055d220` + NGP `EHANDBRAKE`/`CLUTCH`).
+    pub throttle_axis: InputFilterChannelConfig,
+    pub footbrake_axis: InputFilterChannelConfig,
+    pub handbrake_axis: InputFilterChannelConfig,
+    pub clutch_axis: InputFilterChannelConfig,
+}
+
+impl InputFilterConfig {
+    /// Retail linear neutral pedal channel (`RBR!0x0048bb70`: `c1 = 1.0, c2 = 0.0, c3 = 0.0`).
+    #[must_use]
+    pub const fn default_pedal_channel() -> InputFilterChannelConfig {
+        InputFilterChannelConfig {
+            active: true,
+            parabolic: false,
+            curve_c1: 1.0,
+            curve_c2: 0.0,
+            curve_c3: 0.0,
+            rise_rate: 0.0,
+            fall_rate: 0.0,
+            max_speed_fade: 0.0,
+            max_speed_fade_speed: 0.0,
+        }
+    }
 }
 
 impl Default for InputFilterConfig {
@@ -3256,6 +3288,10 @@ impl Default for InputFilterConfig {
                 max_speed_fade: 0.3,
                 max_speed_fade_speed: 35.0,
             },
+            throttle_axis: Self::default_pedal_channel(),
+            footbrake_axis: Self::default_pedal_channel(),
+            handbrake_axis: Self::default_pedal_channel(),
+            clutch_axis: Self::default_pedal_channel(),
         }
     }
 }
@@ -3321,6 +3357,26 @@ pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
             .get_f32("MaxSpeedFadeSpeed")
             .filter(|v| v.is_finite())
             .unwrap_or(cfg.steer_axis.max_speed_fade_speed);
+    }
+
+    for (sec_name, ch) in [
+        ("THROTTLE::AXIS", &mut cfg.throttle_axis),
+        ("FOOTBRAKE::AXIS", &mut cfg.footbrake_axis),
+        ("HANDBRAKE::AXIS", &mut cfg.handbrake_axis),
+        ("CLUTCH::AXIS", &mut cfg.clutch_axis),
+    ] {
+        if let Some(sec) = doc.section(sec_name) {
+            ch.active = sec.get_bool("Active").unwrap_or(ch.active);
+            ch.parabolic = sec.get_bool("Parabolic").unwrap_or(ch.parabolic);
+            ch.rise_rate = sec
+                .get_f32("RiseRate")
+                .filter(|v| v.is_finite())
+                .unwrap_or(ch.rise_rate);
+            ch.fall_rate = sec
+                .get_f32("FallRate")
+                .filter(|v| v.is_finite())
+                .unwrap_or(ch.fall_rate);
+        }
     }
 
     cfg
@@ -6156,6 +6212,54 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].slot, 0);
         assert_eq!(slots[0].model_file, r"Cars\xsara\xsara.sgc");
+        assert_eq!(slots[0].rsf_car_id, None);
+
+        // `A1-O6-1`: direct `parse_cars_ini` `RSFCarID` parity (`RBRControls.dll!0x1001a539..0x1001a5cb`):
+        // positive/zero IDs parse to `Some`, `-1` / non-numeric / empty / omitted parse to `None`.
+        let rsf_cars = IniDoc::parse_str(
+            "[Car00]\nFileName = \"Cars\\a\\a.sgc\"\nRSFCarID = 42\n\
+             [Car01]\nFileName = \"Cars\\b\\b.sgc\"\nRSFCarID = 0\n\
+             [Car02]\nFileName = \"Cars\\c\\c.sgc\"\nRSFCarID = -1\n\
+             [Car03]\nFileName = \"Cars\\d\\d.sgc\"\nRSFCarID = nope\n\
+             [Car04]\nFileName = \"Cars\\e\\e.sgc\"\nRSFCarID = \n",
+        );
+        let rsf_slots = parse_cars_ini(&rsf_cars);
+        assert_eq!(rsf_slots.len(), 5);
+        assert_eq!(rsf_slots[0].rsf_car_id, Some(42));
+        assert_eq!(rsf_slots[1].rsf_car_id, Some(0));
+        assert_eq!(rsf_slots[2].rsf_car_id, None);
+        assert_eq!(rsf_slots[3].rsf_car_id, None);
+        assert_eq!(rsf_slots[4].rsf_car_id, None);
+
+        // `A1-O6-6`: `parse_ps_color_keyframe_block` & `parse_particle_system_ini` reject NaN/Inf.
+        let bad_color_lines: Vec<String> = [
+            "NaN inf -inf 0.5",
+            "NaN",
+            "1.0 2.0 NaN 1.0",
+            "0.25 0.5 0.75 inf",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let cb = parse_ps_color_keyframe_block(&bad_color_lines).expect("color block");
+        assert!(cb.start_rgba.iter().all(|v| v.is_finite()));
+        assert!(cb.im_color_setin.is_finite());
+        assert!(cb.im_rgba.iter().all(|v| v.is_finite()));
+        assert!(cb.end_rgba.iter().all(|v| v.is_finite()));
+        assert!((cb.start_rgba[3] - 0.5).abs() < 1e-6);
+
+        let ps_nan = "; General Settings\nNaN 0.2 0.3 0.4\n1 1 1 NaN\n1 1 1 1\n1 1 1 1\ninf\n\
+                      ; Skidmarks\n2\n2\n0\nNaN 0.1 0.2 1.0\nNaN\nNaN\nNaN\n0\n1\n0\n1\n0\n1\n\
+                      3\n0\n0.2 0.3\n0\n0\n0\n0\n1\n0\n1\n0\n1\n";
+        let parsed_ps = parse_particle_system_ini(ps_nan.as_bytes());
+        assert!(parsed_ps.air_friction.is_finite());
+        // `R1-A1-1`: leading non-finite tokens substitute `0.0` in-place without shifting later slots left.
+        assert_eq!(parsed_ps.leaf_colors[0], [0.0, 0.2, 0.3, 0.4]);
+        assert_eq!(parsed_ps.leaf_colors[1], [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(parsed_ps.skidmarks.len(), 2);
+        assert_eq!(parsed_ps.skidmarks[0].rgb, [0.0, 0.1, 0.2]);
+        assert_eq!(parsed_ps.skidmarks[1].rgb, [0.5, 0.5, 0.5]);
+        assert!(parsed_ps.skidmarks[0].eval_alpha(0.5, 0.5, 0.5).is_finite());
 
         let tracks = IniDoc::parse_str(
             "[Map127]\nTrackName=\"Maps\\127-Loch Ard\\track-127\"\nStageName=\"Loch Ard\"\n",
@@ -6369,6 +6473,65 @@ Active = false
         assert!(inp.invert_steering);
         assert!(!inp.invert_throttle);
         assert!(inp.invert_brake);
+    }
+
+    #[test]
+    fn playtest_input_filter_pedal_channels_defaults_passthrough_and_ini_parsing() {
+        // 1. Default pedal channels: neutral linear passthrough (`c1=1, c2=0, c3=0, active=true`).
+        let def = InputFilterConfig::default();
+        for ch in [
+            def.throttle_axis,
+            def.footbrake_axis,
+            def.handbrake_axis,
+            def.clutch_axis,
+        ] {
+            assert!(ch.active);
+            assert!(!ch.parabolic);
+            assert_eq!((ch.curve_c1, ch.curve_c2, ch.curve_c3), (1.0, 0.0, 0.0));
+            assert_eq!(
+                (ch.rise_rate, ch.fall_rate, ch.max_speed_fade, ch.max_speed_fade_speed),
+                (0.0, 0.0, 0.0, 0.0)
+            );
+            for raw in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let out = ch.step(raw, 0.0, 30.0, 0.016);
+                assert!(
+                    (out - raw).abs() < 1e-6,
+                    "PT-R1-A1-2: neutral pedal channel must pass through {raw}, got {out}"
+                );
+            }
+            assert_eq!(ch.step(f32::NAN, 0.0, 0.0, 0.016), 0.0);
+        }
+
+        // 2. `[THROTTLE::AXIS]`..`[CLUTCH::AXIS]` INI parsing (every channel distinct from defaults,
+        //    including `[FOOTBRAKE::AXIS]`), plus dedicated NaN/Inf/bad-bool resilience check.
+        let doc = IniDoc::parse_str(
+            "[THROTTLE::AXIS]\nActive = false\nParabolic = true\nRiseRate = 4.5\nFallRate = 6.0\n\
+             [FOOTBRAKE::AXIS]\nActive = false\nParabolic = true\nRiseRate = 2.5\nFallRate = 3.5\n\
+             [HANDBRAKE::AXIS]\nActive = bogus_bool\nParabolic = 1\nRiseRate = 3.2\nFallRate = 2.4\n\
+             [CLUTCH::AXIS]\nActive = 0\nParabolic = yes\nRiseRate = 5.0\nFallRate = 8.0\n",
+        );
+        let parsed = parse_input_filter_ini(&doc);
+        assert!(!parsed.throttle_axis.active && parsed.throttle_axis.parabolic);
+        assert!((parsed.throttle_axis.rise_rate - 4.5).abs() < 1e-6);
+        assert!((parsed.throttle_axis.fall_rate - 6.0).abs() < 1e-6);
+        assert!(!parsed.footbrake_axis.active && parsed.footbrake_axis.parabolic);
+        assert!((parsed.footbrake_axis.rise_rate - 2.5).abs() < 1e-6);
+        assert!((parsed.footbrake_axis.fall_rate - 3.5).abs() < 1e-6);
+        assert!(parsed.handbrake_axis.active && parsed.handbrake_axis.parabolic);
+        assert!((parsed.handbrake_axis.rise_rate - 3.2).abs() < 1e-6);
+        assert!((parsed.handbrake_axis.fall_rate - 2.4).abs() < 1e-6);
+        assert!(!parsed.clutch_axis.active && parsed.clutch_axis.parabolic);
+        assert!((parsed.clutch_axis.rise_rate - 5.0).abs() < 1e-6);
+        assert!((parsed.clutch_axis.fall_rate - 8.0).abs() < 1e-6);
+
+        let nonfinite_doc = IniDoc::parse_str(
+            "[FOOTBRAKE::AXIS]\nActive = true\nParabolic = false\nRiseRate = NaN\nFallRate = inf\n\
+             [THROTTLE::AXIS]\nRiseRate = -inf\nFallRate = NaN\n",
+        );
+        let nf = parse_input_filter_ini(&nonfinite_doc);
+        assert!(nf.footbrake_axis.active && !nf.footbrake_axis.parabolic);
+        assert_eq!((nf.footbrake_axis.rise_rate, nf.footbrake_axis.fall_rate), (0.0, 0.0));
+        assert_eq!((nf.throttle_axis.rise_rate, nf.throttle_axis.fall_rate), (0.0, 0.0));
     }
 
     #[test]

@@ -2731,8 +2731,11 @@ impl PowertrainState {
             radiator_leak_rate_kg_s: 0.0,
             clutch_slip_dir: 0,
             clutch_engagement: 1.0,
-            current_gear: 2,
-            target_gear: 2,
+            // Retail `CDriveState::ctor` (`RBR!0x005057f8` `[ebx+0xc] = 1`, `0x00505814` `[esi+0x570] = 1`):
+            // stage spawns and restarts initialize the gearbox in Neutral (`1`), allowing automatic
+            // transmission (`0x005373aa`) to rev to `engage_rpm` before engaging 1st with clutch assist.
+            current_gear: 1,
+            target_gear: 1,
             shift_timer_s: 0.0,
             gear_engaged: true,
             gear_popped_out: false,
@@ -5163,7 +5166,8 @@ pub fn step_powertrain(
     let mut transmitted_clutch_torque_nm = 0.0f32;
     // `A2-O5-2` (`NGP.dll!0x100473b0..0x10047510`): no `0.01` deadband on `clutch_engage`;
     // any positive engagement `(0.0, 1.0]` enters the clutch solver with `clutch_capacity`.
-    let engaged = state.gear_engaged && ratio.abs() > 1e-4 && clutch_engage > 0.0;
+    let in_gear_connected = state.gear_engaged && ratio.abs() > 1e-4;
+    let engaged = in_gear_connected && clutch_engage > 0.0;
 
     let mut clutch_slip_power_w = 0.0f32;
     // Exact `NGP.dll!0x100473b0..0x100476fc` (`A2-O2-7`): clutch torque is capped strictly against
@@ -5209,9 +5213,11 @@ pub fn step_powertrain(
         let t_req = engine_torque_nm * feed_frac + k_lock * omega_slip;
         let clutch_torque = t_req.clamp(-clutch_capacity, clutch_capacity);
 
-        state.clutch_slip_dir = if t_req > clutch_capacity + 1.0 {
+        // Exact `NGP.dll!0x10047425`, `0x100474f6` & `RBR!0x0050941d`, `0x00509516` (`R2-A2-1`):
+        // compare `|t_req| > clutch_capacity` strictly with zero `±1.0 Nm` deadband.
+        state.clutch_slip_dir = if t_req > clutch_capacity {
             1
-        } else if t_req < -clutch_capacity - 1.0 {
+        } else if t_req < -clutch_capacity {
             -1
         } else {
             0
@@ -5221,10 +5227,27 @@ pub fn step_powertrain(
         }
 
         let popped_out = check_gear_torque_overload_popout(cfg, state, damage, clutch_torque);
-        let eff_clutch_torque = if popped_out { 0.0 } else { clutch_torque };
+        let eff_clutch_torque = if popped_out {
+            // Exact `NGP.dll!0x100476cf` & `RBR!0x005095e0` (`R1-A2-1`): clear `clutch_slip_dir`
+            // whenever a gear pops out (`!gear_engaged`).
+            state.clutch_slip_dir = 0;
+            0.0
+        } else {
+            clutch_torque
+        };
         transmitted_clutch_torque_nm = eff_clutch_torque;
 
-        let alpha_eng = (engine_torque_nm - eff_clutch_torque) / i_eng_total;
+        // Exact `NGP.dll!0x100475be` vs `0x100476bf` & `RBR!0x0050961b` vs `0x005095ad` (`R1-A2-1`, `R2-A2-1`):
+        // while the clutch is slipping in an engaged gear (`!popped_out && (clutch_slip_dir != 0 || clutch_capacity <= 0.0)`),
+        // engine acceleration divides strictly by `EngineInertia` (`i_eng`, `+0x664`) — continuous
+        // with `clutch_engage == 0.0` and zero-capacity worn clutch (`clutch_health == 0.0`).
+        // Locked engagement and popout (`!gear_engaged`) couple `EngineInertia + GearBoxInertiaIn` (`i_eng_total`).
+        let eff_inertia = if !popped_out && (state.clutch_slip_dir != 0 || clutch_capacity <= 0.0) {
+            i_eng
+        } else {
+            i_eng_total
+        };
+        let alpha_eng = (engine_torque_nm - eff_clutch_torque) / eff_inertia;
         // Exact `NGP.dll!0x100476bf..0x100476e9` & `RBR!0x005095ad..0x00509660` (`A2-O5-6`):
         // direct `omega += alpha * dt` integration with zero artificial `[0.5/0.65*idle, 1.08/1.12*rev_limit]`
         // clamps (flooring only at `0.0` so stalled/dead engines do not spin backwards).
@@ -5244,7 +5267,13 @@ pub fn step_powertrain(
         }
     } else {
         state.clutch_slip_dir = 0;
-        let alpha_eng = engine_torque_nm / i_eng;
+        // Exact `NGP.dll!0x100475be` vs `0x100476bf..0x100476f7` & `RBR!0x005095ad..0x005095f1`
+        // (`A2-O6-2`): when in-gear with clutch fully open (`in_gear_connected`), engine accelerates
+        // against `EngineInertia` (`i_eng`, `+0x664`) alone; in Neutral (`ratio == 0`) or
+        // `!gear_engaged` (mid-shift/popout), gearbox input shaft spins freely with flywheel so
+        // engine accelerates against `EngineInertia + GearBoxInertiaIn` (`i_eng_total`).
+        let eff_inertia = if in_gear_connected { i_eng } else { i_eng_total };
+        let alpha_eng = engine_torque_nm / eff_inertia;
         state.engine_omega = (state.engine_omega + alpha_eng * dt).max(0.0);
     }
     // Exact retail `RBR!0x00508686..0x00508750 -> 0x00505a10` (`[CDrive+0x1b4]`, `A4-R3-1` /
@@ -7902,6 +7931,284 @@ mod rpl_damage_snapshot_tests {
             "A2-O5-2: clutch_engage=0.005 must transmit torque, got {}",
             out_cl.transmitted_clutch_torque_nm
         );
+
+        // `A2-O6-1` & `R1-A2-2`: `transmitted_clutch_torque_nm` parity across Neutral,
+        // `!gear_engaged`, clutch depressed, actual overload popout (`gear_health`), drive, and overrun.
+        let run_clutch_regime = |gear: usize,
+                                 engaged: bool,
+                                 throttle: f32,
+                                 clutch: f32,
+                                 eng_omega: f32,
+                                 wheel_omega: f32,
+                                 car_speed_mps: f32,
+                                 gear_health_slot: f32| {
+            let mut st = PowertrainState::new(&cfg);
+            st.current_gear = gear;
+            st.target_gear = gear;
+            st.gear_engaged = engaged;
+            st.engine_omega = eng_omega;
+            let mut dmg = VehicleDamageState::default();
+            dmg.gear_health[gear] = gear_health_slot;
+            let out = step_powertrain(
+                &cfg,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    throttle,
+                    clutch,
+                    car_speed_mps,
+                    wheel_omega: [wheel_omega; 4],
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            (st, out)
+        };
+        assert_eq!(run_clutch_regime(1, true, 1.0, 0.0, 400.0, 0.0, 0.0, 1.0).1.transmitted_clutch_torque_nm, 0.0, "Neutral must transmit 0 Nm");
+        assert_eq!(run_clutch_regime(2, false, 1.0, 0.0, 400.0, 0.0, 0.0, 1.0).1.transmitted_clutch_torque_nm, 0.0, "!gear_engaged must transmit 0 Nm");
+        assert_eq!(run_clutch_regime(2, true, 1.0, 1.0, 400.0, 0.0, 0.0, 1.0).1.transmitted_clutch_torque_nm, 0.0, "full clutch depression must transmit 0 Nm");
+        assert!(run_clutch_regime(2, true, 0.0, 0.0, 300.0, 45.0, 15.0, 1.0).1.transmitted_clutch_torque_nm < -10.0, "overrun (wheels driving slower engine) must transmit negative torque");
+        let (st_pop, out_pop) = run_clutch_regime(2, true, 1.0, 0.0, 600.0, 0.0, 5.0, 0.001);
+        assert!(
+            st_pop.gear_popped_out,
+            "R1-A2-2: degraded gear_health[2]=0.001 under full launch torque MUST trigger gear popout"
+        );
+        assert_eq!(
+            out_pop.transmitted_clutch_torque_nm, 0.0,
+            "A2-O6-1: popped-out gear must zero transmitted clutch torque"
+        );
+        assert_eq!(
+            st_pop.clutch_slip_dir, 0,
+            "R1-A2-1: popped-out gear must reset clutch_slip_dir to 0 (NGP.dll!0x100476cf)"
+        );
+
+        // `A2-O6-2` & `R1-A2-1` (`NGP.dll!0x100475be` vs `0x100476bf`, `RBR!0x0050961b` vs `0x005095ad`):
+        // Neutral and `!gear_engaged` divide by `EngineInertia + GearBoxInertiaIn` (`0.1 + 0.1 = 0.2`),
+        // whereas in-gear with clutch depressed OR slipping (`clutch = 0.9999`) divides by
+        // `EngineInertia` (`0.1`) alone -> continuous 2.0x ratio with zero discontinuity at `clutch = 1.0`.
+        let mut cfg_in = cfg.clone();
+        cfg_in.engine.inertia = 0.1;
+        cfg_in.drive.gearbox_inertia_in = 0.1;
+        let step_omega_delta = |gear: usize, engaged: bool, clutch: f32| -> f32 {
+            let mut st = PowertrainState::new(&cfg_in);
+            st.current_gear = gear;
+            st.target_gear = gear;
+            st.gear_engaged = engaged;
+            st.engine_omega = 300.0;
+            let mut dmg = VehicleDamageState::default();
+            let _ = step_powertrain(
+                &cfg_in,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    throttle: 1.0,
+                    clutch,
+                    wheel_omega: [0.0; 4],
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            st.engine_omega - 300.0
+        };
+        let d_clutch_open = step_omega_delta(2, true, 1.0); // in-gear clutch open -> / 0.1
+        let d_clutch_slip = step_omega_delta(2, true, 0.9999); // in-gear slipping clutch -> / 0.1
+        let d_neutral = step_omega_delta(1, true, 0.0); // Neutral -> / 0.2
+        let d_midshift = step_omega_delta(2, false, 0.0); // !gear_engaged -> / 0.2
+        assert!(
+            d_neutral > 0.1 && (d_clutch_open / d_neutral - 2.0).abs() < 1e-4,
+            "A2-O6-2: in-gear clutch-open ({d_clutch_open:.5}) must be 2.0x Neutral ({d_neutral:.5})"
+        );
+        assert!(
+            (d_clutch_slip / d_clutch_open - 1.0).abs() < 0.02,
+            "R1-A2-1: slipping engaged clutch ({d_clutch_slip:.5}) must stay continuous with open clutch ({d_clutch_open:.5}) using i_eng"
+        );
+        assert!(
+            (d_midshift - d_neutral).abs() < 1e-5,
+            "A2-O6-2: !gear_engaged ({d_midshift:.5}) must match Neutral inertia ({d_neutral:.5})"
+        );
+        // `R2-A2-1`: verify popout tick uses `i_eng_total` (matching Neutral), zero-capacity worn
+        // clutch (`clutch_health == 0.0`) uses `i_eng`, overrun slip uses `i_eng`, and low-torque
+        // `(clutch_capacity, clutch_capacity + 1.0]` continuity uses `i_eng` (no `±1.0 Nm` deadband).
+        {
+            // (a) Popout tick inertia matches Neutral (`i_eng_total`):
+            let mut st_p = PowertrainState::new(&cfg_in);
+            st_p.current_gear = 2;
+            st_p.target_gear = 2;
+            st_p.gear_engaged = true;
+            st_p.engine_omega = 300.0;
+            let mut dmg_p = VehicleDamageState::default();
+            dmg_p.gear_health[2] = 0.001;
+            let _ = step_powertrain(
+                &cfg_in,
+                &mut st_p,
+                &mut dmg_p,
+                PowertrainStepInput {
+                    throttle: 1.0,
+                    clutch: 0.0,
+                    wheel_omega: [0.0; 4],
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            assert!(st_p.gear_popped_out);
+            let d_pop_tick = st_p.engine_omega - 300.0;
+            assert!(
+                (d_pop_tick - d_neutral).abs() < 1e-5,
+                "R2-A2-1: popout tick ({d_pop_tick:.5}) must divide by i_eng_total matching Neutral ({d_neutral:.5})"
+            );
+
+            // (b) Worn zero-capacity clutch (`clutch_health == 0.0`) with pedal released uses `i_eng`
+            //     even when `t_req == 0.0` (`clutch_slip_dir == 0`), genuinely discriminating
+            //     `|| clutch_capacity <= 0.0` (`R3-A2-1`).
+            let mut cfg_z = cfg_in.clone();
+            cfg_z.mass = 0.0;
+            cfg_z.drive.gearbox_inertia_out = 0.0;
+            for w in &mut cfg_z.wheels {
+                w.spin_inertia = 0.0;
+            }
+            let ratio_z = cfg_z.drive.total_ratio(2);
+            let mut st_w = PowertrainState::new(&cfg_z);
+            st_w.current_gear = 2;
+            st_w.target_gear = 2;
+            st_w.gear_engaged = true;
+            st_w.engine_omega = 300.0;
+            let mut dmg_w = VehicleDamageState {
+                clutch_health: 0.0,
+                ..VehicleDamageState::default()
+            };
+            let _ = step_powertrain(
+                &cfg_z,
+                &mut st_w,
+                &mut dmg_w,
+                PowertrainStepInput {
+                    throttle: 1.0,
+                    clutch: 0.0,
+                    wheel_omega: [300.0 / ratio_z; 4],
+                    dt: 1.0 / 300.0,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            assert_eq!(
+                st_w.clutch_slip_dir, 0,
+                "R3-A2-1 setup: feed_frac==0 & omega_slip==0 must produce t_req==0 (clutch_slip_dir==0)"
+            );
+            let d_worn = st_w.engine_omega - 300.0;
+            assert!(
+                (d_worn - d_clutch_open).abs() < 1e-5,
+                "R2-A2-1 / R3-A2-1: zero-capacity worn clutch with clutch_slip_dir==0 ({d_worn:.5}) must divide by i_eng matching clutch-open ({d_clutch_open:.5})"
+            );
+
+            // (c) Overrun slip (`t_req < -clutch_capacity`) uses `i_eng` with `clutch_slip_dir == -1`:
+            let ratio_1 = cfg_in.drive.total_ratio(2);
+            let wheel_ov = 45.0; // shaft_omega >> 300 rad/s -> strong overrun slip
+            let step_ov = |clutch: f32| {
+                let mut st = PowertrainState::new(&cfg_in);
+                st.current_gear = 2;
+                st.target_gear = 2;
+                st.gear_engaged = true;
+                st.engine_omega = 300.0;
+                let mut dmg = VehicleDamageState::default();
+                let _ = step_powertrain(
+                    &cfg_in,
+                    &mut st,
+                    &mut dmg,
+                    PowertrainStepInput {
+                        throttle: 0.0,
+                        clutch,
+                        car_speed_mps: 15.0,
+                        wheel_omega: [wheel_ov; 4],
+                        dt: 1.0 / 300.0,
+                        ..PowertrainStepInput::default()
+                    },
+                );
+                (st.engine_omega - 300.0, st.clutch_slip_dir)
+            };
+            let (d_ov_open, _) = step_ov(1.0);
+            let (d_ov_slip, ov_dir) = step_ov(0.9999);
+            assert_eq!(ov_dir, -1, "R2-A2-1: overrun slip must set clutch_slip_dir = -1");
+            assert!(
+                d_ov_open < -0.01 && (d_ov_slip / d_ov_open - 1.0).abs() < 0.05,
+                "R2-A2-1: overrun slipping clutch ({d_ov_slip:.5}) must stay continuous with clutch-open ({d_ov_open:.5}) using i_eng"
+            );
+
+            // (d) Low-torque symmetric `(clutch_capacity, clutch_capacity + 1.0]` AND
+            //     `[-clutch_capacity - 1.0, -clutch_capacity)` continuity (`R2-A2-1`, `R3-A2-2`):
+            // Bisect `throttle` in `[0.0, 1.0]` at matched shaft speed (`omega_slip == 0`) for both
+            // `+0.60 Nm` (drive) and `-0.60 Nm` (overrun) while `clutch = 0.9999` gives
+            // `clutch_capacity <= 0.25 Nm`.
+            let shaft_matched = 300.0 / ratio_1;
+            let eval_open_torque = |th: f32| -> (f32, f32) {
+                let mut st_hi = PowertrainState::new(&cfg_in);
+                st_hi.current_gear = 2;
+                st_hi.target_gear = 2;
+                st_hi.gear_engaged = true;
+                st_hi.engine_omega = 300.0;
+                let mut dmg_hi = VehicleDamageState::default();
+                let out_open = step_powertrain(
+                    &cfg_in,
+                    &mut st_hi,
+                    &mut dmg_hi,
+                    PowertrainStepInput {
+                        throttle: th,
+                        clutch: 1.0,
+                        wheel_omega: [shaft_matched; 4],
+                        dt: 1.0 / 300.0,
+                        ..PowertrainStepInput::default()
+                    },
+                );
+                (out_open.engine_torque_nm, st_hi.engine_omega - 300.0)
+            };
+            for (target_t, expected_dir, label) in [
+                (0.60f32, 1i8, "positive drive"),
+                (-0.60f32, -1i8, "negative overrun"),
+            ] {
+                let (mut lo_th, mut hi_th) = (0.0f32, 1.0f32);
+                for _ in 0..28 {
+                    let mid = 0.5 * (lo_th + hi_th);
+                    if eval_open_torque(mid).0 < target_t {
+                        lo_th = mid;
+                    } else {
+                        hi_th = mid;
+                    }
+                }
+                let th_mid = 0.5 * (lo_th + hi_th);
+                let (eng_t, d_open_lo) = eval_open_torque(th_mid);
+                assert!(
+                    (eng_t - target_t).abs() < 0.15,
+                    "R2-A2-1 / R3-A2-2 setup ({label}): bisected eng_t must land near {target_t:.2} Nm, got {eng_t:.4}"
+                );
+                let mut st_sl = PowertrainState::new(&cfg_in);
+                st_sl.current_gear = 2;
+                st_sl.target_gear = 2;
+                st_sl.gear_engaged = true;
+                st_sl.engine_omega = 300.0;
+                let mut dmg_sl = VehicleDamageState::default();
+                let out_sl = step_powertrain(
+                    &cfg_in,
+                    &mut st_sl,
+                    &mut dmg_sl,
+                    PowertrainStepInput {
+                        throttle: th_mid,
+                        clutch: 0.9999,
+                        wheel_omega: [shaft_matched; 4],
+                        dt: 1.0 / 300.0,
+                        ..PowertrainStepInput::default()
+                    },
+                );
+                let d_sl_lo = st_sl.engine_omega - 300.0;
+                let expected_d_i_eng =
+                    (eng_t - out_sl.transmitted_clutch_torque_nm) / 0.1 * (1.0 / 300.0);
+                assert_eq!(
+                    st_sl.clutch_slip_dir, expected_dir,
+                    "R2-A2-1 / R3-A2-2 ({label}): eng_t={eng_t:.3} exceeding ±clutch_cap must set clutch_slip_dir={expected_dir}"
+                );
+                assert!(
+                    (d_sl_lo - expected_d_i_eng).abs() < 1e-4
+                        && d_open_lo * (expected_dir as f32) > 0.0,
+                    "R2-A2-1 / R3-A2-2 ({label}): low-torque slip (eng_t={eng_t:.3}) must divide by i_eng ({expected_d_i_eng:.5}), got {d_sl_lo:.5}"
+                );
+            }
+        }
 
         // `A2-O5-3` (`RBR!0x005375b0`): auto_clutch must update `auto_clutch_pedal` even in Neutral:
         // (a) Neutral revving above `base_hi` must slew `auto_clutch_pedal` down from `1.0`;

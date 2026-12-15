@@ -590,10 +590,10 @@ impl Default for VehicleState {
             has_turbo: false,
             intake_pressure_pa: 101_300.0,
             clutch_engagement: 0.0,
-            gear_idx: 2,
-            trans_gear_pinion_teeth: 13,
+            gear_idx: 1,
+            trans_gear_pinion_teeth: 0,
             trans_final_drive_pinion_teeth: 9,
-            target_gear: 2,
+            target_gear: 1,
             gear_engaged: true,
             gear_popout_rattle_rads: 0.0,
             torque_cut_active: false,
@@ -1149,6 +1149,9 @@ impl VehicleSim {
         self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        if !self.powertrain.gear_engaged || self.powertrain.current_gear == 1 {
+            self.state.transmitted_clutch_torque_nm = 0.0;
+        }
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         if let Some(tyre) = tyre_override {
             self.tyre = tyre;
@@ -1765,8 +1768,10 @@ impl VehicleSim {
             self.powertrain.boost_bar = 0.0;
             self.powertrain.clutch_slip_dir = 0;
             self.powertrain.clutch_engagement = 1.0;
-            self.powertrain.current_gear = 2;
-            self.powertrain.target_gear = 2;
+            // Retail `rbr_car_recover_to_driveline` (`RBR!0x004e6e6c`: `push 1; call 0x506840`,
+            // `A2-O6-4`): Call-for-Help recovery places the gearbox in Neutral (`1`), NOT 1st (`2`).
+            self.powertrain.current_gear = 1;
+            self.powertrain.target_gear = 1;
             self.powertrain.shift_timer_s = 0.0;
             self.powertrain.gear_engaged = true;
             self.powertrain.gear_popped_out = false;
@@ -2056,6 +2061,9 @@ impl VehicleSim {
         self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        if !self.powertrain.gear_engaged || self.powertrain.current_gear == 1 {
+            self.state.transmitted_clutch_torque_nm = 0.0;
+        }
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
@@ -2138,6 +2146,9 @@ impl VehicleSim {
         self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        if !self.powertrain.gear_engaged || self.powertrain.current_gear == 1 {
+            self.state.transmitted_clutch_torque_nm = 0.0;
+        }
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
@@ -2423,6 +2434,7 @@ impl VehicleSim {
                 self.wheel_tyres[i].tread_depth,
                 self.state.wheels[i].spin_angle,
                 self.state.damage.rim_quadrant_damage[i],
+                self.state.damage.rim_axial_quadrant_damage[i],
             );
             let r_wheel = if self.wheel_tyres[i].carcass_radius.is_finite()
                 && self.wheel_tyres[i].tread_depth.is_finite()
@@ -2677,13 +2689,21 @@ impl VehicleSim {
                     let c_tyre = 0.25 * (2.0 * (k_tyre * wcfg.unsprung_mass.max(10.0)).sqrt());
                     let f_tyre_normal =
                         (tyre_defl * k_tyre + v_tyre_comp * c_tyre).clamp(0.0, safe_mass * 45.0);
-                    if rim_bottomed[i] && f_tyre_normal > axle_dmg_low_n {
+                    let rim_wheel_scale = crate::damage_graph::DamageDifficulty::from_u8(
+                        self.state.damage.damage_difficulty,
+                    )
+                    .wheel_scale();
+                    let scaled_rim_normal = f_tyre_normal * rim_wheel_scale;
+                    if rim_bottomed[i]
+                        && rim_wheel_scale > 0.0
+                        && scaled_rim_normal > axle_dmg_low_n
+                    {
                         let q = ((self.state.wheels[i]
                             .spin_angle
                             .rem_euclid(std::f32::consts::TAU)
                             * (4.0 / std::f32::consts::TAU)) as usize)
                             & 3;
-                        let dmg_step = ((f_tyre_normal - axle_dmg_low_n) * axle_dmg_inv_span)
+                        let dmg_step = ((scaled_rim_normal - axle_dmg_low_n) * axle_dmg_inv_span)
                             .clamp(0.0, 1.0)
                             * 0.15
                             * dt;
@@ -3465,6 +3485,9 @@ impl VehicleSim {
         self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
+        if !self.powertrain.gear_engaged || self.powertrain.current_gear == 1 {
+            self.state.transmitted_clutch_torque_nm = 0.0;
+        }
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
         self.state.torque_cut_active = self.powertrain.torque_cut_timer_s > 0.0;
         self.state.engine_temp_k = self.powertrain.engine_temp_k;
@@ -3734,7 +3757,8 @@ pub fn compute_wheel_rim_floor_radii(
     carcass_radius: f32,
     tread_depth: f32,
     spin_angle: f32,
-    quad_dmg: [f32; 4],
+    radial_quad_dmg: [f32; 4],
+    axial_quad_dmg: [f32; 4],
 ) -> (f32, f32) {
     let r_wheel = if carcass_radius.is_finite() && tread_depth.is_finite() {
         (carcass_radius + tread_depth).clamp(0.18, 0.60)
@@ -3753,19 +3777,26 @@ pub fn compute_wheel_rim_floor_radii(
     let q0 = (q_f as usize) & 3;
     let q1 = (q0 + 1) & 3;
     let frac = (q_f - q_f.floor()).clamp(0.0, 1.0);
-    let d0 = if quad_dmg[q0].is_finite() {
-        quad_dmg[q0].clamp(0.0, 1.0)
-    } else {
-        0.0
+    let interp_quad = |arr: [f32; 4]| -> f32 {
+        let d0 = if arr[q0].is_finite() {
+            arr[q0].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d1 = if arr[q1].is_finite() {
+            arr[q1].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        d0 + (d1 - d0) * frac
     };
-    let d1 = if quad_dmg[q1].is_finite() {
-        quad_dmg[q1].clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let dmg0 = d0 + (d1 - d0) * frac;
+    // Exact `RBR!0x00539719..0x0053978b` (`A2-O6-3`): `center_min` (`[esi+0xd70]`) reads radial
+    // `[CWheelDamage+0x14]`, while `shoulder_min` (`[esi+0xd74]`) reads axial `[CWheelDamage+0x24]`
+    // interpolating toward `[0x795e50] = 0.0f` with NO `0.05 m` floor.
+    let dmg0 = interp_quad(radial_quad_dmg);
+    let dmg1 = interp_quad(axial_quad_dmg);
     let center_min = rim_intact + (rim_collapsed - rim_intact) * dmg0;
-    let shoulder_min = ((1.0 - dmg0) * rim_intact).max(0.05);
+    let shoulder_min = ((1.0 - dmg1) * rim_intact).max(0.0);
     (center_min, shoulder_min)
 }
 
@@ -3887,7 +3918,7 @@ pub fn probe_wheel_three_ray_contact(
         0.15f32.min(safe_eff_r)
     };
     let safe_s_min = if shoulder_min_r.is_finite() {
-        shoulder_min_r.clamp(0.05, safe_eff_r)
+        shoulder_min_r.clamp(0.0, safe_eff_r)
     } else {
         0.15f32.min(safe_eff_r)
     };
@@ -4360,7 +4391,9 @@ mod snapshot_tests {
             Vec3::new(0.0, 0.0, 0.2),
             Vec3::NEG_Y,
         );
-        // Accelerate to ~10 m/s in 1st gear.
+        // Accelerate to ~10 m/s in 1st gear (explicitly engaged from retail Neutral spawn).
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
         for _ in 0..300 {
             sim.step_fixed_once(
                 &stage,
@@ -4440,6 +4473,8 @@ mod snapshot_tests {
         for _ in 0..120 {
             sim_wot.step_fixed_once(&stage, CarInputs::default());
         }
+        sim_wot.powertrain.current_gear = 2;
+        sim_wot.powertrain.target_gear = 2;
         sim_wot.state.angular_vel_phys = Vec3::ZERO;
         for _ in 0..30 {
             sim_wot.step_fixed_once(
@@ -4725,15 +4760,20 @@ mod snapshot_tests {
         use rbr_formats::col::{Aabb, BvhNode, BvhNodeKind, ColChunk, ColFile, ColTriangle};
         use rbr_formats::mat::{MaterialMapTile, MaterialSet};
 
-        // P-1a: 4-quadrant rim-floor clamp (`NGP!0x1003f640` + `RBR!0x005396e0`).
-        let (c_intact, s_intact) = compute_wheel_rim_floor_radii(0.115, 0.200, 0.0, [0.0; 4]);
+        // P-1a: 4-quadrant rim-floor clamp (`NGP!0x1003f640` + `RBR!0x005396e0`, `A2-O6-3`).
+        let (c_intact, s_intact) = compute_wheel_rim_floor_radii(0.115, 0.200, 0.0, [0.0; 4], [0.0; 4]);
         assert!((c_intact - 0.20).abs() < 1e-5, "delta=0 intact rim floor must be 0.20 m, got {c_intact}");
         assert!((s_intact - 0.20).abs() < 1e-5);
-        let (c_coll, s_coll) = compute_wheel_rim_floor_radii(0.115, 0.200, 0.0, [1.0; 4]);
-        assert!((c_coll - 0.15).abs() < 1e-5, "delta=0 collapsed rim floor must be 0.15 m, got {c_coll}");
-        assert!(s_coll <= 0.051);
+        // Radial-only damage lowers `center_min` (`0.15 m`) without lowering `shoulder_min` (`0.20 m`).
+        let (c_rad, s_rad) = compute_wheel_rim_floor_radii(0.115, 0.200, 0.0, [1.0; 4], [0.0; 4]);
+        assert!((c_rad - 0.15).abs() < 1e-5, "delta=0 collapsed radial floor must be 0.15 m, got {c_rad}");
+        assert!((s_rad - 0.20).abs() < 1e-5, "A2-O6-3: radial-only damage must leave shoulder_min intact at 0.20 m, got {s_rad}");
+        // Axial-only damage lowers `shoulder_min` all the way to `0.0 m` (no `0.05 m` floor) without lowering `center_min`.
+        let (c_ax, s_ax) = compute_wheel_rim_floor_radii(0.115, 0.200, 0.0, [0.0; 4], [1.0; 4]);
+        assert!((c_ax - 0.20).abs() < 1e-5, "A2-O6-3: axial-only damage must leave center_min intact at 0.20 m, got {c_ax}");
+        assert!(s_ax.abs() < 1e-5, "A2-O6-3: full axial damage must reach 0.0 m shoulder_min (no 0.05 floor), got {s_ax}");
         // Larger wheel (`r_wheel = 0.345 -> delta = +0.030`): intact=0.23, collapsed=0.18.
-        let (c_big, _) = compute_wheel_rim_floor_radii(0.125, 0.220, 0.0, [0.0; 4]);
+        let (c_big, _) = compute_wheel_rim_floor_radii(0.125, 0.220, 0.0, [0.0; 4], [0.0; 4]);
         assert!((c_big - 0.23).abs() < 1e-5, "delta=+0.03 intact rim floor must be 0.23 m, got {c_big}");
 
         // P-1b: 3-ray shoulder contact (`0x00539180`, `0x0053d520`, `0x00539290`) catches a kerb
@@ -5005,12 +5045,14 @@ mod snapshot_tests {
             0.115,
             0.20,
             std::f32::consts::FRAC_PI_2 - 0.001,
+            [0.0; 4],
             [0.0, 1.0, 0.0, 0.0],
         );
         let (_, s_after) = compute_wheel_rim_floor_radii(
             0.115,
             0.20,
             std::f32::consts::FRAC_PI_2 + 0.001,
+            [0.0; 4],
             [0.0, 1.0, 0.0, 0.0],
         );
         assert!(
@@ -5019,9 +5061,9 @@ mod snapshot_tests {
         );
         // D2-R2-2: Small-wheel NGP car (`Fiat 126`: carcass 0.228 + tread 0.007 = 0.235 m)
         // must yield `center_min = 0.120 m`, and `NaN` quad_dmg must stay finite without panicking!
-        let (c_126, _) = compute_wheel_rim_floor_radii(0.228, 0.007, 0.0, [0.0; 4]);
+        let (c_126, _) = compute_wheel_rim_floor_radii(0.228, 0.007, 0.0, [0.0; 4], [0.0; 4]);
         assert!((c_126 - 0.120).abs() < 1e-5, "Fiat 126 rim floor must be 0.120 m, got {c_126}");
-        let (c_nan, s_nan) = compute_wheel_rim_floor_radii(0.308, 0.007, 0.0, [f32::NAN; 4]);
+        let (c_nan, s_nan) = compute_wheel_rim_floor_radii(0.308, 0.007, 0.0, [f32::NAN; 4], [f32::NAN; 4]);
         assert!(c_nan.is_finite() && s_nan.is_finite());
 
         // D2-3: Single-shoulder-only averages 0.5*(eff_r + d_s), and NaN tyre_width still probes shoulders cleanly.
@@ -6698,8 +6740,12 @@ mod snapshot_tests {
             Vec3::NEG_Y,
         );
         assert_eq!(
-            sim.state.trans_gear_pinion_teeth, 12,
-            "R1-A2-2: VehicleSim::new must sync 1st-gear pinion teeth immediately (got {})",
+            sim.state.gear_idx, 1,
+            "CDriveState::ctor (0x005057f8) initializes gearbox in Neutral (1)"
+        );
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 0,
+            "R1-A2-2: Neutral spawn reports 0 gear pinion teeth (got {})",
             sim.state.trans_gear_pinion_teeth
         );
         assert_eq!(
@@ -6707,16 +6753,160 @@ mod snapshot_tests {
             "R1-A2-2: VehicleSim::new must sync final-drive pinion teeth immediately (got {})",
             sim.state.trans_final_drive_pinion_teeth
         );
+        // Engaging 1st gear immediately syncs 1st-gear pinion teeth (`12`), and reset restores Neutral (`0`).
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
+        sim.step_fixed_once(&stage, CarInputs::default());
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 12,
+            "R1-A2-2: 1st gear must sync 12 pinion teeth"
+        );
         sim.state.trans_gear_pinion_teeth = 99;
         sim.state.trans_final_drive_pinion_teeth = 99;
         sim.reset(&stage);
         assert_eq!(
-            sim.state.trans_gear_pinion_teeth, 12,
-            "R1-A2-2: VehicleSim::reset must re-sync 1st-gear pinion teeth"
+            sim.state.trans_gear_pinion_teeth, 0,
+            "R1-A2-2: VehicleSim::reset restores Neutral (0 gear pinion teeth)"
         );
         assert_eq!(
             sim.state.trans_final_drive_pinion_teeth, 63,
             "R1-A2-2: VehicleSim::reset must re-sync final-drive pinion teeth"
+        );
+    }
+
+    #[test]
+    fn outer_r6_a2_o6_1_3_4_stale_clutch_torque_rim_damage_difficulty_and_cfh_neutral() {
+        let empty = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "outer_r6_vehicle".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        let stage = flat_test_stage(0);
+        let mut sim = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+
+        // `A2-O6-1`: `select_gear`, `apply_direct_gear_gate`, and `apply_setup` immediately zero
+        // stale `state.transmitted_clutch_torque_nm` when Neutral or `!gear_engaged` without
+        // waiting for a physics substep (e.g. Reverse lockout dropping to Neutral at speed > 3 m/s).
+        sim.state.forward_speed_mps = 10.0;
+        sim.state.transmitted_clutch_torque_nm = 250.0;
+        sim.select_gear(0);
+        assert_eq!(sim.state.gear_idx, 1);
+        assert_eq!(
+            sim.state.transmitted_clutch_torque_nm, 0.0,
+            "A2-O6-1: select_gear dropping to Neutral must zero stale transmitted_clutch_torque_nm"
+        );
+        sim.state.transmitted_clutch_torque_nm = 180.0;
+        let _ = sim.apply_direct_gear_gate(Some(0));
+        assert_eq!(
+            sim.state.transmitted_clutch_torque_nm, 0.0,
+            "A2-O6-1: apply_direct_gear_gate dropping to Neutral must zero stale transmitted_clutch_torque_nm"
+        );
+        sim.state.transmitted_clutch_torque_nm = 140.0;
+        let cur_setup = sim.config.extract_setup();
+        sim.apply_setup(&cur_setup, None);
+        assert_eq!(
+            sim.state.transmitted_clutch_torque_nm, 0.0,
+            "A2-O6-1: apply_setup while in Neutral must zero stale transmitted_clutch_torque_nm"
+        );
+
+        // `A2-O6-4`: Call-for-Help (`reset_to_pose(..., false)`) puts gearbox into retail Neutral (1).
+        sim.select_gear(5);
+        sim.reset_to_pose(&stage, Vec3::ZERO, Vec3::NEG_Y, false);
+        assert_eq!(
+            sim.state.gear_idx, 1,
+            "A2-O6-4: CFH reset_to_pose must set Neutral (1) per RBR!0x004e6e6c -> 0x506840(1)"
+        );
+        assert_eq!(sim.state.target_gear, 1);
+        assert_eq!(sim.state.trans_gear_pinion_teeth, 0);
+
+        // `A2-O6-3` (part 2): `probe_wheel_three_ray_contact` allows `shoulder_min_r == 0.0`
+        // without clamping up to `0.05 m`.
+        let (_, _, d_contact, bottomed) = probe_wheel_three_ray_contact(
+            &stage,
+            Vec3::new(0.0, 0.0, 0.02),
+            Vec3::X,
+            Vec3::Z,
+            0.20,
+            0.315,
+            0.15,
+            0.0,
+        )
+        .expect("ground hit");
+        assert!(!bottomed, "A2-O6-3: at z=0.02 with shoulder_min=0.0, shoulder rays must not bottom");
+        let (_, _, d_clamped_05, bottomed_05) = probe_wheel_three_ray_contact(
+            &stage,
+            Vec3::new(0.0, 0.0, 0.02),
+            Vec3::X,
+            Vec3::Z,
+            0.20,
+            0.315,
+            0.15,
+            0.05,
+        )
+        .expect("ground hit 0.05");
+        assert!(bottomed_05);
+        assert!(
+            d_contact < 0.025 && d_clamped_05 >= 0.049,
+            "A2-O6-3: shoulder_min=0.0 must stay below 0.025 (not clamp to 0.05): d={d_contact:.4} vs d05={d_clamped_05:.4}"
+        );
+
+        // `A2-O6-3` (part 3): `DamageDifficulty::Off` prevents rim bottoming damage accumulation.
+        let mut sim_off = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::NEG_Y,
+        );
+        sim_off.set_damage_difficulty(crate::damage_graph::DamageDifficulty::Off);
+        sim_off.state.linear_vel_phys = Vec3::new(0.0, 0.0, -18.0);
+        let mut sim_real = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::NEG_Y,
+        );
+        sim_real.set_damage_difficulty(crate::damage_graph::DamageDifficulty::Realistic);
+        sim_real.state.linear_vel_phys = Vec3::new(0.0, 0.0, -18.0);
+        for _ in 0..80 {
+            sim_off.step_fixed(&stage, CarInputs::default(), 1.0 / 300.0);
+            sim_real.step_fixed(&stage, CarInputs::default(), 1.0 / 300.0);
+        }
+        let max_off = sim_off
+            .state
+            .damage
+            .rim_quadrant_damage
+            .iter()
+            .flatten()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let max_real = sim_real
+            .state
+            .damage
+            .rim_quadrant_damage
+            .iter()
+            .flatten()
+            .copied()
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            max_off, 0.0,
+            "A2-O6-3: DamageDifficulty::Off must prevent rim_quadrant_damage (got {max_off})"
+        );
+        assert!(
+            max_real > 0.0,
+            "A2-O6-3: discriminating heavy drop under Realistic must accumulate rim_quadrant_damage"
         );
     }
 }

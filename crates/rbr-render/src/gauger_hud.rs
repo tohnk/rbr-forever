@@ -186,6 +186,25 @@ pub fn round_half_up_i32(v: f32) -> i32 {
     }
 }
 
+/// Formats stage time strictly matching `GaugerPlugin.dll!0x10004ea0..0x10004f7b` (`A5-O6-5`):
+/// half-up rounded `ms = round_half_up(t * 1000) % 1000` alongside independent `floor(t) % 60`
+/// seconds and `floor(t / 60) % 100` minutes (preserving retail's `59.9999 -> 00:59.000`
+/// rollover quirk per Stage A 1:1 fidelity; logged in `stage-b-backlog.md`).
+///
+/// Provenance: gauger_plugin_dll:0x10004ea0, gauger_plugin_dll:0x10004f00
+#[must_use]
+pub fn format_gauger_time(stage_time_s: f32) -> String {
+    let t = if stage_time_s.is_finite() {
+        stage_time_s.clamp(0.0, 2_000_000.0)
+    } else {
+        0.0
+    };
+    let ms = round_half_up_i32(t * 1000.0).rem_euclid(1000);
+    let secs = (t.floor() as i32).rem_euclid(60);
+    let mins = ((t * (1.0f32 / 60.0f32)).floor() as i32).rem_euclid(100);
+    format!("Time  {mins:02}:{secs:02}.{ms:03}")
+}
+
 /// Computes the exact number of lit shift-up LEDs (`0..=N`) matching `GaugerPlugin.dll!0x10004239`.
 #[must_use]
 pub fn compute_shift_lights_lit(cfg: &GaugerConfig, rpm: f32) -> usize {
@@ -485,11 +504,7 @@ pub(crate) fn emit_gauger_hud(
                     b.rect(x0, y0, gl, gw, bar_col);
                 }
                 if draw_text {
-                    let total_ms = (input.stage_time_s.max(0.0) * 1000.0).round() as u64;
-                    let mins = (total_ms / 60_000) % 100;
-                    let secs = (total_ms / 1_000) % 60;
-                    let ms = total_ms % 1_000;
-                    let txt = format!("Time  {mins:02}:{secs:02}.{ms:03}");
+                    let txt = format_gauger_time(input.stage_time_s);
                     font_style.draw_centered(
                         b,
                         x0 + (gl + nw) * 0.5,
@@ -999,5 +1014,17 @@ mod tests {
                 "A5-O2-3: {ch:?} trailing space must keep '%' ~1 monospace cell left of digit_width edge ({r:.2} vs edge {num_right_edge:.2}, cell={cell_w:.2})"
             );
         }
+    }
+
+    #[test]
+    fn a5_o6_5_gauger_time_matches_retail_independent_half_up_ms_and_floor_secs() {
+        assert_eq!(format_gauger_time(0.0), "Time  00:00.000");
+        assert_eq!(format_gauger_time(12.3445), "Time  00:12.345");
+        assert_eq!(format_gauger_time(12.3455), "Time  00:12.346");
+        // Retail `GaugerPlugin.dll!0x10004f00..0x10004f7b`: `ms` rounds half-up modulo 1000
+        // independently of `floor(t) % 60` (`59.9999 -> "00:59.000"`).
+        assert_eq!(format_gauger_time(59.9999), "Time  00:59.000");
+        assert_eq!(format_gauger_time(60.0), "Time  01:00.000");
+        assert_eq!(format_gauger_time(f32::NAN), "Time  00:00.000");
     }
 }

@@ -1335,6 +1335,8 @@ pub struct DriverProfile {
     /// Persisted retail onboard/chase preferred camera mode (`{1=Chase, 3=Bumper, 4=Bonnet, 5=Cockpit}`,
     /// `RBR!0x00566340`, default `4`).
     pub preferred_camera_mode: u8,
+    /// Per-profile gearbox & transmission settings (`RAEG` `'GEAR'` chunk, `RBR!0x00589080`).
+    pub gear_settings: RbrGearSettings,
     /// Car & stage unlock flags (`1` = unlocked).
     pub unlocked_mask: [u8; PROFILE_UNLOCK_SLOT_COUNT],
     /// Pending newly unlocked item IDs queued by `unlock_item` (`RBR!0x0059a250`, `[esi+0x11c0]`).
@@ -1393,6 +1395,7 @@ impl DriverProfile {
             total_distance_km: 0.0,
             school_medals,
             preferred_camera_mode: 4,
+            gear_settings: RbrGearSettings::default(),
             unlocked_mask,
             pending_unlock_ids: Vec::new(),
             source_path: None,
@@ -1541,6 +1544,10 @@ impl DriverProfile {
              UnlockedCount = {}\n\
              UnlockedItems = {}\n\
              PreferredCameraMode = {}\n\
+             GearAuto = {}\n\
+             GearNeutralLock = {}\n\
+             GearClutchHelp = {}\n\
+             GearProtection = {}\n\
              SchoolMedals = {}\n",
             self.name,
             u8::from(self.mulligatawny_unlocked),
@@ -1561,6 +1568,10 @@ impl DriverProfile {
             } else {
                 4
             },
+            u8::from(self.gear_settings.auto_gears),
+            u8::from(self.gear_settings.neutral_lock),
+            u8::from(self.gear_settings.clutch_help),
+            u8::from(self.gear_settings.gear_protection),
             medals_csv,
         );
         crate::ini::write_atomic_bytes(path, out.as_bytes())
@@ -1578,6 +1589,9 @@ impl DriverProfile {
         // and player 0 default camera mode from binary `.rbr` profiles.
         if let Some(pn) = parsed.pacenotes {
             prof.pacenote_lead_s = pn.callout_lead_s;
+        }
+        if let Some(gears) = parsed.gears {
+            prof.gear_settings = gears;
         }
         if let Ok(mode) = u8::try_from(parsed.player_camera_modes[0])
             && matches!(mode, 1 | 3 | 4 | 5)
@@ -1637,6 +1651,18 @@ impl DriverProfile {
             && matches!(mode, 1 | 3 | 4 | 5)
         {
             prof.preferred_camera_mode = mode;
+        }
+        if let Some(v) = sec.get_bool("GearAuto") {
+            prof.gear_settings.auto_gears = v;
+        }
+        if let Some(v) = sec.get_bool("GearNeutralLock") {
+            prof.gear_settings.neutral_lock = v;
+        }
+        if let Some(v) = sec.get_bool("GearClutchHelp") {
+            prof.gear_settings.clutch_help = v;
+        }
+        if let Some(v) = sec.get_bool("GearProtection") {
+            prof.gear_settings.gear_protection = v;
         }
         if let Some(csv) = sec.get_unquoted("UnlockedItems") {
             for tok in csv.split(',') {
@@ -2348,6 +2374,97 @@ mod tests {
         let loaded = DriverProfile::load_pro(&tmp).expect("load pro");
         let _ = fs::remove_file(&tmp);
         assert_eq!(loaded.unlocked_mask, p.unlocked_mask);
+    }
+
+    #[test]
+    fn playtest_driver_profile_gear_settings_rbr_hydration_and_pro_roundtrip() {
+        // 1a. Synthetic `.rbr` `RAEG` round-trip (always executes even without external retail assets,
+        //     and sets `neutral_lock: true` + all 4 fields inverted from `RbrGearSettings::default()`!).
+        let synth_gears = RbrGearSettings {
+            auto_gears: true,
+            neutral_lock: true,
+            clutch_help: false,
+            gear_protection: false,
+        };
+        let synth_bin = BinaryRbrProfile {
+            version: 5,
+            game_mode: 0,
+            current_index: 0,
+            entries: vec![BinaryRbrProfileEntry {
+                name: "SynthGear".to_string(),
+                school_medals: [0; RALLY_SCHOOL_LESSON_COUNT],
+                unlocked_mask: [0; PROFILE_UNLOCK_SLOT_COUNT],
+                record_count: 0,
+                raw_w468: 0,
+                raw_counters: [0; 15],
+                raw_records: vec![0u8; 37 * 20],
+            }],
+            has_season: false,
+            pacenotes: None,
+            display: None,
+            camera: None,
+            sound: None,
+            gears: Some(synth_gears),
+            ffb: None,
+            player_camera_modes: [4; 4],
+            header_raw: Vec::new(),
+            input_filters_raw: None,
+            season_tail_raw: Vec::new(),
+        };
+        let synth_prof =
+            DriverProfile::from_rbr_bytes(&synth_bin.encode()).expect("hydrate synthetic .rbr");
+        assert_eq!(
+            synth_prof.gear_settings, synth_gears,
+            "PT-R2-A1-1: DriverProfile::from_rbr_bytes must hydrate all 4 RAEG fields incl. neutral_lock=true"
+        );
+
+        // 1b. Shipped `.rbr` hydration (`pfMULLIGATAWNY.rbr` RAEG: auto=1, neutral_lock=0, clutch_help=0, gear_prot=0).
+        let mull_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/SavedGames/pfMULLIGATAWNY.rbr");
+        if mull_path.is_file() {
+            let raw = fs::read(&mull_path).expect("read pfMULLIGATAWNY.rbr");
+            let prof = DriverProfile::from_rbr_bytes(&raw).expect("hydrate pfMULLIGATAWNY.rbr");
+            assert_eq!(
+                prof.gear_settings,
+                RbrGearSettings {
+                    auto_gears: true,
+                    neutral_lock: false,
+                    clutch_help: false,
+                    gear_protection: false,
+                },
+                "PT-R1-A1-1: DriverProfile::from_rbr_bytes must hydrate all 4 RAEG gear_settings fields"
+            );
+        }
+
+        // 2. `.pro` INI round-trip preserves explicit `0`/`false` overriding `true` defaults,
+        //    and missing Gear* keys preserve `RbrGearSettings::default()`.
+        let mut p = DriverProfile::new("GearRoundTrip");
+        p.gear_settings = RbrGearSettings {
+            auto_gears: true,
+            neutral_lock: true,
+            clutch_help: false,
+            gear_protection: false,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_test_gear_roundtrip_{}.pro",
+            std::process::id()
+        ));
+        p.save_pro(&tmp).expect("save pro with gear_settings");
+        let loaded = DriverProfile::load_pro(&tmp).expect("load pro with gear_settings");
+        assert_eq!(
+            loaded.gear_settings, p.gear_settings,
+            "PT-R1-A1-1: save_pro/load_pro must round-trip all 4 Gear* keys"
+        );
+
+        // Missing Gear* keys must retain RbrGearSettings::default() (clutch_help=true, gear_protection=true).
+        fs::write(&tmp, "[Profile]\nName = LegacyNoGearKeys\n").expect("write legacy pro");
+        let legacy = DriverProfile::load_pro(&tmp).expect("load legacy pro");
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(
+            legacy.gear_settings,
+            RbrGearSettings::default(),
+            "PT-R1-A1-1: missing Gear* keys in .pro must retain RbrGearSettings::default()"
+        );
     }
 
     #[test]

@@ -180,6 +180,8 @@ fn unified_gear_admission_cancels_shifts_and_locks_out_reverse_once_per_attempt(
 
     // 1. Cancel pending shift back to current gear BEFORE disengagement -> immediate clean cancel.
     let mut pt = PowertrainState::new(&cfg);
+    pt.current_gear = 2;
+    pt.target_gear = 2;
     let mut dmg = VehicleDamageState::default();
     pt.request_shift(3);
     assert_eq!((pt.current_gear, pt.target_gear, pt.gear_engaged), (2, 3, true));
@@ -743,6 +745,8 @@ fn tier2_binary_fidelity_isa_damage_brake_flywheel_handbrake_viscous() {
     awd.drive.center_diff_handbrake_release = 0.5;
     let run_hb = |hb: f32, rear_w: f32| {
         let mut pt_hb = PowertrainState::new(&awd);
+        pt_hb.current_gear = 2;
+        pt_hb.target_gear = 2;
         pt_hb.engine_omega = 300.0;
         step_powertrain(
             &awd,
@@ -882,6 +886,8 @@ proptest! {
 
         // Equality keeps rear drive coupled.
         let mut pt_eq = PowertrainState::new(&cfg);
+        pt_eq.current_gear = 2;
+        pt_eq.target_gear = 2;
         pt_eq.engine_omega = 280.0;
         let out_eq = step_powertrain(
             &cfg,
@@ -901,6 +907,8 @@ proptest! {
         // Strictly above threshold decouples rear drive AND makes front drive torque invariant to rear wheel speed.
         let hb_hi = (threshold + 0.03).min(1.0);
         let mut pt_a = PowertrainState::new(&cfg);
+        pt_a.current_gear = 2;
+        pt_a.target_gear = 2;
         pt_a.engine_omega = 280.0;
         let out_a = step_powertrain(
             &cfg,
@@ -916,6 +924,8 @@ proptest! {
             },
         );
         let mut pt_b = PowertrainState::new(&cfg);
+        pt_b.current_gear = 2;
+        pt_b.target_gear = 2;
         pt_b.engine_omega = 280.0;
         let out_b = step_powertrain(
             &cfg,
@@ -1169,6 +1179,8 @@ fn round2_reverse_lockout_parity_pending_and_already_engaged() {
     // BOTH queued (`select_gear`/direct=None) and held (`direct_gear=Some(0)`) must drop to Neutral
     // and charge -0.08 gearbox wear identically.
     let mut pt_queued = PowertrainState::new(&cfg);
+    pt_queued.current_gear = 2;
+    pt_queued.target_gear = 2;
     let mut dmg_queued = VehicleDamageState::default();
     assert!(pt_queued.admit_gear_request(&cfg, &mut dmg_queued, 0, 0.0, 0.0, 1.0, true, false));
     assert_eq!((pt_queued.current_gear, pt_queued.target_gear, pt_queued.gear_engaged), (2, 0, true));
@@ -1187,6 +1199,8 @@ fn round2_reverse_lockout_parity_pending_and_already_engaged() {
     }
 
     let mut pt_held = PowertrainState::new(&cfg);
+    pt_held.current_gear = 2;
+    pt_held.target_gear = 2;
     let mut dmg_held = VehicleDamageState::default();
     let _ = step_powertrain(
         &cfg,

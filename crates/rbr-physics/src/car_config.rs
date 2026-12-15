@@ -1844,6 +1844,7 @@ pub fn resolve_physics_for_car(
                 "s_i2000",
             ],
             "impreza03" | "subaru03" => &[
+                "subaru impreza gda wrc2003",
                 "subaru impreza wrc2003",
                 "subaru impreza 2003",
                 "s_i2003",
@@ -4028,16 +4029,24 @@ fn parse_engine(
         .unwrap_or_else(|| curve.iter().map(|&(_, t)| t).fold(0.0f32, f32::max))
         .clamp(120.0, 5_000.0);
 
+    // Vanilla `Physics/physics.lsp` base `ControlUnit` auto-gear thresholds inherited by
+    // stock cars (`c_xsara`, `h_accent`, `m_lancer`, `s_i2000`, `s_i2003`, `t_coroll`) and
+    // `school/`. RSF/NGP empties the base `ControlUnit` block in `physics.rbz`, so fall back
+    // to vanilla's table ONLY when a key is omitted (explicitly authored `0.0` still wins).
+    const VANILLA_DEFAULT_UPSHIFT_RPM: [f32; 8] =
+        [0.0, 0.0, 6200.0, 6200.0, 6200.0, 6200.0, 6200.0, 0.0];
+    const VANILLA_DEFAULT_DOWNSHIFT_RPM: [f32; 8] =
+        [0.0, 0.0, 0.0, 3000.0, 3200.0, 3400.0, 3400.0, 3800.0];
     let mut upshift_rpm = [0.0f32; 8];
     let mut downshift_rpm = [0.0f32; 8];
     for g in 0..8 {
         upshift_rpm[g] = f64_ctrl(&format!("Gear{g}Upshift"))
             .and_then(finite_f32)
-            .unwrap_or(0.0)
+            .unwrap_or(VANILLA_DEFAULT_UPSHIFT_RPM[g])
             .clamp(0.0, 20_000.0);
         downshift_rpm[g] = f64_ctrl(&format!("Gear{g}Downshift"))
             .and_then(finite_f32)
-            .unwrap_or(0.0)
+            .unwrap_or(VANILLA_DEFAULT_DOWNSHIFT_RPM[g])
             .clamp(0.0, 20_000.0);
     }
 
@@ -4689,13 +4698,15 @@ fn parse_drive(
         .and_then(finite_f32)
         .unwrap_or(0.050)
         .clamp(0.010, 0.25);
+    // Retail `CVehicleControlUnit::CDef::ctor` (`RBR!0x005379d5` `[0x72f674] = 0.7f`,
+    // `RBR!0x005379e9` `[0x72f428] = 0.2f`).
     let upshift_delay_s = f64_ctrl("UpShiftDelay_NGP")
         .and_then(finite_f32)
-        .unwrap_or(0.35)
+        .unwrap_or(0.7)
         .clamp(0.05, 1.5);
     let downshift_delay_s = f64_ctrl("DownShiftDelay_NGP")
         .and_then(finite_f32)
-        .unwrap_or(0.35)
+        .unwrap_or(0.2)
         .clamp(0.05, 1.5);
     let clutch_help_decrement = f64_ctrl("ClutchHelpDecrement_NGP")
         .and_then(finite_f32)

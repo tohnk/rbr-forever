@@ -34,26 +34,44 @@ use winit::keyboard::KeyCode;
 
 use crate::menu::{
     ActiveRunMode, ControlsSubPage, GarageSubPage, LauncherMenu, MenuCommand,
-    RETAIL_TYRE_COMPOUND_LABELS, RallySubPage, rbc_stage_weather_spec,
+    RETAIL_TYRE_COMPOUND_LABELS, RallySubPage,
 };
 
 /// Official 7 Richard Burns Challenge stages in `Misc/rbctimes.ini` (`FE[15]`).
 pub const RBC_OFFICIAL_STAGE_IDS: [u32; 7] = [13, 22, 33, 41, 53, 62, 71];
 
-/// Quick Rally country / category buckets (`FE[3]`): 6 classic retail countries + RSF/BTB + All.
-const QUICK_RALLY_CATEGORIES: [(&str, &str, Option<usize>); 8] = [
-    ("ENGLAND", "ENGLAND", Some(menu_sprites::RALLY_EMBLEMS[0])),
-    ("JAPAN", "JAPAN", Some(menu_sprites::RALLY_EMBLEMS[1])),
-    ("FINLAND", "FINLAND", Some(menu_sprites::RALLY_EMBLEMS[2])),
-    ("USA", "USA", Some(menu_sprites::RALLY_EMBLEMS[3])),
-    ("FRANCE", "FRANCE", Some(menu_sprites::RALLY_EMBLEMS[4])),
-    ("AUSTRALIA", "AUSTRALIA", Some(menu_sprites::RALLY_EMBLEMS[5])),
-    ("RSF_BTB", "RSF / BTB STAGES", Some(menu_sprites::WORLD_MAP)),
-    ("ALL_STAGES", "ALL STAGES", Some(menu_sprites::WORLD_MAP)),
+/// Quick Rally country buckets (`FE[3]`, `RBR!0x00562140`): exact 6 retail countries.
+/// RSF/BTB stages are accessed authentically via `Options -> Plugins -> RBR_RX` (`category_idx = 6`).
+const QUICK_RALLY_CATEGORIES: [(&str, &str, Option<usize>); 6] = [
+    ("C_GREATB", "GREAT BRITAIN", Some(menu_sprites::RALLY_EMBLEMS[0])),
+    ("C_JAPAN", "JAPAN", Some(menu_sprites::RALLY_EMBLEMS[1])),
+    ("C_FINLAND", "FINLAND", Some(menu_sprites::RALLY_EMBLEMS[2])),
+    ("C_USA", "USA", Some(menu_sprites::RALLY_EMBLEMS[3])),
+    ("C_FRANCE", "FRANCE", Some(menu_sprites::RALLY_EMBLEMS[4])),
+    ("C_AUS", "AUSTRALIA", Some(menu_sprites::RALLY_EMBLEMS[5])),
 ];
 
-/// Car class filter tabs inside Quick Rally / RBC `FE[2]` / `FE[14]` for 108+ RSF cars.
+/// Car class filter buckets for keyboard `ArrowLeft`/`ArrowRight` browsing across 108+ RSF cars.
 const CAR_CLASS_FILTERS: [&str; 6] = ["ALL", "WRC", "RALLY2", "RALLY3/4", "GRP A/B", "OTHER"];
+
+/// Destination after the standalone pre-stage retail `Transmission` screen (`FE[11]` `0x00562670`,
+/// `FE[16]` `0x005a7610`, Rally School `0x005a2a00`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransmissionTarget {
+    QuickRally,
+    Rbc,
+    School { advanced: bool },
+}
+
+/// Retail `FE[116]` (`0x0055d220` + NGP `EHANDBRAKE`/`CLUTCH`) input filter channel selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilterChannel {
+    Steer,
+    Throttle,
+    Footbrake,
+    Handbrake,
+    Clutch,
+}
 
 /// Authentic `CFrontEndDaemon` page identifiers (`rbr_sse_non4gb:0x00560850`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,19 +80,21 @@ pub enum RetailPageId {
     SelectProfile,
     /// `FE[0]` Main Menu (exact 9 retail items `0x005647a0`).
     MainMenu,
-    /// `FE[18]` Rally School Hub (`Basic Driving` / `Advanced Technique`).
+    /// `FE[18]` Rally School Hub (`Basic Driving`, `Advanced Technique`; `0x005a3de0`).
     RallySchoolHub,
     /// `FE[19]` (`advanced=false`: B1..B6) / `FE[20]` (`advanced=true`: A1..A12).
     RallySchoolLessons { advanced: bool },
-    /// `FE[3]` Quick Rally Country / RSF Category Select.
+    /// `FE[3]` Quick Rally Country Select (exact 6 retail countries `0x00562140`).
     QuickRallyCountry,
-    /// `FE[4..9]` Quick Rally Stage Select (with screenshot `0x520..=0x538` + rotating 3D map).
+    /// `FE[4..9]` Quick Rally Stage Select (and `RBR_RX` BTB stage list for `category_idx = 6`).
     QuickRallyStage { category_idx: usize },
-    /// `FE[10]` Quick Rally Weather & Surface Wear.
+    /// `FE[10]` Quick Rally Weather (`W_NICE`, `W_RANDOM`, `W_BAD`; `0x005628e0`).
     QuickRallyWeather,
-    /// `FE[2]` Quick Rally Car Select (all 108+ RSF cars w/ class filter + `CCarInfoUI`).
+    /// `FE[2]` Quick Rally Car Select.
     QuickRallyCar,
-    /// `FE[12]` Quick Rally Pre-Stage Setup (`Drive Stage`, `Tune Car`, `Transmission`, `Damage`, `Ghost`).
+    /// Standalone retail `Transmission` screen (`FE[11]` `0x00562670` / `FE[16]` `0x005a7610` / School `0x005a2a00`).
+    TransmissionSelect { target: TransmissionTarget },
+    /// `FE[12]` Quick Rally Pre-Stage Setup (exact 5 retail items `0x00563f60`).
     QuickRallySetup,
     /// `FE[26]` / `FE[36]` Rally Season Hub / Service Park Hub.
     RallySeasonHub,
@@ -90,42 +110,46 @@ pub enum RetailPageId {
     RbcStageSelect,
     /// `FE[14]` Richard Burns Challenge Car Select.
     RbcCarSelect,
-    /// `FE[17]` Richard Burns Challenge Pre-Stage Setup.
+    /// `FE[17]` Richard Burns Challenge Pre-Stage Setup (exact 3 retail items `0x005a7ec0`).
     RbcSetup,
-    /// `FE[81]` Driver Profile Hub (`Load/Create`, `Save`, `Load Replay`, `Trophy Room`).
+    /// `FE[81]` Driver Profile Hub (`LD_PROFILE`, `SV_PROFILE`, `LD_REPLAY`, `CONTINUE`; `0x005631f0`).
     DriverProfileHub,
     /// `FE[83]` Driver Profile Browser (`driverprofile2`).
     ProfileBrowser,
     /// `FE[85]` / `FE[126]` Load Replay / Ghost Browser.
     LoadReplay,
-    /// `CTrophyRoom` 3D Trophy Showcase (`prize.arp`).
-    TrophyRoom,
-    /// `FE[110]` Options Main (`Screen`, `Audio`, `Controls`, `Pacenotes`, `Gears`, `Plugins`, `Defaults`).
+    /// `FE[110]` Options Main (exact 7 retail items `0x005936f0`: Screen, Audio, Controls, Pacenotes, Gears, Defaults, Plugins).
     OptionsMain,
-    /// `FE[111]` Screen & HUD Options (+ `FE[1]` Language).
+    /// `FE[111]` Screen Options (`DIGIDASH`, `DIGIDASH_SZ`, `CHKP_TIMES`, NGP `LANGUAGE`; `0x00594820` + `NGP!0x10022d80`).
     OptionsScreen,
     /// `FE[1]` Language Selection (7 retail flags `0x11e..0x128`).
     OptionsLanguage,
-    /// `FE[112]` Audio 6-Channel Mixer & `OSND_INCAR`.
+    /// `FE[112]` Audio 6-Channel Mixer & `OSND_INCAR` (`0x00595690`).
     OptionsAudio,
-    /// `FE[114]` Controls Hub (`Controller Setup`, `SimRig Axes`, `Filter Settings`, `Force Feedback`).
+    /// `FE[114]` Controls Hub (`FILT_SETT`, `CONT_CONFIG`, `FRCFEEDBK`; `0x00593a50`).
     OptionsControlsHub,
-    /// `FE[115]` Controller Keybindings & General Controls.
+    /// `FE[116]` Input Filter Channel Hub (`I_STEER`, `I_THROTTLE`, `I_FOOTBRAKE`, `EHANDBRAKE`, `CLUTCH`; `0x0055d220`).
+    OptionsFilterHub,
+    /// `FE[117..119]` Per-Channel Input Filter Editor (`0x0055f140` Steer / `0x0055f7d0` Pedals).
+    OptionsFilterEditor { channel: FilterChannel },
+    /// `FE[115]` Controller Setup (`BindAction::ALL` key bindings only).
     OptionsKeyBindings,
-    /// `FE[115]` Sim-Rig Pedals / Shifter / Handbrake Axes.
-    OptionsSimRig,
-    /// `FE[118]`/`FE[120]` Camera / FFB / Input Filters.
-    OptionsCameraFfb,
-    /// `FE[124]` Co-Driver & Pacenote Settings.
+    /// `FE[120]` Force Feedback Options (`FRCFEEDBK`, `STRENGTH`, `DIRECTION`, `FF_AUTOCENTER`, `FF_TEST`; `0x00595c60`).
+    OptionsForceFeedback,
+    /// `FE[124]` Pacenote Options (exact 9 retail items `0x005961f0`).
     OptionsPacenotes,
-    /// `FE[127]` Gearbox & Driving Aids (`SGearSettings`).
+    /// `FE[127]` Gears Options (exact 4 retail items `0x00595220`: Def Gears, Neutral Lock, Gear Protection, Clutch Help).
     OptionsGears,
     /// `FE[132]` Options → Plugins List (`RBR_RX`, `NGP`, `PaceNote`, `RBRHUD / Display`, `RBRControls`, `Directors Cut`).
     PluginsList,
     /// `FE[131]` Active Plugin Host Page (`plugin_idx`: 0=RBR_RX, 1=NGP, 2=PaceNote, 3=DisplayPlugins, 4=RBRControls, 5=DirectorsCut).
     PluginHost { plugin_idx: usize },
-    /// `FE[89]` Garage / Car Setup Hub (`Differential`, `Suspension`, `Tyres`, `Brakes`, `Gears`, `Load/Save`, `Symmetry`).
+    /// `FE[89]` Garage / Car Setup Hub (exact 9 retail items `0x00558c60`).
     GarageHub,
+    /// Differential sub-hub under `FE[89]` (`Torque`, `Maps`).
+    GarageDifferentialHub,
+    /// Suspension sub-hub under `FE[89]` (exact 5 retail items `0x00556f70`: Dampers, Springs, Geometry F/R, Rollbars).
+    GarageSuspensionHub,
     /// `FE[90..107]` Active Garage Live Setup Tweaker (`GarageSubPage`).
     GarageEditor,
     /// `FE[22]` `CCreditsDaemon` (`Misc/credz_E.txt` 28-page auto-advancing Credits).
@@ -327,7 +351,10 @@ impl RetailFrontendState {
             let ev = match page {
                 RetailPageId::ServiceParkRepair => "repair_car",
                 RetailPageId::ServiceParkTyres => "weather_report",
-                RetailPageId::GarageHub | RetailPageId::GarageEditor => "tune_car",
+                RetailPageId::GarageHub
+                | RetailPageId::GarageDifferentialHub
+                | RetailPageId::GarageSuspensionHub
+                | RetailPageId::GarageEditor => "tune_car",
                 _ => "service_main",
             };
             return ("Driveline", ev);
@@ -336,35 +363,49 @@ impl RetailFrontendState {
             RetailPageId::SelectProfile => "main_menu",
             RetailPageId::MainMenu => "new_main",
             RetailPageId::Credits => "new_main2",
-            RetailPageId::RallySchoolHub | RetailPageId::RallySchoolLessons { .. } => "RALLYSCHOOL",
+            RetailPageId::RallySchoolHub
+            | RetailPageId::RallySchoolLessons { .. }
+            | RetailPageId::TransmissionSelect {
+                target: TransmissionTarget::School { .. },
+            } => "RALLYSCHOOL",
             RetailPageId::QuickRallyCountry => "qr_select_rally",
             RetailPageId::QuickRallyStage { .. }
             | RetailPageId::QuickRallyWeather
             | RetailPageId::RbcStageSelect => "qr_select_stage",
             RetailPageId::QuickRallyCar
             | RetailPageId::QuickRallySetup
-            | RetailPageId::RbcCarSelect => "qr_carselect",
+            | RetailPageId::RbcCarSelect
+            | RetailPageId::TransmissionSelect {
+                target: TransmissionTarget::QuickRally,
+            } => "qr_carselect",
             RetailPageId::RallySeasonHub
             | RetailPageId::ServiceParkRepair
             | RetailPageId::ServiceParkTyres => "season_main",
             RetailPageId::MultiplayerHub => "multiplayer",
-            RetailPageId::RbcWelcome | RetailPageId::RbcSetup => "richardburnschallenge",
+            RetailPageId::RbcWelcome
+            | RetailPageId::RbcSetup
+            | RetailPageId::TransmissionSelect {
+                target: TransmissionTarget::Rbc,
+            } => "richardburnschallenge",
             RetailPageId::DriverProfileHub => "driver_profile1",
             RetailPageId::ProfileBrowser | RetailPageId::LoadReplay => "driverprofile2",
-            RetailPageId::GarageHub | RetailPageId::GarageEditor => "car_tune",
+            RetailPageId::GarageHub
+            | RetailPageId::GarageDifferentialHub
+            | RetailPageId::GarageSuspensionHub
+            | RetailPageId::GarageEditor => "car_tune",
             RetailPageId::OptionsMain
             | RetailPageId::OptionsScreen
             | RetailPageId::OptionsLanguage
             | RetailPageId::OptionsAudio
             | RetailPageId::OptionsControlsHub
+            | RetailPageId::OptionsFilterHub
+            | RetailPageId::OptionsFilterEditor { .. }
             | RetailPageId::OptionsKeyBindings
-            | RetailPageId::OptionsSimRig
-            | RetailPageId::OptionsCameraFfb
+            | RetailPageId::OptionsForceFeedback
             | RetailPageId::OptionsPacenotes
             | RetailPageId::OptionsGears
             | RetailPageId::PluginsList
             | RetailPageId::PluginHost { .. } => "options",
-            RetailPageId::TrophyRoom => "new_main",
         };
         ("MainMenu", ev)
     }
@@ -379,19 +420,6 @@ impl RetailFrontendState {
             MenuTab::Controls => RetailPageId::OptionsMain,
             MenuTab::Replays => RetailPageId::LoadReplay,
         }
-    }
-
-    /// Breadcrumb string showing current position inside `CFrontEndDaemon`.
-    #[must_use]
-    pub fn breadcrumb_for(&self, menu: &LauncherMenu) -> String {
-        if self.page_stack.len() <= 1 {
-            return String::new();
-        }
-        self.page_stack
-            .iter()
-            .map(|&p| page_short_title(menu, p))
-            .collect::<Vec<_>>()
-            .join(" > ")
     }
 }
 
@@ -410,6 +438,7 @@ fn page_short_title(menu: &LauncherMenu, page: RetailPageId) -> String {
         RetailPageId::QuickRallyStage { .. } => menu.tr_ui("STAGE", "STAGE"),
         RetailPageId::QuickRallyWeather => menu.tr_ui("WEATHER", "WEATHER"),
         RetailPageId::QuickRallyCar | RetailPageId::RbcCarSelect => menu.tr_ui("CARS", "CARS"),
+        RetailPageId::TransmissionSelect { .. } => menu.tr_ui("TRANSMISSION", "TRANSMISSION"),
         RetailPageId::QuickRallySetup | RetailPageId::RbcSetup => menu.tr_ui("SSETUP", "SETUP"),
         RetailPageId::RallySeasonHub => menu.tr_ui("RALLY_SEASON", "RALLY SEASON"),
         RetailPageId::ServiceParkRepair => menu.tr_ui("REPAIRCAR", "REPAIR CAR"),
@@ -420,22 +449,28 @@ fn page_short_title(menu: &LauncherMenu, page: RetailPageId) -> String {
         RetailPageId::DriverProfileHub => menu.tr_ui("DRIVER_PROFILE", "DRIVER PROFILE"),
         RetailPageId::ProfileBrowser => menu.tr_ui("PROFILES", "PROFILES"),
         RetailPageId::LoadReplay => menu.tr_ui("LD_REPLAY", "LOAD REPLAY"),
-        RetailPageId::TrophyRoom => "TROPHY ROOM".to_string(),
         RetailPageId::OptionsMain => menu.tr_ui("OPTIONS", "OPTIONS"),
         RetailPageId::OptionsScreen => menu.tr_ui("SCREEN", "SCREEN"),
         RetailPageId::OptionsLanguage => menu.tr_ui("LANGUAGE", "LANGUAGE"),
         RetailPageId::OptionsAudio => menu.tr_ui("AUDIO", "AUDIO"),
         RetailPageId::OptionsControlsHub => menu.tr_ui("INPUT", "CONTROLS"),
+        RetailPageId::OptionsFilterHub => menu.tr_ui("FILT_SETT", "FILTER SETTINGS"),
+        RetailPageId::OptionsFilterEditor { channel } => match channel {
+            FilterChannel::Steer => menu.tr_ui("I_STEER", "STEERING"),
+            FilterChannel::Throttle => menu.tr_ui("I_THROTTLE", "THROTTLE"),
+            FilterChannel::Footbrake => menu.tr_ui("I_FOOTBRAKE", "FOOTBRAKE"),
+            FilterChannel::Handbrake => menu.tr_ui("EHANDBRAKE", "HANDBRAKE"),
+            FilterChannel::Clutch => menu.tr_ui("CLUTCH", "CLUTCH"),
+        },
         RetailPageId::OptionsKeyBindings => menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP"),
-        RetailPageId::OptionsSimRig => "SIM-RIG AXES".to_string(),
-        RetailPageId::OptionsCameraFfb => menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK & FILTERS"),
+        RetailPageId::OptionsForceFeedback => menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK"),
         RetailPageId::OptionsPacenotes => menu.tr_ui("PACENOTES", "PACENOTES"),
         RetailPageId::OptionsGears => menu.tr_ui("GEARS", "GEARS"),
         RetailPageId::PluginsList => "PLUGINS".to_string(),
         RetailPageId::PluginHost { plugin_idx } => match plugin_idx {
             0 => "RBR_RX".to_string(),
             1 => "NGP 7.5".to_string(),
-            2 => "PACENOTE".to_string(),
+            2 => "PACENOTE PLUGIN".to_string(),
             3 => "DISPLAY PLUGINS".to_string(),
             5 => "DIRECTORS CUT".to_string(),
             _ => "RBRCONTROLS".to_string(),
@@ -443,6 +478,8 @@ fn page_short_title(menu: &LauncherMenu, page: RetailPageId) -> String {
         RetailPageId::GarageHub | RetailPageId::GarageEditor => {
             menu.tr_ui("CAR_TUNE", "TUNE CAR")
         }
+        RetailPageId::GarageDifferentialHub => menu.tr_ui("DIFFERENTIAL", "DIFFERENTIAL"),
+        RetailPageId::GarageSuspensionHub => menu.tr_ui("SUSPENSION", "SUSPENSION"),
         RetailPageId::Credits => menu.tr_ui("CREDITS", "CREDITS"),
     }
 }
@@ -568,16 +605,13 @@ fn is_enter_confirm_row(menu: &LauncherMenu, page: RetailPageId, idx: usize) -> 
                 true
             }
         }
-        RetailPageId::OptionsKeyBindings | RetailPageId::PluginHost { plugin_idx: 2 } => {
-            idx >= crate::menu::CONTROL_ROW_GAME_ROOT
-        }
-        RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 } => {
+        RetailPageId::OptionsKeyBindings => true,
+        RetailPageId::OptionsScreen => idx == 3,
+        RetailPageId::OptionsPacenotes => idx == 8,
+        RetailPageId::OptionsForceFeedback => idx == 4,
+        RetailPageId::PluginHost { plugin_idx: 4 } => {
             (idx < 20 && idx.is_multiple_of(4)) || idx >= crate::menu::SIMRIG_ROW_GATE_START
         }
-        RetailPageId::OptionsCameraFfb => matches!(
-            idx,
-            crate::menu::CAM_FFB_ROW_FF_TEST | crate::menu::CAM_FFB_ROW_RESET_FILTERS
-        ),
         RetailPageId::PluginHost { plugin_idx: 1 } => matches!(
             idx,
             crate::menu::TELEM_ROW_UDP_HOST
@@ -615,7 +649,7 @@ fn panel_to_retail_items_and_right(
                 kind,
                 icon_sprite: None,
                 checked: r.checked,
-                badge: r.badge.clone().map(|b| (b, r.badge_tone)),
+                badge: None,
                 help_text: None,
             }
         })
@@ -663,13 +697,15 @@ pub fn build_retail_frontend_view(
 ) -> RetailFrontendView {
     let fe = &menu.retail_fe;
     let page = fe.current_page();
-    let breadcrumb = fe.breadcrumb_for(menu);
+    // Retail `CFrontEndDaemon` draws clean Warthog headers without modern breadcrumb trails
+    // or Main Menu status subheadings.
+    let breadcrumb = String::new();
     let active_prof = menu.active_profile_name().to_uppercase();
 
     let layout_kind;
     let backdrop_preset: u8;
     let mut heading = page_short_title(menu, page);
-    let mut subheading = Some(format!("{}: {}", menu.tr_ui("PROFILE", "PROFILE"), active_prof));
+    let subheading: Option<String> = None;
     let mut page_icon: Option<usize> = None;
     let mut items: Vec<RetailMenuItem> = Vec::new();
     let mut selected_idx = fe.selected_for(page);
@@ -688,12 +724,9 @@ pub fn build_retail_frontend_view(
             // `T4A-R1-2`: Cap ProfileSelect at 12 visible rows (`list_y=148, pitch=21 -> bottom=398.5`)
             // so `ScrollDown` (`401..409`) never overlaps slot 12!
             max_visible_rows = 12;
-            for (i, p) in menu.profiles.iter().enumerate() {
+            for p in &menu.profiles {
                 let mut it = RetailMenuItem::button(p.name.to_uppercase());
                 it.icon_sprite = Some(menu_sprites::ICON_PROFILE);
-                if i == menu.selected_profile {
-                    it.badge = Some(("ACTIVE".to_string(), MenuTone::Good));
-                }
                 items.push(it);
             }
             let mut create_it = RetailMenuItem::button(menu.tr_ui("CREATE_PROFILE", "CREATE NEW PROFILE"));
@@ -741,12 +774,6 @@ pub fn build_retail_frontend_view(
             layout_kind = RetailPageLayoutKind::MainMenu;
             backdrop_preset = 0;
             heading = menu.tr_ui("MAINMENU", "MAIN MENU");
-            subheading = Some(format!(
-                "{}  |  {} STAGES  |  {} CARS",
-                active_prof,
-                menu.catalog.stages.len(),
-                menu.catalog.cars.len()
-            ));
             // Exact 9 retail `FE[0]` Main Menu items in exact order (`rbr_sse_non4gb:0x005647a0`).
             let labels = [
                 menu.tr_ui("RALLY_SCHOOL", "RALLY SCHOOL"),
@@ -768,58 +795,13 @@ pub fn build_retail_frontend_view(
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_SCHOOL);
             heading = menu.tr_ui("EXCERSIZES", "RALLY SCHOOL");
-            let basic_done = menu
-                .school
-                .lessons
-                .iter()
-                .take(6)
-                .filter(|l| l.medal != rbr_gameplay::SchoolMedal::None)
-                .count();
-            let adv_done = menu
-                .school
-                .lessons
-                .iter()
-                .skip(6)
-                .filter(|l| l.medal != rbr_gameplay::SchoolMedal::None)
-                .count();
+            // Exact 2 retail `FE[18]` items (`0x005a3de0`): `BAS_DRIVING`, `ADV_TECH`.
+            // Transmission selection follows on the standalone retail `0x005a2a00` screen.
             let mut b_item = RetailMenuItem::button(menu.tr_ui("BAS_DRIVING", "BASIC DRIVING"));
-            b_item.value_text = format!("{basic_done}/6");
             b_item.icon_sprite = Some(menu_sprites::ICON_SCHOOL);
             let mut a_item = RetailMenuItem::button(menu.tr_ui("ADV_TECH", "ADVANCED TECHNIQUE"));
-            a_item.value_text = format!("{adv_done}/12");
             a_item.icon_sprite = Some(menu_sprites::ICON_SCHOOL_GOLD);
-            let mut tr_item = RetailMenuItem::button(menu.tr_ui("TRANSMISSION", "TRANSMISSION"));
-            tr_item.kind = RetailMenuItemKind::ListCycle;
-            tr_item.value_text = if menu.gear_settings.auto_gears {
-                menu.tr_ui("AUTOMATIC", "AUTOMATIC")
-            } else {
-                menu.tr_ui("MANUAL", "MANUAL")
-            };
-            tr_item.icon_sprite = Some(menu_sprites::ICON_GEARBOX);
-            items = vec![b_item, a_item, tr_item];
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: menu.tr_ui("RALLY_SCHOOL", "RALLY SCHOOL"),
-                icon_sprite: Some(menu_sprites::ICON_SCHOOL),
-                rows: vec![
-                    MenuDetailLine {
-                        left: menu.tr_ui("BAS_DRIVING", "BASIC DRIVING"),
-                        right: format!("{basic_done} / 6 PASSED"),
-                        tone: if basic_done >= 5 { MenuTone::Good } else { MenuTone::Accent },
-                    },
-                    MenuDetailLine {
-                        left: menu.tr_ui("ADV_TECH", "ADVANCED TECHNIQUE"),
-                        right: format!("{adv_done} / 12 PASSED"),
-                        tone: MenuTone::Normal,
-                    },
-                ],
-                description: Some("MASTER BASIC AND ADVANCED RALLY TECHNIQUES AT FOREST EXPERIENCE.".to_string()),
-                gauge: Some((
-                    "CURRICULUM".to_string(),
-                    (basic_done + adv_done) as f32 / 18.0,
-                    MenuTone::Good,
-                )),
-                feature_sprite: Some(menu_sprites::ICON_SCHOOL),
-            });
+            items = vec![b_item, a_item];
         }
         RetailPageId::RallySchoolLessons { advanced } => {
             layout_kind = RetailPageLayoutKind::StageSelect;
@@ -864,69 +846,26 @@ pub fn build_retail_frontend_view(
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_RALLY_INFO);
             heading = menu.tr_ui("COUNTRY", "SELECT COUNTRY");
+            // Exact 6 retail countries (`FE[3]`, `0x00562140`: `C_GREATB`..`C_AUS`).
             for (ci, (key, fallback, _)) in QUICK_RALLY_CATEGORIES.iter().enumerate() {
-                let count = filtered_stage_indices(menu, ci).len();
                 let mut it = RetailMenuItem::button(menu.tr_ui(key, fallback));
-                it.value_text = format!("{count}");
-                if ci < 6 {
-                    it.icon_sprite = Some(menu_sprites::SEASON_COUNTRY_FLAGS[ci]);
-                }
+                it.icon_sprite = Some(menu_sprites::SEASON_COUNTRY_FLAGS[ci]);
                 items.push(it);
             }
-            let sel_cat = selected_idx.min(QUICK_RALLY_CATEGORIES.len() - 1);
-            let (_, cat_fb, emblem) = QUICK_RALLY_CATEGORIES[sel_cat];
-            let cat_count = filtered_stage_indices(menu, sel_cat).len();
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: cat_fb.to_string(),
-                icon_sprite: Some(menu_sprites::ICON_RALLY_INFO),
-                rows: vec![
-                    MenuDetailLine {
-                        left: menu.tr_ui("STAGE", "STAGES"),
-                        right: format!("{cat_count}"),
-                        tone: MenuTone::Accent,
-                    },
-                    MenuDetailLine {
-                        left: menu.tr_ui("CARS", "CARS"),
-                        right: format!("{}", menu.catalog.cars.len()),
-                        tone: MenuTone::Normal,
-                    },
-                ],
-                description: Some("CHOOSE A CLASSIC RALLY COUNTRY OR RSF / BTB ADD-ON STAGES.".to_string()),
-                gauge: None,
-                feature_sprite: emblem,
-            });
         }
         RetailPageId::QuickRallyStage { category_idx } => {
             layout_kind = RetailPageLayoutKind::StageSelect;
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_MAP3D);
-            heading = menu.tr_ui("STAGE", "SELECT STAGE");
-            sub_tabs = QUICK_RALLY_CATEGORIES
-                .iter()
-                .map(|(_, fb, _)| {
-                    if *fb == "RSF / BTB STAGES" {
-                        "RSF/BTB".to_string()
-                    } else if *fb == "ALL STAGES" {
-                        "ALL".to_string()
-                    } else {
-                        (*fb).to_string()
-                    }
-                })
-                .collect();
-            active_sub_tab = category_idx.min(sub_tabs.len() - 1);
-            let indices = filtered_stage_indices(menu, active_sub_tab);
+            heading = if category_idx == 6 {
+                "RBR_RX".to_string()
+            } else {
+                menu.tr_ui("STAGE", "SELECT STAGE")
+            };
+            let indices = filtered_stage_indices(menu, category_idx);
             for &st_idx in &indices {
                 let st = &menu.catalog.stages[st_idx];
                 let mut it = RetailMenuItem::button(st.display_name.clone());
-                let surf = menu.tr_surface(menu.catalog.stage_surface_hint(st));
-                it.badge = Some((
-                    surf,
-                    if st.kind == StageFormatKind::BtbRx {
-                        MenuTone::Accent
-                    } else {
-                        MenuTone::Normal
-                    },
-                ));
                 if let Some(rec) = menu.records.get(&st.spec) {
                     it.value_text = format_stage_time(rec.best_time_s);
                 }
@@ -989,59 +928,25 @@ pub fn build_retail_frontend_view(
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_WEATHER);
             heading = menu.tr_ui("WEATHER", "WEATHER");
-            let mut dry = RetailMenuItem::button(menu.tr_ui("W_NICE", "GOOD (DRY)"));
+            // Exact 3 retail `FE[10]` items (`0x005628e0`): `W_NICE`, `W_RANDOM`, `W_BAD`.
+            let mut dry = RetailMenuItem::button(menu.tr_ui("W_NICE", "GOOD CONDITIONS"));
             dry.icon_sprite = Some(menu_sprites::WEATHER_ICONS[0]);
-            let mut damp = RetailMenuItem::button(menu.tr_ui("W_RANDOM", "OVERCAST (DAMP)"));
-            damp.icon_sprite = Some(menu_sprites::WEATHER_ICONS[2]);
-            let mut wet = RetailMenuItem::button(menu.tr_ui("W_BAD", "BAD (WET)"));
+            let mut rand_w = RetailMenuItem::button(menu.tr_ui("W_RANDOM", "RANDOM WEATHER"));
+            rand_w.icon_sprite = Some(menu_sprites::WEATHER_ICONS[2]);
+            let mut wet = RetailMenuItem::button(menu.tr_ui("W_BAD", "BAD CONDITIONS"));
             wet.icon_sprite = Some(menu_sprites::WEATHER_ICONS[4]);
-            let mut wear = RetailMenuItem::button("SURFACE WEAR");
-            wear.kind = RetailMenuItemKind::ListCycle;
-            wear.value_text = menu.current_wear_label().to_string();
-            items = vec![dry, damp, wet, wear];
-            let w_icon = match menu.condition_idx {
-                0 => menu_sprites::WEATHER_ICONS[0],
-                1 => menu_sprites::WEATHER_ICONS[2],
-                _ => menu_sprites::WEATHER_ICONS[4],
-            };
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: menu.tr_ui("WEATHER", "WEATHER"),
-                icon_sprite: Some(menu_sprites::ICON_WEATHER),
-                rows: vec![
-                    MenuDetailLine {
-                        left: "CONDITION".to_string(),
-                        right: menu.current_condition().to_uppercase(),
-                        tone: MenuTone::Accent,
-                    },
-                    MenuDetailLine {
-                        left: "SURFACE WEAR".to_string(),
-                        right: menu.current_wear_label().to_string(),
-                        tone: MenuTone::Normal,
-                    },
-                ],
-                description: Some("SELECT STAGE WEATHER AND GRIP WEAR BEFORE CHOOSING YOUR CAR.".to_string()),
-                gauge: None,
-                feature_sprite: Some(w_icon),
-            });
+            items = vec![dry, rand_w, wet];
         }
         RetailPageId::QuickRallyCar | RetailPageId::RbcCarSelect => {
             layout_kind = RetailPageLayoutKind::CarSelect;
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_CAR_INFO);
             heading = menu.tr_ui("CARS", "SELECT CAR");
-            sub_tabs = CAR_CLASS_FILTERS.iter().map(|s| (*s).to_string()).collect();
-            active_sub_tab = fe.car_class_filter.min(sub_tabs.len() - 1);
-            let car_indices = filtered_car_indices(menu, active_sub_tab);
+            let car_filter = fe.car_class_filter.min(CAR_CLASS_FILTERS.len() - 1);
+            let car_indices = filtered_car_indices(menu, car_filter);
             for &ci in &car_indices {
                 let c = &menu.catalog.cars[ci];
-                let mut it = RetailMenuItem::button(c.display_name.clone());
-                let cls = if c.meta.fia_class.is_empty() {
-                    "NGP7".to_string()
-                } else {
-                    c.meta.fia_class.to_uppercase()
-                };
-                it.badge = Some((cls, MenuTone::Accent));
-                items.push(it);
+                items.push(RetailMenuItem::button(c.display_name.clone()));
             }
             selected_idx = car_indices
                 .iter()
@@ -1118,88 +1023,67 @@ pub fn build_retail_frontend_view(
                 });
             }
         }
-        RetailPageId::QuickRallySetup | RetailPageId::RbcSetup => {
+        RetailPageId::TransmissionSelect { .. } => {
+            layout_kind = RetailPageLayoutKind::StandardList;
+            backdrop_preset = 2;
+            page_icon = Some(menu_sprites::ICON_GEARBOX);
+            heading = menu.tr_ui("TRANSMISSION", "TRANSMISSION");
+            // Exact 2 retail pre-stage Transmission items (`0x00562670`, `0x005a2a00`, `0x005a7610`).
+            items = vec![
+                RetailMenuItem::button(menu.tr_ui("MANUAL", "MANUAL")),
+                RetailMenuItem::button(menu.tr_ui("AUTOMATIC", "AUTOMATIC")),
+            ];
+            selected_idx = selected_idx.min(1);
+        }
+        RetailPageId::QuickRallySetup => {
             layout_kind = RetailPageLayoutKind::StandardList;
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_CAR_SETUP);
             heading = menu.tr_ui("SSETUP", "STAGE SETUP");
+            // Exact 5 retail `FE[12]` items (`0x00563f60`):
+            // `DRIVESTAGE`, `CAR_TUNE`, `CARDAM`, `LD_GHOSTCAR`, `GHOSTCARS` (`DISABLED`/`ENABLED`).
             let mut drive_it = RetailMenuItem::button(menu.tr_ui("DRIVESTAGE", "DRIVE STAGE"));
             drive_it.icon_sprite = Some(menu_sprites::ICON_RESULTS);
             let mut tune_it = RetailMenuItem::button(menu.tr_ui("CAR_TUNE", "TUNE CAR"));
             tune_it.icon_sprite = Some(menu_sprites::ICON_CAR_SETUP);
-            let mut trans_it = RetailMenuItem::button(menu.tr_ui("TRANSMISSION", "TRANSMISSION"));
-            trans_it.kind = RetailMenuItemKind::ListCycle;
-            trans_it.value_text = if menu.gear_settings.auto_gears {
-                menu.tr_ui("AUTOMATIC", "AUTOMATIC")
-            } else {
-                menu.tr_ui("MANUAL", "MANUAL")
-            };
             let mut dmg_it = RetailMenuItem::button(menu.tr_ui("CARDAM", "CAR DAMAGE"));
             dmg_it.kind = RetailMenuItemKind::ListCycle;
             dmg_it.value_text = match menu.quick_rally_damage {
-                0 => "OFF".to_string(),
-                1 => "SAFE".to_string(),
-                2 => "REDUCED".to_string(),
-                _ => "REALISTIC".to_string(),
+                0 => menu.tr_ui("OFF", "OFF"),
+                1 => menu.tr_ui("SAFE", "SAFE"),
+                2 => menu.tr_ui("REDUCED", "REDUCED"),
+                _ => menu.tr_ui("REALISTIC", "REALISTIC"),
             };
-            let mut ghost_it = RetailMenuItem::button(menu.tr_ui("GHOSTCARS", "GHOST CAR"));
-            ghost_it.kind = RetailMenuItemKind::Toggle { on: menu.ghost_enabled };
-            let mut cd_it = RetailMenuItem::button("START COUNTDOWN");
-            cd_it.kind = RetailMenuItemKind::Toggle { on: menu.countdown_enabled };
-            let mut ld_ghost = RetailMenuItem::button(menu.tr_ui("LD_GHOSTCAR", "LOAD REPLAY / GHOST"));
+            let mut ld_ghost = RetailMenuItem::button(menu.tr_ui("LD_GHOSTCAR", "LOAD PACECAR"));
             ld_ghost.icon_sprite = Some(menu_sprites::ICON_SAVE);
-            items = vec![drive_it, tune_it, trans_it, dmg_it, ghost_it, cd_it, ld_ghost];
-
-            let st_name = menu
-                .current_stage()
-                .map_or_else(|| "-".to_string(), |s| s.display_name.to_uppercase());
-            let car_name = menu
-                .current_car()
-                .map_or_else(|| "-".to_string(), |c| c.display_name.to_uppercase());
-            let weather_summary = if page == RetailPageId::RbcSetup {
-                let sid = RBC_OFFICIAL_STAGE_IDS[fe.rbc_stage_idx.min(RBC_OFFICIAL_STAGE_IDS.len() - 1)];
-                rbc_stage_weather_spec(sid).map_or_else(
-                    || format!("{} / {}", menu.current_condition().to_uppercase(), menu.current_wear_label()),
-                    |w| format!("{} ({:.0}C, FIXED RBC)", w.condition_label.to_uppercase(), w.temperature_c),
-                )
+            let mut ghost_it = RetailMenuItem::button(menu.tr_ui("GHOSTCARS", "PACECARS"));
+            ghost_it.kind = RetailMenuItemKind::ListCycle;
+            ghost_it.value_text = if menu.ghost_enabled {
+                menu.tr_ui("ENABLED", "ENABLED")
             } else {
-                format!("{} / {}", menu.current_condition().to_uppercase(), menu.current_wear_label())
+                menu.tr_ui("DISABLED", "DISABLED")
             };
-            let mut rows = vec![
-                MenuDetailLine {
-                    left: menu.tr_ui("STAGE", "STAGE"),
-                    right: st_name,
-                    tone: MenuTone::Heading,
-                },
-                MenuDetailLine {
-                    left: menu.tr_ui("CARS", "CAR"),
-                    right: car_name,
-                    tone: MenuTone::Accent,
-                },
-                MenuDetailLine {
-                    left: menu.tr_ui("WEATHER", "WEATHER"),
-                    right: weather_summary,
-                    tone: MenuTone::Normal,
-                },
-            ];
-            if page == RetailPageId::RbcSetup {
-                let sid = RBC_OFFICIAL_STAGE_IDS[fe.rbc_stage_idx.min(RBC_OFFICIAL_STAGE_IDS.len() - 1)];
-                if let Some(par) = menu.rbc_times.get(sid) {
-                    rows.push(MenuDetailLine {
-                        left: "RB TARGET TIME".to_string(),
-                        right: format_stage_time(par.finish_s),
-                        tone: MenuTone::Good,
-                    });
-                }
-            }
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: menu.tr_ui("SSETUP", "STAGE SUMMARY"),
-                icon_sprite: Some(menu_sprites::ICON_CAR_SETUP),
-                rows,
-                description: Some("SELECT DRIVE STAGE TO BEGIN OR TUNE CAR IN THE GARAGE.".to_string()),
-                gauge: None,
-                feature_sprite: None,
-            });
+            items = vec![drive_it, tune_it, dmg_it, ld_ghost, ghost_it];
+        }
+        RetailPageId::RbcSetup => {
+            layout_kind = RetailPageLayoutKind::StandardList;
+            backdrop_preset = 2;
+            page_icon = Some(menu_sprites::ICON_CAR_SETUP);
+            heading = menu.tr_ui("SSETUP", "STAGE SETUP");
+            // Exact 3 retail `FE[17]` items (`0x005a7ec0`): `DRIVESTAGE`, `CAR_TUNE`, `CARDAM`.
+            let mut drive_it = RetailMenuItem::button(menu.tr_ui("DRIVESTAGE", "DRIVE STAGE"));
+            drive_it.icon_sprite = Some(menu_sprites::ICON_RESULTS);
+            let mut tune_it = RetailMenuItem::button(menu.tr_ui("CAR_TUNE", "TUNE CAR"));
+            tune_it.icon_sprite = Some(menu_sprites::ICON_CAR_SETUP);
+            let mut dmg_it = RetailMenuItem::button(menu.tr_ui("CARDAM", "CAR DAMAGE"));
+            dmg_it.kind = RetailMenuItemKind::ListCycle;
+            dmg_it.value_text = match menu.quick_rally_damage {
+                0 => menu.tr_ui("OFF", "OFF"),
+                1 => menu.tr_ui("SAFE", "SAFE"),
+                2 => menu.tr_ui("REDUCED", "REDUCED"),
+                _ => menu.tr_ui("REALISTIC", "REALISTIC"),
+            };
+            items = vec![drive_it, tune_it, dmg_it];
         }
         RetailPageId::RallySeasonHub | RetailPageId::ServiceParkRepair => {
             layout_kind = RetailPageLayoutKind::ResultsPage;
@@ -1233,7 +1117,7 @@ pub fn build_retail_frontend_view(
             items = it;
             selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
             // `A6-O3-1`: do NOT leak legacy `"TROPHY ROOM"` `SubTab(1)` onto retail `RallySeasonHub`
-            // (Trophy Room is its own retail page `RetailPageId::TrophyRoom` under `DriverProfileHub`).
+            // (retail PC 1.02 unhooked `CTrophyRoom`, `RBR!0x005b5170` has 0 callers).
             sub_tabs = Vec::new();
             active_sub_tab = 0;
             right_panel = Some(rp);
@@ -1521,54 +1405,23 @@ pub fn build_retail_frontend_view(
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_PROFILE);
             heading = menu.tr_ui("DRIVER_PROFILE", "DRIVER PROFILE");
+            // Exact 4 retail `FE[81]` items (`0x005631f0`): `LD_PROFILE`, `SV_PROFILE`, `LD_REPLAY`, `CONTINUE`.
             items = vec![
                 RetailMenuItem::button(menu.tr_ui("LD_PROFILE", "LOAD / CREATE PROFILE")),
                 RetailMenuItem::button(menu.tr_ui("SV_PROFILE", "SAVE PROFILE")),
                 RetailMenuItem::button(menu.tr_ui("LD_REPLAY", "LOAD REPLAY")),
-                RetailMenuItem::button("TROPHY ROOM"),
+                RetailMenuItem::button(menu.tr_ui("CONTINUE", "CONTINUE")),
             ];
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: active_prof.clone(),
-                icon_sprite: Some(menu_sprites::ICON_PROFILE),
-                rows: vec![
-                    MenuDetailLine {
-                        left: menu.tr_ui("PROFILES", "PROFILES"),
-                        right: format!("{}", menu.profiles.len()),
-                        tone: MenuTone::Normal,
-                    },
-                    MenuDetailLine {
-                        left: menu.tr_ui("REPLAYS", "REPLAYS"),
-                        right: format!("{}", menu.replay_items.len()),
-                        tone: MenuTone::Accent,
-                    },
-                    MenuDetailLine {
-                        left: "TROPHIES".to_string(),
-                        right: format!(
-                            "{} / {}",
-                            menu.trophy_cabinet.earned_awards(),
-                            menu.trophy_cabinet.total_awards()
-                        ),
-                        tone: MenuTone::Good,
-                    },
-                ],
-                description: Some("MANAGE DRIVER PROFILES, SAVED REPLAYS, AND TROPHIES.".to_string()),
-                gauge: None,
-                feature_sprite: Some(menu_sprites::ICON_PROFILE),
-            });
         }
         RetailPageId::ProfileBrowser => {
             layout_kind = RetailPageLayoutKind::StandardList;
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_PROFILE);
             heading = menu.tr_ui("PROFILES", "PROFILES");
-            for (i, p) in menu.profiles.iter().enumerate() {
-                let mut it = RetailMenuItem::button(p.name.to_uppercase());
-                if i == menu.selected_profile {
-                    it.badge = Some(("ACTIVE".to_string(), MenuTone::Good));
-                }
-                items.push(it);
+            for p in &menu.profiles {
+                items.push(RetailMenuItem::button(p.name.to_uppercase()));
             }
-            let mut new_it = RetailMenuItem::button("CREATE NEW PROFILE");
+            let mut new_it = RetailMenuItem::button(menu.tr_ui("CREATE_PROFILE", "CREATE NEW PROFILE"));
             new_it.icon_sprite = Some(menu_sprites::ICON_SAVE);
             items.push(new_it);
             right_panel = Some(RetailRightPanel::InfoCard {
@@ -1607,80 +1460,53 @@ pub fn build_retail_frontend_view(
                 description: Some("ENTER: WATCH REPLAY  |  G: DRIVE AGAINST GHOST".to_string()),
             });
         }
-        RetailPageId::TrophyRoom => {
-            layout_kind = RetailPageLayoutKind::ResultsPage;
-            backdrop_preset = 17;
-            page_icon = Some(menu_sprites::ICON_TROPHY);
-            heading = "TROPHY ROOM".to_string();
-            let panel = menu.build_trophy_room_panel();
-            let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::ICON_TROPHY));
-            items = it;
-            selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
-        }
         RetailPageId::OptionsMain => {
             layout_kind = RetailPageLayoutKind::StandardList;
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_OPTIONS);
             heading = menu.tr_ui("OPT_MAIN", "OPTIONS");
+            // Exact 7 retail `FE[110]` items in exact push order (`0x005936f0`):
+            // `SCREEN`, `AUDIO`, `INPUT`, `PACENOTES`, `GEARS`, `DEF_SETT`, `Plugins`.
             items = vec![
                 RetailMenuItem::button(menu.tr_ui("SCREEN", "SCREEN")),
                 RetailMenuItem::button(menu.tr_ui("AUDIO", "AUDIO")),
                 RetailMenuItem::button(menu.tr_ui("INPUT", "CONTROLS")),
                 RetailMenuItem::button(menu.tr_ui("PACENOTES", "PACENOTES")),
                 RetailMenuItem::button(menu.tr_ui("GEARS", "GEARS")),
-                RetailMenuItem::button("PLUGINS"),
                 RetailMenuItem::button(menu.tr_ui("DEF_SETT", "DEFAULT SETTINGS")),
-                RetailMenuItem::button("CHANGE GAME FOLDER"),
+                RetailMenuItem::button("PLUGINS"),
             ];
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: menu.tr_ui("OPTIONS", "OPTIONS"),
-                icon_sprite: Some(menu_sprites::ICON_OPTIONS),
-                rows: vec![
-                    MenuDetailLine {
-                        left: menu.tr_ui("LANGUAGE", "LANGUAGE"),
-                        right: menu.locale_code.native_label().to_string(),
-                        tone: MenuTone::Accent,
-                    },
-                    MenuDetailLine {
-                        left: menu.tr_ui("VOICE", "VOICE PACK"),
-                        right: menu.active_voice_pack_id().to_uppercase(),
-                        tone: MenuTone::Normal,
-                    },
-                    MenuDetailLine {
-                        left: "TRANSMISSION".to_string(),
-                        right: if menu.gear_settings.auto_gears {
-                            "AUTOMATIC".to_string()
-                        } else {
-                            "MANUAL".to_string()
-                        },
-                        tone: MenuTone::Normal,
-                    },
-                ],
-                description: Some("CONFIGURE SCREEN, AUDIO, CONTROLS, PACENOTES, GEARS, AND OFFLINE PLUGINS.".to_string()),
-                gauge: None,
-                feature_sprite: Some(menu_sprites::ICON_OPTIONS),
-            });
         }
         RetailPageId::OptionsScreen => {
             layout_kind = RetailPageLayoutKind::OptionsPage;
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_OPTIONS);
-            heading = menu.tr_ui("SCREEN", "SCREEN OPTIONS");
-            let panel = menu.build_controls_audio_hud_panel();
-            let (all_it, rp) = panel_to_retail_items_and_right(&panel, page_icon, None);
-            // Retail `FE[111]` Screen & HUD: NGP `LANGUAGE` (`FE[1]`, `NGP.dll!0x10022d80`) + HUD/Video rows `13..`.
-            let mut it = Vec::new();
-            let mut lang_row = RetailMenuItem::button(menu.tr_ui("LANGUAGE", "LANGUAGE"));
-            lang_row.value_text = menu.locale_code.native_label().to_string();
-            lang_row.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[0]);
-            it.push(lang_row);
-            if all_it.len() > 13 {
-                it.extend(all_it.into_iter().skip(13));
-            }
-            items = it;
+            heading = menu.tr_ui("SCREEN", "SCREEN");
+            let h = &menu.hud_config;
+            let on_txt = menu.tr_ui("ON", "ON");
+            let off_txt = menu.tr_ui("OFF", "OFF");
+            // Exact 4 retail + NGP `FE[111]` items (`0x00594820` + `NGP!0x10022d80`):
+            // `DIGIDASH`, `DIGIDASH_SZ`, `CHKP_TIMES`, `LANGUAGE`.
+            let mut digidash_it = RetailMenuItem::button(menu.tr_ui("DIGIDASH", "DIGIDASH"));
+            digidash_it.kind = RetailMenuItemKind::Toggle { on: h.show_dash };
+            digidash_it.value_text = if h.show_dash { on_txt.clone() } else { off_txt.clone() };
+            let mut digi_sz_it = RetailMenuItem::button(menu.tr_ui("DIGIDASH_SZ", "DIGIDASH SIZE"));
+            digi_sz_it.kind = RetailMenuItemKind::ListCycle;
+            digi_sz_it.value_text = if h.digidash_full {
+                menu.tr_ui("FULL", "FULL")
+            } else {
+                menu.tr_ui("MINIMAL", "MINIMAL")
+            };
+            let mut chkp_it = RetailMenuItem::button(menu.tr_ui("CHKP_TIMES", "CHECKPOINT TIMES"));
+            chkp_it.kind = RetailMenuItemKind::Toggle {
+                on: h.show_checkpoint_times,
+            };
+            chkp_it.value_text = if h.show_checkpoint_times { on_txt } else { off_txt };
+            let mut lang_it = RetailMenuItem::button(menu.tr_ui("LANGUAGE", "LANGUAGE"));
+            lang_it.value_text = menu.locale_code.native_label().to_string();
+            lang_it.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[0]);
+            items = vec![digidash_it, digi_sz_it, chkp_it, lang_it];
             selected_idx = selected_idx.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
         }
         RetailPageId::OptionsLanguage => {
             layout_kind = RetailPageLayoutKind::StandardList;
@@ -1690,9 +1516,6 @@ pub fn build_retail_frontend_view(
             for (i, lc) in LocaleCode::ALL.iter().enumerate() {
                 let mut it = RetailMenuItem::button(lc.native_label().to_string());
                 it.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[i % menu_sprites::LANGUAGE_FLAGS.len()]);
-                if *lc == menu.locale_code {
-                    it.badge = Some(("ACTIVE".to_string(), MenuTone::Good));
-                }
                 items.push(it);
             }
             let flag_spr = menu_sprites::LANGUAGE_FLAGS[selected_idx % menu_sprites::LANGUAGE_FLAGS.len()];
@@ -1704,7 +1527,7 @@ pub fn build_retail_frontend_view(
                     right: menu.locale_code.native_label().to_string(),
                     tone: MenuTone::Good,
                 }],
-                description: Some("SELECT IN-GAME MENU AND HUD LANGUAGE FROM SHIPPED BSTRINGS.".to_string()),
+                description: None,
                 gauge: None,
                 feature_sprite: Some(flag_spr),
             });
@@ -1713,106 +1536,270 @@ pub fn build_retail_frontend_view(
             layout_kind = RetailPageLayoutKind::OptionsPage;
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_MUSIC);
-            heading = menu.tr_ui("AUDIO", "AUDIO OPTIONS");
+            heading = menu.tr_ui("AUDIO", "AUDIO");
             let panel = menu.build_controls_audio_hud_panel();
-            let (all_it, rp) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::EAX_LOGO));
-            // Retail `FE[112]` Audio: 6-channel mixer + `OSND_INCAR` (rows `0..=6`).
+            let (all_it, _) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::EAX_LOGO));
+            // Retail `FE[112]` Audio (`0x00595690`): exact 6-channel mixer + `OSND_INCAR` (rows `0..=6`).
             items = all_it.into_iter().take(7).collect();
             selected_idx = selected_idx.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
         }
         RetailPageId::OptionsControlsHub => {
             layout_kind = RetailPageLayoutKind::StandardList;
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_OPTIONS);
             heading = menu.tr_ui("INPUT", "CONTROLS");
+            // Exact 3 retail `FE[114]` items in exact push order (`0x00593a50`):
+            // `FILT_SETT`, `CONT_CONFIG`, `FRCFEEDBK`.
+            // Sim-Rig axes & shifter live authentically under `Options -> Plugins -> RBRControls`.
             items = vec![
-                RetailMenuItem::button(menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP & KEYS")),
-                RetailMenuItem::button("SIM-RIG AXES & SHIFTER"),
-                RetailMenuItem::button(menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK & FILTERS")),
+                RetailMenuItem::button(menu.tr_ui("FILT_SETT", "FILTER SETTINGS")),
+                RetailMenuItem::button(menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP")),
+                RetailMenuItem::button(menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK")),
             ];
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: menu.tr_ui("INPUT", "CONTROLS"),
-                icon_sprite: Some(menu_sprites::ICON_OPTIONS),
-                rows: vec![
-                    MenuDetailLine {
-                        left: "FFB".to_string(),
-                        right: if menu.ffb_settings.enabled { "ENABLED".to_string() } else { "OFF".to_string() },
-                        tone: MenuTone::Accent,
-                    },
-                    MenuDetailLine {
-                        left: "FFB GAIN".to_string(),
-                        right: format!("{:.0}%", menu.ffb_settings.gain * 100.0),
-                        tone: MenuTone::Normal,
-                    },
-                ],
-                description: Some("CONFIGURE KEYBINDINGS, WHEEL/PEDAL AXES, INPUT FILTERS, AND FORCE FEEDBACK.".to_string()),
-                gauge: None,
-                feature_sprite: None,
-            });
+        }
+        RetailPageId::OptionsFilterHub => {
+            layout_kind = RetailPageLayoutKind::StandardList;
+            backdrop_preset = 2;
+            page_icon = Some(menu_sprites::ICON_OPTIONS);
+            heading = menu.tr_ui("FILT_SETT", "FILTER SETTINGS");
+            // Retail `FE[116]` (`0x0055d220`) + NGP `EHANDBRAKE` / `CLUTCH`.
+            items = vec![
+                RetailMenuItem::button(menu.tr_ui("I_STEER", "STEERING")),
+                RetailMenuItem::button(menu.tr_ui("I_THROTTLE", "THROTTLE")),
+                RetailMenuItem::button(menu.tr_ui("I_FOOTBRAKE", "FOOTBRAKE")),
+                RetailMenuItem::button(menu.tr_ui("EHANDBRAKE", "HANDBRAKE")),
+                RetailMenuItem::button(menu.tr_ui("CLUTCH", "CLUTCH")),
+            ];
+        }
+        RetailPageId::OptionsFilterEditor { channel } => {
+            layout_kind = RetailPageLayoutKind::OptionsPage;
+            backdrop_preset = 17;
+            page_icon = Some(menu_sprites::ICON_OPTIONS);
+            heading = page_short_title(menu, page);
+            let flt = &menu.input_filter;
+            let slider_row = |label: String, val: String, fill: f32| RetailMenuItem {
+                label,
+                value_text: val,
+                kind: RetailMenuItemKind::Slider {
+                    fill_01: fill.clamp(0.0, 1.0),
+                },
+                icon_sprite: None,
+                checked: None,
+                badge: None,
+                help_text: None,
+            };
+            items = match channel {
+                FilterChannel::Steer => {
+                    // Exact 6 retail Steering Filter rows (`RBR!0x0055f140`):
+                    // `CURVE1`, `CURVE2`, `I_SPDFADE`, `I_FADESPD`, `I_RISERATE`, `I_FALLRATE`.
+                    vec![
+                        slider_row(
+                            menu.tr_ui("CURVE1", "CURVE 1"),
+                            format!("{:.2}", flt.steer_axis.curve_c2),
+                            flt.steer_axis.curve_c2,
+                        ),
+                        slider_row(
+                            menu.tr_ui("CURVE2", "CURVE 2"),
+                            format!("{:.2}", flt.steer_axis.curve_c3),
+                            flt.steer_axis.curve_c3,
+                        ),
+                        slider_row(
+                            menu.tr_ui("I_SPDFADE", "SPEED FADE"),
+                            format!("{:.2}", flt.steer_axis.max_speed_fade),
+                            flt.steer_axis.max_speed_fade,
+                        ),
+                        slider_row(
+                            menu.tr_ui("I_FADESPD", "FADE SPEED"),
+                            format!("{:.0} KM/H", flt.steer_axis.max_speed_fade_speed * 3.6),
+                            flt.steer_axis.max_speed_fade_speed / 55.5556,
+                        ),
+                        slider_row(
+                            menu.tr_ui("I_RISERATE", "RISE RATE"),
+                            format!("{:.1} /S", flt.steer_digital.rise_rate),
+                            flt.steer_digital.rise_rate / 10.0,
+                        ),
+                        slider_row(
+                            menu.tr_ui("I_FALLRATE", "FALL RATE"),
+                            format!("{:.1} /S", flt.steer_digital.fall_rate),
+                            flt.steer_digital.fall_rate / 10.0,
+                        ),
+                    ]
+                }
+                FilterChannel::Throttle
+                | FilterChannel::Footbrake
+                | FilterChannel::Handbrake
+                | FilterChannel::Clutch => {
+                    // Exact 4 retail Pedal Filter rows (`RBR!0x0055f7d0`):
+                    // `CURVE1`, `CURVE2`, `I_RISERATE`, `I_FALLRATE`.
+                    let ch = match channel {
+                        FilterChannel::Throttle => &flt.throttle_axis,
+                        FilterChannel::Footbrake => &flt.footbrake_axis,
+                        FilterChannel::Handbrake => &flt.handbrake_axis,
+                        FilterChannel::Clutch => &flt.clutch_axis,
+                        FilterChannel::Steer => unreachable!(),
+                    };
+                    vec![
+                        slider_row(
+                            menu.tr_ui("CURVE1", "CURVE 1"),
+                            format!("{:.2}", ch.curve_c2),
+                            ch.curve_c2,
+                        ),
+                        slider_row(
+                            menu.tr_ui("CURVE2", "CURVE 2"),
+                            format!("{:.2}", ch.curve_c3),
+                            ch.curve_c3,
+                        ),
+                        slider_row(
+                            menu.tr_ui("I_RISERATE", "RISE RATE"),
+                            format!("{:.1} /S", ch.rise_rate),
+                            ch.rise_rate / 10.0,
+                        ),
+                        slider_row(
+                            menu.tr_ui("I_FALLRATE", "FALL RATE"),
+                            format!("{:.1} /S", ch.fall_rate),
+                            ch.fall_rate / 10.0,
+                        ),
+                    ]
+                }
+            };
+            selected_idx = selected_idx.min(items.len().saturating_sub(1));
         }
         RetailPageId::OptionsKeyBindings => {
             layout_kind = RetailPageLayoutKind::OptionsPage;
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_OPTIONS);
-            let panel = menu.build_controls_general_panel();
-            let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, None);
-            items = it;
-            selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
+            heading = menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP");
+            // Strictly the `BindAction::ALL` controller/key binding rows (zero leaked FFB/HUD/voice rows!).
+            for act in rbr_formats::profile::BindAction::ALL {
+                let is_waiting = menu.awaiting_rebind == Some(act);
+                let mut it = RetailMenuItem::button(menu.tr_bind_action(act));
+                it.value_text = if is_waiting {
+                    menu.tr_ui("PRESSNBUT", "PRESS KEY...")
+                } else {
+                    let bound = menu.bindings.get(act);
+                    if bound.is_empty() {
+                        "(UNBOUND)".to_string()
+                    } else {
+                        bound.to_string()
+                    }
+                };
+                items.push(it);
+            }
+            selected_idx = selected_idx.min(items.len().saturating_sub(1));
+        }
+        RetailPageId::OptionsForceFeedback => {
+            layout_kind = RetailPageLayoutKind::OptionsPage;
+            backdrop_preset = 17;
+            page_icon = Some(menu_sprites::ICON_OPTIONS);
+            heading = menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK");
+            let ffb = &menu.ffb_settings;
+            let on_txt = menu.tr_ui("ON", "ON");
+            let off_txt = menu.tr_ui("OFF", "OFF");
+            // Exact 5 retail `FE[120]` FFB items (`0x00595c60`):
+            // `FRCFEEDBK`, `STRENGTH`, `DIRECTION`, `FF_AUTOCENTER`, `FF_TEST`.
+            let mut en_it = RetailMenuItem::button(menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK"));
+            en_it.kind = RetailMenuItemKind::Toggle { on: ffb.enabled };
+            en_it.value_text = if ffb.enabled { on_txt.clone() } else { off_txt.clone() };
+            let str_it = RetailMenuItem {
+                label: menu.tr_ui("STRENGTH", "STRENGTH"),
+                value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.5) * 100.0).round()),
+                kind: RetailMenuItemKind::Slider {
+                    fill_01: (ffb.gain / 1.5).clamp(0.0, 1.0),
+                },
+                icon_sprite: None,
+                checked: None,
+                badge: None,
+                help_text: None,
+            };
+            let mut dir_it = RetailMenuItem::button(menu.tr_ui("DIRECTION", "DIRECTION"));
+            dir_it.kind = RetailMenuItemKind::ListCycle;
+            dir_it.value_text = if ffb.invert {
+                menu.tr_ui("INVERSE", "INVERSE")
+            } else {
+                menu.tr_ui("NORMAL", "NORMAL")
+            };
+            let mut ac_it = RetailMenuItem::button(menu.tr_ui("FF_AUTOCENTER", "AUTOCENTER"));
+            ac_it.kind = RetailMenuItemKind::Toggle { on: ffb.autocenter };
+            ac_it.value_text = if ffb.autocenter { on_txt } else { off_txt };
+            let mut test_it = RetailMenuItem::button(menu.tr_ui("FF_TEST", "TEST"));
+            test_it.value_text = menu
+                .ffb_test_stage_label
+                .clone()
+                .unwrap_or_default();
+            items = vec![en_it, str_it, dir_it, ac_it, test_it];
+            selected_idx = selected_idx.min(items.len().saturating_sub(1));
         }
         RetailPageId::OptionsPacenotes => {
             layout_kind = RetailPageLayoutKind::OptionsPage;
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_MUSIC);
-            heading = menu.tr_ui("PACENOTES", "PACENOTE OPTIONS");
-            let gen_panel = menu.build_controls_general_panel();
-            let (gen_it, _) = panel_to_retail_items_and_right(&gen_panel, page_icon, None);
-            let aud_panel = menu.build_controls_audio_hud_panel();
-            let (aud_it, rp) = panel_to_retail_items_and_right(&aud_panel, page_icon, None);
-            // Co-Driver Voice Pack & Style (`General` rows `10..=11`) + Pacenote display/lead (`AudioAndHud` rows `7..=12`).
-            let mut it = Vec::new();
-            for r in gen_it.into_iter().skip(10).take(2) {
-                it.push(r);
-            }
-            for r in aud_it.into_iter().skip(7).take(6) {
-                it.push(r);
-            }
-            items = it;
+            heading = menu.tr_ui("PACENOTES", "PACENOTES");
+            let h = &menu.hud_config;
+            let on_txt = menu.tr_ui("ON", "ON");
+            let off_txt = menu.tr_ui("OFF", "OFF");
+            let toggle = |label: String, on: bool| {
+                let mut it = RetailMenuItem::button(label);
+                it.kind = RetailMenuItemKind::Toggle { on };
+                it.value_text = if on { on_txt.clone() } else { off_txt.clone() };
+                it
+            };
+            let mut stack_it = RetailMenuItem::button(menu.tr_ui("PN_STACK", "PACENOTE STACK"));
+            stack_it.kind = RetailMenuItemKind::ListCycle;
+            stack_it.value_text = format!("{}", h.pacenote_stack_count);
+            let mut lead_it = RetailMenuItem::button(menu.tr_ui("CALLOUTD", "CALLOUT DISTANCE"));
+            lead_it.kind = RetailMenuItemKind::Slider {
+                fill_01: ((menu.pacenote_lead_s - 0.05) / 7.95).clamp(0.0, 1.0),
+            };
+            lead_it.value_text = format!("{:.2} S", menu.pacenote_lead_s);
+            let mut lang_it = RetailMenuItem::button(menu.tr_ui("LANGUAGE", "LANGUAGE"));
+            lang_it.value_text = menu.locale_code.native_label().to_string();
+            lang_it.icon_sprite = Some(menu_sprites::LANGUAGE_FLAGS[0]);
+            // Exact 9 retail `FE[124]` items in exact push order (`0x005961f0`):
+            // `PACENOTES`, `DISTANCE`, `DIST_CNTDWN`, `IG_CLOCK`, `CHKP_TIMES`,
+            // `AID_MARKER`, `PN_STACK`, `CALLOUTD`, `LANGUAGE`.
+            items = vec![
+                toggle(menu.tr_ui("PACENOTES", "PACENOTES"), h.show_pacenotes),
+                toggle(menu.tr_ui("DISTANCE", "DISTANCE"), h.show_pacenote_distance),
+                toggle(menu.tr_ui("DIST_CNTDWN", "DISTANCE COUNTDOWN"), h.show_pacenote_countdown),
+                toggle(menu.tr_ui("IG_CLOCK", "IN-GAME CLOCK"), h.show_timer),
+                toggle(menu.tr_ui("CHKP_TIMES", "CHECKPOINT TIMES"), h.show_checkpoint_times),
+                toggle(menu.tr_ui("AID_MARKER", "3D PACENOTE MARKERS"), h.show_3d_pacenotes),
+                stack_it,
+                lead_it,
+                lang_it,
+            ];
             selected_idx = selected_idx.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
         }
         RetailPageId::OptionsGears => {
             layout_kind = RetailPageLayoutKind::OptionsPage;
             backdrop_preset = 17;
             page_icon = Some(menu_sprites::ICON_GEARBOX);
-            heading = menu.tr_ui("GEARS", "GEARS & TRANSMISSION");
-            let panel = menu.build_controls_camera_ffb_panel();
-            let (all_it, rp) = panel_to_retail_items_and_right(&panel, page_icon, Some(menu_sprites::ICON_GEARBOX));
-            // Exact 4 retail `FE[127]` `SGearSettings` rows (`CameraFfbFilters` rows `17..=20`).
-            items = all_it.into_iter().skip(17).take(4).collect();
+            heading = menu.tr_ui("GEARS", "GEARS");
+            let g = &menu.gear_settings;
+            let on_txt = menu.tr_ui("ON", "ON");
+            let off_txt = menu.tr_ui("OFF", "OFF");
+            let mut def_it = RetailMenuItem::button(menu.tr_ui("DEF_GEARS", "DEFAULT GEARS"));
+            def_it.kind = RetailMenuItemKind::ListCycle;
+            def_it.value_text = if g.auto_gears {
+                menu.tr_ui("AUTOMATIC", "AUTOMATIC")
+            } else {
+                menu.tr_ui("MANUAL", "MANUAL")
+            };
+            let toggle = |label: String, on: bool| {
+                let mut it = RetailMenuItem::button(label);
+                it.kind = RetailMenuItemKind::Toggle { on };
+                it.value_text = if on { on_txt.clone() } else { off_txt.clone() };
+                it
+            };
+            // Exact 4 retail `FE[127]` items in exact push order (`0x00595220`):
+            // `DEF_GEARS`, `CS_NEUTRALLOCK`, `GEAR_PROT`, `CLUTCH_HLP`.
+            items = vec![
+                def_it,
+                toggle(menu.tr_ui("CS_NEUTRALLOCK", "NEUTRAL LOCK"), g.neutral_lock),
+                toggle(menu.tr_ui("GEAR_PROT", "GEAR PROTECTION"), g.gear_protection),
+                toggle(menu.tr_ui("CLUTCH_HLP", "CLUTCH HELP"), g.clutch_help),
+            ];
             selected_idx = selected_idx.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
-        }
-        RetailPageId::OptionsSimRig => {
-            layout_kind = RetailPageLayoutKind::OptionsPage;
-            backdrop_preset = 17;
-            page_icon = Some(menu_sprites::ICON_OPTIONS);
-            let panel = menu.build_controls_simrig_panel();
-            let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, None);
-            items = it;
-            selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
-        }
-        RetailPageId::OptionsCameraFfb => {
-            layout_kind = RetailPageLayoutKind::OptionsPage;
-            backdrop_preset = 17;
-            page_icon = Some(menu_sprites::ICON_OPTIONS);
-            let panel = menu.build_controls_camera_ffb_panel();
-            let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, None);
-            items = it;
-            selected_idx = panel.selected_row.min(items.len().saturating_sub(1));
-            right_panel = Some(rp);
         }
         RetailPageId::PluginsList => {
             layout_kind = RetailPageLayoutKind::StandardList;
@@ -1820,43 +1807,43 @@ pub fn build_retail_frontend_view(
             page_icon = Some(menu_sprites::ICON_OPTIONS);
             heading = "PLUGINS".to_string();
             items = vec![
-                RetailMenuItem::button("RBR_RX  (BTB STAGES)"),
-                RetailMenuItem::button("NGP 7.5  (STATUS & TELEMETRY)"),
+                RetailMenuItem::button("RBR_RX"),
+                RetailMenuItem::button("NGP 7.5"),
                 RetailMenuItem::button("PACENOTE PLUGIN"),
                 RetailMenuItem::button("RBRHUD / TRIPLES / GAUGER / VR"),
-                RetailMenuItem::button("RBRCONTROLS  (SIM-RIG / SHIFTER)"),
-                RetailMenuItem::button("DIRECTORS CUT  (REPLAY CAMERAS)"),
+                RetailMenuItem::button("RBRCONTROLS"),
+                RetailMenuItem::button("DIRECTORS CUT"),
             ];
-            let btb_count = menu
-                .catalog
-                .stages
-                .iter()
-                .filter(|s| s.kind == StageFormatKind::BtbRx)
-                .count();
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: "INSTALLED OFFLINE PLUGINS".to_string(),
-                icon_sprite: Some(menu_sprites::ICON_OPTIONS),
-                rows: vec![
-                    MenuDetailLine {
-                        left: "RBR_RX BTB STAGES".to_string(),
-                        right: format!("{btb_count}"),
-                        tone: MenuTone::Accent,
-                    },
-                    MenuDetailLine {
-                        left: "NGP REVISION".to_string(),
-                        right: "7.5 REV 779".to_string(),
-                        tone: MenuTone::Good,
-                    },
-                    MenuDetailLine {
-                        left: "DISPLAY PLUGINS".to_string(),
-                        right: "TRIPLES / GAUGER / VR".to_string(),
-                        tone: MenuTone::Normal,
-                    },
-                ],
-                description: Some("RETAIL OPTIONS -> PLUGINS HOST (FE[132] -> FE[131]).".to_string()),
-                gauge: None,
-                feature_sprite: None,
-            });
+        }
+        RetailPageId::PluginHost { plugin_idx: 2 } => {
+            layout_kind = RetailPageLayoutKind::OptionsPage;
+            backdrop_preset = 17;
+            page_icon = Some(menu_sprites::ICON_MUSIC);
+            heading = "PACENOTE PLUGIN".to_string();
+            let voice_label = menu
+                .voice_packs
+                .get(menu.selected_voice_pack)
+                .map_or_else(|| "STEVE (EN)".to_string(), |v| v.label.to_uppercase());
+            let style_label = menu.active_pacenote_style().to_uppercase();
+            let mut voice_it = RetailMenuItem::button("CO-DRIVER VOICE PACK");
+            voice_it.kind = RetailMenuItemKind::ListCycle;
+            voice_it.value_text = voice_label;
+            let mut style_it = RetailMenuItem::button("PACENOTE CALLOUT STYLE");
+            style_it.kind = RetailMenuItemKind::ListCycle;
+            style_it.value_text = style_label;
+            let lead_it = RetailMenuItem {
+                label: menu.tr_ui("CALLOUTD", "CALLOUT DISTANCE"),
+                value_text: format!("{:.2} S", menu.pacenote_lead_s),
+                kind: RetailMenuItemKind::Slider {
+                    fill_01: ((menu.pacenote_lead_s - 0.05) / 7.95).clamp(0.0, 1.0),
+                },
+                icon_sprite: None,
+                checked: None,
+                badge: None,
+                help_text: None,
+            };
+            items = vec![voice_it, style_it, lead_it];
+            selected_idx = selected_idx.min(items.len().saturating_sub(1));
         }
         RetailPageId::PluginHost { plugin_idx: 5 } => {
             layout_kind = RetailPageLayoutKind::StandardList;
@@ -1900,8 +1887,7 @@ pub fn build_retail_frontend_view(
             let panel = match plugin_idx {
                 1 => menu.build_controls_telemetry_panel(),
                 3 => menu.build_controls_display_plugins_panel(),
-                4 => menu.build_controls_simrig_panel(),
-                _ => menu.build_controls_general_panel(),
+                _ => menu.build_controls_simrig_panel(),
             };
             let (it, rp) = panel_to_retail_items_and_right(&panel, page_icon, None);
             items = it;
@@ -1913,47 +1899,59 @@ pub fn build_retail_frontend_view(
             backdrop_preset = 2;
             page_icon = Some(menu_sprites::ICON_CAR_SETUP);
             heading = menu.tr_ui("CAR_TUNE", "TUNE CAR");
+            // Exact 9 retail `FE[89]` items in exact push order (`0x00558c60`):
+            // `DIFFERENTIAL`, `SUSPENSION`, `TYRES`, `BRAKES`, `GEARS`,
+            // `LOAD_SETTINGS`, `SAVE_SETTINGS`, `DEF_SETT`, `CS_SYMMETRY`.
             let mut diff_it = RetailMenuItem::button(menu.tr_ui("DIFFERENTIAL", "DIFFERENTIAL"));
             diff_it.icon_sprite = Some(menu_sprites::ICON_DIFF);
-            let mut diff_maps_it = RetailMenuItem::button("DIFFERENTIAL MAPS");
-            diff_maps_it.icon_sprite = Some(menu_sprites::ICON_DIFF);
-            let mut susp_it = RetailMenuItem::button(menu.tr_ui("SUSPENSION", "SPRINGS & BARS"));
+            let mut susp_it = RetailMenuItem::button(menu.tr_ui("SUSPENSION", "SUSPENSION"));
             susp_it.icon_sprite = Some(menu_sprites::ICON_SUSPENSION);
-            let mut damp_it = RetailMenuItem::button(menu.tr_ui("CS_DAMPERS", "DAMPERS"));
-            damp_it.icon_sprite = Some(menu_sprites::ICON_SUSPENSION);
-            let mut geom_it = RetailMenuItem::button(menu.tr_ui("CS_GEOMETRY_F", "GEOMETRY"));
-            geom_it.icon_sprite = Some(menu_sprites::ICON_SUSPENSION);
-            let mut brk_it = RetailMenuItem::button(menu.tr_ui("BRAKES", "BRAKES, TYRES & GEARS"));
+            let mut tyre_it = RetailMenuItem::button(menu.tr_ui("TYRES", "TYRES"));
+            tyre_it.icon_sprite = Some(menu_sprites::ICON_CAR_SETUP);
+            let mut brk_it = RetailMenuItem::button(menu.tr_ui("BRAKES", "BRAKES"));
             brk_it.icon_sprite = Some(menu_sprites::ICON_BRAKES);
-            let mut sym_it = RetailMenuItem::button(menu.tr_ui("CS_SYMMETRY", "SYMMETRY (L <-> R)"));
-            sym_it.kind = RetailMenuItemKind::Toggle { on: menu.setup_symmetry };
-            let mut save_it = RetailMenuItem::button(menu.tr_ui("SAVE_SETTINGS", "SAVE SETUP"));
-            save_it.icon_sprite = Some(menu_sprites::ICON_SAVE);
-            let mut load_it = RetailMenuItem::button(menu.tr_ui("LOAD_SETTINGS", "LOAD SETUP"));
+            let mut gear_it = RetailMenuItem::button(menu.tr_ui("GEARS", "GEARS"));
+            gear_it.icon_sprite = Some(menu_sprites::ICON_GEARBOX);
+            let mut load_it = RetailMenuItem::button(menu.tr_ui("LOAD_SETTINGS", "LOAD SETTINGS"));
             load_it.icon_sprite = Some(menu_sprites::ICON_SAVE);
-            let def_it = RetailMenuItem::button(menu.tr_ui("DEF_SETT", "DEFAULT SETUP"));
+            let mut save_it = RetailMenuItem::button(menu.tr_ui("SAVE_SETTINGS", "SAVE SETTINGS"));
+            save_it.icon_sprite = Some(menu_sprites::ICON_SAVE);
+            let def_it = RetailMenuItem::button(menu.tr_ui("DEF_SETT", "DEFAULT SETTINGS"));
+            let mut sym_it = RetailMenuItem::button(menu.tr_ui("CS_SYMMETRY", "SYMMETRICAL EDITING"));
+            sym_it.kind = RetailMenuItemKind::Toggle { on: menu.setup_symmetry };
+            sym_it.value_text = if menu.setup_symmetry {
+                menu.tr_ui("ON", "ON")
+            } else {
+                menu.tr_ui("OFF", "OFF")
+            };
             items = vec![
-                diff_it,
-                diff_maps_it,
-                susp_it,
-                damp_it,
-                geom_it,
-                brk_it,
-                sym_it,
-                save_it,
-                load_it,
-                def_it,
+                diff_it, susp_it, tyre_it, brk_it, gear_it, load_it, save_it, def_it, sym_it,
             ];
-
-            let panel = menu.build_garage_panel();
-            right_panel = Some(RetailRightPanel::InfoCard {
-                title: panel.right_title,
-                icon_sprite: Some(menu_sprites::ICON_CAR_SETUP),
-                rows: panel.right_lines,
-                description: Some("SELECT A SUBSYSTEM TO TUNE OR LOAD/SAVE SLOTS 1..127.".to_string()),
-                gauge: None,
-                feature_sprite: Some(menu_sprites::ICON_CAR_SETUP),
-            });
+        }
+        RetailPageId::GarageDifferentialHub => {
+            layout_kind = RetailPageLayoutKind::StandardList;
+            backdrop_preset = 2;
+            page_icon = Some(menu_sprites::ICON_DIFF);
+            heading = menu.tr_ui("DIFFERENTIAL", "DIFFERENTIAL");
+            items = vec![
+                RetailMenuItem::button(menu.tr_ui("DIFFERENTIAL", "DIFFERENTIAL TORQUE")),
+                RetailMenuItem::button("DIFFERENTIAL MAPS"),
+            ];
+        }
+        RetailPageId::GarageSuspensionHub => {
+            layout_kind = RetailPageLayoutKind::StandardList;
+            backdrop_preset = 2;
+            page_icon = Some(menu_sprites::ICON_SUSPENSION);
+            heading = menu.tr_ui("SUSPENSION", "SUSPENSION");
+            // Exact 5 retail Suspension sub-hub items (`0x00556f70`):
+            // `CS_DAMPERS`, `CS_SPRINGS`, `CS_GEOMETRY_F`, `CS_GEOMETRY_R`, `CS_ROLLBAR`.
+            items = vec![
+                RetailMenuItem::button(menu.tr_ui("CS_DAMPERS", "DAMPERS")),
+                RetailMenuItem::button(menu.tr_ui("CS_SPRINGS", "SPRINGS")),
+                RetailMenuItem::button(menu.tr_ui("CS_GEOMETRY_F", "GEOMETRY FRONT")),
+                RetailMenuItem::button(menu.tr_ui("CS_GEOMETRY_R", "GEOMETRY REAR")),
+                RetailMenuItem::button(menu.tr_ui("CS_ROLLBAR", "ANTI-ROLL BARS")),
+            ];
         }
         RetailPageId::GarageEditor => {
             layout_kind = RetailPageLayoutKind::GaragePage;
@@ -2014,13 +2012,10 @@ pub fn build_retail_frontend_view(
     }
 
     // `A6-O2-1`: Keep action/confirm/capture rows typed as `Button` (preserving live axis meter
-    // `Slider` visuals on `OptionsSimRig` rows `0,4,8,12,16` while routing their clicks to `Enter`).
+    // `Slider` visuals on `PluginHost { plugin_idx: 4 }` (`RBRControls`) rows `0,4,8,12,16` while routing their clicks to `Enter`).
     for (idx, it) in items.iter_mut().enumerate() {
-        let is_simrig_live_meter = matches!(
-            page,
-            RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 }
-        ) && idx < 20
-            && idx.is_multiple_of(4);
+        let is_simrig_live_meter =
+            matches!(page, RetailPageId::PluginHost { plugin_idx: 4 }) && idx < 20 && idx.is_multiple_of(4);
         if !is_simrig_live_meter
             && it.kind != RetailMenuItemKind::Disabled
             && is_enter_confirm_row(menu, page, idx)
@@ -2095,12 +2090,15 @@ pub fn select_profile_by_index(menu: &mut LauncherMenu, idx: usize) {
             .position(|s| s.eq_ignore_ascii_case(&p.pacenote_style))
             .unwrap_or(0);
         menu.pacenote_lead_s = p.pacenote_lead_s;
+        menu.gear_settings = p.gear_settings;
+        menu.session_auto_gears = None;
         menu.player_preferred_cameras[0] =
             if matches!(p.preferred_camera_mode, 1 | 3 | 4 | 5) {
                 p.preferred_camera_mode
             } else {
                 4
             };
+        menu.sync_school_from_active_profile();
         menu.refresh_trophy_cabinet();
         let _ = menu.persist_controls_ini();
         menu.status_message = Some(format!("ACTIVE PROFILE: {}", p.name.to_uppercase()));
@@ -2127,6 +2125,7 @@ fn create_and_select_profile(menu: &mut LauncherMenu, raw_name: &str) {
     prof.pacenote_style = menu.active_pacenote_style();
     prof.pacenote_lead_s = menu.pacenote_lead_s;
     prof.preferred_camera_mode = menu.player_preferred_cameras[0];
+    prof.gear_settings = menu.gear_settings;
     let pro_path = menu
         .saves_dir
         .join("profiles")
@@ -2159,42 +2158,6 @@ pub fn persist_scroll_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
         menu.retail_fe.page_scroll.get(&page).copied().unwrap_or(0),
     );
     menu.retail_fe.page_scroll.insert(page, next_scroll);
-}
-
-fn trophy_flat_index(menu: &LauncherMenu) -> usize {
-    let wall = menu.trophy_cabinet.current_wall();
-    let mut flat = 0usize;
-    for (si, shelf) in wall.shelves.iter().enumerate() {
-        for ci in 0..shelf.slots.len() {
-            if si == menu.trophy_cabinet.shelf_idx && ci == menu.trophy_cabinet.col_idx {
-                return flat;
-            }
-            flat += 1;
-        }
-    }
-    0
-}
-
-fn set_trophy_flat_index(menu: &mut LauncherMenu, target_flat: usize) {
-    let wall = menu.trophy_cabinet.current_wall();
-    let mut flat = 0usize;
-    let mut resolved = None;
-    for (si, shelf) in wall.shelves.iter().enumerate() {
-        for ci in 0..shelf.slots.len() {
-            if flat == target_flat {
-                resolved = Some((si, ci));
-                break;
-            }
-            flat += 1;
-        }
-        if resolved.is_some() {
-            break;
-        }
-    }
-    if let Some((si, ci)) = resolved {
-        menu.trophy_cabinet.shelf_idx = si;
-        menu.trophy_cabinet.col_idx = ci;
-    }
 }
 
 fn is_blocked_legacy_tab_key(code: KeyCode) -> bool {
@@ -2320,6 +2283,9 @@ pub fn handle_retail_key(
         }
         RetailPageId::QuickRallyWeather => handle_qr_weather_key(menu, code),
         RetailPageId::QuickRallyCar => handle_car_select_key(menu, code, false),
+        RetailPageId::TransmissionSelect { target } => {
+            handle_transmission_select_key(menu, code, target)
+        }
         RetailPageId::QuickRallySetup => handle_stage_setup_key(menu, code, false),
         RetailPageId::RbcWelcome => handle_rbc_welcome_key(menu, code),
         RetailPageId::RbcStageSelect => handle_rbc_stage_key(menu, code),
@@ -2332,24 +2298,31 @@ pub fn handle_retail_key(
         RetailPageId::DriverProfileHub => handle_driver_profile_hub_key(menu, code),
         RetailPageId::ProfileBrowser => handle_profile_browser_key(menu, code),
         RetailPageId::OptionsMain => handle_options_main_key(menu, code),
-        RetailPageId::OptionsScreen => handle_options_screen_key(menu, code, can_resume),
+        RetailPageId::OptionsScreen => handle_options_screen_key(menu, code),
         RetailPageId::OptionsLanguage => handle_options_language_key(menu, code),
         RetailPageId::OptionsAudio => handle_options_audio_key(menu, code, can_resume),
-        RetailPageId::OptionsPacenotes => handle_options_pacenotes_key(menu, code, can_resume),
-        RetailPageId::OptionsGears => handle_options_gears_key(menu, code, can_resume),
         RetailPageId::OptionsControlsHub => handle_options_controls_hub_key(menu, code),
+        RetailPageId::OptionsFilterHub => handle_options_filter_hub_key(menu, code),
+        RetailPageId::OptionsFilterEditor { channel } => {
+            handle_options_filter_editor_key(menu, code, channel)
+        }
+        RetailPageId::OptionsKeyBindings => handle_options_keybindings_key(menu, code, can_resume),
+        RetailPageId::OptionsForceFeedback => {
+            handle_options_force_feedback_key(menu, code, can_resume)
+        }
+        RetailPageId::OptionsPacenotes => handle_options_pacenotes_key(menu, code),
+        RetailPageId::OptionsGears => handle_options_gears_key(menu, code),
         RetailPageId::PluginsList => handle_plugins_list_key(menu, code),
+        RetailPageId::PluginHost { plugin_idx: 2 } => handle_pacenote_plugin_key(menu, code),
         RetailPageId::GarageHub => handle_garage_hub_key(menu, code),
+        RetailPageId::GarageDifferentialHub => handle_garage_diff_hub_key(menu, code),
+        RetailPageId::GarageSuspensionHub => handle_garage_susp_hub_key(menu, code),
         RetailPageId::Credits => handle_credits_page_key(menu, code),
         // Delegated rich domain editors rendered in retail 640×480 style!
         RetailPageId::RallySeasonHub
         | RetailPageId::ServiceParkRepair
         | RetailPageId::MultiplayerHub
         | RetailPageId::LoadReplay
-        | RetailPageId::TrophyRoom
-        | RetailPageId::OptionsKeyBindings
-        | RetailPageId::OptionsSimRig
-        | RetailPageId::OptionsCameraFfb
         | RetailPageId::PluginHost { .. }
         | RetailPageId::GarageEditor => {
             handle_delegated_domain_key(menu, prev_page, code, can_resume)
@@ -2372,6 +2345,9 @@ fn sync_legacy_tab_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
         | RetailPageId::QuickRallyStage { .. }
         | RetailPageId::QuickRallyWeather
         | RetailPageId::QuickRallyCar
+        | RetailPageId::TransmissionSelect {
+            target: TransmissionTarget::QuickRally | TransmissionTarget::Rbc,
+        }
         | RetailPageId::QuickRallySetup
         | RetailPageId::RbcWelcome
         | RetailPageId::RbcStageSelect
@@ -2386,14 +2362,17 @@ fn sync_legacy_tab_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
             menu.active_tab = MenuTab::Rally;
             menu.rally_sub_page = RallySubPage::CampaignAndHotseat;
         }
-        RetailPageId::TrophyRoom => {
-            menu.active_tab = MenuTab::Rally;
-            menu.rally_sub_page = RallySubPage::TrophyRoom;
-        }
-        RetailPageId::RallySchoolHub | RetailPageId::RallySchoolLessons { .. } => {
+        RetailPageId::RallySchoolHub
+        | RetailPageId::RallySchoolLessons { .. }
+        | RetailPageId::TransmissionSelect {
+            target: TransmissionTarget::School { .. },
+        } => {
             menu.active_tab = MenuTab::School;
         }
-        RetailPageId::GarageHub | RetailPageId::GarageEditor => {
+        RetailPageId::GarageHub
+        | RetailPageId::GarageDifferentialHub
+        | RetailPageId::GarageSuspensionHub
+        | RetailPageId::GarageEditor => {
             menu.active_tab = MenuTab::Garage;
         }
         RetailPageId::LoadReplay => {
@@ -2410,11 +2389,13 @@ fn sync_legacy_tab_for_page(menu: &mut LauncherMenu, page: RetailPageId) {
             menu.active_tab = MenuTab::Controls;
             menu.controls_sub_page = ControlsSubPage::GeneralAndKeys;
         }
-        RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 } => {
+        RetailPageId::PluginHost { plugin_idx: 4 } => {
             menu.active_tab = MenuTab::Controls;
             menu.controls_sub_page = ControlsSubPage::SimRigAndAxes;
         }
-        RetailPageId::OptionsCameraFfb => {
+        RetailPageId::OptionsFilterHub
+        | RetailPageId::OptionsFilterEditor { .. }
+        | RetailPageId::OptionsForceFeedback => {
             menu.active_tab = MenuTab::Controls;
             menu.controls_sub_page = ControlsSubPage::CameraFfbFilters;
         }
@@ -2611,6 +2592,7 @@ fn execute_modal_button(
                 // input filters, `[NGP]` FFB baseline, HUD (with `show_fps` synced to `rbr_ini_settings`),
                 // pacenote lead, and camera.
                 menu.gear_settings = Default::default();
+                menu.session_auto_gears = None;
                 menu.audio_mixer = rbr_audio::AudioMixerGains::retail_default();
                 menu.rbr_ini_settings =
                     rbr_formats::ini::load_rbr_ini_settings(&menu.game_root);
@@ -2798,39 +2780,25 @@ fn open_exit_confirm_modal(menu: &mut LauncherMenu) {
 
 fn handle_school_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::RallySchoolHub;
-    let cur = menu.retail_fe.selected_for(page).min(2);
+    let cur = menu.retail_fe.selected_for(page).min(1);
     match code {
-        KeyCode::ArrowUp | KeyCode::KeyW => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 3, -1));
-            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
-        }
-        KeyCode::ArrowDown | KeyCode::KeyS => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 3, 1));
-            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
-        }
-        KeyCode::ArrowLeft | KeyCode::ArrowRight if cur == 2 => {
-            menu.gear_settings.auto_gears = !menu.gear_settings.auto_gears;
-            let _ = menu.persist_controls_ini();
-            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+        KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, 1 - cur);
+            menu.retail_fe.pending_sfx.push(if matches!(code, KeyCode::ArrowUp | KeyCode::KeyW) {
+                UiSfxKind::CursorUp
+            } else {
+                UiSfxKind::CursorDown
+            });
         }
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
-            match cur {
-                0 => {
-                    menu.selected_lesson = 0;
-                    menu.retail_fe
-                        .push_page(RetailPageId::RallySchoolLessons { advanced: false });
-                }
-                1 => {
-                    menu.selected_lesson = 6.min(menu.school.lessons.len().saturating_sub(1));
-                    menu.retail_fe
-                        .push_page(RetailPageId::RallySchoolLessons { advanced: true });
-                }
-                _ => {
-                    menu.gear_settings.auto_gears = !menu.gear_settings.auto_gears;
-                    let _ = menu.persist_controls_ini();
-                }
-            }
+            let advanced = cur == 1;
+            let trans_page = RetailPageId::TransmissionSelect {
+                target: TransmissionTarget::School { advanced },
+            };
+            menu.retail_fe
+                .set_selected(trans_page, usize::from(menu.gear_settings.auto_gears));
+            menu.retail_fe.push_page(trans_page);
         }
         KeyCode::Escape | KeyCode::Backspace => {
             // `A6-O5-1`: Leaving Rally School back to MainMenu clears stale RallySchool run mode
@@ -2980,14 +2948,6 @@ fn handle_qr_stage_key(menu: &mut LauncherMenu, code: KeyCode, category_idx: usi
             }
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
-        KeyCode::ArrowLeft | KeyCode::KeyQ => {
-            let next_cat = wrap_step(category_idx, QUICK_RALLY_CATEGORIES.len(), -1);
-            switch_qr_stage_category(menu, next_cat);
-        }
-        KeyCode::ArrowRight | KeyCode::KeyE => {
-            let next_cat = wrap_step(category_idx, QUICK_RALLY_CATEGORIES.len(), 1);
-            switch_qr_stage_category(menu, next_cat);
-        }
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             menu.retail_fe.push_page(RetailPageId::QuickRallyWeather);
@@ -3001,54 +2961,33 @@ fn handle_qr_stage_key(menu: &mut LauncherMenu, code: KeyCode, category_idx: usi
     MenuCommand::None
 }
 
-fn switch_qr_stage_category(menu: &mut LauncherMenu, next_cat: usize) {
-    let new_page = RetailPageId::QuickRallyStage {
-        category_idx: next_cat,
-    };
-    if let Some(last) = menu.retail_fe.page_stack.last_mut() {
-        *last = new_page;
-    }
-    let indices = filtered_stage_indices(menu, next_cat);
-    if let Some(&first) = indices.first()
-        && !indices.contains(&menu.selected_stage)
-    {
-        menu.selected_stage = first;
-        menu.reload_setup_for_selected_car();
-    }
-    let pos = indices
-        .iter()
-        .position(|&i| i == menu.selected_stage)
-        .unwrap_or(0);
-    menu.retail_fe.set_selected(new_page, pos);
-    menu.retail_fe.cursor_slot_anim = pos as f32;
-    menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
-}
-
 fn handle_qr_weather_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::QuickRallyWeather;
-    let cur = menu.retail_fe.selected_for(page).min(3);
+    let cur = menu.retail_fe.selected_for(page).min(2);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 4, -1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, 3, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 4, 1));
-            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
-        }
-        KeyCode::ArrowLeft | KeyCode::ArrowRight if cur == 3 => {
-            menu.wear_idx = wrap_step(menu.wear_idx, 3, if code == KeyCode::ArrowRight { 1 } else { -1 });
+            menu.retail_fe.set_selected(page, wrap_step(cur, 3, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
-            if cur < 3 {
-                menu.condition_idx = cur;
-                menu.reload_setup_for_selected_car();
-                menu.retail_fe.push_page(RetailPageId::QuickRallyCar);
-            } else {
-                menu.wear_idx = (menu.wear_idx + 1) % 3;
-            }
+            menu.condition_idx = match cur {
+                0 => 0, // `W_NICE`: Good Conditions
+                2 => 2, // `W_BAD`: Bad Conditions
+                _ => {
+                    // `W_RANDOM`: Random Weather across Good / Overcast / Bad.
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0u64, |d| d.subsec_nanos() as u64);
+                    ((nanos as usize).wrapping_add(menu.selected_stage).wrapping_add(menu.selected_car)) % 3
+                }
+            };
+            menu.reload_setup_for_selected_car();
+            menu.retail_fe.push_page(RetailPageId::QuickRallyCar);
         }
         KeyCode::Escape | KeyCode::Backspace => {
             menu.retail_fe.pop_page();
@@ -3120,11 +3059,16 @@ fn handle_car_select_key(menu: &mut LauncherMenu, code: KeyCode, is_rbc: bool) -
         }
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
-            menu.retail_fe.push_page(if is_rbc {
-                RetailPageId::RbcSetup
-            } else {
-                RetailPageId::QuickRallySetup
-            });
+            let trans_page = RetailPageId::TransmissionSelect {
+                target: if is_rbc {
+                    TransmissionTarget::Rbc
+                } else {
+                    TransmissionTarget::QuickRally
+                },
+            };
+            menu.retail_fe
+                .set_selected(trans_page, usize::from(menu.gear_settings.auto_gears));
+            menu.retail_fe.push_page(trans_page);
         }
         KeyCode::Escape | KeyCode::Backspace => {
             menu.retail_fe.pop_page();
@@ -3152,41 +3096,88 @@ fn sync_car_after_class_change(menu: &mut LauncherMenu, page: RetailPageId) {
     menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
 }
 
+fn handle_transmission_select_key(
+    menu: &mut LauncherMenu,
+    code: KeyCode,
+    target: TransmissionTarget,
+) -> MenuCommand {
+    let page = RetailPageId::TransmissionSelect { target };
+    let cur = menu.retail_fe.selected_for(page).min(1);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, 1 - cur);
+            menu.retail_fe.pending_sfx.push(if matches!(code, KeyCode::ArrowUp | KeyCode::KeyW) {
+                UiSfxKind::CursorUp
+            } else {
+                UiSfxKind::CursorDown
+            });
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            // Retail `FE[11]`/`FE[16]`/School (`RBR!0x005625f0`, `0x005a75c0`, `0x005a29b0`):
+            // writes per-stage session transmission (`0x01660814`) WITHOUT overwriting persistent
+            // `Options -> Gears -> DEF_GEARS` (`0x01660e9c`) in `controls.ini` / profile (`PT-R1-A6-2`).
+            menu.session_auto_gears = Some(cur == 1);
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            match target {
+                TransmissionTarget::QuickRally => {
+                    menu.retail_fe.push_page(RetailPageId::QuickRallySetup);
+                }
+                TransmissionTarget::Rbc => {
+                    menu.retail_fe.push_page(RetailPageId::RbcSetup);
+                }
+                TransmissionTarget::School { advanced } => {
+                    menu.selected_lesson = if advanced {
+                        6.min(menu.school.lessons.len().saturating_sub(1))
+                    } else {
+                        0
+                    };
+                    menu.retail_fe
+                        .push_page(RetailPageId::RallySchoolLessons { advanced });
+                }
+            }
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        }
+        _ => {}
+    }
+    MenuCommand::None
+}
+
 fn handle_stage_setup_key(menu: &mut LauncherMenu, code: KeyCode, is_rbc: bool) -> MenuCommand {
     let page = if is_rbc {
         RetailPageId::RbcSetup
     } else {
         RetailPageId::QuickRallySetup
     };
-    let cur = menu.retail_fe.selected_for(page).min(6);
+    // Exact retail item counts: `FE[17]` RBC = 3 (`Drive`, `Tune Car`, `Car Damage`);
+    // `FE[12]` Quick Rally = 5 (`Drive`, `Tune Car`, `Car Damage`, `Load Pacecar`, `Pacecars`).
+    let len = if is_rbc { 3usize } else { 5usize };
+    let cur = menu.retail_fe.selected_for(page).min(len - 1);
     let adjust_setting = |menu: &mut LauncherMenu, row: usize, dir: isize| {
         match row {
             2 => {
-                menu.gear_settings.auto_gears = !menu.gear_settings.auto_gears;
-                let _ = menu.persist_controls_ini();
-            }
-            3 => {
                 menu.quick_rally_damage =
                     wrap_step(menu.quick_rally_damage as usize, 4, dir) as u8;
             }
-            4 => menu.ghost_enabled = !menu.ghost_enabled,
-            5 => menu.countdown_enabled = !menu.countdown_enabled,
+            4 if !is_rbc => menu.ghost_enabled = !menu.ghost_enabled,
             _ => {}
         }
         menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
     };
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 7, -1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, len, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
             MenuCommand::None
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 7, 1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, len, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
-        KeyCode::ArrowLeft | KeyCode::ArrowRight if matches!(cur, 2..=5) => {
+        KeyCode::ArrowLeft | KeyCode::ArrowRight if cur == 2 || (!is_rbc && cur == 4) => {
             adjust_setting(menu, cur, if code == KeyCode::ArrowRight { 1 } else { -1 });
             MenuCommand::None
         }
@@ -3223,15 +3214,20 @@ fn handle_stage_setup_key(menu: &mut LauncherMenu, code: KeyCode, is_rbc: bool) 
                     menu.retail_fe.push_page(RetailPageId::GarageHub);
                     MenuCommand::None
                 }
-                2..=5 => {
-                    adjust_setting(menu, cur, 1);
+                2 => {
+                    adjust_setting(menu, 2, 1);
                     MenuCommand::None
                 }
-                _ => {
+                3 if !is_rbc => {
                     menu.refresh_replay_browser();
                     menu.retail_fe.push_page(RetailPageId::LoadReplay);
                     MenuCommand::None
                 }
+                4 if !is_rbc => {
+                    adjust_setting(menu, 4, 1);
+                    MenuCommand::None
+                }
+                _ => MenuCommand::None,
             }
         }
         KeyCode::Escape | KeyCode::Backspace => {
@@ -3351,8 +3347,8 @@ fn handle_driver_profile_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> Menu
                     menu.retail_fe.push_page(RetailPageId::LoadReplay);
                 }
                 _ => {
-                    menu.refresh_trophy_cabinet();
-                    menu.retail_fe.push_page(RetailPageId::TrophyRoom);
+                    // Retail `FE[81]` 4th item `CONTINUE` returns to Main Menu (`0x005631f0`).
+                    menu.retail_fe.pop_page();
                 }
             }
         }
@@ -3406,15 +3402,17 @@ fn handle_profile_browser_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCom
 
 fn handle_options_main_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::OptionsMain;
-    let cur = menu.retail_fe.selected_for(page).min(7);
+    // Exact 7 retail `FE[110]` items (`0x005936f0`):
+    // 0=Screen, 1=Audio, 2=Controls, 3=Pacenotes, 4=Gears, 5=Default Settings, 6=Plugins.
+    let cur = menu.retail_fe.selected_for(page).min(6);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 8, -1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, 7, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
             MenuCommand::None
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            menu.retail_fe.set_selected(page, wrap_step(cur, 8, 1));
+            menu.retail_fe.set_selected(page, wrap_step(cur, 7, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
@@ -3424,16 +3422,9 @@ fn handle_options_main_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
                 0 => menu.retail_fe.push_page(RetailPageId::OptionsScreen),
                 1 => menu.retail_fe.push_page(RetailPageId::OptionsAudio),
                 2 => menu.retail_fe.push_page(RetailPageId::OptionsControlsHub),
-                3 => {
-                    menu.selected_control_row = 10; // Voice Pack / Pacenotes row
-                    menu.retail_fe.push_page(RetailPageId::OptionsPacenotes);
-                }
-                4 => {
-                    menu.selected_control_row = 0;
-                    menu.retail_fe.push_page(RetailPageId::OptionsGears);
-                }
-                5 => menu.retail_fe.push_page(RetailPageId::PluginsList),
-                6 => {
+                3 => menu.retail_fe.push_page(RetailPageId::OptionsPacenotes),
+                4 => menu.retail_fe.push_page(RetailPageId::OptionsGears),
+                5 => {
                     menu.retail_fe.modal = Some(RetailModalState {
                         action: RetailModalAction::ConfirmResetDefaults,
                         title: menu.tr_ui("DEF_SETT", "DEFAULT SETTINGS"),
@@ -3444,7 +3435,7 @@ fn handle_options_main_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
                         icon_sprite: Some(menu_sprites::ICON_WARNING),
                     });
                 }
-                _ => return MenuCommand::OpenGameFolderSetup,
+                _ => menu.retail_fe.push_page(RetailPageId::PluginsList),
             }
             MenuCommand::None
         }
@@ -3600,54 +3591,23 @@ fn handle_multiplayer_setup_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuC
     MenuCommand::None
 }
 
-fn handle_options_screen_key(
-    menu: &mut LauncherMenu,
-    code: KeyCode,
-    can_resume: bool,
-) -> MenuCommand {
+fn handle_options_screen_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::OptionsScreen;
-    let total_audio_hud = menu.build_controls_audio_hud_panel().left_rows.len();
-    let screen_rows = total_audio_hud.saturating_sub(13);
-    let total_len = screen_rows + 1;
-    let cur = menu.retail_fe.selected_for(page).min(total_len.saturating_sub(1));
+    // Exact 4 retail + NGP `FE[111]` rows: `0=DIGIDASH`, `1=DIGIDASH_SZ`, `2=CHKP_TIMES`, `3=LANGUAGE`.
+    let total_len = 4usize;
+    let cur = menu.retail_fe.selected_for(page).min(total_len - 1);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            let next = wrap_step(cur, total_len, -1);
-            menu.retail_fe.set_selected(page, next);
-            if next > 0 {
-                menu.selected_audio_hud_row = 13 + (next - 1);
-            }
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
             MenuCommand::None
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            let next = wrap_step(cur, total_len, 1);
-            menu.retail_fe.set_selected(page, next);
-            if next > 0 {
-                menu.selected_audio_hud_row = 13 + (next - 1);
-            }
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
-        KeyCode::PageUp => {
-            let next = cur.saturating_sub(5);
-            menu.retail_fe.set_selected(page, next);
-            if next > 0 {
-                menu.selected_audio_hud_row = 13 + (next - 1);
-            }
-            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
-            MenuCommand::None
-        }
-        KeyCode::PageDown => {
-            let next = (cur + 5).min(total_len.saturating_sub(1));
-            menu.retail_fe.set_selected(page, next);
-            if next > 0 {
-                menu.selected_audio_hud_row = 13 + (next - 1);
-            }
-            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
-            MenuCommand::None
-        }
-        KeyCode::Enter | KeyCode::Space if cur == 0 => {
+        KeyCode::Enter | KeyCode::Space if cur == 3 => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             menu.retail_fe.push_page(RetailPageId::OptionsLanguage);
             MenuCommand::None
@@ -3657,17 +3617,18 @@ fn handle_options_screen_key(
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
-        _ => {
-            // `A6-O4-6`: only forward value-edit keys (never `KeyR` / legacy cross-domain wipes).
-            if cur > 0 && is_retail_options_value_edit_key(code) {
-                menu.active_tab = MenuTab::Controls;
-                menu.controls_sub_page = ControlsSubPage::AudioAndHud;
-                menu.selected_audio_hud_row = 13 + (cur - 1);
-                menu.handle_key_legacy_direct(code, can_resume)
-            } else {
-                MenuCommand::None
+        _ if is_retail_options_value_edit_key(code) && cur < 3 => {
+            match cur {
+                0 => menu.hud_config.show_dash = !menu.hud_config.show_dash,
+                1 => menu.hud_config.digidash_full = !menu.hud_config.digidash_full,
+                2 => menu.hud_config.show_checkpoint_times = !menu.hud_config.show_checkpoint_times,
+                _ => {}
             }
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            let _ = menu.persist_controls_ini();
+            menu.apply_controls_cmd()
         }
+        _ => MenuCommand::None,
     }
 }
 
@@ -3738,37 +3699,37 @@ fn handle_options_audio_key(
     }
 }
 
-fn handle_options_pacenotes_key(
-    menu: &mut LauncherMenu,
-    code: KeyCode,
-    can_resume: bool,
-) -> MenuCommand {
+fn handle_options_pacenotes_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::OptionsPacenotes;
-    let total_len = 8usize; // 2 (Voice Pack, Style) + 6 (Pacenotes..Callout Lead)
+    // Exact 9 retail `FE[124]` rows (`0x005961f0`):
+    // 0=PACENOTES, 1=DISTANCE, 2=DIST_CNTDWN, 3=IG_CLOCK, 4=CHKP_TIMES,
+    // 5=AID_MARKER, 6=PN_STACK, 7=CALLOUTD, 8=LANGUAGE.
+    let total_len = 9usize;
     let cur = menu.retail_fe.selected_for(page).min(total_len - 1);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            let next = wrap_step(cur, total_len, -1);
-            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
             MenuCommand::None
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            let next = wrap_step(cur, total_len, 1);
-            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
         KeyCode::PageUp => {
-            let next = cur.saturating_sub(4);
-            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.set_selected(page, cur.saturating_sub(4));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
             MenuCommand::None
         }
         KeyCode::PageDown => {
-            let next = (cur + 4).min(total_len - 1);
-            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.set_selected(page, (cur + 4).min(total_len - 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
+        KeyCode::Enter | KeyCode::Space if cur == 8 => {
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            menu.retail_fe.push_page(RetailPageId::OptionsLanguage);
             MenuCommand::None
         }
         KeyCode::Escape | KeyCode::Backspace => {
@@ -3776,41 +3737,56 @@ fn handle_options_pacenotes_key(
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
-        _ => {
-            if !is_retail_options_value_edit_key(code) {
-                return MenuCommand::None;
-            }
-            menu.active_tab = MenuTab::Controls;
-            if cur < 2 {
-                menu.controls_sub_page = ControlsSubPage::GeneralAndKeys;
-                menu.selected_control_row = 10 + cur;
+        _ if is_retail_options_value_edit_key(code) && cur < 8 => {
+            let dir: i32 = if matches!(code, KeyCode::ArrowLeft | KeyCode::KeyA) {
+                -1
             } else {
-                menu.controls_sub_page = ControlsSubPage::AudioAndHud;
-                menu.selected_audio_hud_row = 7 + (cur - 2);
+                1
+            };
+            match cur {
+                0 => menu.hud_config.show_pacenotes = !menu.hud_config.show_pacenotes,
+                1 => menu.hud_config.show_pacenote_distance = !menu.hud_config.show_pacenote_distance,
+                2 => {
+                    menu.hud_config.show_pacenote_countdown =
+                        !menu.hud_config.show_pacenote_countdown;
+                }
+                3 => menu.hud_config.show_timer = !menu.hud_config.show_timer,
+                4 => {
+                    menu.hud_config.show_checkpoint_times = !menu.hud_config.show_checkpoint_times;
+                }
+                5 => menu.hud_config.show_3d_pacenotes = !menu.hud_config.show_3d_pacenotes,
+                6 => {
+                    let next = (i32::from(menu.hud_config.pacenote_stack_count) + dir).clamp(0, 4);
+                    menu.hud_config.pacenote_stack_count = next as u8;
+                }
+                7 => {
+                    menu.pacenote_lead_s = (menu.pacenote_lead_s + dir as f32 * 0.5).clamp(0.05, 8.0);
+                    menu.save_active_profile();
+                }
+                _ => {}
             }
-            menu.handle_key_legacy_direct(code, can_resume)
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            let _ = menu.persist_controls_ini();
+            menu.apply_controls_cmd()
         }
+        _ => MenuCommand::None,
     }
 }
 
-fn handle_options_gears_key(
-    menu: &mut LauncherMenu,
-    code: KeyCode,
-    can_resume: bool,
-) -> MenuCommand {
+fn handle_options_gears_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::OptionsGears;
-    let total_len = 4usize; // DEF_GEARS, NEUTRAL_LOCK, CLUTCH_HELP, GEAR_PROT
+    // Exact 4 retail `FE[127]` rows (`0x00595220`):
+    // 0=DEF_GEARS, 1=CS_NEUTRALLOCK, 2=GEAR_PROT, 3=CLUTCH_HLP.
+    let total_len = 4usize;
     let cur = menu.retail_fe.selected_for(page).min(total_len - 1);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            let next = wrap_step(cur, total_len, -1);
-            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, -1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
             MenuCommand::None
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            let next = wrap_step(cur, total_len, 1);
-            menu.retail_fe.set_selected(page, next);
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
             MenuCommand::None
         }
@@ -3829,15 +3805,23 @@ fn handle_options_gears_key(
             menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             MenuCommand::None
         }
-        _ => {
-            if !is_retail_options_value_edit_key(code) {
-                return MenuCommand::None;
+        _ if is_retail_options_value_edit_key(code) => {
+            match cur {
+                0 => {
+                    menu.gear_settings.auto_gears = !menu.gear_settings.auto_gears;
+                    menu.session_auto_gears = None;
+                }
+                1 => menu.gear_settings.neutral_lock = !menu.gear_settings.neutral_lock,
+                2 => menu.gear_settings.gear_protection = !menu.gear_settings.gear_protection,
+                3 => menu.gear_settings.clutch_help = !menu.gear_settings.clutch_help,
+                _ => {}
             }
-            menu.active_tab = MenuTab::Controls;
-            menu.controls_sub_page = ControlsSubPage::CameraFfbFilters;
-            menu.selected_camera_ffb_row = 17 + cur;
-            menu.handle_key_legacy_direct(code, can_resume)
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            let _ = menu.persist_controls_ini();
+            menu.save_active_profile();
+            menu.apply_controls_cmd()
         }
+        _ => MenuCommand::None,
     }
 }
 
@@ -3874,6 +3858,8 @@ fn handle_options_language_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCo
 
 fn handle_options_controls_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::OptionsControlsHub;
+    // Exact 3 retail `FE[114]` items (`0x00593a50`):
+    // 0=`FILT_SETT`, 1=`CONT_CONFIG`, 2=`FRCFEEDBK`.
     let cur = menu.retail_fe.selected_for(page).min(2);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -3887,9 +3873,9 @@ fn handle_options_controls_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> Me
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             match cur {
-                0 => menu.retail_fe.push_page(RetailPageId::OptionsKeyBindings),
-                1 => menu.retail_fe.push_page(RetailPageId::OptionsSimRig),
-                _ => menu.retail_fe.push_page(RetailPageId::OptionsCameraFfb),
+                0 => menu.retail_fe.push_page(RetailPageId::OptionsFilterHub),
+                1 => menu.retail_fe.push_page(RetailPageId::OptionsKeyBindings),
+                _ => menu.retail_fe.push_page(RetailPageId::OptionsForceFeedback),
             }
         }
         KeyCode::Escape | KeyCode::Backspace => {
@@ -3899,6 +3885,340 @@ fn handle_options_controls_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> Me
         _ => {}
     }
     MenuCommand::None
+}
+
+fn handle_options_filter_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
+    let page = RetailPageId::OptionsFilterHub;
+    let cur = menu.retail_fe.selected_for(page).min(4);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, 5, -1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, 5, 1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            let channel = match cur {
+                0 => FilterChannel::Steer,
+                1 => FilterChannel::Throttle,
+                2 => FilterChannel::Footbrake,
+                3 => FilterChannel::Handbrake,
+                _ => FilterChannel::Clutch,
+            };
+            menu.retail_fe
+                .push_page(RetailPageId::OptionsFilterEditor { channel });
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        }
+        _ => {}
+    }
+    MenuCommand::None
+}
+
+fn handle_options_filter_editor_key(
+    menu: &mut LauncherMenu,
+    code: KeyCode,
+    channel: FilterChannel,
+) -> MenuCommand {
+    let page = RetailPageId::OptionsFilterEditor { channel };
+    let total_len = if channel == FilterChannel::Steer { 6 } else { 4 };
+    let cur = menu.retail_fe.selected_for(page).min(total_len - 1);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, -1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, 1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+            MenuCommand::None
+        }
+        _ if is_retail_options_value_edit_key(code) => {
+            let dir: f32 = if matches!(code, KeyCode::ArrowLeft | KeyCode::KeyA) {
+                -1.0
+            } else {
+                1.0
+            };
+            match channel {
+                FilterChannel::Steer => match cur {
+                    0 => {
+                        let next = ((menu.input_filter.steer_axis.curve_c2 * 50.0).round() + dir)
+                            .clamp(0.0, 50.0)
+                            / 50.0;
+                        menu.input_filter.steer_axis.set_curve_coeff(1, next);
+                        menu.input_filter.steer_axis.active = true;
+                        menu.input_filter.steer_axis.parabolic = menu.input_filter.steer_axis.curve_c2
+                            > 0.0
+                            || menu.input_filter.steer_axis.curve_c3 > 0.0;
+                    }
+                    1 => {
+                        let next = ((menu.input_filter.steer_axis.curve_c3 * 50.0).round() + dir)
+                            .clamp(0.0, 50.0)
+                            / 50.0;
+                        menu.input_filter.steer_axis.set_curve_coeff(2, next);
+                        menu.input_filter.steer_axis.active = true;
+                        menu.input_filter.steer_axis.parabolic = menu.input_filter.steer_axis.curve_c2
+                            > 0.0
+                            || menu.input_filter.steer_axis.curve_c3 > 0.0;
+                    }
+                    2 => {
+                        menu.input_filter.steer_axis.max_speed_fade =
+                            ((menu.input_filter.steer_axis.max_speed_fade * 50.0).round() + dir)
+                                .clamp(0.0, 50.0)
+                                / 50.0;
+                        menu.input_filter.steer_axis.active = true;
+                    }
+                    3 => {
+                        menu.input_filter.steer_axis.max_speed_fade_speed =
+                            (menu.input_filter.steer_axis.max_speed_fade_speed.round() + dir)
+                                .clamp(0.0, 55.5556);
+                        menu.input_filter.steer_axis.active = true;
+                    }
+                    4 => {
+                        menu.input_filter.steer_digital.rise_rate =
+                            ((menu.input_filter.steer_digital.rise_rate * 5.0).round() + dir)
+                                .clamp(0.0, 50.0)
+                                / 5.0;
+                    }
+                    _ => {
+                        menu.input_filter.steer_digital.fall_rate =
+                            ((menu.input_filter.steer_digital.fall_rate * 5.0).round() + dir)
+                                .clamp(0.0, 50.0)
+                                / 5.0;
+                    }
+                },
+                FilterChannel::Throttle
+                | FilterChannel::Footbrake
+                | FilterChannel::Handbrake
+                | FilterChannel::Clutch => {
+                    let ch = match channel {
+                        FilterChannel::Throttle => &mut menu.input_filter.throttle_axis,
+                        FilterChannel::Footbrake => &mut menu.input_filter.footbrake_axis,
+                        FilterChannel::Handbrake => &mut menu.input_filter.handbrake_axis,
+                        FilterChannel::Clutch => &mut menu.input_filter.clutch_axis,
+                        FilterChannel::Steer => unreachable!(),
+                    };
+                    match cur {
+                        0 => {
+                            let next = ((ch.curve_c2 * 50.0).round() + dir).clamp(0.0, 50.0) / 50.0;
+                            ch.set_curve_coeff(1, next);
+                            ch.active = true;
+                            ch.parabolic = ch.curve_c2 > 0.0 || ch.curve_c3 > 0.0;
+                        }
+                        1 => {
+                            let next = ((ch.curve_c3 * 50.0).round() + dir).clamp(0.0, 50.0) / 50.0;
+                            ch.set_curve_coeff(2, next);
+                            ch.active = true;
+                            ch.parabolic = ch.curve_c2 > 0.0 || ch.curve_c3 > 0.0;
+                        }
+                        2 => {
+                            ch.rise_rate =
+                                ((ch.rise_rate * 5.0).round() + dir).clamp(0.0, 50.0) / 5.0;
+                        }
+                        _ => {
+                            ch.fall_rate =
+                                ((ch.fall_rate * 5.0).round() + dir).clamp(0.0, 50.0) / 5.0;
+                        }
+                    }
+                }
+            }
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            let _ = menu.persist_controls_ini();
+            menu.apply_controls_cmd()
+        }
+        _ => MenuCommand::None,
+    }
+}
+
+fn handle_options_keybindings_key(
+    menu: &mut LauncherMenu,
+    code: KeyCode,
+    _can_resume: bool,
+) -> MenuCommand {
+    let page = RetailPageId::OptionsKeyBindings;
+    let total_len = rbr_formats::profile::BindAction::ALL.len();
+    let cur = menu.retail_fe.selected_for(page).min(total_len.saturating_sub(1));
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            let next = wrap_step(cur, total_len, -1);
+            menu.retail_fe.set_selected(page, next);
+            menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + next;
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            let next = wrap_step(cur, total_len, 1);
+            menu.retail_fe.set_selected(page, next);
+            menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + next;
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
+        KeyCode::PageUp => {
+            let next = cur.saturating_sub(6);
+            menu.retail_fe.set_selected(page, next);
+            menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + next;
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::PageDown => {
+            let next = (cur + 6).min(total_len.saturating_sub(1));
+            menu.retail_fe.set_selected(page, next);
+            menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + next;
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            let act = rbr_formats::profile::BindAction::ALL[cur];
+            menu.awaiting_rebind = Some(act);
+            menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + cur;
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            menu.status_message = Some(format!(
+                "PRESS KEY FOR {} (ESC TO CANCEL)",
+                menu.tr_bind_action(act)
+            ));
+            MenuCommand::None
+        }
+        KeyCode::Delete | KeyCode::Backspace if code == KeyCode::Delete => {
+            let act = rbr_formats::profile::BindAction::ALL[cur];
+            menu.bindings.set(act, "");
+            let _ = menu.bindings.save_ini(&menu.saves_dir.join("keybindings.ini"));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+            menu.apply_controls_cmd()
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+            MenuCommand::None
+        }
+        _ => MenuCommand::None,
+    }
+}
+
+fn handle_options_force_feedback_key(
+    menu: &mut LauncherMenu,
+    code: KeyCode,
+    can_resume: bool,
+) -> MenuCommand {
+    let page = RetailPageId::OptionsForceFeedback;
+    // Exact 5 retail `FE[120]` rows (`0x00595c60`):
+    // 0=FRCFEEDBK, 1=STRENGTH, 2=DIRECTION, 3=FF_AUTOCENTER, 4=FF_TEST.
+    let total_len = 5usize;
+    let cur = menu.retail_fe.selected_for(page).min(total_len - 1);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, -1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, 1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+            MenuCommand::None
+        }
+        _ if is_retail_options_value_edit_key(code) => {
+            let dir: f32 = if matches!(code, KeyCode::ArrowLeft | KeyCode::KeyA) {
+                -1.0
+            } else {
+                1.0
+            };
+            match cur {
+                0 => menu.ffb_settings.enabled = !menu.ffb_settings.enabled,
+                1 => {
+                    let steps = (menu.ffb_settings.gain / 0.05).round() + dir;
+                    menu.ffb_settings.gain = steps.clamp(0.0, 30.0) * 0.05;
+                }
+                2 => menu.ffb_settings.invert = !menu.ffb_settings.invert,
+                3 => menu.ffb_settings.autocenter = !menu.ffb_settings.autocenter,
+                4 => {
+                    if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                        if can_resume {
+                            menu.status_message = Some(
+                                "FF TEST IS MAIN-MENU ONLY (EXIT STAGE TO TEST WHEEL)".to_string(),
+                            );
+                            return MenuCommand::None;
+                        }
+                        menu.pending_ffb_test = true;
+                        menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+                        return menu.apply_controls_cmd();
+                    }
+                    return MenuCommand::None;
+                }
+                _ => return MenuCommand::None,
+            }
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            let _ = menu.persist_controls_ini();
+            menu.apply_controls_cmd()
+        }
+        _ => MenuCommand::None,
+    }
+}
+
+fn handle_pacenote_plugin_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
+    let page = RetailPageId::PluginHost { plugin_idx: 2 };
+    let total_len = 3usize; // 0=Voice Pack, 1=Callout Style, 2=Callout Lead
+    let cur = menu.retail_fe.selected_for(page).min(total_len - 1);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, -1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+            MenuCommand::None
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, total_len, 1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            MenuCommand::None
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+            MenuCommand::None
+        }
+        _ if is_retail_options_value_edit_key(code) => {
+            let dir: isize = if matches!(code, KeyCode::ArrowLeft | KeyCode::KeyA) {
+                -1
+            } else {
+                1
+            };
+            match cur {
+                0 if !menu.voice_packs.is_empty() => {
+                    menu.selected_voice_pack =
+                        wrap_step(menu.selected_voice_pack, menu.voice_packs.len(), dir);
+                    menu.save_active_profile();
+                }
+                1 if !menu.pacenote_styles.is_empty() => {
+                    menu.selected_style =
+                        wrap_step(menu.selected_style, menu.pacenote_styles.len(), dir);
+                    menu.save_active_profile();
+                }
+                2 => {
+                    menu.pacenote_lead_s =
+                        (menu.pacenote_lead_s + dir as f32 * 0.5).clamp(0.05, 8.0);
+                    menu.save_active_profile();
+                }
+                _ => {}
+            }
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+            let _ = menu.persist_controls_ini();
+            menu.apply_controls_cmd()
+        }
+        _ => MenuCommand::None,
+    }
 }
 
 fn handle_plugins_list_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
@@ -3916,7 +4236,15 @@ fn handle_plugins_list_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             if cur == 0 {
-                // `RBR_RX` -> jump directly to Quick Rally RSF / BTB stages!
+                // `RBR_RX` -> snap `selected_stage` into RSF/BTB category 6 (`PT-R1-A6-1`) so
+                // preview and Enter launch always target the highlighted BTB stage, not a stale classic stage!
+                let stages = filtered_stage_indices(menu, 6);
+                if let Some(&first) = stages.first()
+                    && !stages.contains(&menu.selected_stage)
+                {
+                    menu.selected_stage = first;
+                    menu.reload_setup_for_selected_car();
+                }
                 menu.retail_fe
                     .push_page(RetailPageId::QuickRallyStage { category_idx: 6 });
             } else {
@@ -3935,7 +4263,10 @@ fn handle_plugins_list_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
 
 fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
     let page = RetailPageId::GarageHub;
-    let len = 10usize;
+    // Exact 9 retail `FE[89]` items (`0x00558c60`):
+    // 0=Differential, 1=Suspension, 2=Tyres, 3=Brakes, 4=Gears,
+    // 5=Load Settings, 6=Save Settings, 7=Default Settings, 8=Symmetrical Editing.
+    let len = 9usize;
     let cur = menu.retail_fe.selected_for(page).min(len - 1);
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -3946,60 +4277,47 @@ fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
             menu.retail_fe.set_selected(page, wrap_step(cur, len, 1));
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
-        KeyCode::ArrowLeft | KeyCode::ArrowRight if cur == 6 => {
+        KeyCode::ArrowLeft | KeyCode::ArrowRight if cur == 8 => {
             menu.setup_symmetry = !menu.setup_symmetry;
             menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
         }
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             match cur {
-                0 => {
-                    menu.garage_sub_page = GarageSubPage::DiffTorque;
-                    menu.selected_setup_row = 0;
-                    menu.retail_fe.push_page(RetailPageId::GarageEditor);
-                }
-                1 => {
-                    menu.garage_sub_page = GarageSubPage::DiffMaps;
-                    menu.selected_setup_row = 0;
-                    menu.retail_fe.push_page(RetailPageId::GarageEditor);
-                }
+                0 => menu.retail_fe.push_page(RetailPageId::GarageDifferentialHub),
+                1 => menu.retail_fe.push_page(RetailPageId::GarageSuspensionHub),
                 2 => {
-                    menu.garage_sub_page = GarageSubPage::Springs;
-                    menu.selected_setup_row = 0;
+                    menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
+                    menu.selected_setup_row = 2; // TYRE PRESSURE LF (`menu.rs:11323`, `PT-R1-A6-4`)
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 3 => {
-                    menu.garage_sub_page = GarageSubPage::Dampers;
-                    menu.selected_setup_row = 0;
+                    menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
+                    menu.selected_setup_row = 0; // Brake balance / pressure
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 4 => {
-                    menu.garage_sub_page = GarageSubPage::Geometry;
-                    menu.selected_setup_row = 0;
+                    menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
+                    menu.selected_setup_row = 6; // DROP GEAR (`menu.rs:11356`, `PT-R1-A6-4`)
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 5 => {
-                    menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
-                    menu.selected_setup_row = 0;
-                    menu.retail_fe.push_page(RetailPageId::GarageEditor);
+                    return menu.load_current_garage_setup();
                 }
                 6 => {
-                    menu.setup_symmetry = !menu.setup_symmetry;
-                }
-                7 => {
                     if menu.save_current_garage_setup() {
                         menu.retail_fe.garage_dirty = false;
                     }
                 }
-                8 => {
-                    return menu.load_current_garage_setup();
-                }
-                _ => {
-                    // `A6-O5-4`: clear `setup_car_key` so `DEFAULT SETUP` actually reloads stock `.lsp`!
+                7 => {
+                    // `A6-O5-4`: clear `setup_car_key` so `DEFAULT SETTINGS` actually reloads stock `.lsp`!
                     menu.setup_car_key.clear();
                     menu.reload_setup_for_selected_car();
                     menu.retail_fe.garage_dirty = false;
                     menu.status_message = Some("CAR SETUP RESET TO DEFAULT".to_string());
+                }
+                _ => {
+                    menu.setup_symmetry = !menu.setup_symmetry;
                 }
             }
         }
@@ -4022,6 +4340,85 @@ fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
                 menu.retail_fe.pop_page();
                 menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
             }
+        }
+        _ => {}
+    }
+    MenuCommand::None
+}
+
+fn handle_garage_diff_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
+    let page = RetailPageId::GarageDifferentialHub;
+    let cur = menu.retail_fe.selected_for(page).min(1);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW | KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, 1 - cur);
+            menu.retail_fe.pending_sfx.push(if matches!(code, KeyCode::ArrowUp | KeyCode::KeyW) {
+                UiSfxKind::CursorUp
+            } else {
+                UiSfxKind::CursorDown
+            });
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            menu.garage_sub_page = if cur == 0 {
+                GarageSubPage::DiffTorque
+            } else {
+                GarageSubPage::DiffMaps
+            };
+            menu.selected_setup_row = 0;
+            menu.retail_fe.push_page(RetailPageId::GarageEditor);
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
+        }
+        _ => {}
+    }
+    MenuCommand::None
+}
+
+fn handle_garage_susp_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand {
+    let page = RetailPageId::GarageSuspensionHub;
+    // Exact 5 retail Suspension items (`0x00556f70`): Dampers, Springs, Geometry F, Geometry R, Rollbars.
+    let cur = menu.retail_fe.selected_for(page).min(4);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, 5, -1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorUp);
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            menu.retail_fe.set_selected(page, wrap_step(cur, 5, 1));
+            menu.retail_fe.pending_sfx.push(UiSfxKind::CursorDown);
+        }
+        KeyCode::Enter | KeyCode::Space => {
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
+            match cur {
+                0 => {
+                    menu.garage_sub_page = GarageSubPage::Dampers;
+                    menu.selected_setup_row = 0;
+                }
+                1 => {
+                    menu.garage_sub_page = GarageSubPage::Springs;
+                    menu.selected_setup_row = 0;
+                }
+                2 => {
+                    menu.garage_sub_page = GarageSubPage::Geometry;
+                    menu.selected_setup_row = 0;
+                }
+                3 => {
+                    menu.garage_sub_page = GarageSubPage::Geometry;
+                    menu.selected_setup_row = 4; // REAR STEERING ROD (`menu.rs:10963`, `PT-R1-A6-4`)
+                }
+                _ => {
+                    menu.garage_sub_page = GarageSubPage::Springs;
+                    menu.selected_setup_row = 9; // Anti-roll bars
+                }
+            }
+            menu.retail_fe.push_page(RetailPageId::GarageEditor);
+        }
+        KeyCode::Escape | KeyCode::Backspace => {
+            menu.retail_fe.pop_page();
+            menu.retail_fe.pending_sfx.push(UiSfxKind::Back);
         }
         _ => {}
     }
@@ -4067,8 +4464,7 @@ fn handle_delegated_domain_key(
     // Block legacy 6-tab hotkeys (`Digit1..6`, `BracketLeft/Right`, `Tab`) from leaking on retail pages (`T4A-V-10`),
     // and block legacy `Q`/`E` Rally/Trophy sub-page flip on both `RallySeasonHub` and `TrophyRoom` (`R1-A6-9`, `A6-O2-2`).
     if is_blocked_legacy_tab_key(code)
-        || (matches!(page, RetailPageId::RallySeasonHub | RetailPageId::TrophyRoom)
-            && matches!(code, KeyCode::KeyQ | KeyCode::KeyE))
+        || (page == RetailPageId::RallySeasonHub && matches!(code, KeyCode::KeyQ | KeyCode::KeyE))
     {
         return MenuCommand::None;
     }
@@ -4227,7 +4623,6 @@ fn dispatch_retail_menu_hit(
         RetailMenuHit::SubTab(ti) => {
             let page = menu.retail_fe.current_page();
             match page {
-                RetailPageId::QuickRallyStage { .. } => switch_qr_stage_category(menu, ti),
                 RetailPageId::QuickRallyCar | RetailPageId::RbcCarSelect => {
                     menu.retail_fe.car_class_filter = ti.min(CAR_CLASS_FILTERS.len() - 1);
                     sync_car_after_class_change(menu, page);
@@ -4276,6 +4671,7 @@ fn dispatch_retail_menu_hit(
                     | RetailPageId::RallySchoolHub
                     | RetailPageId::QuickRallyCountry
                     | RetailPageId::QuickRallyWeather
+                    | RetailPageId::TransmissionSelect { .. }
                     | RetailPageId::QuickRallySetup
                     | RetailPageId::RbcWelcome
                     | RetailPageId::RbcSetup
@@ -4284,8 +4680,11 @@ fn dispatch_retail_menu_hit(
                     | RetailPageId::OptionsMain
                     | RetailPageId::OptionsLanguage
                     | RetailPageId::OptionsControlsHub
+                    | RetailPageId::OptionsFilterHub
                     | RetailPageId::PluginsList
                     | RetailPageId::GarageHub
+                    | RetailPageId::GarageDifferentialHub
+                    | RetailPageId::GarageSuspensionHub
             );
             if instant_activate || already_sel {
                 let item_kind = view.items.get(idx).map(|it| it.kind);
@@ -4343,20 +4742,18 @@ fn current_selected_index_for_page(menu: &LauncherMenu, page: RetailPageId) -> u
             .active_hotseat
             .as_ref()
             .map_or_else(|| menu.retail_fe.selected_for(page), |hs| hs.active_driver_idx),
-        RetailPageId::TrophyRoom => trophy_flat_index(menu),
         RetailPageId::GarageEditor => menu.selected_setup_row,
         RetailPageId::LoadReplay => menu.selected_replay_row,
-        RetailPageId::OptionsAudio => menu.retail_fe.selected_for(page),
-        RetailPageId::OptionsKeyBindings | RetailPageId::PluginHost { plugin_idx: 2 } => {
-            menu.selected_control_row
-        }
-        RetailPageId::OptionsPacenotes | RetailPageId::OptionsGears => {
-            menu.retail_fe.selected_for(page)
-        }
-        RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 } => {
-            menu.selected_simrig_row
-        }
-        RetailPageId::OptionsCameraFfb => menu.selected_camera_ffb_row,
+        RetailPageId::OptionsAudio
+        | RetailPageId::OptionsScreen
+        | RetailPageId::OptionsKeyBindings
+        | RetailPageId::OptionsFilterHub
+        | RetailPageId::OptionsFilterEditor { .. }
+        | RetailPageId::OptionsForceFeedback
+        | RetailPageId::OptionsPacenotes
+        | RetailPageId::OptionsGears
+        | RetailPageId::PluginHost { plugin_idx: 2 } => menu.retail_fe.selected_for(page),
+        RetailPageId::PluginHost { plugin_idx: 4 } => menu.selected_simrig_row,
         RetailPageId::PluginHost { plugin_idx: 1 } => menu.selected_telemetry_row,
         RetailPageId::PluginHost { plugin_idx: 3 } => menu.selected_display_plugins_row,
         _ => menu.retail_fe.selected_for(page),
@@ -4394,23 +4791,13 @@ fn select_item_for_click(menu: &mut LauncherMenu, page: RetailPageId, idx: usize
         }
         RetailPageId::GarageEditor => menu.selected_setup_row = idx,
         RetailPageId::LoadReplay => menu.selected_replay_row = idx,
-        RetailPageId::OptionsScreen if idx > 0 => menu.selected_audio_hud_row = 13 + (idx - 1),
         RetailPageId::OptionsAudio => menu.selected_audio_hud_row = idx,
-        RetailPageId::OptionsKeyBindings | RetailPageId::PluginHost { plugin_idx: 2 } => {
-            menu.selected_control_row = idx;
+        RetailPageId::OptionsKeyBindings => {
+            menu.selected_control_row = crate::menu::CONTROL_KEYBIND_ROW_START + idx;
         }
-        RetailPageId::OptionsPacenotes => {
-            if idx < 2 {
-                menu.selected_control_row = 10 + idx;
-            } else {
-                menu.selected_audio_hud_row = 7 + (idx - 2);
-            }
-        }
-        RetailPageId::OptionsGears => menu.selected_camera_ffb_row = 17 + idx,
-        RetailPageId::OptionsSimRig | RetailPageId::PluginHost { plugin_idx: 4 } => {
+        RetailPageId::PluginHost { plugin_idx: 4 } => {
             menu.selected_simrig_row = idx;
         }
-        RetailPageId::OptionsCameraFfb => menu.selected_camera_ffb_row = idx,
         RetailPageId::PluginHost { plugin_idx: 1 } => menu.selected_telemetry_row = idx,
         RetailPageId::PluginHost { plugin_idx: 3 } => menu.selected_display_plugins_row = idx,
         RetailPageId::RallySeasonHub => {
@@ -4430,9 +4817,6 @@ fn select_item_for_click(menu: &mut LauncherMenu, page: RetailPageId, idx: usize
         }
         RetailPageId::ServiceParkRepair => {
             menu.selected_service_item = idx;
-        }
-        RetailPageId::TrophyRoom => {
-            set_trophy_flat_index(menu, idx);
         }
         _ => {}
     }
@@ -4552,7 +4936,7 @@ mod tests {
             return;
         }
         menu.retail_fe.set_root(RetailPageId::MainMenu);
-        // Navigate: Main Menu -> [1] Quick Rally -> Country -> Stage -> Weather -> Car -> Setup -> Launch
+        // Navigate: Main Menu -> [1] Quick Rally -> Country -> Stage -> Weather -> Car -> Transmission -> Setup -> Launch
         let _ = menu.handle_key(KeyCode::ArrowDown, false);
         let _ = menu.handle_key(KeyCode::Enter, false);
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallyCountry);
@@ -4565,12 +4949,12 @@ mod tests {
         if let Some(RetailRightPanel::StagePreview { screenshot_sprite, .. }) = st_view.right_panel {
             assert!(
                 screenshot_sprite.is_some(),
-                "classic England stage must resolve a 0x520..=0x538 screenshot sprite"
+                "classic Great Britain stage must resolve a 0x520..=0x538 screenshot sprite"
             );
         } else {
             panic!("QuickRallyStage must build StagePreview right panel");
         }
-        // Switch category with ArrowRight -> RSF/BTB -> Weather -> Car -> class filter -> Setup -> Drive
+        // Stage -> Weather -> Car -> class filter -> Transmission (`FE[11]`) -> Setup (`FE[12]`) -> Drive
         let _ = menu.handle_key(KeyCode::Enter, false);
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallyWeather);
         let _ = menu.handle_key(KeyCode::Enter, false);
@@ -4578,12 +4962,17 @@ mod tests {
         let _ = menu.handle_key(KeyCode::ArrowRight, false);
         assert_eq!(menu.retail_fe.car_class_filter, 1);
         let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(
+            menu.retail_fe.current_page(),
+            RetailPageId::TransmissionSelect { target: TransmissionTarget::QuickRally }
+        );
+        let _ = menu.handle_key(KeyCode::Enter, false);
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::QuickRallySetup);
         let launch_cmd = menu.handle_key(KeyCode::Enter, false);
         assert!(matches!(launch_cmd, MenuCommand::LaunchDrive { .. }));
         assert_eq!(*menu.effective_launch_mode(), ActiveRunMode::SingleStage);
 
-        // Standalone Richard Burns Challenge flow (`FE[13] -> FE[15] -> FE[14] -> FE[17]`):
+        // Standalone Richard Burns Challenge flow (`FE[13] -> FE[15] -> FE[14] -> FE[16] -> FE[17]`):
         menu.open = true;
         menu.retail_fe.set_root(RetailPageId::MainMenu);
         menu.retail_fe.set_selected(RetailPageId::MainMenu, 4);
@@ -4595,6 +4984,11 @@ mod tests {
         assert_eq!(rbc_view.items.len(), 7, "RBC must list all 7 official rbctimes.ini stages");
         let _ = menu.handle_key(KeyCode::Enter, false);
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::RbcCarSelect);
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(
+            menu.retail_fe.current_page(),
+            RetailPageId::TransmissionSelect { target: TransmissionTarget::Rbc }
+        );
         let _ = menu.handle_key(KeyCode::Enter, false);
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::RbcSetup);
         let rbc_cmd = menu.handle_key(KeyCode::Enter, false);
@@ -4670,8 +5064,14 @@ mod tests {
         let cmd_quit = menu.handle_key(KeyCode::Enter, false);
         assert!(matches!(cmd_quit, MenuCommand::Quit));
 
-        // 2. Options -> Plugins (`FE[132] -> FE[131]`), Audio (`7` rows), Gears (`4` rows), Change Folder
+        // 2. Options (`FE[110]` exact 7 retail items: Default Settings at 5, Plugins at 6),
+        //    Audio (`7` rows), Gears (`4` rows), Plugins (`FE[132] -> FE[131]`).
         menu.retail_fe.push_page(RetailPageId::OptionsMain);
+        assert_eq!(
+            build_retail_frontend_view(&menu, None).items.len(),
+            7,
+            "FE[110] Options Main must have exact 7 retail items (no Change Game Folder)"
+        );
         menu.retail_fe.set_selected(RetailPageId::OptionsMain, 1); // Audio
         let _ = menu.handle_key(KeyCode::Enter, false);
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::OptionsAudio);
@@ -4684,7 +5084,15 @@ mod tests {
         assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 4);
         let _ = menu.handle_key(KeyCode::Escape, false);
 
-        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 5); // Plugins
+        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 5); // Default Settings
+        let _ = menu.handle_key(KeyCode::Enter, false);
+        assert_eq!(
+            menu.retail_fe.modal.as_ref().map(|m| &m.action),
+            Some(&RetailModalAction::ConfirmResetDefaults)
+        );
+        menu.retail_fe.modal = None;
+
+        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 6); // Plugins
         let _ = menu.handle_key(KeyCode::Enter, false);
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::PluginsList);
         let _ = menu.handle_key(KeyCode::ArrowDown, false); // NGP 7.5
@@ -4695,10 +5103,6 @@ mod tests {
         );
         let _ = menu.handle_key(KeyCode::Escape, false);
         let _ = menu.handle_key(KeyCode::Escape, false);
-
-        menu.retail_fe.set_selected(RetailPageId::OptionsMain, 7); // Change Game Folder
-        let folder_cmd = menu.handle_key(KeyCode::Enter, false);
-        assert!(matches!(folder_cmd, MenuCommand::OpenGameFolderSetup));
 
         // 3. Unsaved Garage modal (`0x39`)
         menu.retail_fe.set_root(RetailPageId::MainMenu);
@@ -4776,12 +5180,17 @@ mod tests {
         assert_eq!(menu.setup_doc.tyre_compound_idx, 6, "selecting SNOW must fit compound 6");
         assert_eq!(menu.retail_fe.current_page(), RetailPageId::MainMenu);
 
-        // 3. `T4A-V-4`: OptionsPacenotes rows 0..=1 cycle Voice Pack / Style on Enter without closing menu.
+        // 3. `T4A-V-4`: OptionsPacenotes (`FE[124]` exact 9 retail rows) toggles Pacenotes on Enter
+        //    without closing menu, and RSF PaceNote Plugin (`PluginHost { plugin_idx: 2 }`) cycles Voice Pack!
         menu.retail_fe.set_root(RetailPageId::MainMenu);
         menu.retail_fe.push_page(RetailPageId::OptionsPacenotes);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 9);
         menu.open = true;
         let _ = menu.handle_key(KeyCode::Enter, true);
-        assert!(menu.open, "Enter on Voice Pack must cycle instead of closing menu");
+        assert!(menu.open, "Enter on OptionsPacenotes row 0 must toggle instead of closing menu");
+        menu.retail_fe.set_root(RetailPageId::PluginHost { plugin_idx: 2 });
+        let _ = menu.handle_key(KeyCode::Enter, true);
+        assert!(menu.open, "Enter on PaceNote Plugin Voice Pack must cycle instead of closing menu");
 
         // 4. `T4A-V-5`: Scrollable QuickRallyCar persists `page_scroll` on down/up without jumping.
         menu.retail_fe.set_root(RetailPageId::MainMenu);
@@ -4798,15 +5207,25 @@ mod tests {
             assert_eq!(scroll_at_14, scroll_at_15, "ArrowUp within visible window must not jump scroll to 0");
         }
 
-        // 5. `T4A-V-8` & `T4A-V-10`: GarageHub exposes Dampers, DiffMaps, and Load Setup;
+        // 5. `T4A-V-8` & `T4A-V-10`: GarageHub exposes exact 9 retail `FE[89]` items
+        //    (`DIFFERENTIAL`, `SUSPENSION`, `TYRES`, `BRAKES`, `GEARS`, `LOAD`, `SAVE`, `DEFAULT`, `SYMMETRY`),
+        //    with `GarageSuspensionHub` (5 items) & `GarageDifferentialHub` (2 items);
         //    legacy `Digit1..6`/`Tab` are blocked on delegated pages; UI-only row does not set `garage_dirty`.
         menu.retail_fe.set_root(RetailPageId::MainMenu);
         menu.retail_fe.push_page(RetailPageId::GarageHub);
         let ghub = build_retail_frontend_view(&menu, None);
-        assert_eq!(ghub.items.len(), 10);
-        assert!(ghub.items.iter().any(|i| i.label.contains("DAMPER")));
-        assert!(ghub.items.iter().any(|i| i.label.contains("DIFFERENTIAL MAPS")));
-        assert!(ghub.items.iter().any(|i| i.label.contains("LOAD")));
+        assert_eq!(ghub.items.len(), 9);
+        assert_eq!(ghub.items[0].label, menu.tr_ui("DIFFERENTIAL", "DIFFERENTIAL"));
+        assert_eq!(ghub.items[1].label, menu.tr_ui("SUSPENSION", "SUSPENSION"));
+        assert_eq!(ghub.items[2].label, menu.tr_ui("TYRES", "TYRES"));
+        assert_eq!(ghub.items[3].label, menu.tr_ui("BRAKES", "BRAKES"));
+        assert_eq!(ghub.items[4].label, menu.tr_ui("GEARS", "GEARS"));
+        menu.retail_fe.push_page(RetailPageId::GarageSuspensionHub);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 5);
+        menu.retail_fe.pop_page();
+        menu.retail_fe.push_page(RetailPageId::GarageDifferentialHub);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 2);
+        menu.retail_fe.pop_page();
         menu.retail_fe.garage_dirty = false;
         menu.garage_sub_page = GarageSubPage::Springs;
         menu.selected_setup_row = 11; // Symmetry UI-only row
@@ -4950,7 +5369,7 @@ mod tests {
             "R1-A6-1: clicking Disabled Hotseat row must be ignored"
         );
 
-        // (d) `R1-A6-9` + `A6-O2-2`: `KeyQ`/`KeyE` blocked on both `RallySeasonHub` and `TrophyRoom`,
+        // (d) `R1-A6-9` + `A6-O2-2`: `KeyQ`/`KeyE` blocked on `RallySeasonHub`,
         //     and returning to hub/root pages resets `active_tab` off `Controls`/`Rally`!
         menu.active_hotseat = None;
         menu.retail_fe.set_root(RetailPageId::RallySeasonHub);
@@ -4958,44 +5377,33 @@ mod tests {
         let _ = handle_retail_key(&mut menu, KeyCode::KeyE, false, false);
         assert_eq!(menu.rally_sub_page, crate::menu::RallySubPage::CampaignAndHotseat);
 
-        menu.retail_fe.set_root(RetailPageId::TrophyRoom);
-        menu.rally_sub_page = crate::menu::RallySubPage::TrophyRoom;
-        let _ = handle_retail_key(&mut menu, KeyCode::KeyQ, false, false);
-        assert_eq!(
-            menu.rally_sub_page,
-            crate::menu::RallySubPage::TrophyRoom,
-            "A6-O2-2: Q/E on TrophyRoom must not flip rally_sub_page to CampaignAndHotseat"
-        );
-
         menu.retail_fe.set_root(RetailPageId::MainMenu);
         menu.retail_fe.push_page(RetailPageId::OptionsMain);
-        menu.retail_fe.push_page(RetailPageId::OptionsControlsHub);
-        menu.retail_fe.push_page(RetailPageId::OptionsSimRig);
-        sync_page_cursor(&mut menu, RetailPageId::OptionsSimRig);
+        menu.retail_fe.push_page(RetailPageId::PluginsList);
+        menu.retail_fe.push_page(RetailPageId::PluginHost { plugin_idx: 4 });
+        sync_page_cursor(&mut menu, RetailPageId::PluginHost { plugin_idx: 4 });
         assert_eq!(menu.active_tab, MenuTab::Controls);
         let _ = handle_retail_key(&mut menu, KeyCode::Escape, false, false);
-        assert_eq!(menu.retail_fe.current_page(), RetailPageId::OptionsControlsHub);
+        assert_eq!(menu.retail_fe.current_page(), RetailPageId::PluginsList);
         assert_eq!(
             menu.active_tab,
             MenuTab::SingleStage,
-            "A6-O2-2: backing out of OptionsSimRig to OptionsControlsHub must reset active_tab off Controls"
+            "A6-O2-2: backing out of RBRControls PluginHost to PluginsList must reset active_tab off Controls"
         );
 
         // (e) `A6-O2-1`: Delegated confirm/capture/action rows route mouse clicks to `Enter`
         //     instead of `ArrowLeft`/`ArrowRight` across LoadReplay, RallySeasonHub,
-        //     OptionsKeyBindings, OptionsSimRig, OptionsCameraFfb, Telemetry, and DisplayPlugins!
+        //     OptionsKeyBindings, OptionsForceFeedback, RBRControls (`plugin_idx: 4`), Telemetry, and DisplayPlugins!
         assert!(is_enter_confirm_row(&menu, RetailPageId::LoadReplay, 0));
         assert!(is_enter_confirm_row(&menu, RetailPageId::RallySeasonHub, 0));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsKeyBindings, crate::menu::CONTROL_ROW_GAME_ROOT));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsKeyBindings, crate::menu::CONTROL_KEYBIND_ROW_START));
-        assert!(!is_enter_confirm_row(&menu, RetailPageId::OptionsKeyBindings, 0));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, 0));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, 4));
-        assert!(!is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, 1));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, crate::menu::SIMRIG_ROW_GATE_START));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsSimRig, crate::menu::SIMRIG_ROW_JOY_START));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsCameraFfb, crate::menu::CAM_FFB_ROW_FF_TEST));
-        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsCameraFfb, crate::menu::CAM_FFB_ROW_RESET_FILTERS));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsKeyBindings, 0));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::OptionsForceFeedback, 4));
+        assert!(!is_enter_confirm_row(&menu, RetailPageId::OptionsForceFeedback, 0));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 4 }, 0));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 4 }, 4));
+        assert!(!is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 4 }, 1));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 4 }, crate::menu::SIMRIG_ROW_GATE_START));
+        assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 4 }, crate::menu::SIMRIG_ROW_JOY_START));
         assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 1 }, crate::menu::TELEM_ROW_UDP_HOST));
         assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 1 }, crate::menu::TELEM_ROW_OUTPUT_DIR));
         assert!(is_enter_confirm_row(&menu, RetailPageId::PluginHost { plugin_idx: 3 }, 6));
@@ -5003,8 +5411,8 @@ mod tests {
 
         // Verify clicking a SimRig live axis slider row (idx=0) starts HID axis capture (Enter)
         // rather than sending a no-op ArrowLeft/ArrowRight!
-        menu.retail_fe.set_root(RetailPageId::OptionsSimRig);
-        sync_page_cursor(&mut menu, RetailPageId::OptionsSimRig);
+        menu.retail_fe.set_root(RetailPageId::PluginHost { plugin_idx: 4 });
+        sync_page_cursor(&mut menu, RetailPageId::PluginHost { plugin_idx: 4 });
         let simrig_view = build_retail_frontend_view(&menu, None);
         assert!(matches!(simrig_view.items[0].kind, RetailMenuItemKind::Slider { .. }));
         assert_eq!(simrig_view.items[crate::menu::SIMRIG_ROW_GATE_START].kind, RetailMenuItemKind::Button);
@@ -5017,15 +5425,14 @@ mod tests {
         assert!(handled && menu.is_capturing_input(), "A6-O2-1: clicking SimRig axis bar row 0 must start HID axis capture");
         menu.cancel_active_capture();
 
-        // Verify double-clicking a KeyBindings keybind row starts key capture (Enter)!
+        // Verify clicking a KeyBindings keybind row (now 0-indexed, exact retail `CONT_CONFIG`) starts key capture (Enter)!
         menu.retail_fe.set_root(RetailPageId::OptionsKeyBindings);
         sync_page_cursor(&mut menu, RetailPageId::OptionsKeyBindings);
         let kb_view = build_retail_frontend_view(&menu, None);
-        let kb_idx = crate::menu::CONTROL_KEYBIND_ROW_START;
-        assert_eq!(kb_view.items[kb_idx].kind, RetailMenuItemKind::Button);
-        menu.selected_control_row = kb_idx;
-        let _ = dispatch_retail_menu_hit(&mut menu, &kb_view, RetailMenuHit::Item(kb_idx), false);
-        assert!(menu.awaiting_rebind.is_some(), "A6-O2-1: clicking selected keybind row must start awaiting_rebind");
+        assert_eq!(kb_view.items[0].kind, RetailMenuItemKind::Button);
+        menu.retail_fe.set_selected(RetailPageId::OptionsKeyBindings, 0);
+        let _ = dispatch_retail_menu_hit(&mut menu, &kb_view, RetailMenuHit::Item(0), false);
+        assert!(menu.awaiting_rebind.is_some(), "A6-O2-1: clicking selected keybind row 0 must start awaiting_rebind");
         menu.cancel_active_capture();
 
         // Verify double-clicking Telemetry UDP HOST opens text edit!
@@ -5279,7 +5686,7 @@ mod tests {
             "A6-O5-1: Quick Rally Car Setup entry must clear stale RallySchool mode"
         );
 
-        // 2. `A6-O5-4`: Both `GarageHub -> DEFAULT SETUP` (row 9) and `ConfirmUnsavedGarage -> DISCARD`
+        // 2. `A6-O5-4`: Both `GarageHub -> DEFAULT SETTINGS` (row 7 in retail `FE[89]`) and `ConfirmUnsavedGarage -> DISCARD`
         //    actually reload stock `.lsp` parameters (not fast-returning NO-OP on matching `setup_car_key`)!
         menu.setup_car_key.clear();
         assert!(menu.reload_setup_for_selected_car());
@@ -5288,7 +5695,7 @@ mod tests {
         menu.retail_fe.garage_dirty = true;
         menu.retail_fe.set_root(RetailPageId::MainMenu);
         menu.retail_fe.push_page(RetailPageId::GarageHub);
-        menu.retail_fe.set_selected(RetailPageId::GarageHub, 9);
+        menu.retail_fe.set_selected(RetailPageId::GarageHub, 7);
         let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
         assert!(
             (menu.setup_doc.max_brake_pressure_front - orig_brake_front).abs() < 1e-3,
@@ -5333,6 +5740,280 @@ mod tests {
             !rookie.mulligatawny_unlocked && rookie.unlocked_mask[3] == 1 && rookie.unlocked_mask[73] == 1,
             "A6-O5-5: OSK-created normal profile must receive retail starter unlocks via DriverProfile::new"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn playtest_retail_frontend_1to1_menus_no_leaks_and_profile_gear_sync() {
+        let (mut menu, tmp) = make_retail_menu("playtest_1to1_ui");
+
+        // 1. MainMenu (`FE[0]`): no breadcrumb, no non-retail status subheading, no hub InfoCard.
+        menu.retail_fe.set_root(RetailPageId::MainMenu);
+        let mm = build_retail_frontend_view(&menu, None);
+        assert!(mm.breadcrumb.is_empty());
+        assert!(mm.subheading.is_none());
+        assert!(mm.right_panel.is_none());
+
+        // 2. OptionsMain (`FE[110]` `0x005936f0`): exact 7 items, Default Settings (5) before Plugins (6).
+        menu.retail_fe.set_root(RetailPageId::OptionsMain);
+        let opt_main = build_retail_frontend_view(&menu, None);
+        assert_eq!(opt_main.items.len(), 7);
+        assert_eq!(opt_main.items[5].label, menu.tr_ui("DEF_SETT", "DEFAULT SETTINGS"));
+        assert_eq!(opt_main.items[6].label, "PLUGINS");
+        assert!(opt_main.right_panel.is_none());
+
+        // 3. OptionsScreen (`FE[111]` `0x00594820` + NGP `0x10022d80`): exact 4 items (`DIGIDASH`, `DIGIDASH_SZ`, `CHKP_TIMES`, `LANGUAGE`).
+        menu.retail_fe.set_root(RetailPageId::OptionsScreen);
+        let opt_scr = build_retail_frontend_view(&menu, None);
+        assert_eq!(opt_scr.items.len(), 4);
+        assert_eq!(opt_scr.items[0].label, menu.tr_ui("DIGIDASH", "DIGIDASH"));
+        assert_eq!(opt_scr.items[1].label, menu.tr_ui("DIGIDASH_SZ", "DIGIDASH SIZE"));
+        assert_eq!(opt_scr.items[2].label, menu.tr_ui("CHKP_TIMES", "CHECKPOINT TIMES"));
+        assert_eq!(opt_scr.items[3].label, menu.tr_ui("LANGUAGE", "LANGUAGE"));
+        // Verify row 0 toggles `hud_config.show_dash`.
+        let dash_before = menu.hud_config.show_dash;
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowRight, false, false);
+        assert_eq!(menu.hud_config.show_dash, !dash_before);
+
+        // 4. OptionsControlsHub (`FE[114]` `0x00593a50`): exact 3 items (`FILT_SETT`, `CONT_CONFIG`, `FRCFEEDBK`).
+        menu.retail_fe.set_root(RetailPageId::OptionsControlsHub);
+        let opt_ctrl = build_retail_frontend_view(&menu, None);
+        assert_eq!(opt_ctrl.items.len(), 3);
+        assert_eq!(opt_ctrl.items[0].label, menu.tr_ui("FILT_SETT", "FILTER SETTINGS"));
+        assert_eq!(opt_ctrl.items[1].label, menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP"));
+        assert_eq!(opt_ctrl.items[2].label, menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK"));
+        assert!(opt_ctrl.right_panel.is_none());
+
+        // 5. OptionsFilterHub (`FE[116]` `0x0055d220` + NGP) & FilterEditor (`0x0055f140` Steer = 6, `0x0055f7d0` Pedals = 4).
+        menu.retail_fe.set_root(RetailPageId::OptionsFilterHub);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 5);
+        menu.retail_fe.set_root(RetailPageId::OptionsFilterEditor { channel: FilterChannel::Steer });
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 6);
+        for ch in [
+            FilterChannel::Throttle,
+            FilterChannel::Footbrake,
+            FilterChannel::Handbrake,
+            FilterChannel::Clutch,
+        ] {
+            menu.retail_fe.set_root(RetailPageId::OptionsFilterEditor { channel: ch });
+            assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 4);
+            let _ = handle_retail_key(&mut menu, KeyCode::ArrowRight, false, false);
+        }
+
+        // 6. OptionsKeyBindings (`CONT_CONFIG`): exact `BindAction::ALL.len()` rows (zero FFB/HUD/Voice/Folder leak!).
+        menu.retail_fe.set_root(RetailPageId::OptionsKeyBindings);
+        let opt_kb = build_retail_frontend_view(&menu, None);
+        assert_eq!(opt_kb.items.len(), rbr_formats::profile::BindAction::ALL.len());
+        assert!(
+            !opt_kb.items.iter().any(|i| i.label.contains("FFB") || i.label.contains("VOICE") || i.label.contains("HUD") || i.label.contains("FOLDER")),
+            "OptionsKeyBindings must not leak non-keybind rows"
+        );
+
+        // 7. OptionsForceFeedback (`FE[120]` `0x00595c60`): exact 5 rows (zero Camera/Gears/Filters leak!).
+        menu.retail_fe.set_root(RetailPageId::OptionsForceFeedback);
+        let opt_ffb = build_retail_frontend_view(&menu, None);
+        assert_eq!(opt_ffb.items.len(), 5);
+        assert_eq!(opt_ffb.items[0].label, menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK"));
+        assert_eq!(opt_ffb.items[1].label, menu.tr_ui("STRENGTH", "STRENGTH"));
+        assert_eq!(opt_ffb.items[2].label, menu.tr_ui("DIRECTION", "DIRECTION"));
+        assert_eq!(opt_ffb.items[3].label, menu.tr_ui("FF_AUTOCENTER", "AUTOCENTER"));
+        assert_eq!(opt_ffb.items[4].label, menu.tr_ui("FF_TEST", "TEST"));
+        assert!(
+            !opt_ffb.items.iter().any(|i| i.label.contains("TRANSMISSION") || i.label.contains("GEAR") || i.label.contains("CAMERA") || i.label.contains("FOV")),
+            "OptionsForceFeedback must never leak Gears or Camera rows"
+        );
+
+        // 8. OptionsPacenotes (`FE[124]` `0x005961f0`): exact 9 retail items including IG_CLOCK, CHKP_TIMES, LANGUAGE.
+        menu.retail_fe.set_root(RetailPageId::OptionsPacenotes);
+        let opt_pn = build_retail_frontend_view(&menu, None);
+        assert_eq!(opt_pn.items.len(), 9);
+        assert_eq!(opt_pn.items[3].label, menu.tr_ui("IG_CLOCK", "IN-GAME CLOCK"));
+        assert_eq!(opt_pn.items[4].label, menu.tr_ui("CHKP_TIMES", "CHECKPOINT TIMES"));
+        assert_eq!(opt_pn.items[8].label, menu.tr_ui("LANGUAGE", "LANGUAGE"));
+
+        // 9. OptionsGears (`FE[127]` `0x00595220`): exact 4 items with Gear Protection (2) BEFORE Clutch Help (3).
+        menu.retail_fe.set_root(RetailPageId::OptionsGears);
+        let opt_gears = build_retail_frontend_view(&menu, None);
+        assert_eq!(opt_gears.items.len(), 4);
+        assert_eq!(opt_gears.items[0].label, menu.tr_ui("DEF_GEARS", "DEFAULT GEARS"));
+        assert_eq!(opt_gears.items[1].label, menu.tr_ui("CS_NEUTRALLOCK", "NEUTRAL LOCK"));
+        assert_eq!(opt_gears.items[2].label, menu.tr_ui("GEAR_PROT", "GEAR PROTECTION"));
+        assert_eq!(opt_gears.items[3].label, menu.tr_ui("CLUTCH_HLP", "CLUTCH HELP"));
+
+        // 10. QuickRallyCountry (`FE[3]` 6 countries), QuickRallyWeather (`FE[10]` 3 items),
+        //     QuickRallySetup (`FE[12]` 5 items), RbcSetup (`FE[17]` 3 items), RallySchoolHub (`FE[18]` 2 items),
+        //     DriverProfileHub (`FE[81]` 4 items ending with CONTINUE).
+        menu.retail_fe.set_root(RetailPageId::QuickRallyCountry);
+        let qrc = build_retail_frontend_view(&menu, None);
+        assert_eq!(qrc.items.len(), 6);
+        assert_eq!(qrc.items[0].label, menu.tr_ui("C_GREATB", "GREAT BRITAIN"));
+
+        menu.retail_fe.set_root(RetailPageId::QuickRallyWeather);
+        let qrw = build_retail_frontend_view(&menu, None);
+        assert_eq!(qrw.items.len(), 3);
+        assert_eq!(qrw.items[0].label, menu.tr_ui("W_NICE", "GOOD CONDITIONS"));
+        assert_eq!(qrw.items[1].label, menu.tr_ui("W_RANDOM", "RANDOM WEATHER"));
+        assert_eq!(qrw.items[2].label, menu.tr_ui("W_BAD", "BAD CONDITIONS"));
+
+        menu.retail_fe.set_root(RetailPageId::QuickRallySetup);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 5);
+        menu.retail_fe.set_root(RetailPageId::RbcSetup);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 3);
+        menu.retail_fe.set_root(RetailPageId::RallySchoolHub);
+        assert_eq!(build_retail_frontend_view(&menu, None).items.len(), 2);
+        menu.retail_fe.set_root(RetailPageId::DriverProfileHub);
+        let dph = build_retail_frontend_view(&menu, None);
+        assert_eq!(dph.items.len(), 4);
+        assert_eq!(dph.items[3].label, menu.tr_ui("CONTINUE", "CONTINUE"));
+
+        // 11. Bug 3E: switching profiles reloads `menu.gear_settings` from the target profile!
+        create_and_select_profile(&mut menu, "AUTO_DRV");
+        menu.gear_settings.auto_gears = true;
+        menu.gear_settings.neutral_lock = true;
+        menu.gear_settings.gear_protection = false;
+        menu.save_active_profile();
+        let auto_idx = menu.selected_profile;
+
+        create_and_select_profile(&mut menu, "MAN_DRV");
+        menu.gear_settings.auto_gears = false;
+        menu.gear_settings.neutral_lock = false;
+        menu.gear_settings.gear_protection = true;
+        menu.save_active_profile();
+        let man_idx = menu.selected_profile;
+
+        select_profile_by_index(&mut menu, auto_idx);
+        assert!(
+            menu.gear_settings.auto_gears && menu.gear_settings.neutral_lock && !menu.gear_settings.gear_protection,
+            "select_profile_by_index must restore AUTO_DRV gear_settings"
+        );
+        select_profile_by_index(&mut menu, man_idx);
+        assert!(
+            !menu.gear_settings.auto_gears && !menu.gear_settings.neutral_lock && menu.gear_settings.gear_protection,
+            "select_profile_by_index must restore MAN_DRV gear_settings"
+        );
+
+        // 12. `PT-R1-A6-2` & `PT-R2-A6-2`: `TransmissionSelect` sets per-stage `session_auto_gears`
+        //     WITHOUT overwriting persistent `menu.gear_settings.auto_gears`, never leaks into
+        //     RallyCampaign / Hotseat, and clears on `Options -> Gears`, profile switch, and reset!
+        menu.gear_settings.auto_gears = false;
+        menu.session_auto_gears = None;
+        menu.retail_fe.set_root(RetailPageId::TransmissionSelect {
+            target: TransmissionTarget::QuickRally,
+        });
+        menu.retail_fe.set_selected(
+            RetailPageId::TransmissionSelect {
+                target: TransmissionTarget::QuickRally,
+            },
+            1, // AUTOMATIC
+        );
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.session_auto_gears, Some(true));
+        assert!(
+            !menu.gear_settings.auto_gears,
+            "PT-R1-A6-2: pre-stage TransmissionSelect must not overwrite persistent gear_settings.auto_gears"
+        );
+        assert!(menu.effective_stage_gear_settings().auto_gears);
+        // Season/Hotseat isolation (`PT-R2-A6-2`): must NOT inherit stale Quick Rally TransmissionSelect!
+        menu.prepare_launch_mode(ActiveRunMode::RallyCampaign);
+        assert_eq!(menu.session_auto_gears, None);
+        assert!(!menu.effective_stage_gear_settings().auto_gears);
+        menu.session_auto_gears = Some(true);
+        menu.prepare_launch_mode(ActiveRunMode::Hotseat);
+        assert_eq!(menu.session_auto_gears, None);
+        assert!(!menu.effective_stage_gear_settings().auto_gears);
+        menu.prepare_launch_mode(ActiveRunMode::SingleStage);
+        // Options -> Gears clears session_auto_gears:
+        menu.session_auto_gears = Some(true);
+        menu.retail_fe.set_root(RetailPageId::OptionsGears);
+        menu.retail_fe.set_selected(RetailPageId::OptionsGears, 0);
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowRight, false, false);
+        assert_eq!(menu.session_auto_gears, None, "Options -> Gears must clear session_auto_gears");
+        // Profile switch clears session_auto_gears:
+        menu.session_auto_gears = Some(true);
+        select_profile_by_index(&mut menu, man_idx);
+        assert_eq!(menu.session_auto_gears, None, "profile switch must clear session_auto_gears");
+        // ConfirmResetDefaults clears session_auto_gears:
+        menu.session_auto_gears = Some(true);
+        menu.retail_fe.modal = Some(RetailModalState {
+            action: RetailModalAction::ConfirmResetDefaults,
+            title: "RESET".to_string(),
+            body_lines: vec![],
+            buttons: vec!["YES".to_string(), "NO".to_string()],
+            selected_btn: 0,
+            hovered_btn: None,
+            icon_sprite: None,
+        });
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.session_auto_gears, None, "ConfirmResetDefaults must clear session_auto_gears");
+        // `sync_retail_page_on_return_from_stage` clears `session_auto_gears` for SingleStage but keeps RallySchool:
+        menu.active_run_mode = ActiveRunMode::SingleStage;
+        menu.session_auto_gears = Some(true);
+        menu.sync_retail_page_on_return_from_stage();
+        assert_eq!(
+            menu.session_auto_gears, None,
+            "PT-R3-A6-2: sync_retail_page_on_return_from_stage must clear session_auto_gears for SingleStage"
+        );
+        menu.active_run_mode = ActiveRunMode::RallySchool { lesson_idx: 0 };
+        menu.session_auto_gears = Some(true);
+        menu.sync_retail_page_on_return_from_stage();
+        assert_eq!(
+            menu.session_auto_gears,
+            Some(true),
+            "RallySchool return must preserve session_auto_gears across lessons"
+        );
+        // `LoadReplay` `[G]` ghost launch on a `.gho` entry clears stale `session_auto_gears` (unconditional):
+        menu.active_run_mode = ActiveRunMode::SingleStage;
+        menu.refresh_replay_browser();
+        let gho_idx = menu
+            .replay_items
+            .iter()
+            .position(|it| matches!(it.source, crate::menu::ReplayBrowserSource::RbzGhost { .. }))
+            .expect("PT-R4-A6-2: ghosts.rbz must expose an RbzGhost entry for LoadReplay [G] test");
+        menu.session_auto_gears = Some(true);
+        menu.selected_replay_row = gho_idx;
+        menu.retail_fe.set_root(RetailPageId::LoadReplay);
+        let cmd = handle_retail_key(&mut menu, KeyCode::KeyG, false, false);
+        assert!(
+            matches!(cmd, MenuCommand::LaunchDrive { .. }),
+            "PT-R3-A6-2: LoadReplay [G] on RbzGhost must emit LaunchDrive"
+        );
+        assert_eq!(
+            menu.session_auto_gears, None,
+            "PT-R3-A6-2: LoadReplay [G] ghost launch must clear stale session_auto_gears"
+        );
+
+        // 13. `PT-R1-A6-1`: `Plugins -> RBR_RX` snaps stale classic `selected_stage` into BTB category 6!
+        let btb_stages = filtered_stage_indices(&menu, 6);
+        if !btb_stages.is_empty() {
+            menu.selected_stage = 0; // classic stage
+            menu.retail_fe.set_root(RetailPageId::PluginsList);
+            menu.retail_fe.set_selected(RetailPageId::PluginsList, 0);
+            let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+            assert_eq!(
+                menu.retail_fe.current_page(),
+                RetailPageId::QuickRallyStage { category_idx: 6 }
+            );
+            assert!(
+                btb_stages.contains(&menu.selected_stage),
+                "PT-R1-A6-1: Plugins -> RBR_RX must snap selected_stage into category 6 (got {})",
+                menu.selected_stage
+            );
+        }
+
+        // 14. `PT-R1-A6-4`: `GarageHub` (`TYRES` -> row 2, `GEARS` -> row 6) & `GarageSuspensionHub` (`CS_GEOMETRY_R` -> row 4).
+        menu.retail_fe.set_root(RetailPageId::GarageHub);
+        menu.retail_fe.set_selected(RetailPageId::GarageHub, 2);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.selected_setup_row, 2, "PT-R1-A6-4: GarageHub TYRES must select row 2 (TYRE PRESSURE LF)");
+        menu.retail_fe.set_root(RetailPageId::GarageHub);
+        menu.retail_fe.set_selected(RetailPageId::GarageHub, 4);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.selected_setup_row, 6, "PT-R1-A6-4: GarageHub GEARS must select row 6 (DROP GEAR)");
+        menu.retail_fe.set_root(RetailPageId::GarageSuspensionHub);
+        menu.retail_fe.set_selected(RetailPageId::GarageSuspensionHub, 3);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.selected_setup_row, 4, "PT-R1-A6-4: GarageSuspensionHub CS_GEOMETRY_R must select row 4 (REAR STEERING ROD)");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

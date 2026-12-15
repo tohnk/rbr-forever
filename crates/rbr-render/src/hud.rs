@@ -14464,6 +14464,95 @@ mod tests {
             "A5-O3-3: digidash_640 interior sprites must span the bezel (> {:.1}), got max_x={max_sprite_x:.1}",
             ox + 260.0
         );
+
+        // `A5-O6-2` & `R1-A5-3`: exercise `draw_digidash_cluster_sprites` with `metric_units = false`
+        // at `16_050.0 m` (`16_050 * 0x3a23_80b6 = 10.0106 -> "10.0"`, vs `16_050 / 1609.344 = 9.9730 -> "09.9"`
+        // and metric `16_050 * 0.001 = 16.05 -> "16.0"`), independently verifying `LABEL_MI` vs
+        // `LABEL_KM` quads AND the exact `"10.0"` vs `"16.0"` `dist2` digit UV sequence.
+        let mut hud_imp = hud;
+        hud_imp.hud_config.metric_units = false;
+        hud_imp.distance_driven_m = 2_000.0; // retail driven is always `* 0.001` -> "02.0"
+        hud_imp.distance_remaining_m = 16_050.0;
+        hud_imp.speed_mps = Some(0.447_04); // retail 1.0 MPH -> "001"
+        let (mut verts_imp, mut inds_imp) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut verts_imp,
+                &mut inds_imp,
+                Some(&atlas),
+            );
+            super::draw_digidash_cluster(&mut b, &hud_imp, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        let mut hud_met = hud_imp.clone();
+        hud_met.hud_config.metric_units = true;
+        let (mut verts_met, mut inds_met) = (Vec::new(), Vec::new());
+        {
+            let mut b = super::HudBatch::new_for_test_with_generic(
+                1280.0,
+                720.0,
+                &mut verts_met,
+                &mut inds_met,
+                Some(&atlas),
+            );
+            super::draw_digidash_cluster(&mut b, &hud_met, 200.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        let quad_uvs = |verts: &[super::HudVertex]| -> Vec<([u32; 2], [u32; 2])> {
+            verts
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|q| (q[0].params[0] - 6.0).abs() < 1e-4)
+                .map(|q| {
+                    (
+                        [q[0].uv[0].to_bits(), q[0].uv[1].to_bits()],
+                        [q[2].uv[0].to_bits(), q[2].uv[1].to_bits()],
+                    )
+                })
+                .collect()
+        };
+        let sprite_uv_key = |sid: usize| -> ([u32; 2], [u32; 2]) {
+            let s = atlas.sprite(sid).expect("digidash sprite present");
+            (
+                [s.uv0[0].to_bits(), s.uv0[1].to_bits()],
+                [s.uv1[0].to_bits(), s.uv1[1].to_bits()],
+            )
+        };
+        let q_imp = quad_uvs(&verts_imp);
+        let q_met = quad_uvs(&verts_met);
+        let uv_km = sprite_uv_key(super::hud_sprites::LABEL_KM);
+        let uv_mi = sprite_uv_key(super::hud_sprites::LABEL_MI);
+        assert_eq!(
+            q_imp.iter().filter(|&&uv| uv == uv_mi).count(),
+            2,
+            "R1-A5-3: Imperial digidash must emit 2 LABEL_MI quads"
+        );
+        assert_eq!(
+            q_imp.iter().filter(|&&uv| uv == uv_km).count(),
+            0,
+            "R1-A5-3: Imperial digidash must not emit LABEL_KM quads"
+        );
+        assert_eq!(
+            q_met.iter().filter(|&&uv| uv == uv_km).count(),
+            2,
+            "R1-A5-3: Metric digidash must emit 2 LABEL_KM quads"
+        );
+        let digits_key = |s: &str| -> Vec<([u32; 2], [u32; 2])> {
+            s.chars()
+                .map(|c| sprite_uv_key(super::hud_sprites::digidash_digit_sprite(c).unwrap()))
+                .collect()
+        };
+        let imp_dist_pair = digits_key("02.010.0");
+        let met_dist_pair = digits_key("02.016.0");
+        assert!(
+            q_imp.windows(imp_dist_pair.len()).any(|w| w == imp_dist_pair.as_slice()),
+            "R1-A5-3: Imperial digidash at 16050 m must render exact retail 0x3a23_80b6 dist2=\"10.0\" (not \"09.9\" or \"16.0\")"
+        );
+        assert!(
+            q_met.windows(met_dist_pair.len()).any(|w| w == met_dist_pair.as_slice()),
+            "R1-A5-3: Metric digidash at 16050 m must render dist2=\"16.0\""
+        );
     }
 
     #[test]

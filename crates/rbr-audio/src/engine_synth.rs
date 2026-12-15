@@ -677,6 +677,17 @@ impl EngineSynth {
         self.fmod_synth.is_some()
     }
 
+    /// Attaches synthetic `turbo_loop`, `trans_eng_loop`, and `trans_diff_loop` mechanical loops
+    /// for RT zero-allocation integration testing without requiring shipped disk assets (`A3a-O6-1`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_mechanical_loops_for_rt_test(mut self, clip: AudioClip) -> Self {
+        self.turbo_loop = MechanicalLoop::from_clip(clip.clone(), None);
+        self.trans_eng_loop = MechanicalLoop::from_clip(clip.clone(), None);
+        self.trans_diff_loop = MechanicalLoop::from_clip(clip, None);
+        self
+    }
+
     /// True when the active FMOD Studio bank provides its own `event:/ignition` starter event.
     /// When `false`, the mixer falls back to retail `[CAR::IGNITION]` WAV playback (`RBR!0x004ad090`).
     #[must_use]

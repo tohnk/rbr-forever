@@ -367,7 +367,9 @@ impl RbrHudTelemetrySnapshot {
             } else {
                 self.speed_kph.abs()
             }),
-            "speedmph" => Some(self.speed_kph.abs() * 0.621_371_2),
+            // Retail `RBRHUD.dll!0x103a8a00..0x103a8a22` (`CTelemetrySpeedMPH`): clamps `[CHUD+0xc]`
+            // via `maxss xmm0, 0.0` and multiplies by `[0x105562b0] = 0x3f1f122b`.
+            "speedmph" => Some(self.speed_kph.max(0.0) * f32::from_bits(0x3f1f_122b)),
             "rpm" => Some(self.rpm.max(0.0)),
             "rpmpercent" => Some((self.rpm.max(0.0) / rpm_lim * 100.0).clamp(0.0, 120.0)),
             "enginerpmlimit" => Some(rpm_lim),
@@ -542,6 +544,27 @@ impl RbrHudTelemetrySnapshot {
         false
     }
 
+    /// Evaluates retail `CTelemetryBool` keys directly (`RBRHUD.dll!0x10399180..0x103991b8`,
+    /// `0x1039e190..0x1039e1cb`: `Truthy`, `Limit`, and `Threshold` return `[ecx+0x68]` directly;
+    /// `EqualNum` compares `[ecx+0x68]` against `0`/`1`).
+    fn eval_bool_flag(&self, key_lower: &str) -> Option<bool> {
+        match key_lower {
+            "coolanttemperaturewarning" => Some(self.coolant_temp_c > 120.0),
+            "oiltemperaturewarning" => Some(self.oil_temp_c > 140.0),
+            "oilpressurewarning" => Some(self.oil_pressure_bar < 0.8),
+            "batterylevelwarning" => Some(self.battery_level_01 < 0.833),
+            "engineoff" => Some(self.engine_off),
+            "engineon" => Some(!self.engine_off),
+            "handbrakeon" => Some(self.handbrake_on),
+            "headlightson" | "lights" => Some(self.headlights_on),
+            "wiperson" => Some(self.wipers_on),
+            "countdownended" => Some(self.countdown_ended),
+            "finishlinepassed" => Some(self.finish_line_passed),
+            "deltatimesloaded" => Some(self.delta_times_loaded),
+            _ => None,
+        }
+    }
+
     /// Evaluates a predicate against this telemetry snapshot.
     #[must_use]
     pub fn eval_predicate(&self, key: &str, pred: &RbrHudPredicate) -> bool {
@@ -584,10 +607,24 @@ impl RbrHudTelemetrySnapshot {
                 RbrHudPredicate::EqualStr(_) => false,
             };
         }
+        if let Some(b) = self.eval_bool_flag(&low) {
+            let bf = if b { 1.0 } else { 0.0 };
+            return match pred {
+                RbrHudPredicate::Truthy
+                | RbrHudPredicate::Threshold(_)
+                | RbrHudPredicate::Limit(_) => b,
+                RbrHudPredicate::EqualNum(target) => (bf - *target).abs() < 1e-3,
+                // Retail `RBRHUD.dll!0x10378370` (`R1-A5-2`): `CTelemetryBool::Range` returns `false`.
+                RbrHudPredicate::Range { .. } | RbrHudPredicate::EqualStr(_) => false,
+            };
+        }
+        // Retail `RBRHUD.dll!CTelemetryFloat` (`0x103a8ae0` `Limit`, `0x103a8af0` `Threshold`) &
+        // `CTelemetryGear` (`0x10397b60`, `0x10397b80`): strict `val > th` and strict `val < lim`
+        // (`ucomiss` + `seta`), so zero-threshold handbrake/delta lamps stay OFF at `0.0` (`A5-O6-3`).
         match pred {
             RbrHudPredicate::Truthy => self.eval_bool(key),
-            RbrHudPredicate::Threshold(th) => self.eval_numeric(key).is_some_and(|v| v >= *th),
-            RbrHudPredicate::Limit(lim) => self.eval_numeric(key).is_some_and(|v| v <= *lim),
+            RbrHudPredicate::Threshold(th) => self.eval_numeric(key).is_some_and(|v| v > *th),
+            RbrHudPredicate::Limit(lim) => self.eval_numeric(key).is_some_and(|v| v < *lim),
             RbrHudPredicate::EqualNum(target) => self
                 .eval_numeric(key)
                 .is_some_and(|v| (v - *target).abs() < 1e-3),
@@ -3584,5 +3621,93 @@ mod tests {
         };
         assert!(active.eval_predicate("UpShift", &RbrHudPredicate::Limit(0.0)));
         assert!(!active.eval_predicate("UpShift", &RbrHudPredicate::Threshold(0.0)));
+    }
+
+    #[test]
+    fn a5_o6_1_and_a5_o6_3_speedmph_exact_constant_and_strict_threshold_limit_predicates() {
+        // `A5-O6-1`: `SpeedMPH` clamps negative `speed_kph` to `0.0` and uses exact `0x3f1f_122b`.
+        let rev = RbrHudTelemetrySnapshot {
+            speed_kph: -25.0,
+            ..Default::default()
+        };
+        assert_eq!(rev.eval_numeric("SpeedMPH"), Some(0.0));
+        let fwd = RbrHudTelemetrySnapshot {
+            speed_kph: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            fwd.eval_numeric("SpeedMPH").unwrap().to_bits(),
+            (100.0f32 * f32::from_bits(0x3f1f_122b)).to_bits()
+        );
+
+        // `A5-O6-3`: `Threshold` is strict `>` and `Limit` is strict `<` for floats, while
+        // `CTelemetryBool` warnings return their bool directly on `Threshold`/`Limit`.
+        let healthy = RbrHudTelemetrySnapshot {
+            handbrake: 0.0,
+            delta_time_s: 0.0,
+            oil_pressure_bar: 4.0,
+            oil_temp_c: 90.0,
+            battery_level_01: 1.0,
+            coolant_temp_c: 85.0,
+            countdown_ended: false,
+            ..Default::default()
+        };
+        assert!(
+            !healthy.eval_predicate("InputHandbrakeProcessed", &RbrHudPredicate::Threshold(0.0)),
+            "fabia_rs_rally2 handbrake lamp must be OFF when handbrake == 0.0"
+        );
+        assert!(
+            !healthy.eval_predicate("DeltaTime", &RbrHudPredicate::Limit(0.0)),
+            "yaris_rally2 green delta lamp must be OFF when DeltaTime == 0.0"
+        );
+        assert!(
+            !healthy.eval_predicate("OilPressureWarning", &RbrHudPredicate::Threshold(0.0)),
+            "Opel_Ascona_400 healthy oil pressure warning must be OFF"
+        );
+        assert!(
+            !healthy.eval_predicate("OilTemperatureWarning", &RbrHudPredicate::Threshold(0.0)),
+            "Trabant_P800RS healthy oil temp warning must be OFF"
+        );
+        assert!(
+            !healthy.eval_predicate("BatteryLevelWarning", &RbrHudPredicate::Threshold(0.0)),
+            "Trabant_P800RS healthy battery warning must be OFF"
+        );
+        assert!(healthy.eval_predicate("CountdownEnded", &RbrHudPredicate::EqualNum(0.0)));
+
+        let active_warn = RbrHudTelemetrySnapshot {
+            handbrake: 0.1,
+            delta_time_s: -0.05,
+            oil_pressure_bar: 0.3,
+            oil_temp_c: 150.0,
+            battery_level_01: 0.5,
+            ..Default::default()
+        };
+        assert!(active_warn.eval_predicate("InputHandbrakeProcessed", &RbrHudPredicate::Threshold(0.0)));
+        assert!(active_warn.eval_predicate("DeltaTime", &RbrHudPredicate::Limit(0.0)));
+        assert!(active_warn.eval_predicate("OilPressureWarning", &RbrHudPredicate::Threshold(0.0)));
+        assert!(active_warn.eval_predicate("OilTemperatureWarning", &RbrHudPredicate::Threshold(0.0)));
+        assert!(active_warn.eval_predicate("BatteryLevelWarning", &RbrHudPredicate::Threshold(0.0)));
+
+        // `R1-A5-1`: `WheelLock` is `CTelemetryFloat` (`RBRHUD.dll!0x103934a0..0x10393502`), not
+        // `CTelemetryBool`: `Limit(0.5)` and `Threshold(1.0)` must obey strict float bounds.
+        let locked = RbrHudTelemetrySnapshot {
+            wheel_lock: true,
+            handbrake_on: true,
+            ..Default::default()
+        };
+        let unlocked = RbrHudTelemetrySnapshot {
+            wheel_lock: false,
+            handbrake_on: false,
+            ..Default::default()
+        };
+        assert!(unlocked.eval_predicate("WheelLock", &RbrHudPredicate::Limit(0.5)));
+        assert!(!locked.eval_predicate("WheelLock", &RbrHudPredicate::Limit(0.5)));
+        assert!(!locked.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(1.0)));
+        assert!(locked.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(0.1)));
+        assert!(!unlocked.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(0.1)));
+
+        // `R1-A5-2`: `CTelemetryBool::Range` (`RBRHUD.dll!0x10378370`) unconditionally returns `false`.
+        assert!(!locked.eval_predicate("HandbrakeOn", &RbrHudPredicate::Range { min: 0.0, max: 1.0 }));
+        assert!(!unlocked.eval_predicate("HandbrakeOn", &RbrHudPredicate::Range { min: 0.0, max: 1.0 }));
     }
 }

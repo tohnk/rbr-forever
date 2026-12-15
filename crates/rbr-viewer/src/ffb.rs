@@ -171,7 +171,11 @@ impl FfbTestSequence {
         let raw_force = match stage {
             FfbTestStage::Left => -gain * polarity,
             FfbTestStage::Right => gain * polarity,
-            FfbTestStage::Center => -steer * gain * polarity,
+            // Exact retail `RBR!0x004c5c9c` + `0x004c5fc8` (`A6-O6-4`, `STAGE-B-S6-20`):
+            // Stage 3 (`FFTEST_CENTER`) negates steering inside `0x004c5c30` when `DIRECTION = INVERSE`
+            // (`0x01660edc == 0`) AND `0x004c5f90` negates the force a second time before `SetParameters`,
+            // canceling `INVERSE` for Stage 3 (`-steer * gain` regardless of `ffb.invert`).
+            FfbTestStage::Center => -steer * gain,
             FfbTestStage::Idle => 0.0,
         };
         let norm = raw_force.clamp(-1.0, 1.0);
@@ -2439,13 +2443,24 @@ mod tests {
         let (f3, m3) = seq.step(0.2, 0.6, &ffb).unwrap();
         assert!((f3 - (-0.6)).abs() < 1e-5 && m3 == -6_000);
 
-        // Polarity inversion flips Stage 3 sign (`0x01660edc == 0`).
+        // `A6-O6-4` (`RBR!0x004c5c9c` + `0x004c5fc8`): retail double-negates Stage 3 on `INVERSE`
+        // (`invert: true`), canceling polarity on Stage 3 (`-0.6`) while Stage 1/2 still flip!
         let inv_ffb = rbr_physics::FfbSettings {
             invert: true,
             ..ffb
         };
         let (f3_inv, m3_inv) = seq.step(0.2, 0.6, &inv_ffb).unwrap();
-        assert!((f3_inv - 0.6).abs() < 1e-5 && m3_inv == 6_000);
+        assert!(
+            (f3_inv - (-0.6)).abs() < 1e-5 && m3_inv == -6_000,
+            "A6-O6-4: Stage 3 Center double-negation cancels INVERSE (got f={f3_inv}, m={m3_inv})"
+        );
+        let mut seq_inv1 = FfbTestSequence::default();
+        seq_inv1.start();
+        let (f1_inv, m1_inv) = seq_inv1.step(0.2, 0.0, &inv_ffb).unwrap();
+        assert!(
+            (f1_inv - 1.0).abs() < 1e-5 && m1_inv == 10_000,
+            "Stage 1 Left must still flip sign on INVERSE (got f={f1_inv}, m={m1_inv})"
+        );
 
         // `A6-O3-3` (`RBR!0x004c5de0`, `0x005407b2`, `0x004c5f90`): `FF_TEST` still outputs
         // diagnostic pulses when `FRCFEEDBK = OFF` (`enabled: false`), honoring `gain`/`invert`.

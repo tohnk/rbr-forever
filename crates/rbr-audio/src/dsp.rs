@@ -1464,7 +1464,10 @@ enum StageAutomKind {
         base_gain_db: [f32; 8],
         last_gain_db: [f32; 8],
     },
-    Pan(Box<PanBaseParams>),
+    Pan {
+        base: Box<PanBaseParams>,
+        active_3d_pan: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1775,7 +1778,8 @@ impl BusDspChain {
                     );
                     *g = 0.5 * (m[0][0] + m[0][1] + m[1][0] + m[1][1]);
                 }
-                (StageAutomKind::Pan(base), DspStage::Gain(g)) => {
+                (StageAutomKind::Pan { base, active_3d_pan }, DspStage::Gain(g)) => {
+                    *active_3d_pan = base.mode == 2 && base.pan_blend > 0.0;
                     *g = base.eval_mono_gain(0.0, 0.0);
                 }
                 _ => {}
@@ -1786,7 +1790,7 @@ impl BusDspChain {
     /// Updates live automated DSP parameters (`Lowpass`, `Highpass`, `LowpassSimple`,
     /// `HighpassSimple`, `ThreeEq`, `ParamEq`, `Fader`, `SfxReverb`, and `ConvolutionReverb`)
     /// off the per-sample inner loop at control-block rate (zero RT heap allocations).
-    pub(crate) fn update_params(&mut self, eval_param: &impl Fn(&str) -> f32) {
+    pub fn update_params(&mut self, eval_param: &impl Fn(&str) -> f32) {
         let sr = normalize_sample_rate(self.built_sr);
         let sr64 = f64::from(sr);
         for autom in &mut self.automations {
@@ -2107,8 +2111,9 @@ impl BusDspChain {
                         *g = 0.5 * (m[0][0] + m[0][1] + m[1][0] + m[1][1]);
                     }
                 }
-                (StageAutomKind::Pan(base), DspStage::Gain(g)) => {
+                (StageAutomKind::Pan { base, active_3d_pan }, DspStage::Gain(g)) => {
                     let cur = base.eval_automated(&autom.curves, eval_param);
+                    *active_3d_pan = cur.mode == 2 && cur.pan_blend > 0.0;
                     let dist = eval_param("distance");
                     let az = eval_param("azimuth");
                     *g = cur.eval_mono_gain(dist, az);
@@ -2121,6 +2126,15 @@ impl BusDspChain {
                 conv.update_params(eval_param);
             }
         }
+    }
+
+    /// True iff any active DSP stage in this mono chain currently evaluates as a 3D surround
+    /// `Pan` (`mode == 2 && pan_blend > 0.0`, `R1-A3b-4`).
+    #[must_use]
+    pub fn has_active_3d_pan(&self) -> bool {
+        self.automations
+            .iter()
+            .any(|a| matches!(&a.kind, StageAutomKind::Pan { active_3d_pan: true, .. }))
     }
 
     #[must_use]
@@ -2686,7 +2700,10 @@ impl BusDspChain {
                         if uses_3d || has_autom {
                             self.automations.push(CompiledStageAutomation {
                                 stage_idx,
-                                kind: StageAutomKind::Pan(Box::new(base)),
+                                kind: StageAutomKind::Pan {
+                                    base: Box::new(base),
+                                    active_3d_pan: uses_3d,
+                                },
                                 curves: eff.param_curves.clone(),
                             });
                         }
@@ -3958,6 +3975,8 @@ struct StereoPanState {
     matrix_3d: [[f32; 2]; 2],
     gain_2d: f32,
     gain_3d: f32,
+    cur_mode: i32,
+    active_3d_pan: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4013,7 +4032,7 @@ enum StereoDspSegment {
 /// on `SfxReverb`), native stereo UPOLS convolution reverb stages, and stereo `ChannelMix` (`33`)
 /// gain/routing matrices (`0` RT heap allocations).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StereoBusDspChain {
+pub struct StereoBusDspChain {
     defs: Vec<FmodBusEffect>,
     built_sr: f32,
     segments: Vec<StereoDspSegment>,
@@ -4283,6 +4302,7 @@ impl StereoBusDspChain {
                     if uses_3d || !is_identity_2x2(&m2d) || has_autom {
                         let (g2d, g3d, ext_deg) = base.gains_and_extent(0.0);
                         let m3d = base.matrix_3d(0.0, ext_deg);
+                        let cur_mode = base.mode;
                         self.flush_pending_dual_mono(&mut pending, sr);
                         self.segments
                             .push(StereoDspSegment::Pan(Box::new(StereoPanState {
@@ -4292,6 +4312,8 @@ impl StereoBusDspChain {
                                 matrix_3d: m3d,
                                 gain_2d: g2d,
                                 gain_3d: g3d,
+                                cur_mode,
+                                active_3d_pan: uses_3d,
                             })));
                     }
                     idx += 1;
@@ -4352,6 +4374,8 @@ impl StereoBusDspChain {
                     }
                 }
                 StereoDspSegment::Pan(pan) => {
+                    pan.cur_mode = pan.base.mode;
+                    pan.active_3d_pan = pan.base.mode == 2 && pan.base.pan_blend > 0.0;
                     pan.matrix_2d = pan.base.matrix_2d();
                     let (g2d, g3d, ext_deg) = pan.base.gains_and_extent(0.0);
                     pan.gain_2d = g2d;
@@ -4451,6 +4475,8 @@ impl StereoBusDspChain {
                 }
                 StereoDspSegment::Pan(pan) => {
                     let cur = pan.base.eval_automated(&pan.curves, &eval_param);
+                    pan.cur_mode = cur.mode;
+                    pan.active_3d_pan = cur.mode == 2 && cur.pan_blend > 0.0;
                     if !pan.curves.is_empty() {
                         pan.matrix_2d = cur.matrix_2d();
                     }
@@ -4465,6 +4491,28 @@ impl StereoBusDspChain {
                 }
             }
         }
+    }
+
+    /// True iff any segment in this stereo chain currently evaluates as an active 3D surround
+    /// `Pan` (`mode == 2 && pan_blend > 0.0`, `R1-A3b-4`).
+    #[must_use]
+    pub fn has_active_3d_pan(&self) -> bool {
+        self.segments.iter().any(|seg| match seg {
+            StereoDspSegment::Pan(p) => p.active_3d_pan,
+            StereoDspSegment::DualMono { left, right } => {
+                left.has_active_3d_pan() || right.has_active_3d_pan()
+            }
+            _ => false,
+        })
+    }
+
+    /// True iff this stereo chain contains an active `FMOD_DSP_PAN_MODE_MONO` (`mode == 0`) panner
+    /// (`fmodstudio.dll!0x1800649f6`, `R1-A3b-2`) that collapses stereo output to centered mono.
+    #[must_use]
+    pub fn has_mono_output_pan(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|seg| matches!(seg, StereoDspSegment::Pan(p) if p.cur_mode == 0))
     }
 
     pub fn stage_count(&self) -> usize {

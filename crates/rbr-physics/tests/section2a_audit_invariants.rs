@@ -548,7 +548,7 @@ fn t1_resolve_physics_for_all_eight_stock_cars_ini_visuals() {
     }
     let expected = [
         ("Cars\\impreza00\\impreza00.sgc", "Subaru Impreza 2000"),
-        ("Cars\\impreza03\\impreza03.sgc", "Subaru Impreza 2003"),
+        ("Cars\\impreza03\\impreza03.sgc", "Subaru Impreza GDA WRC2003"),
         ("Cars\\xsara\\xsara.sgc", "Xsara"),
         ("Cars\\accent\\accent.sgc", "Accent"),
         ("Cars\\zr\\zr.sgc", "MG ZR"),

@@ -176,14 +176,18 @@ enum PauseAction {
     LegacyLauncherTab,
 }
 
-/// Active retail `CGameMenuDaemon` Pause Options subpage (`GM[5..12,55,56]`).
+/// Active retail `CGameMenuDaemon` Pause Options subpage (`GM[5..12, 28, 55, 56]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PauseOptionsPage {
     Hub,
     Screen,
     Audio,
     Pacenotes,
-    Controls,
+    ControllerHub,
+    ForceFeedback,
+    ControllerSetup,
+    ReplayCamera,
+    ReplayTelemetry,
 }
 
 #[derive(Clone)]
@@ -852,6 +856,23 @@ impl ChaseCameraState {
     }
 }
 
+/// Exact initial stage-start weather & physics conditions snapshot captured once at stage load
+/// (and refreshed on Season/RBC weather override) so `trigger_full_restart` restores exact
+/// atmosphere, preset, wipers, headlights, road wetness, ambient temperature offset, collision
+/// wet-water flag, and audio environment levels with zero drift (`R1-A6-4`, `R2-A6-1`).
+#[derive(Clone)]
+struct InitialStageWeatherSnapshot {
+    weather_daemon: DynamicWeatherDaemon,
+    weather_preset: TrackWeatherPreset,
+    /// Whether the stage-start weather/wet surface requests auto headlights (independent of live
+    /// `rig.night_dusk`, so `KeyT` night/daylight toggles stay synchronized across restarts, `R3-A6-1`).
+    weather_wants_headlights: bool,
+    wipers_on: bool,
+    road_wetness: f32,
+    ambient_temp_offset_k: f32,
+    wet_weather_active: bool,
+}
+
 struct DrivingRig<A = Option<AudioEngine>> {
     stage_spec: String,
     car_sgc: String,
@@ -906,8 +927,9 @@ struct DrivingRig<A = Option<AudioEngine>> {
     telemetry_recorder: Option<TelemetryRecorder>,
     /// Retail `CWeatherDaemon` dynamic precipitation ramp & `track_w.ini` wind gusts (`0x004a9a20`).
     weather_daemon: DynamicWeatherDaemon,
-    /// Initial snapshot of `weather_daemon` captured on stage load for clean full-restart restore.
-    initial_weather_daemon: DynamicWeatherDaemon,
+    /// Initial snapshot of stage-start weather, physics wetness/temperature, wipers, headlights,
+    /// and collision wet-water flag captured on stage load for exact full-restart restore (`R2-A6-1`).
+    initial_weather: InitialStageWeatherSnapshot,
     /// Stage `.dls` retained for `prop_kind == 16` far-clip (`0x00477d80`) and `"redbull_cam"` eval.
     stage_dls: Option<DlsFile>,
     /// Mode 11 driveline intro fly-in cursor distance (`RBR!0x00488690`).
@@ -995,7 +1017,7 @@ impl<A> DrivingRig<A> {
             saved_notes_fingerprint: self.saved_notes_fingerprint,
             telemetry_recorder: self.telemetry_recorder,
             weather_daemon: self.weather_daemon,
-            initial_weather_daemon: self.initial_weather_daemon,
+            initial_weather: self.initial_weather,
             stage_dls: self.stage_dls,
             fly_in_dist_m: self.fly_in_dist_m,
             dls_start_anim_node_ids: self.dls_start_anim_node_ids,
@@ -1125,6 +1147,11 @@ struct ReplayRig<A = Option<AudioEngine>> {
     /// When launched as a Rally School instructor `.arp` demo (`A6-O3-11`), preserves the originating
     /// lesson index so `PauseAction::ExitToMainMenu` returns cleanly to `RallySchoolLessons`.
     school_demo_lesson: Option<usize>,
+    /// Stage FX resources synced to `Renderer` on replay GPU commit (`A6-O6-1`).
+    part2d_config: Part2DConfig,
+    skidmark_table: Option<SkidmarkTable>,
+    dls_emitters: Vec<DlsStageEmitterSpec>,
+    weather_daemon: DynamicWeatherDaemon,
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -1187,6 +1214,10 @@ impl<A> ReplayRig<A> {
             active_pacenote_voice: self.active_pacenote_voice,
             is_hotseat_replay: self.is_hotseat_replay,
             school_demo_lesson: self.school_demo_lesson,
+            part2d_config: self.part2d_config,
+            skidmark_table: self.skidmark_table,
+            dls_emitters: self.dls_emitters,
+            weather_daemon: self.weather_daemon,
         }
     }
 }
@@ -1842,6 +1873,253 @@ fn sync_stage_fx_resources_to_renderer<A>(renderer: &mut Renderer, rig: &Driving
         rig.weather_daemon.snow_emitter,
     );
     prime_car_shadow_for_rig(renderer, rig);
+}
+
+/// Pushes replay stage-level FX resources (`Part2DConfig`, `SkidmarkTable`, DLS Section-4 emitters,
+/// `track_w.ini` precipitation emitters, and static `.rpl` precip intensity) to the GPU renderer
+/// across both `reload_gpu_scene` and `resumed` (`A6-O6-1`).
+fn sync_replay_fx_resources_to_renderer<A>(renderer: &mut Renderer, rrig: &ReplayRig<A>) {
+    renderer.set_part2d_config(rrig.part2d_config);
+    renderer.set_skidmark_table(rrig.skidmark_table.clone());
+    renderer.set_dls_stage_emitters(rrig.dls_emitters.clone());
+    renderer.set_precip_emitter_configs(
+        rrig.weather_daemon.rain_emitter,
+        rrig.weather_daemon.snow_emitter,
+    );
+    renderer.set_precipitation_intensity(
+        rrig.weather_daemon.is_snow_precip(),
+        rrig.weather_daemon.precip_intensity_01(),
+    );
+}
+
+/// Retail `.rpl` header weather/environment settings decoded per `RBR!0x00499ac0..0x00499b48` (`A6-O6-1`).
+#[derive(Debug, Clone, Copy)]
+struct RplHeaderWeather {
+    sky: u8,
+    cloud: u8,
+    weather: u8,
+    tod: u8,
+    surface_age: u8,
+    surface_cond: u8,
+    /// Native `RainAmount` (`0.0..=100.0` at `+0x3c`) when present (not a legacy `30..=600` Hz tag).
+    rain_amount_pct: Option<f32>,
+    /// Native temperature in Celsius (`+0x40`) when non-zero & finite.
+    temperature_c: Option<f32>,
+}
+
+impl RplHeaderWeather {
+    fn from_rpl(rpl: &RplReplayFile) -> Self {
+        let raw_rain = rpl.metadata_words[4];
+        let is_legacy_hz_tag = rpl.input_hz_override.is_none() && (30..=600).contains(&raw_rain);
+        let rain_amount_pct = if is_legacy_hz_tag {
+            None
+        } else {
+            let f = f32::from_bits(raw_rain);
+            (f.is_finite() && (0.0..=100.0).contains(&f)).then_some(f)
+        };
+        let raw_temp = rpl.metadata_words[5];
+        let temperature_c = if raw_temp == 0 {
+            None
+        } else {
+            let f = f32::from_bits(raw_temp);
+            (f.is_finite() && (-50.0..=60.0).contains(&f)).then_some(f)
+        };
+        Self {
+            sky: (rpl.weather_mode.min(4)) as u8,
+            cloud: (rpl.surface_mode.min(3)) as u8,
+            weather: (rpl.metadata_words[0].min(9)) as u8,
+            tod: (rpl.metadata_words[1].min(2)) as u8,
+            surface_age: (rpl.metadata_words[2].min(2)) as u8,
+            surface_cond: (rpl.wetness_mode().min(2)) as u8,
+            rain_amount_pct,
+            temperature_c,
+        }
+    }
+
+    const fn stage_wear(self) -> StageWear {
+        match self.surface_age {
+            0 => StageWear::New,
+            2 => StageWear::Worn,
+            _ => StageWear::Normal,
+        }
+    }
+
+    fn apply_to_daemon(self, daemon: &mut DynamicWeatherDaemon) {
+        daemon.sky = self.sky;
+        daemon.cloud = self.cloud;
+        daemon.weather = self.weather;
+        daemon.tod = self.tod;
+        daemon.surface_age = self.surface_age;
+        daemon.surface_cond = self.surface_cond;
+        if let Some(t) = self.temperature_c {
+            daemon.temperature_c = t;
+        }
+        if let Some(rain) = self.rain_amount_pct {
+            // Retail `0x00499ac0 -> 0x004aa560`: static replay `RainAmount` (`start == target`).
+            daemon.set_precip_ramp(rain, rain, 0.0);
+        }
+        daemon.init_stage_clock_from_tod();
+    }
+}
+
+/// Maps retail `CWeatherDaemon` `(weather: 0..=9, cloud: 0..=3)` to [`WeatherPresetKind`]
+/// (`RBR!0x004a9360`, `0x004a9430..0x004a95d7`, `0x004a9c90`, `0x004a9e60`, `A6-O6-1`, `A6-O6-2`, `R1-A6-1`).
+const fn retail_weather_to_preset_kind(weather: u8, cloud: u8) -> WeatherPresetKind {
+    match weather {
+        0 => match cloud {
+            0 => WeatherPresetKind::Clear,
+            1 => WeatherPresetKind::PartlyCloudy,
+            _ => WeatherPresetKind::Overcast,
+        },
+        1 => {
+            if cloud >= 2 {
+                WeatherPresetKind::Overcast
+            } else {
+                WeatherPresetKind::PartlyCloudy
+            }
+        }
+        // `2 = norain`, `5 = nosnow` (`RBR!0x005b55d0` dry overcast fallback rows).
+        2 | 5 => WeatherPresetKind::Overcast,
+        3 => WeatherPresetKind::LightRain,
+        4 => WeatherPresetKind::HeavyRain,
+        6 => WeatherPresetKind::LightSnow,
+        7 => WeatherPresetKind::HeavySnow,
+        8 => WeatherPresetKind::LightFog,
+        _ => WeatherPresetKind::HeavyFog,
+    }
+}
+
+/// Inverse mapping from [`WeatherPresetKind`] into retail `CWeatherDaemon` `(weather, cloud)`.
+const fn preset_kind_to_retail_weather_and_cloud(kind: WeatherPresetKind) -> (u8, u8) {
+    match kind {
+        WeatherPresetKind::Clear => (0, 0),
+        WeatherPresetKind::PartlyCloudy => (0, 1),
+        WeatherPresetKind::Overcast => (0, 3),
+        WeatherPresetKind::LightFog => (8, 2),
+        WeatherPresetKind::HeavyFog => (9, 3),
+        WeatherPresetKind::LightRain => (3, 2),
+        WeatherPresetKind::HeavyRain => (4, 3),
+        WeatherPresetKind::LightSnow => (6, 2),
+        WeatherPresetKind::HeavySnow => (7, 3),
+    }
+}
+
+fn stamp_weather_daemon_from_preset(
+    daemon: &mut DynamicWeatherDaemon,
+    preset: &TrackWeatherPreset,
+    condition: &str,
+    wear: StageWear,
+    random_drift: bool,
+) {
+    let (weather, cloud) = preset_kind_to_retail_weather_and_cloud(preset.kind);
+    daemon.weather = weather;
+    daemon.cloud = cloud;
+    daemon.surface_cond = if condition.eq_ignore_ascii_case("wet") {
+        2
+    } else if condition.eq_ignore_ascii_case("damp") {
+        1
+    } else {
+        0
+    };
+    daemon.surface_age = match wear {
+        StageWear::New => 0,
+        StageWear::Normal => 1,
+        StageWear::Worn => 2,
+    };
+    let pct = (preset.precipitation_intensity * 100.0).clamp(0.0, 100.0);
+    if random_drift {
+        daemon.set_precip_with_random_drift(pct);
+    } else {
+        daemon.set_precip_ramp(pct, pct, 0.0);
+    }
+}
+
+/// Re-synchronizes `scene.atmosphere`, `rig.weather_preset`, collision wet-water flag, physics
+/// road wetness & ambient temperature, headlights, wipers, and audio environment levels from
+/// `rig.weather_daemon` after Season or Richard Burns Challenge overrides (`A6-O6-2`).
+fn sync_scene_and_rig_from_weather_daemon(
+    game_root: &Path,
+    scene: &mut SceneData,
+    rig: &mut DrivingRig,
+) {
+    let kind = retail_weather_to_preset_kind(rig.weather_daemon.weather, rig.weather_daemon.cloud);
+    let cond_wet = match rig.weather_daemon.surface_cond {
+        2 => 0.95,
+        1 => 0.45,
+        _ => 0.0,
+    };
+    let mut preset = load_track_weather_preset(game_root, &rig.stage_spec, kind, cond_wet);
+    let precip_01 = rig.weather_daemon.precip_intensity_01();
+    preset.precipitation_intensity = precip_01;
+    scene.atmosphere.apply_weather_preset(&preset);
+    scene.atmosphere.night_dusk_factor = rig.night_dusk;
+
+    let weather_wants_lights =
+        rig.weather_daemon.surface_cond >= 2 || weather_preset_wants_headlights(preset.kind);
+    let lights_on = rig.night_dusk >= 0.45 || weather_wants_lights;
+    rig.sim.set_headlights(lights_on);
+    rig.headlights_auto_night = rig.night_dusk >= 0.45 && !weather_wants_lights;
+    rig.headlights_auto_weather = weather_wants_lights;
+    rig.sim.set_wipers(precip_01 > 0.01);
+
+    let (preset_wet, _) = weather_physics_conditions(&preset);
+    let road_wet = if rig.weather_daemon.surface_cond == 0 {
+        // Retail RBC Track 53/13 & dry-road light rain: keep dry road surface below full wet.
+        (precip_01 * 0.5).clamp(0.0, 0.48)
+    } else {
+        cond_wet.max(preset_wet).clamp(0.0, 1.0)
+    };
+    let temp_off_k = (rig.weather_daemon.temperature_c - 20.0).clamp(-40.0, 30.0);
+    rig.sim.set_weather_conditions(road_wet, temp_off_k);
+    rig.stage_collision
+        .set_wet_weather_active(rig.weather_daemon.surface_cond >= 2);
+    if let Some(audio) = rig.audio.as_mut() {
+        let rain_lvl = if rig.weather_daemon.is_snow_precip() {
+            0.0
+        } else {
+            precip_01
+        };
+        audio.set_environment_audio(rain_lvl, rig.weather_daemon.wind_audio_level(), 0.0);
+    }
+    rig.initial_weather = InitialStageWeatherSnapshot {
+        weather_daemon: rig.weather_daemon.clone(),
+        weather_preset: preset.clone(),
+        weather_wants_headlights: weather_wants_lights,
+        wipers_on: precip_01 > 0.01,
+        road_wetness: road_wet,
+        ambient_temp_offset_k: temp_off_k,
+        wet_weather_active: rig.stage_collision.wet_weather_active(),
+    };
+    rig.weather_preset = preset;
+}
+
+/// Restores `scene.atmosphere` and all weather/physics/collision/audio fields on `rig` from the
+/// exact stage-start [`InitialStageWeatherSnapshot`] (`R1-A6-4`, `R2-A6-1`, `R3-A6-1`), preserving
+/// live `rig.night_dusk` and recomputing night/weather auto-headlights consistently with `KeyT`.
+fn restore_initial_weather_snapshot(scene: &mut SceneData, rig: &mut DrivingRig) {
+    let snap = &rig.initial_weather;
+    rig.weather_daemon = snap.weather_daemon.clone();
+    rig.weather_preset = snap.weather_preset.clone();
+    scene.atmosphere.apply_weather_preset(&snap.weather_preset);
+    scene.atmosphere.night_dusk_factor = rig.night_dusk;
+    let weather_wants_lights = snap.weather_wants_headlights;
+    let lights_on = rig.night_dusk >= 0.45 || weather_wants_lights;
+    rig.sim.set_headlights(lights_on);
+    rig.headlights_auto_night = rig.night_dusk >= 0.45 && !weather_wants_lights;
+    rig.headlights_auto_weather = weather_wants_lights;
+    rig.sim.set_wipers(snap.wipers_on);
+    rig.sim
+        .set_weather_conditions(snap.road_wetness, snap.ambient_temp_offset_k);
+    rig.stage_collision
+        .set_wet_weather_active(snap.wet_weather_active);
+    if let Some(audio) = rig.audio.as_mut() {
+        let rain_lvl = if rig.weather_daemon.is_snow_precip() {
+            0.0
+        } else {
+            rig.weather_daemon.precip_intensity_01()
+        };
+        audio.set_environment_audio(rain_lvl, rig.weather_daemon.wind_audio_level(), 0.0);
+    }
 }
 
 /// Resolves timestamped `.arp` replay animation events (`0xf000_0000..=0xf000_0013`,
@@ -2754,6 +3032,7 @@ fn build_driving_rig_prepared(
             cli.no_countdown,
         )
     };
+    session.sync_gear_baseline(sim.state.gear_idx);
     if let Ok(Some(overrides)) = StagePaceNoteOverrides::load_for_stage_with_fallback(
         &cli.saves_dir,
         Some(&cli.game_root),
@@ -2949,7 +3228,15 @@ fn build_driving_rig_prepared(
             pacenote_catalog_reloads: 0,
             saved_notes_fingerprint,
             telemetry_recorder: None,
-            initial_weather_daemon: b4_res.weather_daemon.clone(),
+            initial_weather: InitialStageWeatherSnapshot {
+                weather_daemon: b4_res.weather_daemon.clone(),
+                weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
+                weather_wants_headlights: false,
+                wipers_on: false,
+                road_wetness: 0.0,
+                ambient_temp_offset_k: 0.0,
+                wet_weather_active: false,
+            },
             weather_daemon: b4_res.weather_daemon,
             stage_dls: b4_res.stage_dls,
             fly_in_dist_m: 0.0,
@@ -3434,18 +3721,46 @@ fn resimulate_rpl_to_recording_with_vfs(
     };
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
     let rpl_condition = resolve_rpl_condition(cli, rpl);
+    let rpl_wx = RplHeaderWeather::from_rpl(rpl);
+    let rpl_wear = if cli.wear_explicit {
+        cli.wear
+    } else {
+        rpl_wx.stage_wear()
+    };
     let ngp_disable_colx = load_ngp_ini_settings(&cli.game_root).ngp_disable_colx;
     let mut stage_collision = StageCollision::load_stage_with_colx(
         &stage_base,
         rpl_condition,
-        cli.wear.as_folder(),
+        rpl_wear.as_folder(),
         surfaces.as_ref().clone(),
         ngp_disable_colx,
     )?;
     stage_collision.set_wet_weather_active(resolve_rpl_wet_water(cli, rpl));
     let dominant = stage_collision.dominant_surface();
+    // `PT-R1-A2-2`: Vanilla RBR 1.02 v5..=v7 `.rpl` files (e.g., shipped `Ghosts/demo1.rpl`) carry
+    // embedded vanilla `CarSetup` geometry (`SteeringRodLength = 0.344550` vs NGP's `0.439700`),
+    // so when no explicit `--physics` override was given, pair them with their matching stock pack.
+    let stock_vanilla_override = if cli.physics.is_none()
+        && rpl.version <= 7
+        && rpl.embedded_setup_lsp.is_some()
+    {
+        match rpl.car_slot {
+            0 => Some("c_xsara"),
+            1 => Some("h_accent"),
+            2 => Some("mg_zr"),
+            3 => Some("m_lancer"),
+            4 => Some("p_206"),
+            5 => Some("s_i2003"),
+            6 => Some("t_coroll"),
+            7 => Some("s_i2000"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let physics_sel = cli.physics.as_deref().or(stock_vanilla_override);
     let (pack_name, pack_source) =
-        resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
+        resolve_physics_for_car(&cli.game_root, Some(&car_sgc), physics_sel)?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
     car_cfg.attach_sgc_collision_hull_from_game_root(&cli.game_root, &vfs, &car_sgc);
     car_cfg.engine.head_gasket_durability =
@@ -3459,20 +3774,25 @@ fn resimulate_rpl_to_recording_with_vfs(
 
     let mut cfg = DeterministicReplayConfig::new(&stage_spec, &car_sgc, &pack_name);
     cfg.stage_condition = Some(rpl_condition.to_string());
-    cfg.stage_wear = Some(cli.wear);
+    cfg.stage_wear = Some(rpl_wear);
     let is_snow = cli
         .tyre
         .map_or(dominant == StageSurface::Snow, |t| t == TyreKind::Snow);
+    let effective_kind = cli
+        .weather
+        .or_else(|| Some(retail_weather_to_preset_kind(rpl_wx.weather, rpl_wx.cloud)));
     let weather_preset = resolve_stage_weather_preset(
         &cli.game_root,
         &stage_spec,
-        cli.weather,
+        effective_kind,
         rpl_condition,
         is_snow,
     );
-    let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
+    let (road_wet, default_temp_off_k) = weather_physics_conditions(&weather_preset);
     cfg.road_wetness = road_wet;
-    cfg.ambient_temp_offset_k = temp_off_k;
+    cfg.ambient_temp_offset_k = rpl_wx
+        .temperature_c
+        .map_or(default_temp_off_k, |t| (t - 20.0).clamp(-40.0, 30.0));
     let dl = DrivelineTrack::load_for_stage(&stage_base);
     if !dl.is_empty() {
         cfg.driveline = Some(dl);
@@ -3551,13 +3871,14 @@ fn build_replay_scene_and_rig_prepared(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
-    let (rec, resolved_condition, hgmd_panel_states) = if is_rpl {
+    let (rec, resolved_condition, hgmd_panel_states, rpl_weather) = if is_rpl {
         progress(0.05, "PARSING RETAIL .RPL REPLAY");
         let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
         let cond = resolve_rpl_condition(cli, &rpl).to_string();
+        let rpl_wx = RplHeaderWeather::from_rpl(&rpl);
         let panel_states = rpl
             .damage_snapshot
             .as_ref()
@@ -3569,7 +3890,7 @@ fn build_replay_scene_and_rig_prepared(
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
-        (rec, cond, panel_states)
+        (rec, cond, panel_states, Some(rpl_wx))
     } else {
         progress(0.08, "READING REPLAY RECORDING");
         (
@@ -3577,13 +3898,15 @@ fn build_replay_scene_and_rig_prepared(
                 .map_err(|e| AsyncLoadError::Failed(e.to_string()))?,
             cli.condition.clone(),
             [0u8; 7],
+            None,
         )
     };
-    let (scene, mut prep) = build_replay_scene_from_recording_prepared(
+    let (scene, mut prep) = build_replay_scene_from_recording_prepared_with_rpl_weather(
         cli,
         rec,
         &label,
         &resolved_condition,
+        rpl_weather.as_ref(),
         pacenote_opts,
         asset_cache,
         vfs_cache,
@@ -3793,9 +4116,36 @@ fn build_replay_scene_from_recording(
 #[allow(clippy::too_many_arguments)]
 fn build_replay_scene_from_recording_prepared(
     cli: &CliArgs,
+    rec: ReplayRecording,
+    label: &str,
+    stage_condition: &str,
+    pacenote_opts: Option<(&str, &str, f32)>,
+    asset_cache: &AssetCache,
+    vfs_cache: Option<&WarmVfsCache>,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<(SceneData, PreparedReplayRig), AsyncLoadError> {
+    build_replay_scene_from_recording_prepared_with_rpl_weather(
+        cli,
+        rec,
+        label,
+        stage_condition,
+        None,
+        pacenote_opts,
+        asset_cache,
+        vfs_cache,
+        progress,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_replay_scene_from_recording_prepared_with_rpl_weather(
+    cli: &CliArgs,
     mut rec: ReplayRecording,
     label: &str,
     stage_condition: &str,
+    rpl_weather: Option<&RplHeaderWeather>,
     pacenote_opts: Option<(&str, &str, f32)>,
     asset_cache: &AssetCache,
     vfs_cache: Option<&WarmVfsCache>,
@@ -3843,6 +4193,8 @@ fn build_replay_scene_from_recording_prepared(
     };
     let effective_wear = if cli.wear_explicit {
         cli.wear
+    } else if let Some(wx) = rpl_weather {
+        wx.stage_wear()
     } else {
         rec.header.stage_wear.unwrap_or(cli.wear)
     };
@@ -3885,13 +4237,67 @@ fn build_replay_scene_from_recording_prepared(
         .tyre
         .unwrap_or_else(|| stage_surface_to_tyre(dominant_surface));
     let is_snow = chosen_tyre == TyreKind::Snow;
-    let weather_preset = resolve_stage_weather_preset(
+    let effective_weather_kind = cli.weather.or_else(|| {
+        rpl_weather.map(|wx| retail_weather_to_preset_kind(wx.weather, wx.cloud))
+    });
+    let mut weather_preset = resolve_stage_weather_preset(
         &cli.game_root,
         &rec.header.stage_spec,
-        cli.weather,
+        effective_weather_kind,
         effective_condition,
         is_snow,
     );
+    let mut b4_res = load_stage_bundle4_resources(
+        &cli.game_root,
+        &stage_base,
+        &rec.header.stage_spec,
+        &surface_db,
+        dominant_surface,
+    );
+    if let Some(wx) = rpl_weather {
+        stamp_weather_daemon_from_preset(
+            &mut b4_res.weather_daemon,
+            &weather_preset,
+            effective_condition,
+            effective_wear,
+            false,
+        );
+        wx.apply_to_daemon(&mut b4_res.weather_daemon);
+        // `R1-A6-3`: preserve explicit CLI `--condition` / `--wear` overrides over `.rpl` header fields.
+        if cli.condition_explicit {
+            b4_res.weather_daemon.surface_cond = if effective_condition.eq_ignore_ascii_case("wet") {
+                2
+            } else if effective_condition.eq_ignore_ascii_case("damp") {
+                1
+            } else {
+                0
+            };
+        }
+        if cli.wear_explicit {
+            b4_res.weather_daemon.surface_age = match effective_wear {
+                StageWear::New => 0,
+                StageWear::Normal => 1,
+                StageWear::Worn => 2,
+            };
+        }
+        if cli.weather.is_some() {
+            let (w, c) = preset_kind_to_retail_weather_and_cloud(weather_preset.kind);
+            b4_res.weather_daemon.weather = w;
+            b4_res.weather_daemon.cloud = c;
+            let pct = (weather_preset.precipitation_intensity * 100.0).clamp(0.0, 100.0);
+            b4_res.weather_daemon.set_precip_ramp(pct, pct, 0.0);
+        } else if let Some(rain_pct) = wx.rain_amount_pct {
+            weather_preset.precipitation_intensity = (rain_pct * 0.01).clamp(0.0, 1.0);
+        }
+    } else {
+        stamp_weather_daemon_from_preset(
+            &mut b4_res.weather_daemon,
+            &weather_preset,
+            effective_condition,
+            effective_wear,
+            false,
+        );
+    }
     scene.atmosphere.apply_weather_preset(&weather_preset);
     scene.atmosphere.night_dusk_factor = cli.night_dusk;
     let headlights_on = cli.night_dusk >= 0.45
@@ -3978,12 +4384,12 @@ fn build_replay_scene_from_recording_prepared(
         .wrapping_add(rec.frames.len() as u32)
         .wrapping_add(7);
     let init_gear = rec.frames.first().map_or(2, |f| f.gear_idx);
-    let rain_lvl = if weather_preset.kind.is_rain() {
-        weather_preset.precipitation_intensity
-    } else {
+    let rain_lvl = if b4_res.weather_daemon.is_snow_precip() {
         0.0
+    } else {
+        b4_res.weather_daemon.precip_intensity_01()
     };
-    let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
+    let wind_lvl = b4_res.weather_daemon.wind_audio_level();
     let (
         replay_redline_rpm,
         replay_idle_rpm,
@@ -4109,6 +4515,10 @@ fn build_replay_scene_from_recording_prepared(
                 .map(|(voice, style, _)| (voice.to_string(), style.to_string())),
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: b4_res.part2d_config,
+            skidmark_table: b4_res.skidmark_table,
+            dls_emitters: b4_res.dls_emitters,
+            weather_daemon: b4_res.weather_daemon,
             replay_just_seeked: true,
             show_hud: replay_show_hud,
             dash_mode: if replay_show_hud {
@@ -5795,8 +6205,9 @@ fn sync_renderer_to_replay_pose_with_dc(
         reverse: pose.frame.gear_idx == 0,
         headlights: rrig.headlights_on,
     });
-    let wipers_active =
-        rrig.weather_preset.kind.is_rain() || rrig.weather_preset.kind.is_snow();
+    let replay_precip = rrig.weather_daemon.precip_intensity_01();
+    let replay_is_snow = rrig.weather_daemon.is_snow_precip();
+    let wipers_active = replay_precip > 0.01;
     let wiper_angle_rad = if wipers_active {
         let phase = (rrig.player.time_s.max(0.0) * 0.95 * std::f32::consts::TAU)
             .rem_euclid(std::f32::consts::TAU);
@@ -5806,6 +6217,7 @@ fn sync_renderer_to_replay_pose_with_dc(
     };
     renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
+    renderer.set_precipitation_intensity(replay_is_snow, replay_precip);
     renderer.update_precipitation(dt_precip, car_vel_render);
     // Apply recorded `HGMD` body-panel states in replay (`E2-L3`) and reset hot brake discs (`E3-L1`).
     let replay_panels: [DetachedPanelPose; 7] = std::array::from_fn(|pi| {
@@ -5889,7 +6301,7 @@ fn sync_renderer_to_replay_pose_with_dc(
     let wet_scale = rrig
         .weather_preset
         .wetness
-        .max(rrig.weather_preset.precipitation_intensity)
+        .max(replay_precip)
         .clamp(0.0, 1.0);
     let lens_dirt_rate = if lens_active && wet_scale > 0.01 && speed_mps > 1.0 {
         (wet_scale * (speed_mps / 20.0).clamp(0.2, 2.5) * 2.0).clamp(0.0, 10.0)
@@ -5901,8 +6313,8 @@ fn sync_renderer_to_replay_pose_with_dc(
         dt_precip,
         WindscreenOverlayInput {
             visible: cam_view.show_windscreen || lens_active,
-            precip_intensity: rrig.weather_preset.precipitation_intensity,
-            is_snow: rrig.weather_preset.kind.is_snow(),
+            precip_intensity: replay_precip,
+            is_snow: replay_is_snow,
             speed_mps,
             water_depth_m: 0.0,
             wiper_angle_rad,
@@ -6714,24 +7126,36 @@ fn build_scene_and_rig_prepared(
         if weather_preset.kind.is_rain() || weather_preset.kind.is_snow() {
             built_rig.sim.set_wipers(true);
         }
+        stamp_weather_daemon_from_preset(
+            &mut built_rig.weather_daemon,
+            &weather_preset,
+            &cli.condition,
+            cli.wear,
+            true,
+        );
         if let Some(audio) = built_rig.audio.as_mut() {
-            audio.rain_lvl = if weather_preset.kind.is_rain() {
-                weather_preset.precipitation_intensity
-            } else {
+            audio.rain_lvl = if built_rig.weather_daemon.is_snow_precip() {
                 0.0
+            } else {
+                built_rig.weather_daemon.precip_intensity_01()
             };
-            audio.wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
-            audio.crowd_lvl = 0.55;
+            audio.wind_lvl = built_rig.weather_daemon.wind_audio_level();
+            audio.crowd_lvl = 0.0;
         }
         let (road_wet, temp_off_k) = weather_physics_conditions(&weather_preset);
         built_rig.sim.set_weather_conditions(road_wet, temp_off_k);
         built_rig
             .stage_collision
             .set_wet_weather_active(resolve_drive_wet_water(cli, &weather_preset));
-        built_rig
-            .weather_daemon
-            .set_precip_with_random_drift(weather_preset.precipitation_intensity * 100.0);
-        built_rig.initial_weather_daemon = built_rig.weather_daemon.clone();
+        built_rig.initial_weather = InitialStageWeatherSnapshot {
+            weather_daemon: built_rig.weather_daemon.clone(),
+            weather_preset: weather_preset.clone(),
+            weather_wants_headlights: weather_wants_lights,
+            wipers_on: built_rig.sim.state.wiper_active,
+            road_wetness: road_wet,
+            ambient_temp_offset_k: temp_off_k,
+            wet_weather_active: built_rig.stage_collision.wet_weather_active(),
+        };
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
         ghost_car_spec = gcar;
@@ -7869,6 +8293,7 @@ fn run_window_app(
         pause_options_page: None,
         pause_options_selected: 0,
         pause_options_hovered: None,
+        pause_options_scroll: 0,
         pacenote_editor: None,
         car_camera_overrides: CarCameraOverrides::default(),
         effective_car_ini: None,
@@ -8315,11 +8740,9 @@ fn desired_backdrop_for_menu(
         ));
     }
 
-    let on_trophy_room = if menu.retail_fe.enabled {
-        menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::TrophyRoom
-    } else {
-        menu.active_tab == MenuTab::Rally && menu.rally_sub_page == RallySubPage::TrophyRoom
-    };
+    let on_trophy_room = !menu.retail_fe.enabled
+        && menu.active_tab == MenuTab::Rally
+        && menu.rally_sub_page == RallySubPage::TrophyRoom;
     if on_trophy_room {
         // Retail Trophy Room 3D showcase (`RBR!0x005b4e60`, `0x005b4260`): use `Maps/track-5`
         // when present on disk, otherwise reuse retail Podium `Maps/track-68_M` + `prize.arp`
@@ -9202,6 +9625,7 @@ struct ViewerApp {
     pause_options_page: Option<PauseOptionsPage>,
     pause_options_selected: usize,
     pause_options_hovered: Option<usize>,
+    pause_options_scroll: usize,
     pacenote_editor: Option<PaceNoteEditorSession>,
     car_camera_overrides: CarCameraOverrides,
     effective_car_ini: Option<CarIniData>,
@@ -9520,7 +9944,8 @@ fn configure_session_rules_for_menu(session: &mut StageSession, menu: &LauncherM
     session.set_stop_control_enabled(!is_school);
 }
 
-fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu) {
+fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu) -> bool {
+    let mut weather_overridden = false;
     configure_session_rules_for_menu(&mut rig.session, menu);
     // Exact retail `RBR!0x00567640` stage damage difficulty mode switch:
     // 1=QuickRally, 2=RBC (`0x005a792b` `SetGameMode(2)` honors `FE[17]` `CARDAM` `[0x1660850]`!),
@@ -9574,7 +9999,10 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         rig.weather_daemon.temperature_c = rbc_wx.temperature_c;
         rig.weather_daemon
             .set_precip_ramp(rbc_wx.rain_intensity_pct, rbc_wx.rain_intensity_pct, 300.0);
-        rig.initial_weather_daemon = rig.weather_daemon.clone();
+        rig.weather_daemon.init_stage_clock_from_tod();
+        rig.initial_weather.weather_daemon = rig.weather_daemon.clone();
+        rig.initial_weather.wet_weather_active = rig.weather_daemon.surface_cond >= 2;
+        weather_overridden = true;
     }
     // Apply explicit Service Park tyre compound selection (`FE[86..88]`, `T4A-V-3`, `R1-A6-7`)
     // strictly when it belongs to the active Season rally.
@@ -9600,8 +10028,12 @@ fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu)
         }
         rig.weather_daemon.temperature_c = temp_c;
         rig.weather_daemon.set_precip_ramp(start_p, target_p, 300.0);
-        rig.initial_weather_daemon = rig.weather_daemon.clone();
+        rig.weather_daemon.init_stage_clock_from_tod();
+        rig.initial_weather.weather_daemon = rig.weather_daemon.clone();
+        rig.initial_weather.wet_weather_active = rig.weather_daemon.surface_cond >= 2;
+        weather_overridden = true;
     }
+    weather_overridden
 }
 
 /// Updates the active Rally School exercise tracker on a `Running` physics tick (passing the 3D
@@ -9790,28 +10222,28 @@ impl ViewerApp {
         }
         match self.menu.active_run_mode {
             ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => vec![
-                // `GM[2]` Rally Season / Hotseat (`0x0056c360`): NO Restart Stage, NO Exit To Main Menu!
+                // `GM[2]` Rally Season / Hotseat (`RBR!0x0056ee00`): `RESUME`, `HELPCALL`, `OPTIONS`,
+                // and `CMenuItemRetire` (`0x0056ef5a -> 0x005b7be0` `RETIRE`). NO Restart Stage, NO Exit To Main Menu,
+                // NO non-retail Pacenote Editor entry (`[O]` hotkey remains active).
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME STAGE")),
                 (
                     PauseAction::CallForHelp,
                     format!("{} (+{cfh_penalty_s:.0}S)", self.menu.tr_ui("HELPCALL", "CALL FOR HELP")),
                 ),
                 (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
-                (
-                    PauseAction::PacenoteEditor,
-                    format!("{} [O]", self.menu.tr_ui("PACENOTES", "PACENOTE EDITOR")),
-                ),
                 (PauseAction::RetireFromStage, self.menu.tr_ui("RETIRE", "RETIRE FROM STAGE")),
             ],
             ActiveRunMode::RallySchool { .. } => vec![
-                // `GM[43/46]` Rally School (`0x0056c360`): NO Call For Help!
+                // `GM[43/46]` Rally School (`RBR!0x005a5850`): exact retail order `RESUME`,
+                // `TRYAGAIN`, `OPTIONS`, `QUITSCHOOL` (NO Call For Help).
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME LESSON")),
+                (PauseAction::RestartStage, self.menu.tr_ui("TRYAGAIN", "TRY AGAIN")),
                 (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
-                (PauseAction::RestartStage, self.menu.tr_ui("RESTART", "RESTART LESSON")),
-                (PauseAction::ExitToMainMenu, "EXIT TO RALLY SCHOOL".to_string()),
+                (PauseAction::ExitToMainMenu, self.menu.tr_ui("QUITSCHOOL", "QUIT RALLY SCHOOL")),
             ],
             ActiveRunMode::SingleStage | ActiveRunMode::RichardBurnsChallenge { .. } => vec![
-                // `GM[1]` Quick Rally / RBC (`0x0056eb40..0x0056edf0`, `T4A-V-4`): NO `QuitDesktop` row!
+                // `GM[1]` Quick Rally / RBC (`RBR!0x0056eb40..0x0056edf0`): exact 5 retail items
+                // `RESUME`, `HELPCALL`, `OPTIONS`, `RESTART`, `EXIT2MM` (NO non-retail Pacenote Editor / QuitDesktop).
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME STAGE")),
                 (
                     PauseAction::CallForHelp,
@@ -9819,18 +10251,22 @@ impl ViewerApp {
                 ),
                 (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
                 (PauseAction::RestartStage, self.menu.tr_ui("RESTART", "RESTART STAGE")),
-                (
-                    PauseAction::PacenoteEditor,
-                    format!("{} [O]", self.menu.tr_ui("PACENOTES", "PACENOTE EDITOR")),
-                ),
                 (PauseAction::ExitToMainMenu, self.menu.tr_ui("EXIT2MM", "EXIT TO MAIN MENU")),
             ],
         }
     }
 
-    /// Builds the live in-game Pause Options subpage panel (`GM[5]` Hub -> `GM[6..9,56]`).
+    /// Builds the live in-game Pause Options subpage panel (`GM[5..11, 28]`).
     fn build_pause_options_panel(&self, page: PauseOptionsPage) -> RetailPauseOptionsPanel {
         use rbr_formats::generic_bnk::menu_sprites;
+        let on_txt = self.menu.tr_ui("ON", "ON");
+        let off_txt = self.menu.tr_ui("OFF", "OFF");
+        let make_toggle = |label: String, on: bool| {
+            let mut it = RetailMenuItem::button(label);
+            it.kind = RetailMenuItemKind::Toggle { on };
+            it.value_text = if on { on_txt.clone() } else { off_txt.clone() };
+            it
+        };
         let to_item = |r: &rbr_render::MenuPanelRow| -> RetailMenuItem {
             let kind = if let Some(fill) = r.bar_01 {
                 RetailMenuItemKind::Slider { fill_01: fill }
@@ -9847,36 +10283,62 @@ impl ViewerApp {
                 kind,
                 icon_sprite: None,
                 checked: r.checked,
-                badge: r.badge.clone().map(|b| (b, r.badge_tone)),
+                badge: None,
                 help_text: None,
             }
         };
         let (title, icon_sprite, items) = match page {
-            PauseOptionsPage::Hub => (
-                self.menu.tr_ui("OPTIONS", "OPTIONS"),
-                Some(menu_sprites::ICON_OPTIONS),
-                vec![
-                    RetailMenuItem::button(self.menu.tr_ui("SCREEN", "SCREEN & HUD")),
-                    RetailMenuItem::button(self.menu.tr_ui("AUDIO", "AUDIO MIXER")),
-                    RetailMenuItem::button(self.menu.tr_ui("PACENOTES", "PACENOTES")),
-                    RetailMenuItem::button(self.menu.tr_ui("INPUT", "CONTROLS & FFB")),
-                    RetailMenuItem::button(self.menu.tr_ui("BACK", "BACK")),
-                ],
-            ),
-            PauseOptionsPage::Screen => {
-                let p = self.menu.build_controls_audio_hud_panel();
+            PauseOptionsPage::Hub => {
+                // Retail `GM[5]` (`RBR!0x0056bba0`): exact 4 items (NO `BACK` row).
+                // In Replay mode, exposes Replay Camera (`GM[28]`) & Replay Telemetry (`GM[10]`).
+                let hub_items = if self.replay_rig.is_some() {
+                    vec![
+                        RetailMenuItem::button(self.menu.tr_ui("SCREEN", "SCREEN")),
+                        RetailMenuItem::button(self.menu.tr_ui("AUDIO", "AUDIO")),
+                        RetailMenuItem::button(self.menu.tr_ui("CAMERA", "CAMERA")),
+                        RetailMenuItem::button(self.menu.tr_ui("REPLAY", "REPLAY")),
+                    ]
+                } else {
+                    vec![
+                        RetailMenuItem::button(self.menu.tr_ui("SCREEN", "SCREEN")),
+                        RetailMenuItem::button(self.menu.tr_ui("AUDIO", "AUDIO")),
+                        RetailMenuItem::button(self.menu.tr_ui("PACENOTES", "PACENOTES")),
+                        RetailMenuItem::button(self.menu.tr_ui("CONTROLLER", "CONTROLLER")),
+                    ]
+                };
                 (
-                    self.menu.tr_ui("SCREEN", "SCREEN & HUD"),
+                    self.menu.tr_ui("OPTIONS", "OPTIONS"),
                     Some(menu_sprites::ICON_OPTIONS),
-                    p.left_rows.iter().skip(13).map(to_item).collect(),
+                    hub_items,
+                )
+            }
+            PauseOptionsPage::Screen => {
+                // Retail `GM[6]` (`RBR!0x0056bd70`): exact 2 items `DIGIDASH` & `DIGIDASH_SZ`.
+                let mut sz = RetailMenuItem::button(self.menu.tr_ui("DIGIDASH_SZ", "DIGIDASH SIZE"));
+                sz.kind = RetailMenuItemKind::ListCycle;
+                sz.value_text = if self.menu.hud_config.digidash_full {
+                    self.menu.tr_ui("FULL", "FULL")
+                } else {
+                    self.menu.tr_ui("MINIMAL", "MINIMAL")
+                };
+                (
+                    self.menu.tr_ui("SCREEN", "SCREEN"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    vec![
+                        make_toggle(
+                            self.menu.tr_ui("DIGIDASH", "DIGIDASH"),
+                            self.menu.hud_config.show_dash,
+                        ),
+                        sz,
+                    ],
                 )
             }
             PauseOptionsPage::Audio => {
-                // Retail `GM[7]` Pause Audio (`T4A-V-4`): excludes `AUDIO_HUD_ROW_MUS_VOL` (row 3)
+                // Retail `GM[7]` Pause Audio (`RBR!0x0056ce30`, `T4A-V-4`): excludes `AUDIO_HUD_ROW_MUS_VOL` (row 3)
                 // which is Main-Menu only in retail; exposes the exact 6 in-stage rows `[0,1,2,4,5,6]`.
                 let p = self.menu.build_controls_audio_hud_panel();
                 (
-                    self.menu.tr_ui("AUDIO", "AUDIO MIXER"),
+                    self.menu.tr_ui("AUDIO", "AUDIO"),
                     Some(menu_sprites::ICON_MUSIC),
                     p.left_rows
                         .iter()
@@ -9888,46 +10350,267 @@ impl ViewerApp {
                 )
             }
             PauseOptionsPage::Pacenotes => {
-                let gen_p = self.menu.build_controls_general_panel();
-                let aud_p = self.menu.build_controls_audio_hud_panel();
-                let mut rows: Vec<RetailMenuItem> =
-                    gen_p.left_rows.iter().skip(10).take(2).map(to_item).collect();
-                rows.extend(aud_p.left_rows.iter().skip(7).take(6).map(to_item));
+                // Retail `GM[9]` Pause Pacenotes (`RBR!0x0056d355`): exact 8 in-stage items
+                // (`PACENOTES`, `DISTANCE`, `DIST_CNTDWN`, `IG_CLOCK`, `CHKP_TIMES`,
+                // `AID_MARKER`, `PN_STACK`, `CALLOUTD`) — NO RSF Voice Pack / Style rows.
+                let h = &self.menu.hud_config;
+                let mut stack_it = RetailMenuItem::button(self.menu.tr_ui("PN_STACK", "PACENOTE STACK"));
+                stack_it.kind = RetailMenuItemKind::ListCycle;
+                stack_it.value_text = format!("{}", h.pacenote_stack_count);
+                let mut lead_it = RetailMenuItem::button(self.menu.tr_ui("CALLOUTD", "CALLOUT DISTANCE"));
+                lead_it.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((self.menu.pacenote_lead_s - 0.05) / 7.95).clamp(0.0, 1.0),
+                };
+                lead_it.value_text = format!("{:.2} S", self.menu.pacenote_lead_s);
                 (
                     self.menu.tr_ui("PACENOTES", "PACENOTES"),
                     Some(menu_sprites::ICON_MUSIC),
+                    vec![
+                        make_toggle(self.menu.tr_ui("PACENOTES", "PACENOTES"), h.show_pacenotes),
+                        make_toggle(self.menu.tr_ui("DISTANCE", "DISTANCE"), h.show_pacenote_distance),
+                        make_toggle(
+                            self.menu.tr_ui("DIST_CNTDWN", "DISTANCE COUNTDOWN"),
+                            h.show_pacenote_countdown,
+                        ),
+                        make_toggle(self.menu.tr_ui("IG_CLOCK", "IN-GAME CLOCK"), h.show_timer),
+                        make_toggle(
+                            self.menu.tr_ui("CHKP_TIMES", "CHECKPOINT TIMES"),
+                            h.show_checkpoint_times,
+                        ),
+                        make_toggle(
+                            self.menu.tr_ui("AID_MARKER", "3D PACENOTE MARKERS"),
+                            h.show_3d_pacenotes,
+                        ),
+                        stack_it,
+                        lead_it,
+                    ],
+                )
+            }
+            PauseOptionsPage::ControllerHub => (
+                // Retail `GM[8]` (`RBR!0x0056bfe0`): exact 2 items `FRCFEEDBK` & `CONT_CONFIG`.
+                self.menu.tr_ui("CONTROLLER", "CONTROLLER"),
+                Some(menu_sprites::ICON_OPTIONS),
+                vec![
+                    RetailMenuItem::button(self.menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK")),
+                    RetailMenuItem::button(self.menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP")),
+                ],
+            ),
+            PauseOptionsPage::ForceFeedback => {
+                // Retail `GM[11]` (`RBR!0x0056e2d0..0x0056e65c`): exact 4 in-stage FFB items
+                // (`FRCFEEDBK`, `STRENGTH`, `DIRECTION`, `FF_AUTOCENTER`) — ZERO Gears rows.
+                let p = self.menu.build_controls_camera_ffb_panel();
+                (
+                    self.menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    p.left_rows.iter().skip(5).take(4).map(to_item).collect(),
+                )
+            }
+            PauseOptionsPage::ControllerSetup => {
+                // Retail `GM[8] -> CONT_CONFIG`: live mid-stage keybinding remapper (`BindAction::ALL`).
+                let rows = rbr_formats::profile::BindAction::ALL
+                    .iter()
+                    .map(|&action| {
+                        let mut it = RetailMenuItem::button(self.menu.tr_bind_action(action));
+                        let key_str = self.menu.bindings.get(action);
+                        it.value_text = if self.menu.awaiting_rebind == Some(action) {
+                            "PRESS KEY...".to_string()
+                        } else if key_str.is_empty() {
+                            "(UNBOUND)".to_string()
+                        } else {
+                            key_str.to_uppercase()
+                        };
+                        it
+                    })
+                    .collect();
+                (
+                    self.menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP"),
+                    Some(menu_sprites::ICON_OPTIONS),
                     rows,
                 )
             }
-            PauseOptionsPage::Controls => {
-                let p = self.menu.build_controls_camera_ffb_panel();
-                let mut rows: Vec<RetailMenuItem> =
-                    p.left_rows.iter().skip(5).take(4).map(to_item).collect();
-                rows.extend(p.left_rows.iter().skip(17).take(4).map(to_item));
+            PauseOptionsPage::ReplayCamera => {
+                // Retail `GM[28]` (`RBR!0x0056da50`): exact 4 items in exact push order:
+                // `CH_CAM`, `CAM_ANGLE`, `VW_ANGLE`, `CAM_RADIUS`.
+                let c = self.menu.camera_settings;
+                let cam_lbl = self
+                    .replay_rig
+                    .as_ref()
+                    .map_or("CHASE", |r| r.cam_mode.label())
+                    .to_string();
+                let mut ch = RetailMenuItem::button(self.menu.tr_ui("CH_CAM", "CHANGE CAMERA"));
+                ch.kind = RetailMenuItemKind::ListCycle;
+                ch.value_text = cam_lbl;
+                let mut ang = RetailMenuItem::button(self.menu.tr_ui("CAM_ANGLE", "CAMERA ANGLE"));
+                ang.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((c.angle_deg - 10.0) / 6.0).clamp(0.0, 1.0),
+                };
+                ang.value_text = format!("{:.0} DEG", c.angle_deg);
+                let mut vw = RetailMenuItem::button(self.menu.tr_ui("VW_ANGLE", "VIEW ANGLE"));
+                vw.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((c.view_angle_deg - 9.0) / 3.0).clamp(0.0, 1.0),
+                };
+                vw.value_text = format!("{:.1} DEG", c.view_angle_deg);
+                let mut rad = RetailMenuItem::button(self.menu.tr_ui("CAM_RADIUS", "CAMERA RADIUS"));
+                rad.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((c.radius_m - 3.0) / 4.0).clamp(0.0, 1.0),
+                };
+                rad.value_text = format!("{:.1} M", c.radius_m);
                 (
-                    self.menu.tr_ui("INPUT", "CONTROLS & FFB"),
+                    self.menu.tr_ui("CAMERA", "CAMERA"),
                     Some(menu_sprites::ICON_OPTIONS),
-                    rows,
+                    vec![ch, ang, vw, rad],
+                )
+            }
+            PauseOptionsPage::ReplayTelemetry => {
+                // Retail `GM[10]` (`RBR!0x0056c130`): exact 2 items `TELEMETRY` & `C_TELEMETRY`.
+                let show_hud = self.replay_rig.as_ref().is_some_and(|r| r.show_hud);
+                let show_ctrl = self.menu.display_plugins.gauger_config.visible_in_replays;
+                (
+                    self.menu.tr_ui("REPLAY", "REPLAY"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    vec![
+                        make_toggle(self.menu.tr_ui("TELEMETRY", "TELEMETRY"), show_hud),
+                        make_toggle(self.menu.tr_ui("C_TELEMETRY", "CONTROLLER TELEMETRY"), show_ctrl),
+                    ],
                 )
             }
         };
         let sel = self
             .pause_options_selected
             .min(items.len().saturating_sub(1));
+        let scroll_offset = if items.len() <= 13 {
+            0
+        } else {
+            self.pause_options_scroll.min(items.len() - 13)
+        };
         RetailPauseOptionsPanel {
             title,
             icon_sprite,
             items,
             selected_idx: sel,
             hovered_idx: self.pause_options_hovered,
+            scroll_offset,
         }
     }
 
-    /// Handles navigation & live in-stage setting edits inside `GM[5..12,55,56]` Pause Options.
+    fn open_pause_menu(&mut self) {
+        self.menu.cancel_active_capture();
+        self.pause_menu_open = true;
+        self.pause_menu_force_overlay = false;
+        self.pause_menu_selected = 0;
+        self.pause_menu_hovered = None;
+        self.pause_options_page = None;
+        self.pause_options_hovered = None;
+        self.pause_options_scroll = 0;
+        self.menu_wheel_accum = 0.0;
+    }
+
+    fn clear_pause_state(&mut self) {
+        self.menu.cancel_active_capture();
+        self.pause_menu_open = false;
+        self.pause_menu_force_overlay = false;
+        self.pause_menu_hovered = None;
+        self.pause_options_page = None;
+        self.pause_options_hovered = None;
+        self.pause_options_scroll = 0;
+        self.menu_wheel_accum = 0.0;
+    }
+
+    fn sync_pause_options_scroll(&mut self, len: usize) {
+        const MAX_VIS: usize = 13;
+        if len <= MAX_VIS {
+            self.pause_options_scroll = 0;
+            return;
+        }
+        let max_scroll = len - MAX_VIS;
+        let sel = self.pause_options_selected.min(len - 1);
+        if sel < self.pause_options_scroll {
+            self.pause_options_scroll = sel;
+        } else if sel >= self.pause_options_scroll + MAX_VIS {
+            self.pause_options_scroll = (sel + 1 - MAX_VIS).min(max_scroll);
+        } else {
+            self.pause_options_scroll = self.pause_options_scroll.min(max_scroll);
+        }
+    }
+
+    fn handle_pause_options_mouse_wheel_headless(
+        &mut self,
+        delta: MouseScrollDelta,
+        scale_factor: f64,
+    ) -> bool {
+        let Some(page) = self.pause_options_page else {
+            self.menu_wheel_accum = 0.0;
+            return false;
+        };
+        if self.is_pause_clean_freeze() || self.menu.is_capturing_input() {
+            self.menu_wheel_accum = 0.0;
+            return false;
+        }
+        let rows: isize = match delta {
+            MouseScrollDelta::LineDelta(_x, y) => {
+                self.menu_wheel_accum = 0.0;
+                if !y.is_finite() || y.abs() < 1e-4 {
+                    0
+                } else {
+                    let mag = y.abs().round().clamp(1.0, 5.0) as isize;
+                    if y > 0.0 { -mag } else { mag }
+                }
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                let py = pos.y as f32;
+                if !py.is_finite() || py.abs() < 1e-4 {
+                    0
+                } else {
+                    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+                        scale_factor as f32
+                    } else {
+                        1.0
+                    };
+                    let step_px = 24.0 * sf;
+                    if (self.menu_wheel_accum > 0.0 && py < 0.0)
+                        || (self.menu_wheel_accum < 0.0 && py > 0.0)
+                    {
+                        self.menu_wheel_accum = 0.0;
+                    }
+                    self.menu_wheel_accum += py;
+                    let ticks = (self.menu_wheel_accum / step_px).trunc() as isize;
+                    self.menu_wheel_accum -= ticks as f32 * step_px;
+                    (-ticks).clamp(-5, 5)
+                }
+            }
+        };
+        if rows == 0 {
+            return false;
+        }
+        let len = self.build_pause_options_panel(page).items.len();
+        if len == 0 {
+            return false;
+        }
+        let cur = self.pause_options_selected.min(len - 1);
+        let next = (cur as isize + rows).clamp(0, (len - 1) as isize) as usize;
+        if next == cur {
+            return false;
+        }
+        self.pause_options_selected = next;
+        self.sync_pause_options_scroll(len);
+        self.play_ui_sfx(if rows < 0 {
+            UiSfxKind::CursorUp
+        } else {
+            UiSfxKind::CursorDown
+        });
+        true
+    }
+
+    /// Handles navigation & live in-stage setting edits inside `GM[5..11, 28]` Pause Options.
     fn handle_pause_options_key_headless(&mut self, code: KeyCode) -> bool {
         let Some(page) = self.pause_options_page else {
             return false;
         };
+        // Live mid-stage keybinding capture (`GM[8] -> CONT_CONFIG`) intercepts ALL keys first!
+        if self.menu.awaiting_rebind.is_some() {
+            let cmd = self.menu.handle_key_legacy_direct(code, true);
+            return self.execute_menu_command_headless(cmd);
+        }
         let panel = self.build_pause_options_panel(page);
         let len = panel.items.len().max(1);
         let cur = self.pause_options_selected.min(len - 1);
@@ -9936,20 +10619,27 @@ impl ViewerApp {
                 self.play_ui_sfx(UiSfxKind::Back);
                 self.pause_options_page = match page {
                     PauseOptionsPage::Hub => None,
+                    PauseOptionsPage::ForceFeedback | PauseOptionsPage::ControllerSetup => {
+                        Some(PauseOptionsPage::ControllerHub)
+                    }
                     _ => Some(PauseOptionsPage::Hub),
                 };
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
                 return false;
             }
             KeyCode::ArrowUp | KeyCode::KeyW => {
                 self.play_ui_sfx(UiSfxKind::CursorUp);
                 self.pause_options_selected = if cur == 0 { len - 1 } else { cur - 1 };
+                self.sync_pause_options_scroll(len);
                 return false;
             }
             KeyCode::ArrowDown | KeyCode::KeyS => {
                 self.play_ui_sfx(UiSfxKind::CursorDown);
                 self.pause_options_selected = (cur + 1) % len;
+                self.sync_pause_options_scroll(len);
                 return false;
             }
             _ => {}
@@ -9962,57 +10652,195 @@ impl ViewerApp {
         if page == PauseOptionsPage::Hub {
             if matches!(code, KeyCode::Enter | KeyCode::Space) {
                 self.play_ui_sfx(UiSfxKind::Confirm);
-                match cur {
-                    0 => self.pause_options_page = Some(PauseOptionsPage::Screen),
-                    1 => self.pause_options_page = Some(PauseOptionsPage::Audio),
-                    2 => self.pause_options_page = Some(PauseOptionsPage::Pacenotes),
-                    3 => self.pause_options_page = Some(PauseOptionsPage::Controls),
-                    _ => self.pause_options_page = None,
-                }
+                self.pause_options_page = if self.replay_rig.is_some() {
+                    match cur {
+                        0 => Some(PauseOptionsPage::Screen),
+                        1 => Some(PauseOptionsPage::Audio),
+                        2 => Some(PauseOptionsPage::ReplayCamera),
+                        _ => Some(PauseOptionsPage::ReplayTelemetry),
+                    }
+                } else {
+                    match cur {
+                        0 => Some(PauseOptionsPage::Screen),
+                        1 => Some(PauseOptionsPage::Audio),
+                        2 => Some(PauseOptionsPage::Pacenotes),
+                        _ => Some(PauseOptionsPage::ControllerHub),
+                    }
+                };
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
             }
             return false;
         }
-        if matches!(
-            code,
-            KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space
-        ) {
-            let prev_tab = self.menu.active_tab;
-            let prev_sub = self.menu.controls_sub_page;
-            self.menu.active_tab = MenuTab::Controls;
-            match page {
-                PauseOptionsPage::Screen => {
-                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
-                    self.menu.selected_audio_hud_row = 13 + cur;
+        if page == PauseOptionsPage::ControllerHub {
+            if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                self.pause_options_page = match cur {
+                    0 => Some(PauseOptionsPage::ForceFeedback),
+                    _ => Some(PauseOptionsPage::ControllerSetup),
+                };
+                self.pause_options_selected = 0;
+                self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
+            }
+            return false;
+        }
+        if page == PauseOptionsPage::ControllerSetup {
+            if matches!(code, KeyCode::Enter | KeyCode::Space)
+                && let Some(&action) = rbr_formats::profile::BindAction::ALL.get(cur)
+            {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                self.menu.awaiting_rebind = Some(action);
+                self.menu.status_message = Some(format!(
+                    "PRESS KEY FOR {} (ESC TO CANCEL)",
+                    action.label().to_uppercase()
+                ));
+            }
+            return false;
+        }
+        let dir: i32 = match code {
+            KeyCode::ArrowLeft | KeyCode::KeyA => -1,
+            KeyCode::ArrowRight | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space => 1,
+            _ => return false,
+        };
+        match page {
+            PauseOptionsPage::Screen => {
+                match cur {
+                    0 => self.menu.hud_config.show_dash = !self.menu.hud_config.show_dash,
+                    _ => self.menu.hud_config.digidash_full = !self.menu.hud_config.digidash_full,
                 }
-                PauseOptionsPage::Audio => {
-                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
-                    const PAUSE_AUDIO_ROWS: [usize; 6] = [0, 1, 2, 4, 5, 6];
-                    self.menu.selected_audio_hud_row = PAUSE_AUDIO_ROWS[cur.min(5)];
-                }
-                PauseOptionsPage::Pacenotes => {
-                    if cur < 2 {
-                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::GeneralAndKeys;
-                        self.menu.selected_control_row = 10 + cur;
-                    } else {
-                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
-                        self.menu.selected_audio_hud_row = 7 + (cur - 2);
+                let _ = self.menu.persist_controls_ini();
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+                let cmd = self.menu.apply_controls_cmd();
+                return self.execute_menu_command_headless(cmd);
+            }
+            PauseOptionsPage::Pacenotes => {
+                match cur {
+                    0 => self.menu.hud_config.show_pacenotes = !self.menu.hud_config.show_pacenotes,
+                    1 => {
+                        self.menu.hud_config.show_pacenote_distance =
+                            !self.menu.hud_config.show_pacenote_distance;
+                    }
+                    2 => {
+                        self.menu.hud_config.show_pacenote_countdown =
+                            !self.menu.hud_config.show_pacenote_countdown;
+                    }
+                    3 => self.menu.hud_config.show_timer = !self.menu.hud_config.show_timer,
+                    4 => {
+                        self.menu.hud_config.show_checkpoint_times =
+                            !self.menu.hud_config.show_checkpoint_times;
+                    }
+                    5 => {
+                        self.menu.hud_config.show_3d_pacenotes =
+                            !self.menu.hud_config.show_3d_pacenotes;
+                    }
+                    6 => {
+                        // Retail `GM[9]` (`RBR!0x0056d8b3`): `PN_STACK` ranges `0..=4` (`PT-R1-A6-3`).
+                        let cur_n = i32::from(self.menu.hud_config.pacenote_stack_count);
+                        self.menu.hud_config.pacenote_stack_count =
+                            (cur_n + dir).clamp(0, 4) as u8;
+                    }
+                    _ => {
+                        // Retail `GM[9]` (`RBR!0x0056d97d`): `CALLOUTD` steps by `0.5 s` (`PT-R1-A6-3`).
+                        let next = (self.menu.pacenote_lead_s + dir as f32 * 0.5).clamp(0.05, 8.0);
+                        self.menu.pacenote_lead_s = (next * 20.0).round() / 20.0;
+                        self.menu.save_active_profile();
                     }
                 }
-                PauseOptionsPage::Controls => {
-                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
-                    self.menu.selected_camera_ffb_row = if cur < 4 { 5 + cur } else { 17 + (cur - 4) };
-                }
-                PauseOptionsPage::Hub => {}
-            }
-            let cmd = self.menu.handle_key_legacy_direct(code, true);
-            self.menu.active_tab = prev_tab;
-            self.menu.controls_sub_page = prev_sub;
-            if !matches!(cmd, MenuCommand::None) {
+                let _ = self.menu.persist_controls_ini();
                 self.play_ui_sfx(UiSfxKind::CursorDown);
+                let cmd = self.menu.apply_controls_cmd();
+                return self.execute_menu_command_headless(cmd);
             }
-            return self.execute_menu_command_headless(cmd);
+            PauseOptionsPage::ReplayCamera => {
+                match cur {
+                    0 => self.cycle_replay_camera(),
+                    1 => {
+                        self.menu.camera_settings.angle_deg =
+                            (self.menu.camera_settings.angle_deg.round() + dir as f32)
+                                .clamp(10.0, 16.0);
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                    2 => {
+                        self.menu.camera_settings.view_angle_deg =
+                            ((self.menu.camera_settings.view_angle_deg * 5.0).round()
+                                + dir as f32)
+                                .clamp(45.0, 60.0)
+                                / 5.0;
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                    _ => {
+                        self.menu.camera_settings.radius_m =
+                            ((self.menu.camera_settings.radius_m * 10.0).round() + dir as f32)
+                                .clamp(30.0, 70.0)
+                                / 10.0;
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                }
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+                self.evaluate_active_camera_snapshot();
+                return false;
+            }
+            PauseOptionsPage::ReplayTelemetry => {
+                match cur {
+                    0 => {
+                        if let Some(rrig) = self.replay_rig.as_mut() {
+                            rrig.show_hud = !rrig.show_hud;
+                            rrig.dash_mode = if rrig.show_hud {
+                                if self.menu.hud_config.digidash_full {
+                                    HudDashMode::Digidash
+                                } else {
+                                    HudDashMode::Minidash
+                                }
+                            } else {
+                                HudDashMode::Off
+                            };
+                        }
+                    }
+                    _ => {
+                        let gc = &mut self.menu.display_plugins.gauger_config;
+                        gc.visible_in_replays = !gc.visible_in_replays;
+                        if gc.visible_in_replays {
+                            gc.plugin_enable = true;
+                        }
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                }
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+                let cmd = self.menu.apply_controls_cmd();
+                return self.execute_menu_command_headless(cmd);
+            }
+            PauseOptionsPage::Audio | PauseOptionsPage::ForceFeedback => {
+                let prev_tab = self.menu.active_tab;
+                let prev_sub = self.menu.controls_sub_page;
+                self.menu.active_tab = MenuTab::Controls;
+                match page {
+                    PauseOptionsPage::Audio => {
+                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
+                        const PAUSE_AUDIO_ROWS: [usize; 6] = [0, 1, 2, 4, 5, 6];
+                        self.menu.selected_audio_hud_row = PAUSE_AUDIO_ROWS[cur.min(5)];
+                    }
+                    PauseOptionsPage::ForceFeedback => {
+                        self.menu.controls_sub_page =
+                            crate::menu::ControlsSubPage::CameraFfbFilters;
+                        self.menu.selected_camera_ffb_row = 5 + cur.min(3);
+                    }
+                    _ => {}
+                }
+                let cmd = self.menu.handle_key_legacy_direct(code, true);
+                self.menu.active_tab = prev_tab;
+                self.menu.controls_sub_page = prev_sub;
+                if !matches!(cmd, MenuCommand::None) {
+                    self.play_ui_sfx(UiSfxKind::CursorDown);
+                }
+                return self.execute_menu_command_headless(cmd);
+            }
+            PauseOptionsPage::Hub
+            | PauseOptionsPage::ControllerHub
+            | PauseOptionsPage::ControllerSetup => {}
         }
         false
     }
@@ -11193,8 +12021,7 @@ impl ViewerApp {
         if self.rig.is_none() {
             return false;
         }
-        self.pause_menu_open = false;
-        self.pause_menu_hovered = None;
+        self.clear_pause_state();
         self.input_mgr.stop_ffb();
         self.keys_down.clear();
         self.reset_mouse_drag();
@@ -11865,29 +12692,20 @@ impl ViewerApp {
         };
         match action {
             PauseAction::Resume => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.keys_down.clear();
                 self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
             PauseAction::RestartStage => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
+                self.clear_pause_state();
                 self.trigger_full_restart();
                 self.keys_down.clear();
                 self.last_frame = Instant::now();
             }
             PauseAction::CallForHelp => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.trigger_call_for_help();
                 self.keys_down.clear();
@@ -11898,12 +12716,11 @@ impl ViewerApp {
                 self.pause_options_page = Some(PauseOptionsPage::Hub);
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
             }
             PauseAction::PacenoteEditor => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
+                self.clear_pause_state();
                 self.open_pacenote_editor();
             }
             PauseAction::ChangeReplayCamera => {
@@ -11912,10 +12729,7 @@ impl ViewerApp {
                 self.evaluate_active_camera_snapshot();
             }
             PauseAction::RestartReplay => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
+                self.clear_pause_state();
                 // `R1-A6-4`: Full replay reset (TV cam, gauger, audio, skids, characters) via `seek_replay_to(0.0)`.
                 self.seek_replay_to(0.0);
                 if let Some(rrig) = self.replay_rig.as_mut() {
@@ -11925,10 +12739,8 @@ impl ViewerApp {
                 self.last_frame = Instant::now();
             }
             PauseAction::ExitToMainMenu => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
+                self.clear_pause_state();
+                self.menu.session_auto_gears = None;
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
@@ -12014,10 +12826,7 @@ impl ViewerApp {
                     }
                 });
                 if retired {
-                    self.pause_menu_open = false;
-                    self.pause_menu_hovered = None;
-                    self.pause_options_page = None;
-                    self.pause_options_hovered = None;
+                    self.clear_pause_state();
                     self.close_pacenote_editor();
                     self.input_mgr.stop_ffb();
                     self.reset_mouse_drag();
@@ -12041,8 +12850,7 @@ impl ViewerApp {
                 self.keys_down.clear();
             }
             PauseAction::LegacyControlsTab => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
@@ -12055,8 +12863,7 @@ impl ViewerApp {
                 self.keys_down.clear();
             }
             PauseAction::LegacyLauncherTab => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
@@ -12100,11 +12907,7 @@ impl ViewerApp {
             return;
         }
         self.play_ui_sfx(UiSfxKind::Back);
-        self.pause_menu_open = false;
-        self.pause_menu_force_overlay = false;
-        self.pause_menu_hovered = None;
-        self.pause_options_page = None;
-        self.pause_options_hovered = None;
+        self.clear_pause_state();
         self.keys_down.clear();
         self.input_mgr.reset_steering_state();
         self.last_frame = Instant::now();
@@ -12118,21 +12921,13 @@ impl ViewerApp {
         }
         let actions = self.active_pause_actions();
         if actions.iter().any(|(a, _)| *a == PauseAction::RestartStage) {
-            self.pause_menu_open = false;
-            self.pause_menu_force_overlay = false;
-            self.pause_menu_hovered = None;
-            self.pause_options_page = None;
-            self.pause_options_hovered = None;
+            self.clear_pause_state();
             self.trigger_full_restart();
             self.keys_down.clear();
             self.last_frame = Instant::now();
             true
         } else if actions.iter().any(|(a, _)| *a == PauseAction::RestartReplay) {
-            self.pause_menu_open = false;
-            self.pause_menu_force_overlay = false;
-            self.pause_menu_hovered = None;
-            self.pause_options_page = None;
-            self.pause_options_hovered = None;
+            self.clear_pause_state();
             self.seek_replay_to(0.0);
             if let Some(rrig) = self.replay_rig.as_mut() {
                 rrig.player.paused = false;
@@ -12409,8 +13204,7 @@ impl ViewerApp {
         self.triples_active_horizon_adj = None;
         self.last_triples_car_cam = None;
         self.menu_audio = None;
-        self.pause_menu_open = false;
-        self.pause_menu_hovered = None;
+        self.clear_pause_state();
         self.pacenote_editor = None;
         self.school_tracker = None;
         self.stage_results_dismissed = false;
@@ -13516,14 +14310,16 @@ impl ViewerApp {
             .stage_condition
             .clone()
             .unwrap_or_else(|| "dry".to_string());
+        let rpl_weather = RplHeaderWeather::from_rpl(&rpl);
         let voice_pack = self.menu.active_voice_pack_id();
         let pn_style = self.menu.active_pacenote_style();
         let pn_lead = self.menu.pacenote_lead_s;
-        match build_replay_scene_from_recording_prepared(
+        match build_replay_scene_from_recording_prepared_with_rpl_weather(
             &rcli,
             rec,
             "DEMO",
             &cond,
+            Some(&rpl_weather),
             Some((&voice_pack, &pn_style, pn_lead)),
             &self.asset_cache,
             Some(&self.vfs_cache),
@@ -13540,7 +14336,7 @@ impl ViewerApp {
                 // `A6-O5-1`: Attract Demo is never Rally School (preserves replay ambient ducking).
                 self.menu.active_run_mode = ActiveRunMode::SingleStage;
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.rig = None;
                 self.replay_rig = Some(new_rrig);
                 self.attract_daemon.start_active();
@@ -13669,6 +14465,7 @@ impl ViewerApp {
                         Some(&self.menu),
                     );
                 } else if let Some(rrig) = self.replay_rig.as_mut() {
+                    sync_replay_fx_resources_to_renderer(&mut renderer, rrig);
                     // Audit L13: Sync replay frame-0 pose, camera, and HUD immediately on GPU scene
                     // commit so async replay entry never flashes 1 unposed frame at `start_pose`.
                     if let Some(pose) = rrig.player.advance(0.0) {
@@ -13862,8 +14659,7 @@ impl ViewerApp {
         assert_send::<AsyncLoadPayload>();
         assert_send::<AsyncLoadError>();
 
-        self.pause_menu_open = false;
-        self.pause_menu_hovered = None;
+        self.clear_pause_state();
         self.close_pacenote_editor();
         self.menu.open = false;
         self.clear_backdrop_scene();
@@ -14145,7 +14941,7 @@ impl ViewerApp {
         if let Some(prev) = self.replay_rig.as_mut() {
             prev.audio = None;
         }
-        self.pause_menu_open = false;
+        self.clear_pause_state();
         self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
         self.prev_cam_eye = None;
@@ -14161,7 +14957,7 @@ impl ViewerApp {
                 rig,
                 from_menu_launch,
             } => {
-                let scene = *scene;
+                let mut scene = *scene;
                 let mut new_rig = rig
                     .map(|r| r.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate)));
                 if from_menu_launch {
@@ -14173,13 +14969,23 @@ impl ViewerApp {
                     if let Some(r) = new_rig.as_mut() {
                         r.launched_setup_name = self.menu.setup_slot_label();
                         r.run_attempt_token = committed_token;
-                        apply_gear_settings_to_rig(r, self.menu.gear_settings);
-                        configure_rig_rules_for_menu(r, &self.menu);
+                        let gs = self.menu.effective_stage_gear_settings();
+                        apply_gear_settings_to_rig(r, gs);
+                        self.prev_applied_gear_settings = gs;
+                        if configure_rig_rules_for_menu(r, &self.menu) {
+                            sync_scene_and_rig_from_weather_daemon(
+                                &self.cli.game_root,
+                                &mut scene,
+                                r,
+                            );
+                        }
                     }
                 } else {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
-                        apply_gear_settings_to_rig(r, self.menu.gear_settings);
+                        let gs = self.menu.effective_stage_gear_settings();
+                        apply_gear_settings_to_rig(r, gs);
+                        self.prev_applied_gear_settings = gs;
                     }
                 }
                 let preset = if from_menu_launch {
@@ -14478,7 +15284,7 @@ impl ViewerApp {
                     }
                 }
                 let prev_gear = self.prev_applied_gear_settings;
-                let cur_gear = self.menu.gear_settings;
+                let cur_gear = self.menu.effective_stage_gear_settings();
                 self.prev_applied_gear_settings = cur_gear;
                 if let Some(rig) = self.rig.as_mut() {
                     if cur_gear.auto_gears != prev_gear.auto_gears {
@@ -14665,7 +15471,7 @@ impl ViewerApp {
                     let car_name = self.resolve_car_loading_name(&car_sgc);
                     let profile_name = self.menu.active_profile_name().to_string();
                     let ffb_settings = self.menu.ffb_settings;
-                    let gear_settings = self.menu.gear_settings;
+                    let gear_settings = self.menu.effective_stage_gear_settings();
                     let game_root = self.cli.game_root.clone();
                     let asset_cache = Arc::clone(&self.asset_cache);
                     let vfs_cache = self.vfs_cache.clone();
@@ -14774,7 +15580,7 @@ impl ViewerApp {
 
                 // Synchronous path (headless tests / non-windowed execution).
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
@@ -14799,7 +15605,9 @@ impl ViewerApp {
                         rig.launching_profile_name = self.menu.active_profile_name().to_string();
                         rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
-                        apply_gear_settings_to_rig(rig, self.menu.gear_settings);
+                        let gs = self.menu.effective_stage_gear_settings();
+                        apply_gear_settings_to_rig(rig, gs);
+                        self.prev_applied_gear_settings = gs;
                         rig.sim.ffb_settings = effective_ffb_for_car_slot(
                             self.menu.ffb_settings,
                             &self.cli.game_root,
@@ -14834,7 +15642,13 @@ impl ViewerApp {
                         // Stamp mode damage_difficulty & Season weather AFTER `set_stage_start_damage`
                         // so Campaign damage carry-over does not overwrite `Safe`/`Reduced` back to
                         // `Realistic` (`BN-1`).
-                        configure_rig_rules_for_menu(rig, &self.menu);
+                        if configure_rig_rules_for_menu(rig, &self.menu) {
+                            sync_scene_and_rig_from_weather_daemon(
+                                &self.cli.game_root,
+                                &mut new_scene,
+                                rig,
+                            );
+                        }
                         if let Some(grec) = ghost_recording {
                             let (gcar, gtyre) = resolve_ghost_car_and_tyre(
                                 &self.cli.game_root,
@@ -14888,7 +15702,7 @@ impl ViewerApp {
                     return false;
                 }
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
@@ -14960,11 +15774,12 @@ impl ViewerApp {
                         .is_launching_hotseat_replay(force_bonnet_demo || school_demo_lesson.is_some());
                     rcli.tv_cam = !force_bonnet_demo;
                     rcli.wear = self.menu.current_wear();
-                    let rec_cond = recording
+                    let rec_cond_owned = recording
                         .header
                         .stage_condition
-                        .as_deref()
-                        .unwrap_or("dry");
+                        .clone()
+                        .unwrap_or_else(|| "dry".to_string());
+                    let rec_cond = rec_cond_owned.as_str();
                     let rec_wear = recording.header.stage_wear.unwrap_or(rcli.wear);
                     let (stage_name, cond) =
                         self.resolve_stage_loading_meta(&recording.header.stage_spec, rec_cond, rec_wear);
@@ -14999,7 +15814,7 @@ impl ViewerApp {
                                 &rcli,
                                 *recording,
                                 &label,
-                                "dry",
+                                &rec_cond_owned,
                                 Some((&voice_pack, &pn_style, pn_lead)),
                                 &asset_cache,
                                 Some(&vfs_cache),
@@ -15025,7 +15840,7 @@ impl ViewerApp {
                     return false;
                 }
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
@@ -15039,11 +15854,16 @@ impl ViewerApp {
                 let voice_pack = self.menu.active_voice_pack_id();
                 let pn_style = self.menu.active_pacenote_style();
                 let pn_lead = self.menu.pacenote_lead_s;
+                let rec_cond_sync = recording
+                    .header
+                    .stage_condition
+                    .clone()
+                    .unwrap_or_else(|| "dry".to_string());
                 match build_replay_scene_from_recording_prepared(
                     &rcli,
                     *recording,
                     &label,
-                    "dry",
+                    &rec_cond_sync,
                     Some((&voice_pack, &pn_style, pn_lead)),
                     &self.asset_cache,
                     Some(&self.vfs_cache),
@@ -15133,6 +15953,7 @@ impl ViewerApp {
                         let game_root = self.cli.game_root.clone();
                         let asset_cache = Arc::clone(&self.asset_cache);
                         let vfs_cache = self.vfs_cache.clone();
+                        self.menu.session_auto_gears = None;
                         self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                         let splash_tid =
                             rbr_formats::splash::track_id_from_stage_spec(&stage_spec_hint);
@@ -15311,17 +16132,20 @@ impl ViewerApp {
                                 if cancel.load(Ordering::Relaxed) {
                                     return Err(AsyncLoadError::Cancelled);
                                 }
-                                let (scene, mut replay_rig) = build_replay_scene_from_recording_prepared(
-                                    &rcli,
-                                    rec,
-                                    &label,
-                                    &resolved_cond,
-                                    Some((&voice_pack, &pn_style, pn_lead)),
-                                    &asset_cache,
-                                    Some(&vfs_cache),
-                                    &mut |p, msg| report(0.24 + p * 0.70, msg),
-                                    Some(cancel.as_ref()),
-                                )?;
+                                let rpl_weather = RplHeaderWeather::from_rpl(&rpl);
+                                let (scene, mut replay_rig) =
+                                    build_replay_scene_from_recording_prepared_with_rpl_weather(
+                                        &rcli,
+                                        rec,
+                                        &label,
+                                        &resolved_cond,
+                                        Some(&rpl_weather),
+                                        Some((&voice_pack, &pn_style, pn_lead)),
+                                        &asset_cache,
+                                        Some(&vfs_cache),
+                                        &mut |p, msg| report(0.24 + p * 0.70, msg),
+                                        Some(cancel.as_ref()),
+                                    )?;
                                 replay_rig.is_hotseat_replay = is_hotseat_replay;
                                 let initial_title = format_replay_window_title(
                                     &replay_rig,
@@ -15362,23 +16186,26 @@ impl ViewerApp {
                                 self.menu.countdown_enabled,
                                 setup_override,
                             );
+                            self.menu.session_auto_gears = None;
                             self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                             self.execute_menu_command_headless(drive_cmd);
                         } else {
                             self.menu_audio = None;
-                            self.pause_menu_open = false;
+                            self.clear_pause_state();
                             self.close_pacenote_editor();
                             self.input_mgr.stop_ffb();
                             self.prev_cam_eye = None;
                             rcli.tv_cam = true;
+                            let rpl_weather = RplHeaderWeather::from_rpl(&rpl);
                             let voice_pack = self.menu.active_voice_pack_id();
                             let pn_style = self.menu.active_pacenote_style();
                             let pn_lead = self.menu.pacenote_lead_s;
-                            match build_replay_scene_from_recording_prepared(
+                            match build_replay_scene_from_recording_prepared_with_rpl_weather(
                                 &rcli,
                                 rec,
                                 &label,
                                 &resolved_cond,
+                                Some(&rpl_weather),
                                 Some((&voice_pack, &pn_style, pn_lead)),
                                 &self.asset_cache,
                                 Some(&self.vfs_cache),
@@ -15521,11 +16348,15 @@ impl ViewerApp {
         if let Some(rig) = self.rig.as_mut() {
             rig.sim.reset(&rig.stage_collision);
             rig.session.reset();
+            rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
             // Retail `RBR!0x00567847..0x005678a0`: restore deterministic stage-start RNG seed on restart.
             let restored_seed = rig.session.capture_or_restore_restart_rng_seed(true, 1);
             rig.sim.state.damage.damage_rng_seed = restored_seed;
             rig.sim.powertrain.lcg_seed = restored_seed;
-            rig.weather_daemon = rig.initial_weather_daemon.clone();
+            // `R1-A6-4` & `R2-A6-1`: restore the exact stage-start weather snapshot (weather_daemon,
+            // preset, scene atmosphere, wipers, headlights, exact physics wetness/temp offset,
+            // collision wet-water flag, and audio environment levels) with zero drift after `KeyB`.
+            restore_initial_weather_snapshot(&mut self.scene, rig);
             rig.recorder.reset();
             let car_slot =
                 resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc).unwrap_or(0)
@@ -15565,6 +16396,7 @@ impl ViewerApp {
             }
             self.impact_fade_alpha = 0.0;
             if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_weather_preset(&rig.weather_preset);
                 renderer.set_impact_fade_alpha(0.0);
                 renderer.clear_effects();
                 renderer.invalidate_car_deformation();
@@ -15683,8 +16515,9 @@ impl ViewerApp {
                 matches!(
                     self.menu.retail_fe.current_page(),
                     crate::retail_frontend::RetailPageId::OptionsKeyBindings
-                        | crate::retail_frontend::RetailPageId::OptionsSimRig
-                        | crate::retail_frontend::RetailPageId::OptionsCameraFfb
+                        | crate::retail_frontend::RetailPageId::OptionsFilterHub
+                        | crate::retail_frontend::RetailPageId::OptionsFilterEditor { .. }
+                        | crate::retail_frontend::RetailPageId::OptionsForceFeedback
                         | crate::retail_frontend::RetailPageId::PluginHost { plugin_idx: 1..=4 }
                 )
             } else {
@@ -15858,14 +16691,20 @@ impl ViewerApp {
         if self.pause_menu_open {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
-            let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Pause, dt);
             self.input_mgr.stop_ffb();
-            if joy.pause {
-                self.handle_pause_overlay_joy_pause();
-                return;
-            }
-            if joy.restart && self.handle_pause_overlay_joy_restart() {
-                return;
+            if self.menu.is_capturing_input() {
+                // `PT-R2-A6-3`: Drain buffered gamepad/wheel events during active mid-stage key capture
+                // (matching `menu.open` capture path) so queued Pause/Restart buttons never fire upon exit.
+                self.input_mgr.drain_events();
+            } else {
+                let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Pause, dt);
+                if joy.pause {
+                    self.handle_pause_overlay_joy_pause();
+                    return;
+                }
+                if joy.restart && self.handle_pause_overlay_joy_restart() {
+                    return;
+                }
             }
             let clean_freeze = self.is_pause_clean_freeze();
             let pause_overlay = self.build_pause_overlay();
@@ -16162,12 +17001,7 @@ impl ViewerApp {
                     self.directors_cut.on_focus_lost();
                     self.dc_lmb_held = false;
                     self.dc_rmb_held = false;
-                    self.pause_menu_open = true;
-                    self.pause_menu_force_overlay = false;
-                    self.pause_menu_selected = 0;
-                    self.pause_menu_hovered = None;
-                    self.pause_options_page = None;
-                    self.pause_options_hovered = None;
+                    self.open_pause_menu();
                     self.keys_down.clear();
                     return;
                 }
@@ -16911,12 +17745,7 @@ impl ViewerApp {
                 .as_ref()
                 .is_some_and(|r| !matches!(r.session.phase, StagePhase::Finished(_)))
         {
-            self.pause_menu_open = true;
-            self.pause_menu_force_overlay = false;
-            self.pause_menu_selected = 0;
-            self.pause_menu_hovered = None;
-            self.pause_options_page = None;
-            self.pause_options_hovered = None;
+            self.open_pause_menu();
             self.keys_down.clear();
             self.directors_cut.on_focus_lost();
             self.dc_lmb_held = false;
@@ -17915,9 +18744,11 @@ impl ViewerApp {
                     renderer.update_car_antennas(body_r, exterior_antennas, drive_dt);
                 }
                 // Drive 3D rain/snow, windscreen, and rain audio directly from live `CWeatherDaemon`
-                // (`RBR!0x004a9b80`) without a synthetic floor so Track 68 stays strictly 0.0.
+                // (`RBR!0x004a9b80`, `0x004a9e60`, `A6-O6-2`) without a synthetic floor so Track 68
+                // stays strictly 0.0 and Season/RBC overrides take effect immediately.
                 let live_precip = rig.weather_daemon.precip_intensity_01();
-                renderer.set_precipitation_intensity(rig.weather_preset.kind.is_snow(), live_precip);
+                let live_is_snow = rig.weather_daemon.is_snow_precip();
+                renderer.set_precipitation_intensity(live_is_snow, live_precip);
                 renderer.update_precipitation(
                     drive_dt,
                     phys_to_render(rig.sim.state.linear_vel_phys),
@@ -17987,7 +18818,7 @@ impl ViewerApp {
                     WindscreenOverlayInput {
                         visible: live_cam_view.show_windscreen || lens_active,
                         precip_intensity: live_precip,
-                        is_snow: rig.weather_preset.kind.is_snow(),
+                        is_snow: live_is_snow,
                         speed_mps: rig.sim.state.forward_speed_mps,
                         water_depth_m: rig.sim.state.water_depth_m,
                         wiper_angle_rad: rig.sim.state.wiper_angle_rad,
@@ -18456,12 +19287,12 @@ impl ViewerApp {
                 // Retail `RichardBurnsRally_SSE.exe` has 0 references to `crowd.wav` (`A3a-O3-9`).
                 let crowd_lvl = 0.0;
                 let live_rain = rig.weather_daemon.precip_intensity_01();
-                let rain_lvl = if rig.weather_preset.kind.is_rain() {
-                    live_rain
-                } else {
+                let rain_lvl = if rig.weather_daemon.is_snow_precip() {
                     0.0
+                } else {
+                    live_rain
                 };
-                let wind_lvl = 0.22 + 0.50 * live_rain.max(rig.weather_preset.precipitation_intensity * 0.5);
+                let wind_lvl = rig.weather_daemon.wind_audio_level();
                 audio.set_environment_audio(rain_lvl, wind_lvl, crowd_lvl);
                 audio.set_is_rally_school(matches!(
                     self.menu.active_run_mode,
@@ -18955,7 +19786,7 @@ impl ViewerApp {
                 // Driving, Replay, and Pause Freeze; skipped only while capturing a key rebind).
                 if !repeat
                     && code == KeyCode::F11
-                    && !(self.menu.open && self.menu.is_capturing_input())
+                    && !self.menu.is_capturing_input()
                 {
                     let shift_held = self.modifiers.shift_key()
                         || self.keys_down.contains(&KeyCode::ShiftLeft)
@@ -18967,7 +19798,7 @@ impl ViewerApp {
                 // `F10` VR mode, `F12` VR recenter; guarded against active modals & clean freeze,
                 // enforcing Triples <-> VR mutual exclusion, `VR-M8` / `TG-M4`).
                 let display_hotkeys_blocked = self.setup_overlay.is_some()
-                    || (self.menu.open && self.menu.is_capturing_input())
+                    || self.menu.is_capturing_input()
                     || self.is_pause_clean_freeze()
                     || self.pacenote_editor.is_some()
                     || self.camera_editor.is_some();
@@ -19168,10 +19999,11 @@ impl ViewerApp {
                 // In-Stage Pause Menu / Clean Freeze modal keyboard navigation (`D1-5`).
                 if self.pause_menu_open {
                     if repeat
-                        && matches!(
-                            code,
-                            KeyCode::Enter | KeyCode::Space | KeyCode::Escape | KeyCode::Tab
-                        )
+                        && (self.menu.awaiting_rebind.is_some()
+                            || matches!(
+                                code,
+                                KeyCode::Enter | KeyCode::Space | KeyCode::Escape | KeyCode::Tab
+                            ))
                     {
                         return false;
                     }
@@ -19195,11 +20027,7 @@ impl ViewerApp {
                     match code {
                         KeyCode::Escape => {
                             self.play_ui_sfx(UiSfxKind::Back);
-                            self.pause_menu_open = false;
-                            self.pause_menu_force_overlay = false;
-                            self.pause_menu_hovered = None;
-                            self.pause_options_page = None;
-                            self.pause_options_hovered = None;
+                            self.clear_pause_state();
                             self.keys_down.clear();
                             self.input_mgr.reset_steering_state();
                             self.last_frame = Instant::now();
@@ -19299,12 +20127,7 @@ impl ViewerApp {
                         self.directors_cut.on_focus_lost();
                         self.dc_lmb_held = false;
                         self.dc_rmb_held = false;
-                        self.pause_menu_open = true;
-                        self.pause_menu_force_overlay = false;
-                        self.pause_menu_selected = 0;
-                        self.pause_menu_hovered = None;
-                        self.pause_options_page = None;
-                        self.pause_options_hovered = None;
+                        self.open_pause_menu();
                         self.keys_down.clear();
                         return false;
                     }
@@ -19318,12 +20141,7 @@ impl ViewerApp {
                         self.dc_rmb_held = false;
                         if self.menu.retail_fe.enabled {
                             // Retail `GM[25/26]` Replay Pause overlay!
-                            self.pause_menu_open = true;
-                            self.pause_menu_force_overlay = false;
-                            self.pause_menu_selected = 0;
-                            self.pause_menu_hovered = None;
-                            self.pause_options_page = None;
-                            self.pause_options_hovered = None;
+                            self.open_pause_menu();
                         } else {
                             self.menu.open = true;
                         }
@@ -19893,6 +20711,12 @@ impl ViewerApp {
                                         preset.kind,
                                         WeatherPresetKind::HeavyRain
                                     ));
+                                    let (w, c) = preset_kind_to_retail_weather_and_cloud(preset.kind);
+                                    rig.weather_daemon.weather = w;
+                                    rig.weather_daemon.cloud = c;
+                                    rig.weather_daemon.set_precip_with_random_drift(
+                                        preset.precipitation_intensity * 100.0,
+                                    );
                                     rig.weather_preset = preset;
                                 }
                                 return false;
@@ -20213,6 +21037,8 @@ impl ApplicationHandler for ViewerApp {
                 self.input_mgr.bindings(),
                 Some(&self.menu),
             );
+        } else if let Some(rrig) = &self.replay_rig {
+            sync_replay_fx_resources_to_renderer(&mut renderer, rrig);
         }
         if let Some(load) = &self.active_load {
             renderer.set_hud(None);
@@ -20434,8 +21260,20 @@ impl ApplicationHandler for ViewerApp {
                             };
                             if let Some(idx) = hit_idx {
                                 if self.pause_options_page.is_some() {
+                                    // `PT-R1-A6-5`: Do not shift cursor or inject rejected `Enter`
+                                    // into active mid-stage keybinding capture (`awaiting_rebind`).
+                                    if self.menu.is_capturing_input() {
+                                        return;
+                                    }
                                     self.pause_options_selected = idx;
-                                    let key = if self.pause_options_page == Some(PauseOptionsPage::Hub) {
+                                    let key = if matches!(
+                                        self.pause_options_page,
+                                        Some(
+                                            PauseOptionsPage::Hub
+                                                | PauseOptionsPage::ControllerHub
+                                                | PauseOptionsPage::ControllerSetup
+                                        )
+                                    ) {
                                         KeyCode::Enter
                                     } else if let Some((_, frac)) =
                                         retail_pause_slider_fraction(ui_vp, (mx, my), &overlay)
@@ -20507,6 +21345,9 @@ impl ApplicationHandler for ViewerApp {
                 if self.menu.open && !self.directors_cut.core.memorial_active {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_mouse_wheel_headless(delta, scale_factor);
+                } else if self.pause_menu_open && self.pause_options_page.is_some() {
+                    let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                    self.handle_pause_options_mouse_wheel_headless(delta, scale_factor);
                 } else if self.pacenote_editor.is_some() {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_pacenote_editor_mouse_wheel_headless(delta, scale_factor);
@@ -20548,9 +21389,11 @@ impl ApplicationHandler for ViewerApp {
                             pause_menu_hit_test(ui_vp, (umx, umy), overlay.items.len())
                         };
                         if self.pause_options_page.is_some() {
-                            self.pause_options_hovered = hit_idx;
-                            if let Some(idx) = hit_idx {
-                                self.pause_options_selected = idx;
+                            if !self.menu.is_capturing_input() {
+                                self.pause_options_hovered = hit_idx;
+                                if let Some(idx) = hit_idx {
+                                    self.pause_options_selected = idx;
+                                }
                             }
                         } else {
                             self.pause_menu_hovered = hit_idx;
@@ -25348,6 +26191,7 @@ mod tests {
             pause_options_page: None,
             pause_options_selected: 0,
             pause_options_hovered: None,
+            pause_options_scroll: 0,
             pacenote_editor: None,
             car_camera_overrides: rbr_formats::ini::CarCameraOverrides::default(),
             effective_car_ini: None,
@@ -25429,6 +26273,19 @@ mod tests {
             );
             probe_menu.cancel_pending_launch();
         }
+
+        // Seed a fresh uncompleted `.pro` profile in `tmp_saves/profiles/` so `discover_profiles`
+        // selects it ahead of the shipped `out/rbr_game/SavedGames/pfMulligatawny.rbr` (`[4; 17]`).
+        let seed_fresh_school_profile = || {
+            let _ = std::fs::remove_file(tmp_saves.join("school.ini"));
+            let _ = std::fs::remove_dir_all(tmp_saves.join("profiles"));
+            let fresh = rbr_formats::profile::DriverProfile::new("SchoolTest");
+            let pro_path = tmp_saves
+                .join("profiles")
+                .join(fresh.canonical_rbr_filename(0));
+            fresh.save_pro(&pro_path).expect("save fresh SchoolTest.pro");
+        };
+        seed_fresh_school_profile();
 
         // Helper: load a real headless `ViewerApp` for a shipped Rally School stage & lesson.
         let build_school_app = |stage_spec: &str, lesson_code: &str| {
@@ -25514,8 +26371,8 @@ mod tests {
                 "AX3-4: A5 completion must persist backfilled Gold medal for B3 across reload"
             );
         }
-        // Reset `school.ini` before Step 3 so B3 is tested from a fresh uncompleted profile.
-        let _ = std::fs::remove_file(tmp_saves.join("school.ini"));
+        // Reset `school.ini` and profile `.pro` before Step 3 so B3 is tested from a fresh uncompleted profile.
+        seed_fresh_school_profile();
 
         // 3. Production `ViewerApp::update_frame` on B3 (`track-83_M`):
         //    drive through speed window `[113.31..115.91]` and stop at `162.0 m` (`9.5 s`):
@@ -25707,7 +26564,11 @@ mod tests {
                 car_name: "Car".to_string(),
                 active_pacenote_voice: None,
                 is_hotseat_replay: false,
-            school_demo_lesson: None,
+                school_demo_lesson: None,
+                part2d_config: rbr_formats::ini::Part2DConfig::default(),
+                skidmark_table: None,
+                dls_emitters: Vec::new(),
+                weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -28367,6 +29228,11 @@ mod tests {
                     RplControlFrame {
                         throttle: 1.0,
                         steer,
+                        flags: if i == 0 {
+                            rbr_formats::replay::RPL_FLAG_SHIFT_UP
+                        } else {
+                            0
+                        },
                         ..RplControlFrame::default()
                     },
                     [0.0; 3],
@@ -29327,8 +30193,8 @@ mod tests {
             assert_eq!(r.gear_shift_timer_s, 0.0);
             assert_eq!(r.prev_gear_idx, r.sim.state.gear_idx);
             assert_eq!(
-                r.sim.state.gear_idx, 2,
-                "CFH reset_to_pose must reset 5th gear back to 1st gear (gear_idx = 2)"
+                r.sim.state.gear_idx, 1,
+                "A2-O6-4: CFH reset_to_pose must reset 5th gear back to Neutral (gear_idx = 1) per RBR!0x004e6e6c"
             );
             let next_events = r.session.update(
                 &r.sim.state,
@@ -30524,7 +31390,7 @@ mod tests {
         }
         {
             let rig = app.rig.as_ref().unwrap();
-            assert_eq!(rig.sim.state.gear_idx, 2);
+            assert_eq!(rig.sim.state.gear_idx, 1);
             assert!(
                 rig.sim.state.damage.radiator_damage >= 0.44
                     && rig.sim.state.damage.turbo_damage >= 0.29,
@@ -30852,6 +31718,13 @@ mod tests {
             app.menu.active_run_mode,
             super::ActiveRunMode::RallySchool { lesson_idx } if lesson_idx == b1_idx
         ));
+
+        // Select a fresh uncompleted profile so shipped `pfMulligatawny.rbr` (`[4; 17]`) does not
+        // pre-fill B1 with Gold before testing fail-then-pass (`A6-O6-3`).
+        let fresh_soak = rbr_formats::profile::DriverProfile::new("SchoolSoak");
+        app.menu.profiles.push(fresh_soak);
+        let soak_prof_idx = app.menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut app.menu, soak_prof_idx);
 
         // 2. Fail attempt -> submit Failed outcome -> verify no medal awarded -> Retry via `R`
         //    clears school tracker outcome cleanly.
@@ -31441,6 +32314,10 @@ mod tests {
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -31728,6 +32605,10 @@ mod tests {
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -32695,6 +33576,7 @@ mod tests {
             pause_options_page: None,
             pause_options_selected: 0,
             pause_options_hovered: None,
+            pause_options_scroll: 0,
             pacenote_editor: None,
             car_camera_overrides: rbr_formats::ini::CarCameraOverrides::default(),
             effective_car_ini: None,
@@ -35240,6 +36122,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
         };
         let pose = rrig.player.sample_at(0.0).expect("sample replay pose");
         let (rep, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -36931,6 +37817,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: Some(("janne".into(), "numeric".into())),
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
         };
         let pose = rrig.player.sample_at(0.0).unwrap();
         let (snap, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose, None);
@@ -38284,18 +39174,20 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         app.menu.open = false;
         app.pause_menu_open = true;
 
-        // 1. `GM[1]` Quick Rally Pause (`0x0056eb40..0x0056edf0`, `T4A-V-4`): 6 items including
-        //    Restart Stage, Call For Help, Options, Exit To Main Menu — NO `QuitDesktop` row!
+        // 1. `GM[1]` Quick Rally Pause (`0x0056eb40..0x0056edf0`): exact 5 retail items
+        //    `RESUME`, `HELPCALL`, `OPTIONS`, `RESTART`, `EXIT2MM` — NO Pacenote Editor or QuitDesktop!
         app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
         let qr_actions = app.active_pause_actions();
-        assert_eq!(qr_actions.len(), 6);
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage));
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::CallForHelp));
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::Options));
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu));
-        assert!(
-            !qr_actions.iter().any(|(a, _)| *a == super::PauseAction::QuitDesktop),
-            "GM[1] Quick Rally Pause must not expose QuitDesktop"
+        assert_eq!(qr_actions.len(), 5);
+        assert_eq!(
+            qr_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+            vec![
+                super::PauseAction::Resume,
+                super::PauseAction::CallForHelp,
+                super::PauseAction::Options,
+                super::PauseAction::RestartStage,
+                super::PauseAction::ExitToMainMenu,
+            ]
         );
 
         let ov = app.build_pause_overlay().expect("retail pause overlay");
@@ -38309,31 +39201,41 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         );
         assert_eq!(hit_opt, Some(2));
 
-        // 2. `GM[2]` Rally Season Pause (`0x0056c360`): MUST hide Restart Stage and Exit To Main Menu!
+        // 2. `GM[2]` Rally Season Pause (`RBR!0x0056ee00`): exact 4 retail items
+        //    `RESUME`, `HELPCALL`, `OPTIONS`, `RETIRE` (`0x0056ef5a -> 0x005b7be0`).
+        //    MUST hide Restart Stage, Exit To Main Menu, and non-retail Pacenote Editor!
         app.menu.active_run_mode = super::ActiveRunMode::RallyCampaign;
         let camp_actions = app.active_pause_actions();
-        assert_eq!(camp_actions.len(), 5);
-        assert!(
-            !camp_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage),
-            "GM[2] Rally Season Pause must hide Restart Stage"
+        assert_eq!(camp_actions.len(), 4);
+        assert_eq!(
+            camp_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+            vec![
+                super::PauseAction::Resume,
+                super::PauseAction::CallForHelp,
+                super::PauseAction::Options,
+                super::PauseAction::RetireFromStage,
+            ]
         );
-        assert!(
-            !camp_actions.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu),
-            "GM[2] Rally Season Pause must hide Exit To Main Menu"
-        );
-        assert!(camp_actions.iter().any(|(a, _)| *a == super::PauseAction::RetireFromStage));
 
-        // 3. `GM[43/46]` Rally School Pause: MUST hide Call For Help!
+        // 3. `GM[43/46]` Rally School Pause (`RBR!0x005a5850`): exact retail order
+        //    `RESUME`, `TRYAGAIN` (`RestartStage`), `OPTIONS`, `QUITSCHOOL` (`ExitToMainMenu`).
         app.menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
         let school_actions = app.active_pause_actions();
         assert_eq!(school_actions.len(), 4);
-        assert!(
-            !school_actions.iter().any(|(a, _)| *a == super::PauseAction::CallForHelp),
-            "GM[43/46] Rally School Pause must hide Call For Help"
+        assert_eq!(
+            school_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+            vec![
+                super::PauseAction::Resume,
+                super::PauseAction::RestartStage,
+                super::PauseAction::Options,
+                super::PauseAction::ExitToMainMenu,
+            ]
         );
-        assert!(school_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage));
 
-        // 4. In-game Pause Options (`GM[5]` Hub -> `GM[7]` Audio): mutates live `audio_mixer.engine` while staying paused!
+        // 4. In-game Pause Options (`GM[5]` exact 4 items without `BACK` -> `GM[6]` Screen exact 2 items,
+        //    `GM[7]` Audio exact 6 items without `MUS_VOL`, `GM[9]` Pacenotes exact 8 items without Voice Pack,
+        //    `GM[8]` ControllerHub exact 2 items -> `GM[11]` ForceFeedback exact 4 items with ZERO Gears,
+        //    and `CONT_CONFIG` live mid-stage keybinding remapping)!
         app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
         let opt_idx = app
             .active_pause_actions()
@@ -38342,7 +39244,22 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             .expect("Options action");
         assert!(!app.activate_pause_menu_choice_headless(opt_idx));
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
-        // Select row 1 ("AUDIO MIXER") -> Enter -> pushes `GM[7]` Audio subpage (`6` rows, excluding `MUS_VOL`, `T4A-V-4`).
+        let ov_hub = app.build_pause_overlay().expect("pause options hub overlay");
+        let hub_items = &ov_hub.options_panel.as_ref().unwrap().items;
+        assert_eq!(hub_items.len(), 4, "GM[5] Pause Options Hub must have exact 4 retail items (no BACK)");
+
+        // `GM[6]` Screen: exact 2 items (`DIGIDASH`, `DIGIDASH_SZ`)
+        app.pause_options_page = Some(super::PauseOptionsPage::Screen);
+        let ov_scr = app.build_pause_overlay().expect("pause options screen overlay");
+        let scr_items = &ov_scr.options_panel.as_ref().unwrap().items;
+        assert_eq!(scr_items.len(), 2, "GM[6] Pause Screen must have exact 2 retail items (DIGIDASH, DIGIDASH_SZ)");
+        let dash_before = app.menu.hud_config.show_dash;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowRight));
+        assert_eq!(app.menu.hud_config.show_dash, !dash_before);
+        app.pause_options_page = Some(super::PauseOptionsPage::Hub);
+        app.pause_options_selected = 0;
+
+        // Select row 1 ("AUDIO") -> Enter -> pushes `GM[7]` Audio subpage (`6` rows, excluding `MUS_VOL`, `T4A-V-4`).
         assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowDown));
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Audio));
@@ -38380,12 +39297,403 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(!app.handle_pause_options_key_headless(KeyCode::Escape));
         assert_eq!(app.pause_options_page, None);
 
-        // 5. `T4A-V-4`: Pause Options Pacenotes Enter cycles Voice Pack without closing pause/menu!
+        // 5. `GM[9]` Pause Pacenotes: exact 8 retail items (no Voice Pack/Style), Enter toggles without closing menu;
+        //    `GM[8]` ControllerHub -> `GM[11]` ForceFeedback (exact 4 items, zero Gears) + `CONT_CONFIG` live rebind!
         app.pause_options_page = Some(super::PauseOptionsPage::Pacenotes);
         app.pause_options_selected = 0;
+        let ov_pn = app.build_pause_overlay().expect("pause pacenotes overlay");
+        let pn_items = &ov_pn.options_panel.as_ref().unwrap().items;
+        assert_eq!(pn_items.len(), 8, "GM[9] Pause Pacenotes must have exact 8 retail items");
+        assert!(
+            !pn_items.iter().any(|it| it.label.contains("VOICE") || it.label.contains("STYLE")),
+            "GM[9] Pause Pacenotes must not include RSF Voice Pack or Callout Style"
+        );
         app.menu.open = true;
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
-        assert!(app.menu.open, "Enter on Pause Pacenotes Voice Pack must not close menu");
+        assert!(app.menu.open, "Enter on Pause Pacenotes must not close menu");
+
+        app.pause_options_page = Some(super::PauseOptionsPage::ControllerHub);
+        app.pause_options_selected = 0;
+        let ov_ch = app.build_pause_overlay().expect("pause controller hub");
+        assert_eq!(ov_ch.options_panel.as_ref().unwrap().items.len(), 2);
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ForceFeedback));
+        let ov_ffb = app.build_pause_overlay().expect("pause ffb overlay");
+        let ffb_items = &ov_ffb.options_panel.as_ref().unwrap().items;
+        assert_eq!(ffb_items.len(), 4, "GM[11] Pause FFB must have exact 4 retail rows (no Gears!)");
+        assert!(
+            !ffb_items.iter().any(|it| it.label.contains("TRANSMISSION") || it.label.contains("GEAR")),
+            "GM[11] Pause FFB must never leak Gears rows"
+        );
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Escape));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ControllerHub));
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowDown));
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ControllerSetup));
+        let ov_cs = app.build_pause_overlay().expect("pause controller setup");
+        assert_eq!(
+            ov_cs.options_panel.as_ref().unwrap().items.len(),
+            rbr_formats::profile::BindAction::ALL.len()
+        );
+        // Live mid-stage rebind (`menu.open = false`): verify `tr_bind_action` + `"(UNBOUND)"`, Enter starts capture,
+        // `F7` is blocked from firing the global Gauger hotkey while staying in capture (`is_reserved_rebind_key`),
+        // and `KeyJ` completes the capture cleanly!
+        app.menu.open = false;
+        app.menu.bindings.set(rbr_formats::profile::BindAction::Throttle, "");
+        let ov_cs_unb = app.build_pause_overlay().expect("pause controller setup unbound");
+        let cs_panel = ov_cs_unb.options_panel.as_ref().unwrap();
+        assert_eq!(
+            cs_panel.items[0].label,
+            app.menu.tr_bind_action(rbr_formats::profile::BindAction::Throttle)
+        );
+        assert_eq!(cs_panel.items[0].value_text, "(UNBOUND)");
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.menu.awaiting_rebind, Some(rbr_formats::profile::BindAction::Throttle));
+        let gauger_before = app.menu.display_plugins.gauger_config.visible_in_races;
+        assert!(!app.handle_key_input_headless(KeyCode::F7, winit::event::ElementState::Pressed, false));
+        assert_eq!(
+            app.menu.display_plugins.gauger_config.visible_in_races, gauger_before,
+            "PT-R2-A6-5: F7 during Pause ControllerSetup capture must NOT toggle global Gauger hotkey"
+        );
+        assert_eq!(
+            app.menu.awaiting_rebind,
+            Some(rbr_formats::profile::BindAction::Throttle),
+            "reserved F7 keeps awaiting_rebind active"
+        );
+        assert!(!app.handle_key_input_headless(KeyCode::KeyJ, winit::event::ElementState::Pressed, false));
+        assert_eq!(app.menu.awaiting_rebind, None);
+        assert_eq!(app.menu.bindings.get(rbr_formats::profile::BindAction::Throttle), "KeyJ");
+        // `PT-R1-A5-1` & `PT-R2-A6-4`: fractional `PixelDelta` accumulates smoothly (Retina sf=2.0 -> 48 px/tick),
+        // scrolls past row 12 exposing `options_panel.scroll_offset > 0`, and resets to `0` on Escape!
+        app.pause_options_selected = 0;
+        app.pause_options_scroll = 0;
+        app.menu_wheel_accum = 0.0;
+        // Two `-24 px` Retina ticks at sf=2.0 accumulate to `-48 px` = +1 row!
+        assert!(!app.handle_pause_options_mouse_wheel_headless(
+            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -24.0)),
+            2.0,
+        ));
+        assert!(app.handle_pause_options_mouse_wheel_headless(
+            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -24.0)),
+            2.0,
+        ));
+        assert_eq!(app.pause_options_selected, 1, "PT-R2-A6-4: fractional Retina PixelDelta must accumulate");
+        for _ in 0..4 {
+            let _ = app.handle_pause_options_mouse_wheel_headless(
+                winit::event::MouseScrollDelta::LineDelta(0.0, -5.0),
+                1.0,
+            );
+        }
+        let ov_scrolled = app.build_pause_overlay().expect("scrolled pause controller setup");
+        assert!(
+            app.pause_options_scroll > 0
+                && app.pause_options_selected >= 13
+                && ov_scrolled.options_panel.as_ref().unwrap().scroll_offset == app.pause_options_scroll,
+            "PT-R1-A5-1: mouse wheel on 14-row ControllerSetup must scroll to row 13 (sel={}, scroll={})",
+            app.pause_options_selected,
+            app.pause_options_scroll
+        );
+        // `PT-R1-A6-5` & `PT-R3-A6-3`: gamepad unpause, Esc unpause, sub-page transitions, and
+        // sync replay launches all route through `clear_pause_state()` (clearing `awaiting_rebind`,
+        // `pause_options_scroll`, and `menu_wheel_accum`!).
+        app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Brake);
+        app.menu_wheel_accum = -18.0;
+        app.handle_pause_overlay_joy_pause();
+        assert_eq!(app.menu.awaiting_rebind, None, "PT-R1-A6-5: joy_pause must cancel awaiting_rebind");
+        assert_eq!(app.pause_options_scroll, 0, "PT-R2-A6-5: joy_pause must reset pause_options_scroll");
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: joy_pause must reset menu_wheel_accum");
+        // Verify Esc unpause clears `menu_wheel_accum` & `pause_options_scroll` too:
+        app.pause_menu_open = true;
+        app.pause_options_page = None;
+        app.pause_options_scroll = 3;
+        app.menu_wheel_accum = -14.0;
+        assert!(!app.handle_key_input_headless(KeyCode::Escape, winit::event::ElementState::Pressed, false));
+        assert!(!app.pause_menu_open);
+        assert_eq!(app.pause_options_scroll, 0);
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: Esc unpause must reset menu_wheel_accum");
+        // Verify `open_pause_menu()`, `PauseAction::Options`, `Hub -> ControllerHub`, and
+        // `ControllerHub -> ForceFeedback` ALL reset `menu_wheel_accum = 0.0` (plus capture/scroll):
+        app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Handbrake);
+        app.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
+        app.pause_options_scroll = 4;
+        app.menu_wheel_accum = -17.0;
+        app.open_pause_menu();
+        assert!(
+            app.pause_menu_open
+                && app.pause_options_page.is_none()
+                && app.pause_options_scroll == 0
+                && app.menu_wheel_accum == 0.0
+                && app.menu.awaiting_rebind.is_none(),
+            "PT-R4-A6-2: open_pause_menu() must reset options page, scroll, wheel accum, and capture"
+        );
+        let opts_idx = app
+            .active_pause_actions()
+            .iter()
+            .position(|(a, _)| *a == super::PauseAction::Options)
+            .expect("pause menu must expose Options");
+        app.menu_wheel_accum = -13.0;
+        assert!(!app.activate_pause_menu_choice_headless(opts_idx));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R4-A6-2: PauseAction::Options must reset menu_wheel_accum");
+        app.pause_options_selected = 3; // ControllerHub
+        app.menu_wheel_accum = -19.0;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ControllerHub));
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: Hub -> ControllerHub must reset menu_wheel_accum");
+        app.pause_options_selected = 0; // ForceFeedback
+        app.menu_wheel_accum = -11.0;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ForceFeedback));
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R4-A6-2: ControllerHub -> ForceFeedback must reset menu_wheel_accum");
+        app.pause_menu_open = true;
+
+        // `PT-R2-A6-1`, `PT-R3-A6-1`, `PT-R4-A6-1`: Discriminating tests for BOTH sync
+        // `MenuCommand::LaunchDrive` AND async `commit_loaded_payload(Drive)` syncing `rig.auto_shift`
+        // and `prev_applied_gear_settings` from `effective_stage_gear_settings()` in BOTH polarities
+        // (`true -> false` AND `false -> true`), plus `ApplyLiveControls` preserving `session_auto_gears`!
+        assert!(
+            root.join("Maps/track-41_M.col").is_file(),
+            "PT-R3-A6-1: track-41_M.col must exist in rbr_game so LaunchDrive gear test cannot skip silently"
+        );
+        {
+            let mut gcli = super::CliArgs::desktop_defaults();
+            gcli.game_root = root.clone();
+            gcli.saves_dir = tmp_saves.clone();
+            gcli.no_countdown = true;
+            let mut app_g = make_headless_viewer_app(&root, tmp_saves.clone(), gcli, None, None);
+            app_g.menu.retail_fe.enabled = true;
+            // (a) Sync `LaunchDrive` (`true -> false` polarity): `build_scene_and_rig_prepared` starts
+            //     `rig.auto_shift = true` and `prev_applied_gear_settings.auto_gears = true`, while
+            //     `DEF_GEARS = AUTO` (`true`) is overridden by `TransmissionSelect = MANUAL` (`Some(false)`).
+            //     Must flip BOTH `rig.auto_shift` and `prev_applied_gear_settings.auto_gears` to `false`!
+            app_g.prev_applied_gear_settings.auto_gears = true;
+            app_g.menu.gear_settings.auto_gears = true;
+            app_g.menu.session_auto_gears = Some(false);
+            app_g.menu.prepare_launch_mode(super::ActiveRunMode::SingleStage);
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+                stage_spec: "Maps/track-41_M".to_string(),
+                car_sgc: "Cars/XSARA/XSARA.sgc".to_string(),
+                condition: "dry".to_string(),
+                wet_water_override: None,
+                countdown: false,
+                ghost_replay: None,
+                ghost_recording: None,
+                setup_override: None,
+                initial_damage: None,
+                initial_wear: None,
+            });
+            assert!(
+                app_g.rig.is_some(),
+                "PT-R3-A6-1: sync MenuCommand::LaunchDrive must load DrivingRig unconditionally"
+            );
+            assert!(
+                !app_g.rig.as_ref().unwrap().auto_shift
+                    && !app_g.prev_applied_gear_settings.auto_gears,
+                "PT-R4-A6-1: sync LaunchDrive must flip rig.auto_shift & prev_applied_gear_settings true->false!"
+            );
+            // Edit Pause Audio -> ApplyLiveControls must preserve `rig.auto_shift == false` (not clobber with `DEF_GEARS=true`)!
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
+            app_g.pause_options_selected = 0;
+            assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowLeft));
+            assert!(
+                !app_g.rig.as_ref().unwrap().auto_shift,
+                "PT-R4-A6-1: Pause Options ApplyLiveControls must NOT clobber session_auto_gears=Some(false)!"
+            );
+
+            // (b) Async `commit_loaded_payload(Drive)` (`false -> true` polarity): `loaded_rig` starts
+            //     with `auto_shift == false` and `prev_applied_gear_settings.auto_gears == false`, while
+            //     `DEF_GEARS = MANUAL` (`false`) is overridden by `TransmissionSelect = AUTO` (`Some(true)`).
+            //     Must flip BOTH `rig.auto_shift` and `prev_applied_gear_settings.auto_gears` to `true`!
+            let loaded_rig = app_g.rig.take().unwrap().map_audio(|_| None);
+            assert!(!loaded_rig.auto_shift, "precondition: loaded_rig starts auto_shift == false");
+            assert!(!app_g.prev_applied_gear_settings.auto_gears, "precondition: prev_applied starts false");
+            app_g.menu.gear_settings.auto_gears = false;
+            app_g.menu.session_auto_gears = Some(true);
+            app_g.menu.prepare_launch_mode(super::ActiveRunMode::SingleStage);
+            app_g.commit_loaded_payload(super::AsyncLoadPayload::Drive {
+                scene: Box::new(super::empty_scene_for_root(&root)),
+                rig: Some(Box::new(loaded_rig)),
+                from_menu_launch: true,
+            });
+            assert!(
+                app_g.rig.as_ref().unwrap().auto_shift
+                    && app_g.prev_applied_gear_settings.auto_gears,
+                "PT-R4-A6-1: async commit_loaded_payload(Drive) must flip rig.auto_shift & prev_applied false->true!"
+            );
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
+            app_g.pause_options_selected = 0;
+            assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowRight));
+            assert!(
+                app_g.rig.as_ref().unwrap().auto_shift,
+                "PT-R3-A6-1: ApplyLiveControls after async commit must preserve session_auto_gears=Some(true)"
+            );
+
+            // `PT-R3-A6-3` & `PT-R4-A6-2`: BOTH sync `LaunchReplayRecording` AND sync `LaunchReplay`
+            // must clear full pause state (incl. options page, scroll, wheel accum, capture)!
+            let dummy_rec = rbr_formats::replay::ReplayRecording {
+                header: rbr_formats::replay::ReplayHeader {
+                    stage_spec: "Maps/track-41_M".to_string(),
+                    car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                    physics_pack: "default".to_string(),
+                    stage_time_s: 0.5,
+                    penalties_s: 0.0,
+                    sample_hz: 60.0,
+                    stage_condition: Some("dry".to_string()),
+                    stage_wear: None,
+                },
+                frames: vec![rbr_formats::replay::ReplayFrame {
+                    time_s: 0.0,
+                    car_origin_phys: [0.0, 0.0, 0.0],
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    wheel_steer: [0.0; 4],
+                    wheel_spin: [0.0; 4],
+                    wheel_jounce: [0.0; 4],
+                    speed_kmh: 0.0,
+                    engine_rpm: 1000.0,
+                    gear_idx: 2,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    steer: 0.0,
+                    handbrake: 0.0,
+                    surface_id: 0,
+                    flags: 0,
+                }],
+            };
+            let replay_json_path = tmp_saves.join("pt_r4_clear_pause.json");
+            dummy_rec
+                .save_to_file(&replay_json_path)
+                .expect("save temp replay json for PT-R4-A6-2");
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
+            app_g.pause_options_scroll = 2;
+            app_g.menu_wheel_accum = -15.0;
+            app_g.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Throttle);
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
+                recording: Box::new(dummy_rec),
+                label: "pt_r3_clear_pause".to_string(),
+            });
+            assert!(
+                !app_g.pause_menu_open
+                    && app_g.pause_options_page.is_none()
+                    && app_g.pause_options_scroll == 0
+                    && app_g.menu_wheel_accum == 0.0
+                    && app_g.menu.awaiting_rebind.is_none(),
+                "PT-R3-A6-3: sync LaunchReplayRecording must call clear_pause_state()"
+            );
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
+            app_g.pause_options_scroll = 3;
+            app_g.menu_wheel_accum = -12.0;
+            app_g.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Brake);
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchReplay {
+                replay_path: replay_json_path,
+            });
+            assert!(
+                !app_g.pause_menu_open
+                    && app_g.pause_options_page.is_none()
+                    && app_g.pause_options_scroll == 0
+                    && app_g.menu_wheel_accum == 0.0
+                    && app_g.menu.awaiting_rebind.is_none(),
+                "PT-R4-A6-2: sync LaunchReplay must call clear_pause_state()"
+            );
+
+            // `PT-R2-A6-2` / `PT-R3-A6-2`: `PauseAction::ExitToMainMenu` clears `session_auto_gears`!
+            app_g.menu.session_auto_gears = Some(true);
+            app_g.pause_menu_open = true;
+            let exit_idx = app_g
+                .active_pause_actions()
+                .iter()
+                .position(|(a, _)| *a == super::PauseAction::ExitToMainMenu)
+                .expect("replay pause must expose ExitToMainMenu");
+            assert!(!app_g.activate_pause_menu_choice_headless(exit_idx));
+            assert_eq!(
+                app_g.menu.session_auto_gears, None,
+                "PT-R3-A6-2: ExitToMainMenu must clear session_auto_gears"
+            );
+
+            // `PT-R3-A6-2` & `PT-R4-A6-2`: Unconditional async `MenuCommand::LaunchRplReplay { as_ghost: true }`
+            // MUST clear stale `session_auto_gears` (matching the sync branch and `.json`/`.gho` ghost paths)!
+            let demo_bytes =
+                rbr_formats::vfs::read_rbz_entry(&root.join("ghosts.rbz"), "Ghosts/demo1.rpl")
+                    .expect("PT-R4-A6-2: ghosts.rbz::Ghosts/demo1.rpl must exist");
+            let demo_rpl = rbr_formats::replay::RplReplayFile::parse(&demo_bytes)
+                .expect("PT-R4-A6-2: demo1.rpl must parse");
+            app_g.async_loading = true;
+            app_g.menu.gear_settings.auto_gears = false;
+            app_g.menu.session_auto_gears = Some(true);
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchRplReplay {
+                rpl: Box::new(demo_rpl),
+                label: "demo1.rpl".to_string(),
+                as_ghost: true,
+            });
+            assert_eq!(
+                app_g.menu.session_auto_gears, None,
+                "PT-R3-A6-2: async LaunchRplReplay {{ as_ghost: true }} must clear stale session_auto_gears!"
+            );
+            assert!(app_g.active_load.is_some());
+            // Cancel background worker cleanly so no thread outlives the test.
+            let _ = app_g.handle_key_input_headless(
+                KeyCode::Escape,
+                winit::event::ElementState::Pressed,
+                false,
+            );
+            assert!(app_g.active_load.is_none());
+        }
+
+        // `PT-R1-A6-3`: Pause Pacenotes `PN_STACK` allows `0..=4` and `CALLOUTD` steps by `0.5 s`!
+        app.pause_options_page = Some(super::PauseOptionsPage::Pacenotes);
+        app.menu.hud_config.pacenote_stack_count = 1;
+        app.pause_options_selected = 6;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowLeft));
+        assert_eq!(app.menu.hud_config.pacenote_stack_count, 0, "PT-R1-A6-3: Pause PN_STACK must allow 0");
+        app.menu.pacenote_lead_s = 2.0;
+        app.pause_options_selected = 7;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowRight));
+        assert!((app.menu.pacenote_lead_s - 2.5).abs() < 1e-4, "PT-R1-A6-3: Pause CALLOUTD must step by 0.5s");
+
+        // `PT-R1-A2-2`: `resimulate_rpl_to_recording` on vanilla v7 `Ghosts/demo1.rpl` resolves stock `s_i2003`
+        // (not NGP GDA WRC2003) when `cli.physics` is `None`, keeping trajectory faithful (`> 200 m`)!
+        if let Ok(demo_bytes) = rbr_formats::vfs::read_rbz_entry(&root.join("ghosts.rbz"), "Ghosts/demo1.rpl")
+            && let Ok(demo_rpl) = rbr_formats::replay::RplReplayFile::parse(&demo_bytes)
+        {
+            let mut dcli = super::CliArgs::desktop_defaults();
+            dcli.game_root = root.clone();
+            dcli.saves_dir = tmp_saves.clone();
+            dcli.physics = None;
+            let demo_rec = super::resimulate_rpl_to_recording(&dcli, &demo_rpl, "demo1")
+                .expect("resimulate vanilla demo1.rpl");
+            assert!(
+                demo_rec.header.physics_pack.contains("stock"),
+                "PT-R1-A2-2: vanilla v7 demo1.rpl must resolve stock pack, got '{}'",
+                demo_rec.header.physics_pack
+            );
+            let dist_m: f32 = demo_rec
+                .frames
+                .windows(2)
+                .map(|w| (glam::Vec3::from(w[1].car_origin_phys) - glam::Vec3::from(w[0].car_origin_phys)).length())
+                .sum();
+            assert!(
+                dist_m > 200.0,
+                "PT-R1-A2-2: vanilla v7 demo1.rpl on stock s_i2003 must travel >200m, got {dist_m:.1}m"
+            );
+        }
+        // Replay Camera (`GM[28]` 4 items: CH_CAM, CAM_ANGLE, VW_ANGLE, CAM_RADIUS) & Replay Telemetry (`GM[10]` 2 items).
+        app.pause_options_page = Some(super::PauseOptionsPage::ReplayCamera);
+        app.pause_options_selected = 1; // CAM_ANGLE
+        let ov_rc = app.build_pause_overlay().expect("pause replay camera overlay");
+        assert_eq!(ov_rc.options_panel.as_ref().unwrap().items.len(), 4);
+        let ang_before = app.menu.camera_settings.angle_deg;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowRight));
+        assert!((app.menu.camera_settings.angle_deg - (ang_before + 1.0).min(16.0)).abs() < 1e-3);
+        app.pause_options_page = Some(super::PauseOptionsPage::ReplayTelemetry);
+        app.pause_options_selected = 1; // C_TELEMETRY
+        let ov_rt = app.build_pause_overlay().expect("pause replay telemetry overlay");
+        assert_eq!(ov_rt.options_panel.as_ref().unwrap().items.len(), 2);
+        let ctel_before = app.menu.display_plugins.gauger_config.visible_in_replays;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.menu.display_plugins.gauger_config.visible_in_replays, !ctel_before);
         app.pause_options_page = None;
         app.menu.open = false;
 
@@ -38766,6 +40074,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None,
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: false,
             dash_mode: super::HudDashMode::Off,
@@ -39079,6 +40391,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             active_pacenote_voice: None,
             is_hotseat_replay: false,
             school_demo_lesson: None, // Free Replay (NOT Hotseat!)
+            part2d_config: rbr_formats::ini::Part2DConfig::default(),
+            skidmark_table: None,
+            dls_emitters: Vec::new(),
+            weather_daemon: rbr_gameplay::DynamicWeatherDaemon::new(0, None, 1),
             replay_just_seeked: true,
             show_hud: false,
             dash_mode: super::HudDashMode::Off,
@@ -40064,6 +41380,545 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "A6-O5-1: try_launch_attract_demo must reset stale ActiveRunMode::RallySchool -> SingleStage"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn full_game_outer_r6_a6_1_2_3_rpl_weather_season_rbc_sync_and_profile_school_medals() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("physics.rbz").is_file() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_outer_r6_a6_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        // 1. `A6-O6-1`: `RplHeaderWeather` decodes native `.rpl` sky, cloud, weather, tod,
+        //    surface_age (New/Normal/Worn), surface_cond, float RainAmount, and temp, while
+        //    ignoring legacy clean-room integer Hz tags (`30..=600`) in `metadata_words[4]`.
+        let mut rpl = rbr_formats::replay::RplReplayFile {
+            checksum: 0,
+            declared_size: 0,
+            version: 8,
+            name: "test".to_string(),
+            stage_id: 41,
+            car_slot: 0,
+            weather_mode: 2,                                      // sky = E
+            surface_mode: 3,                                      // cloud = heavycloud -> wind 1.0
+            metadata_words: [
+                9,                                                // HeavyFog
+                2,                                                // tod = Evening
+                2,                                                // surface_age = Worn
+                1,                                                // surface_cond = Damp
+                45.0f32.to_bits(),                                // RainAmount = 45.0%
+                (-8.0f32).to_bits(),                              // temperature_c = -8.0 C
+            ],
+            total_frames: 1,
+            packets: Vec::new(),
+            has_damage_block: false,
+            damage_snapshot: None,
+            replay_info: [0.0; 6],
+            embedded_setup_lsp: None,
+            mr_replay_trailer: None,
+            wet_water_override: None,
+            input_hz_override: None,
+        };
+        let wx = super::RplHeaderWeather::from_rpl(&rpl);
+        assert_eq!(wx.stage_wear(), rbr_formats::StageWear::Worn);
+        assert_eq!(
+            super::retail_weather_to_preset_kind(wx.weather, wx.cloud),
+            rbr_formats::ini::WeatherPresetKind::HeavyFog
+        );
+        // `R1-A6-1`: verify exact retail `0x004a9430..0x004a95d7` weather enum `0..=9` mapping
+        // (`2=norain -> Overcast`, `3=lightrain -> LightRain`, `4=heavyrain -> HeavyRain`,
+        //  `5=nosnow -> Overcast`, `6=lightsnow`, `7=heavysnow`, `8=lightfog`, `9=heavyfog`)
+        // and inverse `HeavyRain -> (4, 3)`.
+        assert_eq!(
+            super::retail_weather_to_preset_kind(2, 2),
+            rbr_formats::ini::WeatherPresetKind::Overcast
+        );
+        assert_eq!(
+            super::retail_weather_to_preset_kind(3, 3),
+            rbr_formats::ini::WeatherPresetKind::LightRain
+        );
+        assert_eq!(
+            super::retail_weather_to_preset_kind(4, 3),
+            rbr_formats::ini::WeatherPresetKind::HeavyRain
+        );
+        assert_eq!(
+            super::retail_weather_to_preset_kind(5, 3),
+            rbr_formats::ini::WeatherPresetKind::Overcast
+        );
+        assert_eq!(
+            super::retail_weather_to_preset_kind(8, 2),
+            rbr_formats::ini::WeatherPresetKind::LightFog
+        );
+        assert_eq!(
+            super::preset_kind_to_retail_weather_and_cloud(
+                rbr_formats::ini::WeatherPresetKind::HeavyRain
+            ),
+            (4, 3)
+        );
+        // `R1-A6-3`: explicit `--condition` and `--wear` CLI overrides survive `wx.apply_to_daemon`.
+        {
+            let mut rcli_ov = test_cli_args(root.clone());
+            rcli_ov.condition = "wet".to_string();
+            rcli_ov.condition_explicit = true;
+            rcli_ov.wear = rbr_formats::StageWear::Worn;
+            rcli_ov.wear_explicit = true;
+            rcli_ov.no_audio = true;
+            let rec_ov = rbr_formats::replay::ReplayRecording {
+                header: rbr_formats::replay::ReplayHeader {
+                    stage_spec: "Maps/track-41_M".to_string(),
+                    car_path: "Cars/xsara/xsara.sgc".to_string(),
+                    ..Default::default()
+                },
+                frames: vec![rbr_formats::replay::ReplayFrame {
+                    time_s: 0.0,
+                    car_origin_phys: [0.0; 3],
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    speed_kmh: 0.0,
+                    engine_rpm: 1000.0,
+                    gear_idx: 1,
+                    surface_id: 0,
+                    flags: 0,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    steer: 0.0,
+                    handbrake: 0.0,
+                    wheel_steer: [0.0; 4],
+                    wheel_spin: [0.0; 4],
+                    wheel_jounce: [0.0; 4],
+                }],
+            };
+            let dry_wx = super::RplHeaderWeather {
+                sky: 0,
+                cloud: 0,
+                weather: 0,
+                tod: 1,
+                surface_age: 0,
+                surface_cond: 0,
+                rain_amount_pct: Some(0.0),
+                temperature_c: Some(20.0),
+            };
+            let cache = super::AssetCache::new(64 * 1024 * 1024);
+            let (_s_ov, rrig_ov) =
+                super::build_replay_scene_from_recording_prepared_with_rpl_weather(
+                    &rcli_ov,
+                    rec_ov,
+                    "OV",
+                    "dry",
+                    Some(&dry_wx),
+                    None,
+                    &cache,
+                    None,
+                    &mut |_, _| {},
+                    None,
+                )
+                .expect("build replay with explicit condition/wear");
+            assert_eq!(
+                rrig_ov.weather_daemon.surface_cond, 2,
+                "R1-A6-3: explicit --condition wet must not be overwritten by .rpl dry header"
+            );
+            assert_eq!(
+                rrig_ov.weather_daemon.surface_age, 2,
+                "R1-A6-3: explicit --wear worn must not be overwritten by .rpl new header"
+            );
+        }
+        assert_eq!(wx.rain_amount_pct, Some(45.0));
+        assert_eq!(wx.temperature_c, Some(-8.0));
+        let mut wd = rbr_gameplay::DynamicWeatherDaemon::new(41, None, 1);
+        wx.apply_to_daemon(&mut wd);
+        assert_eq!(wd.weather, 9);
+        assert_eq!(wd.cloud, 3);
+        assert!((wd.precip_intensity_01() - 0.45).abs() < 1e-4);
+        assert!((wd.wind_audio_level() - 1.0).abs() < 1e-6);
+        assert_eq!(wd.clock_hour, 17.0);
+        // Legacy integer Hz tag `100` in `metadata_words[4]` must not decode as float RainAmount.
+        rpl.metadata_words[4] = 100;
+        assert_eq!(super::RplHeaderWeather::from_rpl(&rpl).rain_amount_pct, None);
+
+        // 2. `A6-O6-2`: `DynamicWeatherDaemon::is_snow_precip()` matches retail `RBR!0x004a9e60`
+        //    (`6 = LightSnow`, `7 = HeavySnow`), and `sync_scene_and_rig_from_weather_daemon`
+        //    propagates Season snowstorms & RBC Track 53 dry-road light rain into `scene.atmosphere`,
+        //    `rig.weather_preset`, `stage_collision.wet_weather_active`, and `sim.state.road_wetness`.
+        let mut wd_snow = rbr_gameplay::DynamicWeatherDaemon::new(53, None, 1);
+        wd_snow.weather = 5;
+        assert!(!wd_snow.is_snow_precip());
+        wd_snow.weather = 6;
+        assert!(wd_snow.is_snow_precip());
+        wd_snow.weather = 7;
+        assert!(wd_snow.is_snow_precip());
+
+        let mut cli = super::CliArgs::desktop_defaults();
+        cli.game_root = root.clone();
+        cli.stage = Some("Maps/track-41_M".to_string());
+        cli.car = Some("Cars/xsara/xsara.sgc".to_string());
+        cli.condition = "dry".to_string();
+        cli.no_audio = true;
+        cli.no_countdown = true;
+        cli.drive = true;
+        let (mut scene, rig_opt) = super::build_scene_and_rig(&cli, None).expect("build drive rig");
+        let mut rig = rig_opt.expect("rig");
+        let mut menu = super::LauncherMenu::new(&root, tmp_saves.clone(), None, None, "dry", false, true);
+        // RBC Track 53 (`weather=3 LightRain, rain=10%, surface_cond=0 dry, cloud=1`).
+        menu.active_run_mode = super::ActiveRunMode::RichardBurnsChallenge { stage_id: 53 };
+        assert!(super::configure_rig_rules_for_menu(&mut rig, &menu));
+        super::sync_scene_and_rig_from_weather_daemon(&root, &mut scene, &mut rig);
+        assert_eq!(rig.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::LightRain);
+        assert!((rig.weather_daemon.precip_intensity_01() - 0.10).abs() < 1e-4);
+        assert!((rig.weather_daemon.wind_audio_level() - 0.50).abs() < 1e-6);
+        assert!(rig.sim.state.wiper_active, "A6-O6-2: RBC Track 53 10% rain must enable wipers");
+        assert!(
+            !rig.stage_collision.wet_weather_active(),
+            "A6-O6-2: RBC Track 53 has surface_cond=0 (dry road) -> wet_weather_active must stay false"
+        );
+        // Season snowstorm override (`weather=7 HeavySnow, precip=85%, temp=-10 C, surface_cond=2`).
+        rig.weather_daemon.weather = 7;
+        rig.weather_daemon.cloud = 3;
+        rig.weather_daemon.surface_cond = 2;
+        rig.weather_daemon.temperature_c = -10.0;
+        rig.weather_daemon.set_precip_ramp(85.0, 85.0, 300.0);
+        super::sync_scene_and_rig_from_weather_daemon(&root, &mut scene, &mut rig);
+        assert_eq!(rig.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
+        assert!(rig.weather_daemon.is_snow_precip());
+        assert_eq!(scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
+        assert!(rig.sim.state.headlights_on);
+        assert!(rig.stage_collision.wet_weather_active());
+
+        // `R1-A6-4`, `R2-A6-1`, `R3-A6-1`, `R3-A6-2`: verify `trigger_full_restart` restores
+        // exact live physics `ambient_temp_offset_k` (observed via stepped `powertrain.clutch_temp_k`),
+        // `road_wetness`, preset, atmosphere, wipers, wet-water flag, AND stays synchronized with
+        // live `KeyT` `night_dusk` toggles across `Clear+dry`, `HeavySnow+dry`, and `Clear+wet`.
+        {
+            let step_once_temp_k = |rig: &mut super::DrivingRig| -> f32 {
+                rig.sim
+                    .step_fixed(&rig.stage_collision, rbr_physics::CarInputs::default(), 1.0 / 300.0);
+                rig.sim.powertrain.clutch_temp_k
+            };
+
+            let mut cli_rst = test_cli_args(root.clone());
+            cli_rst.stage = Some("Maps/track-41_M".to_string());
+            cli_rst.car = Some("Cars/xsara/xsara.sgc".to_string());
+            cli_rst.condition = "dry".to_string();
+            cli_rst.weather = Some(rbr_formats::ini::WeatherPresetKind::Clear);
+            cli_rst.no_audio = true;
+            cli_rst.no_countdown = true;
+            cli_rst.drive = true;
+            let (s_rst, mut r_rst) = super::build_scene_and_rig(&cli_rst, None).expect("build clear rig");
+            let init_clear_temp_k = step_once_temp_k(r_rst.as_mut().unwrap());
+            let mut app_rst = make_headless_viewer_app(&root, tmp_saves.clone(), cli_rst, r_rst, None);
+            app_rst.scene = s_rst;
+            // Simulate `KeyB` mutating live weather to HeavyRain + `KeyT` cycling to Night (`0.94`).
+            {
+                let rig_m = app_rst.rig.as_mut().unwrap();
+                let heavy = super::load_track_weather_preset(
+                    &root,
+                    &rig_m.stage_spec,
+                    rbr_formats::ini::WeatherPresetKind::HeavyRain,
+                    0.0,
+                );
+                app_rst.scene.atmosphere.apply_weather_preset(&heavy);
+                rig_m.sim.set_wipers(true);
+                rig_m.sim.set_headlights(true);
+                rig_m.sim.set_weather_conditions(0.95, -5.0);
+                rig_m.stage_collision.set_wet_weather_active(true);
+                rig_m.weather_daemon.weather = 4;
+                rig_m.weather_daemon.cloud = 3;
+                rig_m.weather_daemon.set_precip_ramp(100.0, 100.0, 0.0);
+                rig_m.weather_preset = heavy;
+                rig_m.night_dusk = 0.94;
+                rig_m.headlights_auto_night = false;
+                rig_m.headlights_auto_weather = true;
+            }
+            app_rst.trigger_full_restart();
+            {
+                let rig_after = app_rst.rig.as_mut().unwrap();
+                assert_eq!(rig_after.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::Clear);
+                assert_eq!(app_rst.scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::Clear);
+                assert!(!rig_after.sim.state.wiper_active, "R1-A6-4: restart must turn off KeyB wipers");
+                assert!(
+                    rig_after.sim.state.headlights_on
+                        && rig_after.headlights_auto_night
+                        && !rig_after.headlights_auto_weather,
+                    "R3-A6-1 / R4-A6-2: Clear+dry restart at night_dusk=0.94 must keep auto-night ON and clear headlights_auto_weather"
+                );
+                assert!(!rig_after.stage_collision.wet_weather_active(), "R1-A6-4: restart must clear KeyB wet_weather_active");
+                assert!(rig_after.sim.state.road_wetness < 0.05, "R1-A6-4: restart must restore dry road_wetness");
+                let after_clear_temp_k = step_once_temp_k(rig_after);
+                assert!(
+                    (after_clear_temp_k - init_clear_temp_k).abs() < 1e-3,
+                    "R3-A6-2: Clear restart must restore live sim ambient temp ({init_clear_temp_k:.2} K), got {after_clear_temp_k:.2} K"
+                );
+                // Flip `KeyT` back to daylight (`0.0`) and restart -> headlights must turn OFF!
+                rig_after.night_dusk = 0.0;
+            }
+            app_rst.trigger_full_restart();
+            {
+                let rig_day = app_rst.rig.as_ref().unwrap();
+                assert!(
+                    !rig_day.sim.state.headlights_on
+                        && !rig_day.headlights_auto_night
+                        && !rig_day.headlights_auto_weather,
+                    "R3-A6-1 / R4-A6-2: restart after KeyT back to daylight must turn auto-night headlights OFF"
+                );
+            }
+
+            // `R2-A6-1`, `R3-A6-2`, `R4-A6-2`: `HeavySnow + dry` mutated via full `KeyB -> Clear`
+            // plus `KeyT -> night_dusk=0.94` then restarted must restore exact live `road_wetness`
+            // (`>= 0.80`), live `clutch_temp_k` (`-18 K` offset), `HeavySnow` preset/atmosphere,
+            // wipers, `headlights_auto_weather = true`, and `headlights_auto_night = false`.
+            let mut cli_snow = test_cli_args(root.clone());
+            cli_snow.stage = Some("Maps/track-41_M".to_string());
+            cli_snow.car = Some("Cars/xsara/xsara.sgc".to_string());
+            cli_snow.condition = "dry".to_string();
+            cli_snow.weather = Some(rbr_formats::ini::WeatherPresetKind::HeavySnow);
+            cli_snow.no_audio = true;
+            cli_snow.no_countdown = true;
+            cli_snow.drive = true;
+            let (s_snow, mut r_snow) = super::build_scene_and_rig(&cli_snow, None).expect("build HeavySnow rig");
+            let init_snow_wet = r_snow.as_ref().unwrap().sim.state.road_wetness;
+            let init_snow_temp_k = step_once_temp_k(r_snow.as_mut().unwrap());
+            assert!(
+                init_snow_wet >= 0.80 && (init_clear_temp_k - init_snow_temp_k - 18.0).abs() < 1e-2,
+                "R3-A6-2 setup: HeavySnow must start ~18 K colder than Clear ({init_snow_temp_k:.2} vs {init_clear_temp_k:.2})"
+            );
+            let mut app_snow = make_headless_viewer_app(&root, tmp_saves.clone(), cli_snow, r_snow, None);
+            app_snow.scene = s_snow;
+            {
+                let rig_m = app_snow.rig.as_mut().unwrap();
+                let clear_p = super::load_track_weather_preset(
+                    &root,
+                    &rig_m.stage_spec,
+                    rbr_formats::ini::WeatherPresetKind::Clear,
+                    0.0,
+                );
+                app_snow.scene.atmosphere.apply_weather_preset(&clear_p);
+                rig_m.weather_preset = clear_p;
+                rig_m.weather_daemon.weather = 0;
+                rig_m.weather_daemon.cloud = 0;
+                rig_m.weather_daemon.set_precip_ramp(0.0, 0.0, 0.0);
+                rig_m.sim.set_weather_conditions(0.0, 0.0);
+                rig_m.sim.set_wipers(false);
+                rig_m.sim.set_headlights(false);
+                rig_m.night_dusk = 0.94;
+                rig_m.headlights_auto_night = true;
+                rig_m.headlights_auto_weather = false;
+                rig_m.stage_collision.set_wet_weather_active(true);
+            }
+            app_snow.trigger_full_restart();
+            let rig_snow_after = app_snow.rig.as_mut().unwrap();
+            assert_eq!(rig_snow_after.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
+            assert_eq!(app_snow.scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
+            assert!(
+                (rig_snow_after.sim.state.road_wetness - init_snow_wet).abs() < 1e-5,
+                "R2-A6-1: HeavySnow+dry restart must restore exact road_wetness={init_snow_wet:.4}, got {:.4}",
+                rig_snow_after.sim.state.road_wetness
+            );
+            assert!(rig_snow_after.sim.state.wiper_active, "R2-A6-1: HeavySnow restart must restore wipers_on=true");
+            assert!(
+                rig_snow_after.sim.state.headlights_on
+                    && rig_snow_after.headlights_auto_weather
+                    && !rig_snow_after.headlights_auto_night,
+                "R4-A6-2: HeavySnow restart at night_dusk=0.94 must restore headlights_auto_weather=true and headlights_auto_night=false"
+            );
+            assert!(!rig_snow_after.stage_collision.wet_weather_active());
+            let after_snow_temp_k = step_once_temp_k(rig_snow_after);
+            assert!(
+                (after_snow_temp_k - init_snow_temp_k).abs() < 1e-3,
+                "R3-A6-2: HeavySnow restart must restore live sim ambient temp ({init_snow_temp_k:.2} K), got {after_snow_temp_k:.2} K"
+            );
+
+            // `R2-A6-1`, `R3-A6-2`, `R4-A6-1`: `Clear + condition=wet` mutated across ALL live
+            // weather/headlight/collision/daemon fields then restarted must restore exact initial
+            // `road_wetness` (`0.30`, not `0.95`), live `clutch_temp_k`, `Clear` preset & atmosphere,
+            // `weather_daemon`, wipers OFF, `wet_weather_active = true`, and wet-road `headlights_on` /
+            // `headlights_auto_weather = true` (proving `weather_wants_headlights` vs `Clear` preset).
+            let mut cli_cw = test_cli_args(root.clone());
+            cli_cw.stage = Some("Maps/track-41_M".to_string());
+            cli_cw.car = Some("Cars/xsara/xsara.sgc".to_string());
+            cli_cw.condition = "wet".to_string();
+            cli_cw.weather = Some(rbr_formats::ini::WeatherPresetKind::Clear);
+            cli_cw.no_audio = true;
+            cli_cw.no_countdown = true;
+            cli_cw.drive = true;
+            let (s_cw, mut r_cw) = super::build_scene_and_rig(&cli_cw, None).expect("build Clear+wet rig");
+            let init_cw_wet = r_cw.as_ref().unwrap().sim.state.road_wetness;
+            let init_cw_temp_k = step_once_temp_k(r_cw.as_mut().unwrap());
+            let mut app_cw = make_headless_viewer_app(&root, tmp_saves.clone(), cli_cw, r_cw, None);
+            app_cw.scene = s_cw;
+            {
+                let rig_m = app_cw.rig.as_mut().unwrap();
+                let heavy = super::load_track_weather_preset(
+                    &root,
+                    &rig_m.stage_spec,
+                    rbr_formats::ini::WeatherPresetKind::HeavyRain,
+                    0.0,
+                );
+                app_cw.scene.atmosphere.apply_weather_preset(&heavy);
+                rig_m.weather_preset = heavy;
+                rig_m.weather_daemon.weather = 4;
+                rig_m.weather_daemon.cloud = 3;
+                rig_m.weather_daemon.set_precip_ramp(100.0, 100.0, 0.0);
+                rig_m.sim.set_weather_conditions(0.95, -5.0);
+                rig_m.sim.set_wipers(true);
+                rig_m.sim.set_headlights(false);
+                rig_m.headlights_auto_weather = false;
+                rig_m.headlights_auto_night = true;
+                rig_m.stage_collision.set_wet_weather_active(false);
+            }
+            app_cw.trigger_full_restart();
+            let rig_cw_after = app_cw.rig.as_mut().unwrap();
+            assert_eq!(rig_cw_after.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::Clear);
+            assert_eq!(app_cw.scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::Clear);
+            assert_eq!(rig_cw_after.weather_daemon.weather, 0);
+            assert_eq!(rig_cw_after.weather_daemon.surface_cond, 2);
+            assert!(!rig_cw_after.sim.state.wiper_active);
+            assert!(
+                rig_cw_after.sim.state.headlights_on
+                    && rig_cw_after.headlights_auto_weather
+                    && !rig_cw_after.headlights_auto_night,
+                "R4-A6-1 / R4-A6-2: Clear+wet restart must re-enable wet-surface headlights_on & headlights_auto_weather"
+            );
+            assert!(
+                rig_cw_after.stage_collision.wet_weather_active(),
+                "R4-A6-1: Clear+wet restart must restore wet_weather_active=true"
+            );
+            assert!(
+                (rig_cw_after.sim.state.road_wetness - init_cw_wet).abs() < 1e-5,
+                "R2-A6-1: Clear+wet restart after KeyB must preserve exact initial road_wetness={init_cw_wet:.4}, got {:.4}",
+                rig_cw_after.sim.state.road_wetness
+            );
+            let after_cw_temp_k = step_once_temp_k(rig_cw_after);
+            assert!(
+                (after_cw_temp_k - init_cw_temp_k).abs() < 1e-3,
+                "R4-A6-1: Clear+wet restart must restore live sim ambient temp ({init_cw_temp_k:.2} K), got {after_cw_temp_k:.2} K"
+            );
+        }
+        // `R1-A6-2`: `try_launch_attract_demo` (`demo1.rpl`) forwards `.rpl` header weather
+        // (`cloud=1`, `tod=0`, `temp=15.0 C`) instead of passing `rpl_weather = None`.
+        {
+            let cli_demo = test_cli_args(root.clone());
+            let mut app_demo = make_headless_viewer_app(&root, tmp_saves.clone(), cli_demo, None, None);
+            assert!(app_demo.try_launch_attract_demo(), "R1-A6-2: attract demo1.rpl must launch");
+            let rrig = app_demo.replay_rig.as_ref().expect("attract replay_rig");
+            assert_eq!(rrig.weather_daemon.cloud, 1, "R1-A6-2: demo1.rpl header cloud=1 must apply");
+            assert_eq!(rrig.weather_daemon.tod, 0, "R1-A6-2: demo1.rpl header tod=0 must apply");
+            assert!((rrig.weather_daemon.temperature_c - 15.0).abs() < 1e-3, "R1-A6-2: demo1.rpl temp=15 C must apply");
+        }
+
+        // 3. `A6-O6-3`: Rally School medals sync bidirectionally with `DriverProfile::school_medals`
+        //    (`RBR!0x00599740`/`0x00599790`), immediately updating Trophy Room & `.pro` persistence,
+        //    and switching between Mulligatawny (`[4; 17]`) and a fresh profile isolates medals!
+        let fresh_driver = rbr_formats::profile::DriverProfile::new("SchoolTester");
+        menu.profiles.push(fresh_driver);
+        let tester_idx = menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut menu, tester_idx);
+        assert!(
+            menu.school.lessons.iter().all(|l| l.medal == rbr_gameplay::SchoolMedal::None),
+            "A6-O6-3: selecting fresh SchoolTester profile must zero Rally School medals"
+        );
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 2 }; // B3
+        let _ = menu.submit_finish_for_context_with_wear(
+            "Maps/track-83_M",
+            9.5,
+            0.0,
+            None,
+            None,
+            "Xsara",
+            Some("Cars/xsara/xsara.sgc"),
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            Some(Ok(rbr_gameplay::SchoolMedal::Silver)),
+            None,
+        );
+        assert_eq!(
+            menu.active_profile().unwrap().school_medals[2],
+            3,
+            "A6-O6-3: B3 Silver pass must persist retail grade 3 into active profile school_medals[2]"
+        );
+        assert!(
+            menu.trophy_cabinet.walls[0].shelves[1].slots[2].earned
+                && menu.trophy_cabinet.walls[0].shelves[1].slots[2].tier
+                    == rbr_gameplay::TrophyTier::Silver,
+            "A6-O6-3: Trophy Room must immediately show Silver certificate for B3"
+        );
+        // Create Mulligatawny (`school_medals = [4; 17]`) and switch to it -> all 17 lessons Gold!
+        let mut mull = rbr_formats::profile::DriverProfile::new("Mulligatawny");
+        let mull_path = tmp_saves.join("profiles").join(mull.canonical_rbr_filename(0));
+        let _ = mull.save_pro(&mull_path);
+        mull.source_path = Some(mull_path);
+        menu.profiles.push(mull);
+        let mull_idx = menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut menu, mull_idx);
+        assert!(
+            menu.school.lessons.iter().all(|l| l.medal == rbr_gameplay::SchoolMedal::Gold),
+            "A6-O6-3: switching to Mulligatawny must populate all 17 Rally School lessons with Gold"
+        );
+        assert_eq!(
+            menu.school.lessons[2].best_time_s, None,
+            "R1-A6-5: switching from SchoolTester to Mulligatawny must NOT leak B3 best_time_s"
+        );
+        // Switch to a brand-new profile -> zero medals (no leakage from Mulligatawny or school.ini)!
+        let fresh = rbr_formats::profile::DriverProfile::new("FreshDriver");
+        menu.profiles.push(fresh);
+        let fresh_idx = menu.profiles.len() - 1;
+        crate::retail_frontend::select_profile_by_index(&mut menu, fresh_idx);
+        assert!(
+            menu.school.lessons.iter().all(|l| l.medal == rbr_gameplay::SchoolMedal::None),
+            "A6-O6-3: switching to fresh profile must reset Rally School lessons to None"
+        );
+        assert_eq!(menu.school.lessons[2].best_time_s, None);
+        // `R1-A6-5`: FreshDriver passing B1 must NOT erase SchoolTester's persisted B3 best_time_s!
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 }; // B1
+        let _ = menu.submit_finish_for_context_with_wear(
+            "Maps/track-81_M",
+            12.0,
+            0.0,
+            None,
+            None,
+            "Xsara",
+            Some("Cars/xsara/xsara.sgc"),
+            None,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            None,
+            Some(Ok(rbr_gameplay::SchoolMedal::Gold)),
+            None,
+        );
+        crate::retail_frontend::select_profile_by_index(&mut menu, tester_idx);
+        assert_eq!(menu.school.lessons[2].medal, rbr_gameplay::SchoolMedal::Silver);
+        assert!(
+            menu.school.lessons[2]
+                .best_time_s
+                .is_some_and(|t| (t - 9.5).abs() < 1e-3),
+            "R1-A6-5: switching back to SchoolTester after FreshDriver passed B1 must preserve B3 best_time_s=9.5, got {:?}",
+            menu.school.lessons[2].best_time_s
+        );
+        assert_eq!(
+            menu.school.lessons[0].medal,
+            rbr_gameplay::SchoolMedal::Silver,
+            "R1-A6-5: FreshDriver's B1 Gold must not leak over SchoolTester's B3-backfilled B1 Silver"
+        );
+        assert_eq!(
+            menu.school.lessons[0].best_time_s,
+            None,
+            "R1-A6-5: FreshDriver's B1 best_time_s=12.0 must not leak into SchoolTester"
+        );
+        // `R2-A6-2`: per-profile sidecar path strips `.pro` cleanly (`SchoolTester.school.ini`,
+        // never `SchoolTester.pro.school.ini`).
+        assert!(
+            tmp_saves.join("profiles/SchoolTester.school.ini").is_file(),
+            "R2-A6-2: expected per-profile sidecar SchoolTester.school.ini"
+        );
+        assert!(
+            !tmp_saves.join("profiles/SchoolTester.pro.school.ini").is_file(),
+            "R2-A6-2: sidecar filename must not contain double .pro.school.ini suffix"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

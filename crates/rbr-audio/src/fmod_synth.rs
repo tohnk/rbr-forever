@@ -58,6 +58,9 @@ pub struct FmodEvalParams {
     pub gear: f32,
     pub distance_m: f32,
     pub cone_angle_deg: f32,
+    /// Listener-relative horizontal bearing in degrees (`-90° = hard left`, `0° = center`,
+    /// `+90° = hard right`; drives `BEFB 27` 3D `Pan` `matrix_3d` per `NgpFmodDaemon.exe!0x1400094b0`).
+    pub azimuth_deg: f32,
     pub state: f32,
     pub exhaustpop: f32,
     pub valve: f32,
@@ -82,6 +85,7 @@ impl FmodEvalParams {
             "gear" => self.gear,
             "distance" => self.distance_m,
             "event cone angle" => self.cone_angle_deg,
+            "azimuth" => self.azimuth_deg,
             "state" => self.state,
             "exhaustpop" => self.exhaustpop,
             "valve" => self.valve,
@@ -870,11 +874,10 @@ impl FmodVoiceLayer {
                     } else {
                         0.0
                     };
-                    let total_plays = if self.loop_count == 0 {
-                        1
-                    } else {
-                        self.loop_count as u32
-                    };
+                    // Exact `fmodstudio.dll!0x1800f762a..0x1800f76aa`, `0x1800f5e76..0x1800f5e85`
+                    // (`A3b-O6-1`): `loop_count >= 0` is the repeat count AFTER Play #1
+                    // (`0` -> 1 play, `1` -> 2 plays, `2` -> 3 plays).
+                    let total_plays = (self.loop_count as u32).saturating_add(1);
                     self.finite_state = FinitePlaybackState::Playing {
                         remaining_plays: total_plays,
                     };
@@ -1430,6 +1433,15 @@ struct FmodRuntimeBus {
     fader_live_bound: GateLiveBound,
     fader_gain: f32,
     fader_can_reopen: bool,
+}
+
+impl FmodRuntimeBus {
+    fn has_active_3d_pan(&self) -> bool {
+        self.pre_ops
+            .iter()
+            .chain(self.post_ops.iter())
+            .any(|op| matches!(op, RuntimeBusOp::Dsp(dsp) if dsp.has_active_3d_pan()))
+    }
 }
 
 fn is_foldable_8ch_conv_reverb(eff: &FmodBusEffect) -> bool {
@@ -3207,6 +3219,23 @@ pub struct FmodContinuousEvent {
 }
 
 impl FmodContinuousEvent {
+    /// True iff any bus or master DSP chain on this event contains an active 3D surround `Pan`
+    /// (`BEFB 27`, `mode == 2 && pan_blend > 0.0`, `A3b-O6-2`, `R1-A3b-4`).
+    #[must_use]
+    pub fn has_active_3d_pan(&self) -> bool {
+        self.master_pre_dsp.has_active_3d_pan()
+            || self.master_post_dsp.has_active_3d_pan()
+            || self.tracks.iter().any(FmodRuntimeBus::has_active_3d_pan)
+            || self.returns.iter().any(FmodRuntimeBus::has_active_3d_pan)
+    }
+
+    /// True iff this event's master bus contains an active `FMOD_DSP_PAN_MODE_MONO` (`mode == 0`)
+    /// output panner (`fmodstudio.dll!0x1800649f6`, `R1-A3b-2`).
+    #[must_use]
+    pub fn has_mono_output_pan(&self) -> bool {
+        self.master_pre_dsp.has_mono_output_pan() || self.master_post_dsp.has_mono_output_pan()
+    }
+
     /// Compiles an `FmodEventGraph` into a ready-to-render continuous event with full `GBUS` ->
     /// `RBUS` -> `MBUS`/`IBUS` routing prepared for `sample_rate`.
     #[must_use]
@@ -5078,6 +5107,16 @@ pub struct FmodDiscreteRuntime {
 }
 
 impl FmodDiscreteRuntime {
+    /// True iff any bus or master DSP chain on this discrete runtime contains an active 3D
+    /// surround `Pan` (`BEFB 27`, `mode == 2`, `A3b-O6-2`).
+    #[must_use]
+    pub fn has_active_3d_pan(&self) -> bool {
+        self.master_pre_dsp.has_active_3d_pan()
+            || self.master_post_dsp.has_active_3d_pan()
+            || self.tracks.iter().any(FmodRuntimeBus::has_active_3d_pan)
+            || self.returns.iter().any(FmodRuntimeBus::has_active_3d_pan)
+    }
+
     #[must_use]
     pub fn from_graph(
         ev: &FmodEventGraph,
@@ -5566,6 +5605,7 @@ impl FmodDiscreteRuntime {
             let mut vp = v.trigger_params;
             vp.distance_m = live.distance_m;
             vp.cone_angle_deg = live.cone_angle_deg;
+            vp.azimuth_deg = live.azimuth_deg;
             vp.car_speed_kmh = live.car_speed_kmh;
             vp.rpms = live.rpms;
             self.param_slewer.apply_current_slots(&mut vp);
@@ -5619,6 +5659,7 @@ impl FmodDiscreteRuntime {
         let mut p = self.last_trigger_params;
         p.distance_m = live.distance_m;
         p.cone_angle_deg = live.cone_angle_deg;
+        p.azimuth_deg = live.azimuth_deg;
         p.car_speed_kmh = live.car_speed_kmh;
         p.rpms = live.rpms;
         self.param_slewer.apply_current_slots(&mut p);
@@ -7082,6 +7123,11 @@ impl FmodBankSynth {
         self.last_eval.distance_m = sanitize_f32(params.camera_distance_m, 4.5).clamp(0.0, 1500.0);
         self.last_eval.cone_angle_deg =
             sanitize_f32(params.camera_cone_deg, 0.0).clamp(0.0, 180.0);
+        // `R1-A3b-1`: sync 3D listener azimuth before immediate discrete triggers (`backfire`/`blowoff`).
+        self.last_eval.azimuth_deg = sanitize_f32(params.source_pan, 0.0)
+            .clamp(-1.0, 1.0)
+            .asin()
+            .to_degrees();
     }
 
     /// Triggers authored `event:/gear_int` / `event:/gear_ext` directly in the stereo DSP runtime,
@@ -7401,6 +7447,8 @@ impl FmodBankSynth {
                 self.latched_battery = crank_bat;
             }
             let startup_val = if cranking && crank_bat > 0.0 { 1.0 } else { 0.0 };
+            let car_pan = sanitize_f32(params.source_pan, 0.0).clamp(-1.0, 1.0);
+            let car_az_deg = car_pan.asin().to_degrees();
             let mut eval = FmodEvalParams {
                 rpms: sanitize_f32(params.engine_rpm, 0.0).clamp(0.0, 20_000.0),
                 throttle: sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0),
@@ -7412,6 +7460,7 @@ impl FmodBankSynth {
                 gear: (self.last_gear_idx - 1) as f32,
                 distance_m: sanitize_f32(params.camera_distance_m, 4.5).clamp(0.0, 1500.0),
                 cone_angle_deg: sanitize_f32(params.camera_cone_deg, 0.0).clamp(0.0, 180.0),
+                azimuth_deg: car_az_deg,
                 startup: startup_val,
                 battery: self.latched_battery,
                 ..Default::default()
@@ -7456,20 +7505,27 @@ impl FmodBankSynth {
                 ev.update_targets_with_dt(eval, block_dt);
             }
             if let Some(ev) = &mut self.wind {
-                // `NgpFmodDaemon.exe!0x140009530..0x1400095a0` (`A3-O2-1`): `event:/wind` is
-                // non-3D/head-relative (`distance = 0.0`), so external/TV cameras do not roll off
-                // wind through its `BEFB 27` `FMOD Pan` DSP.
+                // `NgpFmodDaemon.exe!0x140009530..0x1400095a0` (`A3-O2-1`, `A3b-O6-2`): `event:/wind`
+                // is pinned to listener attributes (`distance = 0.0`, `azimuth = 0.0`), so external/TV
+                // cameras neither roll off nor pan wind through its `BEFB 27` `FMOD Pan` DSP.
                 let mut wind_eval = eval;
                 wind_eval.distance_m = 0.0;
+                wind_eval.azimuth_deg = 0.0;
                 ev.update_targets_with_dt(wind_eval, block_dt);
             }
             if let Some(ev) = &mut self.ignition {
                 ev.update_targets_with_dt(eval, block_dt);
             }
+            const DEFAULT_WHEEL_PAN_EVAL: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
             for (wi, w_ev) in self.wheels.iter_mut().enumerate() {
                 if let Some(ev) = w_ev {
                     let mut weval = eval;
                     weval.wheel_speed_kmh = wheel_speeds[wi];
+                    weval.azimuth_deg =
+                        sanitize_f32(params.wheel_pans[wi], DEFAULT_WHEEL_PAN_EVAL[wi])
+                            .clamp(-1.0, 1.0)
+                            .asin()
+                            .to_degrees();
                     ev.update_targets_with_dt(weval, block_dt);
                 }
             }
@@ -7491,6 +7547,22 @@ impl FmodBankSynth {
         let mut mix_l = 0.0f32;
         let mut mix_r = 0.0f32;
 
+        // Single fallback pan for the rare bank events that omit a 3D `BEFB 27` `Pan` DSP
+        // (`A3b-O6-2`), while `Pan`-equipped events (820 DSPs across 57/57 banks) keep their
+        // exact bank-authored 3D surround matrix and `event:/wind` stays listener-pinned.
+        // `R1-A3b-3`: follow smoothed `params.source_pan` continuously without snapping on
+        // `params.interior_view` flips during exterior->interior crossfades.
+        let car_pan = sanitize_f32(params.source_pan, 0.0).clamp(-1.0, 1.0);
+        let fb_pl = ((1.0 - car_pan) * 0.5).sqrt() * std::f32::consts::SQRT_2;
+        let fb_pr = ((1.0 + car_pan) * 0.5).sqrt() * std::f32::consts::SQRT_2;
+        let apply_fallback_pan = |l: f32, r: f32, has_3d_pan: bool| -> (f32, f32) {
+            if has_3d_pan {
+                (l, r)
+            } else {
+                (l * fb_pl, r * fb_pr)
+            }
+        };
+
         // `0x14000a4f0`: pause inactive interior/exterior event once crossfade finishes (freezes
         // phase!) independently of whether the opposite view's slot is populated.
         if !engine_paused {
@@ -7504,21 +7576,27 @@ impl FmodBankSynth {
             if let Some(ev) = &mut self.engine_ext
                 && ext_mix > 1e-4
             {
+                let has_pan = ev.has_active_3d_pan();
                 let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-                mix_l += l * ext_mix;
-                mix_r += r * ext_mix;
+                let (pl, pr) = apply_fallback_pan(l, r, has_pan);
+                mix_l += pl * ext_mix;
+                mix_r += pr * ext_mix;
             }
             if let Some(ev) = &mut self.turbo {
+                let has_pan = ev.has_active_3d_pan();
                 let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-                mix_l += l;
-                mix_r += r;
+                let (pl, pr) = apply_fallback_pan(l, r, has_pan);
+                mix_l += pl;
+                mix_r += pr;
             }
         }
 
         if let Some(ev) = &mut self.transmission {
+            let has_pan = ev.has_active_3d_pan();
             let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-            mix_l += l;
-            mix_r += r;
+            let (pl, pr) = apply_fallback_pan(l, r, has_pan);
+            mix_l += pl;
+            mix_r += pr;
         }
         if let Some(ev) = &mut self.wind
             && int_mix > 1e-4
@@ -7528,9 +7606,11 @@ impl FmodBankSynth {
             mix_r += r * int_mix;
         }
         if let Some(ev) = &mut self.ignition {
+            let has_pan = ev.has_active_3d_pan();
             let (l, r) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-            mix_l += l;
-            mix_r += r;
+            let (pl, pr) = apply_fallback_pan(l, r, has_pan);
+            mix_l += pl;
+            mix_r += pr;
         }
 
         // Discrete view-specific stereo+DSP runtimes (`gear_int/ext`, `backfire_int/ext`, `blowoff_int/ext`)
@@ -7557,18 +7637,22 @@ impl FmodBankSynth {
         }
         if ext_mix > 1e-4 {
             if let Some(rt) = self.gear_ext_rt.as_mut() {
+                let has_pan = rt.has_active_3d_pan();
                 let (l, r) = rt.next_stereo_sample(sr, doppler);
-                mix_l += l * ext_mix;
-                mix_r += r * ext_mix;
+                let (pl, pr) = apply_fallback_pan(l, r, has_pan);
+                mix_l += pl * ext_mix;
+                mix_r += pr * ext_mix;
             }
             if !engine_paused {
                 for rt in [self.backfire_ext_rt.as_mut(), self.blowoff_ext_rt.as_mut()]
                     .into_iter()
                     .flatten()
                 {
+                    let has_pan = rt.has_active_3d_pan();
                     let (l, r) = rt.next_stereo_sample(sr, doppler);
-                    mix_l += l * ext_mix;
-                    mix_r += r * ext_mix;
+                    let (pl, pr) = apply_fallback_pan(l, r, has_pan);
+                    mix_l += pl * ext_mix;
+                    mix_r += pr * ext_mix;
                 }
             }
         }
@@ -7576,17 +7660,27 @@ impl FmodBankSynth {
         // 4 independent `event:/wheel` voices with listener-relative 3D pan localization (`0x1400094b0`).
         // `NGP.dll!0x100b37b1..0x100b385a` + `NgpFmodDaemon.exe!0x14000a647..0x14000a747` (`A3-O4-2`):
         // wheel voices run continuously (zero airborne mute, zero synthetic `0.14` attenuation).
-        // Wheel indices: 0 = FL, 1 = FR, 2 = RL, 3 = RR.
+        // `A3b-O6-2` & `R1-A3b-2`: honor both 3D `Pan(mode=2)` (53/57 banks) AND explicit Mono
+        // Output `Pan(mode=0)` (4/57 banks: `306_maxi_B`, `BMW_M1_GrpB`, `BMW_M3_E30`,
+        // `Skoda_Fabia_R5_evo_L`), falling back with unity-center `SQRT_2` constant-power panning
+        // only when an event omits both.
         const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
         for (wi, w_ev) in self.wheels.iter_mut().enumerate() {
             if let Some(ev) = w_ev {
+                let has_pan = ev.has_active_3d_pan() || ev.has_mono_output_pan();
                 let (wl, wr) = ev.next_stereo_sample(sr, alpha_voice, doppler);
-                let wm = 0.5 * (wl + wr);
-                let pan = sanitize_f32(params.wheel_pans[wi], DEFAULT_WHEEL_PAN[wi]).clamp(-1.0, 1.0);
-                let pl = ((1.0 - pan) * 0.5).sqrt();
-                let pr = ((1.0 + pan) * 0.5).sqrt();
-                mix_l += wm * pl;
-                mix_r += wm * pr;
+                if has_pan {
+                    mix_l += wl;
+                    mix_r += wr;
+                } else {
+                    let wm = 0.5 * (wl + wr);
+                    let pan =
+                        sanitize_f32(params.wheel_pans[wi], DEFAULT_WHEEL_PAN[wi]).clamp(-1.0, 1.0);
+                    let pl = ((1.0 - pan) * 0.5).sqrt() * std::f32::consts::SQRT_2;
+                    let pr = ((1.0 + pan) * 0.5).sqrt() * std::f32::consts::SQRT_2;
+                    mix_l += wm * pl;
+                    mix_r += wm * pr;
+                }
             }
         }
 
@@ -11886,6 +11980,342 @@ mod unsorted_lookup_tests {
             (v_phases[0] - (ph_before + 20.0 / sr)).abs() < 1e-4,
             "R1-A3b-2: >8 LFO discrete voice must integrate smoothly in packed slot 0 (before={ph_before:.5}, after={:.5})",
             v_phases[0]
+        );
+    }
+
+    #[test]
+    fn a3b_o6_1_and_2_finite_loop_count_repeats_and_3d_pan_azimuth_spatialization() {
+        use rbr_formats::fmod_studio::FmodSampleRef;
+        let sr = 48_000.0f32;
+        let pcm = Arc::new(FmodPcmLoop {
+            sample_rate: sr,
+            samples: vec![0.5f32; 16],
+            stereo: None,
+            loop_start: 0.0,
+            loop_end: 16.0,
+            fade_len: 0.0,
+            has_explicit_loop_points: false,
+        });
+        let mut pool = HashMap::new();
+        pool.insert((0, 0), Arc::clone(&pcm));
+
+        // 1. `A3b-O6-1`: `loop_count = 2` is repeat count after Play #1 -> exact 3 plays (48 samples),
+        //    exhausting strictly after Play #3 (not after Play #2 = 32 samples).
+        let ev_loop2 = FmodEventGraph {
+            guid: FmodGuid::default(),
+            path: "event:/engine_ext".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "loop2".into(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: true,
+                range_gates: Vec::new(),
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                looping: true,
+                loop_count: 2,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            bus_effects: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+        let mut cont = FmodContinuousEvent::from_graph(&ev_loop2, &pool, sr).unwrap();
+        cont.update_targets_with_dt(FmodEvalParams::default(), 0.0);
+        let mut non_zero_samples = 0usize;
+        for _ in 0..80 {
+            let (l, _) = cont.next_stereo_sample(sr, 1.0, 1.0);
+            if l.abs() > 1e-4 {
+                non_zero_samples += 1;
+            }
+        }
+        assert_eq!(
+            non_zero_samples, 48,
+            "A3b-O6-1: loop_count=2 over 16-sample clip must play 3 times (48 samples), got {non_zero_samples}"
+        );
+
+        // 2. `A3b-O6-2`: `FmodEvalParams::azimuth_deg` drives `BEFB 27` 3D `Pan` (`mode == 2`),
+        //    steering hard right at `+90°` and hard left at `-90°` (previously stuck centered at 0°).
+        let pan_3d = FmodBusEffect {
+            guid: FmodGuid::default(),
+            dsp_type: 27,
+            bypassed: false,
+            kind: rbr_formats::fmod_studio::FmodDspEffectKind::Pan {
+                mode: 2,
+                stereo_position: 0.0,
+                surround_direction: 0.0,
+                surround_extent: 0.0,
+                surround_rotation: 0.0,
+                surround_lfe_level: 0.0,
+                stereo_surround_mode: 0,
+                stereo_separation: 60.0,
+                stereo_axis: 0.0,
+                enabled_speakers: 0xFFF,
+                rolloff: 1,
+                min_distance: 1.0,
+                max_distance: 200.0,
+                extent_mode: 1,
+                sound_size: 0.0,
+                min_extent: 0.0,
+                pan_blend: 1.0,
+                surround_speaker_mode: 3,
+            },
+            param_curves: Vec::new(),
+        };
+        let mut ev_pan = ev_loop2;
+        ev_pan.instruments[0].loop_count = -1;
+        ev_pan.master_post_effects.push(pan_3d);
+        let mut ev_rt = FmodContinuousEvent::from_graph(&ev_pan, &pool, sr).unwrap();
+        assert!(ev_rt.has_active_3d_pan());
+        let p_right = FmodEvalParams {
+            distance_m: 10.0,
+            azimuth_deg: 90.0,
+            ..Default::default()
+        };
+        ev_rt.update_targets_with_dt(p_right, 0.01);
+        let (mut rl, mut rr) = (0.0f32, 0.0f32);
+        for _ in 0..64 {
+            (rl, rr) = ev_rt.next_stereo_sample(sr, 1.0, 1.0);
+        }
+        assert!(
+            rr.abs() > 0.2 && rl.abs() < 1e-4,
+            "A3b-O6-2: azimuth_deg=+90 must pan hard right through 3D Pan DSP (L={rl:.5}, R={rr:.5})"
+        );
+        let p_left = FmodEvalParams {
+            distance_m: 10.0,
+            azimuth_deg: -90.0,
+            ..Default::default()
+        };
+        ev_rt.update_targets_with_dt(p_left, 0.01);
+        let (mut ll, mut lr) = (0.0f32, 0.0f32);
+        for _ in 0..64 {
+            (ll, lr) = ev_rt.next_stereo_sample(sr, 1.0, 1.0);
+        }
+        assert!(
+            ll.abs() > 0.2 && lr.abs() < 1e-4,
+            "A3b-O6-2: azimuth_deg=-90 must pan hard left through 3D Pan DSP (L={ll:.5}, R={lr:.5})"
+        );
+
+        // 3. `R1-A3b-1`: `FmodDiscreteRuntime::update_listener_bus_gains_with_dt` must propagate
+        //    live `azimuth_deg` onto active discrete voices/buses (moving car passing TV cam) and
+        //    `FmodBankSynth::sync_listener_from_params` must populate `last_eval.azimuth_deg`.
+        let mut drt = FmodDiscreteRuntime::from_graph(&ev_pan, &pool, sr).unwrap();
+        let trig_center = FmodEvalParams {
+            distance_m: 10.0,
+            azimuth_deg: 0.0,
+            ..Default::default()
+        };
+        assert!(drt.trigger(&trig_center, 0.0, 1.0));
+        let (mut cl, mut cr) = (0.0f32, 0.0f32);
+        for _ in 0..4 {
+            (cl, cr) = drt.next_stereo_sample(sr, 1.0);
+        }
+        assert!(
+            cl.abs() > 0.1 && (cl - cr).abs() < 1e-4,
+            "R1-A3b-1 setup: centered trigger must start balanced (L={cl:.5}, R={cr:.5})"
+        );
+        drt.update_listener_bus_gains_with_dt(&p_right, 0.01);
+        let (mut sl, mut sr_out) = (0.0f32, 0.0f32);
+        for _ in 0..4 {
+            (sl, sr_out) = drt.next_stereo_sample(sr, 1.0);
+        }
+        assert!(
+            sr_out.abs() > 0.1 && sl.abs() < 1e-4,
+            "R1-A3b-1: live azimuth_deg=+90 update must pan active discrete cue hard right (L={sl:.5}, R={sr_out:.5})"
+        );
+
+        // 4. `R1-A3b-4`: `has_active_3d_pan` reflects evaluated `(mode == 2 && pan_blend > 0.0)`
+        //    rather than static `!curves.is_empty()`.
+        let mut pan_curve_eff = ev_pan.master_post_effects[0].clone();
+        if let rbr_formats::fmod_studio::FmodDspEffectKind::Pan {
+            ref mut mode,
+            ref mut pan_blend,
+            ..
+        } = pan_curve_eff.kind
+        {
+            *mode = 0;
+            *pan_blend = 0.0;
+        }
+        pan_curve_eff.param_curves.push((
+            1000, // mode
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "rpm".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 1000.0, y: 2.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        ));
+        pan_curve_eff.param_curves.push((
+            1017, // pan_blend
+            rbr_formats::fmod_studio::FmodBoundCurve {
+                param_name: "rpm".to_string(),
+                curve: rbr_formats::fmod_studio::FmodCurve {
+                    points: vec![
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                        rbr_formats::fmod_studio::FmodCurvePoint { x: 1000.0, y: 1.0, shape: 0.0, point_type: 0 },
+                    ],
+                },
+                map: None,
+            },
+        ));
+        let mut chain = crate::dsp::StereoBusDspChain::from_effects_for_sr(&[pan_curve_eff.clone()], sr);
+        assert!(!chain.has_active_3d_pan(), "R1-A3b-4: mode=0/blend=0 with curves must NOT report active 3D pan");
+        assert!(chain.has_mono_output_pan(), "R1-A3b-2: mode=0 panner must report mono output pan");
+        chain.update_params(|name| if name == "rpm" { 1000.0 } else { 0.0 });
+        assert!(chain.has_active_3d_pan(), "R1-A3b-4: automated mode->2 + blend->1 must report active 3D pan");
+        assert!(!chain.has_mono_output_pan());
+        // `R2-A3b-1`: `StereoBusDspChain::reset()` restores baseline `cur_mode = 0` / `active_3d_pan = false`.
+        chain.reset();
+        assert!(!chain.has_active_3d_pan(), "R2-A3b-1: StereoBusDspChain::reset() must restore active_3d_pan=false");
+        assert!(chain.has_mono_output_pan(), "R2-A3b-1: StereoBusDspChain::reset() must restore cur_mode=0");
+        chain.update_params(|name| if name == "rpm" { 1000.0 } else { 0.0 });
+        assert!(chain.has_active_3d_pan());
+        chain.update_params(|_| 0.0);
+        assert!(!chain.has_active_3d_pan(), "R1-A3b-4: returning mode->0 + blend->0 must deactivate 3D pan");
+        // `R2-A3b-1`: verify mono `BusDspChain::has_active_3d_pan()` dynamic update + reset too.
+        let mut mono_chain = crate::dsp::BusDspChain::from_effects_for_sr(&[pan_curve_eff], sr);
+        assert!(!mono_chain.has_active_3d_pan());
+        mono_chain.update_params(&|name: &str| if name == "rpm" { 1000.0 } else { 0.0 });
+        assert!(mono_chain.has_active_3d_pan());
+        mono_chain.reset();
+        assert!(!mono_chain.has_active_3d_pan());
+
+        // 5. `R1-A3b-2` + `R2-A3b-1` + `R1-A3b-1` + `R1-A3b-3` on `BMW_M1_GrpB.bank` whose
+        //    `event:/wheel` has `has_active_3d_pan() == false` and `has_mono_output_pan() == true`
+        //    (genuinely discriminating `|| ev.has_mono_output_pan()` at `next_stereo_sample`).
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let bank_m1 = root.join("AudioFMOD/BMW_M1_GrpB.bank");
+        if bank_m1.is_file() {
+            let resolved_m1 = rbr_formats::fmod_studio::ResolvedFmodBank {
+                bank_name: "BMW_M1_GrpB".to_string(),
+                bank_path: bank_m1,
+                strings_path: Some(root.join("AudioFMOD/BMW_M1_GrpB.strings.bank")),
+                master_volume: 1.0,
+            };
+            let (mut sm1, _, _) = FmodBankSynth::load(&root, &resolved_m1).expect("load BMW_M1_GrpB.bank");
+            assert!(
+                sm1.wheels.iter().flatten().all(|w| !w.has_active_3d_pan() && w.has_mono_output_pan()),
+                "R2-A3b-1: BMW_M1_GrpB.bank event:/wheel has NO 3D Pan and MUST rely on has_mono_output_pan()"
+            );
+            let p_sync = AudioVehicleParams {
+                source_pan: 1.0,
+                camera_distance_m: 12.0,
+                ..AudioVehicleParams::default()
+            };
+            sm1.sync_listener_from_params(&p_sync);
+            assert!(
+                (sm1.last_eval.azimuth_deg - 90.0).abs() < 1e-3,
+                "R1-A3b-1: sync_listener_from_params must set azimuth_deg=+90, got {}",
+                sm1.last_eval.azimuth_deg
+            );
+            let p_wheel = AudioVehicleParams {
+                engine_rpm: 0.0,
+                engine_running: false,
+                starter_active: false,
+                brake: 1.0,
+                speed_mps: 28.0,
+                camera_distance_m: 3.0,
+                has_per_wheel_state: true,
+                wheel_speeds_kmh: [100.0, 0.0, 0.0, 0.0],
+                wheel_pans: [-1.0, 1.0, -1.0, 1.0],
+                interior_view: false,
+                ..AudioVehicleParams::default()
+            };
+            let mut sum_l = 0.0f64;
+            let mut sum_r = 0.0f64;
+            for i in 0..9600 {
+                let (l, r) = sm1.next_stereo_sample(&p_wheel, sr, 1.0);
+                if i >= 4800 {
+                    sum_l += f64::from(l * l);
+                    sum_r += f64::from(r * r);
+                }
+            }
+            let rms_l = (sum_l / 4800.0).sqrt();
+            let rms_r = (sum_r / 4800.0).sqrt();
+            assert!(
+                rms_l > 1e-4 && (rms_l - rms_r).abs() <= rms_l * 1e-4,
+                "R2-A3b-1: BMW_M1_GrpB mode=0-only event:/wheel must stay mono without wheel_pans override (L={rms_l:.5}, R={rms_r:.5})"
+            );
+        }
+        // `R1-A3b-3`: `apply_fallback_pan` must not snap to center on sample 0 of exterior->interior flip.
+        let mut ev_no_pan = ev_pan.clone();
+        ev_no_pan.master_post_effects.clear();
+        let mut s_fb = FmodBankSynth::from_engine_event(
+            "test_fb".to_string(),
+            FmodContinuousEvent::from_graph(&ev_no_pan, &pool, sr).unwrap(),
+        );
+        s_fb.engine_int = None;
+        s_fb.turbo = FmodContinuousEvent::from_graph(&ev_no_pan, &pool, sr);
+        let p_ext = AudioVehicleParams {
+            engine_running: true,
+            interior_view: false,
+            source_pan: 0.9,
+            ..AudioVehicleParams::default()
+        };
+        let mut p_int_cut = p_ext;
+        p_int_cut.interior_view = true;
+        let mut s_fb_cut = s_fb.clone();
+        let mut last_ext = (0.0f32, 0.0f32);
+        let mut last_cut = (0.0f32, 0.0f32);
+        for _ in 0..64 {
+            last_ext = s_fb.next_stereo_sample(&p_ext, sr, 1.0);
+            last_cut = s_fb_cut.next_stereo_sample(&p_int_cut, sr, 1.0);
+        }
+        assert!(
+            last_ext.1.abs() > last_ext.0.abs() * 2.0
+                && (last_cut.0 - last_ext.0).abs() < 1e-5
+                && (last_cut.1 - last_ext.1).abs() < 1e-5,
+            "R1-A3b-3: fallback pan must follow smoothed source_pan rather than snapping on interior_view flip: ext={last_ext:?}, cut={last_cut:?}"
+        );
+        // `R1-A3b-2`: wheel fallback pan (no 3D pan and no mono output pan) must preserve unity
+        // center gain (`SQRT_2`) at `pan == 0.0` (not `-3.01 dB`).
+        let mut s_wfb = FmodBankSynth::from_engine_event(
+            "test_wfb".to_string(),
+            FmodContinuousEvent::from_graph(&ev_no_pan, &pool, sr).unwrap(),
+        );
+        s_wfb.engine_int = None;
+        s_wfb.wheels[0] = FmodContinuousEvent::from_graph(&ev_no_pan, &pool, sr);
+        let p_w0 = AudioVehicleParams {
+            wheel_pans: [0.0; 4],
+            ..AudioVehicleParams::default()
+        };
+        let mut w_sample = (0.0f32, 0.0f32);
+        for _ in 0..64 {
+            w_sample = s_wfb.next_stereo_sample(&p_w0, sr, 1.0);
+        }
+        let mut ev_ref = FmodContinuousEvent::from_graph(&ev_no_pan, &pool, sr).unwrap();
+        ev_ref.update_targets_with_dt(FmodEvalParams::default(), 0.0);
+        let alpha_v = (1.0 - (-1.0 / (0.004 * f64::from(sr))).exp()) as f32;
+        let mut ref_sample = (0.0f32, 0.0f32);
+        for _ in 0..64 {
+            ref_sample = ev_ref.next_stereo_sample(sr, alpha_v, 1.0);
+        }
+        assert!(
+            ref_sample.0.abs() > 0.1
+                && (w_sample.0 - ref_sample.0).abs() < 1e-4
+                && (w_sample.1 - ref_sample.1).abs() < 1e-4,
+            "R1-A3b-2: fallback wheel pan at pan=0.0 must preserve unity gain (SQRT_2): got {w_sample:?} vs ref {ref_sample:?}"
         );
     }
 }

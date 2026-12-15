@@ -456,21 +456,43 @@ impl ReplayRecording {
                 });
             }
             prev_time_s = Some(time_s);
-            let car_origin_phys = r.read_vec3()?;
-            let orientation_xyzw = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-            let speed_kmh = r.read_f32()?;
-            let engine_rpm = r.read_f32()?;
+            let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let raw_pos = r.read_vec3()?;
+            let car_origin_phys = [fin(raw_pos[0]), fin(raw_pos[1]), fin(raw_pos[2])];
+            let raw_q = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let orientation_xyzw = if raw_q.iter().all(|v| v.is_finite()) {
+                raw_q
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            let speed_kmh = fin(r.read_f32()?);
+            let engine_rpm = fin(r.read_f32()?);
             let gear_idx = r.read_u8()?;
             let surface_id = r.read_u8()?;
             let flags = r.read_u8()?;
             let _pad = r.read_u8()?;
-            let throttle = r.read_f32()?;
-            let brake = r.read_f32()?;
-            let steer = r.read_f32()?;
-            let handbrake = r.read_f32()?;
-            let wheel_steer = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-            let wheel_spin = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-            let wheel_jounce = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let throttle = fin(r.read_f32()?);
+            let brake = fin(r.read_f32()?);
+            let steer = fin(r.read_f32()?);
+            let handbrake = fin(r.read_f32()?);
+            let wheel_steer = [
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+            ];
+            let wheel_spin = [
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+            ];
+            let wheel_jounce = [
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+                fin(r.read_f32()?),
+            ];
             frames.push(ReplayFrame {
                 time_s,
                 car_origin_phys,
@@ -737,7 +759,32 @@ impl ReplayRecording {
         if self.frames.is_empty() {
             return None;
         }
-        let sanitize_frame_wheels = |mut f: ReplayFrame| -> ReplayFrame {
+        let sanitize_frame_non_spin = |mut f: ReplayFrame| -> ReplayFrame {
+            let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+            f.car_origin_phys = [
+                fin(f.car_origin_phys[0]),
+                fin(f.car_origin_phys[1]),
+                fin(f.car_origin_phys[2]),
+            ];
+            if !f.orientation_xyzw.iter().all(|v| v.is_finite()) {
+                f.orientation_xyzw = [0.0, 0.0, 0.0, 1.0];
+            }
+            f.speed_kmh = fin(f.speed_kmh);
+            f.engine_rpm = fin(f.engine_rpm);
+            f.throttle = fin(f.throttle);
+            f.brake = fin(f.brake);
+            f.steer = fin(f.steer);
+            f.handbrake = fin(f.handbrake);
+            for v in &mut f.wheel_steer {
+                *v = fin(*v);
+            }
+            for v in &mut f.wheel_jounce {
+                *v = fin(*v);
+            }
+            f
+        };
+        let sanitize_frame_all = |f: ReplayFrame| -> ReplayFrame {
+            let mut f = sanitize_frame_non_spin(f);
             for v in &mut f.wheel_spin {
                 if !v.is_finite() {
                     *v = 0.0;
@@ -746,18 +793,18 @@ impl ReplayRecording {
             f
         };
         if !t_s.is_finite() || self.frames.len() == 1 || t_s <= self.frames[0].time_s {
-            return Some(sanitize_frame_wheels(self.frames[0]));
+            return Some(sanitize_frame_all(self.frames[0]));
         }
         let last = *self.frames.last()?;
         if t_s >= last.time_s {
-            return Some(sanitize_frame_wheels(last));
+            return Some(sanitize_frame_all(last));
         }
         let idx = self
             .frames
             .partition_point(|f| f.time_s < t_s)
             .saturating_sub(1);
-        let a = self.frames[idx];
-        let b = self.frames[(idx + 1).min(self.frames.len() - 1)];
+        let a = sanitize_frame_non_spin(self.frames[idx]);
+        let b = sanitize_frame_non_spin(self.frames[(idx + 1).min(self.frames.len() - 1)]);
         let span = (b.time_s - a.time_s).max(1e-5);
         let t = ((t_s - a.time_s) / span).clamp(0.0, 1.0);
 
@@ -770,7 +817,7 @@ impl ReplayRecording {
         let jump_m = (dx * dx + dy * dy + dz * dz).sqrt();
         let teleport_jump = jump_m.is_finite() && jump_m > 25.0 && jump_m > span * 120.0;
         if b.is_pose_reset() || teleport_jump {
-            let mut snapped = sanitize_frame_wheels(if t < 0.5 { a } else { b });
+            let mut snapped = sanitize_frame_all(if t < 0.5 { a } else { b });
             snapped.time_s = t_s;
             return Some(snapped);
         }
@@ -844,9 +891,12 @@ impl ReplayRecording {
             };
             lerp4(qa_raw, bq)
         };
-        let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
-            .sqrt()
-            .max(1e-6);
+        let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        let orientation_xyzw = if qlen.is_finite() && qlen > 1e-6 {
+            [q[0] / qlen, q[1] / qlen, q[2] / qlen, q[3] / qlen]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
 
         let unwrapped_pair = a.has_unwrapped_wheel_spin() && b.has_unwrapped_wheel_spin();
         let lerp_angle_wrap = |wi: usize| -> f32 {
@@ -879,7 +929,7 @@ impl ReplayRecording {
         Some(ReplayFrame {
             time_s: t_s,
             car_origin_phys: lerp3(a.car_origin_phys, b.car_origin_phys),
-            orientation_xyzw: [q[0] / qlen, q[1] / qlen, q[2] / qlen, q[3] / qlen],
+            orientation_xyzw,
             speed_kmh: lerp(a.speed_kmh, b.speed_kmh),
             engine_rpm: lerp(a.engine_rpm, b.engine_rpm),
             gear_idx: if t < 0.5 { a.gear_idx } else { b.gear_idx },
@@ -5752,5 +5802,62 @@ mod tests {
         assert_eq!(car.car_damage_signals.len(), 1);
         assert_eq!(car.car_damage_signals[0].payload[0], 0xBB);
         assert_eq!(car.gear_events, vec![gear_ev]);
+    }
+
+    #[test]
+    fn a1_o6_7_sample_at_and_parse_sanitize_all_nonfinite_frame_fields() {
+        let bad_frame = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [f32::NAN, f32::INFINITY, 1.0],
+            orientation_xyzw: [f32::NAN, 0.0, 0.0, 1.0],
+            speed_kmh: f32::NAN,
+            engine_rpm: f32::NEG_INFINITY,
+            gear_idx: 2,
+            surface_id: 0,
+            flags: 0,
+            throttle: f32::NAN,
+            brake: f32::INFINITY,
+            steer: f32::NAN,
+            handbrake: f32::NAN,
+            wheel_steer: [f32::NAN; 4],
+            wheel_spin: [f32::NAN; 4],
+            wheel_jounce: [f32::INFINITY; 4],
+        };
+        let good_frame = ReplayFrame {
+            time_s: 1.0,
+            car_origin_phys: [10.0, 20.0, 3.0],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 80.0,
+            engine_rpm: 4000.0,
+            gear_idx: 2,
+            surface_id: 0,
+            flags: 0,
+            throttle: 0.5,
+            brake: 0.0,
+            steer: 0.2,
+            handbrake: 0.0,
+            wheel_steer: [0.1; 4],
+            wheel_spin: [2.0; 4],
+            wheel_jounce: [0.05; 4],
+        };
+        let rec = ReplayRecording {
+            header: ReplayHeader::default(),
+            frames: vec![bad_frame, good_frame],
+        };
+        for t in [0.0, 0.5, 1.0] {
+            let s = rec.sample_at(t).expect("sample");
+            assert!(s.car_origin_phys.iter().all(|v| v.is_finite()), "t={t}: pos");
+            assert!(s.orientation_xyzw.iter().all(|v| v.is_finite()), "t={t}: quat");
+            assert!(s.speed_kmh.is_finite() && s.engine_rpm.is_finite());
+            assert!(s.throttle.is_finite() && s.brake.is_finite() && s.steer.is_finite() && s.handbrake.is_finite());
+            assert!(s.wheel_steer.iter().all(|v| v.is_finite()));
+            assert!(s.wheel_spin.iter().all(|v| v.is_finite()));
+            assert!(s.wheel_jounce.iter().all(|v| v.is_finite()));
+        }
+        // Round-trip via `encode`/`parse` also sanitizes non-finite fields at decode time.
+        let encoded = rec.encode();
+        let reparsed = ReplayRecording::parse(&encoded).expect("parse encoded");
+        assert!(reparsed.frames[0].car_origin_phys.iter().all(|v| v.is_finite()));
+        assert_eq!(reparsed.frames[0].orientation_xyzw, [0.0, 0.0, 0.0, 1.0]);
     }
 }

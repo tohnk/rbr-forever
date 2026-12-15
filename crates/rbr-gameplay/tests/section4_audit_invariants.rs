@@ -1614,10 +1614,11 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
 
     let run_with_flag = |flag_at_601: u8| {
         let mut rec = RplInputRecorder::new();
-        for _ in 0..600 {
+        for step in 0..600 {
             rec.push_frame(
                 RplControlFrame {
                     throttle: 1.0,
+                    flags: if step == 0 { RPL_FLAG_SHIFT_UP } else { 0 },
                     ..RplControlFrame::default()
                 },
                 [0.0; 3],
@@ -1671,11 +1672,12 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
     let run_stationary_cfh = |with_cfh: bool| {
         let mut rec = RplInputRecorder::new();
         // Accelerate with steering to drift laterally off centerline (`x != 0`, `y < -15`).
-        for _ in 0..450 {
+        for step in 0..450 {
             rec.push_frame(
                 RplControlFrame {
                     throttle: 1.0,
                     steer: 0.35,
+                    flags: if step == 0 { RPL_FLAG_SHIFT_UP } else { 0 },
                     ..RplControlFrame::default()
                 },
                 [0.0; 3],
@@ -1734,6 +1736,12 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
     //     output (final fingerprint, trajectory hash, and recovery pose) AND that delayed
     //     recovery actually fires on `rep > 0` (differing from a plain no-`0x20` run)!
     {
+        let accel_shift_ctrl = RplControlFrame {
+            throttle: 1.0,
+            steer: 0.35,
+            flags: RPL_FLAG_SHIFT_UP,
+            ..RplControlFrame::default()
+        };
         let accel_ctrl = RplControlFrame {
             throttle: 1.0,
             steer: 0.35,
@@ -1761,7 +1769,12 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
         // on tick 1..3.
         let probe_rpl = make_rpl(vec![
             RplInputPacket {
-                repeat_count: 150,
+                repeat_count: 1,
+                state_crc8: 0,
+                inputs: accel_shift_ctrl.quantize(),
+            },
+            RplInputPacket {
+                repeat_count: 149,
                 state_crc8: 0,
                 inputs: accel_ctrl.quantize(),
             },
@@ -1795,7 +1808,12 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
         let run_rle_split = |cfh_splits: &[u16], use_cfh: bool| {
             let mut pkts = vec![
                 RplInputPacket {
-                    repeat_count: 150,
+                    repeat_count: 1,
+                    state_crc8: 0,
+                    inputs: accel_shift_ctrl.quantize(),
+                },
+                RplInputPacket {
+                    repeat_count: 149,
                     state_crc8: 0,
                     inputs: accel_ctrl.quantize(),
                 },
@@ -2500,7 +2518,8 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     );
     assert_eq!(res_up_coal.summary.shift_events, 2, "two expanded SHIFT_UP ticks must execute 2 upshifts");
     assert_eq!(res_up_split.summary.shift_events, 2);
-    assert_eq!(res_up_coal.summary.final_fingerprint.gear_idx, 4);
+    // Retail `CDriveState::ctor` spawns in Neutral (`1`); 2 upshifts reach 2nd gear (`3`).
+    assert_eq!(res_up_coal.summary.final_fingerprint.gear_idx, 3);
     assert_eq!(res_up_coal.summary.final_fingerprint, res_up_split.summary.final_fingerprint);
     assert_eq!(res_up_coal.summary.trajectory_hash_u64, res_up_split.summary.trajectory_hash_u64);
 
@@ -2540,7 +2559,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         &opts,
     );
     assert_eq!(res_dn_coal.summary.shift_events, 4);
-    assert_eq!(res_dn_coal.summary.final_fingerprint.gear_idx, 2);
+    assert_eq!(res_dn_coal.summary.final_fingerprint.gear_idx, 1);
     assert_eq!(res_dn_coal.summary.final_fingerprint, res_dn_split.summary.final_fingerprint);
     assert_eq!(res_dn_coal.summary.trajectory_hash_u64, res_dn_split.summary.trajectory_hash_u64);
 
@@ -2582,15 +2601,17 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     assert_eq!(res_dg_coal.summary.trajectory_hash_u64, res_dg_split.summary.trajectory_hash_u64);
 
     // 4. Vetoed downshift into Reverse while moving forward > 3 m/s (coalesced vs split):
-    //    accelerate to > 15 m/s in 1st, shift to Neutral (1), then issue 2 ticks of SHIFT_DOWN
-    //    (requesting Reverse 0 -> vetoed by forward-speed lockout!).
+    //    engage 1st from Neutral (`1->2`), accelerate to > 15 m/s in 1st, shift to Neutral (1),
+    //    then issue 2 ticks of SHIFT_DOWN (requesting Reverse 0 -> vetoed by forward-speed lockout!).
     let rpl_veto_coal = make_rpl(vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
         pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
         pkt(2, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
         pkt(60, throttle_ctrl(0, 0)),
     ]);
     let rpl_veto_split = make_rpl(vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
         pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
         pkt(1, throttle_ctrl(RPL_FLAG_SHIFT_DOWN, 0)),
@@ -2616,25 +2637,28 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         &opts,
     );
     assert_eq!(
-        res_veto_coal.summary.shift_events, 1,
-        "only Neutral selection (2->1) should count; vetoed Reverse downshifts must not count"
+        res_veto_coal.summary.shift_events, 2,
+        "only 1st engage (1->2) and Neutral selection (2->1) should count; vetoed Reverse downshifts must not count"
     );
     assert_eq!(res_veto_coal.summary.final_fingerprint.gear_idx, 1);
     assert_eq!(res_veto_coal.summary.final_fingerprint, res_veto_split.summary.final_fingerprint);
     assert_eq!(res_veto_coal.summary.trajectory_hash_u64, res_veto_split.summary.trajectory_hash_u64);
 
     // 5. Held `RPL_FLAG_DIRECT_GEAR` Reverse (gear 0) while moving forward > 3 m/s (12 ticks):
-    //    must preserve live held-gate Reverse lockout debounce (`gearbox_health` stays ~0.92,
-    //    NOT crushed down to 0.15 across 12 ticks), report `shift_events == 0` while vetoed
-    //    (dropping 2->1 to Neutral on veto is NOT an admitted shift!), match live `VehicleSim`
-    //    held H-shifter `CarInputs::direct_gear` AND 1-tick Reverse pulse speed after re-engaging
-    //    1st (`gear 2`, `shift_events == 1`), remain bit-exact under RLE splitting `[12]` vs
-    //    `[1; 12]`, and disarm the lockout once released so a fresh second slam pays wear again.
+    //    must preserve live held-gate Reverse lockout debounce (`gearbox_health == 1.0`),
+    //    report `shift_events == 1` (initial 1->2 engage only; dropping 2->1 to Neutral on veto
+    //    is NOT an admitted shift!), match live `VehicleSim` held H-shifter `CarInputs::direct_gear`
+    //    AND 1-tick Reverse pulse speed after re-engaging 1st (`gear 2`, `shift_events == 2`),
+    //    remain bit-exact under RLE splitting `[12]` vs `[1; 12]`, and disarm lockout on release.
     let rpl_rev_hold12_only = make_rpl(vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
         pkt(12, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
     ]);
-    let mut split_rev_only = vec![pkt(360, throttle_ctrl(0, 0))];
+    let mut split_rev_only = vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
+        pkt(360, throttle_ctrl(0, 0)),
+    ];
     split_rev_only.extend((0..12).map(|_| pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0))));
     let rpl_rev_hold12_only_split = make_rpl(split_rev_only);
 
@@ -2657,10 +2681,10 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         &opts,
     );
     assert_eq!(
-        res_rev_hold_only.summary.shift_events, 0,
+        res_rev_hold_only.summary.shift_events, 1,
         "vetoed direct Reverse (dropping 2->1 to Neutral) must NOT be counted as an admitted shift"
     );
-    assert_eq!(res_rev_hold_only_split.summary.shift_events, 0);
+    assert_eq!(res_rev_hold_only_split.summary.shift_events, 1);
     assert_eq!(res_rev_hold_only.summary.final_fingerprint.gear_idx, 1);
     assert_eq!(
         res_rev_hold_only.summary.final_fingerprint,
@@ -2675,6 +2699,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     // held H-shifter (`VehicleSim::step_fixed_once` with `CarInputs::direct_gear = Some(0)`),
     // then re-engage 1st gear for 180 ticks.
     let rpl_rev_pulse_reengage = make_rpl(vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
         pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
         pkt(11, throttle_ctrl(0, 0)),
@@ -2682,12 +2707,16 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         pkt(180, throttle_ctrl(0, 0)),
     ]);
     let rpl_rev_hold_reengage = make_rpl(vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
         pkt(12, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
         pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(180, throttle_ctrl(0, 0)),
     ]);
-    let mut split_rev_reengage = vec![pkt(360, throttle_ctrl(0, 0))];
+    let mut split_rev_reengage = vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
+        pkt(360, throttle_ctrl(0, 0)),
+    ];
     split_rev_reengage.extend((0..12).map(|_| pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0))));
     split_rev_reengage.push(pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)));
     split_rev_reengage.push(pkt(180, throttle_ctrl(0, 0)));
@@ -2720,9 +2749,9 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         Vec3::NEG_Y,
         &opts,
     );
-    assert_eq!(res_pulse.summary.shift_events, 1, "only admitted 1st re-engage counts");
-    assert_eq!(res_hold.summary.shift_events, 1, "only admitted 1st re-engage counts");
-    assert_eq!(res_hold_split.summary.shift_events, 1);
+    assert_eq!(res_pulse.summary.shift_events, 2, "only initial 1st engage + admitted 1st re-engage count");
+    assert_eq!(res_hold.summary.shift_events, 2, "only initial 1st engage + admitted 1st re-engage count");
+    assert_eq!(res_hold_split.summary.shift_events, 2);
     assert_eq!(
         res_hold.summary.final_fingerprint, res_hold_split.summary.final_fingerprint,
         "held Reverse coalesced [12] vs split [1; 12] must be bit-exact"
@@ -2735,7 +2764,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         "12-tick unbroken Reverse hold must not overcharge gearbox wear vs 1-tick Reverse pulse"
     );
 
-    // Verify exact parity with live `VehicleSim` held H-shifter (`gearbox_health == 0.92`, NOT 0.15).
+    // Verify exact parity with live `VehicleSim` held H-shifter.
     let mut live_sim = rbr_physics::VehicleSim::new(
         cfg.clone(),
         tyre,
@@ -2748,6 +2777,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         auto_shift: false,
         ..CarInputs::default()
     };
+    live_sim.step_fixed_once(&stage, CarInputs { direct_gear: Some(2), ..base_in });
     for _ in 0..360 {
         live_sim.step_fixed_once(&stage, base_in);
     }
@@ -2783,6 +2813,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
 
     // Releasing Reverse for 1 tick and re-slamming Reverse preserves Neutral lockout and 1.0 health.
     let rpl_rev_reslam = make_rpl(vec![
+        pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
         pkt(360, throttle_ctrl(0, 0)),
         pkt(5, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
         pkt(1, throttle_ctrl(0, 0)),
@@ -2799,7 +2830,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         Vec3::NEG_Y,
         &opts,
     );
-    assert_eq!(res_reslam.summary.shift_events, 1);
+    assert_eq!(res_reslam.summary.shift_events, 2);
     assert!(
         (res_hold.summary.final_gearbox_health - 1.0).abs() < 1e-4
             && (res_reslam.summary.final_gearbox_health - 1.0).abs() < 1e-4,
@@ -2809,11 +2840,10 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     );
 
     // 6. High-rate 600 Hz v8 replay (where even ticks run 0 physics substeps because 300 < 600):
-    //    (a) A 1-tick Neutral (`DIRECT_GEAR = 1`) pulse on tick 0 (zero-substep tick!) MUST be
-    //        dispatched just like tick 1 (1-substep tick), yielding 1 shift and Neutral (`1`).
+    //    (a) A 1-tick 1st-gear (`DIRECT_GEAR = 2`) pulse on tick 0 (zero-substep tick!) MUST be
+    //        dispatched just like tick 1 (1-substep tick), yielding 1 shift from Neutral to 1st (`2`).
     //    (b) Unbroken 24-tick held Reverse at 600 Hz (12 physics substeps) preserves held-Reverse
-    //        debounce (`shift_events == 0`, RLE split invariant `[24]` == `[1; 24]`), and a 1-tick
-    //        release on a zero-substep tick disarms lockout so a second slam diverges!
+    //        debounce (`shift_events == 2`, RLE split invariant `[24]` == `[1; 24]`), and matches 300 Hz!
     let make_rpl_hz = |hz: u32, packets: Vec<RplInputPacket>| -> RplReplayFile {
         let mut rpl = RplInputRecorder::new().finish("Shift600Hz", 10, 0, 0, 0, hz, None);
         rpl.total_frames = packets.iter().map(|p| u32::from(p.repeat_count)).sum();
@@ -2823,7 +2853,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     let rpl_600_tick0 = make_rpl_hz(
         600,
         vec![
-            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
+            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
             pkt(179, throttle_ctrl(0, 0)),
         ],
     );
@@ -2831,7 +2861,7 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         600,
         vec![
             pkt(1, throttle_ctrl(0, 0)),
-            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 1)),
+            pkt(1, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
             pkt(178, throttle_ctrl(0, 0)),
         ],
     );
@@ -2855,17 +2885,18 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     );
     assert_eq!(
         (res_600_t0.summary.shift_events, res_600_t0.summary.final_fingerprint.gear_idx),
-        (1, 1),
-        "600 Hz zero-substep tick 0 direct-gear Neutral pulse must dispatch 1 shift to Neutral"
+        (1, 2),
+        "600 Hz zero-substep tick 0 direct-gear 1st pulse must dispatch 1 shift to 1st"
     );
     assert_eq!(
         (res_600_t1.summary.shift_events, res_600_t1.summary.final_fingerprint.gear_idx),
-        (1, 1)
+        (1, 2)
     );
 
     let rpl_600_rev_hold = make_rpl_hz(
         600,
         vec![
+            pkt(2, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
             pkt(720, throttle_ctrl(0, 0)),
             pkt(24, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
             pkt(2, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
@@ -2875,9 +2906,10 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
     let rpl_600_rev_zero_substep_release = make_rpl_hz(
         600,
         vec![
+            pkt(2, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
             pkt(720, throttle_ctrl(0, 0)),
             pkt(12, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
-            // Tick 732 (even -> 0 physics substeps) releases DIRECT_GEAR, disarming Reverse latch!
+            // Tick 734 (even -> 0 physics substeps) releases DIRECT_GEAR, disarming Reverse latch!
             pkt(1, throttle_ctrl(0, 0)),
             pkt(11, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 0)),
             pkt(2, throttle_ctrl(RPL_FLAG_DIRECT_GEAR, 2)),
@@ -2902,8 +2934,8 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         Vec3::NEG_Y,
         &opts,
     );
-    assert_eq!(res_600_hold.summary.shift_events, 1);
-    assert_eq!(res_600_rel.summary.shift_events, 1);
+    assert_eq!(res_600_hold.summary.shift_events, 2);
+    assert_eq!(res_600_rel.summary.shift_events, 2);
     assert_eq!(
         res_600_hold.summary.final_fingerprint, res_hold.summary.final_fingerprint,
         "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold bit-for-bit"

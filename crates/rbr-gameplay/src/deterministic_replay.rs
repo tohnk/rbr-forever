@@ -605,7 +605,7 @@ mod tests {
                 clutch: 0.0,
                 ..RplControlFrame::default()
             };
-            if step == 540 || step == 960 {
+            if step == 0 || step == 540 || step == 960 {
                 ctrl.flags = RPL_FLAG_SHIFT_UP;
             } else if step == 1350 {
                 ctrl.flags = RPL_FLAG_SHIFT_DOWN;
@@ -646,7 +646,7 @@ mod tests {
         );
         assert_eq!(report.run_a.input_frames_simulated, 1500);
         assert_eq!(report.run_a.physics_steps_simulated, 1500);
-        assert_eq!(report.run_a.shift_events, 3);
+        assert_eq!(report.run_a.shift_events, 4);
         assert!(
             report.run_a.distance_traveled_m > 50.0,
             "car should accelerate across stage, moved {:.2}m",
@@ -681,9 +681,14 @@ mod tests {
         )
         .expect("load track-71_M collision");
         let stage_surface = stage.dominant_surface();
-        let (pack_name, pack_src) =
-            match rbr_physics::resolve_physics_for_car(&root, Some("Cars/SUBARU03/SUBARU03.sgc"), None)
-            {
+        // `Ghosts/demo1.rpl` is a vanilla RBR 1.02 `s_i2003` recording with an embedded vanilla
+        // `CarSetup` (`SteeringRodLength = 0.344550`, vs NGP GDA WRC2003's `0.439700`), so select
+        // the matching stock `Subaru Impreza 2003 (stock)` physics pack.
+        let (pack_name, pack_src) = match rbr_physics::resolve_physics_for_car(
+            &root,
+            Some("Cars/SUBARU03/SUBARU03.sgc"),
+            Some("Subaru Impreza 2003 (stock)"),
+        ) {
                 Ok(pair) => pair,
                 Err(_) => {
                     let packs = rbr_physics::list_physics_packs(&root);
@@ -991,10 +996,11 @@ mod tests {
         let tyre = TyreCompound::default_for(StageSurface::Tarmac);
 
         let mut rec = RplInputRecorder::new();
-        for _ in 0..900 {
+        for step in 0..900 {
             rec.push_frame(
                 RplControlFrame {
                     throttle: 1.0,
+                    flags: if step == 0 { RPL_FLAG_SHIFT_UP } else { 0 },
                     ..RplControlFrame::default()
                 },
                 [0.0; 3],

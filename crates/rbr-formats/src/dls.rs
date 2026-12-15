@@ -1551,10 +1551,7 @@ impl DlsFile {
                                 detail: format!("implausible keyframe count {n_keys}"),
                             });
                         }
-                        let need = n_keys.checked_mul(28).ok_or_else(|| FormatError::InvalidData {
-                            context: "dls.prop_channels",
-                            detail: format!("overflowing keyframe count {n_keys}"),
-                        })?;
+                        let need = n_keys * 28;
                         if need > cr.remaining() {
                             return Err(FormatError::UnexpectedEof {
                                 offset: cr.pos(),
@@ -1899,10 +1896,7 @@ impl DlsFile {
                         detail: format!("implausible spline key count {key_count}"),
                     });
                 }
-                let need = key_count.checked_mul(44).ok_or_else(|| FormatError::InvalidData {
-                    context: "dls.splines",
-                    detail: format!("overflowing spline key count {key_count}"),
-                })?;
+                let need = key_count * 44;
                 if need > spr.remaining() {
                     return Err(FormatError::UnexpectedEof {
                         offset: spr.pos(),
@@ -3950,6 +3944,27 @@ mod tests {
         assert!(matches!(
             DlsFile::parse(&build_sec0(hdr_prop_trunc, &ch_tail)),
             Err(FormatError::UnexpectedEof { needed: 112, available: 0, .. })
+        ));
+
+        // `A1-O6-2`: `prop_channels` `n_keys > 100_000` and `splines` `key_count > 100_000` bounds.
+        let mut ch_cap_tail = Vec::new();
+        ch_cap_tail.extend_from_slice(&1u32.to_le_bytes());
+        ch_cap_tail.extend_from_slice(&21u32.to_le_bytes());
+        ch_cap_tail.extend_from_slice(&100_001u32.to_le_bytes());
+        ch_cap_tail.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            DlsFile::parse(&build_sec0(hdr_prop_trunc, &ch_cap_tail)),
+            Err(FormatError::InvalidData { context: "dls.prop_channels", .. })
+        ));
+
+        let mut sec1_payload = Vec::new();
+        sec1_payload.extend_from_slice(&1u32.to_le_bytes()); // spline count = 1
+        sec1_payload.extend_from_slice(&0u32.to_le_bytes()); // group_id
+        sec1_payload.extend_from_slice(&0u32.to_le_bytes()); // spline_id
+        sec1_payload.extend_from_slice(&100_001u32.to_le_bytes()); // key_count > 100_000
+        assert!(matches!(
+            DlsFile::parse(&base_dls(1, &sec1_payload)),
+            Err(FormatError::InvalidData { context: "dls.splines", .. })
         ));
 
         // 8. `A1-O5-1`: `hdr[16]` Rally School block returns `Err` on OOB offset, `>256` count,

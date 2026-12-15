@@ -155,10 +155,21 @@ impl EngSound {
         let mut trailing_curve_b = Vec::new();
         if version != 0x100 && r.remaining() >= 4 {
             let count = r.read_u32()? as usize;
-            if count > 0
-                && count <= 4096
-                && count.checked_mul(8).is_some_and(|need| need <= r.remaining())
-            {
+            if count > 4096 {
+                return Err(FormatError::InvalidData {
+                    context: "eng.trailing_curve",
+                    detail: format!("implausible trailing curve count {count}"),
+                });
+            }
+            let need = count * 8;
+            if need > r.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: r.pos(),
+                    needed: need,
+                    available: r.remaining(),
+                });
+            }
+            if count > 0 {
                 trailing_curve_a.reserve(count);
                 trailing_curve_b.reserve(count);
                 for _ in 0..count {
@@ -426,5 +437,42 @@ mod tests {
             matches!(EngSound::parse(&buf), Err(FormatError::UnexpectedEof { .. })),
             "A1-O3-5: truncated second PART must return UnexpectedEof, not Ok"
         );
+    }
+
+    #[test]
+    fn a1_o6_8_malformed_or_truncated_trailing_curve_returns_err() {
+        let base_single_part = || {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"ENGI");
+            b.extend_from_slice(&0x101u32.to_le_bytes()); // version != 0x100
+            b.extend_from_slice(&1u32.to_le_bytes()); // band_count = 1
+            b.extend_from_slice(&1u32.to_le_bytes()); // total_parts = 1
+            b.extend_from_slice(b"PART");
+            b.extend_from_slice(&0x100u32.to_le_bytes());
+            b.extend_from_slice(&2000u32.to_le_bytes());
+            b.extend_from_slice(&100u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(b"WAVE");
+            b.extend_from_slice(&0x100u32.to_le_bytes());
+            b.extend_from_slice(&22050u32.to_le_bytes());
+            b.extend_from_slice(&2u32.to_le_bytes());
+            b.extend_from_slice(&[0u8; 4]);
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b
+        };
+        let mut trunc = base_single_part();
+        trunc.extend_from_slice(&3u32.to_le_bytes()); // needs 24 B, only 8 B present
+        trunc.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(
+            EngSound::parse(&trunc),
+            Err(FormatError::UnexpectedEof { needed: 24, available: 8, .. })
+        ));
+
+        let mut cap = base_single_part();
+        cap.extend_from_slice(&5000u32.to_le_bytes());
+        assert!(matches!(
+            EngSound::parse(&cap),
+            Err(FormatError::InvalidData { context: "eng.trailing_curve", .. })
+        ));
     }
 }

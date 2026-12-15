@@ -331,6 +331,12 @@ fn stage_collision_and_vehicle_drive_on_loch_ard_and_kaihuavaara() {
     );
     let mut sim_right = VehicleSim::new(xsara_cfg, snow_tyre, &kai_col, kai_start, kai_fwd);
 
+    // Engage 1st gear explicitly from Neutral spawn before partial-throttle steering check.
+    sim_left.powertrain.current_gear = 2;
+    sim_left.powertrain.target_gear = 2;
+    sim_right.powertrain.current_gear = 2;
+    sim_right.powertrain.target_gear = 2;
+
     // Roll straight for 0.6 s to clear the real `STARTFENCE_COL.KSH` start-gate barrier on the
     // left edge of Kaihuavaara, then steer left (+0.45) vs right (-0.45) under moderate throttle.
     let launch_straight = CarInputs {
@@ -425,12 +431,11 @@ fn btb_stage_collision_and_drive_on_bareyo() {
         );
     }
     let settled = sim.state.cog_pos_phys;
-    for step in 0..900 {
+    for _ in 0..900 {
         sim.step_fixed(
             &col,
             CarInputs {
-                throttle: 0.85,
-                clutch: if step < 90 { 1.0 } else { 0.0 },
+                throttle: 1.0,
                 auto_shift: true,
                 ..CarInputs::default()
             },
@@ -1198,6 +1203,8 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
     for w in &mut sim.state.wheels {
         w.angular_velocity = 15.0 / wrc.eff_wheel_radius;
     }
+    sim.powertrain.current_gear = 2;
+    sim.powertrain.target_gear = 2;
     sim.powertrain.engine_omega = (15.0 / wrc.eff_wheel_radius) * wrc.drive.total_ratio(2);
     sim.powertrain.turbo_spool = 0.85;
     let wot = CarInputs {
@@ -2056,6 +2063,10 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
         Vec3::new(0.0, 0.0, 0.1),
         Vec3::NEG_Y,
     );
+    sim_l.powertrain.current_gear = 2;
+    sim_l.powertrain.target_gear = 2;
+    sim_r.powertrain.current_gear = 2;
+    sim_r.powertrain.target_gear = 2;
     let steer_l = CarInputs {
         throttle: 0.7,
         steer: 0.5,
@@ -2095,7 +2106,7 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
         .cross(Vec3::new(loch_fwd.x, loch_fwd.y, 0.0).normalize_or(Vec3::NEG_Y))
         .normalize();
     let mut sim_loch = VehicleSim::new(c2_cfg, tyre.clone(), &loch_col, loch_start, loch_fwd);
-    for step in 0..1200 {
+    for step in 0..1300 {
         let inp = if step < 60 { wot_rev } else { wot };
         sim_loch.step_fixed(&loch_col, inp, rbr_physics::vehicle::FIXED_DT);
     }
@@ -2181,6 +2192,185 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
             sim.state.speed_kmh
         );
     }
+}
+
+#[test]
+fn playtest_auto_gear_launches_and_upshifts_all_110_packs_and_school_from_neutral() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let tyre = surfaces.tyre_for_surface(StageSurface::Tarmac);
+    let flat_col = rbr_physics::vehicle::flat_test_stage_with_surfaces(0, surfaces.clone());
+
+    // 1. Bug 3B: `impreza03` must resolve its installed NGP WRC2003 pack (not stock `s_i2003`).
+    let (imp_name, _) =
+        resolve_physics_for_car(&root, Some("Cars/IMPREZA03/impreza03.sgc"), None).unwrap();
+    assert!(
+        imp_name.to_ascii_lowercase().contains("wrc2003"),
+        "impreza03 must resolve NGP WRC2003 pack, got '{imp_name}'"
+    );
+
+    // 2. Bug 3A + 3C + 3D: Every shipped physics pack (all 102 NGP packs — including all 74
+    //    `IdleRPM_NGP = 1000` cars — plus all 8 stock packs) spawns in Neutral (`1`), inherits
+    //    retail `0.7 s` / `0.2 s` shift hold delays, and under pure automatic WOT (`clutch = 0`)
+    //    launches cleanly out of Neutral and upshifts out of 1st gear (`max_gear >= 3`).
+    let packs = list_physics_packs(&root);
+    assert!(packs.len() >= 108, "expected >= 108 packs, got {}", packs.len());
+    let wot_auto = CarInputs {
+        throttle: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for pack in &packs {
+        let cfg =
+            CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, StageSurface::Tarmac).unwrap();
+        assert!(
+            (cfg.drive.upshift_delay_s - 0.7).abs() < 1e-4
+                && (cfg.drive.downshift_delay_s - 0.2).abs() < 1e-4,
+            "{}: expected retail 0.7s/0.2s auto-shift hold defaults, got {}/{}",
+            pack.name,
+            cfg.drive.upshift_delay_s,
+            cfg.drive.downshift_delay_s
+        );
+        assert!(
+            cfg.engine.upshift_rpm[2] > 0.0,
+            "{}: Gear2Upshift must be non-zero (got {})",
+            pack.name,
+            cfg.engine.upshift_rpm[2]
+        );
+        let mut sim = VehicleSim::new(
+            cfg,
+            tyre.clone(),
+            &flat_col,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        assert_eq!(sim.state.gear_idx, 1, "{}: must spawn in Neutral (1)", pack.name);
+        let mut max_gear = sim.state.gear_idx;
+        let mut peak_kmh = 0.0f32;
+        for _ in 0..3000 {
+            sim.step_fixed(&flat_col, wot_auto, rbr_physics::vehicle::FIXED_DT);
+            max_gear = max_gear.max(sim.state.gear_idx);
+            peak_kmh = peak_kmh.max(sim.state.speed_kmh);
+            if max_gear >= 3 && peak_kmh >= 60.0 {
+                break;
+            }
+        }
+        assert!(
+            max_gear >= 3 && peak_kmh >= 45.0,
+            "{}: pure auto-gear launch failed to exit 1st gear (max_gear={max_gear}, peak_kmh={peak_kmh:.1}, rpm={:.0})",
+            pack.name,
+            sim.state.engine_rpm
+        );
+    }
+
+    // 3. Bug 3A (`s_i2003` stock pack + Rally School `Physics/school/gravel.lsp` + explicit `0.0` preservation):
+    //    (a) Explicit `Gear2Upshift 0.0` / `Gear3Downshift 0.0` in a car's `ControlUnit` must preserve `0.0`
+    //        rather than falling back to vanilla `6200.0` / `3000.0`, while omitted keys inherit vanilla defaults.
+    let explicit_zero_common = rbr_formats::lsp::LspDocument::parse_str(
+        "((\"PhysicsEngine\" DefManager ((\"Car\" (\"CAR_ROOT\" ControlUnit (\"ControlUnit\" Gear2Upshift 0.0 Gear3Downshift 0.0))))))",
+    )
+    .expect("parse explicit zero common.lsp");
+    let empty_surf = rbr_formats::lsp::LspDocument::parse_str("((\"Car\"))").expect("empty surf");
+    let zero_cfg = CarPhysicsConfig::from_documents(
+        "ExplicitZero".into(),
+        StageSurface::Gravel,
+        &explicit_zero_common,
+        &empty_surf,
+        None,
+        None,
+    )
+    .expect("build ExplicitZero cfg");
+    assert_eq!(zero_cfg.engine.upshift_rpm[2], 0.0, "PT-R1-A2-3: explicit Gear2Upshift 0.0 must not fall back to 6200");
+    assert_eq!(zero_cfg.engine.downshift_rpm[3], 0.0, "PT-R1-A2-3: explicit Gear3Downshift 0.0 must not fall back to 3000");
+    assert!((zero_cfg.engine.upshift_rpm[3] - 6200.0).abs() < 1e-3, "omitted Gear3Upshift must inherit vanilla 6200");
+
+    //    (b) Stock `s_i2003` + Rally School `Physics/school/gravel.lsp` inherits vanilla `6200` RPM upshifts
+    //        even under RSF's emptied `physics.rbz::Physics/physics.lsp`, stays in Neutral during idle, and
+    //        behaviorally enforces retail `0.7 s` upshift / `0.2 s` downshift hold delays (Bug 3D)!
+    let stock_subaru_src = rbr_formats::vfs::CarPhysicsSource::Vfs {
+        folder: "s_i2003".to_string(),
+    };
+    let mut school_cfg = CarPhysicsConfig::load(
+        &vfs,
+        "Subaru Impreza 2003 (stock)",
+        &stock_subaru_src,
+        StageSurface::Gravel,
+    )
+    .unwrap();
+    if let Ok(sch_bytes) = vfs.read("Physics/school/gravel.lsp")
+        && let Ok(sch_doc) = rbr_formats::lsp::LspDocument::parse_bytes(&sch_bytes)
+        && let Ok(sch_setup) = rbr_formats::setup::CarSetupDoc::from_lsp(&sch_doc, "school_gravel")
+    {
+        school_cfg.apply_setup(&sch_setup);
+    }
+    assert!((school_cfg.engine.upshift_rpm[2] - 6200.0).abs() < 1e-3);
+    assert!((school_cfg.engine.downshift_rpm[3] - 3000.0).abs() < 1e-3);
+    let mut sim_sch = VehicleSim::new(
+        school_cfg,
+        surfaces.tyre_for_surface(StageSurface::Gravel),
+        &flat_col,
+        Vec3::new(0.0, 0.0, 0.1),
+        Vec3::NEG_Y,
+    );
+    // Pre-launch idle (0.5 s at throttle=0.0): must stay in Neutral (`1`), then launch cleanly on WOT!
+    let idle_auto = CarInputs {
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..150 {
+        sim_sch.step_fixed(&flat_col, idle_auto, rbr_physics::vehicle::FIXED_DT);
+        assert_eq!(sim_sch.state.gear_idx, 1, "PT-R1-A2-3: idle pre-launch must remain in Neutral");
+    }
+    let mut sch_max_gear = 1usize;
+    for _ in 0..2400 {
+        sim_sch.step_fixed(&flat_col, wot_auto, rbr_physics::vehicle::FIXED_DT);
+        sch_max_gear = sch_max_gear.max(sim_sch.state.gear_idx);
+        if sch_max_gear >= 4 {
+            break;
+        }
+    }
+    assert!(
+        sch_max_gear >= 4,
+        "Stock Subaru s_i2003 + school setup must upshift to 3rd gear (max_gear={sch_max_gear}, rpm={:.0}, kmh={:.1})",
+        sim_sch.state.engine_rpm,
+        sim_sch.state.speed_kmh
+    );
+    // Behavioral Bug 3D (`RBR!0x005379d5`/`0x005379e9`): immediately braking right after the 2nd->3rd
+    // upshift must wait out the retail `0.7 s` post-upshift cooldown before `4 -> 3` downshifts,
+    // and then the subsequent `3 -> 2` downshift must wait only the retail `0.2 s` post-downshift
+    // cooldown (discriminating `0.7 / 0.2` from old `0.35 / 0.35` on BOTH thresholds!).
+    let brake_auto = CarInputs {
+        brake: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    let mut t_4_to_3 = None;
+    let mut t_3_to_2 = None;
+    for step in 0..900 {
+        let prev_g = sim_sch.state.gear_idx;
+        sim_sch.step_fixed(&flat_col, brake_auto, rbr_physics::vehicle::FIXED_DT);
+        let t_s = (step + 1) as f32 * rbr_physics::vehicle::FIXED_DT;
+        if prev_g == 4 && sim_sch.state.gear_idx == 3 && t_4_to_3.is_none() {
+            t_4_to_3 = Some(t_s);
+        } else if prev_g == 3 && sim_sch.state.gear_idx == 2 && t_3_to_2.is_none() {
+            t_3_to_2 = Some(t_s);
+            break;
+        }
+    }
+    let up_cooldown_s = t_4_to_3.expect("must downshift 3rd->2nd under full braking");
+    let dn_cooldown_s =
+        t_3_to_2.expect("must downshift 2nd->1st under full braking") - up_cooldown_s;
+    assert!(
+        up_cooldown_s >= 0.60,
+        "PT-R1-A2-3 / Bug 3D: post-upshift cooldown must reflect retail 0.7s (not 0.35s), got {up_cooldown_s:.3}s"
+    );
+    assert!(
+        (0.15..=0.30).contains(&dn_cooldown_s),
+        "PT-R1-A2-3 / Bug 3D: post-downshift cooldown must reflect retail 0.2s (not 0.35s), got {dn_cooldown_s:.3}s"
+    );
 }
 
 #[test]
@@ -3172,6 +3362,8 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
     fwd.drive.front_diff.lock_accel = 0.70;
     fwd.drive.front_diff.preload_torque = 25.0;
     let mut pt_m = PowertrainState::new(&fwd);
+    pt_m.current_gear = 2;
+    pt_m.target_gear = 2;
     pt_m.engine_omega = 400.0;
     pt_m.last_wheel_reaction_torque_nm = None;
     let out_eq = step_powertrain(
@@ -3333,6 +3525,8 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
     // Airborne 1-wheel lift with left-foot braking (`FL` locked at omega=0, `base=0`, `t_brk > 300`;
     // `FR` grounded `base = -600`): static caliper loads Torsen well above preload (25 Nm)!
     let mut pt_lfb = PowertrainState::new(&brk_cfg);
+    pt_lfb.current_gear = 2;
+    pt_lfb.target_gear = 2;
     pt_lfb.engine_omega = 400.0;
     pt_lfb.last_wheel_reaction_torque_nm = Some([0.0, -600.0, 0.0, 0.0]);
     let out_lfb = step_powertrain(
@@ -3383,6 +3577,8 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
     );
     // Stock clutch capacity capped at 900 Nm (not 3 * 600 = 1800 Nm).
     let mut pt_cap_stock = PowertrainState::new(&stock);
+    pt_cap_stock.current_gear = 2;
+    pt_cap_stock.target_gear = 2;
     pt_cap_stock.engine_omega = 500.0;
     let out_cap_stock = step_powertrain(
         &stock,
@@ -3451,6 +3647,8 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
     visc.drive.front_diff.lock_decel = 0.0;
     visc.drive.front_diff.preload_torque = 0.0;
     let mut pt_v = PowertrainState::new(&visc);
+    pt_v.current_gear = 2;
+    pt_v.target_gear = 2;
     pt_v.engine_omega = 300.0;
     let out_v = step_powertrain(
         &visc,
