@@ -860,9 +860,9 @@ impl ChaseCameraState {
 struct InitialStageWeatherSnapshot {
     weather_daemon: DynamicWeatherDaemon,
     weather_preset: TrackWeatherPreset,
-    headlights_on: bool,
-    headlights_auto_night: bool,
-    headlights_auto_weather: bool,
+    /// Whether the stage-start weather/wet surface requests auto headlights (independent of live
+    /// `rig.night_dusk`, so `KeyT` night/daylight toggles stay synchronized across restarts, `R3-A6-1`).
+    weather_wants_headlights: bool,
     wipers_on: bool,
     road_wetness: f32,
     ambient_temp_offset_k: f32,
@@ -2080,9 +2080,7 @@ fn sync_scene_and_rig_from_weather_daemon(
     rig.initial_weather = InitialStageWeatherSnapshot {
         weather_daemon: rig.weather_daemon.clone(),
         weather_preset: preset.clone(),
-        headlights_on: lights_on,
-        headlights_auto_night: rig.headlights_auto_night,
-        headlights_auto_weather: rig.headlights_auto_weather,
+        weather_wants_headlights: weather_wants_lights,
         wipers_on: precip_01 > 0.01,
         road_wetness: road_wet,
         ambient_temp_offset_k: temp_off_k,
@@ -2092,17 +2090,19 @@ fn sync_scene_and_rig_from_weather_daemon(
 }
 
 /// Restores `scene.atmosphere` and all weather/physics/collision/audio fields on `rig` from the
-/// exact stage-start [`InitialStageWeatherSnapshot`] (`R1-A6-4`, `R2-A6-1`), avoiding both stale
-/// `KeyB` overrides and non-Season/non-RBC `temperature_c`/`road_wetness` drift on restart.
+/// exact stage-start [`InitialStageWeatherSnapshot`] (`R1-A6-4`, `R2-A6-1`, `R3-A6-1`), preserving
+/// live `rig.night_dusk` and recomputing night/weather auto-headlights consistently with `KeyT`.
 fn restore_initial_weather_snapshot(scene: &mut SceneData, rig: &mut DrivingRig) {
     let snap = &rig.initial_weather;
     rig.weather_daemon = snap.weather_daemon.clone();
     rig.weather_preset = snap.weather_preset.clone();
     scene.atmosphere.apply_weather_preset(&snap.weather_preset);
     scene.atmosphere.night_dusk_factor = rig.night_dusk;
-    rig.sim.set_headlights(snap.headlights_on);
-    rig.headlights_auto_night = snap.headlights_auto_night;
-    rig.headlights_auto_weather = snap.headlights_auto_weather;
+    let weather_wants_lights = snap.weather_wants_headlights;
+    let lights_on = rig.night_dusk >= 0.45 || weather_wants_lights;
+    rig.sim.set_headlights(lights_on);
+    rig.headlights_auto_night = rig.night_dusk >= 0.45 && !weather_wants_lights;
+    rig.headlights_auto_weather = weather_wants_lights;
     rig.sim.set_wipers(snap.wipers_on);
     rig.sim
         .set_weather_conditions(snap.road_wetness, snap.ambient_temp_offset_k);
@@ -3226,9 +3226,7 @@ fn build_driving_rig_prepared(
             initial_weather: InitialStageWeatherSnapshot {
                 weather_daemon: b4_res.weather_daemon.clone(),
                 weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
-                headlights_on: false,
-                headlights_auto_night: false,
-                headlights_auto_weather: false,
+                weather_wants_headlights: false,
                 wipers_on: false,
                 road_wetness: 0.0,
                 ambient_temp_offset_k: 0.0,
@@ -7125,9 +7123,7 @@ fn build_scene_and_rig_prepared(
         built_rig.initial_weather = InitialStageWeatherSnapshot {
             weather_daemon: built_rig.weather_daemon.clone(),
             weather_preset: weather_preset.clone(),
-            headlights_on: built_rig.sim.state.headlights_on,
-            headlights_auto_night: built_rig.headlights_auto_night,
-            headlights_auto_weather: built_rig.headlights_auto_weather,
+            weather_wants_headlights: weather_wants_lights,
             wipers_on: built_rig.sim.state.wiper_active,
             road_wetness: road_wet,
             ambient_temp_offset_k: temp_off_k,
@@ -40769,10 +40765,17 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(rig.sim.state.headlights_on);
         assert!(rig.stage_collision.wet_weather_active());
 
-        // `R1-A6-4`: after cycling `KeyB` (`Clear -> HeavyRain`) and calling `trigger_full_restart`,
-        // weather preset, scene atmosphere, wipers, headlights, physics road wetness, and collision
-        // wet-water flag must all revert cleanly to initial stage-start weather.
+        // `R1-A6-4`, `R2-A6-1`, `R3-A6-1`, `R3-A6-2`: verify `trigger_full_restart` restores
+        // exact live physics `ambient_temp_offset_k` (observed via stepped `powertrain.clutch_temp_k`),
+        // `road_wetness`, preset, atmosphere, wipers, wet-water flag, AND stays synchronized with
+        // live `KeyT` `night_dusk` toggles across `Clear+dry`, `HeavySnow+dry`, and `Clear+wet`.
         {
+            let step_once_temp_k = |rig: &mut super::DrivingRig| -> f32 {
+                rig.sim
+                    .step_fixed(&rig.stage_collision, rbr_physics::CarInputs::default(), 1.0 / 300.0);
+                rig.sim.powertrain.clutch_temp_k
+            };
+
             let mut cli_rst = test_cli_args(root.clone());
             cli_rst.stage = Some("Maps/track-41_M".to_string());
             cli_rst.car = Some("Cars/xsara/xsara.sgc".to_string());
@@ -40781,10 +40784,11 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             cli_rst.no_audio = true;
             cli_rst.no_countdown = true;
             cli_rst.drive = true;
-            let (s_rst, r_rst) = super::build_scene_and_rig(&cli_rst, None).expect("build clear rig");
+            let (s_rst, mut r_rst) = super::build_scene_and_rig(&cli_rst, None).expect("build clear rig");
+            let init_clear_temp_k = step_once_temp_k(r_rst.as_mut().unwrap());
             let mut app_rst = make_headless_viewer_app(&root, tmp_saves.clone(), cli_rst, r_rst, None);
             app_rst.scene = s_rst;
-            // Simulate `KeyB` mutating live weather to HeavyRain.
+            // Simulate `KeyB` mutating live weather to HeavyRain + `KeyT` cycling to Night (`0.94`).
             {
                 let rig_m = app_rst.rig.as_mut().unwrap();
                 let heavy = super::load_track_weather_preset(
@@ -40802,23 +40806,41 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 rig_m.weather_daemon.cloud = 3;
                 rig_m.weather_daemon.set_precip_ramp(100.0, 100.0, 0.0);
                 rig_m.weather_preset = heavy;
+                rig_m.night_dusk = 0.94;
+                rig_m.headlights_auto_night = true;
             }
             app_rst.trigger_full_restart();
-            let rig_after = app_rst.rig.as_ref().unwrap();
-            assert_eq!(rig_after.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::Clear);
-            assert_eq!(app_rst.scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::Clear);
-            assert!(!rig_after.sim.state.wiper_active, "R1-A6-4: restart must turn off KeyB wipers");
-            assert!(!rig_after.sim.state.headlights_on, "R1-A6-4: restart must restore Clear headlights");
-            assert!(!rig_after.stage_collision.wet_weather_active(), "R1-A6-4: restart must clear KeyB wet_weather_active");
-            assert!(rig_after.sim.state.road_wetness < 0.05, "R1-A6-4: restart must restore dry road_wetness");
-            assert!(
-                (rig_after.initial_weather.ambient_temp_offset_k - 0.0).abs() < 1e-4,
-                "R2-A6-1: Clear Quick Stage restart must preserve ambient_temp_offset_k=0.0 (not shift to -5.0)"
-            );
+            {
+                let rig_after = app_rst.rig.as_mut().unwrap();
+                assert_eq!(rig_after.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::Clear);
+                assert_eq!(app_rst.scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::Clear);
+                assert!(!rig_after.sim.state.wiper_active, "R1-A6-4: restart must turn off KeyB wipers");
+                assert!(
+                    rig_after.sim.state.headlights_on && rig_after.headlights_auto_night,
+                    "R3-A6-1: restart after KeyT night_dusk=0.94 must keep auto-night headlights ON"
+                );
+                assert!(!rig_after.stage_collision.wet_weather_active(), "R1-A6-4: restart must clear KeyB wet_weather_active");
+                assert!(rig_after.sim.state.road_wetness < 0.05, "R1-A6-4: restart must restore dry road_wetness");
+                let after_clear_temp_k = step_once_temp_k(rig_after);
+                assert!(
+                    (after_clear_temp_k - init_clear_temp_k).abs() < 1e-3,
+                    "R3-A6-2: Clear restart must restore live sim ambient temp ({init_clear_temp_k:.2} K), got {after_clear_temp_k:.2} K"
+                );
+                // Flip `KeyT` back to daylight (`0.0`) and restart -> headlights must turn OFF!
+                rig_after.night_dusk = 0.0;
+            }
+            app_rst.trigger_full_restart();
+            {
+                let rig_day = app_rst.rig.as_ref().unwrap();
+                assert!(
+                    !rig_day.sim.state.headlights_on && !rig_day.headlights_auto_night,
+                    "R3-A6-1: restart after KeyT back to daylight must turn auto-night headlights OFF"
+                );
+            }
 
-            // `R2-A6-1`: non-Season/non-RBC `HeavySnow + dry` restart must preserve exact initial
-            // `road_wetness` (`>= 0.85`, not degraded to `0.475`) and `ambient_temp_offset_k` (`-18.0`,
-            // not `-5.0`) after cycling `KeyB` to `Clear` and restarting!
+            // `R2-A6-1` & `R3-A6-2`: `HeavySnow + dry` mutated via full `KeyB -> Clear` then restarted
+            // must restore exact live `road_wetness` (`>= 0.80`), live `clutch_temp_k` (`-18 K` offset),
+            // `HeavySnow` preset/atmosphere, wipers, and headlights.
             let mut cli_snow = test_cli_args(root.clone());
             cli_snow.stage = Some("Maps/track-41_M".to_string());
             cli_snow.car = Some("Cars/xsara/xsara.sgc".to_string());
@@ -40827,33 +40849,54 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             cli_snow.no_audio = true;
             cli_snow.no_countdown = true;
             cli_snow.drive = true;
-            let (s_snow, r_snow) = super::build_scene_and_rig(&cli_snow, None).expect("build HeavySnow rig");
+            let (s_snow, mut r_snow) = super::build_scene_and_rig(&cli_snow, None).expect("build HeavySnow rig");
             let init_snow_wet = r_snow.as_ref().unwrap().sim.state.road_wetness;
-            let init_snow_temp_off = r_snow.as_ref().unwrap().initial_weather.ambient_temp_offset_k;
-            assert!(init_snow_wet >= 0.80 && (init_snow_temp_off + 18.0).abs() < 1e-4);
+            let init_snow_temp_k = step_once_temp_k(r_snow.as_mut().unwrap());
+            assert!(
+                init_snow_wet >= 0.80 && (init_clear_temp_k - init_snow_temp_k - 18.0).abs() < 1e-2,
+                "R3-A6-2 setup: HeavySnow must start ~18 K colder than Clear ({init_snow_temp_k:.2} vs {init_clear_temp_k:.2})"
+            );
             let mut app_snow = make_headless_viewer_app(&root, tmp_saves.clone(), cli_snow, r_snow, None);
             app_snow.scene = s_snow;
             {
                 let rig_m = app_snow.rig.as_mut().unwrap();
+                let clear_p = super::load_track_weather_preset(
+                    &root,
+                    &rig_m.stage_spec,
+                    rbr_formats::ini::WeatherPresetKind::Clear,
+                    0.0,
+                );
+                app_snow.scene.atmosphere.apply_weather_preset(&clear_p);
+                rig_m.weather_preset = clear_p;
+                rig_m.weather_daemon.weather = 0;
+                rig_m.weather_daemon.cloud = 0;
+                rig_m.weather_daemon.set_precip_ramp(0.0, 0.0, 0.0);
                 rig_m.sim.set_weather_conditions(0.0, 0.0);
                 rig_m.sim.set_wipers(false);
+                rig_m.sim.set_headlights(false);
+                rig_m.stage_collision.set_wet_weather_active(true);
             }
             app_snow.trigger_full_restart();
-            let rig_snow_after = app_snow.rig.as_ref().unwrap();
+            let rig_snow_after = app_snow.rig.as_mut().unwrap();
+            assert_eq!(rig_snow_after.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
+            assert_eq!(app_snow.scene.atmosphere.weather_kind, rbr_formats::ini::WeatherPresetKind::HeavySnow);
             assert!(
                 (rig_snow_after.sim.state.road_wetness - init_snow_wet).abs() < 1e-5,
                 "R2-A6-1: HeavySnow+dry restart must restore exact road_wetness={init_snow_wet:.4}, got {:.4}",
                 rig_snow_after.sim.state.road_wetness
             );
+            assert!(rig_snow_after.sim.state.wiper_active, "R2-A6-1: HeavySnow restart must restore wipers_on=true");
+            assert!(rig_snow_after.sim.state.headlights_on, "R3-A6-2: HeavySnow restart must restore headlights_on=true");
+            assert!(!rig_snow_after.stage_collision.wet_weather_active());
+            let after_snow_temp_k = step_once_temp_k(rig_snow_after);
             assert!(
-                rig_snow_after.sim.state.wiper_active,
-                "R2-A6-1: HeavySnow restart must restore wipers_on=true"
+                (after_snow_temp_k - init_snow_temp_k).abs() < 1e-3,
+                "R3-A6-2: HeavySnow restart must restore live sim ambient temp ({init_snow_temp_k:.2} K), got {after_snow_temp_k:.2} K"
             );
-            assert!(
-                (rig_snow_after.initial_weather.ambient_temp_offset_k - init_snow_temp_off).abs() < 1e-5,
-                "R2-A6-1: HeavySnow restart must keep ambient_temp_offset_k={init_snow_temp_off:.2}"
-            );
-            // Also verify `Clear + condition=wet` restart preserves `road_wetness` (`0.30`, not `0.95`).
+
+            // `R2-A6-1` & `R3-A6-2`: `Clear + condition=wet` mutated via `KeyB -> HeavyRain` then
+            // restarted must restore exact initial `road_wetness` (`0.30`, not `0.95`), `Clear` preset,
+            // wipers OFF, and wet-road headlights ON.
             let mut cli_cw = test_cli_args(root.clone());
             cli_cw.stage = Some("Maps/track-41_M".to_string());
             cli_cw.car = Some("Cars/xsara/xsara.sgc".to_string());
@@ -40866,11 +40909,28 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             let init_cw_wet = r_cw.as_ref().unwrap().sim.state.road_wetness;
             let mut app_cw = make_headless_viewer_app(&root, tmp_saves.clone(), cli_cw, r_cw, None);
             app_cw.scene = s_cw;
+            {
+                let rig_m = app_cw.rig.as_mut().unwrap();
+                let heavy = super::load_track_weather_preset(
+                    &root,
+                    &rig_m.stage_spec,
+                    rbr_formats::ini::WeatherPresetKind::HeavyRain,
+                    0.0,
+                );
+                app_cw.scene.atmosphere.apply_weather_preset(&heavy);
+                rig_m.weather_preset = heavy;
+                rig_m.sim.set_weather_conditions(0.95, -5.0);
+                rig_m.sim.set_wipers(true);
+            }
             app_cw.trigger_full_restart();
+            let rig_cw_after = app_cw.rig.as_ref().unwrap();
+            assert_eq!(rig_cw_after.weather_preset.kind, rbr_formats::ini::WeatherPresetKind::Clear);
+            assert!(!rig_cw_after.sim.state.wiper_active);
+            assert!(rig_cw_after.sim.state.headlights_on);
             assert!(
-                (app_cw.rig.as_ref().unwrap().sim.state.road_wetness - init_cw_wet).abs() < 1e-5,
-                "R2-A6-1: Clear+wet restart must preserve exact initial road_wetness={init_cw_wet:.4}, got {:.4}",
-                app_cw.rig.as_ref().unwrap().sim.state.road_wetness
+                (rig_cw_after.sim.state.road_wetness - init_cw_wet).abs() < 1e-5,
+                "R2-A6-1: Clear+wet restart after KeyB must preserve exact initial road_wetness={init_cw_wet:.4}, got {:.4}",
+                rig_cw_after.sim.state.road_wetness
             );
         }
         // `R1-A6-2`: `try_launch_attract_demo` (`demo1.rpl`) forwards `.rpl` header weather
