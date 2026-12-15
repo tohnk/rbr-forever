@@ -2266,18 +2266,46 @@ fn playtest_auto_gear_launches_and_upshifts_all_110_packs_and_school_from_neutra
         );
     }
 
-    // 3. Bug 3A (`s_i2003` stock pack): inherits vanilla `6200` RPM upshifts even under RSF's
-    //    emptied `physics.rbz::Physics/physics.lsp`, and shifts cleanly out of 1st gear!
+    // 3. Bug 3A (`s_i2003` stock pack + Rally School `Physics/school/gravel.lsp` + explicit `0.0` preservation):
+    //    (a) Explicit `Gear2Upshift 0.0` / `Gear3Downshift 0.0` in a car's `ControlUnit` must preserve `0.0`
+    //        rather than falling back to vanilla `6200.0` / `3000.0`, while omitted keys inherit vanilla defaults.
+    let explicit_zero_common = rbr_formats::lsp::LspDocument::parse_str(
+        "((\"PhysicsEngine\" DefManager ((\"Car\" (\"CAR_ROOT\" ControlUnit (\"ControlUnit\" Gear2Upshift 0.0 Gear3Downshift 0.0))))))",
+    )
+    .expect("parse explicit zero common.lsp");
+    let empty_surf = rbr_formats::lsp::LspDocument::parse_str("((\"Car\"))").expect("empty surf");
+    let zero_cfg = CarPhysicsConfig::from_documents(
+        "ExplicitZero".into(),
+        StageSurface::Gravel,
+        &explicit_zero_common,
+        &empty_surf,
+        None,
+        None,
+    )
+    .expect("build ExplicitZero cfg");
+    assert_eq!(zero_cfg.engine.upshift_rpm[2], 0.0, "PT-R1-A2-3: explicit Gear2Upshift 0.0 must not fall back to 6200");
+    assert_eq!(zero_cfg.engine.downshift_rpm[3], 0.0, "PT-R1-A2-3: explicit Gear3Downshift 0.0 must not fall back to 3000");
+    assert!((zero_cfg.engine.upshift_rpm[3] - 6200.0).abs() < 1e-3, "omitted Gear3Upshift must inherit vanilla 6200");
+
+    //    (b) Stock `s_i2003` + Rally School `Physics/school/gravel.lsp` inherits vanilla `6200` RPM upshifts
+    //        even under RSF's emptied `physics.rbz::Physics/physics.lsp`, stays in Neutral during idle, and
+    //        behaviorally enforces retail `0.7 s` upshift / `0.2 s` downshift hold delays (Bug 3D)!
     let stock_subaru_src = rbr_formats::vfs::CarPhysicsSource::Vfs {
         folder: "s_i2003".to_string(),
     };
-    let school_cfg = CarPhysicsConfig::load(
+    let mut school_cfg = CarPhysicsConfig::load(
         &vfs,
         "Subaru Impreza 2003 (stock)",
         &stock_subaru_src,
         StageSurface::Gravel,
     )
     .unwrap();
+    if let Ok(sch_bytes) = vfs.read("Physics/school/gravel.lsp")
+        && let Ok(sch_doc) = rbr_formats::lsp::LspDocument::parse_bytes(&sch_bytes)
+        && let Ok(sch_setup) = rbr_formats::setup::CarSetupDoc::from_lsp(&sch_doc, "school_gravel")
+    {
+        school_cfg.apply_setup(&sch_setup);
+    }
     assert!((school_cfg.engine.upshift_rpm[2] - 6200.0).abs() < 1e-3);
     assert!((school_cfg.engine.downshift_rpm[3] - 3000.0).abs() < 1e-3);
     let mut sim_sch = VehicleSim::new(
@@ -2287,19 +2315,61 @@ fn playtest_auto_gear_launches_and_upshifts_all_110_packs_and_school_from_neutra
         Vec3::new(0.0, 0.0, 0.1),
         Vec3::NEG_Y,
     );
+    // Pre-launch idle (0.5 s at throttle=0.0): must stay in Neutral (`1`), then launch cleanly on WOT!
+    let idle_auto = CarInputs {
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    for _ in 0..150 {
+        sim_sch.step_fixed(&flat_col, idle_auto, rbr_physics::vehicle::FIXED_DT);
+        assert_eq!(sim_sch.state.gear_idx, 1, "PT-R1-A2-3: idle pre-launch must remain in Neutral");
+    }
     let mut sch_max_gear = 1usize;
-    for _ in 0..1800 {
+    for _ in 0..2400 {
         sim_sch.step_fixed(&flat_col, wot_auto, rbr_physics::vehicle::FIXED_DT);
         sch_max_gear = sch_max_gear.max(sim_sch.state.gear_idx);
-        if sch_max_gear >= 3 {
+        if sch_max_gear >= 4 {
             break;
         }
     }
     assert!(
-        sch_max_gear >= 3,
-        "Stock Subaru s_i2003 must upshift out of 1st gear (max_gear={sch_max_gear}, rpm={:.0}, kmh={:.1})",
+        sch_max_gear >= 4,
+        "Stock Subaru s_i2003 + school setup must upshift to 3rd gear (max_gear={sch_max_gear}, rpm={:.0}, kmh={:.1})",
         sim_sch.state.engine_rpm,
         sim_sch.state.speed_kmh
+    );
+    // Behavioral Bug 3D (`RBR!0x005379d5`/`0x005379e9`): immediately braking right after the 2nd->3rd
+    // upshift must wait out the retail `0.7 s` post-upshift cooldown before `4 -> 3` downshifts,
+    // and then the subsequent `3 -> 2` downshift must wait only the retail `0.2 s` post-downshift
+    // cooldown (discriminating `0.7 / 0.2` from old `0.35 / 0.35` on BOTH thresholds!).
+    let brake_auto = CarInputs {
+        brake: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+    let mut t_4_to_3 = None;
+    let mut t_3_to_2 = None;
+    for step in 0..900 {
+        let prev_g = sim_sch.state.gear_idx;
+        sim_sch.step_fixed(&flat_col, brake_auto, rbr_physics::vehicle::FIXED_DT);
+        let t_s = (step + 1) as f32 * rbr_physics::vehicle::FIXED_DT;
+        if prev_g == 4 && sim_sch.state.gear_idx == 3 && t_4_to_3.is_none() {
+            t_4_to_3 = Some(t_s);
+        } else if prev_g == 3 && sim_sch.state.gear_idx == 2 && t_3_to_2.is_none() {
+            t_3_to_2 = Some(t_s);
+            break;
+        }
+    }
+    let up_cooldown_s = t_4_to_3.expect("must downshift 3rd->2nd under full braking");
+    let dn_cooldown_s =
+        t_3_to_2.expect("must downshift 2nd->1st under full braking") - up_cooldown_s;
+    assert!(
+        up_cooldown_s >= 0.60,
+        "PT-R1-A2-3 / Bug 3D: post-upshift cooldown must reflect retail 0.7s (not 0.35s), got {up_cooldown_s:.3}s"
+    );
+    assert!(
+        (0.15..=0.30).contains(&dn_cooldown_s),
+        "PT-R1-A2-3 / Bug 3D: post-downshift cooldown must reflect retail 0.2s (not 0.35s), got {dn_cooldown_s:.3}s"
     );
 }
 

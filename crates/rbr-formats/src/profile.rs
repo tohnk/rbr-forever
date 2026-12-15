@@ -2377,6 +2377,57 @@ mod tests {
     }
 
     #[test]
+    fn playtest_driver_profile_gear_settings_rbr_hydration_and_pro_roundtrip() {
+        // 1. Shipped `.rbr` hydration (`pfMULLIGATAWNY.rbr` RAEG: auto=1, neutral_lock=0, clutch_help=0, gear_prot=0).
+        let mull_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/SavedGames/pfMULLIGATAWNY.rbr");
+        if mull_path.is_file() {
+            let raw = fs::read(&mull_path).expect("read pfMULLIGATAWNY.rbr");
+            let prof = DriverProfile::from_rbr_bytes(&raw).expect("hydrate pfMULLIGATAWNY.rbr");
+            assert_eq!(
+                prof.gear_settings,
+                RbrGearSettings {
+                    auto_gears: true,
+                    neutral_lock: false,
+                    clutch_help: false,
+                    gear_protection: false,
+                },
+                "PT-R1-A1-1: DriverProfile::from_rbr_bytes must hydrate all 4 RAEG gear_settings fields"
+            );
+        }
+
+        // 2. `.pro` INI round-trip preserves explicit `0`/`false` overriding `true` defaults,
+        //    and missing Gear* keys preserve `RbrGearSettings::default()`.
+        let mut p = DriverProfile::new("GearRoundTrip");
+        p.gear_settings = RbrGearSettings {
+            auto_gears: true,
+            neutral_lock: true,
+            clutch_help: false,
+            gear_protection: false,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_test_gear_roundtrip_{}.pro",
+            std::process::id()
+        ));
+        p.save_pro(&tmp).expect("save pro with gear_settings");
+        let loaded = DriverProfile::load_pro(&tmp).expect("load pro with gear_settings");
+        assert_eq!(
+            loaded.gear_settings, p.gear_settings,
+            "PT-R1-A1-1: save_pro/load_pro must round-trip all 4 Gear* keys"
+        );
+
+        // Missing Gear* keys must retain RbrGearSettings::default() (clutch_help=true, gear_protection=true).
+        fs::write(&tmp, "[Profile]\nName = LegacyNoGearKeys\n").expect("write legacy pro");
+        let legacy = DriverProfile::load_pro(&tmp).expect("load legacy pro");
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(
+            legacy.gear_settings,
+            RbrGearSettings::default(),
+            "PT-R1-A1-1: missing Gear* keys in .pro must retain RbrGearSettings::default()"
+        );
+    }
+
+    #[test]
     fn phase2_binary_menu_result_pfresult_rst_unem_roundtrip_0x00585ad0_0x00585c10() {
         let mut f = BinaryMenuResultFile::default();
         f.records[0].stage_id = 41;

@@ -533,6 +533,9 @@ pub struct RetailPauseOptionsPanel {
     pub items: Vec<RetailMenuItem>,
     pub selected_idx: usize,
     pub hovered_idx: Option<usize>,
+    /// Persistent first visible row index (`0..=items.len().saturating_sub(13)`), decoupled from
+    /// mouse hover so hovering upper visible rows never scroll-snaps items under the cursor (`PT-R1-A5-1`).
+    pub scroll_offset: usize,
 }
 
 /// Exact mouse hit-test target inside [`draw_retail_frontend`].
@@ -2275,9 +2278,7 @@ pub(crate) fn draw_retail_pause_overlay(
         let scroll_start = if total <= MAX_VIS {
             0
         } else {
-            opt.selected_idx
-                .saturating_sub(MAX_VIS - 1)
-                .min(total - MAX_VIS)
+            opt.scroll_offset.min(total - MAX_VIS)
         };
         let visible = opt.items.iter().enumerate().skip(scroll_start).take(MAX_VIS);
         for (slot, (idx, item)) in visible.enumerate() {
@@ -2386,9 +2387,7 @@ pub fn retail_pause_hit_test(
         let scroll_start = if total <= MAX_VIS {
             0
         } else {
-            opt.selected_idx
-                .saturating_sub(MAX_VIS - 1)
-                .min(total - MAX_VIS)
+            opt.scroll_offset.min(total - MAX_VIS)
         };
         let visible_len = total.saturating_sub(scroll_start).min(MAX_VIS);
         for slot in 0..visible_len {
@@ -2956,5 +2955,98 @@ mod tests {
                 "clicking center of drawn KEYCAP_BACK icon must hit RetailMenuHit::BackPrompt"
             );
         }
+    }
+
+    #[test]
+    fn pt_r1_a5_scrolled_pause_options_render_hit_test_slider_and_hover_stability() {
+        let mut items: Vec<RetailMenuItem> = (0..16)
+            .map(|i| {
+                let mut it = RetailMenuItem::button(format!("BINDING ROW {i:02}"));
+                if i == 14 {
+                    it.kind = RetailMenuItemKind::Slider { fill_01: 0.75 };
+                    it.value_text = "75%".to_string();
+                } else {
+                    it.value_text = format!("KEY{i}");
+                }
+                it
+            })
+            .collect();
+        items[15].value_text = "KEY15".to_string();
+        let pause = PauseMenuOverlay {
+            stage_name: "HARWOOD".to_string(),
+            subtitle: "PAUSED".to_string(),
+            items: vec!["RESUME".to_string()],
+            selected: 0,
+            hovered: None,
+            center_menu_4_3: true,
+            retail_style: true,
+            options_panel: Some(RetailPauseOptionsPanel {
+                title: "CONTROLLER SETUP".to_string(),
+                icon_sprite: Some(menu_sprites::ICON_OPTIONS),
+                items,
+                selected_idx: 15,
+                hovered_idx: Some(14),
+                scroll_offset: 3, // shows rows 3..=15
+            }),
+        };
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        {
+            let mut b = HudBatch::new_for_test(1280.0, 720.0, &mut verts, &mut inds);
+            draw_retail_pause_overlay(
+                &mut b,
+                &pause,
+                &crate::hud::UiLocaleLabels::default(),
+                1280.0,
+                720.0,
+            );
+        }
+        assert!(!verts.is_empty(), "scrolled pause options must emit render quads");
+
+        let vp = RetailMenuViewport::compute(1280.0, 720.0, true);
+        assert_eq!(
+            retail_pause_hit_test((1280, 720), (vp.vx(120.0), vp.vy(120.0 + 8.0)), &pause),
+            Some(3),
+            "PT-R1-A5-1/2: slot 0 at scroll_offset=3 must hit item 3"
+        );
+        assert_eq!(
+            retail_pause_hit_test(
+                (1280, 720),
+                (vp.vx(120.0), vp.vy(120.0 + 12.0 * 21.0 + 8.0)),
+                &pause,
+            ),
+            Some(15),
+            "PT-R1-A5-1/2: slot 12 at scroll_offset=3 must hit item 15"
+        );
+        // Hovering an upper visible row (`selected_idx = 5` while `scroll_offset` stays `3`) must NOT snap scroll!
+        let mut hovered_upper = pause.clone();
+        hovered_upper.options_panel.as_mut().unwrap().selected_idx = 5;
+        hovered_upper.options_panel.as_mut().unwrap().hovered_idx = Some(5);
+        assert_eq!(
+            retail_pause_hit_test((1280, 720), (vp.vx(120.0), vp.vy(120.0 + 2.0 * 21.0 + 8.0)), &hovered_upper),
+            Some(5),
+            "PT-R1-A5-1: hovering visible row 5 while scroll_offset=3 must keep item 5 under slot 2 without snapping"
+        );
+        let s_left = retail_pause_slider_fraction(
+            (1280, 720),
+            (vp.vx(55.0 + 528.0 - 125.0), vp.vy(120.0 + 11.0 * 21.0 + 8.0)),
+            &pause,
+        );
+        let s_right = retail_pause_slider_fraction(
+            (1280, 720),
+            (vp.vx(55.0 + 528.0 - 62.0), vp.vy(120.0 + 11.0 * 21.0 + 8.0)),
+            &pause,
+        );
+        assert!(s_left.is_some_and(|(idx, f)| idx == 14 && f < 0.5));
+        assert!(s_right.is_some_and(|(idx, f)| idx == 14 && f >= 0.5));
+
+        let mut clamped = pause.clone();
+        clamped.options_panel.as_mut().unwrap().scroll_offset = 999;
+        clamped.options_panel.as_mut().unwrap().selected_idx = 999;
+        assert_eq!(
+            retail_pause_hit_test((1280, 720), (vp.vx(120.0), vp.vy(120.0 + 8.0)), &clamped),
+            Some(3),
+            "PT-R1-A5-2: excessive scroll_offset must clamp to total - 13 (3)"
+        );
     }
 }

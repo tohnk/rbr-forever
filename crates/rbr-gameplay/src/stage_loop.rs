@@ -756,7 +756,8 @@ impl StageSession {
             prev_car_pos_phys: start_pos_phys,
             start_dist_m,
             last_beep_sent: None,
-            prev_gear_idx: 2,
+            // Retail `CDriveState::ctor` (`RBR!0x005057f8`) spawns in Neutral (`1`), not 1st (`2`).
+            prev_gear_idx: 1,
             prev_throttle: 0.0,
             prev_vel_phys: Vec3::ZERO,
             bov_cooldown_s: 0.0,
@@ -861,7 +862,7 @@ impl StageSession {
         self.tyres_changed = 0;
         self.max_speed_kmh = 0.0;
         self.last_beep_sent = None;
-        self.prev_gear_idx = 2;
+        self.prev_gear_idx = 1;
         self.prev_throttle = 0.0;
         self.prev_vel_phys = Vec3::ZERO;
         self.bov_cooldown_s = 0.0;
@@ -4244,5 +4245,32 @@ mod tests {
         assert!(!oa_sess.mode_allows_outside_assistance, "A4-O4-4: Champion tier must disable water-stuck assistance");
         oa_sess.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(2));
         assert!(oa_sess.mode_allows_outside_assistance, "A4-O4-4: Pro tier must re-enable water-stuck assistance");
+
+        // PT-R1-A2-1: StageSession::from_parts and StageSession::reset must initialize `prev_gear_idx = 1`
+        // (Neutral) so frame 1 of stage start / restart never emits a phantom `GearChanged { 2 -> 1 }`!
+        let mut gear_sess = mk_sess(m_start, true);
+        let mut st_neutral = VehicleState {
+            gear_idx: 1,
+            target_gear: 1,
+            cog_pos_phys: Vec3::ZERO,
+            ..VehicleState::default()
+        };
+        let idle_in = CarInputs::default();
+        let evs_start = gear_sess.update(&st_neutral, &idle_in, 1.0 / 300.0);
+        assert!(
+            !evs_start.iter().any(|e| matches!(e, StageEvent::GearChanged { .. })),
+            "PT-R1-A2-1: tick 1 in Neutral must not emit phantom GearChanged, got {evs_start:?}"
+        );
+        // Shift to 1st (`2`) -> emits GearChanged { 1 -> 2 }; full reset -> Neutral (`1`) must NOT emit!
+        st_neutral.gear_idx = 2;
+        let evs_shift = gear_sess.update(&st_neutral, &idle_in, 1.0 / 300.0);
+        assert!(evs_shift.iter().any(|e| matches!(e, StageEvent::GearChanged { old_gear: 1, new_gear: 2 })));
+        gear_sess.reset();
+        st_neutral.gear_idx = 1;
+        let evs_reset = gear_sess.update(&st_neutral, &idle_in, 1.0 / 300.0);
+        assert!(
+            !evs_reset.iter().any(|e| matches!(e, StageEvent::GearChanged { .. })),
+            "PT-R1-A2-1: tick 1 after reset in Neutral must not emit phantom GearChanged, got {evs_reset:?}"
+        );
     }
 }

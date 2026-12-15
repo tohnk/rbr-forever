@@ -2091,6 +2091,7 @@ pub fn select_profile_by_index(menu: &mut LauncherMenu, idx: usize) {
             .unwrap_or(0);
         menu.pacenote_lead_s = p.pacenote_lead_s;
         menu.gear_settings = p.gear_settings;
+        menu.session_auto_gears = None;
         menu.player_preferred_cameras[0] =
             if matches!(p.preferred_camera_mode, 1 | 3 | 4 | 5) {
                 p.preferred_camera_mode
@@ -2591,6 +2592,7 @@ fn execute_modal_button(
                 // input filters, `[NGP]` FFB baseline, HUD (with `show_fps` synced to `rbr_ini_settings`),
                 // pacenote lead, and camera.
                 menu.gear_settings = Default::default();
+                menu.session_auto_gears = None;
                 menu.audio_mixer = rbr_audio::AudioMixerGains::retail_default();
                 menu.rbr_ini_settings =
                     rbr_formats::ini::load_rbr_ini_settings(&menu.game_root);
@@ -3111,9 +3113,10 @@ fn handle_transmission_select_key(
             });
         }
         KeyCode::Enter | KeyCode::Space => {
-            menu.gear_settings.auto_gears = cur == 1;
-            let _ = menu.persist_controls_ini();
-            menu.save_active_profile();
+            // Retail `FE[11]`/`FE[16]`/School (`RBR!0x005625f0`, `0x005a75c0`, `0x005a29b0`):
+            // writes per-stage session transmission (`0x01660814`) WITHOUT overwriting persistent
+            // `Options -> Gears -> DEF_GEARS` (`0x01660e9c`) in `controls.ini` / profile (`PT-R1-A6-2`).
+            menu.session_auto_gears = Some(cur == 1);
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             match target {
                 TransmissionTarget::QuickRally => {
@@ -3804,7 +3807,10 @@ fn handle_options_gears_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComma
         }
         _ if is_retail_options_value_edit_key(code) => {
             match cur {
-                0 => menu.gear_settings.auto_gears = !menu.gear_settings.auto_gears,
+                0 => {
+                    menu.gear_settings.auto_gears = !menu.gear_settings.auto_gears;
+                    menu.session_auto_gears = None;
+                }
                 1 => menu.gear_settings.neutral_lock = !menu.gear_settings.neutral_lock,
                 2 => menu.gear_settings.gear_protection = !menu.gear_settings.gear_protection,
                 3 => menu.gear_settings.clutch_help = !menu.gear_settings.clutch_help,
@@ -4230,7 +4236,15 @@ fn handle_plugins_list_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuComman
         KeyCode::Enter | KeyCode::Space => {
             menu.retail_fe.pending_sfx.push(UiSfxKind::Confirm);
             if cur == 0 {
-                // `RBR_RX` -> jump directly to Quick Rally RSF / BTB stages!
+                // `RBR_RX` -> snap `selected_stage` into RSF/BTB category 6 (`PT-R1-A6-1`) so
+                // preview and Enter launch always target the highlighted BTB stage, not a stale classic stage!
+                let stages = filtered_stage_indices(menu, 6);
+                if let Some(&first) = stages.first()
+                    && !stages.contains(&menu.selected_stage)
+                {
+                    menu.selected_stage = first;
+                    menu.reload_setup_for_selected_car();
+                }
                 menu.retail_fe
                     .push_page(RetailPageId::QuickRallyStage { category_idx: 6 });
             } else {
@@ -4274,7 +4288,7 @@ fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
                 1 => menu.retail_fe.push_page(RetailPageId::GarageSuspensionHub),
                 2 => {
                     menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
-                    menu.selected_setup_row = 3; // Tyre compound / pressure section
+                    menu.selected_setup_row = 2; // TYRE PRESSURE LF (`menu.rs:11323`, `PT-R1-A6-4`)
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 3 => {
@@ -4284,7 +4298,7 @@ fn handle_garage_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCommand 
                 }
                 4 => {
                     menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
-                    menu.selected_setup_row = 5; // Gearbox final drive / ratios
+                    menu.selected_setup_row = 6; // DROP GEAR (`menu.rs:11356`, `PT-R1-A6-4`)
                     menu.retail_fe.push_page(RetailPageId::GarageEditor);
                 }
                 5 => {
@@ -4393,7 +4407,7 @@ fn handle_garage_susp_hub_key(menu: &mut LauncherMenu, code: KeyCode) -> MenuCom
                 }
                 3 => {
                     menu.garage_sub_page = GarageSubPage::Geometry;
-                    menu.selected_setup_row = 3;
+                    menu.selected_setup_row = 4; // REAR STEERING ROD (`menu.rs:10963`, `PT-R1-A6-4`)
                 }
                 _ => {
                     menu.garage_sub_page = GarageSubPage::Springs;
@@ -5878,6 +5892,59 @@ mod tests {
             !menu.gear_settings.auto_gears && !menu.gear_settings.neutral_lock && menu.gear_settings.gear_protection,
             "select_profile_by_index must restore MAN_DRV gear_settings"
         );
+
+        // 12. `PT-R1-A6-2`: `TransmissionSelect` sets per-stage `session_auto_gears` WITHOUT overwriting
+        //     persistent `menu.gear_settings.auto_gears`!
+        menu.gear_settings.auto_gears = false;
+        menu.session_auto_gears = None;
+        menu.retail_fe.set_root(RetailPageId::TransmissionSelect {
+            target: TransmissionTarget::QuickRally,
+        });
+        menu.retail_fe.set_selected(
+            RetailPageId::TransmissionSelect {
+                target: TransmissionTarget::QuickRally,
+            },
+            1, // AUTOMATIC
+        );
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.session_auto_gears, Some(true));
+        assert!(
+            !menu.gear_settings.auto_gears,
+            "PT-R1-A6-2: pre-stage TransmissionSelect must not overwrite persistent gear_settings.auto_gears"
+        );
+        assert!(menu.effective_stage_gear_settings().auto_gears);
+
+        // 13. `PT-R1-A6-1`: `Plugins -> RBR_RX` snaps stale classic `selected_stage` into BTB category 6!
+        let btb_stages = filtered_stage_indices(&menu, 6);
+        if !btb_stages.is_empty() {
+            menu.selected_stage = 0; // classic stage
+            menu.retail_fe.set_root(RetailPageId::PluginsList);
+            menu.retail_fe.set_selected(RetailPageId::PluginsList, 0);
+            let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+            assert_eq!(
+                menu.retail_fe.current_page(),
+                RetailPageId::QuickRallyStage { category_idx: 6 }
+            );
+            assert!(
+                btb_stages.contains(&menu.selected_stage),
+                "PT-R1-A6-1: Plugins -> RBR_RX must snap selected_stage into category 6 (got {})",
+                menu.selected_stage
+            );
+        }
+
+        // 14. `PT-R1-A6-4`: `GarageHub` (`TYRES` -> row 2, `GEARS` -> row 6) & `GarageSuspensionHub` (`CS_GEOMETRY_R` -> row 4).
+        menu.retail_fe.set_root(RetailPageId::GarageHub);
+        menu.retail_fe.set_selected(RetailPageId::GarageHub, 2);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.selected_setup_row, 2, "PT-R1-A6-4: GarageHub TYRES must select row 2 (TYRE PRESSURE LF)");
+        menu.retail_fe.set_root(RetailPageId::GarageHub);
+        menu.retail_fe.set_selected(RetailPageId::GarageHub, 4);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.selected_setup_row, 6, "PT-R1-A6-4: GarageHub GEARS must select row 6 (DROP GEAR)");
+        menu.retail_fe.set_root(RetailPageId::GarageSuspensionHub);
+        menu.retail_fe.set_selected(RetailPageId::GarageSuspensionHub, 3);
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.selected_setup_row, 4, "PT-R1-A6-4: GarageSuspensionHub CS_GEOMETRY_R must select row 4 (REAR STEERING ROD)");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

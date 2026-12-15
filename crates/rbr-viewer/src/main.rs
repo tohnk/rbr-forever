@@ -3032,6 +3032,7 @@ fn build_driving_rig_prepared(
             cli.no_countdown,
         )
     };
+    session.sync_gear_baseline(sim.state.gear_idx);
     if let Ok(Some(overrides)) = StagePaceNoteOverrides::load_for_stage_with_fallback(
         &cli.saves_dir,
         Some(&cli.game_root),
@@ -3736,8 +3737,30 @@ fn resimulate_rpl_to_recording_with_vfs(
     )?;
     stage_collision.set_wet_weather_active(resolve_rpl_wet_water(cli, rpl));
     let dominant = stage_collision.dominant_surface();
+    // `PT-R1-A2-2`: Vanilla RBR 1.02 v5..=v7 `.rpl` files (e.g., shipped `Ghosts/demo1.rpl`) carry
+    // embedded vanilla `CarSetup` geometry (`SteeringRodLength = 0.344550` vs NGP's `0.439700`),
+    // so when no explicit `--physics` override was given, pair them with their matching stock pack.
+    let stock_vanilla_override = if cli.physics.is_none()
+        && rpl.version <= 7
+        && rpl.embedded_setup_lsp.is_some()
+    {
+        match rpl.car_slot {
+            0 => Some("c_xsara"),
+            1 => Some("h_accent"),
+            2 => Some("mg_zr"),
+            3 => Some("m_lancer"),
+            4 => Some("p_206"),
+            5 => Some("s_i2003"),
+            6 => Some("t_coroll"),
+            7 => Some("s_i2000"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let physics_sel = cli.physics.as_deref().or(stock_vanilla_override);
     let (pack_name, pack_source) =
-        resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
+        resolve_physics_for_car(&cli.game_root, Some(&car_sgc), physics_sel)?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
     car_cfg.attach_sgc_collision_hull_from_game_root(&cli.game_root, &vfs, &car_sgc);
     car_cfg.engine.head_gasket_durability =
@@ -8270,6 +8293,7 @@ fn run_window_app(
         pause_options_page: None,
         pause_options_selected: 0,
         pause_options_hovered: None,
+        pause_options_scroll: 0,
         pacenote_editor: None,
         car_camera_overrides: CarCameraOverrides::default(),
         effective_car_ini: None,
@@ -9601,6 +9625,7 @@ struct ViewerApp {
     pause_options_page: Option<PauseOptionsPage>,
     pause_options_selected: usize,
     pause_options_hovered: Option<usize>,
+    pause_options_scroll: usize,
     pacenote_editor: Option<PaceNoteEditorSession>,
     car_camera_overrides: CarCameraOverrides,
     effective_car_ini: Option<CarIniData>,
@@ -10385,11 +10410,14 @@ impl ViewerApp {
                 let rows = rbr_formats::profile::BindAction::ALL
                     .iter()
                     .map(|&action| {
-                        let mut it = RetailMenuItem::button(action.label().to_uppercase());
+                        let mut it = RetailMenuItem::button(self.menu.tr_bind_action(action));
+                        let key_str = self.menu.bindings.get(action);
                         it.value_text = if self.menu.awaiting_rebind == Some(action) {
                             "PRESS KEY...".to_string()
+                        } else if key_str.is_empty() {
+                            "(UNBOUND)".to_string()
                         } else {
-                            self.menu.bindings.get(action).to_uppercase()
+                            key_str.to_uppercase()
                         };
                         it
                     })
@@ -10450,13 +10478,93 @@ impl ViewerApp {
         let sel = self
             .pause_options_selected
             .min(items.len().saturating_sub(1));
+        let scroll_offset = if items.len() <= 13 {
+            0
+        } else {
+            self.pause_options_scroll.min(items.len() - 13)
+        };
         RetailPauseOptionsPanel {
             title,
             icon_sprite,
             items,
             selected_idx: sel,
             hovered_idx: self.pause_options_hovered,
+            scroll_offset,
         }
+    }
+
+    fn sync_pause_options_scroll(&mut self, len: usize) {
+        const MAX_VIS: usize = 13;
+        if len <= MAX_VIS {
+            self.pause_options_scroll = 0;
+            return;
+        }
+        let max_scroll = len - MAX_VIS;
+        let sel = self.pause_options_selected.min(len - 1);
+        if sel < self.pause_options_scroll {
+            self.pause_options_scroll = sel;
+        } else if sel >= self.pause_options_scroll + MAX_VIS {
+            self.pause_options_scroll = (sel + 1 - MAX_VIS).min(max_scroll);
+        } else {
+            self.pause_options_scroll = self.pause_options_scroll.min(max_scroll);
+        }
+    }
+
+    fn handle_pause_options_mouse_wheel_headless(
+        &mut self,
+        delta: MouseScrollDelta,
+        scale_factor: f64,
+    ) -> bool {
+        let Some(page) = self.pause_options_page else {
+            return false;
+        };
+        if self.is_pause_clean_freeze() || self.menu.is_capturing_input() {
+            return false;
+        }
+        let rows: isize = match delta {
+            MouseScrollDelta::LineDelta(_x, y) => {
+                if !y.is_finite() || y.abs() < 1e-4 {
+                    0
+                } else {
+                    let mag = y.abs().round().clamp(1.0, 5.0) as isize;
+                    if y > 0.0 { -mag } else { mag }
+                }
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                let py = pos.y as f32;
+                if !py.is_finite() || py.abs() < 1e-4 {
+                    0
+                } else {
+                    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+                        scale_factor as f32
+                    } else {
+                        1.0
+                    };
+                    let ticks = (py / (24.0 * sf)).trunc() as isize;
+                    (-ticks).clamp(-5, 5)
+                }
+            }
+        };
+        if rows == 0 {
+            return false;
+        }
+        let len = self.build_pause_options_panel(page).items.len();
+        if len == 0 {
+            return false;
+        }
+        let cur = self.pause_options_selected.min(len - 1);
+        let next = (cur as isize + rows).clamp(0, (len - 1) as isize) as usize;
+        if next == cur {
+            return false;
+        }
+        self.pause_options_selected = next;
+        self.sync_pause_options_scroll(len);
+        self.play_ui_sfx(if rows < 0 {
+            UiSfxKind::CursorUp
+        } else {
+            UiSfxKind::CursorDown
+        });
+        true
     }
 
     /// Handles navigation & live in-stage setting edits inside `GM[5..11, 28]` Pause Options.
@@ -10484,16 +10592,19 @@ impl ViewerApp {
                 };
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
                 return false;
             }
             KeyCode::ArrowUp | KeyCode::KeyW => {
                 self.play_ui_sfx(UiSfxKind::CursorUp);
                 self.pause_options_selected = if cur == 0 { len - 1 } else { cur - 1 };
+                self.sync_pause_options_scroll(len);
                 return false;
             }
             KeyCode::ArrowDown | KeyCode::KeyS => {
                 self.play_ui_sfx(UiSfxKind::CursorDown);
                 self.pause_options_selected = (cur + 1) % len;
+                self.sync_pause_options_scroll(len);
                 return false;
             }
             _ => {}
@@ -10523,6 +10634,7 @@ impl ViewerApp {
                 };
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
             }
             return false;
         }
@@ -10535,6 +10647,7 @@ impl ViewerApp {
                 };
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
             }
             return false;
         }
@@ -10588,12 +10701,14 @@ impl ViewerApp {
                             !self.menu.hud_config.show_3d_pacenotes;
                     }
                     6 => {
+                        // Retail `GM[9]` (`RBR!0x0056d8b3`): `PN_STACK` ranges `0..=4` (`PT-R1-A6-3`).
                         let cur_n = i32::from(self.menu.hud_config.pacenote_stack_count);
                         self.menu.hud_config.pacenote_stack_count =
-                            (cur_n + dir).clamp(1, 4) as u8;
+                            (cur_n + dir).clamp(0, 4) as u8;
                     }
                     _ => {
-                        let next = (self.menu.pacenote_lead_s + dir as f32 * 0.25).clamp(0.05, 8.0);
+                        // Retail `GM[9]` (`RBR!0x0056d97d`): `CALLOUTD` steps by `0.5 s` (`PT-R1-A6-3`).
+                        let next = (self.menu.pacenote_lead_s + dir as f32 * 0.5).clamp(0.05, 8.0);
                         self.menu.pacenote_lead_s = (next * 20.0).round() / 20.0;
                         self.menu.save_active_profile();
                     }
@@ -12541,29 +12656,35 @@ impl ViewerApp {
         };
         match action {
             PauseAction::Resume => {
+                self.menu.cancel_active_capture();
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
                 self.close_pacenote_editor();
                 self.keys_down.clear();
                 self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
             PauseAction::RestartStage => {
+                self.menu.cancel_active_capture();
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
                 self.trigger_full_restart();
                 self.keys_down.clear();
                 self.last_frame = Instant::now();
             }
             PauseAction::CallForHelp => {
+                self.menu.cancel_active_capture();
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
                 self.close_pacenote_editor();
                 self.trigger_call_for_help();
                 self.keys_down.clear();
@@ -12574,12 +12695,15 @@ impl ViewerApp {
                 self.pause_options_page = Some(PauseOptionsPage::Hub);
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
             }
             PauseAction::PacenoteEditor => {
+                self.menu.cancel_active_capture();
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
                 self.open_pacenote_editor();
             }
             PauseAction::ChangeReplayCamera => {
@@ -12588,10 +12712,12 @@ impl ViewerApp {
                 self.evaluate_active_camera_snapshot();
             }
             PauseAction::RestartReplay => {
+                self.menu.cancel_active_capture();
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
                 // `R1-A6-4`: Full replay reset (TV cam, gauger, audio, skids, characters) via `seek_replay_to(0.0)`.
                 self.seek_replay_to(0.0);
                 if let Some(rrig) = self.replay_rig.as_mut() {
@@ -12601,10 +12727,12 @@ impl ViewerApp {
                 self.last_frame = Instant::now();
             }
             PauseAction::ExitToMainMenu => {
+                self.menu.cancel_active_capture();
                 self.pause_menu_open = false;
                 self.pause_menu_hovered = None;
                 self.pause_options_page = None;
                 self.pause_options_hovered = None;
+                self.pause_options_scroll = 0;
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
@@ -12690,10 +12818,12 @@ impl ViewerApp {
                     }
                 });
                 if retired {
+                    self.menu.cancel_active_capture();
                     self.pause_menu_open = false;
                     self.pause_menu_hovered = None;
                     self.pause_options_page = None;
                     self.pause_options_hovered = None;
+                    self.pause_options_scroll = 0;
                     self.close_pacenote_editor();
                     self.input_mgr.stop_ffb();
                     self.reset_mouse_drag();
@@ -12776,11 +12906,13 @@ impl ViewerApp {
             return;
         }
         self.play_ui_sfx(UiSfxKind::Back);
+        self.menu.cancel_active_capture();
         self.pause_menu_open = false;
         self.pause_menu_force_overlay = false;
         self.pause_menu_hovered = None;
         self.pause_options_page = None;
         self.pause_options_hovered = None;
+        self.pause_options_scroll = 0;
         self.keys_down.clear();
         self.input_mgr.reset_steering_state();
         self.last_frame = Instant::now();
@@ -12794,21 +12926,25 @@ impl ViewerApp {
         }
         let actions = self.active_pause_actions();
         if actions.iter().any(|(a, _)| *a == PauseAction::RestartStage) {
+            self.menu.cancel_active_capture();
             self.pause_menu_open = false;
             self.pause_menu_force_overlay = false;
             self.pause_menu_hovered = None;
             self.pause_options_page = None;
             self.pause_options_hovered = None;
+            self.pause_options_scroll = 0;
             self.trigger_full_restart();
             self.keys_down.clear();
             self.last_frame = Instant::now();
             true
         } else if actions.iter().any(|(a, _)| *a == PauseAction::RestartReplay) {
+            self.menu.cancel_active_capture();
             self.pause_menu_open = false;
             self.pause_menu_force_overlay = false;
             self.pause_menu_hovered = None;
             self.pause_options_page = None;
             self.pause_options_hovered = None;
+            self.pause_options_scroll = 0;
             self.seek_replay_to(0.0);
             if let Some(rrig) = self.replay_rig.as_mut() {
                 rrig.player.paused = false;
@@ -14852,7 +14988,7 @@ impl ViewerApp {
                     if let Some(r) = new_rig.as_mut() {
                         r.launched_setup_name = self.menu.setup_slot_label();
                         r.run_attempt_token = committed_token;
-                        apply_gear_settings_to_rig(r, self.menu.gear_settings);
+                        apply_gear_settings_to_rig(r, self.menu.effective_stage_gear_settings());
                         if configure_rig_rules_for_menu(r, &self.menu) {
                             sync_scene_and_rig_from_weather_daemon(
                                 &self.cli.game_root,
@@ -14864,7 +15000,7 @@ impl ViewerApp {
                 } else {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
-                        apply_gear_settings_to_rig(r, self.menu.gear_settings);
+                        apply_gear_settings_to_rig(r, self.menu.effective_stage_gear_settings());
                     }
                 }
                 let preset = if from_menu_launch {
@@ -15350,7 +15486,7 @@ impl ViewerApp {
                     let car_name = self.resolve_car_loading_name(&car_sgc);
                     let profile_name = self.menu.active_profile_name().to_string();
                     let ffb_settings = self.menu.ffb_settings;
-                    let gear_settings = self.menu.gear_settings;
+                    let gear_settings = self.menu.effective_stage_gear_settings();
                     let game_root = self.cli.game_root.clone();
                     let asset_cache = Arc::clone(&self.asset_cache);
                     let vfs_cache = self.vfs_cache.clone();
@@ -15484,7 +15620,7 @@ impl ViewerApp {
                         rig.launching_profile_name = self.menu.active_profile_name().to_string();
                         rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
-                        apply_gear_settings_to_rig(rig, self.menu.gear_settings);
+                        apply_gear_settings_to_rig(rig, self.menu.effective_stage_gear_settings());
                         rig.sim.ffb_settings = effective_ffb_for_car_slot(
                             self.menu.ffb_settings,
                             &self.cli.game_root,
@@ -16223,6 +16359,7 @@ impl ViewerApp {
         if let Some(rig) = self.rig.as_mut() {
             rig.sim.reset(&rig.stage_collision);
             rig.session.reset();
+            rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
             // Retail `RBR!0x00567847..0x005678a0`: restore deterministic stage-start RNG seed on restart.
             let restored_seed = rig.session.capture_or_restore_restart_rng_seed(true, 1);
             rig.sim.state.damage.damage_rng_seed = restored_seed;
@@ -16565,14 +16702,16 @@ impl ViewerApp {
         if self.pause_menu_open {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
-            let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Pause, dt);
             self.input_mgr.stop_ffb();
-            if joy.pause {
-                self.handle_pause_overlay_joy_pause();
-                return;
-            }
-            if joy.restart && self.handle_pause_overlay_joy_restart() {
-                return;
+            if !self.menu.is_capturing_input() {
+                let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Pause, dt);
+                if joy.pause {
+                    self.handle_pause_overlay_joy_pause();
+                    return;
+                }
+                if joy.restart && self.handle_pause_overlay_joy_restart() {
+                    return;
+                }
             }
             let clean_freeze = self.is_pause_clean_freeze();
             let pause_overlay = self.build_pause_overlay();
@@ -16875,6 +17014,7 @@ impl ViewerApp {
                     self.pause_menu_hovered = None;
                     self.pause_options_page = None;
                     self.pause_options_hovered = None;
+                    self.pause_options_scroll = 0;
                     self.keys_down.clear();
                     return;
                 }
@@ -17624,6 +17764,7 @@ impl ViewerApp {
             self.pause_menu_hovered = None;
             self.pause_options_page = None;
             self.pause_options_hovered = None;
+            self.pause_options_scroll = 0;
             self.keys_down.clear();
             self.directors_cut.on_focus_lost();
             self.dc_lmb_held = false;
@@ -19906,10 +20047,12 @@ impl ViewerApp {
                         KeyCode::Escape => {
                             self.play_ui_sfx(UiSfxKind::Back);
                             self.pause_menu_open = false;
+                            self.menu.cancel_active_capture();
                             self.pause_menu_force_overlay = false;
                             self.pause_menu_hovered = None;
                             self.pause_options_page = None;
                             self.pause_options_hovered = None;
+                            self.pause_options_scroll = 0;
                             self.keys_down.clear();
                             self.input_mgr.reset_steering_state();
                             self.last_frame = Instant::now();
@@ -20015,6 +20158,7 @@ impl ViewerApp {
                         self.pause_menu_hovered = None;
                         self.pause_options_page = None;
                         self.pause_options_hovered = None;
+                        self.pause_options_scroll = 0;
                         self.keys_down.clear();
                         return false;
                     }
@@ -20034,6 +20178,7 @@ impl ViewerApp {
                             self.pause_menu_hovered = None;
                             self.pause_options_page = None;
                             self.pause_options_hovered = None;
+                            self.pause_options_scroll = 0;
                         } else {
                             self.menu.open = true;
                         }
@@ -21152,6 +21297,11 @@ impl ApplicationHandler for ViewerApp {
                             };
                             if let Some(idx) = hit_idx {
                                 if self.pause_options_page.is_some() {
+                                    // `PT-R1-A6-5`: Do not shift cursor or inject rejected `Enter`
+                                    // into active mid-stage keybinding capture (`awaiting_rebind`).
+                                    if self.menu.is_capturing_input() {
+                                        return;
+                                    }
                                     self.pause_options_selected = idx;
                                     let key = if matches!(
                                         self.pause_options_page,
@@ -21232,6 +21382,9 @@ impl ApplicationHandler for ViewerApp {
                 if self.menu.open && !self.directors_cut.core.memorial_active {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_mouse_wheel_headless(delta, scale_factor);
+                } else if self.pause_menu_open && self.pause_options_page.is_some() {
+                    let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                    self.handle_pause_options_mouse_wheel_headless(delta, scale_factor);
                 } else if self.pacenote_editor.is_some() {
                     let scale_factor = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                     self.handle_pacenote_editor_mouse_wheel_headless(delta, scale_factor);
@@ -21273,9 +21426,11 @@ impl ApplicationHandler for ViewerApp {
                             pause_menu_hit_test(ui_vp, (umx, umy), overlay.items.len())
                         };
                         if self.pause_options_page.is_some() {
-                            self.pause_options_hovered = hit_idx;
-                            if let Some(idx) = hit_idx {
-                                self.pause_options_selected = idx;
+                            if !self.menu.is_capturing_input() {
+                                self.pause_options_hovered = hit_idx;
+                                if let Some(idx) = hit_idx {
+                                    self.pause_options_selected = idx;
+                                }
                             }
                         } else {
                             self.pause_menu_hovered = hit_idx;
@@ -26073,6 +26228,7 @@ mod tests {
             pause_options_page: None,
             pause_options_selected: 0,
             pause_options_hovered: None,
+            pause_options_scroll: 0,
             pacenote_editor: None,
             car_camera_overrides: rbr_formats::ini::CarCameraOverrides::default(),
             effective_car_ini: None,
@@ -33457,6 +33613,7 @@ mod tests {
             pause_options_page: None,
             pause_options_selected: 0,
             pause_options_hovered: None,
+            pause_options_scroll: 0,
             pacenote_editor: None,
             car_camera_overrides: rbr_formats::ini::CarCameraOverrides::default(),
             effective_car_ini: None,
@@ -39215,12 +39372,72 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             ov_cs.options_panel.as_ref().unwrap().items.len(),
             rbr_formats::profile::BindAction::ALL.len()
         );
-        // Live mid-stage rebind: Enter starts capture, KeyJ binds Throttle, Escape pops back to ControllerHub!
+        // Live mid-stage rebind: Enter starts capture, KeyJ binds Throttle; gamepad pause cleanup clears capture!
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
         assert_eq!(app.menu.awaiting_rebind, Some(rbr_formats::profile::BindAction::Throttle));
         assert!(!app.handle_pause_options_key_headless(KeyCode::KeyJ));
         assert_eq!(app.menu.awaiting_rebind, None);
         assert_eq!(app.menu.bindings.get(rbr_formats::profile::BindAction::Throttle), "KeyJ");
+        // `PT-R1-A6-5`: gamepad unpause must cancel any active key capture (`awaiting_rebind`),
+        // and `PT-R1-A5-1`: `PauseOptionsPage::ControllerSetup` mouse wheel scrolls past row 12 (`scroll_offset > 0`).
+        assert!(app.handle_pause_options_mouse_wheel_headless(
+            winit::event::MouseScrollDelta::LineDelta(0.0, -5.0),
+            1.0,
+        ));
+        for _ in 0..3 {
+            let _ = app.handle_pause_options_mouse_wheel_headless(
+                winit::event::MouseScrollDelta::LineDelta(0.0, -5.0),
+                1.0,
+            );
+        }
+        assert!(
+            app.pause_options_scroll > 0 && app.pause_options_selected >= 13,
+            "PT-R1-A5-1: mouse wheel on 14-row ControllerSetup must scroll to row 13 (sel={}, scroll={})",
+            app.pause_options_selected,
+            app.pause_options_scroll
+        );
+        app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Brake);
+        app.handle_pause_overlay_joy_pause();
+        assert_eq!(app.menu.awaiting_rebind, None, "PT-R1-A6-5: joy_pause must cancel awaiting_rebind");
+        app.pause_menu_open = true;
+
+        // `PT-R1-A6-3`: Pause Pacenotes `PN_STACK` allows `0..=4` and `CALLOUTD` steps by `0.5 s`!
+        app.pause_options_page = Some(super::PauseOptionsPage::Pacenotes);
+        app.menu.hud_config.pacenote_stack_count = 1;
+        app.pause_options_selected = 6;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowLeft));
+        assert_eq!(app.menu.hud_config.pacenote_stack_count, 0, "PT-R1-A6-3: Pause PN_STACK must allow 0");
+        app.menu.pacenote_lead_s = 2.0;
+        app.pause_options_selected = 7;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowRight));
+        assert!((app.menu.pacenote_lead_s - 2.5).abs() < 1e-4, "PT-R1-A6-3: Pause CALLOUTD must step by 0.5s");
+
+        // `PT-R1-A2-2`: `resimulate_rpl_to_recording` on vanilla v7 `Ghosts/demo1.rpl` resolves stock `s_i2003`
+        // (not NGP GDA WRC2003) when `cli.physics` is `None`, keeping trajectory faithful (`> 200 m`)!
+        if let Ok(demo_bytes) = rbr_formats::vfs::read_rbz_entry(&root.join("ghosts.rbz"), "Ghosts/demo1.rpl")
+            && let Ok(demo_rpl) = rbr_formats::replay::RplReplayFile::parse(&demo_bytes)
+        {
+            let mut dcli = super::CliArgs::desktop_defaults();
+            dcli.game_root = root.clone();
+            dcli.saves_dir = tmp_saves.clone();
+            dcli.physics = None;
+            let demo_rec = super::resimulate_rpl_to_recording(&dcli, &demo_rpl, "demo1")
+                .expect("resimulate vanilla demo1.rpl");
+            assert!(
+                demo_rec.header.physics_pack.contains("stock"),
+                "PT-R1-A2-2: vanilla v7 demo1.rpl must resolve stock pack, got '{}'",
+                demo_rec.header.physics_pack
+            );
+            let dist_m: f32 = demo_rec
+                .frames
+                .windows(2)
+                .map(|w| (glam::Vec3::from(w[1].car_origin_phys) - glam::Vec3::from(w[0].car_origin_phys)).length())
+                .sum();
+            assert!(
+                dist_m > 200.0,
+                "PT-R1-A2-2: vanilla v7 demo1.rpl on stock s_i2003 must travel >200m, got {dist_m:.1}m"
+            );
+        }
         // Replay Camera (`GM[28]` 4 items: CH_CAM, CAM_ANGLE, VW_ANGLE, CAM_RADIUS) & Replay Telemetry (`GM[10]` 2 items).
         app.pause_options_page = Some(super::PauseOptionsPage::ReplayCamera);
         app.pause_options_selected = 1; // CAM_ANGLE

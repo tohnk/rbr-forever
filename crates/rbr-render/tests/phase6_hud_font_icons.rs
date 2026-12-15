@@ -1141,6 +1141,7 @@ fn tier4a_retail_frontend_pause_and_results_headless_gpu_renders() {
                 ],
                 selected_idx: 0,
                 hovered_idx: None,
+                scroll_offset: 0,
             }),
         }),
         ..base_hud(None)

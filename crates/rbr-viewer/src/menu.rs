@@ -1083,6 +1083,9 @@ pub struct LauncherMenu {
     pub camera_settings: RbrCameraSettings,
     /// Retail `SGearSettings` (`DEF_GEARS`, `CS_NEUTRALLOCK`, `CLUTCH_HLP`, `GEAR_PROT`).
     pub gear_settings: RbrGearSettings,
+    /// Per-stage pre-stage `TransmissionSelect` override (`RBR!0x01660814`), kept separate from
+    /// persistent `gear_settings.auto_gears` (`0x01660e9c`, `PT-R1-A6-2`).
+    pub session_auto_gears: Option<bool>,
     /// Retail vanilla `RichardBurnsRally.ini` `[Settings]` (quality tiers, shadows, envmaps, filters).
     pub rbr_ini_settings: RbrIniSettings,
     /// One-shot audio slider preview trigger drained by `main.rs` (`Some(true)` = co-driver `GO`,
@@ -1620,6 +1623,7 @@ impl LauncherMenu {
             audio_mixer,
             camera_settings,
             gear_settings,
+            session_auto_gears: None,
             rbr_ini_settings,
             pending_audio_preview: None,
             pending_ffb_test: false,
@@ -1796,6 +1800,7 @@ impl LauncherMenu {
             audio_mixer: saved_extras.audio_mixer,
             camera_settings: saved_extras.camera_settings,
             gear_settings: saved_extras.gear_settings,
+            session_auto_gears: None,
             rbr_ini_settings,
             pending_audio_preview: None,
             pending_ffb_test: false,
@@ -3571,6 +3576,17 @@ impl LauncherMenu {
             sim_rig: Box::new(self.sim_rig_config.clone()),
             telemetry: self.telemetry_config.sanitized(),
         }
+    }
+
+    /// Effective stage gear settings combining persistent `Options -> Gears` (`0x01660e9c`)
+    /// with any pre-stage `TransmissionSelect` session choice (`0x01660814`, `PT-R1-A6-2`).
+    #[must_use]
+    pub fn effective_stage_gear_settings(&self) -> RbrGearSettings {
+        let mut gs = self.gear_settings;
+        if let Some(auto) = self.session_auto_gears {
+            gs.auto_gears = auto;
+        }
+        gs
     }
 
     pub fn save_active_profile(&mut self) {

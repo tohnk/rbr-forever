@@ -6476,6 +6476,55 @@ Active = false
     }
 
     #[test]
+    fn playtest_input_filter_pedal_channels_defaults_passthrough_and_ini_parsing() {
+        // 1. Default pedal channels: neutral linear passthrough (`c1=1, c2=0, c3=0, active=true`).
+        let def = InputFilterConfig::default();
+        for ch in [
+            def.throttle_axis,
+            def.footbrake_axis,
+            def.handbrake_axis,
+            def.clutch_axis,
+        ] {
+            assert!(ch.active);
+            assert!(!ch.parabolic);
+            assert_eq!((ch.curve_c1, ch.curve_c2, ch.curve_c3), (1.0, 0.0, 0.0));
+            assert_eq!(
+                (ch.rise_rate, ch.fall_rate, ch.max_speed_fade, ch.max_speed_fade_speed),
+                (0.0, 0.0, 0.0, 0.0)
+            );
+            for raw in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let out = ch.step(raw, 0.0, 30.0, 0.016);
+                assert!(
+                    (out - raw).abs() < 1e-6,
+                    "PT-R1-A1-2: neutral pedal channel must pass through {raw}, got {out}"
+                );
+            }
+            assert_eq!(ch.step(f32::NAN, 0.0, 0.0, 0.016), 0.0);
+        }
+
+        // 2. `[THROTTLE::AXIS]`..`[CLUTCH::AXIS]` INI parsing + NaN/Inf/bad-bool resilience.
+        let doc = IniDoc::parse_str(
+            "[THROTTLE::AXIS]\nActive = false\nParabolic = true\nRiseRate = 4.5\nFallRate = 6.0\n\
+             [FOOTBRAKE::AXIS]\nActive = true\nParabolic = false\nRiseRate = NaN\nFallRate = inf\n\
+             [HANDBRAKE::AXIS]\nActive = bogus_bool\nParabolic = 1\nRiseRate = 3.2\nFallRate = 2.4\n\
+             [CLUTCH::AXIS]\nActive = 0\nParabolic = yes\nRiseRate = 5.0\nFallRate = 8.0\n",
+        );
+        let parsed = parse_input_filter_ini(&doc);
+        assert!(!parsed.throttle_axis.active && parsed.throttle_axis.parabolic);
+        assert!((parsed.throttle_axis.rise_rate - 4.5).abs() < 1e-6);
+        assert!((parsed.throttle_axis.fall_rate - 6.0).abs() < 1e-6);
+        assert!(parsed.footbrake_axis.active && !parsed.footbrake_axis.parabolic);
+        assert_eq!(parsed.footbrake_axis.rise_rate, 0.0);
+        assert_eq!(parsed.footbrake_axis.fall_rate, 0.0);
+        assert!(parsed.handbrake_axis.active && parsed.handbrake_axis.parabolic);
+        assert!((parsed.handbrake_axis.rise_rate - 3.2).abs() < 1e-6);
+        assert!((parsed.handbrake_axis.fall_rate - 2.4).abs() < 1e-6);
+        assert!(!parsed.clutch_axis.active && parsed.clutch_axis.parabolic);
+        assert!((parsed.clutch_axis.rise_rate - 5.0).abs() < 1e-6);
+        assert!((parsed.clutch_axis.fall_rate - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn parses_car_light_switches_points_and_settings_flares() {
         let car_doc = IniDoc::parse_str(
             r#"
