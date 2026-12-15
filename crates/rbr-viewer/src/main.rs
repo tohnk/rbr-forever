@@ -10493,6 +10493,17 @@ impl ViewerApp {
         }
     }
 
+    fn clear_pause_state(&mut self) {
+        self.menu.cancel_active_capture();
+        self.pause_menu_open = false;
+        self.pause_menu_force_overlay = false;
+        self.pause_menu_hovered = None;
+        self.pause_options_page = None;
+        self.pause_options_hovered = None;
+        self.pause_options_scroll = 0;
+        self.menu_wheel_accum = 0.0;
+    }
+
     fn sync_pause_options_scroll(&mut self, len: usize) {
         const MAX_VIS: usize = 13;
         if len <= MAX_VIS {
@@ -10516,13 +10527,16 @@ impl ViewerApp {
         scale_factor: f64,
     ) -> bool {
         let Some(page) = self.pause_options_page else {
+            self.menu_wheel_accum = 0.0;
             return false;
         };
         if self.is_pause_clean_freeze() || self.menu.is_capturing_input() {
+            self.menu_wheel_accum = 0.0;
             return false;
         }
         let rows: isize = match delta {
             MouseScrollDelta::LineDelta(_x, y) => {
+                self.menu_wheel_accum = 0.0;
                 if !y.is_finite() || y.abs() < 1e-4 {
                     0
                 } else {
@@ -10540,7 +10554,15 @@ impl ViewerApp {
                     } else {
                         1.0
                     };
-                    let ticks = (py / (24.0 * sf)).trunc() as isize;
+                    let step_px = 24.0 * sf;
+                    if (self.menu_wheel_accum > 0.0 && py < 0.0)
+                        || (self.menu_wheel_accum < 0.0 && py > 0.0)
+                    {
+                        self.menu_wheel_accum = 0.0;
+                    }
+                    self.menu_wheel_accum += py;
+                    let ticks = (self.menu_wheel_accum / step_px).trunc() as isize;
+                    self.menu_wheel_accum -= ticks as f32 * step_px;
                     (-ticks).clamp(-5, 5)
                 }
             }
@@ -10593,6 +10615,7 @@ impl ViewerApp {
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
                 self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
                 return false;
             }
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -12727,12 +12750,8 @@ impl ViewerApp {
                 self.last_frame = Instant::now();
             }
             PauseAction::ExitToMainMenu => {
-                self.menu.cancel_active_capture();
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
-                self.pause_options_scroll = 0;
+                self.clear_pause_state();
+                self.menu.session_auto_gears = None;
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
@@ -12847,8 +12866,7 @@ impl ViewerApp {
                 self.keys_down.clear();
             }
             PauseAction::LegacyControlsTab => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
@@ -12861,8 +12879,7 @@ impl ViewerApp {
                 self.keys_down.clear();
             }
             PauseAction::LegacyLauncherTab => {
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.reset_mouse_drag();
@@ -14354,7 +14371,7 @@ impl ViewerApp {
                 // `A6-O5-1`: Attract Demo is never Rally School (preserves replay ambient ducking).
                 self.menu.active_run_mode = ActiveRunMode::SingleStage;
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.rig = None;
                 self.replay_rig = Some(new_rrig);
                 self.attract_daemon.start_active();
@@ -14677,8 +14694,7 @@ impl ViewerApp {
         assert_send::<AsyncLoadPayload>();
         assert_send::<AsyncLoadError>();
 
-        self.pause_menu_open = false;
-        self.pause_menu_hovered = None;
+        self.clear_pause_state();
         self.close_pacenote_editor();
         self.menu.open = false;
         self.clear_backdrop_scene();
@@ -14960,7 +14976,7 @@ impl ViewerApp {
         if let Some(prev) = self.replay_rig.as_mut() {
             prev.audio = None;
         }
-        self.pause_menu_open = false;
+        self.clear_pause_state();
         self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
         self.prev_cam_eye = None;
@@ -14988,7 +15004,9 @@ impl ViewerApp {
                     if let Some(r) = new_rig.as_mut() {
                         r.launched_setup_name = self.menu.setup_slot_label();
                         r.run_attempt_token = committed_token;
-                        apply_gear_settings_to_rig(r, self.menu.effective_stage_gear_settings());
+                        let gs = self.menu.effective_stage_gear_settings();
+                        apply_gear_settings_to_rig(r, gs);
+                        self.prev_applied_gear_settings = gs;
                         if configure_rig_rules_for_menu(r, &self.menu) {
                             sync_scene_and_rig_from_weather_daemon(
                                 &self.cli.game_root,
@@ -15000,7 +15018,9 @@ impl ViewerApp {
                 } else {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
-                        apply_gear_settings_to_rig(r, self.menu.effective_stage_gear_settings());
+                        let gs = self.menu.effective_stage_gear_settings();
+                        apply_gear_settings_to_rig(r, gs);
+                        self.prev_applied_gear_settings = gs;
                     }
                 }
                 let preset = if from_menu_launch {
@@ -15299,7 +15319,7 @@ impl ViewerApp {
                     }
                 }
                 let prev_gear = self.prev_applied_gear_settings;
-                let cur_gear = self.menu.gear_settings;
+                let cur_gear = self.menu.effective_stage_gear_settings();
                 self.prev_applied_gear_settings = cur_gear;
                 if let Some(rig) = self.rig.as_mut() {
                     if cur_gear.auto_gears != prev_gear.auto_gears {
@@ -15595,7 +15615,7 @@ impl ViewerApp {
 
                 // Synchronous path (headless tests / non-windowed execution).
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
@@ -15620,7 +15640,9 @@ impl ViewerApp {
                         rig.launching_profile_name = self.menu.active_profile_name().to_string();
                         rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
-                        apply_gear_settings_to_rig(rig, self.menu.effective_stage_gear_settings());
+                        let gs = self.menu.effective_stage_gear_settings();
+                        apply_gear_settings_to_rig(rig, gs);
+                        self.prev_applied_gear_settings = gs;
                         rig.sim.ffb_settings = effective_ffb_for_car_slot(
                             self.menu.ffb_settings,
                             &self.cli.game_root,
@@ -16198,11 +16220,12 @@ impl ViewerApp {
                                 self.menu.countdown_enabled,
                                 setup_override,
                             );
+                            self.menu.session_auto_gears = None;
                             self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                             self.execute_menu_command_headless(drive_cmd);
                         } else {
                             self.menu_audio = None;
-                            self.pause_menu_open = false;
+                            self.clear_pause_state();
                             self.close_pacenote_editor();
                             self.input_mgr.stop_ffb();
                             self.prev_cam_eye = None;
@@ -16703,7 +16726,11 @@ impl ViewerApp {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
             self.input_mgr.stop_ffb();
-            if !self.menu.is_capturing_input() {
+            if self.menu.is_capturing_input() {
+                // `PT-R2-A6-3`: Drain buffered gamepad/wheel events during active mid-stage key capture
+                // (matching `menu.open` capture path) so queued Pause/Restart buttons never fire upon exit.
+                self.input_mgr.drain_events();
+            } else {
                 let joy = self.input_mgr.poll_joy_to_key(input::JoyPollMode::Pause, dt);
                 if joy.pause {
                     self.handle_pause_overlay_joy_pause();
@@ -19805,7 +19832,7 @@ impl ViewerApp {
                 // Driving, Replay, and Pause Freeze; skipped only while capturing a key rebind).
                 if !repeat
                     && code == KeyCode::F11
-                    && !(self.menu.open && self.menu.is_capturing_input())
+                    && !self.menu.is_capturing_input()
                 {
                     let shift_held = self.modifiers.shift_key()
                         || self.keys_down.contains(&KeyCode::ShiftLeft)
@@ -19817,7 +19844,7 @@ impl ViewerApp {
                 // `F10` VR mode, `F12` VR recenter; guarded against active modals & clean freeze,
                 // enforcing Triples <-> VR mutual exclusion, `VR-M8` / `TG-M4`).
                 let display_hotkeys_blocked = self.setup_overlay.is_some()
-                    || (self.menu.open && self.menu.is_capturing_input())
+                    || self.menu.is_capturing_input()
                     || self.is_pause_clean_freeze()
                     || self.pacenote_editor.is_some()
                     || self.camera_editor.is_some();
@@ -39372,34 +39399,101 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             ov_cs.options_panel.as_ref().unwrap().items.len(),
             rbr_formats::profile::BindAction::ALL.len()
         );
-        // Live mid-stage rebind: Enter starts capture, KeyJ binds Throttle; gamepad pause cleanup clears capture!
+        // Live mid-stage rebind (`menu.open = false`): verify `tr_bind_action` + `"(UNBOUND)"`, Enter starts capture,
+        // `F7` is blocked from firing the global Gauger hotkey while staying in capture (`is_reserved_rebind_key`),
+        // and `KeyJ` completes the capture cleanly!
+        app.menu.open = false;
+        app.menu.bindings.set(rbr_formats::profile::BindAction::Throttle, "");
+        let ov_cs_unb = app.build_pause_overlay().expect("pause controller setup unbound");
+        let cs_panel = ov_cs_unb.options_panel.as_ref().unwrap();
+        assert_eq!(
+            cs_panel.items[0].label,
+            app.menu.tr_bind_action(rbr_formats::profile::BindAction::Throttle)
+        );
+        assert_eq!(cs_panel.items[0].value_text, "(UNBOUND)");
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
         assert_eq!(app.menu.awaiting_rebind, Some(rbr_formats::profile::BindAction::Throttle));
-        assert!(!app.handle_pause_options_key_headless(KeyCode::KeyJ));
+        let gauger_before = app.menu.display_plugins.gauger_config.visible_in_races;
+        assert!(!app.handle_key_input_headless(KeyCode::F7, winit::event::ElementState::Pressed, false));
+        assert_eq!(
+            app.menu.display_plugins.gauger_config.visible_in_races, gauger_before,
+            "PT-R2-A6-5: F7 during Pause ControllerSetup capture must NOT toggle global Gauger hotkey"
+        );
+        assert_eq!(
+            app.menu.awaiting_rebind,
+            Some(rbr_formats::profile::BindAction::Throttle),
+            "reserved F7 keeps awaiting_rebind active"
+        );
+        assert!(!app.handle_key_input_headless(KeyCode::KeyJ, winit::event::ElementState::Pressed, false));
         assert_eq!(app.menu.awaiting_rebind, None);
         assert_eq!(app.menu.bindings.get(rbr_formats::profile::BindAction::Throttle), "KeyJ");
-        // `PT-R1-A6-5`: gamepad unpause must cancel any active key capture (`awaiting_rebind`),
-        // and `PT-R1-A5-1`: `PauseOptionsPage::ControllerSetup` mouse wheel scrolls past row 12 (`scroll_offset > 0`).
-        assert!(app.handle_pause_options_mouse_wheel_headless(
-            winit::event::MouseScrollDelta::LineDelta(0.0, -5.0),
-            1.0,
+        // `PT-R1-A5-1` & `PT-R2-A6-4`: fractional `PixelDelta` accumulates smoothly (Retina sf=2.0 -> 48 px/tick),
+        // scrolls past row 12 exposing `options_panel.scroll_offset > 0`, and resets to `0` on Escape!
+        app.pause_options_selected = 0;
+        app.pause_options_scroll = 0;
+        app.menu_wheel_accum = 0.0;
+        // Two `-24 px` Retina ticks at sf=2.0 accumulate to `-48 px` = +1 row!
+        assert!(!app.handle_pause_options_mouse_wheel_headless(
+            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -24.0)),
+            2.0,
         ));
-        for _ in 0..3 {
+        assert!(app.handle_pause_options_mouse_wheel_headless(
+            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -24.0)),
+            2.0,
+        ));
+        assert_eq!(app.pause_options_selected, 1, "PT-R2-A6-4: fractional Retina PixelDelta must accumulate");
+        for _ in 0..4 {
             let _ = app.handle_pause_options_mouse_wheel_headless(
                 winit::event::MouseScrollDelta::LineDelta(0.0, -5.0),
                 1.0,
             );
         }
+        let ov_scrolled = app.build_pause_overlay().expect("scrolled pause controller setup");
         assert!(
-            app.pause_options_scroll > 0 && app.pause_options_selected >= 13,
+            app.pause_options_scroll > 0
+                && app.pause_options_selected >= 13
+                && ov_scrolled.options_panel.as_ref().unwrap().scroll_offset == app.pause_options_scroll,
             "PT-R1-A5-1: mouse wheel on 14-row ControllerSetup must scroll to row 13 (sel={}, scroll={})",
             app.pause_options_selected,
             app.pause_options_scroll
         );
+        // `PT-R1-A6-5`: gamepad unpause cancels `awaiting_rebind` and resets `pause_options_scroll = 0`!
         app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Brake);
         app.handle_pause_overlay_joy_pause();
         assert_eq!(app.menu.awaiting_rebind, None, "PT-R1-A6-5: joy_pause must cancel awaiting_rebind");
+        assert_eq!(app.pause_options_scroll, 0, "PT-R2-A6-5: joy_pause must reset pause_options_scroll");
         app.pause_menu_open = true;
+
+        // `PT-R2-A6-1`: `ApplyLiveControls` mid-stage must NEVER clobber `session_auto_gears` even after
+        // switching from a profile with `auto_gears=true` (`prev_applied_gear_settings.auto_gears=true`) to
+        // a profile with `auto_gears=false` + pre-stage `TransmissionSelect = AUTOMATIC`!
+        if root.join("Maps/track-41_M.col").is_file() {
+            let mut gcli = super::CliArgs::desktop_defaults();
+            gcli.game_root = root.clone();
+            gcli.saves_dir = tmp_saves.clone();
+            gcli.stage = Some("Maps/track-41_M".to_string());
+            gcli.no_countdown = true;
+            if let Ok((_sc, Some(rig))) = super::build_scene_and_rig(&gcli, None) {
+                let mut app_g = make_headless_viewer_app(&root, tmp_saves.clone(), gcli, Some(rig), None);
+                app_g.prev_applied_gear_settings.auto_gears = true; // prior profile was AUTO
+                app_g.menu.gear_settings.auto_gears = false; // new profile DEF_GEARS = MANUAL
+                app_g.menu.session_auto_gears = Some(true); // pre-stage TransmissionSelect = AUTO
+                app_g.menu.active_run_mode = super::ActiveRunMode::SingleStage;
+                let gs = app_g.menu.effective_stage_gear_settings();
+                super::apply_gear_settings_to_rig(app_g.rig.as_mut().unwrap(), gs);
+                app_g.prev_applied_gear_settings = gs;
+                assert!(app_g.rig.as_ref().unwrap().auto_shift);
+                // Edit Pause Audio -> ApplyLiveControls must preserve `rig.auto_shift == true`!
+                app_g.pause_menu_open = true;
+                app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
+                app_g.pause_options_selected = 0;
+                assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowLeft));
+                assert!(
+                    app_g.rig.as_ref().unwrap().auto_shift,
+                    "PT-R2-A6-1: Pause Options ApplyLiveControls must NOT clobber per-stage session_auto_gears!"
+                );
+            }
+        }
 
         // `PT-R1-A6-3`: Pause Pacenotes `PN_STACK` allows `0..=4` and `CALLOUTD` steps by `0.5 s`!
         app.pause_options_page = Some(super::PauseOptionsPage::Pacenotes);

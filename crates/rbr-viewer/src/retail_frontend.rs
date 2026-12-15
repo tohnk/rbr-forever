@@ -5893,8 +5893,9 @@ mod tests {
             "select_profile_by_index must restore MAN_DRV gear_settings"
         );
 
-        // 12. `PT-R1-A6-2`: `TransmissionSelect` sets per-stage `session_auto_gears` WITHOUT overwriting
-        //     persistent `menu.gear_settings.auto_gears`!
+        // 12. `PT-R1-A6-2` & `PT-R2-A6-2`: `TransmissionSelect` sets per-stage `session_auto_gears`
+        //     WITHOUT overwriting persistent `menu.gear_settings.auto_gears`, never leaks into
+        //     RallyCampaign / Hotseat, and clears on `Options -> Gears`, profile switch, and reset!
         menu.gear_settings.auto_gears = false;
         menu.session_auto_gears = None;
         menu.retail_fe.set_root(RetailPageId::TransmissionSelect {
@@ -5913,6 +5914,38 @@ mod tests {
             "PT-R1-A6-2: pre-stage TransmissionSelect must not overwrite persistent gear_settings.auto_gears"
         );
         assert!(menu.effective_stage_gear_settings().auto_gears);
+        // Season/Hotseat isolation (`PT-R2-A6-2`): must NOT inherit stale Quick Rally TransmissionSelect!
+        menu.prepare_launch_mode(ActiveRunMode::RallyCampaign);
+        assert_eq!(menu.session_auto_gears, None);
+        assert!(!menu.effective_stage_gear_settings().auto_gears);
+        menu.session_auto_gears = Some(true);
+        menu.prepare_launch_mode(ActiveRunMode::Hotseat);
+        assert_eq!(menu.session_auto_gears, None);
+        assert!(!menu.effective_stage_gear_settings().auto_gears);
+        menu.prepare_launch_mode(ActiveRunMode::SingleStage);
+        // Options -> Gears clears session_auto_gears:
+        menu.session_auto_gears = Some(true);
+        menu.retail_fe.set_root(RetailPageId::OptionsGears);
+        menu.retail_fe.set_selected(RetailPageId::OptionsGears, 0);
+        let _ = handle_retail_key(&mut menu, KeyCode::ArrowRight, false, false);
+        assert_eq!(menu.session_auto_gears, None, "Options -> Gears must clear session_auto_gears");
+        // Profile switch clears session_auto_gears:
+        menu.session_auto_gears = Some(true);
+        select_profile_by_index(&mut menu, man_idx);
+        assert_eq!(menu.session_auto_gears, None, "profile switch must clear session_auto_gears");
+        // ConfirmResetDefaults clears session_auto_gears:
+        menu.session_auto_gears = Some(true);
+        menu.retail_fe.modal = Some(RetailModalState {
+            action: RetailModalAction::ConfirmResetDefaults,
+            title: "RESET".to_string(),
+            body_lines: vec![],
+            buttons: vec!["YES".to_string(), "NO".to_string()],
+            selected_btn: 0,
+            hovered_btn: None,
+            icon_sprite: None,
+        });
+        let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
+        assert_eq!(menu.session_auto_gears, None, "ConfirmResetDefaults must clear session_auto_gears");
 
         // 13. `PT-R1-A6-1`: `Plugins -> RBR_RX` snaps stale classic `selected_stage` into BTB category 6!
         let btb_stages = filtered_stage_indices(&menu, 6);

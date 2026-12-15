@@ -2378,7 +2378,47 @@ mod tests {
 
     #[test]
     fn playtest_driver_profile_gear_settings_rbr_hydration_and_pro_roundtrip() {
-        // 1. Shipped `.rbr` hydration (`pfMULLIGATAWNY.rbr` RAEG: auto=1, neutral_lock=0, clutch_help=0, gear_prot=0).
+        // 1a. Synthetic `.rbr` `RAEG` round-trip (always executes even without external retail assets,
+        //     and sets `neutral_lock: true` + all 4 fields inverted from `RbrGearSettings::default()`!).
+        let synth_gears = RbrGearSettings {
+            auto_gears: true,
+            neutral_lock: true,
+            clutch_help: false,
+            gear_protection: false,
+        };
+        let synth_bin = BinaryRbrProfile {
+            version: 5,
+            game_mode: 0,
+            current_index: 0,
+            entries: vec![BinaryRbrProfileEntry {
+                name: "SynthGear".to_string(),
+                school_medals: [0; RALLY_SCHOOL_LESSON_COUNT],
+                unlocked_mask: [0; PROFILE_UNLOCK_SLOT_COUNT],
+                record_count: 0,
+                raw_w468: 0,
+                raw_counters: [0; 15],
+                raw_records: vec![0u8; 37 * 20],
+            }],
+            has_season: false,
+            pacenotes: None,
+            display: None,
+            camera: None,
+            sound: None,
+            gears: Some(synth_gears),
+            ffb: None,
+            player_camera_modes: [4; 4],
+            header_raw: Vec::new(),
+            input_filters_raw: None,
+            season_tail_raw: Vec::new(),
+        };
+        let synth_prof =
+            DriverProfile::from_rbr_bytes(&synth_bin.encode()).expect("hydrate synthetic .rbr");
+        assert_eq!(
+            synth_prof.gear_settings, synth_gears,
+            "PT-R2-A1-1: DriverProfile::from_rbr_bytes must hydrate all 4 RAEG fields incl. neutral_lock=true"
+        );
+
+        // 1b. Shipped `.rbr` hydration (`pfMULLIGATAWNY.rbr` RAEG: auto=1, neutral_lock=0, clutch_help=0, gear_prot=0).
         let mull_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../out/rbr_game/SavedGames/pfMULLIGATAWNY.rbr");
         if mull_path.is_file() {

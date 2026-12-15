@@ -6502,10 +6502,11 @@ Active = false
             assert_eq!(ch.step(f32::NAN, 0.0, 0.0, 0.016), 0.0);
         }
 
-        // 2. `[THROTTLE::AXIS]`..`[CLUTCH::AXIS]` INI parsing + NaN/Inf/bad-bool resilience.
+        // 2. `[THROTTLE::AXIS]`..`[CLUTCH::AXIS]` INI parsing (every channel distinct from defaults,
+        //    including `[FOOTBRAKE::AXIS]`), plus dedicated NaN/Inf/bad-bool resilience check.
         let doc = IniDoc::parse_str(
             "[THROTTLE::AXIS]\nActive = false\nParabolic = true\nRiseRate = 4.5\nFallRate = 6.0\n\
-             [FOOTBRAKE::AXIS]\nActive = true\nParabolic = false\nRiseRate = NaN\nFallRate = inf\n\
+             [FOOTBRAKE::AXIS]\nActive = false\nParabolic = true\nRiseRate = 2.5\nFallRate = 3.5\n\
              [HANDBRAKE::AXIS]\nActive = bogus_bool\nParabolic = 1\nRiseRate = 3.2\nFallRate = 2.4\n\
              [CLUTCH::AXIS]\nActive = 0\nParabolic = yes\nRiseRate = 5.0\nFallRate = 8.0\n",
         );
@@ -6513,15 +6514,24 @@ Active = false
         assert!(!parsed.throttle_axis.active && parsed.throttle_axis.parabolic);
         assert!((parsed.throttle_axis.rise_rate - 4.5).abs() < 1e-6);
         assert!((parsed.throttle_axis.fall_rate - 6.0).abs() < 1e-6);
-        assert!(parsed.footbrake_axis.active && !parsed.footbrake_axis.parabolic);
-        assert_eq!(parsed.footbrake_axis.rise_rate, 0.0);
-        assert_eq!(parsed.footbrake_axis.fall_rate, 0.0);
+        assert!(!parsed.footbrake_axis.active && parsed.footbrake_axis.parabolic);
+        assert!((parsed.footbrake_axis.rise_rate - 2.5).abs() < 1e-6);
+        assert!((parsed.footbrake_axis.fall_rate - 3.5).abs() < 1e-6);
         assert!(parsed.handbrake_axis.active && parsed.handbrake_axis.parabolic);
         assert!((parsed.handbrake_axis.rise_rate - 3.2).abs() < 1e-6);
         assert!((parsed.handbrake_axis.fall_rate - 2.4).abs() < 1e-6);
         assert!(!parsed.clutch_axis.active && parsed.clutch_axis.parabolic);
         assert!((parsed.clutch_axis.rise_rate - 5.0).abs() < 1e-6);
         assert!((parsed.clutch_axis.fall_rate - 8.0).abs() < 1e-6);
+
+        let nonfinite_doc = IniDoc::parse_str(
+            "[FOOTBRAKE::AXIS]\nActive = true\nParabolic = false\nRiseRate = NaN\nFallRate = inf\n\
+             [THROTTLE::AXIS]\nRiseRate = -inf\nFallRate = NaN\n",
+        );
+        let nf = parse_input_filter_ini(&nonfinite_doc);
+        assert!(nf.footbrake_axis.active && !nf.footbrake_axis.parabolic);
+        assert_eq!((nf.footbrake_axis.rise_rate, nf.footbrake_axis.fall_rate), (0.0, 0.0));
+        assert_eq!((nf.throttle_axis.rise_rate, nf.throttle_axis.fall_rate), (0.0, 0.0));
     }
 
     #[test]

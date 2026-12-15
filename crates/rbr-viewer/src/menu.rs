@@ -1875,6 +1875,11 @@ impl LauncherMenu {
     /// Aligns the active retail `CFrontEndDaemon` page when returning from a driven stage
     /// (e.g. landing on `ServiceParkRepair` when Service Park opens, or `RallySeasonHub` / `MultiplayerHub`).
     pub fn sync_retail_page_on_return_from_stage(&mut self) {
+        if !matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+            // `PT-R2-A6-2`: Clear per-stage TransmissionSelect override on stage return so it
+            // cannot leak into Season, Hotseat, or Profile LoadReplay Ghost runs.
+            self.session_auto_gears = None;
+        }
         if let Some(camp) = self.active_campaign.as_ref()
             && self
                 .retail_fe
@@ -3583,7 +3588,15 @@ impl LauncherMenu {
     #[must_use]
     pub fn effective_stage_gear_settings(&self) -> RbrGearSettings {
         let mut gs = self.gear_settings;
-        if let Some(auto) = self.session_auto_gears {
+        let mode_supports_transmission_select = matches!(
+            self.pending_or_active_run_mode(),
+            ActiveRunMode::SingleStage
+                | ActiveRunMode::RichardBurnsChallenge { .. }
+                | ActiveRunMode::RallySchool { .. }
+        );
+        if mode_supports_transmission_select
+            && let Some(auto) = self.session_auto_gears
+        {
             gs.auto_gears = auto;
         }
         gs
@@ -3638,6 +3651,9 @@ impl LauncherMenu {
         if mode != ActiveRunMode::RallyCampaign {
             self.pending_launch_campaign = None;
             self.pending_launch_fresh_season = false;
+        }
+        if matches!(mode, ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat) {
+            self.session_auto_gears = None;
         }
         self.pending_launch_mode = Some(mode);
     }
@@ -4664,6 +4680,8 @@ impl LauncherMenu {
                 }
             }
             KeyCode::Enter | KeyCode::Space => {
+                // Legacy Tab 1 skips retail TransmissionSelect -> use persistent `DEF_GEARS` (`PT-R2-A6-2`).
+                self.session_auto_gears = None;
                 self.launch_current_stage_with_mode(ActiveRunMode::SingleStage)
             }
             _ => MenuCommand::None,
@@ -6623,6 +6641,7 @@ impl LauncherMenu {
                                     .unwrap_or(0);
                                 self.pacenote_lead_s = p.pacenote_lead_s;
                                 self.gear_settings = p.gear_settings;
+                                self.session_auto_gears = None;
                                 self.player_preferred_cameras[0] =
                                     if matches!(p.preferred_camera_mode, 1 | 3 | 4 | 5) {
                                         p.preferred_camera_mode
@@ -7330,6 +7349,7 @@ impl LauncherMenu {
             KeyCode::KeyR => {
                 self.camera_settings = RbrCameraSettings::default();
                 self.gear_settings = RbrGearSettings::default();
+                self.session_auto_gears = None;
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
                 let _ = self.persist_controls_ini();
@@ -7454,6 +7474,7 @@ impl LauncherMenu {
                     }
                     CAM_FFB_ROW_DEF_GEARS => {
                         self.gear_settings.auto_gears = !self.gear_settings.auto_gears;
+                        self.session_auto_gears = None;
                         self.save_active_profile();
                     }
                     CAM_FFB_ROW_NEUTRAL_LOCK => {
@@ -7756,6 +7777,7 @@ impl LauncherMenu {
                                     &stage_spec,
                                     &condition,
                                 );
+                                self.session_auto_gears = None;
                                 self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                 self.open = false;
                                 return MenuCommand::LaunchDrive {
@@ -7799,6 +7821,7 @@ impl LauncherMenu {
                                         &stage_spec,
                                         "dry",
                                     );
+                                    self.session_auto_gears = None;
                                     self.prepare_launch_mode(ActiveRunMode::SingleStage);
                                     return MenuCommand::LaunchDrive {
                                         stage_spec,

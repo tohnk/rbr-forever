@@ -3018,7 +3018,9 @@ mod tests {
             Some(15),
             "PT-R1-A5-1/2: slot 12 at scroll_offset=3 must hit item 15"
         );
-        // Hovering an upper visible row (`selected_idx = 5` while `scroll_offset` stays `3`) must NOT snap scroll!
+        // Hovering an upper visible row (`selected_idx = 5` while `scroll_offset` stays `3`) must NOT snap scroll
+        // in EITHER `retail_pause_hit_test` OR `draw_retail_pause_overlay` (crimson cursor stays at slot 2,
+        // NOT slot 5, and slider item 14 stays rendered at slot 11)!
         let mut hovered_upper = pause.clone();
         hovered_upper.options_panel.as_mut().unwrap().selected_idx = 5;
         hovered_upper.options_panel.as_mut().unwrap().hovered_idx = Some(5);
@@ -3026,6 +3028,42 @@ mod tests {
             retail_pause_hit_test((1280, 720), (vp.vx(120.0), vp.vy(120.0 + 2.0 * 21.0 + 8.0)), &hovered_upper),
             Some(5),
             "PT-R1-A5-1: hovering visible row 5 while scroll_offset=3 must keep item 5 under slot 2 without snapping"
+        );
+        let mut hov_verts = Vec::new();
+        let mut hov_inds = Vec::new();
+        {
+            let mut b = HudBatch::new_for_test(1280.0, 720.0, &mut hov_verts, &mut hov_inds);
+            draw_retail_pause_overlay(
+                &mut b,
+                &hovered_upper,
+                &crate::hud::UiLocaleLabels::default(),
+                1280.0,
+                720.0,
+            );
+        }
+        // Locate crimson selection highlight quads (`r > 0.45, g < 0.10, b < 0.12` at row width `536` virtual px,
+        // height `20` virtual px) and verify the crimson highlight sits at slot 2 (`vy = 160..180`), not slot 5 (`vy = 223..243`)!
+        let slot2_y_px = vp.vy(120.0 + 2.0 * 21.0 - 2.0);
+        let slot11_slider_y_px = vp.vy(120.0 + 11.0 * 21.0 + 3.0);
+        let has_crimson_at_slot2 = hov_verts.as_chunks::<4>().0.iter().any(|q| {
+            let c = q[0].color;
+            let y0 = (1.0 - q[0].pos[1]) * 0.5 * 720.0;
+            let h_px = ((q[0].pos[1] - q[2].pos[1]) * 0.5 * 720.0).abs();
+            c[0] > 0.40 && c[1] < 0.10 && c[2] < 0.12 && h_px > 12.0 && (y0 - slot2_y_px).abs() < 3.0
+        });
+        assert!(
+            has_crimson_at_slot2,
+            "PT-R2-A5-1: draw_retail_pause_overlay must draw crimson cursor for item 5 at slot 2 when scroll_offset=3"
+        );
+        // Verify scrolled slider item 14 yellow fill bar draws at slot 11 (`y = 120 + 11*21 + 4`)!
+        let has_slider_at_slot11 = hov_verts.as_chunks::<4>().0.iter().any(|q| {
+            let c = q[0].color;
+            let y0 = (1.0 - q[0].pos[1]) * 0.5 * 720.0;
+            c[0] > 0.85 && c[1] > 0.65 && c[2] < 0.25 && (y0 - slot11_slider_y_px).abs() < 4.0
+        });
+        assert!(
+            has_slider_at_slot11,
+            "PT-R2-A5-1: draw_retail_pause_overlay must draw scrolled slider item 14 at slot 11 when scroll_offset=3"
         );
         let s_left = retail_pause_slider_fraction(
             (1280, 720),
@@ -3040,13 +3078,14 @@ mod tests {
         assert!(s_left.is_some_and(|(idx, f)| idx == 14 && f < 0.5));
         assert!(s_right.is_some_and(|(idx, f)| idx == 14 && f >= 0.5));
 
+        // Isolate scroll_offset clamping independently of selected_idx (`selected_idx = 0, scroll_offset = 999`).
         let mut clamped = pause.clone();
         clamped.options_panel.as_mut().unwrap().scroll_offset = 999;
-        clamped.options_panel.as_mut().unwrap().selected_idx = 999;
+        clamped.options_panel.as_mut().unwrap().selected_idx = 0;
         assert_eq!(
             retail_pause_hit_test((1280, 720), (vp.vx(120.0), vp.vy(120.0 + 8.0)), &clamped),
             Some(3),
-            "PT-R1-A5-2: excessive scroll_offset must clamp to total - 13 (3)"
+            "PT-R2-A5-1: excessive scroll_offset with selected_idx=0 must clamp independently to total - 13 (3)"
         );
     }
 }
