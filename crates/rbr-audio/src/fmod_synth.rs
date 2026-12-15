@@ -492,7 +492,12 @@ impl FmodVoiceLayer {
                     pcm: Arc::clone(pcm),
                     weight: sanitize_f32(sref.weight, 1.0).max(0.0),
                     volume_db: sanitize_f32(sref.volume_db, 0.0),
-                    pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
+                    // `A3b-O7-3` (`fmodstudio.dll!0x180017c93`): suppress static pitch when automated.
+                    pitch_semitones: if v_pitch.is_empty() {
+                        sanitize_f32(sref.pitch_semitones, 0.0)
+                    } else {
+                        0.0
+                    },
                     fade_curves: v_fade,
                     volume_db_curves: v_vol,
                     pitch_semitone_curves: v_pitch,
@@ -1959,6 +1964,24 @@ impl CompiledAhdsrMod {
     fn eval_db(&self, elapsed_s: f32) -> f32 {
         self.map_to_output(self.eval_raw(elapsed_s))
     }
+
+    /// Evaluates AHDSR release ramp starting from the envelope's value at `release_start_s`
+    /// (`fmodstudio.dll!0x1800f6290..0x1800f63b9`, `A3b-O7-1`).
+    #[inline]
+    fn eval_release_db(&self, release_start_s: f32, release_elapsed_s: f32) -> f32 {
+        let start_raw = self.eval_raw(release_start_s);
+        let raw = if self.release_s > 1e-5 {
+            let u = Self::eval_shaped(
+                (release_elapsed_s / self.release_s).clamp(0.0, 1.0),
+                self.release_k,
+                self.release_inv,
+            );
+            start_raw + (self.final_db - start_raw) * u
+        } else {
+            self.final_db
+        };
+        self.map_to_output(raw)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2387,8 +2410,12 @@ impl EventModulatorRuntime {
         let mut pitch_st = self.cont_rand_pitch_st;
         for a in &mut self.ahdsrs {
             if a.instrument_index.is_none() {
-                if a.property_id == 0 {
-                    vol_db += a.eval_db(a.elapsed_s);
+                // `A3b-O7-4` (`fmodstudio.dll!0x1800138c0..0x180013a37`): honor both `pid=0`
+                // (Volume) and `pid=1` (Pitch) event/`MBUS`-level AHDSR modulators.
+                match a.property_id {
+                    0 => vol_db += a.eval_db(a.elapsed_s),
+                    1 => pitch_st += a.eval_db(a.elapsed_s),
+                    _ => {}
                 }
                 a.elapsed_s = (a.elapsed_s + dt).min(3600.0);
             }
@@ -2945,14 +2972,32 @@ impl EventModulatorRuntime {
         phases
     }
 
-    /// Evaluates active discrete-voice AHDSR (`pid=0,1`) and independent per-voice LFO (`pid=0,1`)
-    /// modulators and advances the voice's own LFO phases by one sample (`A3b-O1-2`, `A3b-O5-3`, `R1-A3b-2`).
+    /// Maximum AHDSR release duration (seconds) bound to `(inst_idx, sample_idx)` (`A3b-O7-1`).
     #[inline]
-    fn eval_and_step_discrete_mod_gain_pitch(
+    fn max_discrete_release_s(&self, inst_idx: usize, sample_idx: usize) -> f32 {
+        let mut max_r = 0.0f32;
+        for a in &self.ahdsrs {
+            if (a.instrument_index.is_none() || a.instrument_index == Some(inst_idx))
+                && a.sample_index.is_none_or(|si| si == sample_idx)
+            {
+                max_r = max_r.max(a.release_s);
+            }
+        }
+        max_r
+    }
+
+    /// Evaluates active discrete-voice AHDSR (`pid=0,1`, attack/sustain OR release) and
+    /// independent per-voice LFO (`pid=0,1`) modulators (`A3b-O1-2`, `A3b-O5-3`, `A3b-O7-1`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_and_step_discrete_mod_gain_pitch_with_release(
         &self,
         inst_idx: usize,
         sample_idx: usize,
         elapsed_s: f32,
+        releasing: bool,
+        release_start_s: f32,
+        release_elapsed_s: f32,
         voice_lfo_phases: &mut [f32; MAX_DISCRETE_VOICE_LFOS],
         sr: f32,
     ) -> (f32, f32) {
@@ -2966,7 +3011,11 @@ impl EventModulatorRuntime {
             if (a.instrument_index.is_none() || a.instrument_index == Some(inst_idx))
                 && a.sample_index.is_none_or(|si| si == sample_idx)
             {
-                let v = a.eval_db(elapsed_s);
+                let v = if releasing {
+                    a.eval_release_db(release_start_s, release_elapsed_s)
+                } else {
+                    a.eval_db(elapsed_s)
+                };
                 match a.property_id {
                     0 => vol_db += v,
                     1 => pitch_st += v,
@@ -3006,6 +3055,28 @@ impl EventModulatorRuntime {
             1.0
         };
         (gain, pitch)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    fn eval_and_step_discrete_mod_gain_pitch(
+        &self,
+        inst_idx: usize,
+        sample_idx: usize,
+        elapsed_s: f32,
+        voice_lfo_phases: &mut [f32; MAX_DISCRETE_VOICE_LFOS],
+        sr: f32,
+    ) -> (f32, f32) {
+        self.eval_and_step_discrete_mod_gain_pitch_with_release(
+            inst_idx,
+            sample_idx,
+            elapsed_s,
+            false,
+            0.0,
+            0.0,
+            voice_lfo_phases,
+            sr,
+        )
     }
 }
 
@@ -4195,6 +4266,11 @@ struct DiscreteRuntimeInstrument {
     output_track: Option<usize>,
     has_authored_routing: bool,
     pitch_semitone_curves: Vec<CompiledBoundCurve>,
+    /// Authored `INST+24` `loop_count` (`< 0` = infinite, `0` = single pass, `N > 0` = `N` repeats
+    /// after Play #1 (`N + 1` total passes); `fmodstudio.dll!0x1800f762a`, `0x1800f5e0c..0x1800f5e8c`, `A3b-O7-1`).
+    loop_count: i32,
+    /// Authored `INST+28` bit 0 `cut` flag (`fmodstudio.dll!0x1800aa226`, `0x1800f6290..0x1800f63b9`, `A3b-O7-1`).
+    cut: bool,
     /// Load-time `O(K log M)` sound upper bounds enabling strict `O(1)`, zero-allocation,
     /// zero-false-negative virtual-voice admission in `FmodDiscreteRuntime::trigger`.
     live_bounds: LiveUpperBounds,
@@ -5043,6 +5119,18 @@ struct DiscreteActiveVoice {
     trigger_gen: u64,
     /// Independent per-voice LFO phases initialized to `initial_phase` on trigger (`A3b-O5-3`).
     lfo_phases: [f32; MAX_DISCRETE_VOICE_LFOS],
+    /// Remaining playlist repeat passes (`-1` = infinite, `0` = final pass, `> 0` = remaining repeats; `A3b-O7-1`).
+    remaining_repeats: i32,
+    /// Per-voice trigger-time modulator pitch offset in semitones preserved across playlist repeats (`A3b-O7-1`).
+    mod_pitch_st: f32,
+    /// `true` once trigger-region exit entered AHDSR release (`fmodstudio.dll!0x1800f6290`, `A3b-O7-1`).
+    releasing: bool,
+    /// `elapsed_s` snapshot when release started (`A3b-O7-1`).
+    release_start_s: f32,
+    /// Elapsed release seconds (`A3b-O7-1`).
+    release_elapsed_s: f32,
+    /// Maximum bound AHDSR release duration in seconds (`A3b-O7-1`).
+    release_duration_s: f32,
 }
 
 /// Full stereo, DSP-routed, zero-RT-allocation runtime for discrete FMOD Studio events
@@ -5147,6 +5235,30 @@ impl FmodDiscreteRuntime {
         pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
         sample_rate: f32,
     ) -> Option<Self> {
+        Self::from_graph_with_cuts(
+            ev,
+            mod_bindings,
+            extra_curves,
+            playlist_modes,
+            sample_curves,
+            &[],
+            pool,
+            sample_rate,
+        )
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_graph_with_cuts(
+        ev: &FmodEventGraph,
+        mod_bindings: &[FmodEventModulatorBinding],
+        extra_curves: &[FmodExtraPropCurve],
+        playlist_modes: &[FmodPlaylistPlayMode],
+        sample_curves: &[FmodSamplePropCurve],
+        instrument_cuts: &[bool],
+        pool: &HashMap<(usize, usize), Arc<FmodPcmLoop>>,
+        sample_rate: f32,
+    ) -> Option<Self> {
         let sr = normalize_sample_rate(sample_rate);
         let sorted_returns = topological_sort_returns(ev.return_buses.clone());
         let return_index: HashMap<FmodGuid, usize> = sorted_returns
@@ -5185,7 +5297,12 @@ impl FmodDiscreteRuntime {
                         pcm: Arc::clone(pcm),
                         weight: sanitize_f32(sref.weight, 1.0).max(0.0),
                         volume_db: sanitize_f32(sref.volume_db, 0.0),
-                        pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
+                        // `A3b-O7-3`: suppress static pitch when sample-level pitch curves exist.
+                        pitch_semitones: if v_pitch.is_empty() {
+                            sanitize_f32(sref.pitch_semitones, 0.0)
+                        } else {
+                            0.0
+                        },
                         fade_curves: v_fade,
                         volume_db_curves: v_vol,
                         pitch_semitone_curves: v_pitch,
@@ -5271,6 +5388,8 @@ impl FmodDiscreteRuntime {
                 output_track,
                 has_authored_routing: inst.has_authored_routing,
                 pitch_semitone_curves,
+                loop_count: inst.loop_count,
+                cut: instrument_cuts.get(orig_inst_idx).copied().unwrap_or(false),
                 live_bounds,
             });
         }
@@ -5588,6 +5707,68 @@ impl FmodDiscreteRuntime {
         self.update_listener_bus_gains_with_dt(live, 0.0);
     }
 
+    /// Propagates continuous discrete trigger parameter updates (`state`, `exhaustpop`, `valve`,
+    /// `gear`) to active voices (`fmodstudio.dll!0x1800f6290..0x1800f63b9`, `A3b-O7-1`):
+    /// when a voice's instrument `range_gates` are no longer satisfied:
+    /// - `cut == true`: enters AHDSR release if `release_s > 0`, otherwise stops immediately;
+    /// - `cut == false` & looping (`loop_count != 0`): stops chaining new repeats and enters AHDSR release;
+    /// - `cut == false` & one-shot (`loop_count == 0`): lets the current pass finish naturally.
+    pub fn update_discrete_params(&mut self, live: &FmodEvalParams) {
+        if !self.is_active() {
+            return;
+        }
+        for slot in &mut self.active_voices {
+            let Some(mut v) = *slot else {
+                continue;
+            };
+            let inst = &self.instruments[v.inst_idx];
+            let mut still_in_region = true;
+            for (pname, start, end, half_open_end) in &inst.range_gates {
+                let val = live.get(pname);
+                let upper_ok = if *half_open_end {
+                    val < *end - 1e-4
+                } else {
+                    val <= *end + 1e-4
+                };
+                if !val.is_finite() || val < *start - 1e-4 || !upper_ok {
+                    still_in_region = false;
+                    break;
+                }
+            }
+            if !still_in_region {
+                let sample_idx = inst.variants[v.variant_idx].sample_idx;
+                let max_rel = self
+                    .modulators
+                    .max_discrete_release_s(inst.instrument_index, sample_idx);
+                if inst.cut {
+                    if max_rel > 1e-5 {
+                        if !v.releasing {
+                            v.releasing = true;
+                            v.release_start_s = v.elapsed_s;
+                            v.release_elapsed_s = 0.0;
+                            v.release_duration_s = max_rel;
+                        }
+                        v.remaining_repeats = 0;
+                        *slot = Some(v);
+                    } else {
+                        *slot = None;
+                    }
+                } else if inst.loop_count != 0 {
+                    // `fmodstudio.dll!0x1800f6290`: `cut == 0 && [rbx+0x21d] == 0` (looping/multi-repeat)
+                    // stops chaining further repeats and runs AHDSR release if authored.
+                    v.remaining_repeats = 0;
+                    if max_rel > 1e-5 && !v.releasing {
+                        v.releasing = true;
+                        v.release_start_s = v.elapsed_s;
+                        v.release_elapsed_s = 0.0;
+                        v.release_duration_s = max_rel;
+                    }
+                    *slot = Some(v);
+                }
+            }
+        }
+    }
+
     pub fn update_listener_bus_gains_with_dt(&mut self, live: &FmodEvalParams, dt: f32) {
         // `A3-R2-3`: always advance `param_slewer` even while idle (matching `NgpFmodDaemon.exe`
         // `0x14000b3d6`/`0x14000b143` keeping discrete event instances running and feeding
@@ -5832,6 +6013,13 @@ impl FmodDiscreteRuntime {
             } else {
                 0.0
             };
+            // Exact `fmodstudio.dll!0x1800f762a..0x1800f780e`, `0x1800f5e0c..0x1800f5e8c`
+            // (`A3b-O6-1`/`A3b-O7-1`): `loop_count < 0` = infinite, `>= 0` = repeats after Play #1.
+            let remaining_repeats = if inst.loop_count < 0 {
+                -1
+            } else {
+                inst.loop_count
+            };
             active_voices[slot] = Some(DiscreteActiveVoice {
                 inst_idx,
                 variant_idx,
@@ -5846,6 +6034,12 @@ impl FmodDiscreteRuntime {
                 trigger_gen,
                 lfo_phases: modulators
                     .initial_discrete_lfo_phases(inst.instrument_index, sample_idx),
+                remaining_repeats,
+                mod_pitch_st,
+                releasing: false,
+                release_start_s: 0.0,
+                release_elapsed_s: 0.0,
+                release_duration_s: 0.0,
             });
             triggered = true;
             if gain > 1e-5 {
@@ -5918,13 +6112,18 @@ impl FmodDiscreteRuntime {
             };
             let chosen_inst = &self.instruments[v.inst_idx];
             let chosen_sample_idx = chosen_inst.variants[v.variant_idx].sample_idx;
-            let (env_gain, env_pitch) = self.modulators.eval_and_step_discrete_mod_gain_pitch(
-                chosen_inst.instrument_index,
-                chosen_sample_idx,
-                v.elapsed_s,
-                &mut v.lfo_phases,
-                sr,
-            );
+            let (env_gain, env_pitch) = self
+                .modulators
+                .eval_and_step_discrete_mod_gain_pitch_with_release(
+                    chosen_inst.instrument_index,
+                    chosen_sample_idx,
+                    v.elapsed_s,
+                    v.releasing,
+                    v.release_start_s,
+                    v.release_elapsed_s,
+                    &mut v.lfo_phases,
+                    sr,
+                );
             let pcm = &chosen_inst.variants[v.variant_idx].pcm;
             let inc = f64::from(v.pitch * env_pitch * doppler_pitch * (pcm.sample_rate / sr));
             if !inc.is_finite() || inc <= 0.0 || v.phase >= pcm.samples.len() as f64 {
@@ -5965,10 +6164,62 @@ impl FmodDiscreteRuntime {
                 }
                 produced_any_voice = true;
             }
+            let dt = 1.0 / sr.max(1.0);
             v.phase += inc;
-            v.elapsed_s += 1.0 / sr.max(1.0);
-            if v.phase >= pcm.samples.len() as f64 {
-                *slot = None;
+            v.elapsed_s += dt;
+            if v.releasing {
+                v.release_elapsed_s += dt;
+                if v.release_elapsed_s >= v.release_duration_s {
+                    *slot = None;
+                    continue;
+                }
+            }
+            let pcm_len = self.instruments[v.inst_idx].variants[v.variant_idx].pcm.samples.len() as f64;
+            if v.phase >= pcm_len {
+                if !v.releasing && v.remaining_repeats != 0 {
+                    // Exact `fmodstudio.dll!0x1800f5e0c..0x1800f5e8c` (`A3b-O7-1`): chain next
+                    // playlist pass (infinite when `-1`, finite decrement when `> 0`, zero alloc).
+                    if v.remaining_repeats > 0 {
+                        v.remaining_repeats -= 1;
+                    }
+                    let draw = xorshift32(&mut self.prob_rng);
+                    let inst = &mut self.instruments[v.inst_idx];
+                    let next_variant = pick_playlist_variant(
+                        inst.play_mode,
+                        &inst.variants,
+                        &mut inst.seq_cursor,
+                        &mut inst.shuffle_used_mask,
+                        &mut inst.last_picked,
+                        draw,
+                    );
+                    if next_variant == v.variant_idx {
+                        v.phase = (v.phase - pcm_len).max(0.0);
+                    } else {
+                        v.variant_idx = next_variant;
+                        v.phase = 0.0;
+                    }
+                    let vp = v.trigger_params;
+                    v.gain = inst.eval_gain(v.variant_idx, &vp, v.extra_gain) * v.mod_vol_gain;
+                    let chosen = &inst.variants[v.variant_idx];
+                    let chosen_static_pitch = if chosen.pitch_semitone_curves.is_empty() {
+                        chosen.pitch_semitones
+                    } else {
+                        0.0
+                    };
+                    let mut semitones =
+                        inst.base_pitch_semitones + chosen_static_pitch + v.mod_pitch_st;
+                    for pc in inst
+                        .pitch_semitone_curves
+                        .iter()
+                        .chain(&chosen.pitch_semitone_curves)
+                    {
+                        semitones += sanitize_f32(pc.eval(vp.get(pc.param_name())), 0.0);
+                    }
+                    v.pitch = 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0).clamp(0.25, 4.0);
+                    *slot = Some(v);
+                } else {
+                    *slot = None;
+                }
             } else {
                 *slot = Some(v);
             }
@@ -6185,7 +6436,12 @@ impl FmodDiscreteEvent {
                     clip,
                     weight: sanitize_f32(sref.weight, 1.0).max(0.0),
                     volume_db: sanitize_f32(sref.volume_db, 0.0),
-                    pitch_semitones: sanitize_f32(sref.pitch_semitones, 0.0),
+                    // `A3b-O7-3`: suppress static pitch when sample-level pitch curves exist.
+                    pitch_semitones: if pitch_semitone_curves.is_empty() {
+                        sanitize_f32(sref.pitch_semitones, 0.0)
+                    } else {
+                        0.0
+                    },
                     fade_curves,
                     volume_db_curves,
                     pitch_semitone_curves,
@@ -6775,6 +7031,10 @@ pub struct FmodBankSynth {
     /// Latched FMOD `"battery"` parameter (`NgpFmodDaemon.exe!0x14000b1eb..0x14000b269`, `A3-O4-3`):
     /// defaults to `1.0` and updates ONLY while engine is stopped and cranking (`startup = 1.0`).
     latched_battery: f32,
+    /// Per-event discrete trigger dwell mask (bit 0=gear, bit 1=backfire, bit 2=blowoff; `A3b-O7-1`)
+    /// so freshly triggered `cut=true` instruments dwell for at least one control block before
+    /// `NgpFmodDaemon`-style idle parameter reset (`0.0`) runs `update_discrete_params`.
+    discrete_triggered_mask: u8,
 }
 
 impl FmodBankSynth {
@@ -6889,14 +7149,21 @@ impl FmodBankSynth {
                 )
             })
         };
+        let cuts_for = |path: &str| -> &[bool] {
+            project
+                .event_instrument_cuts
+                .get(path)
+                .map_or(&[], Vec::as_slice)
+        };
         let build_disc = |path: &str| {
             project.event(path).and_then(|e| {
-                FmodDiscreteRuntime::from_graph_with_extras(
+                FmodDiscreteRuntime::from_graph_with_cuts(
                     e,
                     mods_for(path),
                     extra_for(path),
                     modes_for(path),
                     scurves_for(path),
+                    cuts_for(path),
                     &loop_pool,
                     INIT_SR,
                 )
@@ -6986,6 +7253,7 @@ impl FmodBankSynth {
             smooth_int_mix: 0.0,
             control_countdown: 0,
             latched_battery: 1.0,
+            discrete_triggered_mask: 0,
         };
 
         Some((synth, summary, oneshots))
@@ -7018,6 +7286,7 @@ impl FmodBankSynth {
             smooth_int_mix: 1.0,
             control_countdown: 0,
             latched_battery: 1.0,
+            discrete_triggered_mask: 0,
         }
     }
 
@@ -7067,6 +7336,7 @@ impl FmodBankSynth {
         self.pending_accepted_shift = None;
         self.discrete_rng = 0x5A17_39C1;
         self.latched_battery = 1.0;
+        self.discrete_triggered_mask = 0;
         self.last_eval = FmodEvalParams {
             distance_m: 4.5,
             cone_angle_deg: 15.0,
@@ -7123,11 +7393,17 @@ impl FmodBankSynth {
         self.last_eval.distance_m = sanitize_f32(params.camera_distance_m, 4.5).clamp(0.0, 1500.0);
         self.last_eval.cone_angle_deg =
             sanitize_f32(params.camera_cone_deg, 0.0).clamp(0.0, 180.0);
-        // `R1-A3b-1`: sync 3D listener azimuth before immediate discrete triggers (`backfire`/`blowoff`).
-        self.last_eval.azimuth_deg = sanitize_f32(params.source_pan, 0.0)
-            .clamp(-1.0, 1.0)
-            .asin()
-            .to_degrees();
+        // `R1-A3b-1` & `A3b-O7-2`: prefer exact 360° listener-relative `source_azimuth_deg`
+        // (`[-180°, +180°]` from `atan2(rel.x, -rel.z)`), falling back to `source_pan.asin()` only
+        // when legacy callers leave `source_azimuth_deg` non-finite (`NaN`).
+        self.last_eval.azimuth_deg = if params.source_azimuth_deg.is_finite() {
+            params.source_azimuth_deg.clamp(-180.0, 180.0)
+        } else {
+            sanitize_f32(params.source_pan, 0.0)
+                .clamp(-1.0, 1.0)
+                .asin()
+                .to_degrees()
+        };
     }
 
     /// Triggers authored `event:/gear_int` / `event:/gear_ext` directly in the stereo DSP runtime,
@@ -7162,7 +7438,11 @@ impl FmodBankSynth {
         p.gear = (new_gear_idx - 1) as f32;
         p.state = state;
         // Exact `NgpFmodDaemon.exe` (`A3b-O1-1`): zero `EventInstance::setVolume` attenuation.
-        rt.trigger(&p, draw, 1.0)
+        let ok = rt.trigger(&p, draw, 1.0);
+        if ok {
+            self.discrete_triggered_mask |= 1;
+        }
+        ok
     }
 
     /// Triggers authored `event:/backfire_int` / `event:/backfire_ext` (`0x14000aa00`: `< 0.9 -> 0.0`),
@@ -7192,7 +7472,11 @@ impl FmodBankSynth {
         p.exhaustpop = exhaustpop;
         p.throttle = sanitize_f32(throttle, 0.0).clamp(0.0, 1.0);
         // Exact `NgpFmodDaemon.exe` (`A3b-O1-1`): zero `EventInstance::setVolume` attenuation.
-        rt.trigger(&p, random_draw_01, 1.0)
+        let ok = rt.trigger(&p, random_draw_01, 1.0);
+        if ok {
+            self.discrete_triggered_mask |= 2;
+        }
+        ok
     }
 
     /// Triggers authored `event:/blowoff_int` / `event:/blowoff_ext` in the stereo DSP runtime,
@@ -7216,7 +7500,11 @@ impl FmodBankSynth {
         p.valve = inten;
         // Exact `NgpFmodDaemon.exe!0x14000b26f..0x14000b2d1` (`A3b-O1-1`): blowoff drives `"valve"`
         // parameter curves with unity instance gain (no extra `0.85 * inten.clamp(0.3, 1.0)`).
-        rt.trigger(&p, random_draw_01, 1.0)
+        let ok = rt.trigger(&p, random_draw_01, 1.0);
+        if ok {
+            self.discrete_triggered_mask |= 4;
+        }
+        ok
     }
 
     #[must_use]
@@ -7448,7 +7736,13 @@ impl FmodBankSynth {
             }
             let startup_val = if cranking && crank_bat > 0.0 { 1.0 } else { 0.0 };
             let car_pan = sanitize_f32(params.source_pan, 0.0).clamp(-1.0, 1.0);
-            let car_az_deg = car_pan.asin().to_degrees();
+            // `A3b-O7-2` (`fmodstudio.dll!0x1800fa314`): use full `[-180°, +180°]` 3D azimuth
+            // when provided, avoiding `asin()` forward-hemisphere folding of rear sources.
+            let car_az_deg = if params.source_azimuth_deg.is_finite() {
+                params.source_azimuth_deg.clamp(-180.0, 180.0)
+            } else {
+                car_pan.asin().to_degrees()
+            };
             let mut eval = FmodEvalParams {
                 rpms: sanitize_f32(params.engine_rpm, 0.0).clamp(0.0, 20_000.0),
                 throttle: sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0),
@@ -7467,21 +7761,25 @@ impl FmodBankSynth {
             };
             self.last_eval = eval;
 
-            // `A3-R2-3`: advance discrete runtime slewers & listener/bus gains BEFORE
-            // `step_shift_recurrence` -> `trigger_gear_shift` so shift triggers see the
-            // current block's slewed continuous parameters (`throttle`, etc.).
-            for drt in [
-                self.gear_int_rt.as_mut(),
-                self.gear_ext_rt.as_mut(),
-                self.backfire_int_rt.as_mut(),
-                self.backfire_ext_rt.as_mut(),
-                self.blowoff_int_rt.as_mut(),
-                self.blowoff_ext_rt.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                drt.update_listener_bus_gains_with_dt(&eval, block_dt);
+            // `A3-R2-3` & `A3b-O7-1`: advance discrete runtime slewers, listener/bus gains, and
+            // continuous discrete parameter exits (`state`/`exhaustpop`/`valve`/`gear` -> `0.0`
+            // after trigger dwell) BEFORE `step_shift_recurrence` -> `trigger_gear_shift`.
+            let trig_mask = self.discrete_triggered_mask;
+            self.discrete_triggered_mask = 0;
+            for (bit, drt) in [
+                (1u8, self.gear_int_rt.as_mut()),
+                (1u8, self.gear_ext_rt.as_mut()),
+                (2u8, self.backfire_int_rt.as_mut()),
+                (2u8, self.backfire_ext_rt.as_mut()),
+                (4u8, self.blowoff_int_rt.as_mut()),
+                (4u8, self.blowoff_ext_rt.as_mut()),
+            ] {
+                if let Some(drt) = drt {
+                    drt.update_listener_bus_gains_with_dt(&eval, block_dt);
+                    if (trig_mask & bit) == 0 {
+                        drt.update_discrete_params(&eval);
+                    }
+                }
             }
 
             if let Some((old_g, new_g)) = self.step_shift_recurrence(params.gear_idx, block_dt) {
@@ -7521,11 +7819,14 @@ impl FmodBankSynth {
                 if let Some(ev) = w_ev {
                     let mut weval = eval;
                     weval.wheel_speed_kmh = wheel_speeds[wi];
-                    weval.azimuth_deg =
+                    weval.azimuth_deg = if params.wheel_azimuths_deg[wi].is_finite() {
+                        params.wheel_azimuths_deg[wi].clamp(-180.0, 180.0)
+                    } else {
                         sanitize_f32(params.wheel_pans[wi], DEFAULT_WHEEL_PAN_EVAL[wi])
                             .clamp(-1.0, 1.0)
                             .asin()
-                            .to_degrees();
+                            .to_degrees()
+                    };
                     ev.update_targets_with_dt(weval, block_dt);
                 }
             }
@@ -8124,6 +8425,7 @@ mod unsorted_lookup_tests {
             smooth_int_mix: 1.0,
             control_countdown: 0,
             latched_battery: 1.0,
+            discrete_triggered_mask: 0,
         };
         let p_run = AudioVehicleParams {
             engine_rpm: 4500.0,
@@ -9217,6 +9519,7 @@ mod unsorted_lookup_tests {
             smooth_int_mix: 1.0,
             control_countdown: 0,
             latched_battery: 1.0,
+            discrete_triggered_mask: 0,
         };
         // Running with degraded battery (`0.35`): MUST NOT latch `"battery"`, `"startup" == 0.0`.
         // Wheel speed `0.8 km/h < 1.0 km/h` must deadband to `0.0`.
@@ -9576,7 +9879,7 @@ mod unsorted_lookup_tests {
                 autopitch_param: None,
                 autopitch_root: 0.0,
                 looping: false,
-                loop_count: 1,
+                loop_count: 0,
                 fade_curves: Vec::new(),
                 volume_db_curves: Vec::new(),
                 gain_paths: Vec::new(),
@@ -9865,7 +10168,7 @@ mod unsorted_lookup_tests {
                 autopitch_param: None,
                 autopitch_root: 0.0,
                 looping: false,
-                loop_count: 1,
+                loop_count: 0,
                 fade_curves: Vec::new(),
                 volume_db_curves: Vec::new(),
                 gain_paths: Vec::new(),
@@ -11726,7 +12029,7 @@ mod unsorted_lookup_tests {
                 autopitch_param: None,
                 autopitch_root: 0.0,
                 looping: false,
-                loop_count: 1,
+                loop_count: 0,
                 fade_curves: Vec::new(),
                 volume_db_curves: Vec::new(),
                 gain_paths: Vec::new(),
@@ -12316,6 +12619,379 @@ mod unsorted_lookup_tests {
                 && (w_sample.0 - ref_sample.0).abs() < 1e-4
                 && (w_sample.1 - ref_sample.1).abs() < 1e-4,
             "R1-A3b-2: fallback wheel pan at pan=0.0 must preserve unity gain (SQRT_2): got {w_sample:?} vs ref {ref_sample:?}"
+        );
+    }
+
+    #[test]
+    fn outer_round7_a3b_fmod_parity() {
+        use rbr_formats::fmod_studio::{
+            FmodBoundCurve, FmodBusEffect, FmodCurve, FmodCurvePoint, FmodDspEffectKind,
+            FmodEventGraph, FmodEventModulatorBinding, FmodGuid, FmodLayerInstrument,
+            FmodModulator, FmodModulatorKind, FmodSamplePropCurve, FmodSampleRef,
+        };
+        let sr = 48_000.0f32;
+        let mut pool = HashMap::new();
+        // Key (0, 0): 16-sample constant DC pulse (`0.5`) so repeat counts & attenuation are exact.
+        pool.insert(
+            (0, 0),
+            Arc::new(FmodPcmLoop {
+                sample_rate: sr,
+                samples: vec![0.5f32; 16],
+                stereo: None,
+                loop_start: 0.0,
+                loop_end: 16.0,
+                fade_len: 0.0,
+                has_explicit_loop_points: false,
+            }),
+        );
+        // Key (0, 1): 2048-sample constant DC pulse for AHDSR release test.
+        pool.insert(
+            (0, 1),
+            Arc::new(FmodPcmLoop {
+                sample_rate: sr,
+                samples: vec![0.5f32; 2048],
+                stereo: None,
+                loop_start: 0.0,
+                loop_end: 2048.0,
+                fade_len: 0.0,
+                has_explicit_loop_points: false,
+            }),
+        );
+        // Key (0, 2): 440 Hz sine wave for pitch curve / AHDSR tests.
+        let sine_pcm: Vec<f32> = (0..4096)
+            .map(|i| (i as f32 * std::f32::consts::TAU * 440.0 / sr).sin())
+            .collect();
+        pool.insert(
+            (0, 2),
+            Arc::new(FmodPcmLoop {
+                sample_rate: sr,
+                samples: sine_pcm,
+                stereo: None,
+                loop_start: 0.0,
+                loop_end: 4096.0,
+                fade_len: 0.0,
+                has_explicit_loop_points: false,
+            }),
+        );
+
+        let make_base_ev = |sample_index: usize, loop_count: i32, pitch_st: f32| FmodEventGraph {
+            guid: FmodGuid::default(),
+            path: "event:/backfire_ext".to_string(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index,
+                    sample_name: "r7".into(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: pitch_st,
+                }],
+                is_playlist: true,
+                range_gates: vec![("exhaustpop".to_string(), 0.5, 1.0)],
+                probability_pct: 100.0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                looping: loop_count != 0,
+                loop_count,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            bus_effects: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: Vec::new(),
+            param_seek_speeds: Vec::new(),
+        };
+
+        // ------------------------------------------------------------------------
+        // 1. `A3b-O7-1`: `FmodDiscreteRuntime` honors `loop_count` (`2` => 3 plays = 48 samples;
+        //    `-1` => infinite until region exit), `INST+28` `cut`, and AHDSR release!
+        // ------------------------------------------------------------------------
+        let ev_fin = make_base_ev(0, 2, 0.0);
+        let mut disc_fin =
+            FmodDiscreteRuntime::from_graph_with_cuts(&ev_fin, &[], &[], &[], &[], &[false], &pool, sr)
+                .unwrap();
+        let p_in = FmodEvalParams {
+            exhaustpop: 0.95,
+            ..Default::default()
+        };
+        assert!(disc_fin.trigger(&p_in, 0.0, 1.0));
+        let mut nz = 0usize;
+        for _ in 0..96 {
+            let (l, _) = disc_fin.next_stereo_sample(sr, 1.0);
+            if l.abs() > 1e-4 {
+                nz += 1;
+            }
+        }
+        assert_eq!(
+            nz, 48,
+            "A3b-O7-1: discrete loop_count=2 over 16-sample clip must play 3 passes (48 samples), got {nz}"
+        );
+
+        // Infinite discrete loop (`loop_count = -1`) with `cut = true` stops immediately on region exit!
+        let ev_inf = make_base_ev(0, -1, 0.0);
+        let mut disc_cut =
+            FmodDiscreteRuntime::from_graph_with_cuts(&ev_inf, &[], &[], &[], &[], &[true], &pool, sr)
+                .unwrap();
+        assert!(disc_cut.trigger(&p_in, 0.0, 1.0));
+        for _ in 0..64 {
+            let (l, _) = disc_cut.next_stereo_sample(sr, 1.0);
+            assert!(
+                l.abs() > 0.1,
+                "A3b-O7-1: infinite discrete voice must loop past 16 samples"
+            );
+        }
+        let p_out = FmodEvalParams {
+            exhaustpop: 0.0,
+            ..Default::default()
+        };
+        disc_cut.update_discrete_params(&p_out);
+        let (cut_l, cut_r) = disc_cut.next_stereo_sample(sr, 1.0);
+        assert!(
+            cut_l.abs() < 1e-6 && cut_r.abs() < 1e-6 && !disc_cut.is_active(),
+            "A3b-O7-1: cut=true discrete voice without release must silence immediately on region exit: ({cut_l}, {cut_r})"
+        );
+
+        // Infinite discrete loop with `cut = true` + 10 ms AHDSR release fades out smoothly over ~480 samples!
+        let ev_rel = make_base_ev(1, -1, 0.0);
+        let rel_binding = FmodEventModulatorBinding {
+            instrument_index: Some(0),
+            sample_index: None,
+            property_id: 0,
+            map: None,
+            modulator: FmodModulator {
+                guid: FmodGuid([0xA7; 16]),
+                owner_guid: FmodGuid([0xA8; 16]),
+                property_id: 0,
+                unit: 1,
+                kind: FmodModulatorKind::Ahdsr {
+                    initial_value: 0.0,
+                    peak_value: 0.0,
+                    sustain_value: 0.0,
+                    final_value: -80.0,
+                    attack_time_ms: 0.0,
+                    hold_time_ms: 0.0,
+                    decay_time_ms: 0.0,
+                    release_time_ms: 10.0, // 480 samples
+                    attack_shape: 0.0,
+                    decay_shape: 0.0,
+                    release_shape: 0.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let mut disc_rel = FmodDiscreteRuntime::from_graph_with_cuts(
+            &ev_rel,
+            &[rel_binding],
+            &[],
+            &[],
+            &[],
+            &[true],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        assert!(disc_rel.trigger(&p_in, 0.0, 1.0));
+        let (pre_l, _) = disc_rel.next_stereo_sample(sr, 1.0);
+        disc_rel.update_discrete_params(&p_out);
+        let mut mid_l = 0.0f32;
+        for i in 0..500 {
+            let (l, _) = disc_rel.next_stereo_sample(sr, 1.0);
+            if i == 240 {
+                mid_l = l;
+            }
+        }
+        assert!(
+            pre_l > 0.3 && mid_l > 1e-4 && mid_l < pre_l * 0.5 && !disc_rel.is_active(),
+            "A3b-O7-1: discrete AHDSR release must decay smoothly and finish after 10 ms (pre={pre_l:.4}, mid={mid_l:.4}, active={})",
+            disc_rel.is_active()
+        );
+
+        // ------------------------------------------------------------------------
+        // 2. `A3b-O7-2`: Full 360° `source_azimuth_deg = +150°` reaches 7.1 `BR` `0.596` downmix
+        //    (rear hemisphere is distinctly attenuated vs front `+30°`, impossible via `asin()`).
+        // ------------------------------------------------------------------------
+        let mut ev_az = make_base_ev(0, -1, 0.0);
+        ev_az.instruments[0].range_gates.clear();
+        ev_az.master_post_effects.push(FmodBusEffect {
+            guid: FmodGuid::default(),
+            dsp_type: 27,
+            bypassed: false,
+            kind: FmodDspEffectKind::Pan {
+                mode: 2,
+                stereo_position: 0.0,
+                surround_direction: 0.0,
+                surround_extent: 0.0,
+                surround_rotation: 0.0,
+                surround_lfe_level: 0.0,
+                stereo_surround_mode: 0,
+                stereo_separation: 60.0,
+                stereo_axis: 0.0,
+                enabled_speakers: 0xFFF,
+                rolloff: 1,
+                min_distance: 1.0,
+                max_distance: 200.0,
+                extent_mode: 1,
+                sound_size: 0.0,
+                min_extent: 0.0,
+                pan_blend: 1.0,
+                surround_speaker_mode: 7, // 7.1 surround -> stereo downmix (`BL/BR = 0.596`)
+            },
+            param_curves: Vec::new(),
+        });
+        let mut s_front = FmodBankSynth::from_engine_event(
+            "az_front".to_string(),
+            FmodContinuousEvent::from_graph(&ev_az, &pool, sr).unwrap(),
+        );
+        let mut s_rear = s_front.clone();
+        let p_front = AudioVehicleParams {
+            engine_running: true,
+            interior_view: true,
+            camera_distance_m: 10.0,
+            source_pan: 0.5,
+            source_azimuth_deg: 30.0,
+            ..AudioVehicleParams::default()
+        };
+        let p_rear = AudioVehicleParams {
+            source_azimuth_deg: 150.0, // Same `sin(az) = 0.5`, but in rear hemisphere!
+            ..p_front
+        };
+        let (mut fl, mut fr) = (0.0f32, 0.0f32);
+        let (mut rl, mut rr) = (0.0f32, 0.0f32);
+        for _ in 0..256 {
+            (fl, fr) = s_front.next_stereo_sample(&p_front, sr, 1.0);
+            (rl, rr) = s_rear.next_stereo_sample(&p_rear, sr, 1.0);
+        }
+        assert!(
+            fr.abs() > 0.2 && rr.abs() < fr.abs() * 0.72 && rr.abs() > fr.abs() * 0.45,
+            "A3b-O7-2: +150° rear source must hit 7.1 BR ~0.596x downmix vs +30° front (front=({fl:.4},{fr:.4}), rear=({rl:.4},{rr:.4}))"
+        );
+
+        // ------------------------------------------------------------------------
+        // 3. `A3b-O7-3`: Automated sample `pitch_semitone_curves` suppresses static `pitch_semitones`
+        //    (previously summed `+12 st` static on top of curve `0 st` -> 2x frequency!).
+        // ------------------------------------------------------------------------
+        let mut ev_pitch = make_base_ev(2, -1, 12.0); // Static +12 st MUST be suppressed when curve exists!
+        ev_pitch.path = "event:/engine_int".to_string();
+        ev_pitch.instruments[0].range_gates.clear();
+        let sample_pitch_curve = FmodSamplePropCurve {
+            instrument_index: 0,
+            sample_index: 0,
+            property_id: 1,
+            curve: FmodBoundCurve {
+                param_name: "rpms".to_string(),
+                curve: FmodCurve {
+                    points: vec![
+                        FmodCurvePoint {
+                            x: 0.0,
+                            y: 0.0,
+                            shape: 0.0,
+                            point_type: 0,
+                        },
+                        FmodCurvePoint {
+                            x: 10000.0,
+                            y: 0.0,
+                            shape: 0.0,
+                            point_type: 0,
+                        },
+                    ],
+                },
+                map: None,
+            },
+        };
+        let mut ev_p = FmodContinuousEvent::from_graph_with_extras(
+            &ev_pitch,
+            &[],
+            &[],
+            &[],
+            &[sample_pitch_curve],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        ev_p.update_targets_with_dt(
+            FmodEvalParams {
+                rpms: 3000.0,
+                ..Default::default()
+            },
+            0.0,
+        );
+        let mut prev = 0.0f32;
+        let mut zc = 0usize;
+        for _ in 0..4800 {
+            let (l, _) = ev_p.next_stereo_sample(sr, 1.0, 1.0);
+            if prev <= 0.0 && l > 0.0 {
+                zc += 1;
+            }
+            prev = l;
+        }
+        assert!(
+            (41..=47).contains(&zc),
+            "A3b-O7-3: automated sample pitch curve (0 st) must suppress static +12 st (expected ~44 crossings, got {zc})"
+        );
+
+        // ------------------------------------------------------------------------
+        // 4. `A3b-O7-4`: Event/`MBUS`-level Pitch `AHDSR` (`property_id == 1`, `instrument_index: None`)
+        //    actually modulates pitch in `step_continuous`!
+        // ------------------------------------------------------------------------
+        let mut ev_mbus = make_base_ev(2, -1, 0.0);
+        ev_mbus.path = "event:/engine_int".to_string();
+        ev_mbus.instruments[0].range_gates.clear();
+        let mbus_pitch_ahdsr = FmodEventModulatorBinding {
+            instrument_index: None,
+            sample_index: None,
+            property_id: 1, // Pitch!
+            map: None,
+            modulator: FmodModulator {
+                guid: FmodGuid([0xA9; 16]),
+                owner_guid: FmodGuid([0xAA; 16]),
+                property_id: 1,
+                unit: 0,
+                kind: FmodModulatorKind::Ahdsr {
+                    initial_value: 12.0,
+                    peak_value: 12.0,
+                    sustain_value: 12.0,
+                    final_value: 0.0,
+                    attack_time_ms: 0.0,
+                    hold_time_ms: 1000.0,
+                    decay_time_ms: 0.0,
+                    release_time_ms: 0.0,
+                    attack_shape: 0.0,
+                    decay_shape: 0.0,
+                    release_shape: 0.0,
+                },
+                param_curves: Vec::new(),
+            },
+        };
+        let mut ev_mbus_ahdsr = FmodContinuousEvent::from_graph_with_modulators(
+            &ev_mbus,
+            &[mbus_pitch_ahdsr],
+            &[],
+            &pool,
+            sr,
+        )
+        .unwrap();
+        ev_mbus_ahdsr.update_targets_with_dt(FmodEvalParams::default(), 0.0);
+        let mut prev_a = 0.0f32;
+        let mut zc_a = 0usize;
+        for _ in 0..4800 {
+            let (l, _) = ev_mbus_ahdsr.next_stereo_sample(sr, 1.0, 1.0);
+            if prev_a <= 0.0 && l > 0.0 {
+                zc_a += 1;
+            }
+            prev_a = l;
+        }
+        assert!(
+            (84..=92).contains(&zc_a),
+            "A3b-O7-4: MBUS-level Pitch AHDSR (+12 st) must double 440 Hz -> ~88 crossings (got {zc_a})"
         );
     }
 }

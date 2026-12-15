@@ -297,7 +297,9 @@ impl Default for IngameDistanceEnvelopes {
             transmission: DistanceEnvelope::new(5.0, 20.0, 0.0),
             tire: DistanceEnvelope::new(10.0, 40.0, 0.0),
             turbo: DistanceEnvelope::new(10.0, 50.0, 0.0),
-            blow_off_valve: DistanceEnvelope::new(10.0, 50.0, 0.0),
+            // Retail `RBR!0x004d3cb0..0x004d3d67` (`A3a-O7-3`): `BlowOffValve` hardcodes
+            // `MinDistance = 2.0 m` (`0x40000000`), `MaxDistance = 40.0 m` (`0x42200000`).
+            blow_off_valve: DistanceEnvelope::new(2.0, 40.0, 0.0),
             // Retail `CGravelSnd::Update` (`RBR!0x004d7330` @ `0x004d7529..0x004d753c`) hardcodes
             // `MinDistance = 1.0 m` (`0x3f800000`) and `MaxDistance = 10.0 m` (`0x41200000`).
             gravel: DistanceEnvelope::new(1.0, 10.0, 0.0),
@@ -337,8 +339,15 @@ impl IngameDistanceEnvelopes {
         if let Some(d) = defs.get("TURBO") {
             out.turbo = DistanceEnvelope::from_def(d);
         }
+        // Retail `RBR!0x004d3cb0..0x004d3d67` (`A3a-O7-3`): `BlowOffValve` hardcodes
+        // `MinDistance = 2.0 m` & `MaxDistance = 40.0 m` while preserving `Ingame.ini` `Volume`/`OutsideVolume`.
         if let Some(d) = defs.get("BLOWOFFVALVE") {
-            out.blow_off_valve = DistanceEnvelope::from_def(d);
+            out.blow_off_valve = DistanceEnvelope {
+                min_distance: 2.0,
+                max_distance: 40.0,
+                outside_volume: sanitize_f32(d.outside_volume, 0.0).clamp(0.0, 1.0),
+                volume: sanitize_f32(d.volume, 1.0).clamp(0.0, 2.0),
+            };
         }
         // Retail `CGravelSnd::Update` (`RBR!0x004d7330` @ `0x004d7529..0x004d753c`) hardcodes
         // `MinDistance = 1.0 m` & `MaxDistance = 10.0 m`, ignoring `SOUNDDEF::GRAVEL`'s `3.0 m`.
@@ -597,6 +606,23 @@ pub struct AudioVehicleParams {
     pub has_wheel_hub_speeds: bool,
     /// Per-wheel hub ground speed magnitudes `|v_hub|` (m/s, `[wheel+0x444]`, `A3a-O5-4`).
     pub wheel_hub_speeds_mps: [f32; 4],
+    /// Full 360° listener-relative 3D source azimuth in degrees (`[-180, +180]`, `0°`=ahead,
+    /// `+90°`=right, `±180°`=behind; `fmodstudio.dll!0x1800fa314`, `A3a-O7-1`/`A3b-O7-2`).
+    /// Non-finite (`NaN`) falls back to `source_pan.asin().to_degrees()` for legacy callers.
+    pub source_azimuth_deg: f32,
+    /// Full 360° listener-relative 3D per-wheel azimuths in degrees (`[-180, +180]` for
+    /// `[FL, FR, RL, RR]`; `NGP.dll!0x100b44d0`, `NgpFmodDaemon.exe!0x1400094b0`, `A3a-O7-1`/`A3b-O7-2`).
+    /// Non-finite (`NaN`) falls back to `wheel_pans[i].asin().to_degrees()` for legacy callers.
+    pub wheel_azimuths_deg: [f32; 4],
+    /// Live 4-cylinder firing mask (`RBR!0x0051850b -> 0x004b07e7`, `A3a-O7-4`) driving `0.25x`
+    /// per-cylinder misfire attenuation and half-load in the legacy `.eng` synthesizer.
+    pub cyl_firing: [bool; 4],
+    /// Per-wheel physics `.col` water splash flow in `[0.0, 1.0]` (`RBR!0x004d6560`
+    /// `[eax+0x98] m_WaterSplashFlow`, `A3a-O7-7`).
+    pub water_splash_flow: [f32; 4],
+    /// Stage elapsed clock `[CHUD+0x140]` in seconds (`RBR!0x004d2ea9`, `0x00573ea3`, `A3a-O7-5`):
+    /// `<= 0.0` applies retail `0.37151927 s` (`16384/44100`) pre-start speech gap; `> 0.0` uses `0.0 s`.
+    pub stage_elapsed_s: f32,
 }
 
 /// Resolves retail legacy `.eng` / `CDXTurbo` / wall-reflection camera scale
@@ -691,6 +717,11 @@ impl Default for AudioVehicleParams {
             trans_torque_nm: 0.0,
             has_wheel_hub_speeds: false,
             wheel_hub_speeds_mps: [0.0; 4],
+            source_azimuth_deg: f32::NAN,
+            wheel_azimuths_deg: [f32::NAN; 4],
+            cyl_firing: [true; 4],
+            water_splash_flow: [0.0; 4],
+            stage_elapsed_s: 0.0,
         }
     }
 }
@@ -1075,6 +1106,10 @@ struct OneShotVoice {
     exterior_origin: bool,
     /// 3D distance rolloff bus (`Audio/Ingame.ini` `[SOUNDDEF::*]`).
     distance_bus: DistanceBus,
+    /// Optional Chamberlin SVF LP cutoff in Hz (`RBR!0x004d3a30..0x004d3b07`, `A3a-O7-3`; `<= 0.0` = bypass).
+    svf_cutoff_hz: f32,
+    svf_low: f32,
+    svf_band: f32,
 }
 
 impl OneShotVoice {
@@ -1128,7 +1163,21 @@ impl OneShotVoice {
             }
         };
         self.phase += inc;
-        let out = sample * self.gain;
+        let filtered = if self.svf_cutoff_hz > 0.0 {
+            // Exact `RBR!0x004d3a30..0x004d3b07` (`A3a-O7-3`): Chamberlin SVF LP with
+            // `f = 2 * sin(cutoff * PI / sr)` (`7.123787e-5 = PI / 44100`), `1/Q = 0.945` (`0x7355c8`),
+            // `low += f * band; high = q * input - low - q * band; band += f * high; out = clamp(low, -1, 1)`.
+            const Q_INV: f32 = 0.945;
+            let f = (2.0 * (self.svf_cutoff_hz * std::f32::consts::PI / sr).min(1.45).sin())
+                .clamp(0.0, 1.9);
+            self.svf_low += f * self.svf_band;
+            let high = Q_INV * sample - self.svf_low - Q_INV * self.svf_band;
+            self.svf_band += f * high;
+            self.svf_low.clamp(-1.0, 1.0)
+        } else {
+            sample
+        };
+        let out = filtered * self.gain;
         Some(if out.is_finite() { out } else { 0.0 })
     }
 }
@@ -2061,6 +2110,31 @@ impl MixerState {
         exterior_origin: bool,
         distance_bus: DistanceBus,
     ) -> Result<(), Arc<AudioClip>> {
+        self.try_play_one_shot_filtered(
+            clip,
+            gain,
+            pitch,
+            pan,
+            bus,
+            exterior_origin,
+            distance_bus,
+            0.0,
+        )
+    }
+
+    /// Full one-shot admission with optional Chamberlin SVF LP cutoff (`RBR!0x004d3a30`, `A3a-O7-3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_play_one_shot_filtered(
+        &mut self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        bus: VoiceBus,
+        exterior_origin: bool,
+        distance_bus: DistanceBus,
+        svf_cutoff_hz: f32,
+    ) -> Result<(), Arc<AudioClip>> {
         if clip.sample_rate == 0
             || clip.samples.is_empty()
             || !gain.is_finite()
@@ -2100,6 +2174,9 @@ impl MixerState {
             } else {
                 DistanceBus::None
             },
+            svf_cutoff_hz: sanitize_f32(svf_cutoff_hz, 0.0).max(0.0),
+            svf_low: 0.0,
+            svf_band: 0.0,
         });
         Ok(())
     }
@@ -2230,6 +2307,9 @@ impl MixerState {
             bus: VoiceBus::Stage,
             exterior_origin: false,
             distance_bus: DistanceBus::None,
+            svf_cutoff_hz: 0.0,
+            svf_low: 0.0,
+            svf_band: 0.0,
         });
         Ok(())
     }
@@ -2483,10 +2563,16 @@ impl MixerState {
         // NGP unconditionally mutes `CSoundMgr+0x10738` (`Audio/Ambient/wind.wav`) to `0.003f`
         // (`-50.4 dB`) across ALL views (no camera/interior check).
         let wind_fmod_mute = if self.engine.has_fmod_wind() { 0.003 } else { 1.0 };
-        let target_water =
-            ((p.water_depth * 0.90).max(p.road_wetness * 0.55) * (p.speed_mps / 14.0).clamp(0.0, 1.0))
-                .clamp(0.0, 0.85)
-                * tire_atten;
+        // Exact `RBR!0x004d6560` & `0x004d63b3..0x004d6ea9` (`A3a-O7-7`): `SkidWater` is driven
+        // strictly by physics `m_WaterSplashFlow` (`[eax+0x98]` clamped `[0, 1]`, `* 0.9` decay to
+        // `0.001`), NEVER triggered by stage `road_wetness`, attenuated by `tire_atten` (`10..40 m`).
+        let max_water_flow = p
+            .water_splash_flow
+            .iter()
+            .copied()
+            .map(|f| sanitize_f32(f, 0.0).clamp(0.0, 1.0))
+            .fold(0.0f32, f32::max);
+        let target_water = max_water_flow * tire_atten;
         let target_scrape = p.scrape_intensity * 0.55 * amp.impacts * scrape_atten;
         let target_grind = if p.vehicle_paused {
             0.0
@@ -2792,8 +2878,10 @@ impl MixerState {
                 0.0
             };
         }
-        // Sample-rate-invariant per-sample equivalent of retail `0x004d67f5` `alpha = 0.25` per 60 Hz tick.
+        // Sample-rate-invariant per-sample equivalent of retail `0x004d67f5` `alpha = 0.25` per 60 Hz tick,
+        // and `0x004d63b3..0x004d6453` (`A3a-O7-7`) `* 0.9` per 60 Hz water-splash flow decay to `0.001`.
         let alpha_rumble = (1.0 - 0.75_f64.powf(60.0 / f64::from(sr))) as f32;
+        let water_decay_mul = 0.9_f64.powf(60.0 / f64::from(sr)) as f32;
 
         let mut chunks = output.chunks_exact_mut(channels);
         for frame in chunks.by_ref() {
@@ -2804,8 +2892,14 @@ impl MixerState {
                 smooth_finite(self.smooth_doppler, target_doppler, alpha_fast, 1.0);
             self.smooth_source_pan =
                 smooth_finite(self.smooth_source_pan, target_pan, alpha_fast, 0.0);
-            self.smooth_water_gain =
-                smooth_finite(self.smooth_water_gain, target_water, alpha_fast, 0.0);
+            if target_water >= self.smooth_water_gain {
+                self.smooth_water_gain = target_water;
+            } else {
+                self.smooth_water_gain *= water_decay_mul;
+                if !self.smooth_water_gain.is_finite() || self.smooth_water_gain < 0.001 {
+                    self.smooth_water_gain = 0.0;
+                }
+            }
             self.smooth_scrape_gain =
                 smooth_finite(self.smooth_scrape_gain, target_scrape, alpha_fast, 0.0);
             let grind_alpha = if target_grind > self.smooth_grind_gain {
@@ -2974,13 +3068,13 @@ impl MixerState {
             //     `A3a-O4-8`), wall scraping, wind, crowd, and procedural rain (`RBR!0x004d17e0`).
             let mut env_mono = 0.0f32;
             if self.smooth_vehicle_gate > 1e-4 {
-                if self.smooth_water_gain > 1e-4
+                // Exact `RBR!0x004d63b3..0x004d6ea9`, `0x004d7ec0..0x004d7ee6` (`A3a-O7-7`):
+                // `SkidWater` plays at fixed `1.0x` pitch (zero speed/Doppler modulation) with
+                // gain `TIRE_VOL * flow * tire_atten` (`10..40 m`).
+                if self.smooth_water_gain >= 0.001
                     && let Some(v) = &mut self.water_skid
                 {
-                    let wp = (0.75 + (p.speed_mps / 32.0).clamp(0.0, 0.55)) * self.smooth_doppler;
-                    let skid_w = self.smooth_water_gain
-                        * (0.35 + p.tyre_slip * 0.55 + p.road_wetness * 0.45);
-                    env_mono += v.next_sample(sr, wp * 1.08) * skid_w * 0.55 * g_tyres;
+                    env_mono += v.next_sample(sr, 1.0) * self.smooth_water_gain * g_tyres;
                 }
                 if self.smooth_scrape_gain > 1e-4
                     && let Some(v) = &mut self.wall_scrape
@@ -3542,6 +3636,9 @@ impl MixerState {
                             bus: VoiceBus::Stage,
                             exterior_origin: false,
                             distance_bus: DistanceBus::None,
+                            svf_cutoff_hz: 0.0,
+                            svf_low: 0.0,
+                            svf_band: 0.0,
                         });
                     }
                 }
@@ -3550,7 +3647,14 @@ impl MixerState {
                         codriver_sample = s;
                     } else if let Some(done) = self.active_codriver.take() {
                         self.retire_clip(done.clip);
-                        self.codriver_gap_samples = (0.045 * sr) as usize;
+                        // Exact `RBR!0x004d2ea9..0x004d2f36` (`0x007354e8 = 0.37151927f`,
+                        // `16384/44100` s) & `0x00573ea3..0x00573ebb` (`A3a-O7-5`):
+                        // `0.37151927 s` gap while `[CHUD+0x140] <= 0.0`, `0.0 s` live.
+                        self.codriver_gap_samples = if sanitize_f32(p.stage_elapsed_s, 0.0) <= 0.0 {
+                            (0.371_519_27 * sr).round() as usize
+                        } else {
+                            0
+                        };
                     }
                 }
                 // Dedicated 1-slot heavy-impact vocal reaction voice (`ugh`/`ughhard`, interior only),
@@ -3582,6 +3686,9 @@ impl MixerState {
                         bus: VoiceBus::Ui,
                         exterior_origin: false,
                         distance_bus: DistanceBus::None,
+                        svf_cutoff_hz: 0.0,
+                        svf_low: 0.0,
+                        svf_band: 0.0,
                     });
                 }
             }
@@ -3591,12 +3698,15 @@ impl MixerState {
                     ui_r += s * g_codriver;
                 } else if let Some(done) = self.active_codriver_preview.take() {
                     self.retire_clip(done.clip);
-                    self.codriver_preview_gap_samples = (0.045 * sr) as usize;
+                    // Pre-stage menu audition (`[CHUD+0x140] <= 0.0`): exact `16384/44100 s` (`A3a-O7-5`).
+                    self.codriver_preview_gap_samples = (0.371_519_27 * sr).round() as usize;
                 }
             }
             codriver_sample *= g_codriver;
 
-            // Track actual co-driver speech envelope so silent clips and paused speech NEVER duck!
+            // Track actual co-driver speech envelope for telemetry; retail `CDXSpeech`
+            // (`RBR!0x004d2e80..0x004d2f62`, `A3a-O7-6`) plays directly at `CODRV_VOL` with
+            // ZERO ducking of stage vehicle audio (`smooth_duck = 1.0`).
             let cd_mag = codriver_sample.abs();
             self.codriver_env = if cd_mag > self.codriver_env {
                 cd_mag
@@ -3606,13 +3716,8 @@ impl MixerState {
             if !self.codriver_env.is_finite() || self.codriver_env < 1e-6 {
                 self.codriver_env = 0.0;
             }
-            // Duck ONLY the stage vehicle bus when audible co-driver speech is active.
-            let target_duck = if !p.vehicle_paused && self.codriver_env > 1e-3 {
-                0.72
-            } else {
-                1.0
-            };
-            self.smooth_duck = smooth_finite(self.smooth_duck, target_duck, alpha_duck, 1.0);
+            let _ = alpha_duck;
+            self.smooth_duck = 1.0;
 
             // 5. Stereo Frontend / Service Park / Replay music (`Audio/Sound.ini`, `RBR!0x004b4760`),
             //    preserving native stereo L/R channels and NEVER ducked by paused/silent speech.

@@ -1682,14 +1682,16 @@ fn t2_7_pause_isolates_stage_gravel_codriver_and_prevents_menu_music_ducking() {
     assert!(rms(&ui_out) > 0.05, "UI click must play cleanly while paused");
 
     // Unpause -> frozen co-driver queue resumes and emits speech cleanly!
+    // Use `stage_elapsed_s: 1.0` (`[CHUD+0x140] > 0.0`, `A3a-O7-5`) for live `0.0 s` gap.
     m_paused.set_params(AudioVehicleParams {
         engine_rpm: 0.0,
         vehicle_paused: false,
         music_mode: MusicMode::Off,
         gravel_debris_rate: 0.0,
+        stage_elapsed_s: 1.0,
         ..AudioVehicleParams::default()
     });
-    // Pass the 0.5 s silent note + 45 ms gap, then speech_note MUST play!
+    // Pass the 0.5 s silent note (`24_000` frames at 48 kHz), then speech_note MUST play!
     let mut resume_buf = vec![0.0f32; 34_000 * 2];
     m_paused.mix_interleaved(&mut resume_buf, 2);
     assert!(
@@ -2973,8 +2975,10 @@ fn r2_6_listener_relative_wheel_pan_flips_front_vs_rear_camera() {
     };
     let (rl, rr) = measure_fl(rear_pans);
     let (fl, fr) = measure_fl(front_pans);
+    // `A3a-O7-1` (`RBR!0x004ce45c..0x004ce57f`): unclipped `1.0x` lateral projection at 6 m behind
+    // yields `pan = -0.8 / sqrt(0.8^2 + 7.3^2) = -0.109` (`L/R ~ 1.134`) from rear cam and flips Right from front cam.
     assert!(
-        rl > rr * 1.15 && fr > fl * 1.15,
+        rl > rr * 1.10 && fr > fl * 1.15,
         "isolated FL wheel must pan Left from rear cam ({rl:.5},{rr:.5}) and flip Right from front cam ({fl:.5},{fr:.5})"
     );
 
@@ -3617,16 +3621,18 @@ fn r2_live_audio_engine_integration_kills_surviving_mutations() {
         0,
         "unmuting while still in water with real audio assets loaded must NOT emit phantom water splash"
     );
-    // Leaving water then re-entering while unmuted MUST emit a real splash!
+    // `A3a-O7-8` (`RBR!0x004d8000..0x004d8282`): retail has NO discrete water-entry one-shot
+    // (only the continuous `[wheel+0xc4]` `SkidWater` loop driven by physics `water_splash_flow`).
     let v_dry = VehicleState {
         water_depth_m: 0.0,
         ..v_wet.clone()
     };
     ae_w.update_vehicle(&v_dry, &CarInputs::default(), SurfaceType::Tarmac, true);
     ae_w.update_vehicle(&v_wet, &CarInputs::default(), SurfaceType::Tarmac, true);
-    assert!(
-        ae_w.pending_command_count() >= 1,
-        "fresh unmuted water entry must trigger real water_splash clip"
+    assert_eq!(
+        ae_w.pending_command_count(),
+        0,
+        "A3a-O7-8: water entry must NOT emit a fabricated discrete water_splash one-shot command"
     );
 }
 
@@ -10435,5 +10441,275 @@ fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
             );
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn outer_round7_a3a_core_audio_parity() {
+    use rbr_audio::mixer::{AmbientAudioClips, DistanceBus};
+    let sr = 48_000.0f32;
+    let make_clip = |freq_hz: f32, dur_s: f32, amp: f32| {
+        let n = (sr * dur_s) as usize;
+        Arc::new(AudioClip {
+            sample_rate: sr as u32,
+            samples: (0..n)
+                .map(|i| (i as f32 * std::f32::consts::TAU * freq_hz / sr).sin() * amp)
+                .collect(),
+        })
+    };
+    let tone_440 = make_clip(440.0, 0.5, 0.8);
+    let tone_4k = make_clip(4000.0, 0.5, 0.8);
+    let silent_half = Arc::new(AudioClip {
+        sample_rate: sr as u32,
+        samples: vec![0.0; (sr * 0.5) as usize],
+    });
+
+    // ------------------------------------------------------------------------
+    // 1. `A3a-O7-1`: 3D `compute_3d_azimuth_and_pan` + `compute_wheel_3d_spatial` preserve full
+    //    `[-180°, +180°]` rear hemisphere bearings and unclipped `1.0x` lateral pan in BOTH views!
+    // ------------------------------------------------------------------------
+    let (az_rear_r, pan_rear_r) = AudioEngine::compute_3d_azimuth_and_pan(
+        [1.0, 0.0, -1.7320508], // right + behind (150°!)
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    assert!(
+        (az_rear_r - 150.0).abs() < 0.2 && (pan_rear_r - 0.5).abs() < 0.02,
+        "A3a-O7-1: rear-right source must yield az=+150°, pan=+0.5 (got az={az_rear_r:.2}, pan={pan_rear_r:.3})"
+    );
+    let (wp_int, waz_int) = AudioEngine::compute_wheel_3d_spatial(
+        [
+            [-0.8, 0.0, 1.3],
+            [0.8, 0.0, 1.3],
+            [-0.8, 0.0, -1.3],
+            [0.8, 0.0, -1.3],
+        ],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    );
+    assert!(
+        waz_int[0] < -20.0
+            && waz_int[0] > -45.0
+            && waz_int[2] < -135.0
+            && waz_int[3] > 135.0
+            && wp_int[0].abs() < 0.7,
+        "A3a-O7-1: driver-head wheel 3D bearings must distinguish front (±31°) from rear (±148°): az={waz_int:?}, pans={wp_int:?}"
+    );
+
+    // ------------------------------------------------------------------------
+    // 2. `A3a-O7-3`: `BlowOffValve` uses hardcoded `2.0..40.0 m` distance rolloff (not `10..50 m`)
+    //    and exact Chamberlin SVF LP (`cutoff = min(inten, 0.95) * 10025 Hz`, `q = 0.945`).
+    // ------------------------------------------------------------------------
+    let run_bov = |dist_m: f32, svf_hz: f32| {
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut m = MixerState::new(sr, eng, [None, None, None], [None, None, None]);
+        m.set_params(AudioVehicleParams {
+            engine_running: false,
+            interior_view: false,
+            camera_distance_m: dist_m,
+            ..AudioVehicleParams::default()
+        });
+        let _ = m.try_play_one_shot_filtered(
+            Arc::clone(&tone_4k),
+            0.8,
+            1.0,
+            0.0,
+            VoiceBus::Stage,
+            false,
+            DistanceBus::BlowOffValve,
+            svf_hz,
+        );
+        let mut out = vec![0.0f32; 4800 * 2];
+        m.mix_interleaved(&mut out, 2);
+        rms(&out[1024..])
+    };
+    let bov_2m_hi = run_bov(2.0, 0.95 * 10_025.0);
+    let bov_8m_hi = run_bov(8.0, 0.95 * 10_025.0);
+    let bov_2m_lo = run_bov(2.0, 0.10 * 10_025.0); // 1002.5 Hz SVF LP heavily muffles 4 kHz!
+    assert!(
+        bov_8m_hi < bov_2m_hi * 0.45,
+        "A3a-O7-3: BlowOffValve Min=2.0m must already attenuate heavily at 8m (vs old Min=10m flat): 2m={bov_2m_hi:.4}, 8m={bov_8m_hi:.4}"
+    );
+    assert!(
+        bov_2m_lo < bov_2m_hi * 0.25,
+        "A3a-O7-3: BlowOffValve Chamberlin SVF at 1002.5 Hz must strongly attenuate 4 kHz tone vs 9524 Hz: lo={bov_2m_lo:.4}, hi={bov_2m_hi:.4}"
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. `A3a-O7-4`: Legacy `.eng` per-cylinder misfire applies exact `0.25x` stroke attenuation!
+    // ------------------------------------------------------------------------
+    let synth_all = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+    let mut m_ok = MixerState::new(sr, synth_all.clone(), [None, None, None], [None, None, None]);
+    let mut m_dead = MixerState::new(sr, synth_all, [None, None, None], [None, None, None]);
+    let p_ok = AudioVehicleParams {
+        engine_rpm: 4000.0,
+        throttle: 0.9,
+        engine_running: true,
+        cyl_firing: [true; 4],
+        ..AudioVehicleParams::default()
+    };
+    let p_dead = AudioVehicleParams {
+        cyl_firing: [false; 4],
+        ..p_ok
+    };
+    m_ok.set_params(p_ok);
+    m_dead.set_params(p_dead);
+    let mut b_ok = vec![0.0f32; 4800 * 2];
+    let mut b_dead = vec![0.0f32; 4800 * 2];
+    m_ok.mix_interleaved(&mut b_ok, 2);
+    m_dead.mix_interleaved(&mut b_dead, 2);
+    let rms_ok = rms(&b_ok[2400..]);
+    let rms_dead = rms(&b_dead[2400..]);
+    assert!(
+        rms_ok > 0.01 && rms_dead < rms_ok * 0.40,
+        "A3a-O7-4: all-cylinder misfire must strongly attenuate legacy .eng output (ok={rms_ok:.4}, dead={rms_dead:.4})"
+    );
+
+    // ------------------------------------------------------------------------
+    // 4. `A3a-O7-5`: `CDXSpeech` inter-clip gap = `0.37151927 s` when `stage_elapsed_s <= 0.0`
+    //    and `0.0 s` when `stage_elapsed_s > 0.0`.
+    // ------------------------------------------------------------------------
+    let measure_clip2_onset = |stage_elapsed_s: f32| {
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut m = MixerState::new(sr, eng, [None, None, None], [None, None, None]);
+        m.set_params(AudioVehicleParams {
+            engine_running: false,
+            stage_elapsed_s,
+            ..AudioVehicleParams::default()
+        });
+        m.enqueue_codriver_clip(Arc::clone(&silent_half));
+        m.enqueue_codriver_clip(Arc::clone(&tone_440));
+        let mut out = vec![0.0f32; 48_000 * 2];
+        m.mix_interleaved(&mut out, 2);
+        (0..48_000)
+            .find(|&f| out[f * 2].abs() > 0.01)
+            .expect("clip 2 must play within 1.0 s")
+    };
+    let onset_pre = measure_clip2_onset(0.0);
+    let onset_live = measure_clip2_onset(2.5);
+    // 0.5 s = 24_000 frames; 0.37151927 s = ~17_833 frames -> pre ~ 41_833, live ~ 24_000.
+    assert!(
+        (41_600..=42_100).contains(&onset_pre) && (23_950..=24_100).contains(&onset_live),
+        "A3a-O7-5: pre-start gap must be ~0.3715s (~41833f) and live gap 0.0s (~24000f): pre={onset_pre}, live={onset_live}"
+    );
+
+    // ------------------------------------------------------------------------
+    // 5. `A3a-O7-6`: Co-driver speech must NOT duck vehicle audio by `0.72`!
+    // ------------------------------------------------------------------------
+    let synth_duck = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+    let mut m_no_sp = MixerState::new(sr, synth_duck.clone(), [None, None, None], [None, None, None]);
+    let mut m_with_sp = MixerState::new(sr, synth_duck, [None, None, None], [None, None, None]);
+    let p_duck = AudioVehicleParams {
+        engine_rpm: 4500.0,
+        throttle: 0.8,
+        engine_running: true,
+        stage_elapsed_s: 5.0,
+        ..AudioVehicleParams::default()
+    };
+    m_no_sp.set_params(p_duck);
+    m_with_sp.set_params(p_duck);
+    // Enqueue a silent 0.5 s speech clip so `codriver_active.is_some()` while speech contributes 0.0.
+    m_with_sp.enqueue_codriver_clip(Arc::clone(&silent_half));
+    let mut b_no_sp = vec![0.0f32; 9600 * 2];
+    let mut b_with_sp = vec![0.0f32; 9600 * 2];
+    m_no_sp.mix_interleaved(&mut b_no_sp, 2);
+    m_with_sp.mix_interleaved(&mut b_with_sp, 2);
+    let r_no_sp = rms(&b_no_sp[4800..]);
+    let r_with_sp = rms(&b_with_sp[4800..]);
+    assert!(
+        r_no_sp > 0.01 && (r_with_sp - r_no_sp).abs() < r_no_sp * 1e-3,
+        "A3a-O7-6: active co-driver speech must NOT duck vehicle audio (no_sp={r_no_sp:.5}, with_sp={r_with_sp:.5})"
+    );
+
+    // ------------------------------------------------------------------------
+    // 6. `A3a-O7-7`: `SkidWater` triggers ONLY on physics `water_splash_flow` (NOT `road_wetness`)
+    //    and runs at fixed `1.0x` pitch (zero speed/Doppler pitch modulation).
+    // ------------------------------------------------------------------------
+    let eng_w = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+    let mut m_wet_only = MixerState::new(sr, eng_w.clone(), [None, None, None], [None, None, None])
+        .with_ambient_clips(AmbientAudioClips {
+            water_skid: Some(Arc::clone(&tone_440)),
+            ..Default::default()
+        });
+    m_wet_only.set_params(AudioVehicleParams {
+        engine_running: false,
+        speed_mps: 30.0,
+        road_wetness: 1.0,
+        water_depth: 0.0,
+        water_splash_flow: [0.0; 4],
+        grounded_ratio: 1.0,
+        ..AudioVehicleParams::default()
+    });
+    let mut b_wet_only = vec![0.0f32; 4800 * 2];
+    m_wet_only.mix_interleaved(&mut b_wet_only, 2);
+    assert!(
+        rms(&b_wet_only) < 1e-5,
+        "A3a-O7-7: road_wetness=1.0 without water_splash_flow must produce zero SkidWater output (got {:.5})",
+        rms(&b_wet_only)
+    );
+
+    let mut m_flow = MixerState::new(sr, eng_w, [None, None, None], [None, None, None])
+        .with_ambient_clips(AmbientAudioClips {
+            water_skid: Some(Arc::clone(&tone_440)),
+            ..Default::default()
+        });
+    m_flow.set_params(AudioVehicleParams {
+        engine_running: false,
+        speed_mps: 40.0,
+        doppler_ratio: 1.25,
+        water_splash_flow: [0.8, 0.0, 0.0, 0.0],
+        ..AudioVehicleParams::default()
+    });
+    let mut b_flow = vec![0.0f32; 4800 * 2];
+    m_flow.mix_interleaved(&mut b_flow, 2);
+    let mut prev_w = 0.0f32;
+    let mut zc_w = 0usize;
+    for f in 0..4800 {
+        let s = b_flow[f * 2];
+        if prev_w <= 0.0 && s > 0.0 {
+            zc_w += 1;
+        }
+        prev_w = s;
+    }
+    assert!(
+        rms(&b_flow) > 0.05 && (41..=47).contains(&zc_w),
+        "A3a-O7-7: SkidWater with water_splash_flow=0.8 must play at fixed 1.0x pitch (440Hz -> ~44 crossings, got {zc_w}, rms={:.4})",
+        rms(&b_flow)
+    );
+
+    // ------------------------------------------------------------------------
+    // 7. `A3a-O7-9`: `CAR::SUSPENSION` bump-stop plays at unity `1.0 * amp.suspension` (not `0.20 + 0.45*inten`)!
+    // ------------------------------------------------------------------------
+    let root = game_root();
+    if root.join("audio.dat").is_file() {
+        let mut ae_lo = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_hi = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_sub = AudioEngine::new(&root, "synthetic", true);
+        ae_lo.set_muted(false);
+        ae_hi.set_muted(false);
+        ae_sub.set_muted(false);
+        let v_idle = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            ..VehicleState::default()
+        };
+        ae_lo.update_vehicle(&v_idle, &CarInputs::default(), SurfaceType::Tarmac, true);
+        ae_hi.update_vehicle(&v_idle, &CarInputs::default(), SurfaceType::Tarmac, true);
+        ae_sub.update_vehicle(&v_idle, &CarInputs::default(), SurfaceType::Tarmac, true);
+        ae_lo.trigger_suspension_hit_wheel(0, 0.81);
+        ae_hi.trigger_suspension_hit_wheel(0, 1.00);
+        ae_sub.trigger_suspension_hit_wheel(0, 0.79); // Below 0.80 threshold: only ranged impact, no CAR::SUSPENSION
+        let out_lo = ae_lo.mix_offline(9600);
+        let out_hi = ae_hi.mix_offline(9600);
+        let out_sub = ae_sub.mix_offline(9600);
+        let r_lo = rms(&out_lo);
+        let r_hi = rms(&out_hi);
+        let r_sub = rms(&out_sub);
+        assert!(
+            r_lo > r_sub * 1.4 && (r_hi - r_lo).abs() < r_lo * 0.15,
+            "A3a-O7-9: CAR::SUSPENSION at 0.81 must match 1.00 at unity 1.0*AMP and clearly exceed sub-0.80 (sub={r_sub:.5}, 0.81={r_lo:.5}, 1.00={r_hi:.5})"
+        );
     }
 }

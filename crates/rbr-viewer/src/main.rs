@@ -17404,23 +17404,35 @@ impl ViewerApp {
                     1.0
                 };
                 let cam_right = self.camera.right();
-                let source_pan = if interior || cam_dist_m <= 1e-3 {
-                    0.0
+                let cam_fwd = self.camera.forward();
+                let (source_azimuth_deg, source_pan) = if interior || cam_dist_m <= 1e-3 {
+                    (0.0, 0.0)
                 } else {
-                    ((pose.render_cog_pos - self.camera.eye) / cam_dist_m)
-                        .dot(cam_right)
-                        .clamp(-1.0, 1.0)
+                    AudioEngine::compute_3d_azimuth_and_pan(
+                        pose.render_cog_pos.to_array(),
+                        self.camera.eye.to_array(),
+                        cam_right.to_array(),
+                        cam_fwd.to_array(),
+                    )
                 };
                 let car_fwd = pose.render_forward.normalize_or(Vec3::NEG_Z);
                 let car_up = pose.body_render_mat.y_axis.truncate().normalize_or(Vec3::Y);
                 let car_right = car_up.cross(car_fwd).normalize_or(Vec3::X);
-                let wheel_pans = AudioEngine::compute_wheel_pans(
-                    pose.render_cog_pos.to_array(),
-                    car_right.to_array(),
-                    car_fwd.to_array(),
+                const REPLAY_WHEEL_OFFSETS: [(f32, f32); 4] = [
+                    (-0.80, 1.30),
+                    (0.80, 1.30),
+                    (-0.80, -1.30),
+                    (0.80, -1.30),
+                ];
+                let replay_wheel_pos: [[f32; 3]; 4] = std::array::from_fn(|i| {
+                    let (lat, lon) = REPLAY_WHEEL_OFFSETS[i];
+                    (pose.render_cog_pos + car_right * lat + car_fwd * lon).to_array()
+                });
+                let (wheel_pans, wheel_azimuths_deg) = AudioEngine::compute_wheel_3d_spatial(
+                    replay_wheel_pos,
                     self.camera.eye.to_array(),
                     cam_right.to_array(),
-                    interior,
+                    cam_fwd.to_array(),
                 );
 
                 // Measure wheel speeds directly from `ReplayPlayer`'s monotonic cumulative wheel
@@ -17525,6 +17537,7 @@ impl ViewerApp {
                         self.menu.active_run_mode,
                         ActiveRunMode::RallySchool { .. }
                     ));
+                    audio.set_stage_elapsed_s(pose.frame.time_s);
                     audio.update_replay_frame(&ReplayAudioFrame {
                         engine_rpm: pose.frame.engine_rpm,
                         throttle: pose.frame.throttle,
@@ -17541,6 +17554,8 @@ impl ViewerApp {
                         doppler_ratio,
                         source_pan,
                         wheel_pans,
+                        source_azimuth_deg,
+                        wheel_azimuths_deg,
                         has_turbo: rrig.has_turbo,
                         all_wheels_offroad: replay_all_wheels_offroad,
                         door_open_l: false,
@@ -19259,13 +19274,17 @@ impl ViewerApp {
                         .to_degrees()
                 };
                 let cam_right = self.camera.right();
+                let cam_fwd = self.camera.forward();
                 let car_pos_r = rig.sim.state.render_cog_pos();
-                let source_pan = if interior || cam_dist_m <= 1e-3 {
-                    0.0
+                let (source_azimuth_deg, source_pan) = if interior || cam_dist_m <= 1e-3 {
+                    (0.0, 0.0)
                 } else {
-                    ((car_pos_r - self.camera.eye) / cam_dist_m)
-                        .dot(cam_right)
-                        .clamp(-1.0, 1.0)
+                    AudioEngine::compute_3d_azimuth_and_pan(
+                        car_pos_r.to_array(),
+                        self.camera.eye.to_array(),
+                        cam_right.to_array(),
+                        cam_fwd.to_array(),
+                    )
                 };
                 let car_fwd = rig.sim.state.render_forward().normalize_or(Vec3::NEG_Z);
                 let car_up = rig
@@ -19276,13 +19295,29 @@ impl ViewerApp {
                     .truncate()
                     .normalize_or(Vec3::Y);
                 let car_right = car_up.cross(car_fwd).normalize_or(Vec3::X);
-                let wheel_pans = AudioEngine::compute_wheel_pans(
-                    car_pos_r.to_array(),
-                    car_right.to_array(),
-                    car_fwd.to_array(),
+                const FALLBACK_WHEEL_OFFSETS: [(f32, f32); 4] = [
+                    (-0.80, 1.30),
+                    (0.80, 1.30),
+                    (-0.80, -1.30),
+                    (0.80, -1.30),
+                ];
+                let wheel_world_pos: [[f32; 3]; 4] = std::array::from_fn(|i| {
+                    let hub_vf = rig.sim.state.wheels[i].hub_local_phys;
+                    if hub_vf.is_finite() && hub_vf.length_squared() > 1e-4 {
+                        phys_to_render(
+                            rig.sim.state.car_origin_phys + rig.sim.state.orientation_phys * hub_vf,
+                        )
+                        .to_array()
+                    } else {
+                        let (lat, lon) = FALLBACK_WHEEL_OFFSETS[i];
+                        (car_pos_r + car_right * lat + car_fwd * lon).to_array()
+                    }
+                });
+                let (wheel_pans, wheel_azimuths_deg) = AudioEngine::compute_wheel_3d_spatial(
+                    wheel_world_pos,
                     self.camera.eye.to_array(),
                     cam_right.to_array(),
-                    interior,
+                    cam_fwd.to_array(),
                 );
                 // Retail `RichardBurnsRally_SSE.exe` has 0 references to `crowd.wav` (`A3a-O3-9`).
                 let crowd_lvl = 0.0;
@@ -19298,8 +19333,9 @@ impl ViewerApp {
                     self.menu.active_run_mode,
                     ActiveRunMode::RallySchool { .. }
                 ));
+                audio.set_stage_elapsed_s(rig.session.total_time_s());
                 audio.set_engine_cam_scale(live_engine_cam_scale);
-                audio.update_vehicle_spatial(
+                audio.update_vehicle_spatial_3d(
                     &rig.sim.state,
                     &inputs,
                     wheel_surfs,
@@ -19308,6 +19344,8 @@ impl ViewerApp {
                     cam_cone_deg,
                     source_pan,
                     wheel_pans,
+                    source_azimuth_deg,
+                    wheel_azimuths_deg,
                 );
                 // `A6-O3-8`: trigger spectator siren AFTER `update_vehicle_spatial` so audio
                 // `last_interior_view` matches the newly active camera cut!

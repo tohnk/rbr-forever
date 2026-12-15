@@ -342,6 +342,9 @@ pub struct EngineSynth {
     /// Unfiltered pre-`400 Hz`-cabin-LP engine PCM (`CDXEngine+0x20df8`, `RBR!0x004ced33..0x004ced49`)
     /// tapped directly by open/detached door cabin bleed (`RBR!0x004b13a1..0x004b1509`).
     last_unfiltered_eng: f32,
+    /// Four-stroke cylinder firing stroke phase (`rpm / 30.0` strokes/sec, `RBR!0x004bcad1..0x004bcb6d`,
+    /// `A3a-O7-4`) driving exact `0.25x` (`0x00730888`) misfire attenuation and half-load per dead cylinder.
+    cyl_stroke_phase: f64,
 }
 
 impl EngineSynth {
@@ -393,6 +396,7 @@ impl EngineSynth {
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
                 last_unfiltered_eng: 0.0,
+                cyl_stroke_phase: 0.0,
             };
             return (synth, Some(oneshots));
         }
@@ -502,6 +506,7 @@ impl EngineSynth {
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
                 last_unfiltered_eng: 0.0,
+                cyl_stroke_phase: 0.0,
             },
             None,
         )
@@ -549,6 +554,7 @@ impl EngineSynth {
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
             last_unfiltered_eng: 0.0,
+                cyl_stroke_phase: 0.0,
         }
     }
 
@@ -573,6 +579,7 @@ impl EngineSynth {
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
             last_unfiltered_eng: 0.0,
+                cyl_stroke_phase: 0.0,
         }
     }
 
@@ -642,6 +649,7 @@ impl EngineSynth {
     /// Resets engine synthesis state while aligning FMOD `last_gear_idx` to `initial_gear_idx`.
     pub fn reset_with_gear(&mut self, initial_gear_idx: i32) {
         self.fallback_phase = 0.0;
+        self.cyl_stroke_phase = 0.0;
         if let Some(t) = &mut self.turbo_loop {
             t.reset();
         }
@@ -840,10 +848,20 @@ impl EngineSynth {
                 self.cabin_sr = sr;
             }
 
-            let raw = if !self.on_load.is_empty() {
+            // Exact `RBR!0x0051850b..0x00518609 -> 0x004b07e7..0x004b0825` & `0x004bcad1..0x004bcb6d`
+            // (`A3a-O7-4`): advance 4-cylinder 4-stroke firing counter (`2 * rpm / 60 = rpm / 30`
+            // strokes/sec); any stroke with `!params.cyl_firing[cyl]` halves load (`shr edx`) and
+            // attenuates output by `0.25` (`0x00730888`).
+            let strokes_per_s = f64::from((rpm_clamped / 30.0) * doppler_pitch).max(0.0);
+            self.cyl_stroke_phase = (self.cyl_stroke_phase + strokes_per_s / f64::from(sr)) % 4.0;
+            let cur_cyl = (self.cyl_stroke_phase.floor() as usize) & 3;
+            let cyl_misfire = !params.cyl_firing[cur_cyl];
+            let eff_load = if cyl_misfire { load * 0.5 } else { load };
+
+            let mut raw = if !self.on_load.is_empty() {
                 let on = eval_band_stack(&mut self.on_load, rpm_clamped, sr, doppler_pitch);
                 let off = eval_band_stack(&mut self.off_load, rpm_clamped, sr, doppler_pitch);
-                off * (1.0 - load) + on * load
+                off * (1.0 - eff_load) + on * eff_load
             } else {
                 // Pure harmonic fallback (4-cylinder boxer firing at 2 * RPM / 60 Hz)
                 let f0 = f64::from((rpm_clamped / 30.0) * doppler_pitch);
@@ -853,32 +871,36 @@ impl EngineSynth {
                     + 0.28 * (2.0 * t).sin()
                     + 0.14 * (3.0 * t).sin()
                     + 0.08 * (4.0 * t).sin();
-                (sig as f32) * (0.28 + 0.35 * load)
+                (sig as f32) * (0.28 + 0.35 * eff_load)
             };
+            if cyl_misfire {
+                raw *= 0.25;
+            }
 
             // 1. Retail `RBR!0x004cebc0` exact DSP order:
             //    10-band Car EQ (`0x004ced2a` -> `0x004ddb90`) BEFORE `MixScale` (`0x004ced49` -> `0x004d99f0`).
             //    `MixScale` applies `[1.0, 2.5]` Q8 load+RPM pre-gain and 4:1 peak compression above `±0.5`.
-            let eqed = self.car_eq.process(raw, load);
-            let compressed = mix_scale_compress(eqed, load, rpm_clamped);
+            let eqed = self.car_eq.process(raw, eff_load);
+            let compressed = mix_scale_compress(eqed, eff_load, rpm_clamped);
             // Retail `RBR!0x004ced33..0x004ced49` & `0x004b12eb..0x004b1509` (`A3a-O3-8`, `A3a-O5-1`):
             // capture raw pre-cabin-LP, pre-`AMP::Engine` MixScale PCM (`CDXEngine+0x20df8` / `+0xdf8`).
             // Trackside wall reflections apply `cam_scale` (`[esi+0x1d8]`) in `mixer.rs`; detached-door
             // bleed (`0x004b13a1..0x004b14d0`) uses raw PCM * `ENG_VOL` without `cam_scale`.
             self.last_unfiltered_eng = compressed;
 
-            // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
+            // 2. Retail `RBR!0x004ced85..0x004cef5f` & `0x00565470` (`E30Engine::Vf08`, `A3a-O7-2`):
             //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
-            //    - Outside TV/Replay (`cam == 8 || mode == 7`, `0x004cee78..0x004cef5f`): directional filter
-            //      driven by `dot = -cos(camera_cone_deg)`: `dot > 0` runs `LP(22050 - dot*21500, sr)` gain `2.0`;
-            //      `dot <= 0` runs additive `450 Hz` low-shelf (`x + 2.0 * LP_450Hz(x)`).
+            //    - Outside Replay (`[0x7eac48]+0x728 == 8`) OR Rally School (`0x00565470() == 7`):
+            //      directional filter driven by `dot = -cos(camera_cone_deg)`: `dot > 0` runs
+            //      `LP(22050 - dot*21500, sr)` gain `2.0`; `dot <= 0` runs additive `450 Hz` low-shelf.
+            //      Live driving (including live TV cameras) falls through to `Car%d_LowShelfFrequency`.
             //    - Outside normal: additive `low_shelf_freq_hz` low-shelf (`0x004ddf30`) above `2500 RPM`
             //      with uncapped linear gain `(rpm - 2500.0) * 0.0004 * 2.0`.
             //
             // Provenance: rbr_sse_non4gb:0x004cebc0, rbr_sse_non4gb:0x004ddf30
             if interior_view {
                 (self.cabin_lp.process(compressed) * 2.0).clamp(-1.5, 1.5) * amp_engine * cam_scale
-            } else if params.tv_cam_active || params.in_replay || params.music_mode == MusicMode::Replay {
+            } else if params.in_replay || params.music_mode == MusicMode::Replay || params.is_rally_school {
                 let cone_rad = sanitize_f32(params.camera_cone_deg, 15.0)
                     .clamp(0.0, 180.0)
                     .to_radians();
@@ -1136,18 +1158,77 @@ mod tests {
             cabin_sr: sr,
             car_eq: RetailCarTenBandEq::default(),
             last_unfiltered_eng: 0.0,
+                cyl_stroke_phase: 0.0,
         };
 
         // M3b: Exterior TV head-on (`tv_cam_active=true`, `camera_cone_deg=180.0` -> `dot=+1.0`):
-        // retail applies 550 Hz LP (`22050 - 21500 = 550 Hz`), heavily attenuating a 4 kHz tone
-        // compared to tail-on (`camera_cone_deg=0.0` -> `dot=-1.0`, additive 450 Hz low-shelf).
+        // M3 (`A3a-O7-2`, `RBR!0x004cedcf..0x004cef72` + `0x00565470`): directional head-on 550 Hz LP
+        // / tail-on 450 Hz low-shelf engages ONLY in Replay (`in_replay || MusicMode::Replay`) or
+        // Rally School (`is_rally_school`), NOT on live driving TV cameras!
+        let mut live_tv_head = synth.clone();
+        let mut live_tv_tail = synth.clone();
+        let p_live_tv_head = AudioVehicleParams {
+            engine_rpm: 4000.0,
+            throttle: 1.0,
+            interior_view: false,
+            tv_cam_active: true,
+            in_replay: false,
+            is_rally_school: false,
+            camera_cone_deg: 180.0,
+            music_mode: MusicMode::Off,
+            ..AudioVehicleParams::default()
+        };
+        let p_live_tv_tail = AudioVehicleParams {
+            camera_cone_deg: 0.0,
+            ..p_live_tv_head
+        };
+        let (mut e_ltv_h, mut e_ltv_t) = (0.0f64, 0.0f64);
+        for i in 0..2048 {
+            let (yh, _) = live_tv_head.next_eng_or_fallback(
+                &p_live_tv_head,
+                sr,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            let (yt, _) = live_tv_tail.next_eng_or_fallback(
+                &p_live_tv_tail,
+                sr,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            if i >= 512 {
+                e_ltv_h += f64::from(yh * yh);
+                e_ltv_t += f64::from(yt * yt);
+            }
+        }
+        let rms_ltv_h = (e_ltv_h / 1536.0).sqrt();
+        let rms_ltv_t = (e_ltv_t / 1536.0).sqrt();
+        assert!(
+            (rms_ltv_h - rms_ltv_t).abs() < 1e-4,
+            "A3a-O7-2: live non-replay TV cam must NOT engage directional LP (head={rms_ltv_h:.4}, tail={rms_ltv_t:.4})"
+        );
+
+        // Rally School (`is_rally_school=true`, `RBR!0x00565470() == 7`) MUST engage directional LP!
         let mut head_on = synth.clone();
         let mut tail_on = synth.clone();
         let p_head = AudioVehicleParams {
             engine_rpm: 4000.0,
             throttle: 1.0,
             interior_view: false,
-            tv_cam_active: true,
+            tv_cam_active: false,
+            is_rally_school: true,
             camera_cone_deg: 180.0,
             music_mode: MusicMode::Off,
             ..AudioVehicleParams::default()
@@ -1172,7 +1253,7 @@ mod tests {
         let rms_tail = (e_tail / 1536.0).sqrt();
         assert!(
             rms_head < rms_tail * 0.55,
-            "M3: TV head-on 550 Hz LP must strongly muffle 4 kHz tone vs tail-on (head={rms_head:.4}, tail={rms_tail:.4})"
+            "M3/A3a-O7-2: Rally School head-on 550 Hz LP must strongly muffle 4 kHz tone vs tail-on (head={rms_head:.4}, tail={rms_tail:.4})"
         );
 
         // `A3-R4-BLK-1`: Unpaused Replay (`in_replay=true, tv_cam_active=false, music_mode=Off`)
@@ -1181,6 +1262,7 @@ mod tests {
         let mut tail_rp = synth.clone();
         let p_rp_head = AudioVehicleParams {
             tv_cam_active: false,
+            is_rally_school: false,
             in_replay: true,
             music_mode: MusicMode::Off,
             ..p_head
