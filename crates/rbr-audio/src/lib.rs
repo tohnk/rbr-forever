@@ -7743,5 +7743,35 @@ OutsideVolume = 0.0
             "R1-A3a-4: Replay locked wheel at 15.75 m/s must report ~50 rad/s (not 15.75 m/s), got {}",
             p_rep.wheel_slip_vels_mps[0]
         );
+        // `R2-A3a-2`: Verify Replay `trans_omega_out_rad_s` directly on rolling wheels (`36 km/h = 10 m/s -> 31.746 rad/s`, NOT `* 4.1 = 130.16`)!
+        eng.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 3000.0,
+            throttle: 0.5,
+            brake: 0.0,
+            speed_mps: 10.0,
+            gear_idx: 2,
+            wheel_speeds_kmh: [36.0; 4], // 10.0 m/s / 0.315 m = 31.746 rad/s
+            wheel_grounded: [true; 4],
+            wheel_surfaces: [SurfaceAudioClass::Tarmac; 4],
+            interior_view: true,
+            paused: false,
+            camera_distance_m: 0.0,
+            camera_cone_deg: 0.0,
+            doppler_ratio: 1.0,
+            source_pan: 0.0,
+            wheel_pans: [0.0; 4],
+            has_turbo: false,
+            all_wheels_offroad: false,
+            door_open_l: false,
+            door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
+        });
+        let (p_rep_roll, _) = eng.shared_params.load_with_gen();
+        assert!(
+            (p_rep_roll.trans_omega_out_rad_s - (10.0 / 0.315)).abs() < 0.25,
+            "R2-A3a-2: Replay trans_omega_out_rad_s must be raw wheel_omega (~31.75 rad/s, NOT * 4.1), got {}",
+            p_rep_roll.trans_omega_out_rad_s
+        );
     }
 }

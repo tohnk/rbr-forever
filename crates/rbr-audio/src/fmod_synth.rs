@@ -2077,14 +2077,15 @@ impl CompiledRandomMod {
 }
 
 /// Preserves FMOD Studio's `-FLT_MAX` (`-1000.0`) silence sentinel across Volume Randomizer
-/// accumulators so positive base/trim/co-modulator dB never resurrects a `-80 dB` silence draw
-/// (`fmodstudio.dll!0x1800178d0..0x1800178f0`, `R1-A3b-1`).
+/// accumulators without falsely promoting multi-randomizer non-silent sums (e.g., `-40 + -40 = -80 dB`
+/// with `+6 dB` base = `-74 dB` audible) into `-1000.0` (`fmodstudio.dll!0x1800178d0..0x18001791d`,
+/// `R1-A3b-1`, `R2-A3b-1`).
 #[inline]
 fn clamp_mod_vol_db(db: f32) -> f32 {
-    if db <= -80.0 {
+    if db <= -800.0 {
         -1000.0
     } else {
-        db.clamp(-80.0, 12.0)
+        db.clamp(-799.0, 12.0)
     }
 }
 
@@ -11753,6 +11754,41 @@ mod unsorted_lookup_tests {
             clamp_mod_vol_db(-1000.0),
             -1000.0,
             "R1-A3b-1: clamp_mod_vol_db must preserve -1000.0 silence sentinel"
+        );
+        assert_eq!(
+            clamp_mod_vol_db(-80.0),
+            -80.0,
+            "R2-A3b-1: non-sentinel summed -80 dB (-40 + -40) must NOT promote to -1000.0"
+        );
+        // `R2-A3b-1`: Direct `FmodVoiceLayer::recompute_variant_targets` test with `base_volume_db = +6.0`:
+        // - Two non-silent randomizers (`-40.0 + -40.0 = -80.0`) -> `common_db = -74.0 dB` (audible `~1.995e-4`)!
+        // - Single silent randomizer (`-1000.0`) -> `common_db = -994.0 dB` (`0.0` silent)!
+        let mut inst_vl = ev_d.instruments[0].clone();
+        inst_vl.base_volume_db = 6.0;
+        let mut vl = FmodVoiceLayer::from_instrument(
+            &inst_vl,
+            FmodPlaylistPlayMode::Shuffle,
+            &[],
+            &pool,
+            &HashMap::new(),
+            0,
+        )
+        .expect("voice layer");
+        vl.mod_parent_rand_vol_db = -40.0;
+        vl.mod_rand_vol_db = clamp_mod_vol_db(-40.0 + -40.0);
+        let p_vl = FmodEvalParams::default();
+        vl.recompute_variant_targets(&p_vl, true);
+        let expected_minus74 = db_to_linear(-74.0);
+        assert!(
+            (vl.target_gain - expected_minus74).abs() < 1e-6,
+            "R2-A3b-1: base +6 dB + (-40 + -40) non-silent randomizers must stay audible at -74 dB ({expected_minus74:.6}, got {:.6})",
+            vl.target_gain
+        );
+        vl.mod_rand_vol_db = clamp_mod_vol_db(-1000.0);
+        vl.recompute_variant_targets(&p_vl, true);
+        assert_eq!(
+            vl.target_gain, 0.0,
+            "R2-A3b-1: base +6 dB + single -80 dB silent randomizer (-1000.0) must remain 0.0 silent"
         );
         // Verify positive +6 dB co-modulator / base_volume cannot resurrect `-1000.0` Randomizer draw!
         let mut rt_sil = EventModulatorRuntime::from_bindings(&[], &[]);

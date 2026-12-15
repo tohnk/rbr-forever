@@ -5127,69 +5127,74 @@ mod tests {
             assert_eq!(default_retail_gear_pinion(2), 13);
 
             // Use a 1-cycle ramp clip so step-to-step phase advance directly reveals playback pitch ratio!
+            // `R2-A3a-2`: Drive Ch1 at `trans_omega_in_rad_s = 4000.0 rad/s` (Ch2 stays at min `0.125`):
+            // - With `trans_teeth_1 = 0`: Ch1 `0.125` + Ch2 `0.125` = `0.250` combined slope.
+            // - With `trans_teeth_1 = 1` (pre-599a975 `.clamp(1, 256)` bug): Ch1 `4000/(2*pi)*0.00067476 = 0.430`
+            //   + Ch2 `0.125` = `0.555` (~`2.22x` vs pre-fix `1.00x`), directly killing `.clamp(1, 256)`!
             let trans_clip = AudioClip {
                 sample_rate: 48_000,
                 samples: (0..1024).map(|i| i as f32 / 1024.0).collect(),
             };
             let mut synth_t0 = EngineSynth::from_dc_pcm_for_test(0.0);
             synth_t0.attach_trans_loop_for_test(trans_clip.clone());
-            let mut synth_t24 = EngineSynth::from_dc_pcm_for_test(0.0);
-            synth_t24.attach_trans_loop_for_test(trans_clip.clone());
+            let mut synth_t1 = EngineSynth::from_dc_pcm_for_test(0.0);
+            synth_t1.attach_trans_loop_for_test(trans_clip.clone());
             let p_base = AudioVehicleParams {
                 engine_rpm: 6000.0,
                 interior_view: true,
                 has_trans_telemetry: true,
                 trans_torque_nm: 300.0,
-                trans_omega_in_rad_s: 6000.0 * std::f32::consts::TAU / 60.0,
-                trans_omega_out_rad_s: 0.0, // isolate Ch1 (`trans_eng_loop`) pitch!
+                trans_omega_in_rad_s: 4000.0,
+                trans_omega_out_rad_s: 0.0, // Ch2 sits at min 0.125 pitch
                 trans_teeth_1: 0,
                 trans_teeth_2: 0,
                 ..AudioVehicleParams::default()
             };
-            let mut p_24 = p_base;
-            p_24.trans_teeth_1 = 24;
+            let mut p_1 = p_base;
+            p_1.trans_teeth_1 = 1;
             let mut prev0 = 0.0f32;
-            let mut prev24 = 0.0f32;
+            let mut prev1 = 0.0f32;
             let mut sum_d0 = 0.0f32;
-            let mut sum_d24 = 0.0f32;
+            let mut sum_d1 = 0.0f32;
             for i in 0..64 {
                 let (s0, _, _) = synth_t0.next_stereo_sample_attenuated(
                     &p_base, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
                 );
-                let (s24, _, _) = synth_t24.next_stereo_sample_attenuated(
-                    &p_24, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+                let (s1, _, _) = synth_t1.next_stereo_sample_attenuated(
+                    &p_1, sr, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
                 );
                 if i > 4 {
                     sum_d0 += (s0 - prev0).abs();
-                    sum_d24 += (s24 - prev24).abs();
+                    sum_d1 += (s1 - prev1).abs();
                 }
                 prev0 = s0;
-                prev24 = s24;
+                prev1 = s1;
             }
-            // At `trans_teeth_1 = 0`, Ch1 pitch is `0.125`, whereas at `24` & `6000 RPM` it is `~1.62` (>5x faster!).
             assert!(
-                sum_d24 > sum_d0 * 5.0,
-                "R1-A3a-4: trans_teeth_1=0 must step Ch1 at 0.125x pitch vs trans_teeth_1=24 (d0={sum_d0:.5}, d24={sum_d24:.5})"
+                sum_d1 > sum_d0 * 1.8,
+                "R2-A3a-2: trans_teeth_1=0 must step Ch1 at 0.125x pitch vs trans_teeth_1=1 at 0.430x (d0={sum_d0:.5}, d1={sum_d1:.5})"
             );
-            // Ch2 (`trans_diff_loop`): isolate Ch2 with `trans_teeth_1 = 0, trans_omega_in_rad_s = 0`
-            // and sweep raw `wheel_avg_omega = 120 -> 240 rad/s` at `FinalDrive = 9` (pitch `0.23 -> 0.46`,
-            // NOT saturated at `4.0` as the old `* 4.1 * 13` bug did!).
+            // `R2-A3a-2` Ch2 (`!has_trans_telemetry` fallback in `engine_synth.rs`):
+            // At `engine_rpm = 0, gear_idx = 2, throttle = 0.8` (isolating Ch2 while Ch1 sits at 0.125),
+            // sweep `speed_mps = 100 -> 200 m/s`:
+            // - Post-fix (`wheel_omega = speed/0.315`, `FinalDrive = 9`): Ch2 pitch `0.614 -> 1.227` (2x!).
+            // - Pre-fix (`* 4.1` & `teeth = 13`): Ch2 pitch `3.633 -> 4.0` (clamped, only ~1.10x!).
             let mut synth_d_lo = EngineSynth::from_dc_pcm_for_test(0.0);
             synth_d_lo.attach_trans_loop_for_test(trans_clip.clone());
             let mut synth_d_hi = EngineSynth::from_dc_pcm_for_test(0.0);
             synth_d_hi.attach_trans_loop_for_test(trans_clip);
             let p_d_lo = AudioVehicleParams {
+                engine_running: true,
+                engine_rpm: 600.0, // >= engine_min_rpm=500 while keeping Ch1 pinned at 0.125
+                throttle: 0.8,
+                gear_idx: 2,
+                speed_mps: 100.0,
                 interior_view: true,
-                has_trans_telemetry: true,
-                trans_torque_nm: 300.0,
-                trans_omega_in_rad_s: 0.0,
-                trans_omega_out_rad_s: 120.0,
-                trans_teeth_1: 0,
-                trans_teeth_2: 9,
+                has_trans_telemetry: false,
                 ..AudioVehicleParams::default()
             };
             let p_d_hi = AudioVehicleParams {
-                trans_omega_out_rad_s: 240.0,
+                speed_mps: 200.0,
                 ..p_d_lo
             };
             let mut d_lo = 0.0f32;
@@ -5210,8 +5215,8 @@ mod tests {
                 ph = sh;
             }
             assert!(
-                d_hi > d_lo * 1.4,
-                "R1-A3a-4: Ch2 diff pitch must scale linearly from 120->240 rad/s (not saturate at 4.0): lo={d_lo:.5}, hi={d_hi:.5}"
+                d_hi > d_lo * 1.55,
+                "R2-A3a-2: !has_trans_telemetry Ch2 fallback pitch must double 100->200 m/s (not saturate at 4.0 via *4.1*13): lo={d_lo:.5}, hi={d_hi:.5}"
             );
         }
 

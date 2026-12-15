@@ -16661,7 +16661,7 @@ impl ViewerApp {
                         );
                     let replay_engine_cam_scale = retail_engine_cam_scale_for_mode(
                         eff_replay_cam_mode,
-                        dc_active.then_some(0),
+                        dc_active.then_some(1),
                         replay_custom_cam.as_ref().map(|c| !c.show_exterior),
                     );
                     audio.set_engine_cam_scale(replay_engine_cam_scale);
@@ -18441,9 +18441,11 @@ impl ViewerApp {
                     self.menu.active_run_mode,
                     ActiveRunMode::RallySchool { .. }
                 ));
+                // `R2-A6-1` / `R2-A3a-1` (`DirectorsCut.dll!0x1001a78d -> SetCameraMode(1)`):
+                // active DirectorsCut overrides Mode-9/11/13 to Mode 1 (`<= 8 -> 1.0`), matching Replay.
                 let live_engine_cam_scale = retail_engine_cam_scale_for_mode(
                     eff_live_cam_mode,
-                    cinematic_mode_id,
+                    dc_active_drive.then_some(1).or(cinematic_mode_id),
                     drive_custom_cam.map(|c| !c.show_exterior),
                 );
                 audio.set_engine_cam_scale(live_engine_cam_scale);
@@ -37548,6 +37550,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             (super::DriveCameraMode::TopDown, Some(7), None, 1.0), // Mode-7 `redbull_cam`
             (super::DriveCameraMode::TopDown, Some(8), None, 1.0), // Mode-8 Rescue Heli
             (super::DriveCameraMode::Cockpit, Some(13), None, 0.8), // Mode-13 Spectator Car-Flip
+            (super::DriveCameraMode::TopDown, Some(1), None, 1.0), // DirectorsCut live/replay override
             (super::DriveCameraMode::Chase, None, Some(true), 1.0),
             (super::DriveCameraMode::Cockpit, None, Some(false), 1.0),
         ] {
@@ -37556,6 +37559,41 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                     < 1e-6,
                 "A3a-O5-1/R1-A3a-1: unexpected engine_cam_scale for ({mode:?}, cin={cin_mode:?}, custom={custom_int:?})"
             );
+        }
+        // `R2-A6-1` / `R2-A3a-1`: directly verify `DriveRig::cinematic_retail_camera_mode_id()`
+        // returns `None`, `Some(7)` (`redbull_cam`), `Some(8)` (Rescue Heli), and `Some(13)` (Car-Flip),
+        // and that `dc_active_drive.then_some(1).or(cinematic_mode_id)` overrides Mode 13 -> `1.0`!
+        let root_cin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root_cin.join("Maps/track-41_O.lbs").is_file() && root_cin.join("Cars/cars.ini").is_file() {
+            let mut cin_cli = test_cli_args(root_cin);
+            cin_cli.stage = Some("Maps/track-41_O".to_string());
+            cin_cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+            cin_cli.drive = true;
+            cin_cli.no_audio = true;
+            cin_cli.no_countdown = true;
+            if let Ok((_, Some(mut rig))) = super::build_scene_and_rig(&cin_cli, None) {
+                assert_eq!(rig.cinematic_retail_camera_mode_id(), None);
+                rig.redbull_cam_active = true;
+                assert_eq!(rig.cinematic_retail_camera_mode_id(), Some(7));
+                rig.session.outside_assistance_flip_active = true;
+                rig.session.outside_assistance_flip_mode = Some(1);
+                assert_eq!(rig.cinematic_retail_camera_mode_id(), Some(13));
+                assert!(
+                    (super::retail_engine_cam_scale_for_mode(
+                        super::DriveCameraMode::Cockpit,
+                        true.then_some(1).or(rig.cinematic_retail_camera_mode_id()),
+                        None
+                    ) - 1.0)
+                        .abs()
+                        < 1e-6,
+                    "R2-A6-1: active DirectorsCut over Mode-13 Car-Flip must yield 1.0 scale"
+                );
+                assert!(rig.session.arm_rescue_helicopter_retire_with_reason(
+                    rbr_gameplay::StageRetireReason::SpectatorIncident,
+                    "TEST"
+                ));
+                assert_eq!(rig.cinematic_retail_camera_mode_id(), Some(8));
+            }
         }
         // Retail `RBR!0x004b0db1..0x004b0de9` & `NGP.dll!0x100b37a5`: `DriveCameraMode::Bumper`
         // (mode 3) sets `audio_interior = true` (`bInsideCar = 1`) while keeping `interior_shell = false`.
