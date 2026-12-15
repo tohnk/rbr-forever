@@ -1019,6 +1019,7 @@ mod tests {
     #[test]
     fn a5_o6_5_gauger_time_matches_retail_independent_half_up_ms_and_floor_secs() {
         assert_eq!(format_gauger_time(0.0), "Time  00:00.000");
+        assert_eq!(format_gauger_time(12.3445), "Time  00:12.345");
         assert_eq!(format_gauger_time(12.3455), "Time  00:12.346");
         // Retail `GaugerPlugin.dll!0x10004f00..0x10004f7b`: `ms` rounds half-up modulo 1000
         // independently of `floor(t) % 60` (`59.9999 -> "00:59.000"`).

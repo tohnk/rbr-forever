@@ -376,9 +376,17 @@ impl SgcDeformData {
                 }
                 let vi = entry.vertex_index as usize;
                 if vi < n {
+                    // Exact `HedgeHog3D.dll!0x10003d16..0x10003d37` (`R1-A1-2`): skip only `NaN`,
+                    // clamp `+inf` / `> 100.0` overflow to `100.0`, and clamp `-inf` to `0.0`.
                     let next = acc[vi] + entry.weight * dmg_pct;
-                    if next.is_finite() {
-                        acc[vi] = if next > 100.0 { 100.0 } else { next };
+                    if !next.is_nan() {
+                        acc[vi] = if next > 100.0 {
+                            100.0
+                        } else if next.is_finite() {
+                            next
+                        } else {
+                            0.0
+                        };
                     }
                 }
             }
@@ -2278,5 +2286,26 @@ mod tests {
         let parsed = parse_car_deform_tail(&mut reader, 1).expect("parse deform tail");
         assert_eq!(parsed.displacements[0], [0.0, 1.0, 0.0]);
         assert_eq!(parsed.zone_weights[0][0].weight, 0.0);
+
+        // `R1-A1-2` (`HedgeHog3D.dll!0x10003cf0..0x10003d37`): finite large weights whose
+        // `weight * dmg_pct` overflows to `+inf` must clamp to `100.0` (full crumple / scrape `1.0`),
+        // while `-inf` finite overflow clamps to `0.0` without poisoning output buffers.
+        let deform_ovf = SgcDeformData {
+            displacements: vec![[0.01, 0.0, 0.0], [0.01, 0.0, 0.0]],
+            zone_weights: vec![vec![
+                SgcDeformZoneWeight { vertex_index: 0, weight: 1.0e37 },
+                SgcDeformZoneWeight { vertex_index: 1, weight: -1.0e37 },
+            ]],
+        };
+        let mut out_ovf = vec![[0.0; 3]; 2];
+        let mut scrape_ovf = vec![0.0; 2];
+        let mut zd_ovf = [0.0f32; 64];
+        zd_ovf[0] = 1.0;
+        let max_d_ovf = deform_ovf.evaluate_with_scrape(&base, &zd_ovf, &mut out_ovf, &mut scrape_ovf);
+        assert!((max_d_ovf - 1.0).abs() < 1e-4, "finite +inf overflow must clamp acc to 100.0 (disp=1.0), got {max_d_ovf}");
+        assert_eq!(scrape_ovf[0], 1.0, "finite +inf overflow must produce scrape=1.0");
+        assert!((out_ovf[0][0] - (base[0][0] + 1.0)).abs() < 1e-4);
+        assert_eq!(scrape_ovf[1], 0.0, "finite -inf overflow must clamp to 0.0");
+        assert_eq!(out_ovf[1], base[1]);
     }
 }

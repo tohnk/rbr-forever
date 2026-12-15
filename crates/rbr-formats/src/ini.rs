@@ -1575,24 +1575,27 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
     };
     let parse_fin0 = |s: &str| -> f32 { parse_fin(s).unwrap_or(0.0) };
     let parse_f2 = |s: &str| -> [f32; 2] {
-        let mut it = s.split_whitespace().filter_map(parse_fin);
-        [it.next().unwrap_or(0.0), it.next().unwrap_or(0.0)]
+        let mut it = s.split_whitespace();
+        [
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+        ]
     };
     let parse_f3 = |s: &str| -> [f32; 3] {
-        let mut it = s.split_whitespace().filter_map(parse_fin);
+        let mut it = s.split_whitespace();
         [
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
         ]
     };
     let parse_f4 = |s: &str| -> [f32; 4] {
-        let mut it = s.split_whitespace().filter_map(parse_fin);
+        let mut it = s.split_whitespace();
         [
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
-            it.next().unwrap_or(0.0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
+            it.next().map_or(0.0, parse_fin0),
         ]
     };
 
@@ -1861,14 +1864,10 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             if idx + 12 > sk_lines.len() {
                 break;
             }
-            let rgb_parts: Vec<f32> = sk_lines[idx + 2]
-                .split_whitespace()
-                .filter_map(parse_fin)
-                .collect();
-            let rgb = if rgb_parts.len() >= 3 {
-                [rgb_parts[0], rgb_parts[1], rgb_parts[2]]
-            } else {
-                [0.5, 0.5, 0.5]
+            let mut rgb_it = sk_lines[idx + 2].split_whitespace();
+            let rgb = match (rgb_it.next(), rgb_it.next(), rgb_it.next()) {
+                (Some(r), Some(g), Some(b)) => [parse_fin0(r), parse_fin0(g), parse_fin0(b)],
+                _ => [0.5, 0.5, 0.5],
             };
             let f = |off: usize| parse_fin0(&sk_lines[idx + off]);
             let mat_id = sk_lines[idx].parse::<u32>().unwrap_or(0);
@@ -6202,13 +6201,17 @@ mod tests {
         assert!(cb.end_rgba.iter().all(|v| v.is_finite()));
         assert!((cb.start_rgba[3] - 0.5).abs() < 1e-6);
 
-        let ps_nan = "; General Settings\n1 1 1 NaN\n1 1 1 1\n1 1 1 1\n1 1 1 1\ninf\n\
-                      ; Skidmarks\n1\n2\n0\nNaN inf 0.5\nNaN\nNaN\nNaN\n0\n1\n0\n1\n0\n1\n";
+        let ps_nan = "; General Settings\nNaN 0.2 0.3 0.4\n1 1 1 NaN\n1 1 1 1\n1 1 1 1\ninf\n\
+                      ; Skidmarks\n2\n2\n0\nNaN 0.1 0.2 1.0\nNaN\nNaN\nNaN\n0\n1\n0\n1\n0\n1\n\
+                      3\n0\n0.2 0.3\n0\n0\n0\n0\n1\n0\n1\n0\n1\n";
         let parsed_ps = parse_particle_system_ini(ps_nan.as_bytes());
         assert!(parsed_ps.air_friction.is_finite());
-        assert!(parsed_ps.leaf_colors[0].iter().all(|v| v.is_finite()));
-        assert_eq!(parsed_ps.skidmarks.len(), 1);
-        assert_eq!(parsed_ps.skidmarks[0].rgb, [0.5, 0.5, 0.5]);
+        // `R1-A1-1`: leading non-finite tokens substitute `0.0` in-place without shifting later slots left.
+        assert_eq!(parsed_ps.leaf_colors[0], [0.0, 0.2, 0.3, 0.4]);
+        assert_eq!(parsed_ps.leaf_colors[1], [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(parsed_ps.skidmarks.len(), 2);
+        assert_eq!(parsed_ps.skidmarks[0].rgb, [0.0, 0.1, 0.2]);
+        assert_eq!(parsed_ps.skidmarks[1].rgb, [0.5, 0.5, 0.5]);
         assert!(parsed_ps.skidmarks[0].eval_alpha(0.5, 0.5, 0.5).is_finite());
 
         let tracks = IniDoc::parse_str(

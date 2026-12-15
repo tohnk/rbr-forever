@@ -4569,20 +4569,33 @@ ShineStrength = 0.5
             main_wgsl.contains("fpow <= 1e-4"),
             "shader.wgsl must guard pow(0.0, 0.0) when FresnelPower == 0.0"
         );
-        // `A5-O6-4`: `RLDoubleTexture.pso` outputs `mix(t0.a * v0.a, t1.a * v0.a, t1.a * v0.a)`
-        // rather than unconditionally forcing `alpha = 1.0;` in cutout/double-tex paths.
-        let cutout_section = main_wgsl
-            .split("fn fs_cutout_depth")
+        // `A5-O6-4` & `R1-A5-4`: `RLDoubleTexture.pso` outputs `mix(t0.a * v0.a, t1.a * v0.a, t1.a * v0.a)`
+        // rather than unconditionally forcing `alpha = 1.0;` across ALL THREE fragment entry points
+        // (`fs_main_opaque`, `fs_cutout_depth`, `fs_main_cutout`) verified independently.
+        let after_opaque = main_wgsl
+            .split("fn fs_main_opaque")
             .nth(1)
-            .expect("fs_cutout_depth present in shader.wgsl");
-        assert!(
-            !cutout_section.contains("alpha = 1.0;"),
-            "A5-O6-4: fs_cutout_depth / fs_main_cutout must not force double-textured alpha to 1.0"
-        );
-        assert!(
-            cutout_section.contains("clamp(mix(a0, a1, w) * draw.base_color.a, 0.0, 1.0)"),
-            "A5-O6-4: fs_cutout_depth / fs_main_cutout must compute RLDoubleTexture.pso alpha lerp"
-        );
+            .expect("fs_main_opaque present in shader.wgsl");
+        let (opaque_fn, after_cutout_depth) = after_opaque
+            .split_once("fn fs_cutout_depth")
+            .expect("fs_cutout_depth present after fs_main_opaque in shader.wgsl");
+        let (cutout_depth_fn, main_cutout_fn) = after_cutout_depth
+            .split_once("fn fs_main_cutout")
+            .expect("fs_main_cutout present after fs_cutout_depth in shader.wgsl");
+        for (name, body) in [
+            ("fs_main_opaque", opaque_fn),
+            ("fs_cutout_depth", cutout_depth_fn),
+            ("fs_main_cutout", main_cutout_fn),
+        ] {
+            assert!(
+                !body.contains("alpha = 1.0;"),
+                "R1-A5-4: {name} must not force double-textured alpha to 1.0"
+            );
+            assert!(
+                body.contains("clamp(mix(a0, a1, w) * draw.base_color.a, 0.0, 1.0)"),
+                "R1-A5-4: {name} must compute RLDoubleTexture.pso alpha lerp"
+            );
+        }
     }
 
     #[test]

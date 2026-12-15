@@ -444,16 +444,22 @@ impl TrophyCabinetState {
     fn sync_shelf_f(&mut self) {
         let max_shelf = self.current_wall().shelves.len().saturating_sub(1);
         self.shelf_idx = self.shelf_idx.min(max_shelf);
-        if (self.shelf_f.floor() as usize).min(max_shelf) != self.shelf_idx {
+        if !self.shelf_f.is_finite()
+            || self.shelf_f < 0.0
+            || (self.shelf_f.floor() as usize) != self.shelf_idx
+        {
             self.shelf_f = self.shelf_idx as f32;
         }
     }
 
-    /// Synchronizes `col_f` if an external caller directly mutated `col_idx`.
+    /// Synchronizes `col_f` if an external caller directly mutated `col_idx` (`R1-A4-1`).
     fn sync_col_f(&mut self) {
         let max_col = self.current_shelf().slots.len().saturating_sub(1);
         self.col_idx = self.col_idx.min(max_col);
-        if (self.col_f.floor() as usize).min(max_col) != self.col_idx {
+        if !self.col_f.is_finite()
+            || self.col_f < 0.0
+            || (self.col_f.floor() as usize) != self.col_idx
+        {
             self.col_f = self.col_idx as f32;
         }
     }
@@ -692,5 +698,28 @@ mod tests {
         cab.move_left(); // 3.2 - 1.0 = 2.2 -> col_idx = 2
         assert_eq!(cab.col_idx, 2);
         assert!((cab.col_f - 2.2).abs() < 1e-3);
+
+        // `R1-A4-1`: directly mutating `shelf_idx`/`col_idx` (e.g. clicking a narrower shelf's
+        // rightmost slot `max_col`) must resync out-of-bounds `col_f` (and `shelf_f`) instead of
+        // masking `col_f >= slots.len()` via `.min(max_col)` and sticking `move_left()` for N clicks!
+        cab.set_cursor(1, 2, 7); // Wall 1 (`Australia`, shelf lens `[2, 2, 8, 8]`), col_f = 7.0
+        cab.shelf_idx = 0;
+        cab.col_idx = 1; // `max_col = 1` on 2-slot shelf 0 while stale `col_f == 7.0`
+        cab.move_left();
+        assert_eq!(
+            cab.col_idx, 0,
+            "R1-A4-1: single move_left() after clicking narrower shelf max_col must step immediately to col 0"
+        );
+        assert!((cab.col_f - 0.0).abs() < 1e-6);
+        // Symmetric check for `sync_shelf_f` when directly mutating `wall_idx` onto 3-shelf Wall 7.
+        cab.set_cursor(6, 3, 0); // 4-shelf wall, shelf_f = 3.0
+        cab.wall_idx = 7; // 3-shelf wall (`max_shelf = 2`)
+        cab.shelf_idx = 2;
+        cab.move_up();
+        assert_eq!(
+            cab.shelf_idx, 1,
+            "R1-A4-1: sync_shelf_f must resync out-of-bounds shelf_f before move_up()"
+        );
+        assert!((cab.shelf_f - 1.0).abs() < 1e-6);
     }
 }

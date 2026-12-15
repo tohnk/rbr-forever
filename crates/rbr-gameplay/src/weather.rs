@@ -317,9 +317,13 @@ impl DynamicWeatherDaemon {
 
     /// Ambient wind audio pitch/strength scalar matching retail `CWeatherDaemon::GetWindStrength`
     /// (`RBR!0x004a9c90..0x004a9cd4` -> `CAmbientSounds::Update` `0x004ab310`: `(cloud + 1) * 0.25`
-    /// over `cloud in 0..=3`, yielding `0.25 / 0.50 / 0.75 / 1.00`).
+    /// over `cloud in 0..=3`, yielding `0.25 / 0.50 / 0.75 / 1.00`; Track `68` exclusion table
+    /// `0x00731560` forces `cloud = 0` -> `0.25`, `R1-A4-2`).
     #[must_use]
     pub const fn wind_audio_level(&self) -> f32 {
+        if self.track_id == 68 {
+            return 0.25;
+        }
         let clamped = if self.cloud > 3 { 3 } else { self.cloud };
         (clamped as f32 + 1.0) * 0.25
     }
@@ -925,5 +929,19 @@ mod tests {
             overrides_seen >= 20,
             "test must exercise fog overrides across seeds (got {overrides_seen})"
         );
+    }
+
+    #[test]
+    fn r1_a4_2_track_68_exclusion_clamps_wind_audio_level_to_0_25() {
+        let mut d68 = DynamicWeatherDaemon::new(68, None, 1);
+        d68.cloud = 3;
+        assert!(
+            (d68.wind_audio_level() - 0.25).abs() < 1e-6,
+            "R1-A4-2 (RBR!0x004a9c98): Track 68 GetCloud returns 0 -> wind_audio_level must be 0.25, got {}",
+            d68.wind_audio_level()
+        );
+        let mut d41 = DynamicWeatherDaemon::new(41, None, 1);
+        d41.cloud = 3;
+        assert!((d41.wind_audio_level() - 1.0).abs() < 1e-6);
     }
 }

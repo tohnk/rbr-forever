@@ -556,7 +556,6 @@ impl RbrHudTelemetrySnapshot {
             "engineoff" => Some(self.engine_off),
             "engineon" => Some(!self.engine_off),
             "handbrakeon" => Some(self.handbrake_on),
-            "wheellock" => Some(self.wheel_lock),
             "headlightson" | "lights" => Some(self.headlights_on),
             "wiperson" => Some(self.wipers_on),
             "countdownended" => Some(self.countdown_ended),
@@ -615,8 +614,8 @@ impl RbrHudTelemetrySnapshot {
                 | RbrHudPredicate::Threshold(_)
                 | RbrHudPredicate::Limit(_) => b,
                 RbrHudPredicate::EqualNum(target) => (bf - *target).abs() < 1e-3,
-                RbrHudPredicate::Range { min, max } => bf >= *min && bf <= *max,
-                RbrHudPredicate::EqualStr(_) => false,
+                // Retail `RBRHUD.dll!0x10378370` (`R1-A5-2`): `CTelemetryBool::Range` returns `false`.
+                RbrHudPredicate::Range { .. } | RbrHudPredicate::EqualStr(_) => false,
             };
         }
         // Retail `RBRHUD.dll!CTelemetryFloat` (`0x103a8ae0` `Limit`, `0x103a8af0` `Threshold`) &
@@ -3688,5 +3687,27 @@ mod tests {
         assert!(active_warn.eval_predicate("OilPressureWarning", &RbrHudPredicate::Threshold(0.0)));
         assert!(active_warn.eval_predicate("OilTemperatureWarning", &RbrHudPredicate::Threshold(0.0)));
         assert!(active_warn.eval_predicate("BatteryLevelWarning", &RbrHudPredicate::Threshold(0.0)));
+
+        // `R1-A5-1`: `WheelLock` is `CTelemetryFloat` (`RBRHUD.dll!0x103934a0..0x10393502`), not
+        // `CTelemetryBool`: `Limit(0.5)` and `Threshold(1.0)` must obey strict float bounds.
+        let locked = RbrHudTelemetrySnapshot {
+            wheel_lock: true,
+            handbrake_on: true,
+            ..Default::default()
+        };
+        let unlocked = RbrHudTelemetrySnapshot {
+            wheel_lock: false,
+            handbrake_on: false,
+            ..Default::default()
+        };
+        assert!(unlocked.eval_predicate("WheelLock", &RbrHudPredicate::Limit(0.5)));
+        assert!(!locked.eval_predicate("WheelLock", &RbrHudPredicate::Limit(0.5)));
+        assert!(!locked.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(1.0)));
+        assert!(locked.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(0.1)));
+        assert!(!unlocked.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(0.1)));
+
+        // `R1-A5-2`: `CTelemetryBool::Range` (`RBRHUD.dll!0x10378370`) unconditionally returns `false`.
+        assert!(!locked.eval_predicate("HandbrakeOn", &RbrHudPredicate::Range { min: 0.0, max: 1.0 }));
+        assert!(!unlocked.eval_predicate("HandbrakeOn", &RbrHudPredicate::Range { min: 0.0, max: 1.0 }));
     }
 }

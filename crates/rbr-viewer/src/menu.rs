@@ -1411,7 +1411,6 @@ impl LauncherMenu {
         if locale_code != LocaleCode::Eng {
             school.apply_locale_with_titles(locale.as_ref(), true);
         }
-        school.load_progress(&saves_dir.join("school.ini"));
 
         let selected_stage = initial_stage
             .and_then(|spec| {
@@ -1695,12 +1694,7 @@ impl LauncherMenu {
             rbr_ini_settings.enable_filters = saved_extras.enable_filters;
         }
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
-        let mut school = RallySchoolCurriculum::build(None);
-        school.load_progress(&saves_dir.join("school.ini"));
-        for lesson in &mut school.lessons {
-            lesson.medal = SchoolMedal::None;
-            lesson.best_time_s = None;
-        }
+        let school = RallySchoolCurriculum::build(None);
         Self {
             open: false,
             active_tab: MenuTab::SingleStage,
@@ -4196,9 +4190,9 @@ impl LauncherMenu {
                                 judged_medal,
                             );
                             if outcome.new_medal != SchoolMedal::None {
-                                let _ = self
-                                    .school
-                                    .save_progress(&self.saves_dir.join("school.ini"));
+                                if let Some(sidecar) = self.active_profile_school_sidecar_path() {
+                                    let _ = self.school.save_progress(&sidecar);
+                                }
                                 // Persist retail `CProfile::SetSchoolMedal` (`RBR!0x00599740`, `A6-O6-3`)
                                 // and `CProfile::UnlockItem` (`RBR!0x0059a250`) into active profile `.pro`.
                                 self.sync_school_to_active_profile();
@@ -4236,9 +4230,9 @@ impl LauncherMenu {
                                 time_medal,
                             );
                             if outcome.new_medal != SchoolMedal::None {
-                                let _ = self
-                                    .school
-                                    .save_progress(&self.saves_dir.join("school.ini"));
+                                if let Some(sidecar) = self.active_profile_school_sidecar_path() {
+                                    let _ = self.school.save_progress(&sidecar);
+                                }
                                 self.sync_school_to_active_profile();
                                 if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
                                     if let Some(sid) = outcome.unlocked_stage_id {
@@ -9103,10 +9097,32 @@ impl LauncherMenu {
         }
     }
 
-    /// Syncs `self.school.lessons[0..17].medal` from the active `DriverProfile::school_medals`
-    /// (`RBR!0x00599790`, `CProfile+0x424`, `A6-O6-3`), clearing `best_time_s` on unmedaled lessons
-    /// so switching profiles never leaks another profile's Rally School progress.
+    /// Per-profile Rally School sidecar (`<saves_dir>/profiles/<canonical_stem>.school.ini`)
+    /// isolating optional per-lesson `best_time_s` to the active profile (`R1-A6-5`), while retail
+    /// `CProfile+0x424` (`school_medals[17]` in `.pro`) remains authoritative for medals.
+    fn active_profile_school_sidecar_path(&self) -> Option<PathBuf> {
+        let prof = self.active_profile()?;
+        let pro_name = prof.canonical_rbr_filename(0);
+        let stem = pro_name.strip_suffix(".rbr").unwrap_or(&pro_name);
+        Some(
+            self.saves_dir
+                .join("profiles")
+                .join(format!("{stem}.school.ini")),
+        )
+    }
+
+    /// Syncs `self.school.lessons[0..17]` strictly to the active profile (`RBR!0x00599790`,
+    /// `CProfile+0x424`, `A6-O6-3`, `R1-A6-5`): clears all in-memory medals & `best_time_s`,
+    /// loads only the active profile's `.school.ini` sidecar (if any), and overlays authoritative
+    /// `.pro` `school_medals[17]` so switching profiles never leaks or erases another profile's times.
     pub(crate) fn sync_school_from_active_profile(&mut self) {
+        for lesson in &mut self.school.lessons {
+            lesson.medal = SchoolMedal::None;
+            lesson.best_time_s = None;
+        }
+        if let Some(sidecar) = self.active_profile_school_sidecar_path() {
+            self.school.load_progress(&sidecar);
+        }
         let medals = self
             .active_profile()
             .map_or([0u8; 17], |p| p.school_medals);
