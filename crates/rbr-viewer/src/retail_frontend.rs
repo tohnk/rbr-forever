@@ -5946,6 +5946,41 @@ mod tests {
         });
         let _ = handle_retail_key(&mut menu, KeyCode::Enter, false, false);
         assert_eq!(menu.session_auto_gears, None, "ConfirmResetDefaults must clear session_auto_gears");
+        // `sync_retail_page_on_return_from_stage` clears `session_auto_gears` for SingleStage but keeps RallySchool:
+        menu.active_run_mode = ActiveRunMode::SingleStage;
+        menu.session_auto_gears = Some(true);
+        menu.sync_retail_page_on_return_from_stage();
+        assert_eq!(
+            menu.session_auto_gears, None,
+            "PT-R3-A6-2: sync_retail_page_on_return_from_stage must clear session_auto_gears for SingleStage"
+        );
+        menu.active_run_mode = ActiveRunMode::RallySchool { lesson_idx: 0 };
+        menu.session_auto_gears = Some(true);
+        menu.sync_retail_page_on_return_from_stage();
+        assert_eq!(
+            menu.session_auto_gears,
+            Some(true),
+            "RallySchool return must preserve session_auto_gears across lessons"
+        );
+        // `LoadReplay` `[G]` ghost launch on a `.gho` entry clears stale `session_auto_gears`:
+        menu.active_run_mode = ActiveRunMode::SingleStage;
+        menu.refresh_replay_browser();
+        if let Some(gho_idx) = menu.replay_items.iter().position(|it| {
+            matches!(it.source, crate::menu::ReplayBrowserSource::RbzGhost { .. })
+        }) {
+            menu.session_auto_gears = Some(true);
+            menu.selected_replay_row = gho_idx;
+            menu.retail_fe.set_root(RetailPageId::LoadReplay);
+            let cmd = handle_retail_key(&mut menu, KeyCode::KeyG, false, false);
+            assert!(
+                matches!(cmd, MenuCommand::LaunchDrive { .. }),
+                "PT-R3-A6-2: LoadReplay [G] on RbzGhost must emit LaunchDrive"
+            );
+            assert_eq!(
+                menu.session_auto_gears, None,
+                "PT-R3-A6-2: LoadReplay [G] ghost launch must clear stale session_auto_gears"
+            );
+        }
 
         // 13. `PT-R1-A6-1`: `Plugins -> RBR_RX` snaps stale classic `selected_stage` into BTB category 6!
         let btb_stages = filtered_stage_indices(&menu, 6);

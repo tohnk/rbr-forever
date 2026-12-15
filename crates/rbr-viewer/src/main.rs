@@ -10493,6 +10493,18 @@ impl ViewerApp {
         }
     }
 
+    fn open_pause_menu(&mut self) {
+        self.menu.cancel_active_capture();
+        self.pause_menu_open = true;
+        self.pause_menu_force_overlay = false;
+        self.pause_menu_selected = 0;
+        self.pause_menu_hovered = None;
+        self.pause_options_page = None;
+        self.pause_options_hovered = None;
+        self.pause_options_scroll = 0;
+        self.menu_wheel_accum = 0.0;
+    }
+
     fn clear_pause_state(&mut self) {
         self.menu.cancel_active_capture();
         self.pause_menu_open = false;
@@ -10658,6 +10670,7 @@ impl ViewerApp {
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
                 self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
             }
             return false;
         }
@@ -10671,6 +10684,7 @@ impl ViewerApp {
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
                 self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
             }
             return false;
         }
@@ -12007,8 +12021,7 @@ impl ViewerApp {
         if self.rig.is_none() {
             return false;
         }
-        self.pause_menu_open = false;
-        self.pause_menu_hovered = None;
+        self.clear_pause_state();
         self.input_mgr.stop_ffb();
         self.keys_down.clear();
         self.reset_mouse_drag();
@@ -12679,35 +12692,20 @@ impl ViewerApp {
         };
         match action {
             PauseAction::Resume => {
-                self.menu.cancel_active_capture();
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
-                self.pause_options_scroll = 0;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.keys_down.clear();
                 self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
             PauseAction::RestartStage => {
-                self.menu.cancel_active_capture();
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
-                self.pause_options_scroll = 0;
+                self.clear_pause_state();
                 self.trigger_full_restart();
                 self.keys_down.clear();
                 self.last_frame = Instant::now();
             }
             PauseAction::CallForHelp => {
-                self.menu.cancel_active_capture();
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
-                self.pause_options_scroll = 0;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.trigger_call_for_help();
                 self.keys_down.clear();
@@ -12719,14 +12717,10 @@ impl ViewerApp {
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
                 self.pause_options_scroll = 0;
+                self.menu_wheel_accum = 0.0;
             }
             PauseAction::PacenoteEditor => {
-                self.menu.cancel_active_capture();
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
-                self.pause_options_scroll = 0;
+                self.clear_pause_state();
                 self.open_pacenote_editor();
             }
             PauseAction::ChangeReplayCamera => {
@@ -12735,12 +12729,7 @@ impl ViewerApp {
                 self.evaluate_active_camera_snapshot();
             }
             PauseAction::RestartReplay => {
-                self.menu.cancel_active_capture();
-                self.pause_menu_open = false;
-                self.pause_menu_hovered = None;
-                self.pause_options_page = None;
-                self.pause_options_hovered = None;
-                self.pause_options_scroll = 0;
+                self.clear_pause_state();
                 // `R1-A6-4`: Full replay reset (TV cam, gauger, audio, skids, characters) via `seek_replay_to(0.0)`.
                 self.seek_replay_to(0.0);
                 if let Some(rrig) = self.replay_rig.as_mut() {
@@ -12837,12 +12826,7 @@ impl ViewerApp {
                     }
                 });
                 if retired {
-                    self.menu.cancel_active_capture();
-                    self.pause_menu_open = false;
-                    self.pause_menu_hovered = None;
-                    self.pause_options_page = None;
-                    self.pause_options_hovered = None;
-                    self.pause_options_scroll = 0;
+                    self.clear_pause_state();
                     self.close_pacenote_editor();
                     self.input_mgr.stop_ffb();
                     self.reset_mouse_drag();
@@ -12923,13 +12907,7 @@ impl ViewerApp {
             return;
         }
         self.play_ui_sfx(UiSfxKind::Back);
-        self.menu.cancel_active_capture();
-        self.pause_menu_open = false;
-        self.pause_menu_force_overlay = false;
-        self.pause_menu_hovered = None;
-        self.pause_options_page = None;
-        self.pause_options_hovered = None;
-        self.pause_options_scroll = 0;
+        self.clear_pause_state();
         self.keys_down.clear();
         self.input_mgr.reset_steering_state();
         self.last_frame = Instant::now();
@@ -12943,25 +12921,13 @@ impl ViewerApp {
         }
         let actions = self.active_pause_actions();
         if actions.iter().any(|(a, _)| *a == PauseAction::RestartStage) {
-            self.menu.cancel_active_capture();
-            self.pause_menu_open = false;
-            self.pause_menu_force_overlay = false;
-            self.pause_menu_hovered = None;
-            self.pause_options_page = None;
-            self.pause_options_hovered = None;
-            self.pause_options_scroll = 0;
+            self.clear_pause_state();
             self.trigger_full_restart();
             self.keys_down.clear();
             self.last_frame = Instant::now();
             true
         } else if actions.iter().any(|(a, _)| *a == PauseAction::RestartReplay) {
-            self.menu.cancel_active_capture();
-            self.pause_menu_open = false;
-            self.pause_menu_force_overlay = false;
-            self.pause_menu_hovered = None;
-            self.pause_options_page = None;
-            self.pause_options_hovered = None;
-            self.pause_options_scroll = 0;
+            self.clear_pause_state();
             self.seek_replay_to(0.0);
             if let Some(rrig) = self.replay_rig.as_mut() {
                 rrig.player.paused = false;
@@ -13238,8 +13204,7 @@ impl ViewerApp {
         self.triples_active_horizon_adj = None;
         self.last_triples_car_cam = None;
         self.menu_audio = None;
-        self.pause_menu_open = false;
-        self.pause_menu_hovered = None;
+        self.clear_pause_state();
         self.pacenote_editor = None;
         self.school_tracker = None;
         self.stage_results_dismissed = false;
@@ -15737,7 +15702,7 @@ impl ViewerApp {
                     return false;
                 }
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
@@ -15875,7 +15840,7 @@ impl ViewerApp {
                     return false;
                 }
                 self.menu_audio = None;
-                self.pause_menu_open = false;
+                self.clear_pause_state();
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
@@ -15988,6 +15953,7 @@ impl ViewerApp {
                         let game_root = self.cli.game_root.clone();
                         let asset_cache = Arc::clone(&self.asset_cache);
                         let vfs_cache = self.vfs_cache.clone();
+                        self.menu.session_auto_gears = None;
                         self.menu.prepare_launch_mode(ActiveRunMode::SingleStage);
                         let splash_tid =
                             rbr_formats::splash::track_id_from_stage_spec(&stage_spec_hint);
@@ -17035,13 +17001,7 @@ impl ViewerApp {
                     self.directors_cut.on_focus_lost();
                     self.dc_lmb_held = false;
                     self.dc_rmb_held = false;
-                    self.pause_menu_open = true;
-                    self.pause_menu_force_overlay = false;
-                    self.pause_menu_selected = 0;
-                    self.pause_menu_hovered = None;
-                    self.pause_options_page = None;
-                    self.pause_options_hovered = None;
-                    self.pause_options_scroll = 0;
+                    self.open_pause_menu();
                     self.keys_down.clear();
                     return;
                 }
@@ -17785,13 +17745,7 @@ impl ViewerApp {
                 .as_ref()
                 .is_some_and(|r| !matches!(r.session.phase, StagePhase::Finished(_)))
         {
-            self.pause_menu_open = true;
-            self.pause_menu_force_overlay = false;
-            self.pause_menu_selected = 0;
-            self.pause_menu_hovered = None;
-            self.pause_options_page = None;
-            self.pause_options_hovered = None;
-            self.pause_options_scroll = 0;
+            self.open_pause_menu();
             self.keys_down.clear();
             self.directors_cut.on_focus_lost();
             self.dc_lmb_held = false;
@@ -20073,13 +20027,7 @@ impl ViewerApp {
                     match code {
                         KeyCode::Escape => {
                             self.play_ui_sfx(UiSfxKind::Back);
-                            self.pause_menu_open = false;
-                            self.menu.cancel_active_capture();
-                            self.pause_menu_force_overlay = false;
-                            self.pause_menu_hovered = None;
-                            self.pause_options_page = None;
-                            self.pause_options_hovered = None;
-                            self.pause_options_scroll = 0;
+                            self.clear_pause_state();
                             self.keys_down.clear();
                             self.input_mgr.reset_steering_state();
                             self.last_frame = Instant::now();
@@ -20179,13 +20127,7 @@ impl ViewerApp {
                         self.directors_cut.on_focus_lost();
                         self.dc_lmb_held = false;
                         self.dc_rmb_held = false;
-                        self.pause_menu_open = true;
-                        self.pause_menu_force_overlay = false;
-                        self.pause_menu_selected = 0;
-                        self.pause_menu_hovered = None;
-                        self.pause_options_page = None;
-                        self.pause_options_hovered = None;
-                        self.pause_options_scroll = 0;
+                        self.open_pause_menu();
                         self.keys_down.clear();
                         return false;
                     }
@@ -20199,13 +20141,7 @@ impl ViewerApp {
                         self.dc_rmb_held = false;
                         if self.menu.retail_fe.enabled {
                             // Retail `GM[25/26]` Replay Pause overlay!
-                            self.pause_menu_open = true;
-                            self.pause_menu_force_overlay = false;
-                            self.pause_menu_selected = 0;
-                            self.pause_menu_hovered = None;
-                            self.pause_options_page = None;
-                            self.pause_options_hovered = None;
-                            self.pause_options_scroll = 0;
+                            self.open_pause_menu();
                         } else {
                             self.menu.open = true;
                         }
@@ -39457,41 +39393,199 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             app.pause_options_selected,
             app.pause_options_scroll
         );
-        // `PT-R1-A6-5`: gamepad unpause cancels `awaiting_rebind` and resets `pause_options_scroll = 0`!
+        // `PT-R1-A6-5` & `PT-R3-A6-3`: gamepad unpause, Esc unpause, sub-page transitions, and
+        // sync replay launches all route through `clear_pause_state()` (clearing `awaiting_rebind`,
+        // `pause_options_scroll`, and `menu_wheel_accum`!).
         app.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Brake);
+        app.menu_wheel_accum = -18.0;
         app.handle_pause_overlay_joy_pause();
         assert_eq!(app.menu.awaiting_rebind, None, "PT-R1-A6-5: joy_pause must cancel awaiting_rebind");
         assert_eq!(app.pause_options_scroll, 0, "PT-R2-A6-5: joy_pause must reset pause_options_scroll");
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: joy_pause must reset menu_wheel_accum");
+        // Verify Esc unpause clears `menu_wheel_accum` & `pause_options_scroll` too:
+        app.pause_menu_open = true;
+        app.pause_options_page = None;
+        app.pause_options_scroll = 3;
+        app.menu_wheel_accum = -14.0;
+        assert!(!app.handle_key_input_headless(KeyCode::Escape, winit::event::ElementState::Pressed, false));
+        assert!(!app.pause_menu_open);
+        assert_eq!(app.pause_options_scroll, 0);
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: Esc unpause must reset menu_wheel_accum");
+        // Verify Hub -> sub-page transition resets `menu_wheel_accum`:
+        app.pause_menu_open = true;
+        app.pause_options_page = Some(super::PauseOptionsPage::Hub);
+        app.pause_options_selected = 3; // ControllerHub
+        app.menu_wheel_accum = -19.0;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ControllerHub));
+        assert_eq!(app.menu_wheel_accum, 0.0, "PT-R3-A6-3: Hub -> ControllerHub must reset menu_wheel_accum");
         app.pause_menu_open = true;
 
-        // `PT-R2-A6-1`: `ApplyLiveControls` mid-stage must NEVER clobber `session_auto_gears` even after
-        // switching from a profile with `auto_gears=true` (`prev_applied_gear_settings.auto_gears=true`) to
-        // a profile with `auto_gears=false` + pre-stage `TransmissionSelect = AUTOMATIC`!
-        if root.join("Maps/track-41_M.col").is_file() {
+        // `PT-R2-A6-1` & `PT-R3-A6-1`: REAL sync `MenuCommand::LaunchDrive` AND async
+        // `commit_loaded_payload(Drive)` sync BOTH `rig.auto_shift` and `prev_applied_gear_settings`
+        // from `effective_stage_gear_settings()`, so `ApplyLiveControls` mid-stage NEVER clobbers
+        // `session_auto_gears` — even after switching from a prior `auto_gears = true` profile to
+        // a `DEF_GEARS = MANUAL` profile + pre-stage `TransmissionSelect = AUTOMATIC`!
+        assert!(
+            root.join("Maps/track-41_M.col").is_file(),
+            "PT-R3-A6-1: track-41_M.col must exist in rbr_game so LaunchDrive gear test cannot skip silently"
+        );
+        {
             let mut gcli = super::CliArgs::desktop_defaults();
             gcli.game_root = root.clone();
             gcli.saves_dir = tmp_saves.clone();
-            gcli.stage = Some("Maps/track-41_M".to_string());
             gcli.no_countdown = true;
-            if let Ok((_sc, Some(rig))) = super::build_scene_and_rig(&gcli, None) {
-                let mut app_g = make_headless_viewer_app(&root, tmp_saves.clone(), gcli, Some(rig), None);
-                app_g.prev_applied_gear_settings.auto_gears = true; // prior profile was AUTO
-                app_g.menu.gear_settings.auto_gears = false; // new profile DEF_GEARS = MANUAL
-                app_g.menu.session_auto_gears = Some(true); // pre-stage TransmissionSelect = AUTO
-                app_g.menu.active_run_mode = super::ActiveRunMode::SingleStage;
-                let gs = app_g.menu.effective_stage_gear_settings();
-                super::apply_gear_settings_to_rig(app_g.rig.as_mut().unwrap(), gs);
-                app_g.prev_applied_gear_settings = gs;
-                assert!(app_g.rig.as_ref().unwrap().auto_shift);
-                // Edit Pause Audio -> ApplyLiveControls must preserve `rig.auto_shift == true`!
-                app_g.pause_menu_open = true;
-                app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
-                app_g.pause_options_selected = 0;
-                assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowLeft));
-                assert!(
-                    app_g.rig.as_ref().unwrap().auto_shift,
-                    "PT-R2-A6-1: Pause Options ApplyLiveControls must NOT clobber per-stage session_auto_gears!"
+            let mut app_g = make_headless_viewer_app(&root, tmp_saves.clone(), gcli, None, None);
+            app_g.menu.retail_fe.enabled = true;
+            app_g.prev_applied_gear_settings.auto_gears = true; // prior profile was AUTO
+            app_g.menu.gear_settings.auto_gears = false; // new profile DEF_GEARS = MANUAL
+            app_g.menu.session_auto_gears = Some(true); // pre-stage TransmissionSelect = AUTO
+            app_g.menu.prepare_launch_mode(super::ActiveRunMode::SingleStage);
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+                stage_spec: "Maps/track-41_M".to_string(),
+                car_sgc: "Cars/XSARA/XSARA.sgc".to_string(),
+                condition: "dry".to_string(),
+                wet_water_override: None,
+                countdown: false,
+                ghost_replay: None,
+                ghost_recording: None,
+                setup_override: None,
+                initial_damage: None,
+                initial_wear: None,
+            });
+            assert!(
+                app_g.rig.is_some(),
+                "PT-R3-A6-1: sync MenuCommand::LaunchDrive must load DrivingRig unconditionally"
+            );
+            assert!(
+                app_g.rig.as_ref().unwrap().auto_shift
+                    && app_g.prev_applied_gear_settings.auto_gears,
+                "PT-R3-A6-1: sync LaunchDrive must apply effective_stage_gear_settings() to rig & prev_applied_gear_settings"
+            );
+            // Edit Pause Audio -> ApplyLiveControls must preserve `rig.auto_shift == true`!
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
+            app_g.pause_options_selected = 0;
+            assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowLeft));
+            assert!(
+                app_g.rig.as_ref().unwrap().auto_shift,
+                "PT-R2-A6-1: Pause Options ApplyLiveControls must NOT clobber per-stage session_auto_gears!"
+            );
+
+            // Async `commit_loaded_payload(Drive)` path (`from_menu_launch: true`) must ALSO sync
+            // `rig.auto_shift` and `prev_applied_gear_settings` from `effective_stage_gear_settings()`!
+            let loaded_rig = app_g.rig.take().unwrap().map_audio(|_| None);
+            app_g.prev_applied_gear_settings.auto_gears = true;
+            app_g.menu.gear_settings.auto_gears = false;
+            app_g.menu.session_auto_gears = Some(true);
+            app_g.menu.prepare_launch_mode(super::ActiveRunMode::SingleStage);
+            app_g.commit_loaded_payload(super::AsyncLoadPayload::Drive {
+                scene: Box::new(super::empty_scene_for_root(&root)),
+                rig: Some(Box::new(loaded_rig)),
+                from_menu_launch: true,
+            });
+            assert!(
+                app_g.rig.as_ref().unwrap().auto_shift
+                    && app_g.prev_applied_gear_settings.auto_gears,
+                "PT-R3-A6-1: async commit_loaded_payload(Drive) must sync rig & prev_applied_gear_settings"
+            );
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::Audio);
+            app_g.pause_options_selected = 0;
+            assert!(!app_g.handle_pause_options_key_headless(KeyCode::ArrowRight));
+            assert!(
+                app_g.rig.as_ref().unwrap().auto_shift,
+                "PT-R3-A6-1: ApplyLiveControls after async commit must preserve session_auto_gears"
+            );
+
+            // `PT-R3-A6-3`: Sync `LaunchReplayRecording` must clear full pause state (incl. options/wheel/capture)!
+            app_g.pause_menu_open = true;
+            app_g.pause_options_page = Some(super::PauseOptionsPage::ControllerSetup);
+            app_g.pause_options_scroll = 2;
+            app_g.menu_wheel_accum = -15.0;
+            app_g.menu.awaiting_rebind = Some(rbr_formats::profile::BindAction::Throttle);
+            let dummy_rec = rbr_formats::replay::ReplayRecording {
+                header: rbr_formats::replay::ReplayHeader {
+                    stage_spec: "Maps/track-41_M".to_string(),
+                    car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                    physics_pack: "default".to_string(),
+                    stage_time_s: 0.5,
+                    penalties_s: 0.0,
+                    sample_hz: 60.0,
+                    stage_condition: Some("dry".to_string()),
+                    stage_wear: None,
+                },
+                frames: vec![rbr_formats::replay::ReplayFrame {
+                    time_s: 0.0,
+                    car_origin_phys: [0.0, 0.0, 0.0],
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                    wheel_steer: [0.0; 4],
+                    wheel_spin: [0.0; 4],
+                    wheel_jounce: [0.0; 4],
+                    speed_kmh: 0.0,
+                    engine_rpm: 1000.0,
+                    gear_idx: 2,
+                    throttle: 0.0,
+                    brake: 0.0,
+                    steer: 0.0,
+                    handbrake: 0.0,
+                    surface_id: 0,
+                    flags: 0,
+                }],
+            };
+            app_g.execute_menu_command_headless(super::MenuCommand::LaunchReplayRecording {
+                recording: Box::new(dummy_rec),
+                label: "pt_r3_clear_pause".to_string(),
+            });
+            assert!(
+                !app_g.pause_menu_open
+                    && app_g.pause_options_page.is_none()
+                    && app_g.pause_options_scroll == 0
+                    && app_g.menu_wheel_accum == 0.0
+                    && app_g.menu.awaiting_rebind.is_none(),
+                "PT-R3-A6-3: sync LaunchReplayRecording must call clear_pause_state()"
+            );
+
+            // `PT-R2-A6-2` / `PT-R3-A6-2`: `PauseAction::ExitToMainMenu` clears `session_auto_gears`!
+            app_g.menu.session_auto_gears = Some(true);
+            app_g.pause_menu_open = true;
+            let exit_idx = app_g
+                .active_pause_actions()
+                .iter()
+                .position(|(a, _)| *a == super::PauseAction::ExitToMainMenu)
+                .expect("replay pause must expose ExitToMainMenu");
+            assert!(!app_g.activate_pause_menu_choice_headless(exit_idx));
+            assert_eq!(
+                app_g.menu.session_auto_gears, None,
+                "PT-R3-A6-2: ExitToMainMenu must clear session_auto_gears"
+            );
+
+            // `PT-R3-A6-2`: Async `MenuCommand::LaunchRplReplay { as_ghost: true }` MUST clear
+            // stale `session_auto_gears` (matching the sync branch and `.json`/`.gho` ghost paths)!
+            if let Ok(demo_bytes) =
+                rbr_formats::vfs::read_rbz_entry(&root.join("ghosts.rbz"), "Ghosts/demo1.rpl")
+                && let Ok(demo_rpl) = rbr_formats::replay::RplReplayFile::parse(&demo_bytes)
+            {
+                app_g.async_loading = true;
+                app_g.menu.gear_settings.auto_gears = false;
+                app_g.menu.session_auto_gears = Some(true);
+                app_g.execute_menu_command_headless(super::MenuCommand::LaunchRplReplay {
+                    rpl: Box::new(demo_rpl),
+                    label: "demo1.rpl".to_string(),
+                    as_ghost: true,
+                });
+                assert_eq!(
+                    app_g.menu.session_auto_gears, None,
+                    "PT-R3-A6-2: async LaunchRplReplay {{ as_ghost: true }} must clear stale session_auto_gears!"
                 );
+                assert!(app_g.active_load.is_some());
+                // Cancel background worker cleanly so no thread outlives the test.
+                let _ = app_g.handle_key_input_headless(
+                    KeyCode::Escape,
+                    winit::event::ElementState::Pressed,
+                    false,
+                );
+                assert!(app_g.active_load.is_none());
             }
         }
 
