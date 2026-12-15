@@ -7835,13 +7835,13 @@ impl FmodBankSynth {
             };
             self.last_eval = eval;
 
-            // `A3-R2-3`, `A3b-O7-1`, `R1-A3b-1`, `R2-A3b-2` (`NgpFmodDaemon.exe!0x14000a4f0`,
-            // `0x14000ae67..0x14000b2b5`): advance per-view discrete dwell countdowns and invoke
-            // `update_discrete_params` ONLY for unpaused discrete runtimes:
-            // - `gear_int/ext` freeze when their view is inactive.
-            // - `backfire_int/ext` & `blowoff_int/ext` freeze on BOTH inactive view AND `engine_paused`.
-            let int_active = self.smooth_int_mix > 1e-4 || params.interior_view;
-            let ext_active = (1.0 - self.smooth_int_mix) > 1e-4 || !params.interior_view;
+            // `A3-R2-3`, `A3b-O7-1`, `R1-A3b-1`, `R2-A3b-2`, `R3-A3b-1` (`NgpFmodDaemon.exe!0x14000a4f0`,
+            // `0x14000ae67..0x14000b2cf`): gate per-view discrete dwell countdowns and
+            // `update_discrete_params` strictly on the immediate active view (`params.interior_view`
+            // / `!params.interior_view`, plus `!engine_paused` for `backfire`/`blowoff`) so the
+            // 230 ms crossfade tail never expires a 200 ms `gear_state` dwell while fading out!
+            let int_active = params.interior_view;
+            let ext_active = !params.interior_view;
             if int_active {
                 self.discrete_dwell_int.step_gear(block_dt);
                 let mut int_gear_eval = eval;
@@ -13197,18 +13197,29 @@ mod unsorted_lookup_tests {
                 "R1-A3b-1 / R2-A3b-1: Skoda_Fabia_R5_evo_L cut=true blowoff_int must sustain past 20 ms (rms={bov_rms:.6})"
             );
 
-            // `R2-A3b-2` part 1: stalling (`!engine_running`) for 700 ms (> 650 ms max valve dwell)
-            // MUST freeze `blowoff_int` instead of letting dwell expire and hard-killing `*slot = None`!
+            // `R2-A3b-2` & `R3-A3b-2` part 1: stalling (`!engine_running`) for 700 ms (> 650 ms
+            // max valve dwell) MUST freeze `blowoff_int` so resuming `run_int` emits genuine
+            // nonzero twin-subtracted voice audio (not masked by Compressor `tail_active`!).
             let stalled_int = AudioVehicleParams {
                 engine_running: false,
                 ..run_int
             };
             for _ in 0..33_600 {
                 let _ = synth_trig.next_stereo_sample(&stalled_int, sr, 1.0);
+                let _ = synth_ref.next_stereo_sample(&stalled_int, sr, 1.0);
             }
+            let mut bov_resume_sq = 0.0f64;
+            for _ in 0..1920 {
+                let (lt, rt) = synth_trig.next_stereo_sample(&run_int, sr, 1.0);
+                let (lr, rr) = synth_ref.next_stereo_sample(&run_int, sr, 1.0);
+                let dl = f64::from(lt - lr);
+                let dr = f64::from(rt - rr);
+                bov_resume_sq += dl * dl + dr * dr;
+            }
+            let bov_resume_rms = (bov_resume_sq / (1920.0 * 2.0)).sqrt();
             assert!(
-                synth_trig.is_discrete_int_active(),
-                "R2-A3b-2: blowoff_int must stay frozen while !engine_running (0x14000a4f0)"
+                bov_resume_rms > 0.005,
+                "R2-A3b-2 / R3-A3b-2: blowoff_int must resume audible audio after 700 ms !engine_running freeze (rms={bov_resume_rms:.6})"
             );
 
             // `R2-A3b-1` part 3: `4 -> 3` downshift (`gear = 2.0`) hits `cut=true` `MUIT b54d6cff`
@@ -13242,18 +13253,31 @@ mod unsorted_lookup_tests {
                 "R1-A3b-1 / R2-A3b-1: Skoda_Fabia_R5_evo_L cut=true 4->3 gear_int (b54d6cff) must sustain past 20 ms (rms={gear_rms:.6})"
             );
 
-            // `R2-A3b-2` part 2: switching to exterior view for 400 ms (> 200 ms shift dwell + crossfade)
-            // MUST freeze `gear_int` instead of expiring its dwell while inactive (`0x14000a4f0`)!
+            // `R2-A3b-2` & `R3-A3b-1..2` part 2: switching to exterior view for 400 ms (> 200 ms
+            // shift dwell + 230 ms crossfade!) MUST freeze `gear_int`'s dwell immediately so
+            // returning to interior view resumes genuine nonzero twin-subtracted `b54d6cff` audio!
             let ext_p = AudioVehicleParams {
                 interior_view: false,
                 ..gear_p
             };
             for _ in 0..19_200 {
                 let _ = synth_trig.next_stereo_sample(&ext_p, sr, 1.0);
+                let _ = synth_ref.next_stereo_sample(&ext_p, sr, 1.0);
             }
+            let mut gear_resume_sq = 0.0f64;
+            for n in 0..2400 {
+                let (lt, rt) = synth_trig.next_stereo_sample(&gear_p, sr, 1.0);
+                let (lr, rr) = synth_ref.next_stereo_sample(&gear_p, sr, 1.0);
+                if n >= 480 {
+                    let dl = f64::from(lt - lr);
+                    let dr = f64::from(rt - rr);
+                    gear_resume_sq += dl * dl + dr * dr;
+                }
+            }
+            let gear_resume_rms = (gear_resume_sq / (1920.0 * 2.0)).sqrt();
             assert!(
-                synth_trig.is_discrete_int_active(),
-                "R2-A3b-2: cut=true gear_int must remain frozen while exterior view is active (0x14000a4f0)"
+                gear_resume_rms > 0.002,
+                "R3-A3b-1 / R3-A3b-2: cut=true gear_int (b54d6cff) must resume audible audio after 400 ms exterior view freeze (rms={gear_resume_rms:.6})"
             );
         }
     }

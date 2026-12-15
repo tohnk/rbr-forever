@@ -8582,6 +8582,134 @@ mod rpl_damage_snapshot_tests {
             st_neg_slip.engine_omega
         );
 
+        // `R3-A2-2`: Discriminate ALL remaining `R2-A2-1` branches (`:5224` popped_out, `:5283-5290`
+        // Neutral/open-clutch negative preservation + `:5287` in-gear open-clutch sign-crossing zero clamp).
+        // (a) `popped_out` (`:5224`) preserves negative `engine_omega` with no `.max(0.0)`.
+        let mut st_pop = PowertrainState::new(&cfg);
+        let mut dmg_pop = VehicleDamageState {
+            damage_difficulty: crate::damage_graph::DamageDifficulty::Realistic as u8,
+            ..VehicleDamageState::default()
+        };
+        dmg_pop.gear_health[2] = 0.001; // force torque-overload popout at low torque
+        st_pop.current_gear = 2;
+        st_pop.target_gear = 2;
+        st_pop.gear_engaged = true;
+        st_pop.clutch_slip_dir = 0;
+        st_pop.gear_sync_dirty = false;
+        st_pop.engine_omega = -15.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_pop,
+            &mut dmg_pop,
+            PowertrainStepInput {
+                wheel_omega: [-15.0 / ratio; 4],
+                throttle: 1.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_pop.gear_popped_out && st_pop.engine_omega < -10.0,
+            "R3-A2-2(a): popped_out (:5224) must preserve negative engine_omega (pop={}, omega={})",
+            st_pop.gear_popped_out,
+            st_pop.engine_omega
+        );
+        // (b) Neutral (`!in_gear_connected`, `:5286`) preserves negative `engine_omega` AND allows raw
+        //     `0+ -> 0-` crossing without zero-clamp (`NGP!0x100476bf..0x100476f7`).
+        let mut st_neu_neg = PowertrainState::new(&cfg);
+        st_neu_neg.current_gear = 1;
+        st_neu_neg.target_gear = 1;
+        st_neu_neg.engine_omega = -15.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_neu_neg,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_neu_neg.engine_omega < -10.0,
+            "R3-A2-2(b1): Neutral (:5286) must preserve negative engine_omega (got {})",
+            st_neu_neg.engine_omega
+        );
+        let mut st_neu_cross = PowertrainState::new(&cfg);
+        st_neu_cross.current_gear = 1;
+        st_neu_cross.target_gear = 1;
+        st_neu_cross.stalled = true;
+        st_neu_cross.engine_omega = 0.01;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_neu_cross,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_neu_cross.engine_omega < 0.0,
+            "R3-A2-2(b2): Neutral stalled drag (:5286) integrates raw omega+alpha*dt < 0 (got {})",
+            st_neu_cross.engine_omega
+        );
+        // (c) In-gear open clutch (`in_gear_connected && clutch = 1.0`, `:5287`) preserves negative
+        //     `engine_omega` while clamping `0+ -> 0-` reversal to exact `0.0` (`NGP!0x10047633`).
+        let mut st_open_neg = PowertrainState::new(&cfg);
+        st_open_neg.current_gear = 2;
+        st_open_neg.target_gear = 2;
+        st_open_neg.gear_engaged = true;
+        st_open_neg.engine_omega = -15.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_open_neg,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [0.0; 4],
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_open_neg.engine_omega < -10.0,
+            "R3-A2-2(c1): in-gear open clutch must preserve negative engine_omega (got {})",
+            st_open_neg.engine_omega
+        );
+        let mut st_open_cross = PowertrainState::new(&cfg);
+        st_open_cross.current_gear = 2;
+        st_open_cross.target_gear = 2;
+        st_open_cross.gear_engaged = true;
+        st_open_cross.stalled = true;
+        st_open_cross.engine_omega = 0.01;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_open_cross,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [0.0; 4],
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            st_open_cross.engine_omega, 0.0,
+            "R3-A2-2(c2): in-gear open clutch (:5287) must clamp 0+ -> 0- reversal to exact 0.0"
+        );
+
         // `R2-A2-2`: slip-to-lock zero-crossing (`:5249`) on negative `shaft_omega` stores raw `-15.0`!
         let mut st_neg_lock = PowertrainState::new(&cfg);
         let mut dmg_neg_lock = VehicleDamageState::default();

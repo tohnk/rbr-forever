@@ -42887,22 +42887,35 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         );
         assert!(scene_t68_prev.atmosphere.overcast_factor <= 0.35);
 
-        // `R2-A4-2`: Discriminating test for `resimulate_rpl_to_recording_with_vfs` Track 68 clamp:
-        // HeavyRain vs Clear `.rpl` header on dry Track 68 must resimulate identically (`Clear`
-        // physics wetness/temp), whereas explicit `cli.weather = Some(HeavyRain)` diverges, and
-        // `surface_cond = 2` preserves `stage_condition = Some("wet")`!
+        // `R2-A4-2` & `R3-A4-1`: Discriminating test for `resimulate_rpl_to_recording_with_vfs`
+        // Track 68 clamp using exact `RplReplayFile` header slots (`weather_mode=sky`,
+        // `surface_mode=cloud`, `metadata_words[0]=weather`, `[1]=tod`, `[2]=age`, `[3]=cond`,
+        // `[4]=rain_amount_pct`, `[5]=temperature_c`): HeavyRain vs Clear `.rpl` header on dry
+        // Track 68 must resimulate identically (`Clear`), while explicit `--weather HeavyRain`
+        // diverges and `surface_cond = 2` preserves `stage_condition = Some("wet")`.
         let mut rpl_t68_clear =
             rbr_formats::replay::RplReplayFile::parse(&demo_rpl_bytes).expect("parse demo1.rpl");
         rpl_t68_clear.stage_id = 68;
         rpl_t68_clear.total_frames = rpl_t68_clear.total_frames.min(180);
-        rpl_t68_clear.metadata_words[0] = 0; // sky=0
-        rpl_t68_clear.metadata_words[1] = 0; // cloud=0
+        rpl_t68_clear.weather_mode = 0; // sky=0
+        rpl_t68_clear.surface_mode = 0; // cloud=0
+        rpl_t68_clear.metadata_words[0] = 0; // weather=0 (Clear)
+        rpl_t68_clear.metadata_words[1] = 0; // tod=0
+        rpl_t68_clear.metadata_words[2] = 0; // surface_age=0
         rpl_t68_clear.metadata_words[3] = 0; // surface_cond=0 (dry)
-        rpl_t68_clear.metadata_words[4] = 0; // weather=0 (Clear)
+        rpl_t68_clear.metadata_words[4] = 0.0f32.to_bits(); // rain_amount_pct=0.0
         rpl_t68_clear.metadata_words[5] = f32::NAN.to_bits(); // temperature_c = None -> weather_physics_conditions temp
         let mut rpl_t68_rain = rpl_t68_clear.clone();
-        rpl_t68_rain.metadata_words[1] = 3; // cloud=3
-        rpl_t68_rain.metadata_words[4] = 4; // weather=4 (HeavyRain)
+        rpl_t68_rain.surface_mode = 3; // cloud=3
+        rpl_t68_rain.metadata_words[0] = 4; // weather=4 (HeavyRain)
+        rpl_t68_rain.metadata_words[4] = 90.0f32.to_bits(); // rain_amount_pct=90.0
+        let decoded_rain_wx = super::RplHeaderWeather::from_rpl(&rpl_t68_rain);
+        assert_eq!(
+            (decoded_rain_wx.weather, decoded_rain_wx.cloud, decoded_rain_wx.surface_cond),
+            (4, 3, 0),
+            "R3-A4-1: sanity-check RplHeaderWeather slots actually encode HeavyRain (4, 3, 0)"
+        );
+        assert_eq!(decoded_rain_wx.temperature_c, None);
         let rec_68_clear = super::resimulate_rpl_to_recording_with_vfs(
             &cli_rpl_clean,
             &rpl_t68_clear,
