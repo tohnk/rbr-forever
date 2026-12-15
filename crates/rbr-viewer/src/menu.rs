@@ -9103,7 +9103,10 @@ impl LauncherMenu {
     fn active_profile_school_sidecar_path(&self) -> Option<PathBuf> {
         let prof = self.active_profile()?;
         let pro_name = prof.canonical_rbr_filename(0);
-        let stem = pro_name.strip_suffix(".rbr").unwrap_or(&pro_name);
+        let stem = pro_name
+            .strip_suffix(".pro")
+            .or_else(|| pro_name.strip_suffix(".rbr"))
+            .unwrap_or(&pro_name);
         Some(
             self.saves_dir
                 .join("profiles")

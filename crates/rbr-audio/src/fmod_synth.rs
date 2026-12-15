@@ -12179,41 +12179,55 @@ mod unsorted_lookup_tests {
                 map: None,
             },
         ));
-        let mut chain = crate::dsp::StereoBusDspChain::from_effects_for_sr(&[pan_curve_eff], sr);
+        let mut chain = crate::dsp::StereoBusDspChain::from_effects_for_sr(&[pan_curve_eff.clone()], sr);
         assert!(!chain.has_active_3d_pan(), "R1-A3b-4: mode=0/blend=0 with curves must NOT report active 3D pan");
         assert!(chain.has_mono_output_pan(), "R1-A3b-2: mode=0 panner must report mono output pan");
         chain.update_params(|name| if name == "rpm" { 1000.0 } else { 0.0 });
         assert!(chain.has_active_3d_pan(), "R1-A3b-4: automated mode->2 + blend->1 must report active 3D pan");
         assert!(!chain.has_mono_output_pan());
+        // `R2-A3b-1`: `StereoBusDspChain::reset()` restores baseline `cur_mode = 0` / `active_3d_pan = false`.
+        chain.reset();
+        assert!(!chain.has_active_3d_pan(), "R2-A3b-1: StereoBusDspChain::reset() must restore active_3d_pan=false");
+        assert!(chain.has_mono_output_pan(), "R2-A3b-1: StereoBusDspChain::reset() must restore cur_mode=0");
+        chain.update_params(|name| if name == "rpm" { 1000.0 } else { 0.0 });
+        assert!(chain.has_active_3d_pan());
         chain.update_params(|_| 0.0);
         assert!(!chain.has_active_3d_pan(), "R1-A3b-4: returning mode->0 + blend->0 must deactivate 3D pan");
+        // `R2-A3b-1`: verify mono `BusDspChain::has_active_3d_pan()` dynamic update + reset too.
+        let mut mono_chain = crate::dsp::BusDspChain::from_effects_for_sr(&[pan_curve_eff], sr);
+        assert!(!mono_chain.has_active_3d_pan());
+        mono_chain.update_params(&|name: &str| if name == "rpm" { 1000.0 } else { 0.0 });
+        assert!(mono_chain.has_active_3d_pan());
+        mono_chain.reset();
+        assert!(!mono_chain.has_active_3d_pan());
 
-        // 5. `R1-A3b-2` + `R1-A3b-1` + `R1-A3b-3` on real shipped banks (`306_maxi_B.bank` mono
-        //    `event:/wheel` & fallback pan checks):
+        // 5. `R1-A3b-2` + `R2-A3b-1` + `R1-A3b-1` + `R1-A3b-3` on `BMW_M1_GrpB.bank` whose
+        //    `event:/wheel` has `has_active_3d_pan() == false` and `has_mono_output_pan() == true`
+        //    (genuinely discriminating `|| ev.has_mono_output_pan()` at `next_stereo_sample`).
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
-        let bank_306 = root.join("AudioFMOD/306_maxi_B.bank");
-        if bank_306.is_file() {
-            let resolved_306 = rbr_formats::fmod_studio::ResolvedFmodBank {
-                bank_name: "306_maxi_B".to_string(),
-                bank_path: bank_306,
-                strings_path: Some(root.join("AudioFMOD/306_maxi_B.strings.bank")),
+        let bank_m1 = root.join("AudioFMOD/BMW_M1_GrpB.bank");
+        if bank_m1.is_file() {
+            let resolved_m1 = rbr_formats::fmod_studio::ResolvedFmodBank {
+                bank_name: "BMW_M1_GrpB".to_string(),
+                bank_path: bank_m1,
+                strings_path: Some(root.join("AudioFMOD/BMW_M1_GrpB.strings.bank")),
                 master_volume: 1.0,
             };
-            let (mut s306, _, _) = FmodBankSynth::load(&root, &resolved_306).expect("load 306_maxi_B.bank");
+            let (mut sm1, _, _) = FmodBankSynth::load(&root, &resolved_m1).expect("load BMW_M1_GrpB.bank");
             assert!(
-                s306.wheels.iter().flatten().all(|w| w.has_mono_output_pan()),
-                "R1-A3b-2: 306_maxi_B.bank event:/wheel authors mode=0 Mono output pan"
+                sm1.wheels.iter().flatten().all(|w| !w.has_active_3d_pan() && w.has_mono_output_pan()),
+                "R2-A3b-1: BMW_M1_GrpB.bank event:/wheel has NO 3D Pan and MUST rely on has_mono_output_pan()"
             );
             let p_sync = AudioVehicleParams {
                 source_pan: 1.0,
                 camera_distance_m: 12.0,
                 ..AudioVehicleParams::default()
             };
-            s306.sync_listener_from_params(&p_sync);
+            sm1.sync_listener_from_params(&p_sync);
             assert!(
-                (s306.last_eval.azimuth_deg - 90.0).abs() < 1e-3,
+                (sm1.last_eval.azimuth_deg - 90.0).abs() < 1e-3,
                 "R1-A3b-1: sync_listener_from_params must set azimuth_deg=+90, got {}",
-                s306.last_eval.azimuth_deg
+                sm1.last_eval.azimuth_deg
             );
             let p_wheel = AudioVehicleParams {
                 engine_rpm: 0.0,
@@ -12231,7 +12245,7 @@ mod unsorted_lookup_tests {
             let mut sum_l = 0.0f64;
             let mut sum_r = 0.0f64;
             for i in 0..9600 {
-                let (l, r) = s306.next_stereo_sample(&p_wheel, sr, 1.0);
+                let (l, r) = sm1.next_stereo_sample(&p_wheel, sr, 1.0);
                 if i >= 4800 {
                     sum_l += f64::from(l * l);
                     sum_r += f64::from(r * r);
@@ -12241,7 +12255,7 @@ mod unsorted_lookup_tests {
             let rms_r = (sum_r / 4800.0).sqrt();
             assert!(
                 rms_l > 1e-4 && (rms_l - rms_r).abs() <= rms_l * 1e-4,
-                "R1-A3b-2: 306_maxi_B mode=0 Mono event:/wheel must stay mono (L={rms_l:.5}, R={rms_r:.5})"
+                "R2-A3b-1: BMW_M1_GrpB mode=0-only event:/wheel must stay mono without wheel_pans override (L={rms_l:.5}, R={rms_r:.5})"
             );
         }
         // `R1-A3b-3`: `apply_fallback_pan` must not snap to center on sample 0 of exterior->interior flip.
