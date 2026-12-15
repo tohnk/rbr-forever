@@ -138,8 +138,10 @@ impl ActiveDiffMap {
         };
         let thr = if throttle.is_finite() { throttle } else { 0.0 };
         let brk = if brake.is_finite() { brake } else { 0.0 };
+        // Exact `RBR!0x0053688b..0x00536895` (`A2-O4-6`): signed speed (no `fabs`) so negative
+        // reverse speed clamps at `speed_knots_mps[0]` -> `speed_lock[0]`.
         let spd = if speed_mps.is_finite() {
-            speed_mps.abs()
+            speed_mps
         } else {
             0.0
         };
@@ -4819,10 +4821,13 @@ fn parse_drive(
             .and_then(finite_f32)
             .unwrap_or(0.01)
             .clamp(0.002, 2.0),
+        // Retail `NGP.dll!0x1005d12a..0x1005d149` (`A2-O3-6`, `A2-O4-1`): reads `ShiftLatency_NGP`
+        // (`[+0xa64]`), preserving any finite value `> 0.0` unclamped and falling back to
+        // `[0x1015aa30] = 0.05 s` whenever omitted or `<= 0.0`.
         shift_latency_s: f64_drv("ShiftLatency_NGP")
             .and_then(finite_f32)
-            .unwrap_or(0.10)
-            .clamp(0.02, 0.45),
+            .filter(|&v| v > 0.0)
+            .unwrap_or(0.05),
         gear_disengage_time_s,
         gear_engage_time_s,
         upshift_delay_s,
@@ -5081,18 +5086,47 @@ fn parse_wheel(
             tyre_def.and_then(|b| b.field_f64("CarcassStiffnessVertical_NGP")),
         ),
         hub_offset: Some(hub_offset),
-        heat_flow_ftr: finite_f32_opt(
-            tyre_def
-                .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
-                .or_else(|| drive_surf.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP")))
-                .or_else(|| drive_common.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))),
-        ),
+        // Exact `NGP.dll!0x100498d8..0x10049906` & `0x100455ca..0x10045648` (`REG-A2-1`):
+        // `FrontTyreCoolingFtr_NGP`, `RearTyreCoolingFtr_NGP`, and `TyreHeatFlowFtr_NGP` live in
+        // `DriveOptions` as non-zero unsigned integer overrides (`cvtdq2pd` -> `f32`).
+        heat_flow_ftr: drive_opts
+            .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
+            .filter(|v| v.is_finite() && *v >= 1.0 && *v <= f64::from(u32::MAX))
+            .map(|v| (v.trunc() as u32) as f32)
+            .or_else(|| {
+                finite_f32_opt(
+                    tyre_def
+                        .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
+                        .or_else(|| drive_surf.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP")))
+                        .or_else(|| drive_common.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))),
+                )
+            }),
         flex_heat_ftr: finite_f32_opt(
             tyre_def
                 .and_then(|b| b.field_f64("FlexHeatFtr_NGP"))
                 .or_else(|| drive_surf.and_then(|b| b.field_f64("FlexHeatFtr_NGP")))
                 .or_else(|| drive_common.and_then(|b| b.field_f64("FlexHeatFtr_NGP"))),
         ),
+        sidewall_cooling_ftr: {
+            let key = if is_front {
+                "FrontTyreCoolingFtr_NGP"
+            } else {
+                "RearTyreCoolingFtr_NGP"
+            };
+            drive_opts
+                .and_then(|b| b.field_f64(key))
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= f64::from(u32::MAX))
+                .map(|v| (v.trunc() as u32) as f32)
+                .or_else(|| {
+                    finite_f32_opt(
+                        tyre_def
+                            .and_then(|b| b.field_f64(key))
+                            .or_else(|| drive_surf.and_then(|b| b.field_f64(key)))
+                            .or_else(|| drive_common.and_then(|b| b.field_f64(key))),
+                    )
+                    .filter(|&v| v > 0.0)
+                })
+        },
     };
     let raw_pressure = finite_f32_opt(tyre_setup.and_then(|b| b.field_f64("Pressure")))
         .unwrap_or(200_000.0);
@@ -5125,8 +5159,10 @@ fn parse_wheel(
         .filter(|&v| v > 1e-4)
         .unwrap_or(1.0 / 32.0);
     let unsprung_mass = (1.0 / inv_w_mass).clamp(12.0, 70.0);
-    // Thin-ring + hub rotational inertia approximation: ~0.65 * m_wheel * r^2
-    let spin_inertia = (0.65 * unsprung_mass * radius * radius).clamp(0.7, 3.2);
+    // Exact `RBR!0x0050562f..0x00505674` & `NGP!0x10046f2b`, `0x100497c5` (`A2-O3-5`):
+    // retail writes `1.0f` (`[0x795e14]`) into `[wheel+0x3c]` and `[wheel+0x6c]` (`[ebx+edi+0xb4]`)
+    // for all 4 wheels, and NGP repurposes the unused `"WheelInertia"` LSP key to `"ShiftLatency_NGP"`.
+    let spin_inertia = 1.0f32;
 
     // Exact `NGP.dll!0x100599d0–0x10059bc0` corner SpringDamper bounds enforcement via `0x10006610`.
     let clamp_sd_range = |mut v: f32, spec: rbr_formats::setup::RangeSpec, lo: f32, hi: f32| -> f32 {

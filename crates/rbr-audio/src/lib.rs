@@ -60,25 +60,28 @@ pub use mixer::{
     MAX_AMBIENT_POINT_VOICES, MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS,
     MAX_RETIRED_CLIPS, MixerState, MusicMode, RETAIL_EXHAUST_POP_SEQS, SpeechPriority,
     SurfaceAudioClass, UiSfxKind, VoiceBus, compute_retail_tyre_sound_gain,
-    rbr_slider_to_linear_gain,
+    rbr_slider_to_linear_gain, retail_surface_gravel_base_pitch, retail_surface_is_tarmac,
+    retail_surface_tyre_pitch_factor,
 };
 
-/// Exact 80-entry retail on-road material ID table from `RichardBurnsRally_SSE.exe!0x007c5870..0x007c59b0`
-/// queried by `rbr_tire_snd_is_offroad_material` (`RBR!0x004d5fa0`, called from `0x004d5fd0` to
-/// gate off-road brush scrapes `0x004ace10`). Includes `Water_Surface` (`157`) so water splashes
-/// never trigger dry brush scrapes, and excludes all 12 `Dirt_*` verges, snowwalls, and bendables.
+/// Exact 93-entry NGP 7.5 on-road material ID table from `NGP.dll!0x10185280..0x101852dd`
+/// (queried by `NGP.dll!0x1002d430..0x1002d45b`, patched at `RBR!0x004d60e0` & `0x004d6112` to
+/// gate off-road brush scrapes `COffroad` `0x004ace10`, `A3a-O4-1`). Includes `Water_Surface`
+/// (`157`) and NGP's 15 additional on-road surfaces (`33..35, 73, 89..94, 116, 161..163, 254`),
+/// while excluding vanilla-only `72` and `156`.
 ///
-/// Provenance: rbr_sse_non4gb:0x004d5fa0, rbr_sse_non4gb:0x004d5fd0, rbr_sse_non4gb:0x004ace10
-const RETAIL_ONROAD_MATERIAL_IDS: [u32; 80] = [
-    1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23, 37, 38, 39, 41, 42, 43, 45,
-    46, 47, 49, 50, 51, 53, 54, 55, 65, 66, 67, 69, 70, 71, 72, 74, 75, 77, 78, 79, 81, 82, 83,
-    85, 86, 87, 101, 102, 103, 117, 118, 119, 153, 154, 155, 156, 157, 177, 178, 179, 181, 182,
-    183, 185, 186, 187, 189, 190, 191, 193, 194, 195, 197, 198, 199,
+/// Provenance: ngp_dll:0x1002d430, ngp_dll:0x10185280, rbr_sse_non4gb:0x004d60e0, rbr_sse_non4gb:0x004ace10
+const RETAIL_ONROAD_MATERIAL_IDS: [u32; 93] = [
+    1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23, 33, 34, 35, 37, 38, 39, 41,
+    42, 43, 45, 46, 47, 49, 50, 51, 53, 54, 55, 65, 66, 67, 69, 70, 71, 73, 74, 75, 77, 78, 79,
+    81, 82, 83, 85, 86, 87, 89, 90, 91, 92, 93, 94, 101, 102, 103, 116, 117, 118, 119, 153, 154,
+    155, 157, 161, 162, 163, 177, 178, 179, 181, 182, 183, 185, 186, 187, 189, 190, 191, 193, 194,
+    195, 197, 198, 199, 254,
 ];
 
-/// Returns `true` when a grounded wheel's material ID is off-road per `RBR!0x004d5fa0`
-/// (`0x007c5870..0x007c59b0`). When `surface_id == 0` (synthetic tests without an authored RBR
-/// material ID), falls back to `SurfaceType::Grass`.
+/// Returns `true` when a grounded wheel's material ID is off-road per `NGP.dll!0x1002d430`
+/// (`0x10185280..0x101852dd`, `A3a-O4-1`). When `surface_id == 0` (synthetic tests without an
+/// authored RBR material ID), falls back to `SurfaceType::Grass`.
 #[must_use]
 pub fn is_offroad_material_id(surface_id: u32, surface_type: SurfaceType) -> bool {
     if surface_id == 0 {
@@ -167,6 +170,12 @@ pub struct ReplayAudioFrame {
     /// `true` when the right cabin door is open/dangling (`state == 1`) or detached (`state == 2`)
     /// per `RBR!0x004ac220` / `0x004ac260`.
     pub door_open_r: bool,
+    /// Per-wheel authored surface material IDs (`0..=255`) from `ReplayFrame::surface_id`
+    /// (`RBR!0x004d6453`, `0x004d73d4`, `R1-A3a-5`).
+    pub wheel_surface_ids: [u8; 4],
+    /// Per-wheel positive suspension bump velocity in `m/s` (`[0.0, 0.2]` in retail replays,
+    /// `RBR!0x005fd794..0x005fd8fa`, `R1-A3a-5`).
+    pub wheel_bump_vel_mps: [f32; 4],
 }
 
 impl Default for ReplayAudioFrame {
@@ -191,6 +200,8 @@ impl Default for ReplayAudioFrame {
             all_wheels_offroad: false,
             door_open_l: false,
             door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
         }
     }
 }
@@ -201,7 +212,18 @@ fn sanitize_f32(v: f32, default: f32) -> f32 {
 }
 
 /// Lock-free atomic bridge transferring continuous telemetry to the `cpal` callback.
+///
+/// Uses zero-`unsafe`, wait-free-reader even/odd seqlocks (`params_seq`, `mixer_gains_seq`,
+/// `car_extras_seq`; Boehm 2012 §4 Release-fence/Acquire-fence atomic seqlock with producer-only
+/// `Mutex<()>` write serialization) so concurrent `&self` writers cannot corrupt `seq` and the
+/// RT audio thread never blocks, allocates, or observes cross-field torn reads.
 struct AtomicVehicleParams {
+    params_write_lock: Mutex<()>,
+    mixer_gains_write_lock: Mutex<()>,
+    car_extras_write_lock: Mutex<()>,
+    params_seq: AtomicU64,
+    mixer_gains_seq: AtomicU64,
+    car_extras_seq: AtomicU64,
     engine_rpm: AtomicU32,
     throttle: AtomicU32,
     brake: AtomicU32,
@@ -263,6 +285,20 @@ struct AtomicVehicleParams {
     battery_health: AtomicU32,
     engine_cam_scale: AtomicU32,
     in_replay: AtomicBool,
+    wheel_surface_ids: [AtomicU8; 4],
+    wheel_bump_vel_mps: [AtomicU32; 4],
+    is_rally_school: AtomicBool,
+    has_turbo_telemetry: AtomicBool,
+    turbo_omega_rad_s: AtomicU32,
+    turbo_load: AtomicU32,
+    has_trans_telemetry: AtomicBool,
+    trans_omega_in_rad_s: AtomicU32,
+    trans_omega_out_rad_s: AtomicU32,
+    trans_teeth_1: AtomicU32,
+    trans_teeth_2: AtomicU32,
+    trans_torque_nm: AtomicU32,
+    has_wheel_hub_speeds: AtomicBool,
+    wheel_hub_speeds_mps: [AtomicU32; 4],
     mixer_engine: AtomicU32,
     mixer_codriver: AtomicU32,
     mixer_effects: AtomicU32,
@@ -279,6 +315,12 @@ struct AtomicVehicleParams {
 impl AtomicVehicleParams {
     fn new(init: AudioVehicleParams) -> Self {
         Self {
+            params_write_lock: Mutex::new(()),
+            mixer_gains_write_lock: Mutex::new(()),
+            car_extras_write_lock: Mutex::new(()),
+            params_seq: AtomicU64::new(0),
+            mixer_gains_seq: AtomicU64::new(0),
+            car_extras_seq: AtomicU64::new(0),
             engine_rpm: AtomicU32::new(init.engine_rpm.to_bits()),
             throttle: AtomicU32::new(init.throttle.to_bits()),
             brake: AtomicU32::new(init.brake.to_bits()),
@@ -342,6 +384,22 @@ impl AtomicVehicleParams {
             battery_health: AtomicU32::new(init.battery_health.to_bits()),
             engine_cam_scale: AtomicU32::new(init.engine_cam_scale.to_bits()),
             in_replay: AtomicBool::new(init.in_replay),
+            wheel_surface_ids: init.wheel_surface_ids.map(AtomicU8::new),
+            wheel_bump_vel_mps: init.wheel_bump_vel_mps.map(|v| AtomicU32::new(v.to_bits())),
+            is_rally_school: AtomicBool::new(init.is_rally_school),
+            has_turbo_telemetry: AtomicBool::new(init.has_turbo_telemetry),
+            turbo_omega_rad_s: AtomicU32::new(init.turbo_omega_rad_s.to_bits()),
+            turbo_load: AtomicU32::new(init.turbo_load.to_bits()),
+            has_trans_telemetry: AtomicBool::new(init.has_trans_telemetry),
+            trans_omega_in_rad_s: AtomicU32::new(init.trans_omega_in_rad_s.to_bits()),
+            trans_omega_out_rad_s: AtomicU32::new(init.trans_omega_out_rad_s.to_bits()),
+            trans_teeth_1: AtomicU32::new(init.trans_teeth_1),
+            trans_teeth_2: AtomicU32::new(init.trans_teeth_2),
+            trans_torque_nm: AtomicU32::new(init.trans_torque_nm.to_bits()),
+            has_wheel_hub_speeds: AtomicBool::new(init.has_wheel_hub_speeds),
+            wheel_hub_speeds_mps: init
+                .wheel_hub_speeds_mps
+                .map(|v| AtomicU32::new(v.to_bits())),
             mixer_engine: AtomicU32::new(1.0f32.to_bits()),
             mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
             mixer_effects: AtomicU32::new(1.0f32.to_bits()),
@@ -361,9 +419,62 @@ impl AtomicVehicleParams {
         }
     }
 
+    /// Executes a producer-serialized write transaction under an even/odd atomic seqlock
+    /// (Boehm 2012 §4: odd `Relaxed` + `fence(Release)` before stores, even `Release` after).
+    ///
+    /// Serializes concurrent `&self` writers via a producer-only `Mutex<()>` (`R3-A3a-2`) while
+    /// RT audio readers (`try_read_seqlock`) stay strictly wait-free and never touch the mutex.
+    /// An RAII guard ensures `seq` always returns to an even value before unlocking.
+    #[inline]
+    fn write_seqlock(lock: &Mutex<()>, seq: &AtomicU64, write: impl FnOnce()) {
+        struct SeqGuard<'a> {
+            seq: &'a AtomicU64,
+            even_next: u64,
+        }
+        impl Drop for SeqGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.seq.store(self.even_next, Ordering::Release);
+            }
+        }
+        let _writer = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s0 = seq.load(Ordering::Relaxed);
+        seq.store(s0.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        let _guard = SeqGuard {
+            seq,
+            even_next: s0.wrapping_add(2),
+        };
+        write();
+    }
+
+    /// Wait-free bounded seqlock reader (`0` RT heap allocs, `0` blocking): returns `Some(T)`
+    /// strictly when `seq` is even and unchanged across all field reads (`fence(Acquire)`).
+    #[inline]
+    fn try_read_seqlock<T>(seq: &AtomicU64, max_attempts: usize, mut read: impl FnMut() -> T) -> Option<T> {
+        for _ in 0..max_attempts {
+            let s1 = seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let val = read();
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return Some(val);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
     fn store_with_gen(&self, p: AudioVehicleParams, gen_num: u64) {
-        self.engine_rpm
-            .store(sanitize_f32(p.engine_rpm, 1100.0).to_bits(), Ordering::Relaxed);
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.engine_rpm
+                .store(sanitize_f32(p.engine_rpm, 1100.0).to_bits(), Ordering::Relaxed);
         self.throttle
             .store(sanitize_f32(p.throttle, 0.0).to_bits(), Ordering::Relaxed);
         self.brake
@@ -378,8 +489,6 @@ impl AtomicVehicleParams {
             .store(sanitize_f32(p.fmod_boost_norm, 0.0).to_bits(), Ordering::Relaxed);
         self.wheel_speed_kmh
             .store(sanitize_f32(p.wheel_speed_kmh, 0.0).to_bits(), Ordering::Relaxed);
-        self.gear_token
-            .store(pack_reset_token(gen_num, p.gear_idx), Ordering::Release);
         self.camera_distance_m.store(
             sanitize_f32(p.camera_distance_m, 4.5).to_bits(),
             Ordering::Relaxed,
@@ -540,95 +649,216 @@ impl AtomicVehicleParams {
             Ordering::Relaxed,
         );
         self.in_replay.store(p.in_replay, Ordering::Relaxed);
+        for wi in 0..4 {
+            self.wheel_surface_ids[wi].store(p.wheel_surface_ids[wi], Ordering::Relaxed);
+            self.wheel_bump_vel_mps[wi].store(
+                sanitize_f32(p.wheel_bump_vel_mps[wi], 0.0).to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+        self.is_rally_school
+            .store(p.is_rally_school, Ordering::Relaxed);
+        self.has_turbo_telemetry
+            .store(p.has_turbo_telemetry, Ordering::Relaxed);
+        self.turbo_omega_rad_s.store(
+            sanitize_f32(p.turbo_omega_rad_s, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.turbo_load
+            .store(sanitize_f32(p.turbo_load, 0.0).to_bits(), Ordering::Relaxed);
+        self.has_trans_telemetry
+            .store(p.has_trans_telemetry, Ordering::Relaxed);
+        self.trans_omega_in_rad_s.store(
+            sanitize_f32(p.trans_omega_in_rad_s, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.trans_omega_out_rad_s.store(
+            sanitize_f32(p.trans_omega_out_rad_s, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.trans_teeth_1
+            .store(p.trans_teeth_1, Ordering::Relaxed);
+        self.trans_teeth_2
+            .store(p.trans_teeth_2, Ordering::Relaxed);
+        self.trans_torque_nm.store(
+            sanitize_f32(p.trans_torque_nm, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.has_wheel_hub_speeds
+            .store(p.has_wheel_hub_speeds, Ordering::Relaxed);
+        for wi in 0..4 {
+            self.wheel_hub_speeds_mps[wi].store(
+                sanitize_f32(p.wheel_hub_speeds_mps[wi], 0.0).to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+        // `R1-A3a-1` / `R2-A3a-1`: Publish `gear_token` inside the seqlock right before closing
+        // `params_seq` (`Release`) so RT readers observe a strictly tear-free snapshot.
+        self.gear_token
+            .store(pack_reset_token(gen_num, p.gear_idx), Ordering::Release);
+        });
     }
 
     fn set_master_volume(&self, vol: f32) {
-        self.master_volume
-            .store(sanitize_f32(vol, 0.0).to_bits(), Ordering::Relaxed);
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.master_volume
+                .store(sanitize_f32(vol, 0.0).to_bits(), Ordering::Relaxed);
+        });
+    }
+
+    fn set_engine_min_rpm(&self, min_rpm: f32) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.engine_min_rpm
+                .store(min_rpm.to_bits(), Ordering::Relaxed);
+        });
+    }
+
+    fn set_engine_cam_scale(&self, scale: f32) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.engine_cam_scale
+                .store(scale.to_bits(), Ordering::Relaxed);
+        });
+    }
+
+    fn set_is_rally_school(&self, is_school: bool) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.is_rally_school.store(is_school, Ordering::Relaxed);
+        });
+    }
+
+    fn set_dc_ambient_slot(&self, slot: u8) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.dc_ambient_slot.store(slot, Ordering::Relaxed);
+        });
+    }
+
+    fn set_in_replay(&self, in_replay: bool) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.in_replay.store(in_replay, Ordering::Relaxed);
+        });
     }
 
     fn set_mixer_gains(&self, gains: AudioMixerGains) {
         let g = gains.sanitized();
-        self.mixer_engine.store(g.engine.to_bits(), Ordering::Relaxed);
-        self.mixer_codriver.store(g.codriver.to_bits(), Ordering::Relaxed);
-        self.mixer_effects.store(g.effects.to_bits(), Ordering::Relaxed);
-        self.mixer_music.store(g.music.to_bits(), Ordering::Relaxed);
-        self.mixer_tyres.store(g.tyres.to_bits(), Ordering::Relaxed);
-        self.mixer_replay_music
-            .store(g.replay_music.to_bits(), Ordering::Relaxed);
-        self.force_in_car_sound
-            .store(g.force_in_car_sound, Ordering::Relaxed);
+        Self::write_seqlock(&self.mixer_gains_write_lock, &self.mixer_gains_seq, || {
+            self.mixer_engine.store(g.engine.to_bits(), Ordering::Relaxed);
+            self.mixer_codriver.store(g.codriver.to_bits(), Ordering::Relaxed);
+            self.mixer_effects.store(g.effects.to_bits(), Ordering::Relaxed);
+            self.mixer_music.store(g.music.to_bits(), Ordering::Relaxed);
+            self.mixer_tyres.store(g.tyres.to_bits(), Ordering::Relaxed);
+            self.mixer_replay_music
+                .store(g.replay_music.to_bits(), Ordering::Relaxed);
+            self.force_in_car_sound
+                .store(g.force_in_car_sound, Ordering::Relaxed);
+        });
+    }
+
+    fn try_load_mixer_gains(&self) -> Option<AudioMixerGains> {
+        Self::try_read_seqlock(&self.mixer_gains_seq, 8, || {
+            AudioMixerGains {
+                engine: f32::from_bits(self.mixer_engine.load(Ordering::Relaxed)),
+                codriver: f32::from_bits(self.mixer_codriver.load(Ordering::Relaxed)),
+                effects: f32::from_bits(self.mixer_effects.load(Ordering::Relaxed)),
+                music: f32::from_bits(self.mixer_music.load(Ordering::Relaxed)),
+                tyres: f32::from_bits(self.mixer_tyres.load(Ordering::Relaxed)),
+                replay_music: f32::from_bits(self.mixer_replay_music.load(Ordering::Relaxed)),
+                force_in_car_sound: self.force_in_car_sound.load(Ordering::Relaxed),
+            }
+            .sanitized()
+        })
     }
 
     fn load_mixer_gains(&self) -> AudioMixerGains {
-        AudioMixerGains {
-            engine: f32::from_bits(self.mixer_engine.load(Ordering::Relaxed)),
-            codriver: f32::from_bits(self.mixer_codriver.load(Ordering::Relaxed)),
-            effects: f32::from_bits(self.mixer_effects.load(Ordering::Relaxed)),
-            music: f32::from_bits(self.mixer_music.load(Ordering::Relaxed)),
-            tyres: f32::from_bits(self.mixer_tyres.load(Ordering::Relaxed)),
-            replay_music: f32::from_bits(self.mixer_replay_music.load(Ordering::Relaxed)),
-            force_in_car_sound: self.force_in_car_sound.load(Ordering::Relaxed),
+        loop {
+            if let Some(g) = self.try_load_mixer_gains() {
+                return g;
+            }
         }
-        .sanitized()
     }
 
     fn set_car_extras(&self, extras: CarAudioExtras) {
         let e = extras.sanitized();
-        self.radiator_leak_01
-            .store(e.radiator_leak_01.to_bits(), Ordering::Relaxed);
-        for (i, w) in e.wheel_broken_omega.iter().enumerate() {
-            self.wheel_broken_omega[i].store(w.to_bits(), Ordering::Relaxed);
-        }
-        self.dogring_rattle_freq_hz
-            .store(e.dogring_rattle_freq_hz.to_bits(), Ordering::Relaxed);
-        self.dogring_rattle_vol
-            .store(e.dogring_rattle_vol.to_bits(), Ordering::Relaxed);
+        Self::write_seqlock(&self.car_extras_write_lock, &self.car_extras_seq, || {
+            self.radiator_leak_01
+                .store(e.radiator_leak_01.to_bits(), Ordering::Relaxed);
+            for (dst, &w) in self.wheel_broken_omega.iter().zip(&e.wheel_broken_omega) {
+                dst.store(w.to_bits(), Ordering::Relaxed);
+            }
+            self.dogring_rattle_freq_hz
+                .store(e.dogring_rattle_freq_hz.to_bits(), Ordering::Relaxed);
+            self.dogring_rattle_vol
+                .store(e.dogring_rattle_vol.to_bits(), Ordering::Relaxed);
+        });
     }
 
+    fn try_load_car_extras(&self) -> Option<CarAudioExtras> {
+        Self::try_read_seqlock(&self.car_extras_seq, 8, || {
+            CarAudioExtras {
+                radiator_leak_01: f32::from_bits(self.radiator_leak_01.load(Ordering::Relaxed)),
+                wheel_broken_omega: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_broken_omega[i].load(Ordering::Relaxed))
+                }),
+                dogring_rattle_freq_hz: f32::from_bits(
+                    self.dogring_rattle_freq_hz.load(Ordering::Relaxed),
+                ),
+                dogring_rattle_vol: f32::from_bits(self.dogring_rattle_vol.load(Ordering::Relaxed)),
+            }
+            .sanitized()
+        })
+    }
+
+    #[cfg(test)]
     fn load_car_extras(&self) -> CarAudioExtras {
-        CarAudioExtras {
-            radiator_leak_01: f32::from_bits(self.radiator_leak_01.load(Ordering::Relaxed)),
-            wheel_broken_omega: std::array::from_fn(|i| {
-                f32::from_bits(self.wheel_broken_omega[i].load(Ordering::Relaxed))
-            }),
-            dogring_rattle_freq_hz: f32::from_bits(
-                self.dogring_rattle_freq_hz.load(Ordering::Relaxed),
-            ),
-            dogring_rattle_vol: f32::from_bits(self.dogring_rattle_vol.load(Ordering::Relaxed)),
+        loop {
+            if let Some(e) = self.try_load_car_extras() {
+                return e;
+            }
         }
-        .sanitized()
     }
 
     fn set_music_mode(&self, mode: MusicMode) {
-        self.music_mode.store(mode as u8, Ordering::Relaxed);
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.music_mode.store(mode as u8, Ordering::Relaxed);
+        });
     }
 
     fn set_service_ambience_level(&self, level: f32) {
-        self.service_ambience_level.store(
-            sanitize_f32(level, 0.0).clamp(0.0, 1.0).to_bits(),
-            Ordering::Relaxed,
-        );
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.service_ambience_level.store(
+                sanitize_f32(level, 0.0).clamp(0.0, 1.0).to_bits(),
+                Ordering::Relaxed,
+            );
+        });
     }
 
     fn set_replay_track_idx(&self, idx: u16) {
-        self.replay_track_idx.store(idx, Ordering::Relaxed);
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.replay_track_idx.store(idx, Ordering::Relaxed);
+        });
     }
 
     fn set_vehicle_paused(&self, paused: bool) {
-        self.vehicle_paused.store(paused, Ordering::Relaxed);
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.vehicle_paused.store(paused, Ordering::Relaxed);
+        });
+    }
+
+    fn store_gear_token(&self, tok: u64) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.gear_token.store(tok, Ordering::Release);
+        });
     }
 
     fn store_gear_with_gen(&self, gen_num: u64, gear_idx: i32) {
-        self.gear_token
-            .store(pack_reset_token(gen_num, gear_idx), Ordering::Release);
+        self.store_gear_token(pack_reset_token(gen_num, gear_idx));
     }
 
     fn load_gear(&self) -> i32 {
         unpack_reset_token(self.gear_token.load(Ordering::Acquire)).1
     }
 
-    fn load_with_gen(&self) -> (AudioVehicleParams, u64) {
+    fn read_params_raw(&self) -> (AudioVehicleParams, u64) {
+        let (param_gen, gear_idx) = unpack_reset_token(self.gear_token.load(Ordering::Acquire));
         let surface_class = SurfaceAudioClass::from_u8(self.surface_class.load(Ordering::Relaxed));
         let music_mode = match self.music_mode.load(Ordering::Relaxed) {
             1 => MusicMode::Frontend,
@@ -636,7 +866,6 @@ impl AtomicVehicleParams {
             3 => MusicMode::Replay,
             _ => MusicMode::Off,
         };
-        let (param_gen, gear_idx) = unpack_reset_token(self.gear_token.load(Ordering::Acquire));
         (
             AudioVehicleParams {
                 engine_rpm: f32::from_bits(self.engine_rpm.load(Ordering::Relaxed)),
@@ -720,9 +949,46 @@ impl AtomicVehicleParams {
                 battery_health: f32::from_bits(self.battery_health.load(Ordering::Relaxed)),
                 engine_cam_scale: f32::from_bits(self.engine_cam_scale.load(Ordering::Relaxed)),
                 in_replay: self.in_replay.load(Ordering::Relaxed),
+                wheel_surface_ids: std::array::from_fn(|i| {
+                    self.wheel_surface_ids[i].load(Ordering::Relaxed)
+                }),
+                wheel_bump_vel_mps: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_bump_vel_mps[i].load(Ordering::Relaxed))
+                }),
+                is_rally_school: self.is_rally_school.load(Ordering::Relaxed),
+                has_turbo_telemetry: self.has_turbo_telemetry.load(Ordering::Relaxed),
+                turbo_omega_rad_s: f32::from_bits(self.turbo_omega_rad_s.load(Ordering::Relaxed)),
+                turbo_load: f32::from_bits(self.turbo_load.load(Ordering::Relaxed)),
+                has_trans_telemetry: self.has_trans_telemetry.load(Ordering::Relaxed),
+                trans_omega_in_rad_s: f32::from_bits(
+                    self.trans_omega_in_rad_s.load(Ordering::Relaxed),
+                ),
+                trans_omega_out_rad_s: f32::from_bits(
+                    self.trans_omega_out_rad_s.load(Ordering::Relaxed),
+                ),
+                trans_teeth_1: self.trans_teeth_1.load(Ordering::Relaxed),
+                trans_teeth_2: self.trans_teeth_2.load(Ordering::Relaxed),
+                trans_torque_nm: f32::from_bits(self.trans_torque_nm.load(Ordering::Relaxed)),
+                has_wheel_hub_speeds: self.has_wheel_hub_speeds.load(Ordering::Relaxed),
+                wheel_hub_speeds_mps: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_hub_speeds_mps[i].load(Ordering::Relaxed))
+                }),
             },
             param_gen,
         )
+    }
+
+    fn try_load_with_gen(&self) -> Option<(AudioVehicleParams, u64)> {
+        Self::try_read_seqlock(&self.params_seq, 8, || self.read_params_raw())
+    }
+
+    #[cfg(test)]
+    fn load_with_gen(&self) -> (AudioVehicleParams, u64) {
+        loop {
+            if let Some(snap) = self.try_load_with_gen() {
+                return snap;
+            }
+        }
     }
 }
 
@@ -1004,7 +1270,7 @@ impl AudioMailbox {
             inner.queue = kept;
             let tok = pack_reset_token(next_gen, gear_idx);
             self.reset_token.store(tok, Ordering::Release);
-            shared_params.gear_token.store(tok, Ordering::Release);
+            shared_params.store_gear_token(tok);
         } else {
             // Poison fallback: advance generation & publish destination gear atomically.
             let (prev_gen, _) = unpack_reset_token(self.reset_token.load(Ordering::Acquire));
@@ -1014,7 +1280,7 @@ impl AudioMailbox {
             }
             let tok = pack_reset_token(next_gen, gear_idx);
             self.reset_token.store(tok, Ordering::Release);
-            shared_params.gear_token.store(tok, Ordering::Release);
+            shared_params.store_gear_token(tok);
         }
         drop(to_drop);
     }
@@ -1052,25 +1318,33 @@ pub(crate) fn sync_mixer_inputs(
     shared_params: &AtomicVehicleParams,
     mailbox: &AudioMailbox,
 ) {
-    // 1. Load generation-tagged `shared_params` (Acquire on `gear_token`) BEFORE `reset_token` (Acquire).
+    // 1. Load generation-tagged `shared_params` (wait-free seqlock) BEFORE `reset_token` (Acquire).
     //    Because `request_stage_reset_with_gear` writes `reset_token` BEFORE `shared_params.gear_token`
     //    (Release), any callback observing a post-reset `gear_token` observes `target_gen`, AND any
     //    number of callbacks running while the producer is paused between `reset_token` and
     //    `gear_token` see `param_gen != applied_gen` and hold `target_gear` with zero false shifts!
-    let (mut params, param_gen) = shared_params.load_with_gen();
-    mixer.mixer_gains = shared_params.load_mixer_gains();
-    mixer.car_extras = shared_params.load_car_extras();
+    //    If a concurrent write is in flight during all bounded seqlock attempts (`None`), retain
+    //    the previous tear-free `mixer.params`/`mixer_gains`/`car_extras` without blocking RT audio.
+    let maybe_params = shared_params.try_load_with_gen();
+    if let Some(gains) = shared_params.try_load_mixer_gains() {
+        mixer.mixer_gains = gains;
+    }
+    if let Some(extras) = shared_params.try_load_car_extras() {
+        mixer.car_extras = extras;
+    }
     let mut applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
     let (target_gen, target_gear) = unpack_reset_token(mailbox.reset_token.load(Ordering::Acquire));
     if target_gen != applied_gen {
-        params.gear_idx = target_gear;
-        mixer.set_params(params);
+        if let Some((mut params, _)) = maybe_params {
+            params.gear_idx = target_gear;
+            mixer.set_params(params);
+        }
         mixer.reset_stage_state_with_gear(target_gear);
         applied_gen = target_gen;
         mailbox
             .applied_reset_generation
             .store(applied_gen, Ordering::Release);
-    } else {
+    } else if let Some((mut params, param_gen)) = maybe_params {
         if param_gen != applied_gen {
             params.gear_idx = target_gear;
         }
@@ -1081,9 +1355,10 @@ pub(crate) fn sync_mixer_inputs(
     if let Ok(mut inner) = mailbox.inner.try_lock() {
         if inner.current_generation != applied_gen {
             let reset_gear = inner.reset_gear_idx;
-            let (mut fresh, _) = shared_params.load_with_gen();
-            fresh.gear_idx = reset_gear;
-            mixer.set_params(fresh);
+            if let Some((mut fresh, _)) = shared_params.try_load_with_gen() {
+                fresh.gear_idx = reset_gear;
+                mixer.set_params(fresh);
+            }
             mixer.reset_stage_state_with_gear(reset_gear);
             applied_gen = inner.current_generation;
             mailbox
@@ -1394,6 +1669,7 @@ pub struct AudioEngine {
     loose_skid_threshold: f32,
     engine_min_rpm: f32,
     engine_cam_scale: f32,
+    is_rally_school: bool,
     speech_locale: &'static str,
     music_mode: MusicMode,
     vehicle_paused: bool,
@@ -1584,6 +1860,7 @@ impl AudioEngine {
             loose_skid_threshold,
             engine_min_rpm: 500.0,
             engine_cam_scale: 0.0,
+            is_rally_school: false,
             speech_locale,
             music_mode: MusicMode::Off,
             vehicle_paused: false,
@@ -1610,9 +1887,7 @@ impl AudioEngine {
         } else {
             500.0
         };
-        self.shared_params
-            .engine_min_rpm
-            .store(self.engine_min_rpm.to_bits(), Ordering::Relaxed);
+        self.shared_params.set_engine_min_rpm(self.engine_min_rpm);
     }
 
     /// Returns the active engine audio mute floor in RPM (`500.0` vanilla, `0.75 * idle_rpm` NGP).
@@ -1621,14 +1896,13 @@ impl AudioEngine {
         self.engine_min_rpm
     }
 
-    /// Sets retail legacy `.eng` camera loudness scale (`RBR!0x004b0e47` `[0x4b1534]` `A3-O4-4`:
-    /// `0.65` modes `3..=6` Bumper/Bonnet/Cockpit/Backseat, `0.05` modes `1/2` Chase/ChaseFar,
-    /// `0.125` modes `0/7/8/9+` FreeFly/TracksideTV/Heli/TopDown).
+    /// Sets retail legacy `.eng` / `CDXTurbo` / wall-reflection camera loudness scale
+    /// (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`, `A3a-O5-1`:
+    /// `1.0` modes `0..=8`, `0.8` modes `>= 9` & external cinematics).
     pub fn set_engine_cam_scale(&mut self, scale: f32) {
         self.engine_cam_scale = sanitize_f32(scale, 0.0).clamp(0.0, 2.0);
         self.shared_params
-            .engine_cam_scale
-            .store(self.engine_cam_scale.to_bits(), Ordering::Relaxed);
+            .set_engine_cam_scale(self.engine_cam_scale);
     }
 
     /// Returns the loaded `[NGP]` `(tarmacSkidSoundThreshold, skidSoundThreshold)` thresholds.
@@ -1707,6 +1981,16 @@ impl AudioEngine {
             .push_bounded(AudioCommand::TriggerExhaustPopSequence { seed: seed & 3 });
     }
 
+    /// Retail `OSND_INCAR` (`RBR!0x004b0de9..0x004b0e0c`, `A3a-O2-1`): forces `[CSound+0x106ec]`
+    /// (`bInsideCar = 1`) whenever `force_in_car_sound` is enabled and NOT in Replay mode.
+    #[inline]
+    fn effective_interior_view(&self, raw_interior_view: bool) -> bool {
+        raw_interior_view
+            || (!self.last_in_replay
+                && self.music_mode != MusicMode::Replay
+                && self.shared_params.force_in_car_sound.load(Ordering::Relaxed))
+    }
+
     /// Triggers a retail windscreen glass crack sound (`[IMPACT::GLASS]`, `RBR!0x004b2d10`, `10..30 m`).
     pub fn trigger_glass_crack(&mut self, pan: f32) -> bool {
         if self.muted || self.sfx.impacts_glass.is_empty() {
@@ -1716,11 +2000,13 @@ impl AudioEngine {
         let clip = Arc::clone(&self.sfx.impacts_glass[idx]);
         let gain = (0.78 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
         if gain > 1e-4 {
-            self.play_exterior_one_shot_panned_bus(
+            // `A3a-O2-3`: `CCollisionSnd` (`0x004b2d10`) does not call `0x4d4870` (`1000 Hz` LP).
+            self.play_stage_one_shot_bus(
                 clip,
                 gain,
                 1.0,
                 sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                false,
                 DistanceBus::ImpactGlass,
             );
             return true;
@@ -1737,11 +2023,13 @@ impl AudioEngine {
         let clip = Arc::clone(&self.sfx.impacts_shatter[idx]);
         let gain = (0.86 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
         if gain > 1e-4 {
-            self.play_exterior_one_shot_panned_bus(
+            // `A3a-O2-3`: `CCollisionSnd` (`0x004b2df0`) does not call `0x4d4870` (`1000 Hz` LP).
+            self.play_stage_one_shot_bus(
                 clip,
                 gain,
                 1.0,
                 sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                false,
                 DistanceBus::ImpactShatter,
             );
             return true;
@@ -1758,11 +2046,13 @@ impl AudioEngine {
         if let Some(clip) = &self.sfx.engine_fire {
             let gain = self.audio_ini.amp.engine_fire.clamp(0.0, 1.5);
             if gain > 1e-4 {
-                self.play_exterior_one_shot_panned_bus(
+                // `A3a-O2-3`: `EngineFire` (`0x004ad1c0`) does not call `0x4d4870` (`1000 Hz` LP).
+                self.play_stage_one_shot_bus(
                     Arc::clone(clip),
                     gain,
                     1.0,
                     0.0,
+                    false,
                     DistanceBus::EngineFire,
                 );
                 return true;
@@ -1774,19 +2064,23 @@ impl AudioEngine {
     /// Triggers an interior-only chassis/suspension squeak (`[CAR::SQUEEKS]`, `RBR!0x004d7700`),
     /// strictly at retail half-speed pitch `0.5` (`0x3f000000`) through the `1000 Hz` interior LP.
     pub fn trigger_suspension_squeek(&mut self, pan: f32) -> bool {
-        if self.muted || !self.last_interior_view || self.sfx.squeeks.is_empty() {
+        let eff_interior = self.effective_interior_view(self.last_interior_view);
+        if self.muted || !eff_interior || self.sfx.squeeks.is_empty() {
             return false;
         }
         let idx = self.next_idx(self.sfx.squeeks.len());
         let clip = Arc::clone(&self.sfx.squeeks[idx]);
         let gain = (0.65 * self.audio_ini.amp.squeeks).clamp(0.0, 1.5);
         if gain > 1e-4 {
+            // Exact `RBR!0x004d7735..0x004d7748` (`A3a-O1-3`): `Squeeks` multiplies `[0x1660e10]`
+            // (`EFF_VOL` via non-`DistanceBus::Tire` Stage voice), NOT `TIRE_VOL` (`[0x1660e18]`),
+            // and applies no `[SOUNDDEF::*]` min/max distance override (`DistanceBus::None`).
             self.play_exterior_one_shot_panned_bus(
                 clip,
                 gain,
                 0.5,
                 sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
-                DistanceBus::Tire,
+                DistanceBus::None,
             );
             return true;
         }
@@ -1906,13 +2200,19 @@ impl AudioEngine {
         self.heli_use_cockpit_clip = heli_cockpit;
     }
 
+    /// Sets whether the active session is Rally School (`RBR!0x00565470() == 7`, `A3a-O4-4`):
+    /// the sole condition that skips Replay ambient proximity ducking (`RBR!0x004aaf8d`).
+    pub fn set_is_rally_school(&mut self, is_school: bool) {
+        self.is_rally_school = is_school;
+        self.shared_params.set_is_rally_school(is_school);
+    }
+
     /// Sets the active `DirectorsCut.dll` looping ambient WAV (`0x10086b30` / `0x10086ec0`):
     /// `None` = stopped, `Some(0)` = `heli1.wav`, `Some(1)` = `heli2.wav`, `Some(2)` = `crowd1.wav`.
     pub fn set_dc_ambient_sound(&mut self, slot: Option<u8>) {
         self.dc_ambient_slot = slot.map_or(0, |s| s.min(2) + 1);
         self.shared_params
-            .dc_ambient_slot
-            .store(self.dc_ambient_slot, Ordering::Relaxed);
+            .set_dc_ambient_slot(self.dc_ambient_slot);
     }
 
     /// Number of loaded `[IMPACT::RANGED]` severity-graded impact clips (`01..20`, `RBR!0x004b2ed0`).
@@ -1950,7 +2250,7 @@ impl AudioEngine {
     ///
     /// Provenance: rbr_sse_non4gb:0x004d5bf0
     pub fn trigger_spectator_siren(&mut self) {
-        if self.muted || self.last_interior_view {
+        if self.muted || self.effective_interior_view(self.last_interior_view) {
             return;
         }
         if let Some(clip) = &self.sfx.siren {
@@ -1962,11 +2262,14 @@ impl AudioEngine {
             let listener_atten = ((inv - inv_max) / (1.0 - inv_max)).clamp(0.0, 1.0);
             let gain = (0.80 * self.audio_ini.amp.horn * listener_atten).clamp(0.0, 1.0);
             if gain > 1e-4 {
-                self.play_exterior_one_shot_panned_bus(
+                // Retail `RBR!0x004d5bf0` never calls `0x004d4870` (`1000 Hz` interior LP),
+                // so an active siren stays unfiltered across exterior->interior camera cuts (`A3a-O3-1`).
+                self.play_stage_one_shot_bus(
                     Arc::clone(clip),
                     gain,
                     1.0,
                     0.0,
+                    false,
                     DistanceBus::None,
                 );
             }
@@ -2076,6 +2379,12 @@ impl AudioEngine {
         self.shared_params.set_vehicle_paused(paused);
     }
 
+    /// Returns whether continuous vehicle/stage audio is currently paused.
+    #[must_use]
+    pub const fn vehicle_paused(&self) -> bool {
+        self.vehicle_paused
+    }
+
     /// Plays a crisp retail frontend UI navigation click (`Audio/Frontend/*.wav`) on the UI bus
     /// (unaffected by stage pause, stage restart, or co-driver ducking).
     pub fn play_ui_sfx(&self, kind: UiSfxKind) {
@@ -2123,7 +2432,7 @@ impl AudioEngine {
 
     /// Per-wheel retail `CCarSound::OnSuspensionImpactSignal` (`RBR!0x004ae260` + `0x004d77c0`).
     pub fn trigger_suspension_hit_wheel(&mut self, wheel_idx: usize, intensity: f32) {
-        if self.muted || !self.last_interior_view {
+        if self.muted || !self.effective_interior_view(self.last_interior_view) {
             return;
         }
         let inten = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
@@ -2147,11 +2456,13 @@ impl AudioEngine {
                 let clip = Arc::clone(&self.sfx.impacts_ranged[r_idx]);
                 let ranged_gain = (0.12 + inten * 0.25) * self.audio_ini.amp.suspension;
                 if ranged_gain > 1e-4 {
-                    self.play_exterior_one_shot_panned_bus(
+                    // `A3a-O2-3`: `CCollisionSnd::Ranged` (`0x004b2ed0`) does not call `0x4d4870` (`1000 Hz` LP).
+                    self.play_stage_one_shot_bus(
                         clip,
                         ranged_gain,
                         1.0,
                         pan,
+                        false,
                         DistanceBus::ImpactRanged,
                     );
                 }
@@ -2187,8 +2498,9 @@ impl AudioEngine {
         if intensity < 0.08 {
             return;
         }
+        let eff_interior = self.effective_interior_view(self.last_interior_view);
         let gain = (0.28 + intensity * 0.62)
-            * if self.last_interior_view { 0.90 } else { 1.0 }
+            * if eff_interior { 0.90 } else { 1.0 }
             * self.audio_ini.amp.impacts;
         if kind == ImpactAudioKind::HardWall && !self.sfx.impacts_ranged.is_empty() {
             // Rescale live impact intensity `[0.15..=1.0]` (`RA2-5`: light hits at `0.08..=0.15`
@@ -2202,11 +2514,13 @@ impl AudioEngine {
                 let clip = Arc::clone(&self.sfx.impacts_ranged[idx]);
                 // Retail `RBR!0x004b2fe3`: `SetPitch(1.0f)` (`0x3f800000`), no pitch jitter.
                 let pitch = 1.0;
-                self.play_exterior_one_shot_panned_bus(
+                // `A3a-O2-3`: `CCollisionSnd` (`0x004b2ed0`) does not call `0x4d4870` (`1000 Hz` LP).
+                self.play_stage_one_shot_bus(
                     clip,
                     gain,
                     pitch,
                     pan,
+                    false,
                     DistanceBus::ImpactRanged,
                 );
                 return;
@@ -2249,7 +2563,8 @@ impl AudioEngine {
             Arc::clone(&fallback[idx])
         };
         let pitch = 0.88 + ((idx % 5) as f32) * 0.06;
-        self.play_exterior_one_shot_panned_bus(clip, gain, pitch, pan, dist_bus);
+        // `A3a-O2-3`: `CCollisionSnd` (`0x004b2c50..0x004b2ed0`) does not call `0x4d4870` (`1000 Hz` LP).
+        self.play_stage_one_shot_bus(clip, gain, pitch, pan, false, dist_bus);
     }
 
     /// Triggers a retail birdstrike windscreen impact sound (`Audio/Impact/Glass/birdhit.wav`,
@@ -2265,7 +2580,9 @@ impl AudioEngine {
         let idx = self.next_idx(self.sfx.impacts_birdstrike.len());
         let clip = Arc::clone(&self.sfx.impacts_birdstrike[idx]);
         let gain = (0.78 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
-        self.play_one_shot_panned(clip, gain, 1.0, 0.0);
+        // Retail `RBR!0x004b2ca2..0x004b2cb5` (`A3a-O3-6`): `MinDistance = 3.0 m`, `MaxDistance = 5.0 m`,
+        // no `0x004d4870` interior LP.
+        self.play_stage_one_shot_bus(clip, gain, 1.0, 0.0, false, DistanceBus::Birdstrike);
         true
     }
 
@@ -2282,11 +2599,13 @@ impl AudioEngine {
         }
         let intensity = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
         if let Some(clip) = &self.sfx.water_splash {
-            self.play_exterior_one_shot_panned_bus(
+            // `A3a-O2-3`: `Water` (`0x004d8190`) does not call `0x4d4870` (`1000 Hz` LP).
+            self.play_stage_one_shot_bus(
                 Arc::clone(clip),
                 (0.32 + intensity * 0.50).clamp(0.0, 0.90),
                 0.95,
                 0.0,
+                false,
                 DistanceBus::Tire,
             );
         }
@@ -2310,7 +2629,8 @@ impl AudioEngine {
     /// Provenance: rbr_sse_non4gb:0x004ad490
     pub fn trigger_wiper_stroke_for_view(&mut self, moving_up: bool, interior_view: bool) {
         self.last_interior_view = interior_view;
-        if self.muted || !interior_view {
+        let eff_interior = self.effective_interior_view(interior_view);
+        if self.muted || !eff_interior {
             return;
         }
         if let Some(eng) = &self.sfx.wiper_eng {
@@ -2429,6 +2749,7 @@ impl AudioEngine {
         self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = interior_view;
         self.last_in_replay = false;
+        let eff_interior = self.effective_interior_view(interior_view);
         self.last_throttle = sanitize_f32(inputs.throttle, 0.0).clamp(0.0, 1.0);
 
         let speed_mps = sanitize_f32(vehicle.linear_vel_phys.length(), 0.0).clamp(0.0, 150.0);
@@ -2439,13 +2760,18 @@ impl AudioEngine {
         let mut wheel_slips = [0.0f32; 4];
         let mut wheel_normal_loads_n = [0.0f32; 4];
         let mut wheel_slip_vels_mps = [0.0f32; 4];
+        let mut wheel_hub_speeds_mps = [0.0f32; 4];
+        let mut wheel_surface_ids = [0u8; 4];
+        let mut wheel_bump_vel_mps = [0.0f32; 4];
         let mut wheel_surfaces = [SurfaceAudioClass::Gravel; 4];
         let mut wheel_broken_omega = [0.0f32; 4];
+        let mut wheel_omega_sum = 0.0f32;
         let mut squeek_pan: Option<f32> = None;
 
         for (i, w) in vehicle.wheels.iter().enumerate() {
             let r_eff = sanitize_f32(w.effective_radius_m, 0.315).clamp(0.15, 0.65);
             let omega = sanitize_f32(w.angular_velocity, 0.0).abs();
+            wheel_omega_sum += omega;
             if !vehicle.damage.driveshaft_intact[i] {
                 wheel_broken_omega[i] = omega;
             }
@@ -2453,10 +2779,12 @@ impl AudioEngine {
             let tread_mps = (omega * r_eff).clamp(0.0, 100.0);
             wheel_speeds_kmh[i] = (tread_mps * 3.6).clamp(0.0, 350.0);
             wheel_grounded[i] = w.grounded;
+            wheel_surface_ids[i] = w.surface_id;
+            wheel_bump_vel_mps[i] = sanitize_f32(w.compression_vel, 0.0).clamp(0.0, 50.0);
             wheel_surfaces[i] = SurfaceAudioClass::from_surface_type(wheel_surface_types[i]);
             if w.grounded {
                 grounded += 1;
-                if interior_view
+                if eff_interior
                     && squeek_pan.is_none()
                     && sanitize_f32(w.compression_vel, 0.0).abs() >= 1.0
                 {
@@ -2469,9 +2797,28 @@ impl AudioEngine {
                 let slip_norm = (sr / 0.12).hypot(sa / 0.14).clamp(0.0, 4.0);
                 wheel_slips[i] = slip_norm;
                 wheel_normal_loads_n[i] = sanitize_f32(w.normal_load, 0.0).clamp(0.0, 30_000.0);
-                let v_long_slip = (tread_mps - speed_mps).abs();
-                let v_lat_slip = speed_mps * sa.min(std::f32::consts::FRAC_PI_2).sin();
-                wheel_slip_vels_mps[i] = v_long_slip.hypot(v_lat_slip).clamp(0.0, 150.0);
+                // Exact `RBR!0x00532ae1..0x00532f6c` (`A3a-O5-4`): `[wheel+0x444]` hub ground speed
+                // and `[wheel+0x440]` angular slip velocity `|v_hub_x / R - omega|` in rad/s.
+                let has_live_hub = w.hub_speed_mps.is_finite() && w.hub_speed_mps > 0.0;
+                let hub_mps = if has_live_hub {
+                    w.hub_speed_mps.clamp(0.0, 150.0)
+                } else {
+                    speed_mps
+                };
+                wheel_hub_speeds_mps[i] = hub_mps;
+                // `R1-A3a-2`: When live `VehicleSim` populates `hub_speed_mps > 0` and
+                // `audio_slip_vel_rads >= 0` (including exact `0.0` during pure lateral slide
+                // `v_long = 0, omega = 0` or pure longitudinal rolling), use `w.audio_slip_vel_rads`
+                // directly without overwriting it with total `|v_hub|/R`.
+                let slip_rads = if w.audio_slip_vel_rads.is_finite()
+                    && (w.audio_slip_vel_rads > 0.0
+                        || (has_live_hub && w.audio_slip_vel_rads >= 0.0))
+                {
+                    w.audio_slip_vel_rads
+                } else {
+                    ((hub_mps / r_eff) - omega).abs()
+                };
+                wheel_slip_vels_mps[i] = slip_rads.clamp(0.0, 500.0);
                 slip_sum += (slip_norm * 0.5).clamp(0.0, 1.0);
             }
         }
@@ -2664,7 +3011,7 @@ impl AudioEngine {
                 dc_ambient_slot: self.dc_ambient_slot,
                 service_ambience_level: self.service_ambience_level,
                 surface_class: dominant_surf,
-                interior_view,
+                interior_view: eff_interior,
                 music_mode: self.music_mode,
                 vehicle_paused: self.vehicle_paused,
                 master_volume: if self.muted { 0.0 } else { 0.85 },
@@ -2700,6 +3047,39 @@ impl AudioEngine {
                 battery_health: sanitize_f32(vehicle.damage.battery_health, 1.0).clamp(0.0, 1.0),
                 engine_cam_scale: self.engine_cam_scale,
                 in_replay: false,
+                wheel_surface_ids,
+                wheel_bump_vel_mps,
+                is_rally_school: self.is_rally_school,
+                has_turbo_telemetry: true,
+                turbo_omega_rad_s: if vehicle.has_turbo {
+                    (sanitize_f32(vehicle.turbo_rpm, 0.0).max(0.0)
+                        * (std::f32::consts::TAU / 60.0))
+                        .clamp(0.0, 25_000.0)
+                } else {
+                    0.0
+                },
+                // Exact `RBR!0x00517e51..0x00517e5e` (`R1-A3a-3`): `[0x41954] turbo_load` is
+                // absolute intake pressure in atmospheres (`intake_pressure_pa / 101_300.0`),
+                // NOT pre-clamped `turbo_spool` — `CDXTurbo` clamps only the final product.
+                turbo_load: if vehicle.has_turbo {
+                    sanitize_f32(vehicle.intake_pressure_pa, 101_300.0).max(0.0) / 101_300.0
+                } else {
+                    0.0
+                },
+                has_trans_telemetry: true,
+                trans_omega_in_rad_s: sanitize_f32(vehicle.engine_rpm, 0.0).max(0.0)
+                    * (std::f32::consts::TAU / 60.0),
+                // Exact `RBR!0x004ae640` (`A3a-O5-2`): `[ebp+0x08]` is raw wheel average omega
+                // `[car+0x384]` (NO `* 4.1`), paired with active `GearList[gear].Pinion` and
+                // `FinalDrive.Pinion` (default `9`).
+                trans_omega_out_rad_s: wheel_omega_sum * 0.25,
+                trans_teeth_1: vehicle.trans_gear_pinion_teeth,
+                trans_teeth_2: vehicle.trans_final_drive_pinion_teeth.max(1),
+                // Exact `RBR!0x005093b9..0x005095f1` / `NGP!0x100473b0..0x1004755d` (`R1-A3a-2`):
+                // transmitted clutch torque (`0.0` in Neutral or disengaged clutch), NOT flywheel torque.
+                trans_torque_nm: sanitize_f32(vehicle.transmitted_clutch_torque_nm, 0.0).abs(),
+                has_wheel_hub_speeds: true,
+                wheel_hub_speeds_mps,
             },
             cur_gen,
         );
@@ -2711,6 +3091,7 @@ impl AudioEngine {
         self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = frame.interior_view;
         self.last_in_replay = true;
+        self.vehicle_paused = frame.paused;
         let rpm = sanitize_f32(frame.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
         let throttle = sanitize_f32(frame.throttle, 0.0).clamp(0.0, 1.0);
         let brake = sanitize_f32(frame.brake, 0.0).clamp(0.0, 1.0);
@@ -2734,12 +3115,15 @@ impl AudioEngine {
         let mut wheel_slips = [0.0f32; 4];
         let mut wheel_normal_loads_n = [0.0f32; 4];
         let mut wheel_slip_vels_mps = [0.0f32; 4];
+        let mut wheel_hub_speeds_mps = [0.0f32; 4];
         let mut replay_slip_sum = 0.0f32;
         for i in 0..4 {
             if frame.wheel_grounded[i] {
                 let tread_mps = wheel_speeds_kmh[i] / 3.6;
                 let dv = (tread_mps - speed_mps).abs();
-                wheel_slip_vels_mps[i] = dv.clamp(0.0, 150.0);
+                wheel_hub_speeds_mps[i] = speed_mps;
+                // `A3a-O5-4`: angular slip velocity `|(v_hub_x / R) - omega|` in rad/s.
+                wheel_slip_vels_mps[i] = (dv / 0.315).clamp(0.0, 500.0);
                 let denom = speed_mps.max(tread_mps);
                 let slip_ratio = if denom > 1.5 {
                     (dv / denom).clamp(0.0, 1.5)
@@ -2753,6 +3137,19 @@ impl AudioEngine {
         }
         let replay_tyre_slip = if grounded_cnt > 0 {
             (replay_slip_sum / grounded_cnt as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Exact `RBR!0x004d8290..0x004d831d -> 0x004d7330` (`A3a-O2-4`): `CTireSnd::Update` runs
+        // `IMPACT::GRUS` during Replay mode too (paused only when `[edx+0x728] == 0xa`).
+        let any_gravel_grounded = frame
+            .wheel_grounded
+            .iter()
+            .zip(frame.wheel_surfaces.iter())
+            .any(|(&g, &s)| g && matches!(s, SurfaceAudioClass::Gravel));
+        let replay_gravel_debris_rate = if any_gravel_grounded {
+            (((speed_mps - 3.0) / 26.0).clamp(0.0, 1.0) * (0.45 + replay_tyre_slip * 0.85))
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -2790,7 +3187,7 @@ impl AudioEngine {
                 rain_intensity: self.rain_intensity,
                 wind_ambient: self.wind_ambient,
                 crowd_level: self.crowd_level,
-                gravel_debris_rate: 0.0,
+                gravel_debris_rate: replay_gravel_debris_rate,
                 wall_reflection_l: self.wall_reflection_l,
                 wall_reflection_r: self.wall_reflection_r,
                 refl_dist_l_m: self.refl_dist_l_m,
@@ -2830,6 +3227,37 @@ impl AudioEngine {
                 battery_health: 1.0,
                 engine_cam_scale: self.engine_cam_scale,
                 in_replay: true,
+                wheel_surface_ids: frame.wheel_surface_ids,
+                wheel_bump_vel_mps: frame
+                    .wheel_bump_vel_mps
+                    .map(|v| sanitize_f32(v, 0.0).clamp(0.0, 20.0)),
+                is_rally_school: self.is_rally_school,
+                has_turbo_telemetry: true,
+                turbo_omega_rad_s: if frame.has_turbo {
+                    (((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle) * 13_000.0
+                } else {
+                    0.0
+                },
+                turbo_load: if frame.has_turbo {
+                    let gauge = ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle;
+                    (101_300.0 + gauge * 200_000.0) / 101_300.0
+                } else {
+                    0.0
+                },
+                has_trans_telemetry: true,
+                trans_omega_in_rad_s: rpm * (std::f32::consts::TAU / 60.0),
+                // `A3a-O5-2`: raw wheel avg omega (`speed_mps / 0.315`), per-gear pinion, diff pinion 9.
+                trans_omega_out_rad_s: speed_mps / 0.315,
+                trans_teeth_1: mixer::default_retail_gear_pinion(frame.gear_idx),
+                trans_teeth_2: 9,
+                // `R1-A3a-2`: Neutral (`gear_idx == 1`) transmits zero torque through the gearbox.
+                trans_torque_nm: if frame.gear_idx != 1 && (speed_mps > 0.0 || throttle > 0.0) {
+                    (0.15 + 0.85 * throttle) * 450.0
+                } else {
+                    0.0
+                },
+                has_wheel_hub_speeds: true,
+                wheel_hub_speeds_mps,
             },
             cur_gen,
         );
@@ -2845,7 +3273,9 @@ impl AudioEngine {
         interior_view: bool,
         paused: bool,
     ) {
-        let kmh = sanitize_f32(speed_mps, 0.0).clamp(0.0, 150.0) * 3.6;
+        // `A3a-O1-1`: Match `update_replay_frame` (`speed_mps.abs()`) so reverse speed does not
+        // zero `wheel_speeds_kmh` while `speed_mps` is `10.0` (which caused false locked-wheel skids).
+        let kmh = sanitize_f32(speed_mps, 0.0).abs().clamp(0.0, 150.0) * 3.6;
         self.update_replay_frame(&ReplayAudioFrame {
             engine_rpm,
             throttle,
@@ -2866,6 +3296,8 @@ impl AudioEngine {
             all_wheels_offroad: false,
             door_open_l: false,
             door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
         });
     }
 
@@ -2967,7 +3399,7 @@ impl AudioEngine {
                     // `audio.ini[AMP::SOUNDS].ImpactScreams` (0.5).
                     if !self.last_in_replay
                         && self.music_mode != MusicMode::Replay
-                        && self.last_interior_view
+                        && self.effective_interior_view(self.last_interior_view)
                         && !self.sfx.impact_speech.is_empty()
                     {
                         let inten = sanitize_f32(*intensity, 0.5).clamp(0.25, 1.0);
@@ -2994,7 +3426,7 @@ impl AudioEngine {
                         let cur_gen = self.mailbox.current_generation();
                         self.shared_params
                             .store_gear_with_gen(cur_gen, *new_gear as i32);
-                    } else if self.last_interior_view {
+                    } else if self.effective_interior_view(self.last_interior_view) {
                         // Retail `RBR!0x004d34a0` (`rbr_dx_transmission_play_gear_change`):
                         // interior camera only, `[CAR::TRANSMISSION]` `GearChange1..3` (`0x004d3320`),
                         // 2D non-attenuated (`DistanceBus::None`, `exterior_origin: false`) on
@@ -3030,19 +3462,20 @@ impl AudioEngine {
                         .is_some_and(FmodOneShotBank::has_blowoff_event)
                     {
                         self.mailbox.push_bounded(AudioCommand::TriggerFmodBlowoff {
-                            interior: self.last_interior_view,
+                            interior: self.effective_interior_view(self.last_interior_view),
                             intensity: inten,
                             draw,
                         });
                     } else if !self.sfx.bov.is_empty() {
                         let idx = self.next_idx(self.sfx.bov.len());
                         let clip = Arc::clone(&self.sfx.bov[idx]);
+                        // `A3a-O2-3`: `BlowOffValve` (`0x004d3cb0`) does not call `0x4d4870` (`1000 Hz` LP).
                         self.play_stage_one_shot_bus(
                             clip,
                             0.42 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.blow_off_valve,
                             1.0,
                             0.0,
-                            true,
+                            false,
                             DistanceBus::BlowOffValve,
                         );
                     }
@@ -3062,7 +3495,7 @@ impl AudioEngine {
                             // matching 114/122 `event:/backfire_*` PMLO gates across all 57 banks).
                             let daemon_intensity = (0.9 + 0.1 * inten).clamp(0.9, 1.0);
                             self.mailbox.push_bounded(AudioCommand::TriggerFmodBackfire {
-                                interior: self.last_interior_view,
+                                interior: self.effective_interior_view(self.last_interior_view),
                                 intensity: daemon_intensity,
                                 throttle: self.last_throttle,
                                 draw,
@@ -3081,12 +3514,13 @@ impl AudioEngine {
                             let clip = Arc::clone(&self.sfx.exhaust_pops[idx]);
                             let gain = self.audio_ini.amp.exhaust_pop.clamp(0.0, 2.0);
                             if gain > 1e-4 {
+                                // `A3a-O2-3`: `ExhaustPop` (`0x004af280`) does not call `0x4d4870`.
                                 self.play_stage_one_shot_bus(
                                     clip,
                                     gain,
                                     (0.5 * inten + 0.75).clamp(0.75, 1.25),
                                     0.0,
-                                    true,
+                                    false,
                                     DistanceBus::ExhaustPop,
                                 );
                             }
@@ -3098,12 +3532,13 @@ impl AudioEngine {
                         {
                             let idx = self.next_idx(self.sfx.bangs.len());
                             let clip = Arc::clone(&self.sfx.bangs[idx]);
+                            // `A3a-O2-3`: `ExhaustBang` (`0x004af3f0`) does not call `0x4d4870`.
                             self.play_stage_one_shot_bus(
                                 clip,
                                 0.95 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.bang,
                                 1.0,
                                 0.0,
-                                true,
+                                false,
                                 DistanceBus::ExhaustPop,
                             );
                         }
@@ -3153,13 +3588,11 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.dc_ambient_slot = 0;
-        self.shared_params
-            .dc_ambient_slot
-            .store(0, Ordering::Relaxed);
+        self.shared_params.set_dc_ambient_slot(0);
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
-        self.shared_params.in_replay.store(false, Ordering::Relaxed);
+        self.shared_params.set_in_replay(false);
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
@@ -3188,13 +3621,11 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.dc_ambient_slot = 0;
-        self.shared_params
-            .dc_ambient_slot
-            .store(0, Ordering::Relaxed);
+        self.shared_params.set_dc_ambient_slot(0);
         self.crunch_pulse_frames = 0;
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
-        self.shared_params.in_replay.store(false, Ordering::Relaxed);
+        self.shared_params.set_in_replay(false);
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
     }
@@ -3432,10 +3863,6 @@ impl AudioEngine {
 
     fn play_one_shot(&self, clip: Arc<AudioClip>, gain: f32, pitch: f32) {
         self.play_one_shot_on_bus(clip, gain, pitch, 0.0, VoiceBus::Stage);
-    }
-
-    fn play_one_shot_panned(&self, clip: Arc<AudioClip>, gain: f32, pitch: f32, pan: f32) {
-        self.play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
     }
 
     fn play_exterior_one_shot_panned_bus(
@@ -3823,11 +4250,10 @@ fn load_ambient_clips(
         .map(|d| ServiceSfxIni::from_ini(&d))
         .unwrap_or_default();
 
-    let water_normal = load_clip_opt(&game_root.join("Audio/Surfaces/Normal/normwater.wav"))
-        .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
+    // Retail `CTireSnd` (`RBR!0x004d69a0`, `A3a-O4-8`) loads ONLY `[TIRE::SURFACES] SkidWater`;
+    // `RichardBurnsRally_SSE.exe` has 0 references to `normwater.wav`.
     let water_skid = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
-        .or_else(|| load_dat_clip(dat, "surfaces/skid/skidwater.wav"))
-        .or_else(|| water_normal.clone());
+        .or_else(|| load_dat_clip(dat, "surfaces/skid/skidwater.wav"));
     let wall_scrape = load_clip_opt(&game_root.join("Audio/Impact/Addon/skrynkel.wav"))
         .or_else(|| load_dat_clip(dat, "impact/addon/skrynkel.wav"));
     let gear_grind = load_clip_opt(&game_root.join("Plugins/RBRControls/Shifter_Error.wav"))
@@ -3841,8 +4267,9 @@ fn load_ambient_clips(
         .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
         .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/wind.wav")))
         .or_else(|| load_dat_clip(dat, "ambient/wind.wav"));
-    let crowd = load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav"))
-        .or_else(|| load_dat_clip(dat, "ambient/crowd.wav"));
+    // Retail `RichardBurnsRally_SSE.exe` has 0 references to `ambient/crowd.wav` (`A3a-O3-9`;
+    // only `DirectorsCut.dll` plays its own `crowd1.wav` ambient loop).
+    let crowd = None;
 
     // Ambient forest birds (`Audio/Ambient/europe.ini`, loose RSF overrides `audio.dat`!).
     let mut birds = Vec::new();
@@ -3960,9 +4387,10 @@ fn load_ambient_clips(
     }
     let music_replay_stereo = music_replay_tracks.first().cloned();
 
-    let mut gravel_pings = load_dat_dir_clips(dat, "impact/grus", ".wav", 8);
+    // `A3a-O1-5`: Loose VFS priority before `audio.dat`, preserving all 21 `[IMPACT::GRUS]` `Snd0..Snd20` clips.
+    let mut gravel_pings = load_dir_wavs(&game_root.join("Audio/Impact/Grus"), 21);
     if gravel_pings.is_empty() {
-        gravel_pings = load_dir_wavs(&game_root.join("Audio/Impact/Grus"), 8);
+        gravel_pings = load_dat_dir_clips(dat, "impact/grus", ".wav", 21);
     }
 
     // Retail `RBR!0x004ace10` (all 7 `Audio/Impact/Offroad/01..07.wav` clips) &
@@ -4051,7 +4479,6 @@ fn load_ambient_clips(
 
     (
         AmbientAudioClips {
-            water_normal,
             water_skid,
             wall_scrape,
             gear_grind,
@@ -4086,9 +4513,9 @@ fn load_ambient_clips(
     )
 }
 
-/// Loads shipped `Plugins/DirectorsCut/data/sounds/{heli1,heli2,crowd1}.wav` (`0x10086b30`)
-/// into mono `AudioClip`s for zero-allocation looping playback in `MixerState`.
-fn load_dc_ambient_clips(game_root: &Path) -> [Option<Arc<AudioClip>>; 3] {
+/// Loads shipped `Plugins/DirectorsCut/data/sounds/{heli1,heli2,crowd1}.wav` (`0x10086b30`,
+/// `A3a-O1-2`) in native stereo for zero-allocation full-file looping playback in `MixerState`.
+fn load_dc_ambient_clips(game_root: &Path) -> [Option<Arc<StereoAudioClip>>; 3] {
     const NAMES: [&str; 3] = ["heli1.wav", "heli2.wav", "crowd1.wav"];
     let Some(dir) = rbr_formats::vfs::resolve_path_ci(game_root, "Plugins/DirectorsCut/data/sounds")
     else {
@@ -4097,7 +4524,7 @@ fn load_dc_ambient_clips(game_root: &Path) -> [Option<Arc<AudioClip>>; 3] {
     NAMES.map(|name| {
         let p = rbr_formats::vfs::resolve_path_ci(&dir, name)?;
         let bytes = std::fs::read(&p).ok()?;
-        let clip = decoder::decode_wav(&bytes).ok()?;
+        let clip = decoder::decode_wav_stereo(&bytes).ok()?;
         Some(Arc::new(clip))
     })
 }
@@ -4121,11 +4548,16 @@ fn load_sound_effect_bank(
             .map(|d| ImpactSoundIni::from_ini(&d))
             .unwrap_or_default();
 
+    // `A3a-O1-5`: Loose `Audio/Game/*.wav` first, falling back to packed `audio.dat` (`game/*.wav`).
     let countdown = [
-        load_clip_opt(&game_root.join("Audio/Game/Go.wav")),
-        load_clip_opt(&game_root.join("Audio/Game/One.wav")),
-        load_clip_opt(&game_root.join("Audio/Game/Two.wav")),
-        load_clip_opt(&game_root.join("Audio/Game/Three.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/Go.wav"))
+            .or_else(|| load_dat_clip(dat, "game/go.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/One.wav"))
+            .or_else(|| load_dat_clip(dat, "game/one.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/Two.wav"))
+            .or_else(|| load_dat_clip(dat, "game/two.wav")),
+        load_clip_opt(&game_root.join("Audio/Game/Three.wav"))
+            .or_else(|| load_dat_clip(dat, "game/three.wav")),
     ];
     let countdown_fallback = [
         Arc::new(AudioClip::synth_chime(sample_rate, &[880.0], 0.28)),
@@ -4152,6 +4584,8 @@ fn load_sound_effect_bank(
         .collect();
 
     let mut bov = Vec::new();
+    // Exact `RBR!0x004d3b30..0x004d3bba` (`A3a-O2-5`): loads `[CAR::OTHER] Valve` (`BlowOffValve.wav`)
+    // exclusively (`BlowOffValve2.wav` has 0 references in `RichardBurnsRally_SSE.exe` and `NGP.dll`).
     if let Some(p) = &effects_ini.blow_off_valve
         && let Some(c) = load_audio_rel(game_root, dat, p, "wav")
     {
@@ -4160,9 +4594,6 @@ fn load_sound_effect_bank(
     if bov.is_empty()
         && let Some(c) = load_audio_rel(game_root, dat, "Audio/Cars/Effects/BlowOffValve", "wav")
     {
-        bov.push(c);
-    }
-    if let Some(c) = load_audio_rel(game_root, dat, "Audio/Cars/Effects/BlowOffValve2", "wav") {
         bov.push(c);
     }
     if bov.is_empty() {
@@ -4580,7 +5011,11 @@ fn f32_to_i32(sample: f32) -> i32 {
 /// Zero-allocation RT callback helper for `SampleFormat::I32` (`S32_LE` Linux ALSA/PipeWire USB DACs
 /// and HDMI/DP audio sinks).
 pub fn mix_into_i32_zero_alloc(mixer: &mut MixerState, data: &mut [i32], channels: usize) {
-    if channels == 0 || data.is_empty() {
+    if data.is_empty() {
+        return;
+    }
+    if channels == 0 {
+        data.fill(0);
         return;
     }
     const STACK_SAMPLES: usize = 512;
@@ -5573,6 +6008,8 @@ mod tests {
             all_wheels_offroad: false,
             door_open_l: false,
             door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
         });
         let (loaded, _) = ae.shared_params.load_with_gen();
         assert!(!loaded.engine_running, "replay engine must mute below engine_min_rpm");
@@ -6617,24 +7054,25 @@ OutsideVolume = 0.0
         assert_eq!(evp.get("car_speed"), 95.0);
         assert_eq!(evp.get("speed"), 0.0);
 
-        // A3-O4-4: retail `cam_scale` ratios Interior/Bumper/Bonnet (0.65) > FreeFly/TV/Heli (0.125) > Chase/ChaseFar (0.05).
+        // A3a-O5-1 (`RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` `[esi+0x1d8]`):
+        // cameras `0..=8` (Interior, Chase, TV, FreeFly, Heli) use `1.0`, cameras `>= 9` use `0.8`.
         let p_int = AudioVehicleParams {
             interior_view: true,
             ..Default::default()
         };
-        let p_tv = AudioVehicleParams {
+        let p_drive = AudioVehicleParams {
             interior_view: false,
-            engine_cam_scale: 0.125,
+            engine_cam_scale: 1.0,
             ..Default::default()
         };
-        let p_chase = AudioVehicleParams {
+        let p_ext9 = AudioVehicleParams {
             interior_view: false,
-            engine_cam_scale: 0.05,
+            engine_cam_scale: 0.8,
             ..Default::default()
         };
-        assert!((mixer::retail_engine_cam_scale(&p_int) - 0.65).abs() < 1e-6);
-        assert!((mixer::retail_engine_cam_scale(&p_tv) - 0.125).abs() < 1e-6);
-        assert!((mixer::retail_engine_cam_scale(&p_chase) - 0.05).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_int) - 1.0).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_drive) - 1.0).abs() < 1e-6);
+        assert!((mixer::retail_engine_cam_scale(&p_ext9) - 0.8).abs() < 1e-6);
 
         // A3-R4-BLK-1 + parked replay leads:
         // - `update_replay_frame` sets `in_replay = true` (even when `music_mode == Off`) and
@@ -6805,5 +7243,535 @@ OutsideVolume = 0.0
         eng.dc_ambient_slot = 3;
         eng.reset_stage_audio_for_state(&st);
         assert_eq!(eng.shared_params.dc_ambient_slot.load(Ordering::Relaxed), 0);
+
+        // REG-A3a-3 (`A3a-O1-1`): `AudioEngine::update_replay` uses `speed_mps.abs()` for
+        // `wheel_speeds_kmh` so reversing (`-10.0 m/s`) does not create false locked-wheel slip.
+        eng.update_replay(2000.0, 0.2, -10.0, false, false);
+        let (snap, _) = eng.shared_params.load_with_gen();
+        assert!(
+            (snap.speed_mps - 10.0).abs() < 1e-4,
+            "REG-A3a-3: update_replay(-10 m/s) must publish speed_mps=10.0, got {}",
+            snap.speed_mps
+        );
+        assert!(
+            snap.wheel_speeds_kmh.iter().all(|&w| (w - 36.0).abs() < 1e-3),
+            "REG-A3a-3: update_replay(-10 m/s) must publish wheel_speeds_kmh=[36.0; 4], got {:?}",
+            snap.wheel_speeds_kmh
+        );
+        assert!(
+            snap.wheel_slips.iter().all(|&s| s.abs() < 1e-3),
+            "REG-A3a-3: update_replay(-10 m/s) must publish zero wheel_slips, got {:?}",
+            snap.wheel_slips
+        );
+
+        // REG-A3a-2 (`A3a-O1-5`): `gravel_pings` loads loose-first up to 21 clips (falling back to
+        // all 21 in `audio.dat`), and `countdown` falls back to `audio.dat` (`game/{go,one,two,three}.wav`)
+        // when loose `Audio/Game/*.wav` files are absent.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let dat_path = root.join("audio.dat");
+        if dat_path.is_file() {
+            let dat_bytes = std::fs::read(&dat_path).expect("read audio.dat");
+            let archive = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+            let tmp_empty = std::env::temp_dir().join(format!(
+                "rbr_reg_a3a_2_empty_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_empty);
+            std::fs::create_dir_all(&tmp_empty).unwrap();
+
+            let (amb_dat, _, _, _) =
+                load_ambient_clips(&tmp_empty, Some((&dat_bytes, &archive)), None);
+            assert_eq!(
+                amb_dat.gravel_pings.len(),
+                21,
+                "REG-A3a-2: audio.dat fallback must load all 21 gravel_pings (not capped at 8)"
+            );
+            let sfx_dat = load_sound_effect_bank(&tmp_empty, Some((&dat_bytes, &archive)), 48_000, "E");
+            assert!(
+                sfx_dat.countdown.iter().all(Option::is_some),
+                "REG-A3a-2: countdown must load Go/One/Two/Three.wav from audio.dat when loose files are absent"
+            );
+
+            // Loose `Audio/Impact/Grus/*.wav` (12 clips > old cap 8) must take precedence over `audio.dat`.
+            let grus_dir = tmp_empty.join("Audio/Impact/Grus");
+            std::fs::create_dir_all(&grus_dir).unwrap();
+            let sample_wav = archive
+                .find_by_path_suffix("impact/grus/01.wav")
+                .or_else(|| archive.find_by_path_suffix("game/go.wav"))
+                .and_then(|e| archive.entry_bytes(&dat_bytes, e))
+                .expect("sample wav in audio.dat");
+            for idx in 1..=12u32 {
+                std::fs::write(grus_dir.join(format!("{idx:02}.wav")), sample_wav).unwrap();
+            }
+            let (amb_loose, _, _, _) =
+                load_ambient_clips(&tmp_empty, Some((&dat_bytes, &archive)), None);
+            assert_eq!(
+                amb_loose.gravel_pings.len(),
+                12,
+                "REG-A3a-2: loose Audio/Impact/Grus (12 clips) must override audio.dat (21) and exceed cap 8"
+            );
+            let _ = std::fs::remove_dir_all(&tmp_empty);
+        }
+    }
+
+    #[test]
+    fn full_game_outer_r2_a3a_1_4_5_osnd_incar_replay_gravel_and_bov_bank() {
+        // A3a-O2-1: `AudioEngine::effective_interior_view` honors `force_in_car_sound` in live
+        // driving and ignores it in Replay (`last_in_replay == true` or `music_mode == Replay`).
+        let mut engine = AudioEngine::new(Path::new(""), "test", true);
+        let gains = AudioMixerGains {
+            force_in_car_sound: true,
+            ..AudioMixerGains::default()
+        };
+        engine.set_mixer_gains(gains);
+        engine.last_in_replay = false;
+        engine.music_mode = MusicMode::Off;
+        assert!(
+            engine.effective_interior_view(false),
+            "A3a-O2-1: OSND_INCAR must force effective_interior_view(false) -> true during live driving"
+        );
+        engine.last_in_replay = true;
+        assert!(
+            !engine.effective_interior_view(false),
+            "A3a-O2-1: OSND_INCAR must NOT force effective_interior_view during Replay"
+        );
+
+        // A3a-O2-4: `update_replay_frame` computes nonzero `gravel_debris_rate` on gravel surface
+        // instead of hardcoding 0.0 (`CTireSnd::Update` `0x4d8290` stays active in Replay).
+        let rf = ReplayAudioFrame {
+            engine_rpm: 3500.0,
+            throttle: 0.6,
+            brake: 0.0,
+            speed_mps: 22.0,
+            gear_idx: 3,
+            interior_view: false,
+            wheel_grounded: [true; 4],
+            wheel_speeds_kmh: [85.0; 4],
+            wheel_surfaces: [SurfaceAudioClass::Gravel; 4],
+            camera_distance_m: 10.0,
+            ..ReplayAudioFrame::default()
+        };
+        engine.update_replay_frame(&rf);
+        let (snap, _) = engine.shared_params.load_with_gen();
+        assert!(
+            snap.gravel_debris_rate > 0.1,
+            "A3a-O2-4: gravel replay at 22 m/s must publish nonzero gravel_debris_rate, got {}",
+            snap.gravel_debris_rate
+        );
+
+        // A3a-O2-5: `load_sound_effect_bank` loads `[CAR::OTHER].Valve` (`BlowOffValve.wav`)
+        // exclusively and never appends unused `BlowOffValve2.wav`.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let dat_path = root.join("audio.dat");
+        if dat_path.is_file() {
+            let dat_bytes = std::fs::read(&dat_path).expect("read audio.dat");
+            let archive = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+            let sfx = load_sound_effect_bank(&root, Some((&dat_bytes, &archive)), 48_000, "E");
+            assert_eq!(
+                sfx.bov.len(),
+                1,
+                "A3a-O2-5: legacy bov bank must contain only [CAR::OTHER].Valve (1 clip, excluding unused BlowOffValve2.wav), got {}",
+                sfx.bov.len()
+            );
+        }
+    }
+
+    #[test]
+    fn full_game_outer_r3_a3a_1_2_6_siren_replay_pause_and_birdstrike() {
+        let mut engine = AudioEngine::new(Path::new(""), "test", true);
+
+        // A3a-O3-2: `update_replay_frame` MUST propagate `frame.paused` into `self.vehicle_paused`.
+        let mut rf = ReplayAudioFrame {
+            engine_rpm: 3000.0,
+            paused: true,
+            ..ReplayAudioFrame::default()
+        };
+        engine.update_replay_frame(&rf);
+        assert!(
+            engine.vehicle_paused,
+            "A3a-O3-2: update_replay_frame(paused=true) must sync self.vehicle_paused"
+        );
+        rf.paused = false;
+        engine.update_replay_frame(&rf);
+        assert!(
+            !engine.vehicle_paused,
+            "A3a-O3-2: update_replay_frame(paused=false) must clear self.vehicle_paused"
+        );
+
+        // A3a-O3-1: `trigger_spectator_siren` must push a 2D one-shot (`exterior_origin == false`)
+        // so interior cameras do not attenuate it through the 1000 Hz cabin low-pass.
+        let dc = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.5; 256],
+        });
+        engine.sfx.siren = Some(Arc::clone(&dc));
+        engine.sfx.impacts_birdstrike = vec![Arc::clone(&dc)];
+        engine.trigger_spectator_siren();
+        {
+            let mut inner = engine.mailbox.inner.lock().expect("lock mailbox");
+            let (_, cmd) = inner.queue.pop_back().expect("siren enqueued");
+            let AudioCommand::PlayOneShot {
+                exterior_origin, ..
+            } = cmd
+            else {
+                panic!("expected PlayOneShot for siren");
+            };
+            assert!(
+                !exterior_origin,
+                "A3a-O3-1: spectator siren must have exterior_origin=false (2D unattenuated)"
+            );
+        }
+
+        // A3a-O3-6: `trigger_birdstrike` must tag `DistanceBus::Birdstrike` (`3..5 m` rolloff).
+        assert!(engine.trigger_birdstrike(2));
+        {
+            let mut inner = engine.mailbox.inner.lock().expect("lock mailbox");
+            let (_, cmd) = inner.queue.pop_back().expect("birdstrike enqueued");
+            let AudioCommand::PlayOneShot { distance_bus, .. } = cmd else {
+                panic!("expected PlayOneShot for birdstrike");
+            };
+            assert_eq!(
+                distance_bus,
+                crate::mixer::DistanceBus::Birdstrike,
+                "A3a-O3-6: birdstrike must route through DistanceBus::Birdstrike"
+            );
+        }
+
+        // R2-A3a-1: Concurrent writer/reader stress test verifying zero cross-field tears across
+        // `AtomicVehicleParams` seqlock (`store_with_gen` vs `try_load_with_gen`).
+        {
+            let snap_a = AudioVehicleParams {
+                gear_idx: 2,
+                in_replay: false,
+                interior_view: true,
+                has_turbo_telemetry: true,
+                turbo_load: 2.25,
+                trans_torque_nm: 420.0,
+                wheel_surface_ids: [17, 17, 17, 17],
+                is_rally_school: true,
+                ..AudioVehicleParams::default()
+            };
+            let snap_b = AudioVehicleParams {
+                gear_idx: 5,
+                in_replay: true,
+                interior_view: false,
+                has_turbo_telemetry: false,
+                turbo_load: 0.25,
+                trans_torque_nm: 55.0,
+                wheel_surface_ids: [97, 97, 97, 97],
+                is_rally_school: false,
+                ..AudioVehicleParams::default()
+            };
+            let shared = Arc::new(AtomicVehicleParams::new(snap_a));
+            let done = Arc::new(AtomicBool::new(false));
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let w_shared = Arc::clone(&shared);
+            let w_done = Arc::clone(&done);
+            let w_start = Arc::clone(&start);
+            let writer = std::thread::spawn(move || {
+                w_start.wait();
+                for i in 0..25_000u64 {
+                    if (i & 1) == 0 {
+                        w_shared.store_with_gen(snap_b, 1);
+                    } else {
+                        w_shared.store_with_gen(snap_a, 2);
+                    }
+                }
+                w_done.store(true, Ordering::Release);
+            });
+            start.wait();
+            let mut consistent_reads = 0usize;
+            while !done.load(Ordering::Acquire) || consistent_reads < 64 {
+                if let Some((p, _)) = shared.try_load_with_gen() {
+                    let is_a = p.gear_idx == 2
+                        && !p.in_replay
+                        && p.interior_view
+                        && p.has_turbo_telemetry
+                        && (p.turbo_load - 2.25).abs() < 1e-5
+                        && (p.trans_torque_nm - 420.0).abs() < 1e-4
+                        && p.wheel_surface_ids == [17; 4]
+                        && p.is_rally_school;
+                    let is_b = p.gear_idx == 5
+                        && p.in_replay
+                        && !p.interior_view
+                        && !p.has_turbo_telemetry
+                        && (p.turbo_load - 0.25).abs() < 1e-5
+                        && (p.trans_torque_nm - 55.0).abs() < 1e-4
+                        && p.wheel_surface_ids == [97; 4]
+                        && !p.is_rally_school;
+                    assert!(
+                        is_a || is_b,
+                        "R2-A3a-1: observed cross-field torn read in AtomicVehicleParams: gear={} replay={} int={} turbo_tel={} turbo_load={} trans={} sids={:?} school={}",
+                        p.gear_idx,
+                        p.in_replay,
+                        p.interior_view,
+                        p.has_turbo_telemetry,
+                        p.turbo_load,
+                        p.trans_torque_nm,
+                        p.wheel_surface_ids,
+                        p.is_rally_school
+                    );
+                    consistent_reads += 1;
+                }
+            }
+            writer.join().expect("seqlock writer thread");
+            assert!(consistent_reads >= 64);
+        }
+
+        // R3-A3a-1: `set_engine_idle_rpm` and `set_engine_cam_scale` must publish through
+        // `params_seq` seqlock (each advancing `params_seq` by `+2`), never raw `Relaxed` bypass.
+        {
+            let mut ae = AudioEngine::new(Path::new("/nonexistent"), "", true);
+            let s0 = ae.shared_params.params_seq.load(Ordering::Acquire);
+            ae.set_engine_idle_rpm(1200.0);
+            let s1 = ae.shared_params.params_seq.load(Ordering::Acquire);
+            assert_eq!(s1, s0 + 2, "R3-A3a-1: set_engine_idle_rpm must advance params_seq by 2");
+            assert!((ae.shared_params.load_with_gen().0.engine_min_rpm - 900.0).abs() < 1e-3);
+            ae.set_engine_cam_scale(0.65);
+            let s2 = ae.shared_params.params_seq.load(Ordering::Acquire);
+            assert_eq!(s2, s1 + 2, "R3-A3a-1: set_engine_cam_scale must advance params_seq by 2");
+            assert!((ae.shared_params.load_with_gen().0.engine_cam_scale - 0.65).abs() < 1e-5);
+        }
+
+        // R3-A3a-2: Concurrent `&self` callers to `set_mixer_gains` and `set_car_audio_extras`
+        // must serialize safely on the producer side without corrupting `seq` (odd-stranding or
+        // lost updates) or producing cross-field torn reads on the wait-free RT reader side.
+        {
+            let eng = Arc::new(AudioEngine::new(Path::new("/nonexistent"), "", true));
+            let gains_a = AudioMixerGains {
+                engine: 0.25,
+                codriver: 0.25,
+                effects: 0.25,
+                music: 0.25,
+                tyres: 0.25,
+                replay_music: 0.25,
+                force_in_car_sound: false,
+            };
+            let gains_b = AudioMixerGains {
+                engine: 0.85,
+                codriver: 0.85,
+                effects: 0.85,
+                music: 0.85,
+                tyres: 0.85,
+                replay_music: 0.85,
+                force_in_car_sound: true,
+            };
+            let extras_a = CarAudioExtras {
+                radiator_leak_01: 0.2,
+                wheel_broken_omega: [10.0; 4],
+                dogring_rattle_freq_hz: 110.0,
+                dogring_rattle_vol: 0.2,
+            };
+            let extras_b = CarAudioExtras {
+                radiator_leak_01: 0.9,
+                wheel_broken_omega: [75.0; 4],
+                dogring_rattle_freq_hz: 320.0,
+                dogring_rattle_vol: 0.9,
+            };
+            eng.set_mixer_gains(gains_a);
+            eng.set_car_audio_extras(extras_a);
+            let mg_seq0 = eng.shared_params.mixer_gains_seq.load(Ordering::Acquire);
+            let ex_seq0 = eng.shared_params.car_extras_seq.load(Ordering::Acquire);
+            let iters = 10_000u64;
+            let bar = Arc::new(std::sync::Barrier::new(3));
+            let done = Arc::new(AtomicBool::new(false));
+            let w1 = {
+                let eng = Arc::clone(&eng);
+                let bar = Arc::clone(&bar);
+                std::thread::spawn(move || {
+                    bar.wait();
+                    for _ in 0..iters {
+                        eng.set_mixer_gains(gains_a);
+                        eng.set_car_audio_extras(extras_a);
+                    }
+                })
+            };
+            let w2 = {
+                let eng = Arc::clone(&eng);
+                let bar = Arc::clone(&bar);
+                std::thread::spawn(move || {
+                    bar.wait();
+                    for _ in 0..iters {
+                        eng.set_mixer_gains(gains_b);
+                        eng.set_car_audio_extras(extras_b);
+                    }
+                })
+            };
+            bar.wait();
+            let mut checked = 0usize;
+            while !done.load(Ordering::Acquire) {
+                if let Some(g) = eng.shared_params.try_load_mixer_gains() {
+                    let is_a = (g.engine - 0.25).abs() < 1e-5
+                        && (g.replay_music - 0.25).abs() < 1e-5
+                        && !g.force_in_car_sound;
+                    let is_b = (g.engine - 0.85).abs() < 1e-5
+                        && (g.replay_music - 0.85).abs() < 1e-5
+                        && g.force_in_car_sound;
+                    assert!(is_a || is_b, "R3-A3a-2: torn mixer_gains read: {g:?}");
+                    checked += 1;
+                }
+                if let Some(e) = eng.shared_params.try_load_car_extras() {
+                    let is_a = (e.radiator_leak_01 - 0.2).abs() < 1e-5
+                        && (e.dogring_rattle_vol - 0.2).abs() < 1e-5
+                        && (e.wheel_broken_omega[3] - 10.0).abs() < 1e-4;
+                    let is_b = (e.radiator_leak_01 - 0.9).abs() < 1e-5
+                        && (e.dogring_rattle_vol - 0.9).abs() < 1e-5
+                        && (e.wheel_broken_omega[3] - 75.0).abs() < 1e-4;
+                    assert!(is_a || is_b, "R3-A3a-2: torn car_extras read: {e:?}");
+                    checked += 1;
+                }
+                if checked >= 200 && w1.is_finished() && w2.is_finished() {
+                    done.store(true, Ordering::Release);
+                }
+            }
+            w1.join().expect("mpsc writer 1");
+            w2.join().expect("mpsc writer 2");
+            let mg_seq1 = eng.shared_params.mixer_gains_seq.load(Ordering::Acquire);
+            let ex_seq1 = eng.shared_params.car_extras_seq.load(Ordering::Acquire);
+            assert_eq!(
+                mg_seq1,
+                mg_seq0 + 4 * iters,
+                "R3-A3a-2: concurrent set_mixer_gains lost/corrupted seq ({mg_seq0} -> {mg_seq1})"
+            );
+            assert_eq!(
+                ex_seq1,
+                ex_seq0 + 4 * iters,
+                "R3-A3a-2: concurrent set_car_audio_extras lost/corrupted seq ({ex_seq0} -> {ex_seq1})"
+            );
+            // Must never hang on even seq.
+            let _ = eng.mixer_gains();
+        }
+    }
+
+    #[test]
+    fn outer_r5_r1_a3a_2_4_live_and_replay_trans_pinions_and_wheel_kinematics() {
+        // `R1-A3a-2` & `R1-A3a-4`: Verify `update_vehicle_spatial` & `update_replay_frame`
+        // plumb `trans_omega_out_rad_s` (raw wheel avg omega, NO `* 4.1`), `trans_teeth_{1,2}`
+        // (including Neutral `0` and custom final-drive pinion), `has_wheel_hub_speeds`,
+        // `wheel_hub_speeds_mps`, `wheel_slip_vels_mps` (rad/s), AND preserve exact `0.0`
+        // `audio_slip_vel_rads` on pure lateral slide (`hub_speed_mps = 20, omega = 0`)!
+        let mut eng = AudioEngine::new(&PathBuf::from("nonexistent"), "synthetic", true);
+        let mut vs = rbr_physics::VehicleState {
+            gear_idx: 2,
+            trans_gear_pinion_teeth: 12,
+            trans_final_drive_pinion_teeth: 63,
+            engine_rpm: 3600.0,
+            ..rbr_physics::VehicleState::default()
+        };
+        vs.linear_vel_phys = glam::Vec3::new(20.0, 0.0, 0.0); // pure lateral slide at 20 m/s
+        for w in &mut vs.wheels {
+            w.grounded = true;
+            w.effective_radius_m = 0.315;
+            w.angular_velocity = 0.0;
+            w.hub_speed_mps = 20.0;
+            w.audio_slip_vel_rads = 0.0; // exact retail `|v_long/R - omega| = 0`
+        }
+        // Wheel 0 spinning at 40 rad/s while grounded -> avg_wheel_omega = 10 rad/s:
+        vs.wheels[0].angular_velocity = 40.0;
+        vs.wheels[0].audio_slip_vel_rads = 40.0;
+        eng.update_vehicle_spatial(
+            &vs,
+            &rbr_physics::CarInputs::default(),
+            [rbr_physics::SurfaceType::Gravel; 4],
+            true,
+            0.0,
+            0.0,
+            0.0,
+            [0.0; 4],
+        );
+        let (p_live, _) = eng.shared_params.load_with_gen();
+        assert!(p_live.has_wheel_hub_speeds, "R1-A3a-4: live update must set has_wheel_hub_speeds");
+        assert!(
+            (p_live.wheel_hub_speeds_mps[1] - 20.0).abs() < 1e-3,
+            "R1-A3a-4: live hub_speed_mps must propagate (got {})",
+            p_live.wheel_hub_speeds_mps[1]
+        );
+        assert!(
+            p_live.wheel_slip_vels_mps[1].abs() < 1e-4,
+            "R1-A3a-2: pure lateral slide with audio_slip_vel_rads == 0.0 must stay 0.0 (not |v_hub|/R = 63.5), got {}",
+            p_live.wheel_slip_vels_mps[1]
+        );
+        assert!(
+            (p_live.wheel_slip_vels_mps[0] - 40.0).abs() < 1e-3,
+            "R1-A3a-4: live audio_slip_vel_rads must pass in rad/s (got {})",
+            p_live.wheel_slip_vels_mps[0]
+        );
+        assert_eq!(p_live.trans_teeth_1, 12, "R1-A3a-4: live trans_teeth_1 must propagate");
+        assert_eq!(p_live.trans_teeth_2, 63, "R1-A3a-4: live trans_teeth_2 must propagate");
+        assert!(
+            (p_live.trans_omega_out_rad_s - 10.0).abs() < 1e-3,
+            "R1-A3a-4: live trans_omega_out_rad_s must be raw avg_wheel_omega=10.0 (NOT *4.1), got {}",
+            p_live.trans_omega_out_rad_s
+        );
+
+        // Replay path (`update_replay_frame`): Neutral `gear_idx = 1 -> trans_teeth_1 = 0`,
+        // `trans_teeth_2 = 9`, `trans_omega_out_rad_s = wheel_omega` (no `* 4.1`), and
+        // `wheel_slip_vels_mps` in `rad/s` (`|v_mps / 0.315 - omega|` for locked wheel at 15.75 m/s = 50 rad/s)!
+        eng.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 2400.0,
+            throttle: 0.0,
+            brake: 0.0,
+            speed_mps: 15.75, // 15.75 / 0.315 = 50.0 rad/s
+            gear_idx: 1,      // Neutral -> Pinion = 0
+            wheel_speeds_kmh: [0.0; 4], // locked wheels -> omega = 0
+            wheel_grounded: [true; 4],
+            wheel_surfaces: [SurfaceAudioClass::Tarmac; 4],
+            interior_view: true,
+            paused: false,
+            camera_distance_m: 0.0,
+            camera_cone_deg: 0.0,
+            doppler_ratio: 1.0,
+            source_pan: 0.0,
+            wheel_pans: [0.0; 4],
+            has_turbo: false,
+            all_wheels_offroad: false,
+            door_open_l: false,
+            door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
+        });
+        let (p_rep, _) = eng.shared_params.load_with_gen();
+        assert_eq!(p_rep.trans_teeth_1, 0, "R1-A3a-4: Replay Neutral must set trans_teeth_1 = 0");
+        assert_eq!(p_rep.trans_teeth_2, 9, "R1-A3a-4: Replay must use retail FinalDrive pinion 9");
+        assert!(
+            p_rep.has_wheel_hub_speeds && (p_rep.wheel_hub_speeds_mps[0] - 15.75).abs() < 1e-2,
+            "R1-A3a-4: Replay must populate wheel_hub_speeds_mps = 15.75 (got {})",
+            p_rep.wheel_hub_speeds_mps[0]
+        );
+        assert!(
+            (p_rep.wheel_slip_vels_mps[0] - 50.0).abs() < 0.2,
+            "R1-A3a-4: Replay locked wheel at 15.75 m/s must report ~50 rad/s (not 15.75 m/s), got {}",
+            p_rep.wheel_slip_vels_mps[0]
+        );
+        // `R2-A3a-2`: Verify Replay `trans_omega_out_rad_s` directly on rolling wheels (`36 km/h = 10 m/s -> 31.746 rad/s`, NOT `* 4.1 = 130.16`)!
+        eng.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 3000.0,
+            throttle: 0.5,
+            brake: 0.0,
+            speed_mps: 10.0,
+            gear_idx: 2,
+            wheel_speeds_kmh: [36.0; 4], // 10.0 m/s / 0.315 m = 31.746 rad/s
+            wheel_grounded: [true; 4],
+            wheel_surfaces: [SurfaceAudioClass::Tarmac; 4],
+            interior_view: true,
+            paused: false,
+            camera_distance_m: 0.0,
+            camera_cone_deg: 0.0,
+            doppler_ratio: 1.0,
+            source_pan: 0.0,
+            wheel_pans: [0.0; 4],
+            has_turbo: false,
+            all_wheels_offroad: false,
+            door_open_l: false,
+            door_open_r: false,
+            wheel_surface_ids: [0; 4],
+            wheel_bump_vel_mps: [0.0; 4],
+        });
+        let (p_rep_roll, _) = eng.shared_params.load_with_gen();
+        assert!(
+            (p_rep_roll.trans_omega_out_rad_s - (10.0 / 0.315)).abs() < 0.25,
+            "R2-A3a-2: Replay trans_omega_out_rad_s must be raw wheel_omega (~31.75 rad/s, NOT * 4.1), got {}",
+            p_rep_roll.trans_omega_out_rad_s
+        );
     }
 }

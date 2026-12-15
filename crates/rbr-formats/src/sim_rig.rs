@@ -1550,21 +1550,52 @@ impl RbrControlsCarInfo {
             if car_slot.is_none() && car_name.is_none() {
                 continue;
             }
-            // `RBRControls.dll!0x1001a0d1`: `GetPrivateProfileIntA(..., "h_pattern", -1, ...)`
-            // maps omitted or `-1` to `AutoDetect` (`None`), `0` -> `Some(false)`, `1` -> `Some(true)`.
-            let h_pattern = sec.get_unescaped("h_pattern").and_then(|raw| {
-                match raw.trim().to_ascii_lowercase().as_str() {
-                    "1" | "true" | "yes" | "on" => Some(true),
-                    "0" | "false" | "no" | "off" => Some(false),
-                    _ => None,
+            // Exact `RBRControls.dll!0x1001a0dd`, `0x1001a440..0x1001a4c4`, `0x1001abfd..0x1001ac8c`,
+            // `0x10033800..0x1003391c` (`A1-O1-8`): reads `h_pattern` and `dogleg` via base-10
+            // `std::stoi`/`strtol` (throwing on non-numeric strings like `"true"` or `i32` overflow
+            // to return default `-1` -> `AutoDetect` or `0` -> `false`).
+            let parse_rbrcontrols_stoi = |raw: &str| -> Option<i32> {
+                let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                let b = s.as_bytes();
+                let mut i = 0;
+                if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+                    i += 1;
                 }
-            });
+                let digit_start = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == digit_start {
+                    return None;
+                }
+                s[..i].parse::<i32>().ok()
+            };
+            let h_pattern = match sec
+                .get_unescaped("h_pattern")
+                .as_deref()
+                .and_then(parse_rbrcontrols_stoi)
+            {
+                Some(0) => Some(false),
+                Some(1) => Some(true),
+                _ => None,
+            };
             // `CarInfo.ini.sample:4`: `engagement: 0=synchro, 1=dog (default if missing)`.
-            let engagement = match sec.get_u32("engagement") {
+            let engagement = match sec
+                .get_unescaped("engagement")
+                .as_deref()
+                .and_then(parse_rbrcontrols_stoi)
+            {
                 Some(0) => RbrControlsEngagement::Synchro,
                 _ => RbrControlsEngagement::Dogbox,
             };
-            let dogleg = sec.get_bool("dogleg").unwrap_or(false);
+            // `RBRControls.dll!0x1001ac87`: `test esi, esi; setne al` (non-zero int -> `true`,
+            // non-numeric `"true"` throws -> default `0` -> `false`).
+            let dogleg = sec
+                .get_unescaped("dogleg")
+                .as_deref()
+                .and_then(parse_rbrcontrols_stoi)
+                .unwrap_or(0)
+                != 0;
             let norm = car_name
                 .as_deref()
                 .map(normalize_car_lookup_key)

@@ -8,8 +8,8 @@
 //!   `O(sr^2)` blowup at high device rates.
 //! - Pre-folded FMOD `7.1 -> Stereo` and `Mono -> Stereo` channel matrices (`fmod.dll!0x1800f5e50`)
 //!   evaluated at load/prepare time (`4x` lower RT CPU & RAM for 8-channel exterior IRs).
-//! - 16-tap Hann-windowed sinc IR resampling (`48_000 Hz -> sr`, scaled by `48_000 / sr` for exact
-//!   frequency-response parity across 44.1 / 48 / 96 / 192 kHz).
+//! - 24-tap (`half_taps = 12`) Blackman-windowed sinc IR resampling (`48_000 Hz -> sr`, scaled by
+//!   `48_000 / sr` for exact frequency-response parity across 44.1 / 48 / 96 / 192 kHz).
 //! - Smooth 128-sample linear wet-gain ramp (`fmod.dll!0x1800f5b68`) driven by `BEFF/LIST[PRPS]`
 //!   `pid == 1001` (`Wet Level`) automation (`Distance`, `Event Cone Angle`) at control-block rate.
 //! - Strict NaN/Inf input sanitization prior to FFT/FDL, denormal flushing (`< 1e-25 -> 0.0`), and
@@ -282,52 +282,75 @@ impl RealFftPlan {
     }
 }
 
-/// Pre-transformed, read-only UPOLS IR partition spectra for one channel (`P * K` SoA floats,
-/// pre-scaled by `1 / B`, shared cheaply via `Arc` across clones).
+/// Pre-transformed, read-only hybrid zero-latency UPOLS IR representation for one channel:
+/// - Partition `0` (`h[0..len0]`, reversed into `ir0_rev`) is convolved directly in time domain
+///   for exact 0-sample dry/wet alignment (`fmod.dll!0x1800f59d0`, `A3b-O2-4`).
+/// - Tail partitions `1..=tail_partitions` are stored as `tail_partitions * K` SoA spectra
+///   pre-scaled by `1 / B` and shared cheaply via `Arc` across clones.
 #[derive(Debug, Clone)]
 struct CompiledIrChannel {
-    partitions: usize,
+    ir0_rev: Arc<[f32]>,
+    tail_partitions: usize,
     ir_re: Arc<[f32]>,
     ir_im: Arc<[f32]>,
     ir_len_samples: usize,
 }
 
+#[inline]
+fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = 0.0f32;
+    for (&x, &h) in a.iter().zip(b.iter()) {
+        acc += x * h;
+    }
+    acc
+}
+
 impl CompiledIrChannel {
     fn compile(time_ir: &[f32], plan: &RealFftPlan, block_size: usize) -> Self {
         let len = time_ir.len();
-        let partitions = len.div_ceil(block_size).max(1);
+        let len0 = len.min(block_size);
+        let mut ir0_rev = vec![0.0f32; len0];
+        for i in 0..len0 {
+            ir0_rev[i] = time_ir[len0 - 1 - i];
+        }
+
+        let tail_partitions = len.saturating_sub(block_size).div_ceil(block_size);
         let bins = block_size + 1;
         let inv_b = 1.0 / (block_size as f32);
 
-        let mut ir_re = vec![0.0f32; partitions * bins];
-        let mut ir_im = vec![0.0f32; partitions * bins];
-        let mut padded = vec![0.0f32; block_size * 2];
-        let mut scratch_re = vec![0.0f32; block_size];
-        let mut scratch_im = vec![0.0f32; block_size];
+        let mut ir_re = vec![0.0f32; tail_partitions * bins];
+        let mut ir_im = vec![0.0f32; tail_partitions * bins];
+        if tail_partitions > 0 {
+            let mut padded = vec![0.0f32; block_size * 2];
+            let mut scratch_re = vec![0.0f32; block_size];
+            let mut scratch_im = vec![0.0f32; block_size];
 
-        for p in 0..partitions {
-            padded.fill(0.0);
-            let start = p * block_size;
-            let end = (start + block_size).min(len);
-            if start < end {
-                padded[..(end - start)].copy_from_slice(&time_ir[start..end]);
-            }
-            let base = p * bins;
-            plan.rfft_forward(
-                &padded,
-                &mut scratch_re,
-                &mut scratch_im,
-                &mut ir_re[base..base + bins],
-                &mut ir_im[base..base + bins],
-            );
-            for k in 0..bins {
-                ir_re[base + k] *= inv_b;
-                ir_im[base + k] *= inv_b;
+            for tp in 0..tail_partitions {
+                padded.fill(0.0);
+                let start = (tp + 1) * block_size;
+                let end = (start + block_size).min(len);
+                if start < end {
+                    padded[..(end - start)].copy_from_slice(&time_ir[start..end]);
+                }
+                let base = tp * bins;
+                plan.rfft_forward(
+                    &padded,
+                    &mut scratch_re,
+                    &mut scratch_im,
+                    &mut ir_re[base..base + bins],
+                    &mut ir_im[base..base + bins],
+                );
+                for k in 0..bins {
+                    ir_re[base + k] *= inv_b;
+                    ir_im[base + k] *= inv_b;
+                }
             }
         }
 
         Self {
-            partitions,
+            ir0_rev: Arc::from(ir0_rev.into_boxed_slice()),
+            tail_partitions,
             ir_re: Arc::from(ir_re.into_boxed_slice()),
             ir_im: Arc::from(ir_im.into_boxed_slice()),
             ir_len_samples: len,
@@ -395,28 +418,57 @@ fn fold_fmod_ir_to_stereo_with_gains(
                 (c0 + FRAC_1_SQRT_2 * c2, c1 + FRAC_1_SQRT_2 * c3)
             }
             5 => {
-                // FMOD 5.0 (FL, FR, C, RL, RR) -> Stereo:
+                // FMOD 5.0 (FL, FR, C, RL, RR) -> Stereo (`REG-A3b-1`: applies per-channel trims `g[0..5]`):
                 // `L = FL + 0.7071*C + 0.7071*RL`, `R = FR + 0.7071*C + 0.7071*RR`.
-                let c0 = f32::from(frame[0]) * SCALE_I16;
-                let c1 = f32::from(frame[1]) * SCALE_I16;
-                let c2 = f32::from(frame[2]) * SCALE_I16;
-                let c3 = f32::from(frame[3]) * SCALE_I16;
-                let c4 = f32::from(frame[4]) * SCALE_I16;
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c3 = f32::from(frame[3]) * SCALE_I16 * g[3];
+                let c4 = f32::from(frame[4]) * SCALE_I16 * g[4];
                 (
                     c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c3,
                     c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4,
                 )
             }
+            6 => {
+                // FMOD 5.1 (FL, FR, C, LFE, RL, RR) -> Stereo (drops LFE ch3, applies `g[0..6]`):
+                // `L = FL + 0.7071*C + 0.7071*RL`, `R = FR + 0.7071*C + 0.7071*RR`.
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c4 = f32::from(frame[4]) * SCALE_I16 * g[4];
+                let c5 = f32::from(frame[5]) * SCALE_I16 * g[5];
+                (
+                    c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4,
+                    c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c5,
+                )
+            }
+            12 => {
+                // FMOD `fmod.dll!0x180057d86..0x180057d97` (`A3b-O2-9`): `12ch` (`7.1.4`) is
+                // clamped to `8ch` (`7.1`) bed on stereo downmix, dropping height channels `c8..c11`.
+                let c0 = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let c1 = f32::from(frame[1]) * SCALE_I16 * g[1];
+                let c2 = f32::from(frame[2]) * SCALE_I16 * g[2];
+                let c4 = f32::from(frame[4]) * SCALE_I16 * g[4];
+                let c5 = f32::from(frame[5]) * SCALE_I16 * g[5];
+                let c6 = f32::from(frame[6]) * SCALE_I16 * g[6];
+                let c7 = f32::from(frame[7]) * SCALE_I16 * g[7];
+                (
+                    c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4 + 0.596 * c6,
+                    c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c5 + 0.596 * c7,
+                )
+            }
             _ => {
-                let mut l_acc = f32::from(frame[0]) * SCALE_I16;
-                let mut r_acc = f32::from(frame[1]) * SCALE_I16;
+                let mut l_acc = f32::from(frame[0]) * SCALE_I16 * g[0];
+                let mut r_acc = f32::from(frame[1]) * SCALE_I16 * g[1];
                 if ch >= 3 {
-                    let c = f32::from(frame[2]) * SCALE_I16 * FRAC_1_SQRT_2;
+                    let c = f32::from(frame[2]) * SCALE_I16 * g[2] * FRAC_1_SQRT_2;
                     l_acc += c;
                     r_acc += c;
                 }
                 for (ci, &sample) in frame.iter().enumerate().skip(4) {
-                    let v = f32::from(sample) * SCALE_I16 * FRAC_1_SQRT_2;
+                    let gi = g.get(ci).copied().unwrap_or(1.0);
+                    let v = f32::from(sample) * SCALE_I16 * gi * FRAC_1_SQRT_2;
                     if ci.is_multiple_of(2) {
                         l_acc += v;
                     } else {
@@ -462,14 +514,21 @@ fn prepare_ir_channel(src: &[f32], target_sr: f32) -> Vec<f32> {
     }
 
     let ratio = IR_NATIVE_SAMPLE_RATE_HZ / dst_sr; // src step per dst sample
-    let cutoff = (dst_sr / IR_NATIVE_SAMPLE_RATE_HZ).min(1.0) * 0.95;
+    // Exact Nyquist interpolation (`cutoff = 1.0`) when upsampling (`dst_sr >= 48 kHz`) and
+    // anti-aliased `0.95 * (dst_sr / 48 kHz)` when downsampling (`dst_sr < 48 kHz`).
+    let cutoff = if dst_sr < IR_NATIVE_SAMPLE_RATE_HZ {
+        (dst_sr / IR_NATIVE_SAMPLE_RATE_HZ) * 0.95
+    } else {
+        1.0
+    };
     let half_taps = 12isize;
     let half_f = half_taps as f64;
-    // Include fixed symmetric `lead_dst` pre-/post-support so sample `0` (often the direct-sound
-    // peak of an IR) is convolved with the full sinc kernel and L/R channels stay phase-locked.
     let lead_dst = (half_f / ratio).ceil() as isize;
     let core_dst_len = ((base.len() as f64) / ratio).ceil().max(1.0) as isize;
-    let n_start = -lead_dst;
+    // Causal zero-latency start (`n_start = 0`, `A3b-O2-4`): bin-centered grid
+    // `pos = (n + 0.5) * ratio - 0.5` aligns destination bin 0 to source bin 0 (`[-0.5, +0.5]`)
+    // across all sample rates with zero pre-delay and symmetric direct-peak energy preservation.
+    let n_start = 0isize;
     let n_end = core_dst_len + lead_dst;
     // Scale impulse by `sr_src / sr_dst` so convolution gain `|H(f)|` stays rate-invariant.
     let amp_scale = ratio;
@@ -477,7 +536,7 @@ fn prepare_ir_channel(src: &[f32], target_sr: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity((n_end - n_start).max(1) as usize);
     let max_idx = (base.len() - 1) as isize;
     for n in n_start..n_end {
-        let pos = (n as f64) * ratio;
+        let pos = (n as f64 + 0.5) * ratio - 0.5;
         let center = pos.floor() as isize;
         let mut acc = 0.0f64;
         for k in -half_taps..=half_taps {
@@ -658,7 +717,7 @@ impl MonoPartitionedConvolver {
         let b = block_size.max(4).next_power_of_two();
         let plan = Arc::new(RealFftPlan::new(b));
         let ir = CompiledIrChannel::compile(&prepared, &plan, b);
-        let partitions = ir.partitions;
+        let partitions = ir.tail_partitions;
         let bins = b + 1;
         let static_wet_gain = conv_db_to_lin(wet_db);
         let dry_gain = conv_db_to_lin(dry_db);
@@ -754,49 +813,52 @@ impl MonoPartitionedConvolver {
 
     fn process_block_fft(&mut self) {
         let b = self.block_size;
-        let bins = self.bins;
-        let f_base = self.fdl_head * bins;
+        if self.partitions > 0 {
+            let bins = self.bins;
+            let f_base = self.fdl_head * bins;
 
-        self.plan.rfft_forward(
-            &self.in_overlap,
-            &mut self.fft_re,
-            &mut self.fft_im,
-            &mut self.fdl_re[f_base..f_base + bins],
-            &mut self.fdl_im[f_base..f_base + bins],
-        );
-        accumulate_fdl_cmac(
-            &self.fdl_re,
-            &self.fdl_im,
-            &self.ir,
-            self.fdl_head,
-            self.partitions,
-            bins,
-            &mut self.acc_re,
-            &mut self.acc_im,
-        );
-        self.plan.irfft_unscaled(
-            &self.acc_re,
-            &self.acc_im,
-            &mut self.fft_re,
-            &mut self.fft_im,
-            &mut self.ifft_time,
-        );
+            self.plan.rfft_forward(
+                &self.in_overlap,
+                &mut self.fft_re,
+                &mut self.fft_im,
+                &mut self.fdl_re[f_base..f_base + bins],
+                &mut self.fdl_im[f_base..f_base + bins],
+            );
+            accumulate_fdl_cmac(
+                &self.fdl_re,
+                &self.fdl_im,
+                &self.ir,
+                self.fdl_head,
+                self.partitions,
+                bins,
+                &mut self.acc_re,
+                &mut self.acc_im,
+            );
+            self.plan.irfft_unscaled(
+                &self.acc_re,
+                &self.acc_im,
+                &mut self.fft_re,
+                &mut self.fft_im,
+                &mut self.ifft_time,
+            );
 
-        for k in 0..b {
-            let v = self.ifft_time[b + k];
-            self.out_block[k] = if v.is_finite() && v.abs() >= 1e-25 {
-                v
+            for k in 0..b {
+                let v = self.ifft_time[b + k];
+                self.out_block[k] = if v.is_finite() && v.abs() >= 1e-25 {
+                    v
+                } else {
+                    0.0
+                };
+            }
+
+            self.fdl_head = if self.fdl_head + 1 >= self.partitions {
+                0
             } else {
-                0.0
+                self.fdl_head + 1
             };
         }
 
         self.in_overlap.copy_within(b..2 * b, 0);
-        self.fdl_head = if self.fdl_head + 1 >= self.partitions {
-            0
-        } else {
-            self.fdl_head + 1
-        };
     }
 
     #[cfg(test)]
@@ -805,8 +867,9 @@ impl MonoPartitionedConvolver {
         self.process_with_activity(x).0
     }
 
-    /// Processes one mono sample and returns `(output, pre_wet_activity)` so discrete event
-    /// dormancy tracks live FDL tail energy even while an automated `Wet Level` curve is at 0.
+    /// Processes one mono sample with zero dry/wet latency (`A3b-O2-4`: direct FIR partition 0
+    /// plus UPOLS FDL tail partitions `1..P`) and returns `(output, pre_wet_activity)` so discrete
+    /// event dormancy tracks live FDL tail energy even while an automated `Wet Level` curve is at 0.
     #[inline]
     pub(crate) fn process_with_activity(&mut self, x: f32) -> (f32, f32) {
         let xc = if x.is_finite() { x } else { 0.0 };
@@ -818,10 +881,14 @@ impl MonoPartitionedConvolver {
                 self.wet_step = 0.0;
             }
         }
-        let wet = self.out_block[self.pos];
-        self.in_overlap[self.block_size + self.pos] = xc;
+        let b = self.block_size;
+        let idx = b + self.pos;
+        self.in_overlap[idx] = xc;
+        let len0 = self.ir.ir0_rev.len();
+        let wet0 = dot_product(&self.in_overlap[idx + 1 - len0..=idx], &self.ir.ir0_rev);
+        let wet = wet0 + self.out_block[self.pos];
         self.pos += 1;
-        if self.pos >= self.block_size {
+        if self.pos >= b {
             self.pos = 0;
             self.process_block_fft();
         }
@@ -877,7 +944,8 @@ pub(crate) struct StereoPartitionedConvolver {
     ifft_time: Box<[f32]>,
     pos: usize,
     fdl_head: usize,
-    dry_gain: f32,
+    dry_gain_l: f32,
+    dry_gain_r: f32,
     static_wet_gain: f32,
     wet_gain: f32,
     wet_target: f32,
@@ -985,7 +1053,7 @@ impl StereoPartitionedConvolver {
                 r_pad.resize(max_len, 0.0);
                 let ir_l = CompiledIrChannel::compile(&l_pad, &plan, b);
                 let ir_r = CompiledIrChannel::compile(&r_pad, &plan, b);
-                let p = ir_l.partitions;
+                let p = ir_l.tail_partitions;
                 if linked {
                     (
                         StereoConvolverRouting::LinkedStereo { ir_l, ir_r },
@@ -1005,7 +1073,7 @@ impl StereoPartitionedConvolver {
                 }
             } else {
                 let ir = CompiledIrChannel::compile(&l_prep, &plan, b);
-                let p = ir.partitions;
+                let p = ir.tail_partitions;
                 let len = ir.ir_len_samples;
                 if linked {
                     (
@@ -1028,7 +1096,13 @@ impl StereoPartitionedConvolver {
             };
 
         let static_wet_gain = conv_db_to_lin(wet_db);
-        let dry_gain = conv_db_to_lin(dry_db);
+        let base_dry_gain = conv_db_to_lin(dry_db);
+        // `A3b-O1-7`: When folding a trailing surround `ChannelMix` (`ch_gains`) while dry > -79.5 dB,
+        // apply its L/R trim gains `ch_gains[0..2]` to the dry stereo path too.
+        let (dry_gain_l, dry_gain_r) = match ch_gains {
+            Some(g) => (base_dry_gain * g[0], base_dry_gain * g[1]),
+            None => (base_dry_gain, base_dry_gain),
+        };
         let has_auto = !wet_curves.is_empty();
 
         Some(Self {
@@ -1069,7 +1143,8 @@ impl StereoPartitionedConvolver {
             ifft_time: vec![0.0; b * 2].into_boxed_slice(),
             pos: 0,
             fdl_head: 0,
-            dry_gain,
+            dry_gain_l,
+            dry_gain_r,
             static_wet_gain,
             wet_gain: if has_auto { 0.0 } else { static_wet_gain },
             wet_target: if has_auto { 0.0 } else { static_wet_gain },
@@ -1146,171 +1221,174 @@ impl StereoPartitionedConvolver {
 
     fn process_block_fft(&mut self) {
         let b = self.block_size;
-        let bins = self.bins;
-        let f_base = self.fdl_head * bins;
+        if self.partitions > 0 {
+            let bins = self.bins;
+            let f_base = self.fdl_head * bins;
 
-        // Forward RFFT left (or shared linked mono) input block into `fdl_l`.
-        self.plan.rfft_forward(
-            &self.in_overlap_l,
-            &mut self.fft_re,
-            &mut self.fft_im,
-            &mut self.fdl_l_re[f_base..f_base + bins],
-            &mut self.fdl_l_im[f_base..f_base + bins],
-        );
+            // Forward RFFT left (or shared linked mono) input block into `fdl_l`.
+            self.plan.rfft_forward(
+                &self.in_overlap_l,
+                &mut self.fft_re,
+                &mut self.fft_im,
+                &mut self.fdl_l_re[f_base..f_base + bins],
+                &mut self.fdl_l_im[f_base..f_base + bins],
+            );
 
-        match &self.routing {
-            StereoConvolverRouting::MonoToStereoShared { ir } => {
-                accumulate_fdl_cmac(
-                    &self.fdl_l_re,
-                    &self.fdl_l_im,
-                    ir,
-                    self.fdl_head,
-                    self.partitions,
-                    bins,
-                    &mut self.acc_re,
-                    &mut self.acc_im,
-                );
-                self.plan.irfft_unscaled(
-                    &self.acc_re,
-                    &self.acc_im,
-                    &mut self.fft_re,
-                    &mut self.fft_im,
-                    &mut self.ifft_time,
-                );
-                for k in 0..b {
-                    let v = self.ifft_time[b + k];
-                    self.out_block_l[k] = if v.is_finite() && v.abs() >= 1e-25 {
-                        v
-                    } else {
-                        0.0
-                    };
+            match &self.routing {
+                StereoConvolverRouting::MonoToStereoShared { ir } => {
+                    accumulate_fdl_cmac(
+                        &self.fdl_l_re,
+                        &self.fdl_l_im,
+                        ir,
+                        self.fdl_head,
+                        self.partitions,
+                        bins,
+                        &mut self.acc_re,
+                        &mut self.acc_im,
+                    );
+                    self.plan.irfft_unscaled(
+                        &self.acc_re,
+                        &self.acc_im,
+                        &mut self.fft_re,
+                        &mut self.fft_im,
+                        &mut self.ifft_time,
+                    );
+                    for k in 0..b {
+                        let v = self.ifft_time[b + k];
+                        self.out_block_l[k] = if v.is_finite() && v.abs() >= 1e-25 {
+                            v
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                StereoConvolverRouting::LinkedStereo { ir_l, ir_r } => {
+                    accumulate_fdl_cmac(
+                        &self.fdl_l_re,
+                        &self.fdl_l_im,
+                        ir_l,
+                        self.fdl_head,
+                        self.partitions,
+                        bins,
+                        &mut self.acc_re,
+                        &mut self.acc_im,
+                    );
+                    self.plan.irfft_unscaled(
+                        &self.acc_re,
+                        &self.acc_im,
+                        &mut self.fft_re,
+                        &mut self.fft_im,
+                        &mut self.ifft_time,
+                    );
+                    for k in 0..b {
+                        let v = self.ifft_time[b + k];
+                        self.out_block_l[k] = if v.is_finite() && v.abs() >= 1e-25 {
+                            v
+                        } else {
+                            0.0
+                        };
+                    }
+
+                    accumulate_fdl_cmac(
+                        &self.fdl_l_re,
+                        &self.fdl_l_im,
+                        ir_r,
+                        self.fdl_head,
+                        self.partitions,
+                        bins,
+                        &mut self.acc_re,
+                        &mut self.acc_im,
+                    );
+                    self.plan.irfft_unscaled(
+                        &self.acc_re,
+                        &self.acc_im,
+                        &mut self.fft_re,
+                        &mut self.fft_im,
+                        &mut self.ifft_time,
+                    );
+                    for k in 0..b {
+                        let v = self.ifft_time[b + k];
+                        self.out_block_r[k] = if v.is_finite() && v.abs() >= 1e-25 {
+                            v
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                StereoConvolverRouting::DualStereo { ir_l, ir_r } => {
+                    self.plan.rfft_forward(
+                        &self.in_overlap_r,
+                        &mut self.fft_re,
+                        &mut self.fft_im,
+                        &mut self.fdl_r_re[f_base..f_base + bins],
+                        &mut self.fdl_r_im[f_base..f_base + bins],
+                    );
+
+                    accumulate_fdl_cmac(
+                        &self.fdl_l_re,
+                        &self.fdl_l_im,
+                        ir_l,
+                        self.fdl_head,
+                        self.partitions,
+                        bins,
+                        &mut self.acc_re,
+                        &mut self.acc_im,
+                    );
+                    self.plan.irfft_unscaled(
+                        &self.acc_re,
+                        &self.acc_im,
+                        &mut self.fft_re,
+                        &mut self.fft_im,
+                        &mut self.ifft_time,
+                    );
+                    for k in 0..b {
+                        let v = self.ifft_time[b + k];
+                        self.out_block_l[k] = if v.is_finite() && v.abs() >= 1e-25 {
+                            v
+                        } else {
+                            0.0
+                        };
+                    }
+
+                    accumulate_fdl_cmac(
+                        &self.fdl_r_re,
+                        &self.fdl_r_im,
+                        ir_r,
+                        self.fdl_head,
+                        self.partitions,
+                        bins,
+                        &mut self.acc_re,
+                        &mut self.acc_im,
+                    );
+                    self.plan.irfft_unscaled(
+                        &self.acc_re,
+                        &self.acc_im,
+                        &mut self.fft_re,
+                        &mut self.fft_im,
+                        &mut self.ifft_time,
+                    );
+                    for k in 0..b {
+                        let v = self.ifft_time[b + k];
+                        self.out_block_r[k] = if v.is_finite() && v.abs() >= 1e-25 {
+                            v
+                        } else {
+                            0.0
+                        };
+                    }
                 }
             }
-            StereoConvolverRouting::LinkedStereo { ir_l, ir_r } => {
-                accumulate_fdl_cmac(
-                    &self.fdl_l_re,
-                    &self.fdl_l_im,
-                    ir_l,
-                    self.fdl_head,
-                    self.partitions,
-                    bins,
-                    &mut self.acc_re,
-                    &mut self.acc_im,
-                );
-                self.plan.irfft_unscaled(
-                    &self.acc_re,
-                    &self.acc_im,
-                    &mut self.fft_re,
-                    &mut self.fft_im,
-                    &mut self.ifft_time,
-                );
-                for k in 0..b {
-                    let v = self.ifft_time[b + k];
-                    self.out_block_l[k] = if v.is_finite() && v.abs() >= 1e-25 {
-                        v
-                    } else {
-                        0.0
-                    };
-                }
 
-                accumulate_fdl_cmac(
-                    &self.fdl_l_re,
-                    &self.fdl_l_im,
-                    ir_r,
-                    self.fdl_head,
-                    self.partitions,
-                    bins,
-                    &mut self.acc_re,
-                    &mut self.acc_im,
-                );
-                self.plan.irfft_unscaled(
-                    &self.acc_re,
-                    &self.acc_im,
-                    &mut self.fft_re,
-                    &mut self.fft_im,
-                    &mut self.ifft_time,
-                );
-                for k in 0..b {
-                    let v = self.ifft_time[b + k];
-                    self.out_block_r[k] = if v.is_finite() && v.abs() >= 1e-25 {
-                        v
-                    } else {
-                        0.0
-                    };
-                }
-            }
-            StereoConvolverRouting::DualStereo { ir_l, ir_r } => {
-                self.plan.rfft_forward(
-                    &self.in_overlap_r,
-                    &mut self.fft_re,
-                    &mut self.fft_im,
-                    &mut self.fdl_r_re[f_base..f_base + bins],
-                    &mut self.fdl_r_im[f_base..f_base + bins],
-                );
-
-                accumulate_fdl_cmac(
-                    &self.fdl_l_re,
-                    &self.fdl_l_im,
-                    ir_l,
-                    self.fdl_head,
-                    self.partitions,
-                    bins,
-                    &mut self.acc_re,
-                    &mut self.acc_im,
-                );
-                self.plan.irfft_unscaled(
-                    &self.acc_re,
-                    &self.acc_im,
-                    &mut self.fft_re,
-                    &mut self.fft_im,
-                    &mut self.ifft_time,
-                );
-                for k in 0..b {
-                    let v = self.ifft_time[b + k];
-                    self.out_block_l[k] = if v.is_finite() && v.abs() >= 1e-25 {
-                        v
-                    } else {
-                        0.0
-                    };
-                }
-
-                accumulate_fdl_cmac(
-                    &self.fdl_r_re,
-                    &self.fdl_r_im,
-                    ir_r,
-                    self.fdl_head,
-                    self.partitions,
-                    bins,
-                    &mut self.acc_re,
-                    &mut self.acc_im,
-                );
-                self.plan.irfft_unscaled(
-                    &self.acc_re,
-                    &self.acc_im,
-                    &mut self.fft_re,
-                    &mut self.fft_im,
-                    &mut self.ifft_time,
-                );
-                for k in 0..b {
-                    let v = self.ifft_time[b + k];
-                    self.out_block_r[k] = if v.is_finite() && v.abs() >= 1e-25 {
-                        v
-                    } else {
-                        0.0
-                    };
-                }
-            }
+            self.fdl_head = if self.fdl_head + 1 >= self.partitions {
+                0
+            } else {
+                self.fdl_head + 1
+            };
         }
 
         self.in_overlap_l.copy_within(b..2 * b, 0);
         if !self.in_overlap_r.is_empty() {
             self.in_overlap_r.copy_within(b..2 * b, 0);
         }
-        self.fdl_head = if self.fdl_head + 1 >= self.partitions {
-            0
-        } else {
-            self.fdl_head + 1
-        };
     }
 
     #[cfg(test)]
@@ -1319,8 +1397,10 @@ impl StereoPartitionedConvolver {
         self.process_stereo_with_activity(l, r).0
     }
 
-    /// Processes one stereo frame and returns `((ol, or), pre_wet_activity)` so discrete event
-    /// dormancy tracks live FDL tail energy even while an automated `Wet Level` curve is at 0.
+    /// Processes one stereo frame with zero dry/wet latency (`A3b-O2-4`: direct FIR partition 0
+    /// plus UPOLS FDL tail partitions `1..P`) and returns `((ol, or), pre_wet_activity)` so
+    /// discrete event dormancy tracks live FDL tail energy even while an automated `Wet Level`
+    /// curve is at 0.
     #[inline]
     pub(crate) fn process_stereo_with_activity(&mut self, l: f32, r: f32) -> ((f32, f32), f32) {
         let lc = if l.is_finite() { l } else { 0.0 };
@@ -1333,33 +1413,61 @@ impl StereoPartitionedConvolver {
                 self.wet_step = 0.0;
             }
         }
-        let wet_l = self.out_block_l[self.pos];
-        let wet_r = if self.out_block_r.is_empty() {
-            wet_l
-        } else {
-            self.out_block_r[self.pos]
-        };
 
+        let b = self.block_size;
+        let idx = b + self.pos;
         let (dry_l, dry_r) = if self.in_overlap_r.is_empty() {
             // `linked == true` (`fmod.dll!0x1800f59c0` -> `0x18010c2c4` & `0x1800f5bd6..0x1800f5bf8`):
             // downmix stereo input as `FRAC_1_SQRT_2 * (L + R)` (`0x180173250`) and feed that same
             // mono-summed buffer into both the room IR convolver and the dry output path.
             let mono_in = std::f32::consts::FRAC_1_SQRT_2 * (lc + rc);
-            self.in_overlap_l[self.block_size + self.pos] = mono_in;
+            self.in_overlap_l[idx] = mono_in;
             (mono_in, mono_in)
         } else {
-            self.in_overlap_l[self.block_size + self.pos] = lc;
-            self.in_overlap_r[self.block_size + self.pos] = rc;
+            self.in_overlap_l[idx] = lc;
+            self.in_overlap_r[idx] = rc;
             (lc, rc)
         };
+
+        let (wet0_l, wet0_r) = match &self.routing {
+            StereoConvolverRouting::MonoToStereoShared { ir } => {
+                let len0 = ir.ir0_rev.len();
+                let w = dot_product(&self.in_overlap_l[idx + 1 - len0..=idx], &ir.ir0_rev);
+                (w, w)
+            }
+            StereoConvolverRouting::LinkedStereo { ir_l, ir_r } => {
+                let len0_l = ir_l.ir0_rev.len();
+                let len0_r = ir_r.ir0_rev.len();
+                let wl = dot_product(&self.in_overlap_l[idx + 1 - len0_l..=idx], &ir_l.ir0_rev);
+                let wr = dot_product(&self.in_overlap_l[idx + 1 - len0_r..=idx], &ir_r.ir0_rev);
+                (wl, wr)
+            }
+            StereoConvolverRouting::DualStereo { ir_l, ir_r } => {
+                let len0_l = ir_l.ir0_rev.len();
+                let len0_r = ir_r.ir0_rev.len();
+                let wl = dot_product(&self.in_overlap_l[idx + 1 - len0_l..=idx], &ir_l.ir0_rev);
+                let wr = dot_product(&self.in_overlap_r[idx + 1 - len0_r..=idx], &ir_r.ir0_rev);
+                (wl, wr)
+            }
+        };
+
+        let tail_l = self.out_block_l[self.pos];
+        let tail_r = if self.out_block_r.is_empty() {
+            tail_l
+        } else {
+            self.out_block_r[self.pos]
+        };
+        let wet_l = wet0_l + tail_l;
+        let wet_r = wet0_r + tail_r;
+
         self.pos += 1;
-        if self.pos >= self.block_size {
+        if self.pos >= b {
             self.pos = 0;
             self.process_block_fft();
         }
 
-        let ol = dry_l * self.dry_gain + wet_l * self.wet_gain;
-        let or = dry_r * self.dry_gain + wet_r * self.wet_gain;
+        let ol = dry_l * self.dry_gain_l + wet_l * self.wet_gain;
+        let or = dry_r * self.dry_gain_r + wet_r * self.wet_gain;
         let ol_clean = if ol.is_finite() && ol.abs() >= 1e-25 {
             ol
         } else {
@@ -1460,10 +1568,10 @@ mod tests {
         let mut max_mono_err = 0.0f32;
         for n in 0..sig_len {
             let y = mono.process(x_l[n]);
-            let expected = if n >= b { ref_mono[n - b] } else { 0.0 };
+            let expected = ref_mono[n];
             max_mono_err = max_mono_err.max((y - expected).abs());
         }
-        assert!(max_mono_err < 1e-5, "Mono UPOLS max err={max_mono_err}");
+        assert!(max_mono_err < 1e-5, "Mono zero-latency UPOLS max err={max_mono_err}");
 
         // 2. 1->2 Linked Mono IR (`MonoToStereoShared`)
         let mut linked_1ch = StereoPartitionedConvolver::new_with_block_size(
@@ -1480,10 +1588,10 @@ mod tests {
         let mut max_1ch_err = 0.0f32;
         for n in 0..sig_len {
             let (yl, yr) = linked_1ch.process_stereo(x_l[n], x_r[n]);
-            let expected = if n >= b { ref_1ch[n - b] } else { 0.0 };
+            let expected = ref_1ch[n];
             max_1ch_err = max_1ch_err.max((yl - expected).abs()).max((yr - expected).abs());
         }
-        assert!(max_1ch_err < 1e-5, "Linked 1ch UPOLS max err={max_1ch_err}");
+        assert!(max_1ch_err < 1e-5, "Linked 1ch zero-latency UPOLS max err={max_1ch_err}");
 
         // 3. 2ch Linked Stereo (`LinkedStereo`) & 2ch Unlinked DualStereo (`linked=false`)
         let mut pcm_2ch = Vec::with_capacity(ir_len * 2);
@@ -1504,11 +1612,11 @@ mod tests {
         let mut max_2l_err = 0.0f32;
         for n in 0..sig_len {
             let (yl, yr) = linked_2ch.process_stereo(x_l[n], x_r[n]);
-            let el = if n >= b { ref_2l[n - b] } else { 0.0 };
-            let er = if n >= b { ref_2r[n - b] } else { 0.0 };
+            let el = ref_2l[n];
+            let er = ref_2r[n];
             max_2l_err = max_2l_err.max((yl - el).abs()).max((yr - er).abs());
         }
-        assert!(max_2l_err < 1e-5, "Linked 2ch UPOLS max err={max_2l_err}");
+        assert!(max_2l_err < 1e-5, "Linked 2ch zero-latency UPOLS max err={max_2l_err}");
 
         let mut dual_2ch = StereoPartitionedConvolver::new_with_block_size(
             &ir_2ch, 48_000.0, b, 0.0, -80.0, false, &[],
@@ -1519,11 +1627,11 @@ mod tests {
         let mut max_dual_err = 0.0f32;
         for n in 0..sig_len {
             let (yl, yr) = dual_2ch.process_stereo(x_l[n], x_r[n]);
-            let el = if n >= b { ref_dl[n - b] } else { 0.0 };
-            let er = if n >= b { ref_dr[n - b] } else { 0.0 };
+            let el = ref_dl[n];
+            let er = ref_dr[n];
             max_dual_err = max_dual_err.max((yl - el).abs()).max((yr - er).abs());
         }
-        assert!(max_dual_err < 1e-5, "DualStereo 2ch UPOLS max err={max_dual_err}");
+        assert!(max_dual_err < 1e-5, "DualStereo 2ch zero-latency UPOLS max err={max_dual_err}");
 
         // 4. 8ch 7.1 FMOD matrix folding exactness + NaN/Inf immunity + reset zero-bleed.
         let mut pcm_8ch = vec![0i16; ir_len * 8];
@@ -1547,11 +1655,11 @@ mod tests {
         let mut max_8_err = 0.0f32;
         for n in 0..sig_len {
             let (yl, yr) = conv_8ch.process_stereo(x_l[n], x_r[n]);
-            let el = if n >= b { ref_8l[n - b] } else { 0.0 };
-            let er = if n >= b { ref_8r[n - b] } else { 0.0 };
+            let el = ref_8l[n];
+            let er = ref_8r[n];
             max_8_err = max_8_err.max((yl - el).abs()).max((yr - er).abs());
         }
-        assert!(max_8_err < 1e-5, "8ch 7.1 UPOLS max err={max_8_err}");
+        assert!(max_8_err < 1e-5, "8ch 7.1 zero-latency UPOLS max err={max_8_err}");
 
         // NaN/Inf injection must stay finite and reset() must produce exact zero tail!
         let (n1, n2) = conv_8ch.process_stereo(f32::NAN, f32::INFINITY);
@@ -1648,18 +1756,15 @@ mod tests {
             pcm_i16: vec![32_767, 32_767, 0, 0, 0, 0, 0, 0],
         };
         let b = 4usize;
-        // 1. Wet path (`wet=0 dB, dry=-80 dB`): impulse `(1.0, 0.0)` must produce `(FRAC_1_SQRT_2, FRAC_1_SQRT_2)`.
+        // 1. Wet path (`wet=0 dB, dry=-80 dB`): zero-latency impulse `(1.0, 0.0)` produces
+        //    `(FRAC_1_SQRT_2, FRAC_1_SQRT_2)` immediately on sample 0 (`A3b-O2-4`).
         let mut wet_conv =
             StereoPartitionedConvolver::new_with_block_size(&ir, 48_000.0, b, 0.0, -80.0, true, &[])
                 .unwrap();
-        let mut out_wet = (0.0f32, 0.0f32);
-        for n in 0..(b + 1) {
-            let (l, r) = if n == 0 { (1.0, 0.0) } else { (0.0, 0.0) };
-            out_wet = wet_conv.process_stereo(l, r);
-        }
+        let out_wet = wet_conv.process_stereo(1.0, 0.0);
         assert!(
             (out_wet.0 - FRAC_1_SQRT_2).abs() < 1e-3 && (out_wet.1 - FRAC_1_SQRT_2).abs() < 1e-3,
-            "M1: linked convolver wet must use FRAC_1_SQRT_2*(L+R) (~0.7071), got {:?}",
+            "M1+A3b-O2-4: linked convolver wet must use FRAC_1_SQRT_2*(L+R) (~0.7071) at sample 0, got {:?}",
             out_wet
         );
 
@@ -1673,6 +1778,43 @@ mod tests {
             (dry0.0 - FRAC_1_SQRT_2).abs() < 1e-3 && (dry0.1 - FRAC_1_SQRT_2).abs() < 1e-3,
             "M1: linked convolver dry must mono-sum with FRAC_1_SQRT_2 (~0.7071), got {:?}",
             dry0
+        );
+    }
+
+    #[test]
+    fn outer_r2_a3b_4_and_9_zero_latency_causal_resample_and_12ch_bed_clamp() {
+        // A3b-O2-4: Causal IR resampling across 44.1 / 96 kHz starts direct peak at sample 0
+        // (zero pre-delay before impulse sample 0).
+        let mut pcm = vec![0i16; 64];
+        pcm[0] = 32_767;
+        let ir = FmodConvolutionIr {
+            channels: 1,
+            pcm_i16: pcm,
+        };
+        for &sr in &[44_100.0f32, 48_000.0, 96_000.0] {
+            let mut conv = StereoPartitionedConvolver::new(&ir, sr, 0.0, -80.0, false, &[]).unwrap();
+            let (y0, _) = conv.process_stereo(1.0, 0.0);
+            assert!(
+                y0 > 0.25,
+                "A3b-O2-4: zero-latency causal resampled IR at {sr} Hz must peak on sample 0 (got y0={y0:.5})"
+            );
+        }
+
+        // A3b-O2-9: 12ch (7.1.4) IR clamps to 8ch (7.1) bed, dropping height channels c8..c11.
+        let mut pcm_12 = vec![0i16; 12 * 4];
+        pcm_12[8] = 32_767;
+        pcm_12[9] = 32_767;
+        pcm_12[10] = 32_767;
+        pcm_12[11] = 32_767;
+        let ir12_heights_only = FmodConvolutionIr {
+            channels: 12,
+            pcm_i16: pcm_12,
+        };
+        let (l12, r12_opt) = fold_fmod_ir_to_stereo(&ir12_heights_only);
+        let r12 = r12_opt.expect("12ch folds to stereo");
+        assert!(
+            l12.iter().chain(r12.iter()).all(|&v| v.abs() < 1e-6),
+            "A3b-O2-9: 12ch stereo downmix must drop height channels c8..c11"
         );
     }
 }

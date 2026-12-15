@@ -75,7 +75,7 @@ pub use surface::{
 };
 pub use tyre::{
     ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyreForces, TyrePunctureState, TyreStepInput,
-    contact_conductance, eval_rbr_slip_curve, evaluate_tyre_forces, ngp_inclination_grip_scale,
+    contact_conductance, contact_conductance_with_knots, eval_rbr_slip_curve, evaluate_tyre_forces, ngp_inclination_grip_scale,
     step_tyre_forces, step_tyre_thermal, step_tyre_thermal_full, step_tyre_wear,
     step_static_scrub_aligning_torque,
 };

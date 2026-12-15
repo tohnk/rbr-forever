@@ -210,7 +210,7 @@ fn s5b_h3_h4_btb_missing_tex_cache_and_two_pass_transparent_decals() {
     .unwrap();
     std::fs::write(
         track_dir.join("objectlist.ini"),
-        "[OBJECTS]\ncount=1\n[Object_0]\nfile=o_cells\nxform=o_cells\ncloneCount=2\nLODIn=0\nLODOut=1000\nVisible=1\n",
+        "[OBJECTS]\ncount=1\n[Object_0]\nfile=o_cells\nxform=o_cells\ncloneCount=2\nLODIn=0\nLODOut=1000\nVisible=1\nDrawInstanced=0\nShadowCaster=0\nCollisionModel=-1\n",
     )
     .unwrap();
     // Build minimal binary DirectX `.x` (`xof 0303bin 0032`) with 1 triangle using `mat_a`,
@@ -1162,8 +1162,8 @@ fn s5b_m19_btb_mirrored_normals_and_is_terrain_batch_separation() {
     std::fs::write(
         track_dir.join("objectlist.ini"),
         "[OBJECTS]\ncount=2\n\
-         [Object_0]\nfile=t_ground\nxform=t_ground\ncloneCount=1\nLODIn=0\nLODOut=1000\nVisible=1\n\
-         [Object_1]\nfile=o_wall\nxform=o_wall\ncloneCount=1\nLODIn=0\nLODOut=1000\nVisible=1\n",
+         [Object_0]\nfile=t_ground\nxform=t_ground\ncloneCount=1\nLODIn=0\nLODOut=1000\nVisible=1\nDrawInstanced=0\nShadowCaster=0\nCollisionModel=-1\n\
+         [Object_1]\nfile=o_wall\nxform=o_wall\ncloneCount=1\nLODIn=0\nLODOut=1000\nVisible=1\nDrawInstanced=0\nShadowCaster=0\nCollisionModel=-1\n",
     )
     .unwrap();
 
@@ -2674,8 +2674,8 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
         "A5-R4-2: multi-texture flare batching must render white left (r={left_r},g={left_g}) and cyan right (r={right_r},g={right_g})"
     );
 
-    // 7. Parked Triples multi-view flare visibility & spherical billboard basis (`renderer.rs:5197`,
-    //    `live_world.rs:2462,2614`): in LH Y-up (`center_fwd = -Z`, `left = +X`), a flare at
+    // 7. Parked Triples multi-view flare visibility & spherical billboard basis (`renderer.rs:5028-5055`,
+    //    `live_world.rs:2450,2636-2639`): in LH Y-up (`center_fwd = -Z`, `left = +X`), a flare at
     //    `(+3.0, 0.6, -1.732)` with normal `(-0.98, 0, -0.2)` viewed from `(0, 0.6, 0)` has
     //    `dot(-center_fwd, normal) = -0.2 < 0` so single-screen culls it (`0` quads), whereas Triples
     //    (`±60°` side screens) has `dot(-left_fwd, normal) ≈ +0.75 > 0` and renders it on the left monitor!
@@ -2706,7 +2706,7 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
     assert_eq!(
         r_triples.last_flare_quad_count(),
         0,
-        "single-screen Gate 2 must cull flare with dot(-center_fwd, normal) == 0"
+        "single-screen Gate 2 must cull flare with dot(-center_fwd, normal) = -0.2 < 0"
     );
     let mut t_state = rbr_render::TriplesRenderState {
         enabled: true,
@@ -2764,7 +2764,7 @@ fn outer_r4_a5_o4_2_4_5_discontinuity_reset_particle_fog_and_flare_gating_gpu() 
     );
 
     // 8. `dt > 0` broken taillight (`!lamp_works`) MUST extinguish immediately on the next frame,
-    //    bypassing `fade_out_time_s = 2.0` (`live_world.rs:2576`).
+    //    bypassing `fade_out_time_s = 2.0` (`live_world.rs:2597-2601`).
     let mut fl_tail = fl_triples;
     fl_tail.car_light_flares = vec![CarLightFlareDef {
         id: 10,

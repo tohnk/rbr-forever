@@ -1542,6 +1542,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         distance_remaining_m: 4120.0,
         distance_driven_m: 910.0,
         speed_kmh: 118.0,
+        speed_mps: None,
         engine_rpm: 6750.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: None,
@@ -1725,6 +1726,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         distance_remaining_m: 0.0,
         distance_driven_m: 6012.0,
         speed_kmh: 0.0,
+        speed_mps: None,
         engine_rpm: 1100.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: None,
@@ -1899,6 +1901,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         distance_remaining_m: 0.0,
         distance_driven_m: 6100.0,
         speed_kmh: 0.0,
+        speed_mps: None,
         engine_rpm: 1200.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: None,
@@ -2200,6 +2203,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         distance_remaining_m: 3200.0,
         distance_driven_m: 2800.0,
         speed_kmh: 118.0,
+        speed_mps: None,
         engine_rpm: 6800.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: None,
@@ -2406,6 +2410,7 @@ fn fast_s5r1_render_fixes_headlight_flares_menu_hud_suppression_and_dynamic_quad
         distance_remaining_m: 1200.0,
         distance_driven_m: 1200.0,
         speed_kmh: 100.0,
+        speed_mps: None,
         engine_rpm: 6000.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: None,
@@ -2635,6 +2640,7 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         distance_remaining_m: 1800.0,
         distance_driven_m: 1300.0,
         speed_kmh: 118.0,
+        speed_mps: None,
         engine_rpm: 6200.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: None,
@@ -2941,6 +2947,7 @@ fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
         distance_remaining_m: 1000.0,
         distance_driven_m: 0.0,
         speed_kmh: 0.0,
+        speed_mps: None,
         engine_rpm: 3000.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: Some(7000.0),
@@ -3879,6 +3886,7 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         distance_remaining_m: 380.0,
         distance_driven_m: 620.0,
         speed_kmh: 138.0,
+        speed_mps: None,
         engine_rpm: 6400.0,
         redline_rpm: 7500.0,
         shift_upshift_rpm: None,
@@ -6835,5 +6843,116 @@ fn tier4b_checkpoint_audit_regressions_attachment_wheels_crew_detached_and_anten
     assert!(
         ant_diff_px >= 10,
         "T4B-C-O1-2: roof whip antenna must stay visible under ParticleQuality::Off & VR render_particles=false (diff_px={ant_diff_px})"
+    );
+}
+
+#[test]
+fn multiview_glow_post_process_seam_isolation_gpu() {
+    use rbr_formats::triples::TriplesConfig;
+    use rbr_render::{RetailImageFilter, TriplesRenderState};
+
+    // R1-A5-1 (`A5-O2-1`): End-to-end GPU test verifying `PostProcessRenderer` (`post_process.rs:693`)
+    // AND `fs_glow_combine` (`post_process.wgsl:166`) isolate quarter-res `Glow` bilinear sampling
+    // across adjacent multi-view (`openRBRTriples` 3×1) viewports so bright white center view
+    // (`x = 160`) bleeds ZERO glow into the pure-black left view's rightmost seam column (`x = 159`).
+    let mut scene = SceneData::new();
+    scene.atmosphere.fog_start = 1e6;
+    scene.atmosphere.fog_end = 2e6;
+    let push_quad = |s: &mut SceneData, pts: [[f32; 3]; 4], normal: [f32; 3], color: [f32; 4]| {
+        let vb = s.vertices.len() as u32;
+        let ib = s.indices.len() as u32;
+        for pos in pts {
+            s.vertices.push(GpuVertex {
+                position: pos,
+                normal,
+                color: [1.0; 4],
+                uv0: [0.0; 2],
+                uv1: [0.0; 2],
+                uv2: [0.0; 2],
+                uv3: [0.0; 2],
+                weights: [0.0; 2],
+            });
+        }
+        s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        s.draws.push(DrawSurface {
+            layer: RenderLayer::Opaque,
+            lod: LodClass::Always,
+            bounds_center: Vec3::from(pts[0]),
+            vertex_offset: vb,
+            first_index: ib,
+            index_count: 6,
+            tex0: 0,
+            lit: false,
+            base_color: color,
+            transform_slot: 0,
+            ..DrawSurface::default()
+        });
+    };
+    // Center monitor faces `+Z`: pure white unlit quad filling center monitor (`x = 160..320`).
+    push_quad(
+        &mut scene,
+        [[-1.0, -3.0, 1.5], [-1.0, 3.0, 1.5], [1.0, 3.0, 1.5], [1.0, -3.0, 1.5]],
+        [0.0, 0.0, -1.0],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    // Left monitor (rotated outward with bezel angle) sees pure black walls on BOTH `+X` and `-X`
+    // as well as `-Z` so `x = 0..159` is guaranteed pure black while `x = 160` is pure white!
+    push_quad(
+        &mut scene,
+        [[1.5, -3.0, -3.0], [1.5, 3.0, -3.0], [1.5, 3.0, 3.0], [1.5, -3.0, 3.0]],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    push_quad(
+        &mut scene,
+        [[-1.5, -3.0, -3.0], [-1.5, 3.0, -3.0], [-1.5, 3.0, 3.0], [-1.5, -3.0, 3.0]],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    push_quad(
+        &mut scene,
+        [[-3.0, -3.0, -1.5], [-3.0, 3.0, -1.5], [3.0, 3.0, -1.5], [3.0, -3.0, -1.5]],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    let mut r = Renderer::new_headless(&scene).expect("glow seam renderer");
+    let (w, h) = (480u32, 120u32);
+    let mut tri_cfg = TriplesConfig::default_triple(160, 120);
+    // Rotate left monitor 25° outward so its rightmost edge (`x = 159`) looks cleanly at the
+    // black side wall rather than overlapping the center monitor's white quad.
+    if let Some(left) = tri_cfg.left.as_mut() {
+        left.angle = 25.0;
+    }
+    r.set_triples_state(TriplesRenderState {
+        enabled: true,
+        config: tri_cfg,
+        ..Default::default()
+    });
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.5), 50.0);
+
+    r.set_image_filter(RetailImageFilter::Off);
+    let off = r.render_to_rgba8(w, h, &cam).expect("triples glow off");
+    r.set_image_filter(RetailImageFilter::Glow);
+    let glow = r.render_to_rgba8(w, h, &cam).expect("triples glow on");
+
+    let px_max_rgb = |img: &[u8], x: u32, y: u32| -> u8 {
+        let i = ((y * w + x) * 4) as usize;
+        img[i].max(img[i + 1]).max(img[i + 2])
+    };
+    let y_mid = h / 2;
+    assert_eq!(
+        px_max_rgb(&off, 159, y_mid),
+        0,
+        "sanity: left viewport seam x=159 must be pure black with filter Off"
+    );
+    assert!(
+        px_max_rgb(&off, 160, y_mid) >= 200,
+        "sanity: center viewport seam x=160 must be bright white with filter Off (got {})",
+        px_max_rgb(&off, 160, y_mid)
+    );
+    let seam_left_glow = (20..100).map(|y| px_max_rgb(&glow, 159, y)).max().unwrap_or(0);
+    assert!(
+        seam_left_glow <= 2,
+        "R1-A5-1 / A5-O2-1: quarter-res Glow must not bleed across seam x=160 -> x=159 (max RGB={seam_left_glow})"
     );
 }

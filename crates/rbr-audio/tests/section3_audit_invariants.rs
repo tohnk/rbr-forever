@@ -174,6 +174,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     attack_ms: 5.0,
                     release_ms: 40.0,
                     gain_makeup_db: 2.0,
+                    linked: true,
                 },
                 param_curves: Vec::new(),
             }],
@@ -188,6 +189,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     release_ms: 20.0,
                     ceiling_db: -6.0,
                     max_gain_db: 3.0,
+                    linked: false,
                 },
                 param_curves: Vec::new(),
             }],
@@ -1399,6 +1401,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             release_ms: 25.0,
             ceiling_db: -6.0,
             max_gain_db: 6.0,
+            linked: false,
         },
         param_curves: Vec::new(),
     }]);
@@ -1510,6 +1513,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             attack_ms: 5.0,
             release_ms: 100.0,
             gain_makeup_db: 0.0,
+            linked: true,
         },
         param_curves: Vec::new(),
     }]);
@@ -1534,6 +1538,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     attack_ms: 500.0,
                     release_ms: 500.0,
                     gain_makeup_db: 0.0,
+                    linked: true,
                 },
                 param_curves: Vec::new(),
             }],
@@ -1898,7 +1903,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         samples[loop_start + warm_frames + 1] = 1.0;
         samples[loop_start + warm_frames + 2] = 1.0;
 
-        // (a) Non-engine crowd impulse must produce ZERO reflection echo!
+        // (a) Active non-engine ambient impulse (replay exterior `wind.wav`) must produce ZERO reflection echo!
         {
             let imp_clip = Arc::new(AudioClip {
                 sample_rate: sr as u32,
@@ -1907,14 +1912,18 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             let engine = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
             let mut m = MixerState::new(sr, engine, [None, None, None], [None, None, None])
                 .with_ambient_clips(AmbientAudioClips {
-                    crowd: Some(imp_clip),
+                    wind: Some(imp_clip),
                     ..AmbientAudioClips::default()
                 });
             m.prepare(sr);
             m.set_params(AudioVehicleParams {
                 engine_rpm: 0.0,
                 engine_running: false,
-                crowd_level: 1.0,
+                in_replay: true,
+                interior_view: false,
+                speed_mps: 8.25, // `wp = 0.85 + 8.25 / 55.0 == 1.0` exact 1:1 playback rate
+                camera_distance_m: 120.0,
+                wind_ambient: 1.0,
                 wall_reflection_l: 1.0,
                 wall_reflection_r: 1.0,
                 ..AudioVehicleParams::default()
@@ -1923,12 +1932,17 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             m.mix_interleaved(&mut warm, 2);
             let mut out = vec![0.0f32; (exp_r + 128) * 2];
             m.mix_interleaved(&mut out, 2);
+            let direct_peak = out[..128 * 2].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+            assert!(
+                direct_peak > 1e-3,
+                "RA-7 precondition: non-engine wind impulse must actually fire @ {sr} Hz (peak={direct_peak:.6})"
+            );
             let refl_peak = out[(exp_l - 64) * 2..(exp_r + 64) * 2]
                 .iter()
                 .fold(0.0f32, |a, &x| a.max(x.abs()));
             assert!(
                 refl_peak < 1e-6,
-                "RA-7: crowd audio must NOT reflect off trackside walls @ {sr} Hz (got {refl_peak:.6})"
+                "RA-7: ambient wind audio must NOT reflect off trackside walls @ {sr} Hz (got {refl_peak:.6})"
             );
         }
 
@@ -1992,8 +2006,8 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         };
         let (pl_i, pl_v) = find_refl_peak(0, exp_l - 64, exp_l + 64);
         let (pr_i, pr_v) = find_refl_peak(1, exp_r - 64, exp_r + 64);
-        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0e47`) scales legacy engine+reflection
-        // amplitude by `0.125` vs `1.0`, yielding ~`0.00117` peak at exact `(1632, 2208)` arrival taps.
+        // Retail `RBR!0x004b0e42..0x004b0ebe -> 0x004ac8c0` (`A3a-O5-1`): camera modes `0..=8` use
+        // `cam_scale = 1.0`, yielding clear reflection arrival peaks at exact `(1632, 2208)` taps.
         assert!(
             pl_v > 0.0005 && pr_v > 0.0005 && (pl_i as isize - exp_l as isize).abs() <= 16 && (pr_i as isize - exp_r as isize).abs() <= 16,
             "engine wall reflections @ {sr} Hz must arrive at ~({exp_l}, {exp_r}), got L=({pl_i}, {pl_v:.5}) R=({pr_i}, {pr_v:.5})"
@@ -3073,6 +3087,7 @@ fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
         wind_ambient: 0.9,
         crowd_level: 0.7,
         speed_mps: 30.0,
+        interior_view: true,
         ..AudioVehicleParams::default()
     };
     let mut fresh = make_m();
@@ -3193,6 +3208,10 @@ fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
 fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
     // 1. Sol R1 #8a: ThreeEq all bands `-6 dB`, `1000 / 1500 Hz` crossovers -> flat `0.501187`
     //    at 1 kHz across ALL slopes (12/24/48 dB/oct, NOT 0.155!).
+    // 1. Exact `fmod.dll!0x180092000..0x18009244b` (`A3b-O3-1`) parallel `ThreeEq` topology:
+    //    - At default separated crossovers (`400 Hz / 4 kHz`), flat -6 dB measures `~0.501` across all 3 slopes.
+    //    - At close `1 kHz / 1.5 kHz` crossovers, FMOD's parallel `low (+/-) mid + high` (with `high = HP_hi(x)`
+    //      directly from `x`, zero allpass compensation) yields `~0.2807` (12 dB) and `~0.2198` (24 dB) at 1 kHz!
     for slope in [
         ThreeEqSlope::Slope12Db,
         ThreeEqSlope::Slope24Db,
@@ -3206,8 +3225,8 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
                 low_gain_db: -6.0,
                 mid_gain_db: -6.0,
                 high_gain_db: -6.0,
-                low_crossover_hz: 1000.0,
-                high_crossover_hz: 1500.0,
+                low_crossover_hz: 400.0,
+                high_crossover_hz: 4000.0,
                 slope,
             },
             param_curves: Vec::new(),
@@ -3223,7 +3242,39 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
         let gain = rms(&out) * std::f32::consts::SQRT_2;
         assert!(
             (gain - 0.501_187).abs() < 0.025,
-            "ThreeEq {slope:?} flat -6 dB at 1 kHz (1k/1.5k xo) must measure ~0.501, got {gain:.4}"
+            "ThreeEq {slope:?} flat -6 dB at 1 kHz (400/4k xo) must measure ~0.501, got {gain:.4}"
+        );
+    }
+    for (slope, expected) in [
+        (ThreeEqSlope::Slope12Db, 0.2807f32),
+        (ThreeEqSlope::Slope24Db, 0.2198f32),
+    ] {
+        let mut chain_close = BusDspChain::from_effects(&[FmodBusEffect {
+            guid: make_guid(120),
+            dsp_type: 28,
+            bypassed: false,
+            kind: FmodDspEffectKind::ThreeEq {
+                low_gain_db: -6.0,
+                mid_gain_db: -6.0,
+                high_gain_db: -6.0,
+                low_crossover_hz: 1000.0,
+                high_crossover_hz: 1500.0,
+                slope,
+            },
+            param_curves: Vec::new(),
+        }]);
+        let mut out_close = Vec::with_capacity(12_000);
+        for i in 0..16_000 {
+            let x = ((i as f32 / 48_000.0) * 1000.0 * std::f32::consts::TAU).sin();
+            let y = chain_close.process(x, 48_000.0);
+            if i >= 4000 {
+                out_close.push(y);
+            }
+        }
+        let gain_close = rms(&out_close) * std::f32::consts::SQRT_2;
+        assert!(
+            (gain_close - expected).abs() < 0.015,
+            "ThreeEq {slope:?} parallel low(+/-)mid+high at 1 kHz (1k/1.5k xo) must match fmod.dll (~{expected:.4}), got {gain_close:.4}"
         );
     }
 
@@ -4933,13 +4984,13 @@ fn r4_closes_all_signoff_r3_findings() {
             "R7 #3 shaped curve with map step at raw maximum must be admitted at 500 m"
         );
         drt_r7_3.update_listener_bus_gains(&FmodEvalParams {
-            distance_m: 490.0,
+            distance_m: 499.95,
             ..Default::default()
         });
         let r7_3_pcm = drt_r7_3.next_stereo_sample(48_000.0, 1.0).0;
         assert!(
             r7_3_pcm > 0.45,
-            "R7 #3 cue must produce ~0.492 PCM at 490 m, got {r7_3_pcm}"
+            "R7 #3 cue must produce ~0.470 PCM at 499.95 m under exact FMOD exp curve, got {r7_3_pcm}"
         );
 
         // --------------------------------------------------------------------
@@ -7662,6 +7713,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
                 attack_ms: 0.1,
                 release_ms: 30.0,
                 gain_makeup_db: 0.0,
+                linked: true,
             },
         ),
         fx(
@@ -7670,6 +7722,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
                 release_ms: 30.0,
                 ceiling_db: -12.0,
                 max_gain_db: 0.0,
+                linked: false,
             },
         ),
     ] {
@@ -7712,7 +7765,19 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
             assert!(used.trigger(&params(UP, 0.0), 0.0, 1.0));
             let expected = fresh.next_stereo_sample(SR, 1.0);
             let actual = used.next_stereo_sample(SR, 1.0);
-            assert_pcm("dynamics fresh", expected, 0.05);
+            // `A3b-O4-1`: `fmod.dll!0x18007175d`/`0x180071943` initializes/resets Limiter
+            // `env = 1.0`, so sample 0 at `ceiling=-12 dB` (`0.2512`), `release=30 ms`
+            // (`decay = rc / (rc + dt)`) attenuates `0.05` to `~0.012568`; Compressor initializes
+            // `env = 0.0` so sample 0 stays `0.05`.
+            let expected_ref = if effect.dsp_type == 11 {
+                let ceiling = 10.0f64.powf(-12.0 / 20.0);
+                let rc = 0.030_f64;
+                let decay = rc / (rc + 1.0 / f64::from(SR));
+                (0.05 * (ceiling / decay).min(1.0)) as f32
+            } else {
+                0.05
+            };
+            assert_pcm("dynamics fresh", expected, expected_ref);
             assert_pcm(&format!("type={} {placement}", effect.dsp_type), actual, expected.0);
         }
     }
@@ -7725,6 +7790,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
                     release_ms: 1000.0,
                     ceiling_db: -12.0,
                     max_gain_db: 0.0,
+                    linked: false,
                 },
             )],
             SR,
@@ -8243,6 +8309,7 @@ proptest! {
                     release_ms: 10.0,
                     ceiling_db,
                     max_gain_db: 6.0,
+                    linked: false,
                 },
                 param_curves: Vec::new(),
             },
@@ -9050,34 +9117,45 @@ fn heldout_rerbr_wave3_audio_parity() {
             let b = e_tb.next_sample_full(&p_turbo, 48_000.0);
             diff_tb = diff_tb.max((a - b).abs());
         }
-        // Exterior `cam_scale = 0.125` (`A3-O4-4`, `RBR!0x004b0f65`) scales `turbo.wav` by 0.125,
-        // and Chase `cam_scale = 0.05` scales `turbo.wav` by exact `0.05 / 0.125 = 0.40x`!
-        assert!(diff_tb > 0.002, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
-        let p_na_chase = AudioVehicleParams { engine_cam_scale: 0.05, ..p_na };
-        let p_tb_chase = AudioVehicleParams { engine_cam_scale: 0.05, ..p_turbo };
+        // `A3a-O5-1` (`RBR!0x004b0e47..0x004b0ebe -> 0x004ac8c0`): cameras `0..=8` pass `1.0` into
+        // `[esi+0x1d8]` (`CDXTurbo` `0x004b0f65`) while cameras `>= 9` pass `0.8` (`1.0 / 0.8 = 1.25x`).
+        assert!(diff_tb > 0.01, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
+        let p_na_ext9 = AudioVehicleParams { engine_cam_scale: 0.8, ..p_na };
+        let p_tb_ext9 = AudioVehicleParams { engine_cam_scale: 0.8, ..p_turbo };
         let mut e_na_c = eng_stock.clone();
         let mut e_tb_c = eng_stock.clone();
-        let mut diff_tb_chase = 0.0f32;
+        let mut diff_tb_ext9 = 0.0f32;
         for _ in 0..4096 {
-            let a = e_na_c.next_sample_full(&p_na_chase, 48_000.0);
-            let b = e_tb_c.next_sample_full(&p_tb_chase, 48_000.0);
-            diff_tb_chase = diff_tb_chase.max((a - b).abs());
+            let a = e_na_c.next_sample_full(&p_na_ext9, 48_000.0);
+            let b = e_tb_c.next_sample_full(&p_tb_ext9, 48_000.0);
+            diff_tb_ext9 = diff_tb_ext9.max((a - b).abs());
         }
-        let tb_ratio = diff_tb / diff_tb_chase.max(1e-9);
+        let tb_ratio = diff_tb / diff_tb_ext9.max(1e-9);
         assert!(
-            (tb_ratio - 2.5).abs() < 0.05,
-            "A3-O4-4/A3-R4-BLK-2: turbo.wav must scale by cam_scale (0.125 / 0.05 = 2.5x): tv={diff_tb:.5}, chase={diff_tb_chase:.5}, ratio={tb_ratio:.3}"
+            (tb_ratio - 1.25).abs() < 0.05,
+            "A3a-O5-1: turbo.wav must scale by cam_scale (1.0 / 0.8 = 1.25x): drive={diff_tb:.5}, ext9={diff_tb_ext9:.5}, ratio={tb_ratio:.3}"
         );
-        let p_gear = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, ..p_na };
+        // `A3a-O3-4` (`RBR!0x004d3040..0x004d3209`): `trans.wav` plays strictly inside the cabin
+        // (`interior_view == true`) and is silent in exterior views (`interior_view == false`).
+        let p_na_int = AudioVehicleParams { interior_view: true, ..p_na };
+        let p_gear_int = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, interior_view: true, ..p_na };
+        let p_gear_ext = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, interior_view: false, ..p_na };
         let mut e_n = eng_stock.clone();
         let mut e_g = eng_stock.clone();
-        let mut diff_tr = 0.0f32;
+        let mut e_ne = eng_stock.clone();
+        let mut e_ge = eng_stock.clone();
+        let mut diff_tr_int = 0.0f32;
+        let mut diff_tr_ext = 0.0f32;
         for _ in 0..4096 {
-            let a = e_n.next_sample_full(&p_na, 48_000.0);
-            let b = e_g.next_sample_full(&p_gear, 48_000.0);
-            diff_tr = diff_tr.max((a - b).abs());
+            let a = e_n.next_sample_full(&p_na_int, 48_000.0);
+            let b = e_g.next_sample_full(&p_gear_int, 48_000.0);
+            diff_tr_int = diff_tr_int.max((a - b).abs());
+            let ae = e_ne.next_sample_full(&p_na, 48_000.0);
+            let be = e_ge.next_sample_full(&p_gear_ext, 48_000.0);
+            diff_tr_ext = diff_tr_ext.max((ae - be).abs());
         }
-        assert!(diff_tr > 0.005, "RA-11: moving in-gear must engage real trans.wav layer (diff={diff_tr:.5})");
+        assert!(diff_tr_int > 0.005, "RA-11/A3a-O3-4: moving in-gear in interior must engage real trans.wav layer (diff={diff_tr_int:.5})");
+        assert_eq!(diff_tr_ext, 0.0, "A3a-O3-4: trans.wav must remain strictly silent in exterior views");
         let _ = eng_stock.next_sample(4000.0, 0.8, true, 48_000.0);
     }
 
@@ -9391,7 +9469,9 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
                     refl_dist_l_m: 6.0,
                     refl_dist_r_m: 6.0,
                     wind_ambient: 0.0,
-                    master_volume: 1.0,
+                    // Keep gain in `soft_limit` (`tanh`) linear region at full retail `cam_scale=1.0` (`A3a-O5-1`)
+                    // so Replay's extra tail-on low-shelf boost doesn't compress `tanh(dry+refl) - tanh(dry)`.
+                    master_volume: 0.05,
                     ..AudioVehicleParams::default()
                 });
                 let mut buf = vec![0.0f32; 8192 * 2];
@@ -9400,21 +9480,27 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
             };
             let dry = run(eng_a, 0.0);
             let wet = run(eng_b, 1.0);
-            let dry_rms = rms(&dry[4096..]).max(1e-6);
-            let diff_rms = rms(
+            rms(
                 &dry[4096..]
                     .iter()
                     .zip(&wet[4096..])
                     .map(|(a, b)| a - b)
                     .collect::<Vec<_>>(),
-            );
-            diff_rms / dry_rms
+            )
         };
-        let ratio_low = measure_ext_refl(900.0, rbr_audio::MusicMode::Off);
-        let ratio_hi = measure_ext_refl(4500.0, rbr_audio::MusicMode::Off);
+        // `A3a-O3-8` (`RBR!0x004ced33..0x004ced49`): reflections tap pre-`E30Engine::Vf08` MixScale
+        // PCM (`CDXEngine+0x20df8`) BEFORE exterior `>2500 RPM` low-shelf boost; compare live vs
+        // replay reflection delta at the same RPM to isolate the exact `0x004b1344..0x004b139c`
+        // `128..256` (`0.5..1.0`) `0..4500 RPM` ramp!
+        let refl_live_900 = measure_ext_refl(900.0, rbr_audio::MusicMode::Off);
+        let refl_replay_900 = measure_ext_refl(900.0, rbr_audio::MusicMode::Replay).max(1e-6);
+        let refl_live_4500 = measure_ext_refl(4500.0, rbr_audio::MusicMode::Off);
+        let refl_replay_4500 = measure_ext_refl(4500.0, rbr_audio::MusicMode::Replay).max(1e-6);
+        let ratio_low = refl_live_900 / refl_replay_900;
+        let ratio_hi = refl_live_4500 / refl_replay_4500;
         assert!(
-            ratio_hi > ratio_low * 1.35,
-            "RA2-4: exterior live reflection ratio must ramp up from 900 to 4500 RPM (low={ratio_low:.4}, hi={ratio_hi:.4})"
+            (ratio_low - 0.60).abs() < 0.05 && (ratio_hi - 1.00).abs() < 0.05 && ratio_hi > ratio_low * 1.5,
+            "RA2-4: exterior live/replay reflection ratio must ramp 0.60 -> 1.00 from 900 to 4500 RPM (low={ratio_low:.4}, hi={ratio_hi:.4})"
         );
 
         // Detached left door inside cabin leaks engine into left channel vs right channel:
@@ -9438,8 +9524,8 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
         m_door.mix_interleaved(&mut dbuf, 2);
         let dl = rms(&dbuf[4096..].iter().step_by(2).copied().collect::<Vec<_>>());
         let dr = rms(&dbuf[4096..].iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
-        // `A3-O4-2`/`A3-O4-4`: removing spurious `0.62` on `eng_l/eng_r` keeps both cabin engine and
-        // detached-door bleed on the same `0.65` interior `cam_scale` (`L/R ≈ 1.10`).
+        // `A3-O4-2`/`A3a-O5-1`: removing spurious `0.62` on `eng_l/eng_r` keeps cabin engine and
+        // detached-door bleed aligned at retail `cam_scale = 1.0` (`L/R > 1.05`).
         assert!(
             dl > dr * 1.05,
             "RA2-4: detached left door must leak engine into left cabin channel (L={dl:.4}, R={dr:.4})"
@@ -10037,5 +10123,273 @@ fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
             (tap_5400 - 0.6).abs() < 1e-3,
             "DEF-AUDIO-GEN-RECLAIM-TAPS (non-owner feed): expected 0.6000 at frame 5400, got {tap_5400:.5}"
         );
+    }
+}
+
+#[test]
+fn full_game_outer_r1_a3a_1_to_5_audio_core_parity_regressions() {
+    use rbr_audio::mixer::AudioMixerGains;
+
+    // A3a-O1-1: Negative `speed_mps` (reverse driving/replay) uses `.abs()` instead of clamping to 0.
+    let wind_clip = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: (0..9600)
+            .map(|i| 0.5 * ((i as f32 / 48_000.0) * 200.0 * std::f32::consts::TAU).sin())
+            .collect(),
+    });
+    let mk_wind_mixer = || {
+        let eng = EngineSynth::load_for_car(std::path::Path::new("nonexistent"), "synthetic");
+        MixerState::new(
+            48_000.0,
+            eng,
+            [
+                Some(Arc::clone(&wind_clip)),
+                Some(Arc::clone(&wind_clip)),
+                Some(Arc::clone(&wind_clip)),
+            ],
+            [None, None, None],
+        )
+    };
+    let mut m_pos = mk_wind_mixer();
+    let mut m_neg = mk_wind_mixer();
+    m_pos.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        speed_mps: 25.0,
+        wheel_speed_kmh: 90.0,
+        wind_ambient: 0.0,
+        interior_view: false,
+        ..AudioVehicleParams::default()
+    });
+    m_neg.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        speed_mps: -25.0,
+        wheel_speed_kmh: 90.0,
+        wind_ambient: 0.0,
+        interior_view: false,
+        ..AudioVehicleParams::default()
+    });
+    let mut b_pos = vec![0.0f32; 4096 * 2];
+    let mut b_neg = vec![0.0f32; 4096 * 2];
+    m_pos.mix_interleaved(&mut b_pos, 2);
+    m_neg.mix_interleaved(&mut b_neg, 2);
+    let r_pos = rms(&b_pos);
+    let r_neg = rms(&b_neg);
+    assert!(
+        r_pos > 0.004 && (r_pos - r_neg).abs() < 1e-5,
+        "A3a-O1-1: reverse speed_mps=-25 must match +25 tyre rolling RMS ({r_neg:.5} vs {r_pos:.5})"
+    );
+
+    // A3a-O1-2 + REG-A3a-4: DC ambient preserves native stereo L/R, loops full `[0..len)` without
+    // `[0.02..0.98]` trim, resets phase to `0` on slot switch, and bypasses `eff_vol = 0` & `vehicle_paused = true`.
+    let dc_frames: Vec<[f32; 2]> = (0..512)
+        .map(|i| {
+            // Distinct positive marker at head (`0..8`) and negative body (`8..512`) so both
+            // full-file wrap at frame 512 and phase reset on slot switch are directly observable!
+            let s = if i < 8 { 0.8 } else { -0.4 };
+            [s, 0.0] // Pure Left-channel signal!
+        })
+        .collect();
+    let dc_stereo = Arc::new(StereoAudioClip {
+        sample_rate: 48_000,
+        frames: dc_frames,
+    });
+    let eng_dc = EngineSynth::load_for_car(std::path::Path::new("nonexistent"), "synthetic");
+    let mut m_dc = MixerState::new(48_000.0, eng_dc, [None, None, None], [None, None, None])
+        .with_dc_ambient_clips([Some(dc_stereo), None, None]);
+    m_dc.mixer_gains = AudioMixerGains {
+        engine: 0.0,
+        effects: 0.0,
+        tyres: 0.0,
+        codriver: 0.0,
+        music: 0.0,
+        replay_music: 0.0,
+        force_in_car_sound: false,
+    };
+    m_dc.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        vehicle_paused: true,
+        dc_ambient_slot: 1,
+        ..AudioVehicleParams::default()
+    });
+    // Mix 1024 frames (> 512 clip length): sample 512..520 must see the wrapped `+0.8` head marker
+    // (trimmed `from_stereo` `[0.02..0.98]` starts at frame 10 and never plays `0..8` at all!).
+    let mut dc_buf = vec![0.0f32; 1024 * 2];
+    m_dc.mix_interleaved(&mut dc_buf, 2);
+    let dc_l = rms(&dc_buf[512 * 2..].iter().step_by(2).copied().collect::<Vec<_>>());
+    let dc_r = rms(&dc_buf[512 * 2 + 1..].iter().step_by(2).copied().collect::<Vec<_>>());
+    assert!(
+        dc_l > 0.15 && dc_r < 1e-5,
+        "A3a-O1-2: DC ambient must preserve native stereo L/R & remain audible with eff_vol=0, vehicle_paused=true (L={dc_l:.4}, R={dc_r:.6})"
+    );
+    let wrap_head_peak = (512..520).map(|f| dc_buf[f * 2]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        wrap_head_peak > 0.15,
+        "REG-A3a-4: full-file loop must wrap onto frame 0..8 (+0.8 marker), got peak={wrap_head_peak:.4}"
+    );
+    // Advance mid-clip (to frame ~200, inside `-0.4` body), then switch `1 -> 0` and back `0 -> 1`:
+    // phase must reset to `0` so the very first samples after re-entering slot 1 are POSITIVE (`+0.8`),
+    // NOT negative (`-0.4` from stale mid-clip phase)!
+    let mut mid_buf = vec![0.0f32; 200 * 2];
+    m_dc.mix_interleaved(&mut mid_buf, 2);
+    m_dc.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        vehicle_paused: true,
+        dc_ambient_slot: 0,
+        ..AudioVehicleParams::default()
+    });
+    let mut off_buf = vec![0.0f32; 512 * 2];
+    m_dc.mix_interleaved(&mut off_buf, 2);
+    m_dc.set_params(AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        vehicle_paused: true,
+        dc_ambient_slot: 1,
+        ..AudioVehicleParams::default()
+    });
+    let mut restart_buf = vec![0.0f32; 8 * 2];
+    m_dc.mix_interleaved(&mut restart_buf, 2);
+    let restart_peak = (0..8).map(|f| restart_buf[f * 2]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        restart_peak > 0.01,
+        "REG-A3a-4: re-entering dc_ambient_slot=1 must reset phase to 0 (+0.8 head marker, > 0), got {restart_peak:.5}"
+    );
+
+    // A3a-O1-3: `trigger_suspension_squeek` routes via `EFF_VOL` (`g_effects`), NOT `TIRE_VOL` (`g_tyres`).
+    let root = game_root();
+    if root.join("audio.dat").is_file() {
+        let measure_squeek = |effects: f32, tyres: f32| {
+            let mut ae = AudioEngine::new(&root, "Cars/IMPREZA03/IMPREZA03.sgc", true);
+            ae.set_mixer_gains(AudioMixerGains {
+                engine: 0.0,
+                effects,
+                tyres,
+                codriver: 0.0,
+                music: 0.0,
+                replay_music: 0.0,
+                force_in_car_sound: false,
+            });
+            // Mark interior view active via `update_vehicle_spatial` with silent/stopped car.
+            ae.update_vehicle_spatial(
+                &rbr_physics::VehicleState::default(),
+                &rbr_physics::CarInputs::default(),
+                [rbr_physics::surface::SurfaceType::Tarmac; 4],
+                true,
+                0.0,
+                0.0,
+                0.0,
+                [0.0; 4],
+            );
+            assert!(ae.trigger_suspension_squeek(0.0));
+            let out = ae.mix_offline(8192);
+            rms(&out)
+        };
+        let rms_eff_only = measure_squeek(1.0, 0.0);
+        let rms_tyre_only = measure_squeek(0.0, 1.0);
+        assert!(
+            rms_eff_only > 0.005 && rms_tyre_only < 1e-5,
+            "A3a-O1-3: suspension squeek must route via EFF_VOL (eff_only={rms_eff_only:.5}, tyre_only={rms_tyre_only:.6})"
+        );
+    }
+
+    // A3a-O1-4 + REG-A3a-1: `EngineSynth::load_for_car_with_slot` resolves `Audio/Cars/Cars.ini`
+    // `[CARS] Car%d` loose-first (extracting real `subaru.eng` from shipped `audio.dat`, since
+    // `out/rbr_game/Audio/Cars/` has no loose `.eng` file on disk).
+    if root.join("audio.dat").is_file() {
+        let dat_bytes = std::fs::read(root.join("audio.dat")).expect("read audio.dat");
+        let archive = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+        let subaru_entry = archive
+            .find_by_path_suffix("cars/subaru.eng")
+            .expect("cars/subaru.eng in audio.dat");
+        let eng_bytes = archive
+            .entry_bytes(&dat_bytes, subaru_entry)
+            .expect("subaru.eng bytes");
+
+        let tmp = std::env::temp_dir().join(format!("rbr_a3a_o1_4_carsini_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cars_dir = tmp.join("Audio/Cars");
+        std::fs::create_dir_all(&cars_dir).unwrap();
+        // Copy `audio.dat` BEFORE testing `Cars.ini` vs `select_eng_filename` (`REG-A3a-1-R2`),
+        // so `audio.dat`'s `cars/mitsu.eng` is genuinely available to `select_eng_filename("Mitsubishi Lancer")`.
+        std::fs::copy(root.join("audio.dat"), tmp.join("audio.dat")).expect("copy audio.dat");
+        std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = CustomSlot3\n").unwrap();
+        std::fs::write(cars_dir.join("CustomSlot3.eng"), eng_bytes).unwrap();
+        // Pass a `car_name` that matches `select_eng_filename` ("Mitsubishi Lancer" -> `mitsu.eng`),
+        // proving `Cars.ini` `[CARS] Car3` takes precedence over `select_eng_filename` + `audio.dat`!
+        let (loaded, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Mitsubishi Lancer");
+        assert!(
+            loaded.has_pcm_layers() && loaded.bank_label == "Audio/Cars/CustomSlot3.eng",
+            "REG-A3a-1-R2: slot 3 must resolve Cars.ini Car3 -> Audio/Cars/CustomSlot3.eng over audio.dat mitsu.eng (got '{}')",
+            loaded.bank_label
+        );
+        // Unmapped slot 7 with `"Mitsubishi Lancer"` falls through to `select_eng_filename` -> `audio.dat` `mitsu.eng`.
+        let (slot7_mitsu, _) = EngineSynth::load_for_car_with_slot(&tmp, Some(7), "Mitsubishi Lancer");
+        assert!(
+            slot7_mitsu.has_pcm_layers()
+                && slot7_mitsu.bank_label.to_ascii_lowercase().ends_with("mitsu.eng"),
+            "REG-A3a-1-R2: unmapped slot 7 must fall back to select_eng_filename mitsu.eng (got '{}')",
+            slot7_mitsu.bank_label
+        );
+        // Verify synthesized output of slot 3 (`subaru.eng` bytes via `CustomSlot3.eng`) genuinely
+        // differs from slot 7 (`audio.dat`'s `mitsu.eng`).
+        let p_eng = AudioVehicleParams {
+            engine_rpm: 4_500.0,
+            throttle: 0.9,
+            engine_running: true,
+            ..AudioVehicleParams::default()
+        };
+        let mut m_s3 = MixerState::new(48_000.0, loaded, [None, None, None], [None, None, None]);
+        let mut m_s7 = MixerState::new(48_000.0, slot7_mitsu, [None, None, None], [None, None, None]);
+        m_s3.set_params(p_eng);
+        m_s7.set_params(p_eng);
+        let mut b_s3 = vec![0.0f32; 2048 * 2];
+        let mut b_s7 = vec![0.0f32; 2048 * 2];
+        m_s3.mix_interleaved(&mut b_s3, 2);
+        m_s7.mix_interleaved(&mut b_s7, 2);
+        let slot_diff = b_s3
+            .iter()
+            .zip(&b_s7)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            slot_diff > 0.01,
+            "REG-A3a-1-R2: slot 3 CustomSlot3.eng (subaru) must synthesize differently from slot 7 audio.dat mitsu.eng (max diff={slot_diff:.6})"
+        );
+        // Also verify loose `Audio/Cars/subaru.eng` takes priority over `audio.dat`'s `cars/subaru.eng`:
+        // place `mitsu.eng` bytes at loose `Audio/Cars/subaru.eng` alongside `audio.dat` and verify
+        // its synthesized engine output differs from loading `audio.dat`'s stock `subaru.eng` directly.
+        if let Some(mitsu_entry) = archive.find_by_path_suffix("cars/mitsu.eng")
+            && let Some(mitsu_bytes) = archive.entry_bytes(&dat_bytes, mitsu_entry)
+        {
+            std::fs::write(cars_dir.join("Cars.ini"), "[CARS]\nCar3 = subaru\n").unwrap();
+            let (from_dat, _) =
+                EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Subaru Impreza");
+            std::fs::write(cars_dir.join("subaru.eng"), mitsu_bytes).unwrap();
+            let (from_loose, _) =
+                EngineSynth::load_for_car_with_slot(&tmp, Some(3), "Subaru Impreza");
+            assert!(from_dat.has_pcm_layers() && from_loose.has_pcm_layers());
+            assert_eq!(from_loose.bank_label, "Audio/Cars/subaru.eng");
+            let mut m_dat = MixerState::new(48_000.0, from_dat, [None, None, None], [None, None, None]);
+            let mut m_loose = MixerState::new(48_000.0, from_loose, [None, None, None], [None, None, None]);
+            m_dat.set_params(p_eng);
+            m_loose.set_params(p_eng);
+            let mut b_dat = vec![0.0f32; 2048 * 2];
+            let mut b_loose = vec![0.0f32; 2048 * 2];
+            m_dat.mix_interleaved(&mut b_dat, 2);
+            m_loose.mix_interleaved(&mut b_loose, 2);
+            let diff = b_dat
+                .iter()
+                .zip(&b_loose)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff > 0.01,
+                "REG-A3a-1: loose Audio/Cars/subaru.eng (mitsu.eng bytes) must override audio.dat cars/subaru.eng (max diff={diff:.6})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

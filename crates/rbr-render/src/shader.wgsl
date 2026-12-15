@@ -3,7 +3,6 @@
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    shadow_view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient_color: vec4<f32>,
@@ -111,8 +110,6 @@ var tex_sampler: sampler;
 @group(2) @binding(0)
 var<uniform> draw: DrawUniform;
 
-// ---- Directional Shadow Map Depth Pass ----
-
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -129,11 +126,6 @@ struct InstIn {
     @location(8) inst_col1: vec4<f32>,
     @location(9) inst_col2: vec4<f32>,
     @location(10) inst_col3: vec4<f32>,
-};
-
-struct ShadowCutoutOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv0: vec2<f32>,
 };
 
 fn resolve_model_matrix(inst: InstIn) -> mat4x4<f32> {
@@ -564,10 +556,9 @@ fn evaluate_headlights(
     return hl_l + hl_r;
 }
 
-// Shared linear HDR surface lighting, shadows, wetness, headlights, and fog — strictly free of
-// `discard` so `fs_main_opaque` retains Early-Z / Apple TBDR HSR while `fs_main_cutout` evaluates
-// 27-tap CSM shadows strictly AFTER alpha-cutout `discard` (`textureSampleCompareLevel` is valid
-// in non-uniform control flow).
+// Shared linear HDR surface lighting, wetness, headlights, and fog — strictly free of
+// `discard` so `fs_main_opaque` retains Early-Z / Apple TBDR HSR while `fs_main_cutout` runs
+// full shading strictly AFTER alpha-cutout `discard`.
 fn shade_surface(
     in: VsOut,
     is_front: bool,
@@ -1451,7 +1442,7 @@ fn fs_cutout_depth(in: VsOut) -> @location(0) vec4<f32> {
 
 // Alpha-cutout entry point used strictly by `cutout_pipeline` (`alpha_cutout == true`): all
 // implicit-derivative texture fetches & screen-space derivatives run in uniform control flow
-// before `discard`, while 27-tap CSM shadows (`textureSampleCompareLevel`) run strictly AFTER.
+// before `discard`, while full surface shading runs strictly AFTER.
 @fragment
 fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let s0 = textureSample(tex0, tex_sampler, in.uv0);
@@ -1512,7 +1503,13 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         s3 = textureSample(tex3, tex_sampler, in.uv0);
     }
 
-    if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
+    // `R1-A5-2`: preserve `WS_Broken.dds` crack pixels on transparent `CarPlastic` `[e,i]_window_*`
+    // meshes even where base diffuse texel `s0.a < 0.004`.
+    var cutout_alpha = alpha;
+    if ((wear_flags & 4u) != 0u && wear_glass.a > 0.001) {
+        cutout_alpha = max(cutout_alpha, wear_glass.a);
+    }
+    if (draw.flags.y > 0.5 && cutout_alpha < draw.flags.z) {
         discard;
     }
 

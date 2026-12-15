@@ -12,20 +12,18 @@ use bytemuck::{Pod, Zeroable};
 use rbr_formats::ini::Part2DConfig;
 
 use crate::particle_atlas::{
-    ShippedSpriteAtlases, WINDSCREEN_LAYER_SIZE, WS_LAYER_BROKEN, WS_LAYER_BUG_SPLASH,
-    WS_LAYER_CAM_ADD, WS_LAYER_CAM_SUB, WS_LAYER_RAIN2_ADD, WS_LAYER_RAIN2_SUB,
-    WS_LAYER_RAIN3_ADD, WS_LAYER_RAIN3_SUB, WS_LAYER_RAIN_ADD, WS_LAYER_RAIN_END_ADD,
-    WS_LAYER_RAIN_END_SUB, WS_LAYER_RAIN_STREAK, WS_LAYER_RAIN_STREAK_SUB, WS_LAYER_RAIN_SUB,
-    WS_LAYER_SNOW_ADD, WS_LAYER_SNOW_SUB, WS_LAYER_WIPER_EDGE_ADD, WS_LAYER_WIPER_EDGE_SUB,
-    WS_LAYER_WIPER_TRAIL,
+    ShippedSpriteAtlases, WINDSCREEN_LAYER_SIZE, WS_LAYER_BROKEN, WS_LAYER_CAM_ADD,
+    WS_LAYER_CAM_SUB, WS_LAYER_RAIN2_ADD, WS_LAYER_RAIN2_SUB, WS_LAYER_RAIN3_ADD,
+    WS_LAYER_RAIN3_SUB, WS_LAYER_RAIN_ADD, WS_LAYER_RAIN_END_ADD, WS_LAYER_RAIN_END_SUB,
+    WS_LAYER_RAIN_STREAK, WS_LAYER_RAIN_STREAK_SUB, WS_LAYER_RAIN_SUB, WS_LAYER_SNOW_ADD,
+    WS_LAYER_SNOW_SUB, WS_LAYER_WIPER_EDGE_ADD, WS_LAYER_WIPER_EDGE_SUB, WS_LAYER_WIPER_TRAIL,
 };
 
 const MAX_DROPS: usize = 220;
 const MAX_WIPER_TRAILS: usize = 48;
 const MAX_WIPER_BEADS: usize = 32;
-const MAX_BUG_SPLASHES: usize = 16;
 /// Maximum screen-space quads across Add, ReverseSubtract, and Alpha passes (0 new pipelines).
-const MAX_WS_QUADS: usize = MAX_DROPS * 3 + MAX_WIPER_TRAILS + MAX_WIPER_BEADS * 2 + MAX_BUG_SPLASHES + 4;
+const MAX_WS_QUADS: usize = MAX_DROPS * 3 + MAX_WIPER_TRAILS + MAX_WIPER_BEADS * 2 + 4;
 
 /// Asymmetric twin parallel wiper pivots & inner/outer radii in normalized windscreen UV
 /// `(x in 0..1, y in 0..1 top->bottom)` matching retail `RBR!0x005f8a50` (`DAT_0167e820` /
@@ -101,18 +99,6 @@ struct WiperEdgeBead {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BugSplash {
-    u: f32,
-    v: f32,
-    radius: f32,
-    age_s: f32,
-    life_s: f32,
-    side_left: bool,
-    side_right: bool,
-    color: [f32; 4],
-}
-
-#[derive(Debug, Clone, Copy)]
 struct WiperTrailQuad {
     pivot: [f32; 2],
     r_min: f32,
@@ -166,9 +152,7 @@ pub(crate) struct WindscreenRenderer {
     drops: Vec<WindscreenDrop>,
     trails: Vec<WiperTrailQuad>,
     wiper_beads: Vec<WiperEdgeBead>,
-    bug_splashes: Vec<BugSplash>,
     spawn_accum: f32,
-    bug_spawn_accum: f32,
     lens_dirt_accum: f32,
     part2d_config: Part2DConfig,
     camera_lens_mode: bool,
@@ -403,9 +387,7 @@ impl WindscreenRenderer {
             drops: Vec::with_capacity(MAX_DROPS),
             trails: Vec::with_capacity(MAX_WIPER_TRAILS),
             wiper_beads: Vec::with_capacity(MAX_WIPER_BEADS),
-            bug_splashes: Vec::with_capacity(MAX_BUG_SPLASHES),
             spawn_accum: 0.0,
-            bug_spawn_accum: 0.0,
             lens_dirt_accum: 0.0,
             part2d_config: Part2DConfig::default(),
             camera_lens_mode: false,
@@ -437,9 +419,7 @@ impl WindscreenRenderer {
         self.drops.clear();
         self.trails.clear();
         self.wiper_beads.clear();
-        self.bug_splashes.clear();
         self.spawn_accum = 0.0;
-        self.bug_spawn_accum = 0.0;
         self.lens_dirt_accum = 0.0;
         self.add_index_range = 0..0;
         self.sub_index_range = 0..0;
@@ -709,77 +689,13 @@ impl WindscreenRenderer {
             }
         }
 
-        // Dry-weather high-speed Bug Splash (`RBR!0x005f2080..0x005f23e0`, `CParticleEffectBugSplash`,
-        // vt `0x0074eff4`, Slot 7, `WS_Bug_Splash.dds`): retail `emit_delay = base / speed_factor`
-        // (`0x005f2240`) with 4 palette colors (`Alpha/Red/Green/Blue`..`3`).
-        if !self.camera_lens_mode
-            && input.precip_intensity < 0.05
-            && !input.is_snow
-            && input.speed_mps.abs() > min_move_speed * 1.4
-        {
-            let speed_factor =
-                ((input.speed_mps.abs() - min_move_speed) / min_move_speed.max(1.0)).clamp(0.05, 4.0);
-            let base_delay = self.part2d_config.channels[7].min_emit_delay_s.max(0.05);
-            let emit_delay = (base_delay / speed_factor).max(0.05);
-            let bug_rate = (1.0 / emit_delay).clamp(0.0, 2.0) * 0.15;
-            self.bug_spawn_accum += bug_rate * dt;
-            while self.bug_spawn_accum >= 1.0 && self.bug_splashes.len() < MAX_BUG_SPLASHES {
-                self.bug_spawn_accum -= 1.0;
-                let u = 0.08 + self.next_rand() * 0.84;
-                let v = 0.08 + self.next_rand() * 0.62;
-                let side_left = point_blade_side([u, v], left_pivot, cur_blade_ang, x_scale);
-                let side_right = point_blade_side([u, v], right_pivot, cur_blade_ang, x_scale);
-                let palette_idx = ((self.next_rand() * 4.0) as usize).min(3);
-                let color = self.part2d_config.bug_splash_palette[palette_idx];
-                self.bug_splashes.push(BugSplash {
-                    u,
-                    v,
-                    radius: self.part2d_config.channels[7].size.clamp(0.012, 0.045),
-                    age_s: 0.0,
-                    life_s: self.part2d_config.channels[7].life_time_s.clamp(8.0, 35.0),
-                    side_left,
-                    side_right,
-                    color,
-                });
-            }
-        }
-        let mut bugs_wiped = 0u64;
-        self.bug_splashes.retain_mut(|b| {
-            b.age_s += dt;
-            if b.age_s >= b.life_s {
-                return false;
-            }
-            let new_l = point_blade_side([b.u, b.v], left_pivot, cur_blade_ang, x_scale);
-            let new_r = point_blade_side([b.u, b.v], right_pivot, cur_blade_ang, x_scale);
-            if (blade_moved || input.wipers_active)
-                && ((new_l != b.side_left
-                    && point_in_wiper_band(
-                        [b.u, b.v],
-                        left_pivot,
-                        LEFT_WIPER_R_MIN,
-                        LEFT_WIPER_R_MAX,
-                        x_scale,
-                    ))
-                    || (new_r != b.side_right
-                        && point_in_wiper_band(
-                            [b.u, b.v],
-                            right_pivot,
-                            RIGHT_WIPER_R_MIN,
-                            RIGHT_WIPER_R_MAX,
-                            x_scale,
-                        )))
-            {
-                bugs_wiped += 1;
-                return false;
-            }
-            b.side_left = new_l;
-            b.side_right = new_r;
-            true
-        });
-
+        // Retail `CParticleEffectBugSplash::vfn_02` (`RBR!0x005f2080`) is a hardcoded `xor eax, eax; ret 4`
+        // stub (`A5-O4-3`, logged in `stage-b-backlog.md` `STAGE-B-S6-11`), so shipped RBR 1.02 SSE never
+        // spawns dry-weather windscreen bug splashes. Keep 1:1 parity by emitting 0 bug splashes.
+        //
         // Update droplets: airflow streaking (`0x005f3960` `0.25 < speed_factor`) & wiper-arc sweep
         // removal (`0x005f5960`: blade side sign-flip inside `(r_in^2, r_out^2)`).
-        let mut wiped_this_step = bugs_wiped;
+        let mut wiped_this_step = 0u64;
         self.drops.retain_mut(|d| {
             d.age_s += dt;
             if d.age_s >= d.life_s {
@@ -1085,31 +1001,9 @@ impl WindscreenRenderer {
         }
         self.sub_index_range = sub_start..(quads * 6) as u32;
 
-        // Pass 3 (`[esi+0x64]` Standard Alpha Blend): `WS_Bug_Splash` + full-windscreen `WS_Broken.dds`.
+        // Pass 3 (`[esi+0x64]` Standard Alpha Blend): full-windscreen `WS_Broken.dds`
+        // (`CParticleEffectBugSplash` is disabled in retail `RBR!0x005f2080`).
         let alpha_start = (quads * 6) as u32;
-        if !self.camera_lens_mode {
-            for bug in &self.bug_splashes {
-                if quads + 1 >= MAX_WS_QUADS {
-                    break;
-                }
-                let fade = ((bug.life_s - bug.age_s) / 2.0).clamp(0.0, 1.0);
-                let rx = bug.radius / aspect.max(0.5);
-                let ry = bug.radius;
-                push_uv_quad(
-                    &mut self.verts_cpu,
-                    rect_corners(bug.u, bug.v, rx, ry),
-                    [
-                        bug.color[0],
-                        bug.color[1],
-                        bug.color[2],
-                        (bug.color[3] * fade * 0.85).clamp(0.0, 1.0),
-                    ],
-                    WS_LAYER_BUG_SPLASH as f32,
-                    6.0,
-                );
-                quads += 1;
-            }
-        }
         if !self.camera_lens_mode && self.last_input.crack_damage > 0.04 && quads < MAX_WS_QUADS {
             let dmg = self.last_input.crack_damage.clamp(0.0, 1.0);
             let crack_alpha = (0.35 + 0.60 * dmg).clamp(0.0, 0.95);
@@ -1636,5 +1530,39 @@ mod tests {
         ws.upload(&queue, 1280, 720);
         assert!(ws.active_drop_count() > 0 && !ws.add_index_range.is_empty());
         assert!(!ws.sub_index_range.is_empty());
+    }
+
+    #[test]
+    fn full_game_outer_r4_a5_3_dry_high_speed_emits_zero_bug_splashes() {
+        // Retail `CParticleEffectBugSplash::vfn_02` (`RBR!0x005f2080`) unconditionally returns 0
+        // (`xor eax, eax; ret 4`). High-speed dry driving with no cracks must emit zero alpha quads.
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let atlases = ShippedSpriteAtlases::load(None);
+        let mut ws = WindscreenRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &atlases);
+        ws.set_part2d_config(Part2DConfig::default());
+        for _ in 0..300 {
+            ws.step(
+                0.1,
+                WindscreenOverlayInput {
+                    visible: true,
+                    precip_intensity: 0.0,
+                    is_snow: false,
+                    speed_mps: 45.0,
+                    water_depth_m: 0.0,
+                    wiper_angle_rad: 0.0,
+                    wipers_active: false,
+                    crack_damage: 0.0,
+                },
+            );
+        }
+        ws.upload(&queue, 1280, 720);
+        assert!(
+            ws.alpha_index_range.is_empty(),
+            "A5-O4-3: dry high-speed windscreen must not spawn BugSplash quads (got {:?})",
+            ws.alpha_index_range
+        );
     }
 }

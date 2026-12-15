@@ -73,6 +73,7 @@ fn make_replay_theater_hud(
         distance_remaining_m: 3420.0,
         distance_driven_m: 2680.0,
         speed_kmh: 118.4,
+        speed_mps: None,
         engine_rpm: 6150.0,
         redline_rpm: 7800.0,
         shift_upshift_rpm: None,

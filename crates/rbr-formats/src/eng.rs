@@ -100,7 +100,11 @@ impl EngSound {
         let mut parts = Vec::with_capacity(total_parts);
         for _ in 0..total_parts {
             if r.remaining() < 36 {
-                break;
+                return Err(FormatError::UnexpectedEof {
+                    offset: r.pos(),
+                    needed: 36,
+                    available: r.remaining(),
+                });
             }
 
             let pm = r.read_array::<4>()?;
@@ -390,5 +394,37 @@ mod tests {
             assert!((saxo.trailing_curve_a[0] - 3.277).abs() < 0.01);
             assert!((saxo.trailing_curve_b[2] - 1.0).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn a1_o3_5_truncated_multipart_eng_returns_unexpected_eof() {
+        // Declare total_parts = 2 in an 88-byte buffer where Part 0 consumes 48 bytes and leaves
+        // 24 truncated bytes (< 36) crafted to look like a trailing curve header.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"ENGI");
+        buf.extend_from_slice(&0x101u32.to_le_bytes()); // version != 0x100
+        buf.extend_from_slice(&1u32.to_le_bytes()); // band_count = 1
+        buf.extend_from_slice(&2u32.to_le_bytes()); // total_parts = 2
+        // Part 0 (48 bytes total: 20 PART hdr + 20 WAVE hdr + 4 sample bytes + 4 grain count = 0)
+        buf.extend_from_slice(b"PART");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&2000u32.to_le_bytes());
+        buf.extend_from_slice(&100u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&22050u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // 28 truncated trailing bytes starting with count = 2 (total 88 B: `(88-16)/36 == 2`,
+        // passing the header bound and hitting the `< 36` loop guard on Part 1).
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 24]);
+        assert_eq!(buf.len(), 88);
+        assert!(
+            matches!(EngSound::parse(&buf), Err(FormatError::UnexpectedEof { .. })),
+            "A1-O3-5: truncated second PART must return UnexpectedEof, not Ok"
+        );
     }
 }

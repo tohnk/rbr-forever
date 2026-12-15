@@ -726,6 +726,11 @@ impl PaceNoteCatalog {
         None
     }
 
+    /// Registers or replaces a pacenote definition by ID.
+    pub fn insert_def(&mut self, def: PaceNoteDef) {
+        self.defs.insert(def.id, def);
+    }
+
     /// Formats a human-readable HUD string combining note label and modifier bitflags.
     #[must_use]
     pub fn format_callout(&self, id: u32, note_flags: u32) -> Option<(String, String, NoteSeverity, NoteDirection)> {
@@ -1188,9 +1193,10 @@ impl StagePaceNoteOverrides {
     /// Loads overrides from an explicit INI path on disk.
     pub fn load(path: &Path, fallback_stage_spec: &str) -> Result<Self> {
         let bytes = fs::read(path)?;
-        let text = match std::str::from_utf8(&bytes) {
+        let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let text = match std::str::from_utf8(raw) {
             Ok(s) => s.to_string(),
-            Err(_) => decode_latin1(&bytes),
+            Err(_) => decode_latin1(raw),
         };
         Self::parse_ini_str(&text, fallback_stage_spec)
     }

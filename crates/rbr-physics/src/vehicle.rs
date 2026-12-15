@@ -261,6 +261,11 @@ pub struct WheelState {
     pub contact_normal_phys: Vec3,
     pub slip_ratio: f32,
     pub slip_angle: f32,
+    /// Ground hub speed magnitude `|v_hub|` (m/s, `[wheel+0x444]` at `RBR!0x00532f35..0x00532f6c`, `A3a-O5-4`).
+    pub hub_speed_mps: f32,
+    /// Longitudinal wheel slip angular velocity `|(v_hub_x / R) - omega|` (rad/s, `[wheel+0x440]`
+    /// at `RBR!0x00532ae1..0x00532f6c`, `A3a-O5-4`).
+    pub audio_slip_vel_rads: f32,
     pub surface_id: u8,
     pub surface_type: SurfaceType,
     pub surface_name: String,
@@ -313,6 +318,8 @@ impl Default for WheelState {
             contact_normal_phys: Vec3::Z,
             slip_ratio: 0.0,
             slip_angle: 0.0,
+            hub_speed_mps: 0.0,
+            audio_slip_vel_rads: 0.0,
             surface_id: 0,
             surface_type: SurfaceType::Tarmac,
             surface_name: String::new(),
@@ -423,6 +430,8 @@ pub struct VehicleState {
     pub speed_kmh: f32,
     pub engine_rpm: f32,
     pub engine_torque_nm: f32,
+    /// Transmitted clutch/gearbox input torque (N·m; `0.0` in Neutral or disengaged clutch, `R1-A3a-2`).
+    pub transmitted_clutch_torque_nm: f32,
     /// Live turbocharger rotor spool (`0..1`), shaft speed (RPM), gauge boost (bar),
     /// turbocharger presence flag, and absolute intake-chamber pressure (Pa; `RBR!0x517e4e`).
     pub turbo_spool: f32,
@@ -434,6 +443,12 @@ pub struct VehicleState {
     pub clutch_engagement: f32,
     /// Active gear index: `0` = Reverse, `1` = Neutral, `2` = 1st, `3` = 2nd, ...
     pub gear_idx: usize,
+    /// Active gear `GearList[gear].Pinion` teeth (`0` in Neutral, `14` Rev, `11..28` forward;
+    /// `[ebp+0x04]` in `RBR!0x004ae640`, `A3a-O5-2`).
+    pub trans_gear_pinion_teeth: u32,
+    /// Final drive `GearList[FinalDriveId].Pinion` teeth (default `9`; `[ebp+0x0c]` in
+    /// `RBR!0x004ae640`, `A3a-O5-2`).
+    pub trans_final_drive_pinion_teeth: u32,
     /// Target gear during an in-progress sequential dog-box actuator transition.
     pub target_gear: usize,
     pub gear_engaged: bool,
@@ -568,6 +583,7 @@ impl Default for VehicleState {
             speed_kmh: 0.0,
             engine_rpm: 0.0,
             engine_torque_nm: 0.0,
+            transmitted_clutch_torque_nm: 0.0,
             turbo_spool: 0.0,
             turbo_rpm: 0.0,
             boost_bar: 0.0,
@@ -575,6 +591,8 @@ impl Default for VehicleState {
             intake_pressure_pa: 101_300.0,
             clutch_engagement: 0.0,
             gear_idx: 2,
+            trans_gear_pinion_teeth: 13,
+            trans_final_drive_pinion_teeth: 9,
             target_gear: 2,
             gear_engaged: true,
             gear_popout_rattle_rads: 0.0,
@@ -1127,6 +1145,8 @@ impl VehicleSim {
             self.auto_reverse_pedal_swap = self.powertrain.target_gear == 0;
         }
         self.state.gear_idx = self.powertrain.current_gear;
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -1136,8 +1156,25 @@ impl VehicleSim {
                 self.tyre
                     .with_car_ngp_overrides(self.config.mass, &self.config.wheels[i].tyre_override)
             });
+            // Exact `NGP.dll!0x1005b35d..0x1005b3c8` (`A2-O2-3`): swapping compounds re-seeds all
+            // 8 skin sectors, bulk tread, carcass, and cavity reference temperature (`init_gas_temp_k`)
+            // to the new compound's `optimal_temp_k` (preserving `sector_wear` and puncture state).
             for i in 0..4 {
-                self.tyre_states[i].rim_radius_m = self.wheel_tyres[i].rim_radius;
+                let opt_t = self.wheel_tyres[i].optimal_temp_k;
+                let init_t = if opt_t.is_finite() {
+                    opt_t.clamp(285.0, 390.0)
+                } else {
+                    338.15
+                };
+                let ts = &mut self.tyre_states[i];
+                ts.rim_radius_m = self.wheel_tyres[i].rim_radius;
+                ts.sector_temps_k = [init_t; 8];
+                ts.tread_temp_k = init_t;
+                ts.carcass_temp_k = init_t;
+                ts.gas_temp_k = init_t;
+                ts.init_gas_temp_k = init_t;
+                ts.surface_temp_k = init_t;
+                ts.core_temp_k = init_t;
             }
         }
         for i in 0..4 {
@@ -1148,6 +1185,10 @@ impl VehicleSim {
             ws.tyre_pressure_pa = ts.live_pressure_pa(nom_p);
             ws.inflation_ratio = ts.inflation_ratio(nom_p);
             ws.effective_radius_m = ts.effective_radius(nom_r, nom_p);
+            ws.tyre_surface_temp_k = ts.surface_temp_k;
+            ws.tyre_tread_temp_k = ts.tread_temp_k;
+            ws.tyre_carcass_temp_k = ts.carcass_temp_k;
+            ws.tyre_sector_temps_k = ts.sector_temps_k;
         }
     }
 
@@ -1233,6 +1274,7 @@ impl VehicleSim {
         self.state.stalled = self.powertrain.stalled;
         self.state.starter_active = self.powertrain.starter_active;
         self.state.is_mechanically_drivable = self.is_mechanically_drivable();
+        self.sync_trans_pinion_teeth();
     }
 
     /// Exact retail `CEngine::IsRunning` (`rbr_sse_non4gb:0x0050e980`: `omega > 40.0 rad/s`, ~382 RPM).
@@ -1539,6 +1581,8 @@ impl VehicleSim {
         self.powertrain.cyl_backfire = [false; 4];
         self.state = snap.state.clone();
         self.state.gear_idx = self.powertrain.current_gear;
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.road_wetness = self.road_wetness;
         self.state.last_shift_crunched = false;
@@ -1875,6 +1919,38 @@ impl VehicleSim {
             ..VehicleState::default()
         };
         self.state.is_mechanically_drivable = self.is_mechanically_drivable();
+        self.sync_trans_pinion_teeth();
+    }
+
+    /// Synchronizes `state.trans_gear_pinion_teeth` and `state.trans_final_drive_pinion_teeth`
+    /// from `config.drive.gear_table` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+    fn sync_trans_pinion_teeth(&mut self) {
+        self.state.trans_gear_pinion_teeth = if self.powertrain.current_gear == 1 {
+            0
+        } else {
+            let slot = self
+                .config
+                .drive
+                .gear_ids
+                .get(self.powertrain.current_gear)
+                .copied()
+                .map(|id| id as usize);
+            slot.and_then(|s| self.config.drive.gear_table.get(s))
+                .and_then(|&(p, _)| (p.is_finite() && p >= 0.0).then_some(p.round() as u32))
+                .unwrap_or_else(|| {
+                    [14u32, 0, 13, 16, 19, 22, 24, 26]
+                        .get(self.powertrain.current_gear)
+                        .copied()
+                        .unwrap_or(16)
+                })
+        };
+        self.state.trans_final_drive_pinion_teeth = self
+            .config
+            .drive
+            .gear_table
+            .get(self.config.drive.final_drive_id as usize)
+            .and_then(|&(p, _)| (p.is_finite() && p > 0.0).then_some(p.round() as u32))
+            .unwrap_or(9);
     }
 
     /// Requests a manual upshift via RBR's dog-box shift actuator (clamped to top gear).
@@ -1961,10 +2037,7 @@ impl VehicleSim {
         let omega_driven = match self.config.drive.drivetrain {
             crate::car_config::DrivetrainType::Fwd => omega_front,
             crate::car_config::DrivetrainType::Rwd => omega_rear,
-            crate::car_config::DrivetrainType::Awd => {
-                let r = self.config.drive.center_torque_split_rear;
-                (1.0 - r) * omega_front + r * omega_rear
-            }
+            crate::car_config::DrivetrainType::Awd => 0.5 * (omega_front + omega_rear),
         };
         let prev_target = self.powertrain.target_gear;
         let was_popped_out = self.powertrain.gear_popped_out;
@@ -1979,6 +2052,8 @@ impl VehicleSim {
             false,
         );
         self.state.gear_idx = self.powertrain.current_gear;
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -2045,10 +2120,7 @@ impl VehicleSim {
         let omega_driven = match self.config.drive.drivetrain {
             crate::car_config::DrivetrainType::Fwd => omega_front,
             crate::car_config::DrivetrainType::Rwd => omega_rear,
-            crate::car_config::DrivetrainType::Awd => {
-                let r = self.config.drive.center_torque_split_rear;
-                (1.0 - r) * omega_front + r * omega_rear
-            }
+            crate::car_config::DrivetrainType::Awd => 0.5 * (omega_front + omega_rear),
         };
         let prev_target = self.powertrain.target_gear;
         let admitted = self.powertrain.admit_gear_request(
@@ -2062,6 +2134,8 @@ impl VehicleSim {
             true,
         );
         self.state.gear_idx = self.powertrain.current_gear;
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -2319,7 +2393,23 @@ impl VehicleSim {
         let mut cur_compressions = [0.0f32; 4];
         let eff_radii: [f32; 4] = std::array::from_fn(|i| {
             let wcfg = &self.config.wheels[i];
-            self.tyre_states[i].effective_radius(wcfg.radius, wcfg.tyre_pressure_pa)
+            let base_r = self.tyre_states[i].effective_radius(wcfg.radius, wcfg.tyre_pressure_pa);
+            // Exact `RBR!0x0053594f..0x00535a12` (`A2-O1-4`): worn tread depth reduces ground
+            // contact radius `worn_r_outer = carcass_radius + (1 - sector_wear[sec]) * tread_depth`
+            // (while rolling circumferential speed `rolling_r_for_tyre` keeps unworn `wcfg.radius`).
+            let active_sec = ((self.state.wheels[i]
+                .spin_angle
+                .rem_euclid(std::f32::consts::TAU)
+                / std::f32::consts::TAU)
+                * 8.0) as usize
+                % 8;
+            let tread_d = if self.wheel_tyres[i].tread_depth.is_finite() {
+                self.wheel_tyres[i].tread_depth.clamp(0.001, 0.25)
+            } else {
+                0.01
+            };
+            let wear = self.tyre_states[i].sector_wear[active_sec].clamp(0.0, 1.0);
+            (base_r - wear * tread_d).max(0.08)
         });
 
         for i in 0..4 {
@@ -2576,7 +2666,8 @@ impl VehicleSim {
                 // Stage A fidelity: keep `RBR!0x005394d0` (`800_000` N/m rigid rim impulse)
                 // faithfully inactive (verified unreachable dead code in retail RBR+NGP).
                 let tyre_defl = eff_r - dist_from_hubs[i];
-                if tyre_defl > 0.0 {
+                // Exact `RBR!0x00535a12..0x00535a25` (`A2-O1-4`): no contact if `pen < 1e-4`.
+                if tyre_defl >= 1e-4 {
                     let align_cos = strut_axis_world.dot(hit.normal).clamp(0.1, 1.0);
                     let r_arm = hit.position - self.state.cog_pos_phys;
                     let vel_body_patch =
@@ -2681,17 +2772,31 @@ impl VehicleSim {
                 // manifests in `tf.force_long`, so it is NOT added a second time here.
                 let f_tyre_tan = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
                 let f_tyre_world = hit.normal * normal_load + f_tyre_tan;
-                // Exact `rbr_sse:0x00532de2..0x00532e16` (`CTyre::SolveForces`, `RP2-1`):
-                // hub-referenced tyre moment `M_tyre` transfers lateral/normal contact offset by
-                // `eff_r`, applies upright longitudinal reaction `-F_long * eff_r` (never adding
-                // `+wheel_drive_torque`), and adds pneumatic aligning torque `M_z`.
+                // Exact `rbr_sse:0x00532de2..0x00532e48` (`CTyre::SolveForces`, `RP2-1`, `REG-A2-R2-1`):
+                // hub-referenced tyre moment `M_tyre` uses unworn `[TyreState+0x4c]`
+                // (`rolling_r_for_tyre`, loaded at `0x00532e1c` & `0x00532e3f`) for lateral, normal
+                // camber-offset, and longitudinal reaction moments, plus pneumatic aligning torque `M_z`.
                 let inclination_cos = (1.0 - camber_sin_left * camber_sin_left).max(0.25).sqrt();
                 let m_tyre_world = wheel_fwd
-                    * (eff_r * inclination_cos * tf.force_lat
-                        + eff_r * camber_sin_left * normal_load)
-                    + wheel_left * (-tf.force_long * eff_r)
+                    * (rolling_r_for_tyre * inclination_cos * tf.force_lat
+                        + rolling_r_for_tyre * camber_sin_left * normal_load)
+                    + wheel_left * (-tf.force_long * rolling_r_for_tyre)
                     + hit.normal * tf.aligning_torque_mz;
-                (hit, r_arm, v_long, normal_load, f_tyre_tan, f_tyre_world, tf, m_tyre_world)
+                let audio_slip_vel_rads =
+                    ((v_long / rolling_r_for_tyre.max(0.05)) - self.state.wheels[i].angular_velocity)
+                        .abs();
+                (
+                    hit,
+                    r_arm,
+                    v_long,
+                    v_hub_mag,
+                    audio_slip_vel_rads,
+                    normal_load,
+                    f_tyre_tan,
+                    f_tyre_world,
+                    tf,
+                    m_tyre_world,
+                )
             });
 
             // Advance unsprung wheel strut velocity & travel via exact `RBR!0x0053e3a7..0x0053e6e0`
@@ -2699,7 +2804,7 @@ impl VehicleSim {
             // velocity clamp, then transmit the combined wheel->chassis force ONCE (even airborne!).
             let f_tyre_world = grounded_tyre_opt
                 .as_ref()
-                .map_or(Vec3::ZERO, |&(_, _, _, _, _, f_world, _, _)| f_world);
+                .map_or(Vec3::ZERO, |&(_, _, _, _, _, _, _, f_world, _, _)| f_world);
             let f_tyre_axial = -f_tyre_world.dot(strut_axis_world);
             let f_tyre_perp = f_tyre_world - strut_axis_world * f_tyre_world.dot(strut_axis_world);
             let v_next = (((arb_forces[i] + f_spring_bump + se.damper_offset_n + f_tyre_axial)
@@ -2719,10 +2824,11 @@ impl VehicleSim {
             // Exact `rbr_sse:0x0053e7d7..0x0053e888` (`RP2-1`): apply
             // `hub_pos × F_chassis_vec + M_tyre + (-0.7 * alpha_w) * axle`, where `alpha_w` is
             // the wheel's angular acceleration `(omega_new - omega_old) / dt` (`0x0050a143`),
-            // giving exact Newton-Euler reaction `(-F_long * eff_r - I_w * alpha_w) * axle`.
+            // giving exact Newton-Euler reaction `(-F_long * rolling_r_for_tyre - I_w * alpha_w) * axle`.
             let prev_omega_step = self.state.wheels[i].angular_velocity;
             let i_w_step = wcfg.spin_inertia.max(0.4);
-            let next_omega_step = if let Some((_, _, _, _, _, _, tf, _)) = &grounded_tyre_opt {
+            let next_omega_step =
+                if let Some((_, _, _, _, _, _, _, _, tf, _)) = &grounded_tyre_opt {
                 tf.next_wheel_omega
             } else {
                 let w_unbraked = prev_omega_step + (drv_out.wheel_drive_torque[i] / i_w_step) * dt;
@@ -2755,7 +2861,7 @@ impl VehicleSim {
             let omega_knuckle_world = self.state.angular_vel_phys + strut_axis_world * steer_omega;
             let gyro_torque = -omega_knuckle_world
                 .cross(wheel_left_body * (WHEEL_GYRO_SPIN_INERTIA_KG_M2 * omega_gyro));
-            if let Some((_, _, _, _, _, _, _, m_tyre_world)) = &grounded_tyre_opt {
+            if let Some((_, _, _, _, _, _, _, _, _, m_tyre_world)) = &grounded_tyre_opt {
                 total_torque +=
                     r_hub.cross(f_chassis_vec) + *m_tyre_world + axle_inertia_torque + gyro_torque;
             } else {
@@ -2826,8 +2932,18 @@ impl VehicleSim {
                 (comp_now - static_comp).clamp(-0.18, 0.22)
             };
 
-            if let Some((hit, _r_arm, v_long, normal_load, _f_tyre_tan, _f_tyre_world, tf, m_tyre_world)) =
-                grounded_tyre_opt
+            if let Some((
+                hit,
+                _r_arm,
+                v_long,
+                v_hub_mag,
+                audio_slip_vel_rads,
+                normal_load,
+                _f_tyre_tan,
+                _f_tyre_world,
+                tf,
+                m_tyre_world,
+            )) = grounded_tyre_opt
             {
                 wstate.angular_velocity = next_omega_step;
                 let i_w = i_w_step;
@@ -2907,9 +3023,11 @@ impl VehicleSim {
 
                 wstate.grounded = true;
                 wstate.normal_load = normal_load;
-                // Signed wheel reaction base `T_rr - T_road - I_w * alpha` (`NGP.dll!0x10049060`),
+                // Signed wheel reaction base `T_rr - T_road - I_w * alpha` (`NGP.dll!0x10049060`,
+                // `REG-A2-2`: uses unworn `rolling_r_for_tyre` matching `step_tyre_forces`),
                 // combined with current-tick brake caliper torque inside `step_powertrain`.
-                let base_rx = tf.rolling_resistance_torque - tf.force_long * eff_r - i_w * alpha_w;
+                let base_rx =
+                    tf.rolling_resistance_torque - tf.force_long * rolling_r_for_tyre - i_w * alpha_w;
                 wstate.long_reaction_torque_nm = if base_rx.is_finite() { base_rx } else { 0.0 };
                 wstate.spring_force_n = f_spring;
                 wstate.damper_force_n = f_damper_imp;
@@ -2930,6 +3048,12 @@ impl VehicleSim {
                 wstate.contact_normal_phys = hit.normal;
                 wstate.slip_ratio = tf.slip_ratio;
                 wstate.slip_angle = tf.slip_angle;
+                wstate.hub_speed_mps = if v_hub_mag.is_finite() { v_hub_mag } else { 0.0 };
+                wstate.audio_slip_vel_rads = if audio_slip_vel_rads.is_finite() {
+                    audio_slip_vel_rads
+                } else {
+                    0.0
+                };
                 wstate.surface_id = hit.primary_surface_id;
                 wstate.surface_type = hit.material.surface_type;
                 wstate.surface_name = hit.material.name.clone();
@@ -2939,7 +3063,7 @@ impl VehicleSim {
                 // `flow_lps = |v_slip_long| * sink_depth_m * tread_width * 1000.0`,
                 // `mud += flow_lps * 1e-5 * (dt * 100.0)` capped at `0.9` (`0.0` on dry tarmac).
                 if tf.sink_depth_m > 0.0 && tf.sink_depth_m.is_finite() {
-                    let v_slip_long = wstate.angular_velocity * eff_r - v_long;
+                    let v_slip_long = wstate.angular_velocity * rolling_r_for_tyre - v_long;
                     if v_slip_long.is_finite()
                         && (v_slip_long * v_long > 0.0 || v_slip_long.abs() > 0.5)
                     {
@@ -2998,6 +3122,8 @@ impl VehicleSim {
                 wstate.sink_depth_m = 0.0;
                 wstate.slip_ratio = 0.0;
                 wstate.slip_angle = 0.0;
+                wstate.hub_speed_mps = 0.0;
+                wstate.audio_slip_vel_rads = 0.0;
                 wstate.surface_id = 0;
                 wstate.surface_name.clear();
             }
@@ -3327,6 +3453,7 @@ impl VehicleSim {
         self.state.speed_kmh = self.state.linear_vel_phys.length() * 3.6;
         self.state.engine_rpm = drv_out.engine_rpm;
         self.state.engine_torque_nm = drv_out.engine_torque_nm;
+        self.state.transmitted_clutch_torque_nm = drv_out.transmitted_clutch_torque_nm;
         self.state.turbo_spool = self.powertrain.turbo_spool;
         self.state.turbo_rpm = self.powertrain.turbo_rpm;
         self.state.boost_bar = self.powertrain.boost_bar;
@@ -3334,6 +3461,8 @@ impl VehicleSim {
         self.state.intake_pressure_pa = self.powertrain.intake_chamber.pressure;
         self.state.clutch_engagement = self.powertrain.clutch_engagement;
         self.state.gear_idx = self.powertrain.current_gear;
+        // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
+        self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gear_popout_rattle_rads = self.powertrain.gear_popout_rattle_rads;
@@ -6531,6 +6660,63 @@ mod snapshot_tests {
         assert_eq!(
             sim_as.powertrain.target_gear, 2,
             "A2-R4-2: authored upshift_rpm[2] == 0.0 must suppress upshift even when cur_gear < max_gear"
+        );
+    }
+
+    #[test]
+    fn outer_r5_r1_a2_2_vehicle_new_and_reset_sync_trans_pinion_teeth() {
+        let empty = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "outer_r5_r1_pinions".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.gear_ids = [0, 1, 3, 4, 5, 6, 7, 8];
+        cfg.drive.final_drive_id = 9;
+        cfg.drive.gear_table = vec![
+            (14.0, 38.0),
+            (0.0, 0.0),
+            (13.0, 41.0),
+            (12.0, 39.0), // GearId2 = 3 -> 12 teeth (e.g. VW Polo GTI R5)
+            (16.0, 35.0),
+            (19.0, 32.0),
+            (22.0, 29.0),
+            (24.0, 27.0),
+            (26.0, 25.0),
+            (63.0, 234.0), // FinalDriveId = 9 -> 63 teeth
+        ];
+        let stage = flat_test_stage(0);
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 12,
+            "R1-A2-2: VehicleSim::new must sync 1st-gear pinion teeth immediately (got {})",
+            sim.state.trans_gear_pinion_teeth
+        );
+        assert_eq!(
+            sim.state.trans_final_drive_pinion_teeth, 63,
+            "R1-A2-2: VehicleSim::new must sync final-drive pinion teeth immediately (got {})",
+            sim.state.trans_final_drive_pinion_teeth
+        );
+        sim.state.trans_gear_pinion_teeth = 99;
+        sim.state.trans_final_drive_pinion_teeth = 99;
+        sim.reset(&stage);
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 12,
+            "R1-A2-2: VehicleSim::reset must re-sync 1st-gear pinion teeth"
+        );
+        assert_eq!(
+            sim.state.trans_final_drive_pinion_teeth, 63,
+            "R1-A2-2: VehicleSim::reset must re-sync final-drive pinion teeth"
         );
     }
 }

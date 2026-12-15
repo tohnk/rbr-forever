@@ -284,22 +284,111 @@ fn parse_ini_bool(raw: &str) -> bool {
     val != 0
 }
 
-/// Retail `0x100972a3..0x100973a8`: out-of-range floats log an error and restore `default`.
-fn parse_ini_f32_in_range(raw: &str, min: f32, max: f32, default: f32) -> f32 {
-    raw.trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite() && (min..=max).contains(v))
-        .unwrap_or(default)
+/// C `atoi` leading-integer parser (`DirectorsCut.dll!0x10097150..0x10097222`, `A1-O1-4`):
+/// returns `0` when non-numeric, or parses leading signed digits stopping at trailing non-digits.
+fn parse_c_atoi_dc(raw: &str) -> i32 {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+    let mut acc: i64 = 0;
+    let mut any = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        any = true;
+        acc = acc.saturating_mul(10).saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if !any {
+        return 0;
+    }
+    let signed = if neg { acc.saturating_neg() } else { acc };
+    signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// Retail `0x10096b94..0x10096c48`: out-of-range ints log an error and restore `default`.
+/// C `atof` leading-float parser (`DirectorsCut.dll!0x10097270..0x100973b0`, `A1-O1-4`):
+/// consumes optional leading whitespace, sign, decimal mantissa, and optional exponent, stopping at
+/// the first trailing non-float character, and returns `0.0` when no numeric prefix exists.
+fn parse_c_atof_dc(raw: &str) -> f32 {
+    let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    // UCRT `atof` (`DirectorsCut.dll!0x100970e6`, `REG-A1-3`, `REG-A1-R2-1`): recognizes
+    // case-insensitive `inf`/`infinity` -> `+/-inf` and `nan` -> `NaN` so range/finite checks
+    // restore `default`. Inspect raw bytes `&b[i..]` so multi-byte UTF-8 never panics.
+    let rest = &b[i..];
+    if rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"inf")) {
+        return if neg {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+    }
+    if rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"nan")) {
+        return f32::NAN;
+    }
+    let mut has_digits = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return 0.0;
+    }
+    let mut end = i;
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            end = j;
+        }
+    }
+    s[..end].parse::<f64>().map_or(0.0, |v| v as f32)
+}
+
+/// Retail `0x10097270..0x100973b0` (`A1-O1-4`): parses present key via C `atof` (non-numeric -> `0.0`,
+/// suffixed `"0.25px"` -> `0.25`), then restores `default` only if out of `[min, max]` or non-finite.
+fn parse_ini_f32_in_range(raw: &str, min: f32, max: f32, default: f32) -> f32 {
+    let v = parse_c_atof_dc(raw);
+    if v.is_finite() && (min..=max).contains(&v) {
+        v
+    } else {
+        default
+    }
+}
+
+/// Retail `0x10096b80..0x10096c4a` / `0x10097150..0x10097222` (`A1-O1-4`): parses present key via
+/// C `atoi` (non-numeric -> `0`), then restores `default` only if out of `[min, max]`.
 fn parse_ini_i32_in_range(raw: &str, min: i32, max: i32, default: i32) -> i32 {
-    raw.trim()
-        .parse::<i32>()
-        .ok()
-        .filter(|v| (min..=max).contains(v))
-        .unwrap_or(default)
+    let v = parse_c_atoi_dc(raw);
+    if (min..=max).contains(&v) {
+        v
+    } else {
+        default
+    }
 }
 
 impl DcConfig {
@@ -1602,8 +1691,11 @@ impl DcCarCameraData {
     #[must_use]
     pub fn load_for_car_path(game_root: &Path, car_rel_or_abs: &str) -> Self {
         let mut ini_rel = car_rel_or_abs.replace('\\', "/");
-        if ini_rel.len() >= 4 && ini_rel[ini_rel.len() - 4..].eq_ignore_ascii_case(".sgc") {
-            ini_rel.replace_range(ini_rel.len() - 4.., ".ini");
+        // `A1-O2-5`: check raw bytes so non-ASCII UTF-8 strings never panic at `len - 4`.
+        let n = ini_rel.len();
+        if n >= 4 && ini_rel.as_bytes()[n - 4..].eq_ignore_ascii_case(b".sgc") {
+            ini_rel.truncate(n - 4);
+            ini_rel.push_str(".ini");
         }
         let cand = Path::new(&ini_rel);
         let path = if cand.is_file() {

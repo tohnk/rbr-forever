@@ -920,6 +920,11 @@ pub fn apply_impact_64zone(
                     );
                 }
             }
+        }
+        // Exact `RBR!0x004f1390..0x004f13bc -> 0x004ef680` (`R1-A2-1`): catastrophic engine kill
+        // runs for all valid zones `0..64` (including `def_zone == 0`, whose `catastrophic_weight`
+        // is `0.5f`), while keeping `def_zone >= 64` OOB-guarded (`Clio_R3`).
+        if def_zone < 64 {
             let cat_imp = zone_catastrophic_weight(def_zone) * scaled_imp;
             result.catastrophic_kill =
                 catastrophic_engine_kill(damage, cat_imp, BASE_CATASTROPHIC_THRESH_NS * ms);

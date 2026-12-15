@@ -1387,10 +1387,12 @@ impl LauncherMenu {
             .unwrap_or(0);
         let pacenote_lead_s = active_prof.pacenote_lead_s;
 
+        // `A6-O3-7`: decode `Misc/carinfo.ini` via CP1252/UTF-8 decoder (preserving European
+        // diacritics such as `Škoda`/`Citroën` and stripping UTF-8 BOM cleanly).
         let stock_car_specs = read_rbz_entry(&game_root.join("misc.rbz"), "Misc/carinfo.ini")
             .ok()
             .and_then(|b| {
-                let text: String = b.into_iter().map(char::from).collect();
+                let text = rbr_formats::season::decode_utf8_or_cp1252(&b);
                 parse_retail_carinfo_ini(&text).ok()
             })
             .unwrap_or_default();
@@ -3534,6 +3536,10 @@ impl LauncherMenu {
                         break;
                     }
                 }
+                // `A6-O3-3`: always sync retail cursor after Service Park commits, even if the
+                // active page was already `RallySeasonHub` (`popped == false`).
+                let cur = self.retail_fe.current_page();
+                crate::retail_frontend::sync_page_cursor(self, cur);
             }
             self.status_message = Some(if timed_out_idle {
                 "SERVICE TIME EXPIRED — DEPARTING SERVICE PARK".to_string()
@@ -3547,7 +3553,7 @@ impl LauncherMenu {
         false
     }
 
-    fn campaign_visible_for_active_profile(&self) -> bool {
+    pub(crate) fn campaign_visible_for_active_profile(&self) -> bool {
         let active_name = self.active_profile_name();
         self.active_campaign
             .as_ref()
@@ -4856,13 +4862,16 @@ impl LauncherMenu {
             && camp.player_name == active_profile
             && let Some(sp) = camp.active_service_park.as_mut()
         {
-            let has_advice_row = !sp.items.is_empty() && !sp.repair_in_progress;
-            let row_count = if has_advice_row {
-                sp.items.len() + 1
+            // Retail `RBR!0x005c5920` (`A6-O3-6`): `0..N` = repairable parts (Enter toggles part),
+            // `N` = Manager Advice (`SP_MANADV`), `N + 1` = Confirm (`START REPAIRS` / `CONTINUE`).
+            let has_action_rows = !sp.items.is_empty() && !sp.repair_in_progress;
+            let advice_row_idx = sp.items.len();
+            let confirm_row_idx = sp.items.len() + 1;
+            let row_count = if has_action_rows {
+                sp.items.len() + 2
             } else {
                 sp.items.len()
             };
-            let advice_row_idx = sp.items.len();
             match code {
                 KeyCode::ArrowUp | KeyCode::KeyW => {
                     self.selected_service_item = self.selected_service_item.saturating_sub(1);
@@ -4884,13 +4893,13 @@ impl LauncherMenu {
                 }
                 KeyCode::Space | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
                     if !sp.repair_in_progress {
-                        if has_advice_row && self.selected_service_item == advice_row_idx {
+                        if has_action_rows && self.selected_service_item == advice_row_idx {
                             let chosen = sp.apply_mechanics_advice();
                             let used_min = sp.selected_repair_time_s() / 60.0;
                             self.status_message = Some(format!(
                                 "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
                             ));
-                        } else {
+                        } else if self.selected_service_item < sp.items.len() {
                             sp.toggle_item(self.selected_service_item);
                         }
                     }
@@ -4902,47 +4911,58 @@ impl LauncherMenu {
                         sp.fast_forward();
                         let pen = camp.commit_service_park();
                         let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
-                        if self.retail_fe.enabled
-                            && self.retail_fe.current_page()
+                        if self.retail_fe.enabled {
+                            if self.retail_fe.current_page()
                                 == crate::retail_frontend::RetailPageId::ServiceParkRepair
-                        {
-                            self.retail_fe.pop_page();
+                            {
+                                self.retail_fe.pop_page();
+                            }
+                            let cur = self.retail_fe.current_page();
+                            crate::retail_frontend::sync_page_cursor(self, cur);
                         }
                         self.status_message = Some(if pen > 0.0 {
                             format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
                         } else {
                             "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
                         });
-                    } else if has_advice_row && self.selected_service_item == advice_row_idx {
+                    } else if has_action_rows && self.selected_service_item < advice_row_idx {
+                        // Retail `RBR!0x005c5920` (`A6-O3-6`): Enter on a part row toggles that part.
+                        sp.toggle_item(self.selected_service_item);
+                    } else if has_action_rows && self.selected_service_item == advice_row_idx {
                         let chosen = sp.apply_mechanics_advice();
                         let used_min = sp.selected_repair_time_s() / 60.0;
                         self.status_message = Some(format!(
                             "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
                         ));
-                    } else if sp.items.iter().any(|it| it.selected) {
-                        // Retail `SP_REPAIR` (`0x005c5a7b` + `0x005afe30`): launch live 30x repair.
-                        sp.start_repairs();
-                        self.selected_service_item =
-                            self.selected_service_item.min(sp.items.len().saturating_sub(1));
-                        self.status_message = Some(
-                            "REPAIRS IN PROGRESS (30X) - PRESS [ENTER] TO FAST-FORWARD"
-                                .to_string(),
-                        );
-                    } else {
-                        // Zero-order confirm (`0x005c5a59` -> `0x005c5530`): commit immediately.
-                        let pen = camp.commit_service_park();
-                        let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
-                        if self.retail_fe.enabled
-                            && self.retail_fe.current_page()
-                                == crate::retail_frontend::RetailPageId::ServiceParkRepair
-                        {
-                            self.retail_fe.pop_page();
-                        }
-                        self.status_message = Some(if pen > 0.0 {
-                            format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                    } else if !has_action_rows || self.selected_service_item >= confirm_row_idx {
+                        if sp.items.iter().any(|it| it.selected) {
+                            // Retail `SP_REPAIR` (`0x005c5a7b` + `0x005afe30`): launch live 30x repair.
+                            sp.start_repairs();
+                            self.selected_service_item =
+                                self.selected_service_item.min(sp.items.len().saturating_sub(1));
+                            self.status_message = Some(
+                                "REPAIRS IN PROGRESS (30X) - PRESS [ENTER] TO FAST-FORWARD"
+                                    .to_string(),
+                            );
                         } else {
-                            "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
-                        });
+                            // Zero-order confirm (`0x005c5a59` -> `0x005c5530`): commit immediately.
+                            let pen = camp.commit_service_park();
+                            let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                            if self.retail_fe.enabled {
+                                if self.retail_fe.current_page()
+                                    == crate::retail_frontend::RetailPageId::ServiceParkRepair
+                                {
+                                    self.retail_fe.pop_page();
+                                }
+                                let cur = self.retail_fe.current_page();
+                                crate::retail_frontend::sync_page_cursor(self, cur);
+                            }
+                            self.status_message = Some(if pen > 0.0 {
+                                format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                            } else {
+                                "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
+                            });
+                        }
                     }
                 }
                 _ => {}
@@ -5274,7 +5294,8 @@ impl LauncherMenu {
                     car_sgc: car.sgc_rel_path,
                     condition: "dry".to_string(),
                     wet_water_override: None,
-                    countdown: self.countdown_enabled,
+                    // Exact `RBR!0x00566240`, `0x00578e08..0x00578e16` (`A4-O2-3`): Rally School skips countdown.
+                    countdown: false,
                     ghost_replay: None,
                     ghost_recording,
                     setup_override,
@@ -7326,7 +7347,7 @@ impl LauncherMenu {
                     }
                     CAM_FFB_ROW_STRENGTH => {
                         let steps = (self.ffb_settings.gain / 0.05).round() + dir;
-                        self.ffb_settings.gain = (steps.clamp(0.0, 20.0)) * 0.05;
+                        self.ffb_settings.gain = (steps.clamp(0.0, 30.0)) * 0.05;
                     }
                     CAM_FFB_ROW_DIRECTION => {
                         self.ffb_settings.invert = !self.ffb_settings.invert;
@@ -8147,7 +8168,7 @@ impl LauncherMenu {
                     && let Some(sp) = camp.active_service_park.as_ref()
                 {
                     let row_count = if !sp.items.is_empty() && !sp.repair_in_progress {
-                        sp.items.len() + 1
+                        sp.items.len() + 2
                     } else {
                         sp.items.len()
                     };
@@ -8343,25 +8364,29 @@ impl LauncherMenu {
                             && camp.player_name == active_name
                             && let Some(sp) = camp.active_service_park.as_mut()
                         {
-                            let has_advice_row = !sp.items.is_empty() && !sp.repair_in_progress;
-                            let row_count = if has_advice_row {
-                                sp.items.len() + 1
+                            let has_action_rows = !sp.items.is_empty() && !sp.repair_in_progress;
+                            let row_count = if has_action_rows {
+                                sp.items.len() + 2
                             } else {
                                 sp.items.len()
                             };
                             self.selected_service_item = idx.min(row_count.saturating_sub(1));
-                            if !sp.repair_in_progress {
-                                if has_advice_row && self.selected_service_item == sp.items.len() {
-                                    let chosen = sp.apply_mechanics_advice();
-                                    let used_min = sp.selected_repair_time_s() / 60.0;
-                                    self.status_message = Some(format!(
-                                        "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
-                                    ));
-                                } else {
-                                    sp.toggle_item(self.selected_service_item);
+                            if has_action_rows && self.selected_service_item == sp.items.len() + 1 {
+                                self.handle_rally_key(KeyCode::Enter)
+                            } else {
+                                if !sp.repair_in_progress {
+                                    if has_action_rows && self.selected_service_item == sp.items.len() {
+                                        let chosen = sp.apply_mechanics_advice();
+                                        let used_min = sp.selected_repair_time_s() / 60.0;
+                                        self.status_message = Some(format!(
+                                            "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                                        ));
+                                    } else {
+                                        sp.toggle_item(self.selected_service_item);
+                                    }
                                 }
+                                MenuCommand::None
                             }
-                            MenuCommand::None
                         } else if self.active_hotseat.is_some()
                             || self.campaign_visible_for_active_profile()
                         {
@@ -9468,6 +9493,19 @@ impl LauncherMenu {
                     value_text: "AUTO-PICK".to_string(),
                     badge: Some("ADVICE".to_string()),
                     badge_tone: MenuTone::Heading,
+                    bar_01: None,
+                    checked: None,
+                });
+                let confirm_label = if sp.items.iter().any(|x| x.selected) {
+                    "START REPAIRS"
+                } else {
+                    "CONTINUE (NO REPAIRS)"
+                };
+                left_rows.push(MenuPanelRow {
+                    label: confirm_label.to_string(),
+                    value_text: String::new(),
+                    badge: Some("ENTER".to_string()),
+                    badge_tone: MenuTone::Good,
                     bar_01: None,
                     checked: None,
                 });
@@ -12570,7 +12608,7 @@ impl LauncherMenu {
                 value_text: format!("{:3.0}%", (ffb.gain.clamp(0.0, 1.5) * 100.0).round()),
                 badge: Some("FFB".to_string()),
                 badge_tone: MenuTone::Accent,
-                bar_01: Some(ffb.gain.clamp(0.0, 1.0)),
+                bar_01: Some((ffb.gain / 1.5).clamp(0.0, 1.0)),
                 checked: None,
             },
             row(
@@ -13272,7 +13310,7 @@ fn keycode_to_telemetry_char(code: KeyCode, field: TelemetryTextField) -> Option
 }
 
 #[allow(clippy::type_complexity)]
-fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
+pub(crate) fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
     let mut ffb = FfbSettings::default();
     let ngp = load_ngp_ini_settings(game_root);
     // `NGP.dll!0x100414b4..0x100415e9`: `<= 0` means disabled/unchanged (`100%`), with no
@@ -14567,12 +14605,16 @@ fn build_stage_minimap_preview_for_stage_with_bank(
                 .collect();
         }
         let dls_path = stage_base.with_extension("dls");
+        let fallback_fin = pts
+            .last()
+            .map(|p| p.distance)
+            .filter(|&d| d.is_finite() && d > 0.0);
         let markers = fs::metadata(&dls_path)
             .ok()
             .filter(|m| m.is_file() && m.len() <= 4 * 1024 * 1024)
             .and_then(|_| fs::read(&dls_path).ok())
             .and_then(|bytes| DlsFile::parse(&bytes).ok())
-            .and_then(|dls| dls.stage_markers());
+            .and_then(|dls| dls.stage_markers_with_fallback(fallback_fin));
         (pts, markers)
     };
     let mut preview = build_stage_minimap_preview_from_points(&points, markers, title, surface)?;
@@ -16429,16 +16471,20 @@ mod stage_minimap_tests {
         ));
         menu.active_campaign = Some(camp);
 
-        // Panel displays discrete retail severity badges + bottom SP_MANADV row.
+        // Panel displays discrete retail severity badges + SP_MANADV (N) + Confirm button (N+1).
         let panel = menu
             .to_overlay_state()
             .panel
             .expect("Service Park panel view");
-        assert!(panel.left_rows.len() >= 3);
+        assert!(panel.left_rows.len() >= 4);
         assert!(panel.left_rows[0].badge.is_some(), "part row must display discrete severity badge");
         assert!(
-            panel.left_rows.last().unwrap().label.contains("[M]"),
-            "last row must expose SP_MANADV Manager Advice action"
+            panel.left_rows[panel.left_rows.len() - 2].label.contains("[M]"),
+            "second-to-last row must expose SP_MANADV Manager Advice action"
+        );
+        assert!(
+            panel.left_rows.last().unwrap().label.contains("REPAIRS"),
+            "last row must expose Service Park confirm action"
         );
 
         // Pressing KeyM runs Manager Advice.
@@ -16449,14 +16495,27 @@ mod stage_minimap_tests {
                 .is_some_and(|m| m.contains("MANAGER ADVICE"))
         );
 
-        // Pressing Enter starts live 30x repair; ticking progresses; second Enter fast-forwards & commits!
+        // `A6-O3-6`: Pressing Enter on row 0 toggles part 0 (does NOT start repairs); pressing Enter
+        // on confirm row (`N + 1`) starts live 30x repair; second Enter fast-forwards & commits!
+        menu.selected_service_item = 0;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(
+            !menu
+                .active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+                .is_some_and(|sp| sp.repair_in_progress),
+            "A6-O3-6: Enter on part row 0 must toggle part 0, not launch 30x repairs"
+        );
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        menu.selected_service_item = panel.left_rows.len() - 1;
         let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(
             menu.active_campaign
                 .as_ref()
                 .and_then(|c| c.active_service_park.as_ref())
                 .is_some_and(|sp| sp.repair_in_progress),
-            "Enter with selected items must start live 30x repair"
+            "Enter on confirm row (N+1) with selected items must start live 30x repair"
         );
         let _ = menu.tick_service_park(0.5);
         let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);

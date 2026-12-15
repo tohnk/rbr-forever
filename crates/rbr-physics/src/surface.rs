@@ -291,6 +291,9 @@ pub struct WheelTyreOverride {
     pub heat_flow_ftr: Option<f32>,
     /// Per-car camber/rolling flex-heat multiplier (`FlexHeatFtr_NGP`, `TyreDef+0x100`, `NGP.dll!0x1005bcd0`, default `1.0`).
     pub flex_heat_ftr: Option<f32>,
+    /// Per-axle sidewall forced-convection cooling factor (`FrontTyreCoolingFtr_NGP` / `RearTyreCoolingFtr_NGP`,
+    /// `NGP.dll!0x100455ac..0x1004561e`, `0x1004d519..0x1004d53e`, default `6.0`).
+    pub sidewall_cooling_ftr: Option<f32>,
 }
 
 /// Parsed tyre compound definition from `Physics/michelin/tyres.lsp` (`TyreType00..06`),
@@ -337,6 +340,12 @@ pub struct TyreCompound {
     pub tyre_heat_flow_ftr: f32,
     /// Camber/rolling flex-heat multiplier (`FlexHeatFtr_NGP`, `TyreDef+0x100`, `NGP.dll!0x1005bcd0`, default `1.0`).
     pub flex_heat_ftr: f32,
+    /// Per-axle sidewall forced-convection cooling coefficient (`FrontTyreCoolingFtr_NGP` / `RearTyreCoolingFtr_NGP`,
+    /// `NGP.dll!0x100455ac..0x1004561e`, `0x1004d519..0x1004d53e`, default `6.0`).
+    pub sidewall_cooling_ftr: f32,
+    /// Contact-pressure conductance lookup knots (Pa, `[50k, 80k, 100k, 130k, 150k, 200k]` at `TyreDef+0x154..0x168`,
+    /// scaled at car init by `(0.06615 / (w_avg * r_out)) * mass_scale`, `NGP.dll!0x1005b060..0x1005b19e`).
+    pub conductance_pressure_knots_pa: [f32; 6],
     /// Inflation pressure knots (Pa, `[0, 150k, 300k, 500k] * PressureFuncFtr`) and stiffness factors (`StfFct_P0..3`).
     pub pressure_knots_pa: [f32; 4],
     pub stiffness_pressure_factor: [f32; 4],
@@ -528,6 +537,27 @@ impl TyreCompound {
         {
             out.flex_heat_ftr = v;
         }
+        // `NGP.dll!0x100455ac..0x1004561e` (`A2-O1-3`): positive `FrontTyreCoolingFtr_NGP` /
+        // `RearTyreCoolingFtr_NGP` overrides default `6.0` (0 / omitted keeps `6.0`).
+        if let Some(v) = ov.sidewall_cooling_ftr
+            && v.is_finite()
+            && v > 0.0
+        {
+            out.sidewall_cooling_ftr = v;
+        }
+
+        // Exact `NGP.dll!0x1005b060..0x1005b19e` (`A2-O1-2`): scale the 6 thermal contact-pressure
+        // conductance knots (`[TyreDef+0x154..0x168]`) by `(0.06615 / (w_avg * r_out)) * mass_scale`.
+        let r_carc = sanitize_geom(out.carcass_radius, 0.30, 0.10, 2.0);
+        let tread_d = sanitize_geom(out.tread_depth, 0.01, 0.001, 0.25);
+        let r_out = r_carc + tread_d;
+        let w_avg = 0.5
+            * (sanitize_geom(out.tread_width, 0.20, 0.05, 2.0)
+                + sanitize_geom(out.carcass_width, 0.22, 0.05, 2.0));
+        let cond_p_scale = (f32::from_bits(0x3d87_79a6) / (w_avg * r_out).max(1e-4)) * mass_scale;
+        for p in &mut out.conductance_pressure_knots_pa {
+            *p *= cond_p_scale;
+        }
 
         out.recompute_thermal_masses();
         out
@@ -643,6 +673,10 @@ impl TyreCompound {
                 wet_wear_factor: 1.0,
                 tyre_heat_flow_ftr: 800.0,
                 flex_heat_ftr: 1.0,
+                sidewall_cooling_ftr: 6.0,
+                conductance_pressure_knots_pa: [
+                    50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0,
+                ],
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -690,6 +724,10 @@ impl TyreCompound {
                 wet_wear_factor: 0.95,
                 tyre_heat_flow_ftr: 800.0,
                 flex_heat_ftr: 1.0,
+                sidewall_cooling_ftr: 6.0,
+                conductance_pressure_knots_pa: [
+                    50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0,
+                ],
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -737,6 +775,10 @@ impl TyreCompound {
                 wet_wear_factor: 0.90,
                 tyre_heat_flow_ftr: 800.0,
                 flex_heat_ftr: 1.0,
+                sidewall_cooling_ftr: 6.0,
+                conductance_pressure_knots_pa: [
+                    50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0,
+                ],
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -784,6 +826,10 @@ impl TyreCompound {
                 wet_wear_factor: 0.95,
                 tyre_heat_flow_ftr: 800.0,
                 flex_heat_ftr: 1.0,
+                sidewall_cooling_ftr: 6.0,
+                conductance_pressure_knots_pa: [
+                    50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0,
+                ],
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -830,6 +876,10 @@ impl TyreCompound {
                 wet_wear_factor: 0.90,
                 tyre_heat_flow_ftr: 800.0,
                 flex_heat_ftr: 1.0,
+                sidewall_cooling_ftr: 6.0,
+                conductance_pressure_knots_pa: [
+                    50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0,
+                ],
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -876,6 +926,10 @@ impl TyreCompound {
                 wet_wear_factor: 0.85,
                 tyre_heat_flow_ftr: 800.0,
                 flex_heat_ftr: 1.0,
+                sidewall_cooling_ftr: 6.0,
+                conductance_pressure_knots_pa: [
+                    50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0,
+                ],
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -922,6 +976,10 @@ impl TyreCompound {
                 wet_wear_factor: 1.0,
                 tyre_heat_flow_ftr: 800.0,
                 flex_heat_ftr: 1.0,
+                sidewall_cooling_ftr: 6.0,
+                conductance_pressure_knots_pa: [
+                    50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0,
+                ],
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -1627,6 +1685,8 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
             .field_f64("FlexHeatFtr_NGP")
             .filter(|v| v.is_finite() && *v > 0.0)
             .map_or(fallback.flex_heat_ftr, |v| v as f32),
+        sidewall_cooling_ftr: fallback.sidewall_cooling_ftr,
+        conductance_pressure_knots_pa: fallback.conductance_pressure_knots_pa,
         pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
         stiffness_pressure_factor,
         temp_knots_k,

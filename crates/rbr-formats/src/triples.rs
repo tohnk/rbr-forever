@@ -119,41 +119,98 @@ impl Default for TriplesScreenConfig {
     }
 }
 
+/// Matches `openRBRTriples.dll!0x1001b480..0x1001b4df` (`toml++` `value_retrieval_helper<bool>`):
+/// accepts `Bool` AND coerces `Int64(0) -> false`, non-zero `Int64 -> true`.
+fn toml_value_as_bool_triples(v: &TomlValue) -> Option<bool> {
+    match v {
+        TomlValue::Bool(b) => Some(*b),
+        TomlValue::Int(i) => Some(*i != 0),
+        _ => None,
+    }
+}
+
+/// Matches `openRBRTriples.dll!0x1001b400..0x1001b473` (`toml++` `value_retrieval_helper<double>`):
+/// accepts `Float` AND `Int64` in exact 53-bit IEEE-754 `f64` range `[-(1<<53), +(1<<53)]`.
+fn toml_value_as_f64_triples(v: &TomlValue) -> Option<f64> {
+    const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
+    match v {
+        TomlValue::Float(f) => Some(*f),
+        TomlValue::Int(i) if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(i) => {
+            Some(*i as f64)
+        }
+        _ => None,
+    }
+}
+
+/// Matches `openRBRTriples.dll!0x1001b320..0x1001b3ef` (`toml++` `value_retrieval_helper<int32_t>`):
+/// accepts `Int64` in `i32` range, exact-integer `Float` in `i32` range (rejecting fractional floats),
+/// and `Bool(b) -> b as i32`.
+fn toml_value_as_i32_triples(v: &TomlValue) -> Option<i32> {
+    match v {
+        TomlValue::Int(i) => i32::try_from(*i).ok(),
+        TomlValue::Float(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= f64::from(i32::MIN)
+                && *f <= f64::from(i32::MAX) =>
+        {
+            Some(*f as i32)
+        }
+        TomlValue::Bool(b) => Some(i32::from(*b)),
+        _ => None,
+    }
+}
+
+/// Exact x86 `vcvttsd2si` (`openRBRTriples.dll!0x10023058, 0x100230be..0x100230ce`):
+/// truncates toward zero and yields `i32::MIN` (`0x8000_0000` integer indefinite) on overflow/NaN.
+fn vcvttsd2si_i32(v: f64) -> i32 {
+    if v.is_finite() && v >= f64::from(i32::MIN) && v < 2_147_483_648.0 {
+        v as i32
+    } else {
+        i32::MIN
+    }
+}
+
 impl TriplesScreenConfig {
     fn from_table(tbl: &BTreeMap<String, TomlValue>) -> Self {
-        // Retail `openRBRTriples.dll!0x10022f80..0x100230d5` reads integer geometry fields via
-        // `value<double>()` and truncates (`vcvttsd2si`), so float literals like `w = 1920.0` work.
-        let as_trunc_i32 = |key: &str| -> Option<i32> {
+        // Retail `openRBRTriples.dll!0x10022f80..0x10023104` (`A1-O1-3`):
+        // - `x/y/w/h` use `0x1001b520` (`value_or<double>`) + `vcvttsd2si`;
+        // - `cropx/cropy` use `0x1001b4f0` (`value_or<int32_t>`);
+        // - `angle/fov/horizon` use `0x1001b520` (`value_or<double>`).
+        let as_double_trunc_i32 = |key: &str| -> Option<i32> {
             tbl.get(key)
-                .and_then(TomlValue::as_f64)
-                .map(|v| v.clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+                .and_then(toml_value_as_f64_triples)
+                .map(vcvttsd2si_i32)
+        };
+        let as_exact_i32 = |key: &str| -> Option<i32> {
+            tbl.get(key).and_then(toml_value_as_i32_triples)
         };
         let mut s = Self::default();
-        if let Some(v) = as_trunc_i32("x") {
+        if let Some(v) = as_double_trunc_i32("x") {
             s.x = v;
         }
-        if let Some(v) = as_trunc_i32("y") {
+        if let Some(v) = as_double_trunc_i32("y") {
             s.y = v;
         }
-        if let Some(v) = as_trunc_i32("w") {
+        if let Some(v) = as_double_trunc_i32("w") {
             s.w = v;
         }
-        if let Some(v) = as_trunc_i32("h") {
+        if let Some(v) = as_double_trunc_i32("h") {
             s.h = v;
         }
-        if let Some(v) = as_trunc_i32("cropx") {
+        if let Some(v) = as_exact_i32("cropx") {
             s.cropx = v;
         }
-        if let Some(v) = as_trunc_i32("cropy") {
+        if let Some(v) = as_exact_i32("cropy") {
             s.cropy = v;
         }
-        if let Some(v) = tbl.get("angle").and_then(TomlValue::as_f64) {
+        if let Some(v) = tbl.get("angle").and_then(toml_value_as_f64_triples) {
             s.angle = v;
         }
-        if let Some(v) = tbl.get("fov").and_then(TomlValue::as_f64) {
+        if let Some(v) = tbl.get("fov").and_then(toml_value_as_f64_triples) {
             s.fov = v;
         }
-        if let Some(v) = tbl.get("horizon").and_then(TomlValue::as_f64) {
+        if let Some(v) = tbl.get("horizon").and_then(toml_value_as_f64_triples) {
             s.horizon = v;
         }
         s
@@ -254,15 +311,15 @@ impl TriplesConfig {
         }
         let anti_alias_center_screen_only = root
             .get("anti_alias_center_screen_only")
-            .and_then(TomlValue::as_bool)
+            .and_then(toml_value_as_bool_triples)
             .unwrap_or(true);
         let side_monitors_half_hz = root
             .get("side_monitors_half_hz")
-            .and_then(TomlValue::as_bool)
+            .and_then(toml_value_as_bool_triples)
             .unwrap_or(true);
         let side_monitors_half_hz_btb_only = root
             .get("side_monitors_half_hz_btb_only")
-            .and_then(TomlValue::as_bool)
+            .and_then(toml_value_as_bool_triples)
             .unwrap_or(true);
 
         let screen_val = root.get("screen").ok_or_else(|| FormatError::InvalidData {
@@ -379,6 +436,7 @@ pub const fn triples_camera_section(cam_id: u32) -> Option<&'static str> {
 #[must_use]
 pub fn read_car_horizon_adjustment(ini_text: &str, cam_id: u32) -> Option<f32> {
     let want_section = triples_camera_section(cam_id)?;
+    let ini_text = ini_text.strip_prefix('\u{feff}').unwrap_or(ini_text);
     let mut in_section = false;
     for raw_line in ini_text.lines() {
         let line = raw_line.split(';').next().unwrap_or("").trim();
@@ -416,8 +474,13 @@ pub fn write_car_horizon_adjustment(ini_text: &str, cam_id: u32, adj: f32) -> St
     let mut section_found = false;
     let mut key_written = false;
 
-    for raw_line in ini_text.lines() {
-        let trimmed = raw_line.split(';').next().unwrap_or("").trim();
+    for (line_idx, raw_line) in ini_text.lines().enumerate() {
+        let clean_raw = if line_idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+        let trimmed = clean_raw.split(';').next().unwrap_or("").trim();
         if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if in_section && !key_written {
                 out_lines.push(formatted_line.clone());

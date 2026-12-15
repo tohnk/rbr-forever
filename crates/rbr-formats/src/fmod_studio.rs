@@ -242,6 +242,9 @@ impl FmodCurve {
         let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
         let y_lo = eval_at(x_lo);
         let y_hi = eval_at(x_hi);
+        if !y_lo.is_finite() || !y_hi.is_finite() {
+            return (x_lo, x_hi);
+        }
         let increasing = y_hi >= y_lo;
         if increasing {
             if y_lo >= target_y {
@@ -283,11 +286,13 @@ impl FmodCurve {
                     }
                     let yca = eval_at(ca);
                     let ycb = eval_at(cb);
-                    let ok = if increasing {
-                        yca < target_y && ycb >= target_y
-                    } else {
-                        yca >= target_y && ycb < target_y
-                    };
+                    let ok = yca.is_finite()
+                        && ycb.is_finite()
+                        && if increasing {
+                            yca < target_y && ycb >= target_y
+                        } else {
+                            yca >= target_y && ycb < target_y
+                        };
                     if ok {
                         a = ca;
                         b = cb;
@@ -301,6 +306,9 @@ impl FmodCurve {
                 break;
             }
             let ym = eval_at(mid);
+            if !ym.is_finite() {
+                return (a, b);
+            }
             let go_right = if increasing { ym < target_y } else { ym >= target_y };
             if go_right {
                 a = mid;
@@ -328,6 +336,9 @@ impl FmodCurve {
         let eval_at = |x: f32| if sorted { self.eval_sorted(x) } else { self.eval(x) };
         let y_lo = eval_at(x_lo);
         let y_hi = eval_at(x_hi);
+        if !y_lo.is_finite() || !y_hi.is_finite() {
+            return (x_lo, x_hi);
+        }
         let increasing = y_hi >= y_lo;
         if increasing {
             if y_hi <= target_y {
@@ -368,11 +379,13 @@ impl FmodCurve {
                     }
                     let yca = eval_at(ca);
                     let ycb = eval_at(cb);
-                    let ok = if increasing {
-                        yca <= target_y && ycb > target_y
-                    } else {
-                        yca > target_y && ycb <= target_y
-                    };
+                    let ok = yca.is_finite()
+                        && ycb.is_finite()
+                        && if increasing {
+                            yca <= target_y && ycb > target_y
+                        } else {
+                            yca > target_y && ycb <= target_y
+                        };
                     if ok {
                         a = ca;
                         b = cb;
@@ -386,6 +399,9 @@ impl FmodCurve {
                 break;
             }
             let ym = eval_at(mid);
+            if !ym.is_finite() {
+                return (a, b);
+            }
             let go_right = if increasing { ym <= target_y } else { ym > target_y };
             if go_right {
                 a = mid;
@@ -417,36 +433,45 @@ impl FmodCurve {
     }
 }
 
-/// FMOD Studio curve shaping function (`shape in [-1, 1]`).
-///
-/// Verified against equal-power crossfade pairs in `Citroen_C2_S1600.bank` (`shape = ±0.25`
-/// gives `u(0.5) = 0.703 / 0.297`, i.e. `-3.0 dB` equal-power crossover) and `±1.0` roll-offs.
+/// Exact `fmodstudio.dll!0x1800c0b00..0x1800c0b33` & `0x1800e8fd0..0x1800e9146` curve shaping
+/// function (`shape in [-1, 1]`, `A3b-O4-3`):
+/// - `point_type == 0`: linear when `|shape| < 0.00578`, else `(exp(k * t) - 1) / (exp(k) - 1)`
+///   with `k = 6.9521976 * shape` (`shape = ±0.25` gives `u(0.5) = 0.70455 / 0.29545`).
+/// - `point_type == 1`, `shape > 0`: power S-curve with `p = 1.0 + 2.0 * shape`.
+/// - `point_type == 1`, `shape < 0`: cubic blend `c(t) = 0.5 + 0.5*(2t - 1)^3`; `t + shape * (t - c)`.
 #[inline]
 fn apply_fmod_curve_shape(t: f32, shape: f32, point_type: u32) -> f32 {
+    if shape.is_nan() {
+        return shape;
+    }
     let s = shape.clamp(-1.0, 1.0);
-    if s.abs() < 1e-4 {
+    if s == 0.0 {
         return t;
     }
-    if point_type == 1 {
-        // S-curve ease-in-out with steepness driven by `|s|`.
-        let p = 1.0 + 3.0 * s.abs();
-        if s > 0.0 {
-            if t < 0.5 {
-                0.5 * (2.0 * t).powf(p)
-            } else {
-                1.0 - 0.5 * (2.0 * (1.0 - t)).powf(p)
+    match point_type {
+        0 => {
+            if s.abs() < 0.005_78 {
+                return t;
             }
-        } else if t < 0.5 {
-            0.5 - 0.5 * (1.0 - 2.0 * t).powf(p)
-        } else {
-            0.5 + 0.5 * (2.0 * t - 1.0).powf(p)
+            let k = 6.952_197_6 * s;
+            let denom = k.exp() - 1.0;
+            ((k * t).exp() - 1.0) / denom
         }
-    } else if s > 0.0 {
-        // Convex / slow start (`u(0.5) < 0.5`).
-        t.powf(1.0 + 3.0 * s)
-    } else {
-        // Concave-down / fast start (`u(0.5) > 0.5`).
-        1.0 - (1.0 - t).powf(1.0 + 3.0 * (-s))
+        1 => {
+            if s > 0.0 {
+                let p = 1.0 + 2.0 * s;
+                if t <= 0.5 {
+                    0.5 * (2.0 * t).powf(p)
+                } else {
+                    1.0 - 0.5 * (2.0 * (1.0 - t)).powf(p)
+                }
+            } else {
+                let u = 2.0 * t - 1.0;
+                let c = 0.5 + 0.5 * u * u * u;
+                t + s * (t - c)
+            }
+        }
+        _ => t,
     }
 }
 
@@ -519,6 +544,36 @@ impl FmodMap {
         let dx = x1 - x0;
         let t = ((x - x0) / dx).clamp(0.0, 1.0);
         y0 + (y1 - y0) * t
+    }
+
+    /// Evaluates the inverse piecewise-linear `MAP` table (`y -> x`), matching
+    /// `fmodstudio.dll!0x1800e9d90` (`A3b-O5-2`: maps dB values into fader space for Volume
+    /// `AHDSR`, `LFO`, and `Randomizer` modulators).
+    #[must_use]
+    pub fn eval_inverse(&self, y: f32) -> f32 {
+        if self.points.is_empty() {
+            return if y.is_finite() { y } else { 0.0 };
+        }
+        if !y.is_finite() || y < self.points[0].1 {
+            return self.points[0].0;
+        }
+        let mut prev = 0usize;
+        let mut next = 0usize;
+        while next < self.points.len() && y >= self.points[next].1 {
+            prev = next;
+            next += 1;
+        }
+        if next >= self.points.len() {
+            return self.points[prev].0;
+        }
+        let (x0, y0) = self.points[prev];
+        let (x1, y1) = self.points[next];
+        let dy = y1 - y0;
+        if dy == 0.0 {
+            x0
+        } else {
+            x0 + ((y - y0) / dy) * (x1 - x0)
+        }
     }
 
     #[must_use]
@@ -894,11 +949,12 @@ pub enum FmodDspEffectKind {
     Fader { gain_db: f32 },
     /// `FMOD_DSP_TYPE_DISTORTION` (9): soft-clip waveshaper (`level in 0..=1`).
     Distortion { level: f32 },
-    /// `FMOD_DSP_TYPE_LIMITER` (11): peak ceiling limiter.
+    /// `FMOD_DSP_TYPE_LIMITER` (11): peak ceiling limiter (`param[3]` `Linked mode` bool, default `false`).
     Limiter {
         release_ms: f32,
         ceiling_db: f32,
         max_gain_db: f32,
+        linked: bool,
     },
     /// `FMOD_DSP_TYPE_PARAMEQ` (12): single-band parametric peaking EQ.
     ParamEq {
@@ -913,6 +969,8 @@ pub enum FmodDspEffectKind {
         attack_ms: f32,
         release_ms: f32,
         gain_makeup_db: f32,
+        /// `fmod.dll!0x180055c16` param index `6` (`A3b-O5-6`): stereo link flag (default `true`).
+        linked: bool,
     },
     /// `FMOD_DSP_TYPE_SFXREVERB` (19): algorithmic stereo room/cockpit reverb.
     SfxReverb {
@@ -960,9 +1018,20 @@ pub enum FmodDspEffectKind {
         gain_db: [f32; 8],
         output_ch: [i32; 2],
     },
-    /// `FMOD_DSP_TYPE_PAN` (27): 3D spatial panner rolloff & stereo extent spread
-    /// (`fmod.dll!0x1801b3ca0`, `0x1800f6300`, `0x1800e89c0`, `A3-O2-1`).
+    /// `FMOD_DSP_TYPE_PAN` (27): 2D stereo/surround/mono panning (`param[0..=9]`, `A3b-O4-4`) and
+    /// 3D spatial panner rolloff & stereo extent spread (`param[11..=17]`, `fmod.dll!0x1801b3ca0`,
+    /// `0x1800ea890`, `0x1800eaf61`, `A3-O2-1`).
     Pan {
+        mode: i32,
+        stereo_position: f32,
+        surround_direction: f32,
+        surround_extent: f32,
+        surround_rotation: f32,
+        surround_lfe_level: f32,
+        stereo_surround_mode: i32,
+        stereo_separation: f32,
+        stereo_axis: f32,
+        enabled_speakers: i32,
         rolloff: i32,
         min_distance: f32,
         max_distance: f32,
@@ -970,6 +1039,9 @@ pub enum FmodDspEffectKind {
         sound_size: f32,
         min_extent: f32,
         pan_blend: f32,
+        /// `pid 20` (`FMOD_DSP_PAN_SURROUND_SPEAKER_MODE`, `fmod.dll!0x1800eadcd`: `0=Default`,
+        /// `2=Mono`, `3=Stereo`, `4=Quad`, `5=5.0`, `6=5.1`, `7=7.1`, `8=7.1.4`).
+        surround_speaker_mode: i32,
     },
     /// Send (`30`) or other unhandled routing DSP type.
     Other { dsp_type: u32 },
@@ -1048,6 +1120,8 @@ pub struct FmodModulator {
     pub guid: FmodGuid,
     pub owner_guid: FmodGuid,
     pub property_id: u32,
+    /// `MODB[42..46]` unit tag (`fmodstudio.dll!0x1800b25cf`: `1` = Volume dB tapered via `MAP`).
+    pub unit: u32,
     pub kind: FmodModulatorKind,
     /// Automation curves targeting this modulator's own parameters (`MODU/LIST[PRPS]`, e.g. `pid = 23, 27`).
     pub param_curves: Vec<(u32, FmodBoundCurve)>,
@@ -1063,6 +1137,8 @@ pub struct FmodEventModulatorBinding {
     pub sample_index: Option<usize>,
     /// Property ID targeted (`0` = volume dB, `1` = pitch semitones, `11` = start offset %, etc.).
     pub property_id: u32,
+    /// Optional `PROP` `MAP` taper curve (`A3b-O5-2`: Volume fader taper for `unit == 1`).
+    pub map: Option<FmodMap>,
     pub modulator: FmodModulator,
 }
 
@@ -1071,6 +1147,36 @@ pub struct FmodEventModulatorBinding {
 pub struct FmodExtraPropCurve {
     /// `Some(inst_idx)` when attached to `event.instruments[inst_idx]`; `None` for event-level (`EVNT`).
     pub instrument_index: Option<usize>,
+    pub property_id: u32,
+    pub curve: FmodBoundCurve,
+}
+
+/// FMOD Studio `PLST` multi-instrument playlist play mode (`fmodstudio.dll!0x1800ab762`, `A3b-O1-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FmodPlaylistPlayMode {
+    Sequential = 0,
+    Random = 1,
+    #[default]
+    Shuffle = 2,
+}
+
+impl FmodPlaylistPlayMode {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Sequential,
+            1 => Self::Random,
+            _ => Self::Shuffle,
+        }
+    }
+}
+
+/// Child `WAIT`/`MUIT` sample-entry property curve propagated during playlist flattening (`A3b-O1-8`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FmodSamplePropCurve {
+    pub instrument_index: usize,
+    pub sample_index: usize,
+    /// `0` = volume dB, `1` = pitch semitones, `4` = linear fade.
     pub property_id: u32,
     pub curve: FmodBoundCurve,
 }
@@ -1091,6 +1197,10 @@ pub struct FmodStudioProject {
     pub event_modulators: HashMap<String, Vec<FmodEventModulatorBinding>>,
     /// Resolved extra `PROP` curves (`pid = 8, 10, 11`, etc.) keyed by event path (`A1-O1-4`).
     pub event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>>,
+    /// Per-instrument `PLST` play modes keyed by event path (`A3b-O1-8`).
+    pub event_playlist_modes: HashMap<String, Vec<FmodPlaylistPlayMode>>,
+    /// Per-playlist-entry child `WAIT`/`MUIT` curves (`pid = 0/1/4`) keyed by event path (`A3b-O1-8`).
+    pub event_sample_curves: HashMap<String, Vec<FmodSamplePropCurve>>,
 }
 
 impl FmodStudioProject {
@@ -1126,7 +1236,10 @@ impl FmodStudioProject {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"PARM") {
                     for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
                         if sub.id == *b"PRMB"
-                            && let Some(pdef) = parse_prmb(&bank_bytes[sub.body_start..sub.body_end])
+                            && let Some(pdef) = parse_prmb(
+                                &bank_bytes[sub.body_start..sub.body_end],
+                                bank.format_version,
+                            )
                         {
                             param_map.insert(pdef.guid, pdef.clone());
                             parameters.push(pdef);
@@ -1458,6 +1571,7 @@ impl FmodStudioProject {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"MUIT") {
                     let mut muit_g = None;
                     let mut entries = Vec::new();
+                    let mut play_mode = FmodPlaylistPlayMode::Shuffle;
                     let mut inst = RawInst::default();
                     let mut props = ParsedProps::default();
                     for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
@@ -1465,16 +1579,19 @@ impl FmodStudioProject {
                             muit_g = FmodGuid::from_slice(&bank_bytes[sub.body_start..sub.body_end]);
                         } else if sub.id == *b"PLST" {
                             let b = &bank_bytes[sub.body_start..sub.body_end];
-                            if b.len() >= 10
-                                && let Some((items, _)) = read_packed_fixed_array(b, 8)
-                            {
-                                for it in items {
-                                    if it.len() >= 20
-                                        && let Some(cg) = FmodGuid::from_slice(&it[0..16])
-                                    {
-                                        let weight =
-                                            f32::from_le_bytes(it[16..20].try_into().unwrap());
-                                        entries.push((cg, weight));
+                            if b.len() >= 10 {
+                                play_mode = FmodPlaylistPlayMode::from_raw(u32::from_le_bytes(
+                                    b[0..4].try_into().unwrap(),
+                                ));
+                                if let Some((items, _)) = read_packed_fixed_array(b, 8) {
+                                    for it in items {
+                                        if it.len() >= 20
+                                            && let Some(cg) = FmodGuid::from_slice(&it[0..16])
+                                        {
+                                            let weight =
+                                                f32::from_le_bytes(it[16..20].try_into().unwrap());
+                                            entries.push((cg, weight));
+                                        }
                                     }
                                 }
                             }
@@ -1503,6 +1620,7 @@ impl FmodStudioProject {
                             g,
                             RawMuit {
                                 entries,
+                                play_mode,
                                 inst,
                                 props,
                             },
@@ -1546,6 +1664,8 @@ impl FmodStudioProject {
         let mut events = HashMap::new();
         let mut event_modulators: HashMap<String, Vec<FmodEventModulatorBinding>> = HashMap::new();
         let mut event_extra_prop_curves: HashMap<String, Vec<FmodExtraPropCurve>> = HashMap::new();
+        let mut event_playlist_modes: HashMap<String, Vec<FmodPlaylistPlayMode>> = HashMap::new();
+        let mut event_sample_curves: HashMap<String, Vec<FmodSamplePropCurve>> = HashMap::new();
         if let Some((s, e)) = list_ranges.get(b"EVTS") {
             for ch in iter_riff_chunks(bank_bytes, *s, *e) {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"EVNT") {
@@ -1567,7 +1687,7 @@ impl FmodStudioProject {
                         }
                     }
                     if let Some(evtb) = evtb_opt
-                        && let Some((ev, ev_mods, ev_extra)) = resolve_event(
+                        && let Some((ev, ev_mods, ev_extra, ev_modes, ev_scurves)) = resolve_event(
                             evtb,
                             &ev_props,
                             &bank,
@@ -1588,6 +1708,12 @@ impl FmodStudioProject {
                         if !ev_extra.is_empty() {
                             event_extra_prop_curves.insert(ev.path.clone(), ev_extra);
                         }
+                        if !ev_modes.is_empty() {
+                            event_playlist_modes.insert(ev.path.clone(), ev_modes);
+                        }
+                        if !ev_scurves.is_empty() {
+                            event_sample_curves.insert(ev.path.clone(), ev_scurves);
+                        }
                         events.insert(ev.path.clone(), ev);
                     }
                 }
@@ -1603,6 +1729,8 @@ impl FmodStudioProject {
             modulators,
             event_modulators,
             event_extra_prop_curves,
+            event_playlist_modes,
+            event_sample_curves,
         })
     }
 
@@ -2275,13 +2403,15 @@ fn read_packed_fixed_array(buf: &[u8], pos: usize) -> Option<(Vec<&[u8]>, usize)
     Some((items, end))
 }
 
-fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
+fn parse_prmb(b: &[u8], format_version: u32) -> Option<FmodParameterDef> {
     if b.len() < 26 {
         return None;
     }
     let guid = FmodGuid::from_slice(&b[0..16])?;
-    // Exact `fmodstudio.dll!0x1800aaf2b..0x1800ab387` & `0x18003bd74` (`A3-O2-3`):
-    // `@16` = flags (`bit 2 = 0x4` enables asymmetric `seekSpeedDescending`), `@20` = param_type.
+    // Exact `fmodstudio.dll!0x1800aaf2b..0x1800ab3ba` & `0x18003bd74` (`A3-O2-3`, `A3b-O1-9`):
+    // `@16` = flags (`bit 2 = 0x4` enables asymmetric `seekSpeedDescending`; `bit 3 = 0x8` marks
+    // discrete parameters whose stored `max` is decremented by `1.0` when `format_version < 0x87`),
+    // `@20` = param_type.
     let flags = u32::from_le_bytes(b[16..20].try_into().ok()?);
     let param_type = u32::from_le_bytes(b[20..24].try_into().ok()?);
     let name_len = usize::from(u16::from_le_bytes(b[24..26].try_into().ok()?));
@@ -2291,7 +2421,10 @@ fn parse_prmb(b: &[u8]) -> Option<FmodParameterDef> {
     }
     let name = String::from_utf8_lossy(&b[26..tail_off]).to_string();
     let min = f32::from_le_bytes(b[tail_off..tail_off + 4].try_into().ok()?);
-    let max = f32::from_le_bytes(b[tail_off + 4..tail_off + 8].try_into().ok()?);
+    let mut max = f32::from_le_bytes(b[tail_off + 4..tail_off + 8].try_into().ok()?);
+    if format_version < 0x87 && (flags & 0x8) != 0 {
+        max -= 1.0;
+    }
     let default_value = f32::from_le_bytes(b[tail_off + 8..tail_off + 12].try_into().ok()?);
     let seek_speed = if tail_off + 20 <= b.len() {
         let v = f32::from_le_bytes(b[tail_off + 16..tail_off + 20].try_into().ok()?);
@@ -2401,8 +2534,8 @@ struct ParsedProps {
     dsp_param_curves: Vec<(u32, FmodBoundCurve)>,
     /// Non-standard `PROP` curves (`pid` outside `{0, 1, 4, >=1000}`, e.g. `8`, `10`, `11`, `23`, `27`).
     extra_curves: Vec<(u32, FmodBoundCurve)>,
-    /// Resolved modulator GUIDs from `PROP` packed array `a2` (`(pid, mod_guid)`).
-    modulator_guids: Vec<(u32, FmodGuid)>,
+    /// Resolved modulator GUIDs from `PROP` packed array `a2` (`(pid, mod_guid, prop_map)`).
+    modulator_guids: Vec<(u32, FmodGuid, Option<FmodMap>)>,
 }
 
 fn parse_modb_chunk(b: &[u8]) -> Option<FmodModulator> {
@@ -2415,6 +2548,7 @@ fn parse_modb_chunk(b: &[u8]) -> Option<FmodModulator> {
     let owner_guid = FmodGuid::from_slice(&b[18..34]).unwrap_or_default();
     let property_id = u32::from_le_bytes(b[34..38].try_into().ok()?);
     let mtype = u32::from_le_bytes(b[38..42].try_into().ok()?);
+    let unit = u32::from_le_bytes(b[42..46].try_into().ok()?);
     let read_f32 = |off: usize, def: f32| -> f32 {
         if off + 4 <= b.len() {
             let v = f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
@@ -2460,6 +2594,7 @@ fn parse_modb_chunk(b: &[u8]) -> Option<FmodModulator> {
         guid,
         owner_guid,
         property_id,
+        unit,
         kind,
         param_curves: Vec::new(),
     })
@@ -2518,7 +2653,7 @@ fn parse_prps_list(
         if let Some((mod_items, _)) = read_packed_fixed_array(b, after_ctrls) {
             for mi in mod_items {
                 if let Some(mg) = FmodGuid::from_slice(mi) {
-                    out.modulator_guids.push((pid, mg));
+                    out.modulator_guids.push((pid, mg, map.clone()));
                 }
             }
         }
@@ -2549,10 +2684,12 @@ fn parse_inst_chunk(
     let pitch_semitones = f32::from_le_bytes(b[20..24].try_into().ok()?);
     let loop_count = i32::from_le_bytes(b[24..28].try_into().ok()?);
     let raw_prob = f32::from_le_bytes(b[33..37].try_into().ok()?);
-    let probability_pct = if raw_prob.is_finite() && raw_prob > 0.0 {
-        raw_prob.clamp(0.0, 100.0)
-    } else {
+    // Exact `fmodstudio.dll!0x1800aa34b` & `0x1800fb708..0x1800fb76f` (`A1-O4-2`):
+    // finite `<= 0.0` suppresses triggering (`0%`), `>= 100.0` or `NaN` triggers `100%`.
+    let probability_pct = if raw_prob.is_nan() {
         100.0
+    } else {
+        raw_prob.clamp(0.0, 100.0)
     };
     let ap_guid = FmodGuid::from_slice(&b[53..69]).unwrap_or_default();
     let autopitch_root = f32::from_le_bytes(b[69..73].try_into().ok()?);
@@ -2618,12 +2755,14 @@ struct RawWait {
 
 struct RawMuit {
     entries: Vec<(FmodGuid, f32)>,
+    play_mode: FmodPlaylistPlayMode,
     inst: RawInst,
     props: ParsedProps,
 }
 
 /// Recursively flattens a `MUIT` playlist (including nested `MUIT` sub-playlists such as
-/// `Escort_Cosworth_GrpA.bank` `event:/backfire_int`, `A1-O1-1`) with a cycle guard.
+/// `Escort_Cosworth_GrpA.bank` `event:/backfire_int`, `A1-O1-1`, `A3b-O1-8`) with cycle guard,
+/// exact parent draw-ratio weight normalization across nested siblings, and child curve propagation.
 #[allow(clippy::too_many_arguments)]
 fn flatten_muit_playlist(
     muit_guid: FmodGuid,
@@ -2636,7 +2775,10 @@ fn flatten_muit_playlist(
     pitch_offset: f32,
     visited: &mut Vec<FmodGuid>,
     out: &mut Vec<FmodSampleRef>,
-    child_mods: &mut Vec<(usize, u32, FmodGuid)>,
+    child_mods: &mut Vec<(usize, u32, FmodGuid, Option<FmodMap>)>,
+    child_curves: &mut Vec<(usize, u32, FmodBoundCurve)>,
+    child_extra_curves: &mut Vec<(u32, FmodBoundCurve)>,
+    fallback_gbus: &mut FmodGuid,
 ) {
     if visited.len() >= 16 || visited.contains(&muit_guid) {
         return;
@@ -2646,8 +2788,18 @@ fn flatten_muit_playlist(
     };
     visited.push(muit_guid);
     for &(child_g, raw_weight) in &m.entries {
-        let w = raw_weight.max(1.0) * weight_scale;
+        // Exact `fmodstudio.dll!0x1800b4240..0x1800b4380` & `0x1800f1f43..0x1800f21df` (`A1-O4-1`):
+        // preserve `0.0` playlist weights verbatim (never clamp `0.0 -> 1.0`) so disabled entries
+        // across shipped car banks remain at `0%` selection probability.
+        let w = if raw_weight.is_finite() && raw_weight > 0.0 {
+            raw_weight * weight_scale
+        } else {
+            0.0
+        };
         if let Some(cw) = waits.get(&child_g) {
+            if fallback_gbus.is_zero() && !cw.inst.output_gbus.is_zero() {
+                *fallback_gbus = cw.inst.output_gbus;
+            }
             if let Some(&(snd_idx, smp_idx)) = wavs.get(&cw.wav_g) {
                 let sname = bank
                     .fsb5_sections
@@ -2665,11 +2817,26 @@ fn flatten_muit_playlist(
                         + effective_automated_db(cw.inst.volume_db, &cw.props.volume_db_curves),
                     pitch_semitones: pitch_offset + cw.inst.pitch_semitones,
                 });
-                for &(pid, mg) in &cw.props.modulator_guids {
-                    child_mods.push((entry_idx, pid, mg));
+                for (pid, mg, map) in &cw.props.modulator_guids {
+                    child_mods.push((entry_idx, *pid, *mg, map.clone()));
+                }
+                for c in &cw.props.volume_db_curves {
+                    child_curves.push((entry_idx, 0, c.clone()));
+                }
+                for c in &cw.props.pitch_semitone_curves {
+                    child_curves.push((entry_idx, 1, c.clone()));
+                }
+                for c in &cw.props.fade_curves {
+                    child_curves.push((entry_idx, 4, c.clone()));
+                }
+                for (pid, c) in &cw.props.extra_curves {
+                    child_extra_curves.push((*pid, c.clone()));
                 }
             }
         } else if let Some(child_m) = muits.get(&child_g) {
+            if fallback_gbus.is_zero() && !child_m.inst.output_gbus.is_zero() {
+                *fallback_gbus = child_m.inst.output_gbus;
+            }
             let entry_start = out.len();
             flatten_muit_playlist(
                 child_g,
@@ -2677,18 +2844,42 @@ fn flatten_muit_playlist(
                 waits,
                 wavs,
                 bank,
-                w,
+                1.0,
                 vol_db_offset
                     + effective_automated_db(child_m.inst.volume_db, &child_m.props.volume_db_curves),
                 pitch_offset + child_m.inst.pitch_semitones,
                 visited,
                 out,
                 child_mods,
+                child_curves,
+                child_extra_curves,
+                fallback_gbus,
             );
-            for entry_idx in entry_start..out.len() {
-                for &(pid, mg) in &child_m.props.modulator_guids {
-                    child_mods.push((entry_idx, pid, mg));
+            // `A3b-O1-8`: Normalize child sub-playlist weights so its total draw mass equals `w`
+            // (preserving exact parent draw ratios across nested `MUIT` siblings).
+            let sub_sum: f32 = out[entry_start..].iter().map(|s| s.weight).sum();
+            if sub_sum > 0.0 {
+                let scale = w / sub_sum;
+                for s in &mut out[entry_start..] {
+                    s.weight *= scale;
                 }
+            }
+            for entry_idx in entry_start..out.len() {
+                for (pid, mg, map) in &child_m.props.modulator_guids {
+                    child_mods.push((entry_idx, *pid, *mg, map.clone()));
+                }
+                for c in &child_m.props.volume_db_curves {
+                    child_curves.push((entry_idx, 0, c.clone()));
+                }
+                for c in &child_m.props.pitch_semitone_curves {
+                    child_curves.push((entry_idx, 1, c.clone()));
+                }
+                for c in &child_m.props.fade_curves {
+                    child_curves.push((entry_idx, 4, c.clone()));
+                }
+            }
+            for (pid, c) in &child_m.props.extra_curves {
+                child_extra_curves.push((*pid, c.clone()));
             }
         }
     }
@@ -2704,6 +2895,14 @@ fn effective_automated_db(static_db: f32, curves: &[FmodBoundCurve]) -> f32 {
     if curves.is_empty() { static_db } else { 0.0 }
 }
 
+type ResolvedFmodEvent = (
+    FmodEventGraph,
+    Vec<FmodEventModulatorBinding>,
+    Vec<FmodExtraPropCurve>,
+    Vec<FmodPlaylistPlayMode>,
+    Vec<FmodSamplePropCurve>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_event(
     evtb: &[u8],
@@ -2718,11 +2917,7 @@ fn resolve_event(
     waits: &HashMap<FmodGuid, RawWait>,
     muits: &HashMap<FmodGuid, RawMuit>,
     modulators: &HashMap<FmodGuid, FmodModulator>,
-) -> Option<(
-    FmodEventGraph,
-    Vec<FmodEventModulatorBinding>,
-    Vec<FmodExtraPropCurve>,
-)> {
+) -> Option<ResolvedFmodEvent> {
     if evtb.len() < 95 {
         return None;
     }
@@ -2834,15 +3029,18 @@ fn resolve_event(
 
     let mbus = buses.get(&mbus_g);
     let mut instruments = Vec::new();
+    let mut playlist_modes = Vec::new();
+    let mut ev_sample_curves = Vec::new();
     let mut ev_modulators: Vec<FmodEventModulatorBinding> = Vec::new();
     let mut ev_extra_curves: Vec<FmodExtraPropCurve> = Vec::new();
 
-    for &(pid, mg) in &ev_props.modulator_guids {
-        if let Some(m) = modulators.get(&mg) {
+    for (pid, mg, map) in &ev_props.modulator_guids {
+        if let Some(m) = modulators.get(mg) {
             ev_modulators.push(FmodEventModulatorBinding {
                 instrument_index: None,
                 sample_index: None,
-                property_id: pid,
+                property_id: *pid,
+                map: map.clone(),
                 modulator: m.clone(),
             });
         }
@@ -2855,12 +3053,13 @@ fn resolve_event(
         });
     }
     if let Some(mb) = mbus {
-        for &(pid, mg) in &mb.props.modulator_guids {
-            if let Some(m) = modulators.get(&mg) {
+        for (pid, mg, map) in &mb.props.modulator_guids {
+            if let Some(m) = modulators.get(mg) {
                 ev_modulators.push(FmodEventModulatorBinding {
                     instrument_index: None,
                     sample_index: None,
-                    property_id: pid,
+                    property_id: *pid,
+                    map: map.clone(),
                     modulator: m.clone(),
                 });
             }
@@ -2888,12 +3087,13 @@ fn resolve_event(
                 pitch_semitones: 0.0,
             };
             let inst_idx = instruments.len();
-            for &(pid, mg) in &w.props.modulator_guids {
-                if let Some(m) = modulators.get(&mg) {
+            for (pid, mg, map) in &w.props.modulator_guids {
+                if let Some(m) = modulators.get(mg) {
                     ev_modulators.push(FmodEventModulatorBinding {
                         instrument_index: Some(inst_idx),
                         sample_index: None,
-                        property_id: pid,
+                        property_id: *pid,
+                        map: map.clone(),
                         modulator: m.clone(),
                     });
                 }
@@ -2918,9 +3118,13 @@ fn resolve_event(
                 mixer_bus_volume_db,
                 &mixer_bus_volume_curves,
             ));
+            playlist_modes.push(FmodPlaylistPlayMode::Random);
         } else if let Some(m) = muits.get(&ig) {
             let mut playlist = Vec::new();
             let mut child_mods = Vec::new();
+            let mut child_curves = Vec::new();
+            let mut child_extra = Vec::new();
+            let mut fallback_gbus = FmodGuid::default();
             let mut visited = Vec::with_capacity(4);
             flatten_muit_playlist(
                 ig,
@@ -2934,28 +3138,41 @@ fn resolve_event(
                 &mut visited,
                 &mut playlist,
                 &mut child_mods,
+                &mut child_curves,
+                &mut child_extra,
+                &mut fallback_gbus,
             );
             if !playlist.is_empty() {
                 let inst_idx = instruments.len();
-                for &(pid, mg) in &m.props.modulator_guids {
-                    if let Some(mmod) = modulators.get(&mg) {
+                for (pid, mg, map) in &m.props.modulator_guids {
+                    if let Some(mmod) = modulators.get(mg) {
                         ev_modulators.push(FmodEventModulatorBinding {
                             instrument_index: Some(inst_idx),
                             sample_index: None,
-                            property_id: pid,
+                            property_id: *pid,
+                            map: map.clone(),
                             modulator: mmod.clone(),
                         });
                     }
                 }
-                for (entry_idx, pid, mg) in child_mods {
+                for (entry_idx, pid, mg, map) in child_mods {
                     if let Some(mmod) = modulators.get(&mg) {
                         ev_modulators.push(FmodEventModulatorBinding {
                             instrument_index: Some(inst_idx),
                             sample_index: Some(entry_idx),
                             property_id: pid,
+                            map,
                             modulator: mmod.clone(),
                         });
                     }
+                }
+                for (entry_idx, pid, c) in child_curves {
+                    ev_sample_curves.push(FmodSamplePropCurve {
+                        instrument_index: inst_idx,
+                        sample_index: entry_idx,
+                        property_id: pid,
+                        curve: c,
+                    });
                 }
                 for (pid, c) in &m.props.extra_curves {
                     ev_extra_curves.push(FmodExtraPropCurve {
@@ -2964,19 +3181,32 @@ fn resolve_event(
                         curve: c.clone(),
                     });
                 }
+                for (pid, c) in child_extra {
+                    ev_extra_curves.push(FmodExtraPropCurve {
+                        instrument_index: Some(inst_idx),
+                        property_id: pid,
+                        curve: c,
+                    });
+                }
+                let eff_gbus = if m.inst.output_gbus.is_zero() {
+                    fallback_gbus
+                } else {
+                    m.inst.output_gbus
+                };
                 instruments.push(build_layer_instrument(
                     playlist,
                     true,
                     range_gates,
                     &m.inst,
                     &m.props,
-                    m.inst.output_gbus,
+                    eff_gbus,
                     buses,
                     seffs,
                     mbus,
                     mixer_bus_volume_db,
                     &mixer_bus_volume_curves,
                 ));
+                playlist_modes.push(m.play_mode);
             }
         }
     }
@@ -3093,6 +3323,8 @@ fn resolve_event(
         },
         ev_modulators,
         ev_extra_curves,
+        playlist_modes,
+        ev_sample_curves,
     ))
 }
 
@@ -3302,9 +3534,10 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             level: f(0, 0.5).clamp(0.0, 1.0),
         },
         11 => FmodDspEffectKind::Limiter {
-            release_ms: f(0, 10.0).clamp(1.0, 1000.0),
+            release_ms: f(0, 10.0).clamp(0.0, 1000.0),
             ceiling_db: f(1, 0.0).clamp(-12.0, 0.0),
             max_gain_db: f(2, 0.0).clamp(0.0, 12.0),
+            linked: b(3, false),
         },
         12 => FmodDspEffectKind::ParamEq {
             center_hz: f(0, 8000.0).clamp(20.0, 22_000.0),
@@ -3317,6 +3550,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             attack_ms: f(2, 20.0).clamp(0.1, 500.0),
             release_ms: f(3, 200.0).clamp(10.0, 5000.0),
             gain_makeup_db: f(4, 0.0).clamp(-30.0, 30.0),
+            linked: b(6, true),
         },
         19 => FmodDspEffectKind::SfxReverb {
             decay_ms: f(0, 1500.0).clamp(100.0, 20_000.0),
@@ -3364,8 +3598,19 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
                 wet_db_curves,
             }
         }
-        // Exact `fmod.dll!0x1801b3ca0` / `0x1800ea5e0` (`A3-O2-1`): FMOD Pan (`BEFB 27`).
+        // Exact `fmod.dll!0x1801b3ca0` / `0x1800ea5e0` (`A3-O2-1`, `A3b-O4-4`): FMOD Pan (`BEFB 27`).
         27 => FmodDspEffectKind::Pan {
+            mode: i(0, 2).clamp(0, 2),
+            stereo_position: f(1, 0.0).clamp(-100.0, 100.0),
+            surround_direction: f(2, 0.0).clamp(-180.0, 180.0),
+            surround_extent: f(3, 360.0).clamp(0.0, 360.0),
+            surround_rotation: f(4, 0.0).clamp(-180.0, 180.0),
+            surround_lfe_level: f(5, 0.0).clamp(-80.0, 20.0),
+            // Exact `fmod.dll!0x1800e976c` / `.rdata!0x180171c90` (`R1-A1-2`): default `1` (`Discrete`).
+            stereo_surround_mode: i(6, 1).clamp(0, 1),
+            stereo_separation: f(7, 60.0).clamp(-180.0, 180.0),
+            stereo_axis: f(8, 0.0).clamp(-180.0, 180.0),
+            enabled_speakers: i(9, 0xFFF).clamp(0, 0xFFF),
             rolloff: i(11, 0).clamp(0, 4),
             min_distance: f(12, 1.0).max(0.0),
             max_distance: f(13, 20.0).max(0.0),
@@ -3373,9 +3618,11 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
             sound_size: f(15, 0.0).max(0.0),
             min_extent: f(16, 0.0).clamp(0.0, 360.0),
             pan_blend: f(17, 1.0).clamp(0.0, 1.0),
+            surround_speaker_mode: i(20, 0).clamp(0, 8),
         },
         33 => FmodDspEffectKind::ChannelMix {
-            output_grouping: i(0, 0).clamp(0, 6),
+            // Exact `fmod.dll!0x1801064a0..0x180107335` (`A3b-O1-7`): `0..=7` (`7 = ALL7POINT1POINT4` 12 ch).
+            output_grouping: i(0, 0).clamp(0, 7),
             gain_db: std::array::from_fn(|ch| f(1 + ch, 0.0).clamp(-80.0, 10.0)),
             output_ch: [i(33, 0).clamp(0, 31), i(34, 1).clamp(0, 31)],
         },
@@ -3610,7 +3857,8 @@ mod tests {
 
     #[test]
     fn curve_shape_equal_power_crossover_and_step() {
-        // Equal-power fade-in (-0.25) and fade-out (+0.25) meet at ~0.703 (-3 dB).
+        // Exact `fmodstudio.dll!0x1800e8fd0..0x1800e9146` (`A3b-O4-3`):
+        // Equal-power fade-in (-0.25) and fade-out (+0.25) meet at `0.70455` (`-3.04 dB`).
         let fade_in = FmodCurve {
             points: vec![
                 FmodCurvePoint { x: 6500.0, y: 0.0, shape: -0.25, point_type: 0 },
@@ -3625,9 +3873,17 @@ mod tests {
         };
         let mid_in = fade_in.eval(6850.0);
         let mid_out = fade_out.eval(6850.0);
-        assert!((mid_in - 0.703).abs() < 0.01, "mid_in={mid_in}");
-        assert!((mid_out - 0.703).abs() < 0.01, "mid_out={mid_out}");
-        assert!((mid_in * mid_in + mid_out * mid_out - 1.0).abs() < 0.03);
+        assert!((mid_in - 0.704_55).abs() < 1e-4, "mid_in={mid_in}");
+        assert!((mid_out - 0.704_55).abs() < 1e-4, "mid_out={mid_out}");
+        assert!((mid_in * mid_in + mid_out * mid_out - 1.0).abs() < 0.02);
+
+        // Discriminate `A3b-O4-3` exact exponential (`pt=0`), `p = 1 + 2s` (`pt=1, s>0`), and
+        // cubic S-curve blend (`pt=1, s<0`) against old power-law approximations!
+        assert!((apply_fmod_curve_shape(0.5, 1.0, 0) - 0.030_002).abs() < 1e-4);
+        assert!((apply_fmod_curve_shape(0.1, -1.0, 0) - 0.501_528).abs() < 1e-4);
+        assert!((apply_fmod_curve_shape(0.25, 1.0, 1) - 0.062_5).abs() < 1e-5);
+        assert!((apply_fmod_curve_shape(0.25, -0.5, 1) - 0.343_75).abs() < 1e-5);
+        assert!((apply_fmod_curve_shape(0.5, 0.004, 0) - 0.5).abs() < 1e-6);
 
         // Duplicate x vertical step does not divide by zero.
         let step = FmodCurve {
@@ -4360,5 +4616,203 @@ mod tests {
         }
         assert!(found_nonzero_seek, "A3-O2-3: shipped banks must decode nonzero PRMB seekSpeed");
         assert!(found_asymmetric, "A3-O2-3: shipped banks must decode asymmetric flags&4 seekSpeedDescending");
+    }
+
+    #[test]
+    fn a1_o4_1_2_and_a3b_o4_4_zero_weight_muit_zero_prob_inst_and_2d_pan_fields() {
+        // A1-O4-2 (`parse_inst_chunk`): probability `0.0` and `-5.0` stay `0.0` (never promoted to `100.0`),
+        // while `NaN` stays `100.0` and `50.0` stays `50.0`.
+        let mut raw_inst = vec![0u8; 99];
+        raw_inst[33..37].copy_from_slice(&0.0f32.to_le_bytes());
+        let p0 = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(p0.probability_pct, 0.0, "A1-O4-2: INST+33 == 0.0 must stay 0.0%");
+        raw_inst[33..37].copy_from_slice(&(-5.0f32).to_le_bytes());
+        let pneg = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(pneg.probability_pct, 0.0, "A1-O4-2: INST+33 < 0.0 must clamp to 0.0%");
+        raw_inst[33..37].copy_from_slice(&f32::NAN.to_le_bytes());
+        let pnan = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(pnan.probability_pct, 100.0, "A1-O4-2: INST+33 == NaN must stay 100.0%");
+        raw_inst[33..37].copy_from_slice(&42.5f32.to_le_bytes());
+        let pmid = parse_inst_chunk(&raw_inst, &HashMap::new(), &HashMap::new()).unwrap();
+        assert!((pmid.probability_pct - 42.5).abs() < 1e-5);
+
+        // A1-O4-1 (`flatten_muit_playlist`) + A3b-O4-4 (`Pan` 2D fields) on shipped car banks:
+        let fmod_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/AudioFMOD");
+        if fmod_dir.join("Aston_Vantage_RGT.bank").is_file() {
+            let bank = fs::read(fmod_dir.join("Aston_Vantage_RGT.bank")).unwrap();
+            let strings = fs::read(fmod_dir.join("Aston_Vantage_RGT.strings.bank")).unwrap();
+            let proj = FmodStudioProject::parse(&bank, Some(&strings)).unwrap();
+            let eng_int = proj
+                .events
+                .values()
+                .find(|ev| ev.path.eq_ignore_ascii_case("event:/engine_int"))
+                .expect("Aston engine_int");
+            assert!(
+                eng_int.instruments.iter().any(|inst| {
+                    inst.samples.iter().any(|s| s.weight == 0.0)
+                        && inst.samples.iter().any(|s| s.weight > 10.0)
+                }),
+                "A1-O4-1: Aston_Vantage_RGT.bank event:/engine_int must preserve 0.0 MUIT playlist weights"
+            );
+        }
+        if fmod_dir.join("306_maxi_B.bank").is_file() {
+            let bank = fs::read(fmod_dir.join("306_maxi_B.bank")).unwrap();
+            let strings = fs::read(fmod_dir.join("306_maxi_B.strings.bank")).unwrap();
+            let proj = FmodStudioProject::parse(&bank, Some(&strings)).unwrap();
+            assert!(
+                proj.bus_effects.values().any(|eff| matches!(
+                    eff.kind,
+                    FmodDspEffectKind::Pan {
+                        mode: 2,
+                        surround_direction,
+                        stereo_surround_mode: 1,
+                        pan_blend,
+                        ..
+                    } if (surround_direction - 91.262).abs() < 0.2 && pan_blend == 0.0
+                )),
+                "A3b-O4-4: 306_maxi_B.bank must decode 2D Pan surround_direction (~+91.26 deg) with pan_blend=0"
+            );
+            assert!(
+                proj.bus_effects.values().any(|eff| matches!(
+                    eff.kind,
+                    FmodDspEffectKind::Pan {
+                        mode: 2,
+                        surround_speaker_mode: 4,
+                        enabled_speakers: 0xfcb,
+                        stereo_surround_mode: 1,
+                        pan_blend,
+                        ..
+                    } if pan_blend == 0.0
+                )),
+                "R1-A3b-1: 306_maxi_B.bank must decode pid 20 surround_speaker_mode=4 (Quad) & enabled_speakers=0xfcb"
+            );
+            assert!(
+                proj.bus_effects.values().any(|eff| matches!(
+                    eff.kind,
+                    FmodDspEffectKind::Pan {
+                        mode: 0,
+                        pan_blend,
+                        ..
+                    } if pan_blend == 0.0
+                )),
+                "A3b-O4-4: 306_maxi_B.bank must decode 2D Mono Pan (mode=0) with pan_blend=0"
+            );
+        }
+
+        // R1-A1-2: short Pan BEFF payload (< 7 params) defaults `stereo_surround_mode = 1` (Discrete),
+        // and out-of-range `enabled_speakers` is clamped to `0..=0xFFF`.
+        let mut befb = Vec::with_capacity(21);
+        befb.extend_from_slice(&[0x55u8; 16]); // guid
+        befb.extend_from_slice(&27u32.to_le_bytes()); // dsp_type = Pan
+        befb.push(0u8); // bypassed = false
+        let empty_props = ParsedProps::default();
+
+        // 6-param PMEF (`pid 6` and `pid 9` omitted -> defaults `1` and `0xFFF`).
+        let mut pmef_short = Vec::new();
+        pmef_short.extend_from_slice(&6u32.to_le_bytes());
+        for idx in 0..6u32 {
+            if idx == 0 {
+                pmef_short.extend_from_slice(&1u32.to_le_bytes()); // Int
+                pmef_short.extend_from_slice(&2i32.to_le_bytes());
+            } else {
+                pmef_short.extend_from_slice(&0u32.to_le_bytes()); // Float
+                pmef_short.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+        }
+        let eff_short =
+            parse_beff_effect(&befb, &pmef_short, &empty_props).expect("short Pan BEFF parses");
+        match eff_short.kind {
+            FmodDspEffectKind::Pan {
+                stereo_surround_mode,
+                enabled_speakers,
+                surround_speaker_mode,
+                ..
+            } => {
+                assert_eq!(
+                    stereo_surround_mode, 1,
+                    "R1-A1-2: missing pid 6 must default to 1 (Discrete)"
+                );
+                assert_eq!(
+                    enabled_speakers, 0xFFF,
+                    "R1-A1-2: missing pid 9 must default to 0xFFF"
+                );
+                assert_eq!(surround_speaker_mode, 0);
+            }
+            other => panic!("expected Pan, got {other:?}"),
+        }
+
+        // 10-param PMEF with out-of-range `pid 9` (`0x1_FFFF` -> clamped `0xFFF`).
+        let mut pmef_clamp = Vec::new();
+        pmef_clamp.extend_from_slice(&10u32.to_le_bytes());
+        for idx in 0..10u32 {
+            match idx {
+                0 | 6 | 9 => {
+                    let val: i32 = match idx {
+                        0 => 2,
+                        6 => 1,
+                        _ => 0x1_FFFF,
+                    };
+                    pmef_clamp.extend_from_slice(&1u32.to_le_bytes()); // Int
+                    pmef_clamp.extend_from_slice(&val.to_le_bytes());
+                }
+                _ => {
+                    pmef_clamp.extend_from_slice(&0u32.to_le_bytes()); // Float
+                    pmef_clamp.extend_from_slice(&0.0f32.to_le_bytes());
+                }
+            }
+        }
+        let eff_clamp =
+            parse_beff_effect(&befb, &pmef_clamp, &empty_props).expect("clamped Pan BEFF parses");
+        match eff_clamp.kind {
+            FmodDspEffectKind::Pan {
+                enabled_speakers, ..
+            } => {
+                assert_eq!(
+                    enabled_speakers, 0xFFF,
+                    "R1-A1-2: enabled_speakers > 0xFFF must clamp to 0xFFF"
+                );
+            }
+            other => panic!("expected Pan, got {other:?}"),
+        }
+
+        // `A1-O5-2`: `bisect_{lower,upper}_x_for_y_with_hint` must return `(x_lo, x_hi)` cleanly
+        // when endpoint or interior curve knots evaluate to `NaN` (never collapse to bogus bracket).
+        let nan_end = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: f32::NAN, point_type: 0, shape: 0.0 },
+                FmodCurvePoint { x: 1.0, y: 1.0, point_type: 0, shape: 0.0 },
+            ],
+        };
+        assert_eq!(nan_end.bisect_lower_x_for_y(0.0, 1.0, 0.5), (0.0, 1.0));
+        assert_eq!(nan_end.bisect_upper_x_for_y_with_hint(0.0, 1.0, 0.5, true), (0.0, 1.0));
+        let nan_mid = FmodCurve {
+            points: vec![
+                FmodCurvePoint { x: 0.0, y: 0.0, point_type: 0, shape: 0.0 },
+                FmodCurvePoint { x: 0.5, y: f32::NAN, point_type: 0, shape: 0.0 },
+                FmodCurvePoint { x: 1.0, y: 1.0, point_type: 0, shape: 0.0 },
+            ],
+        };
+        let (la, lb) = nan_mid.bisect_lower_x_for_y(0.0, 1.0, 0.5);
+        assert!(la <= 0.0 && lb >= 1.0, "A1-O5-2: interior NaN knot must exit early safely, got ({la}, {lb})");
+
+        // `A3b-O5-2`: `FmodMap::eval_inverse` exact match against `fmodstudio.dll!0x1800e9d90`.
+        let vol_map = FmodMap {
+            points: vec![
+                (-42.0, -80.0),
+                (-39.0, -60.0),
+                (-36.0, -50.0),
+                (-32.0, -40.0),
+                (-27.0, -30.0),
+                (-20.0, -20.0),
+                (-10.0, -10.0),
+                (0.0, 0.0),
+                (10.0, 10.0),
+            ],
+        };
+        assert!((vol_map.eval_inverse(-80.0) - (-42.0)).abs() < 1e-4);
+        assert!((vol_map.eval_inverse(-90.0) - (-42.0)).abs() < 1e-4);
+        assert!((vol_map.eval_inverse(0.0) - 0.0).abs() < 1e-4);
+        assert!((vol_map.eval(-21.0) - (-21.428_572)).abs() < 1e-3);
     }
 }

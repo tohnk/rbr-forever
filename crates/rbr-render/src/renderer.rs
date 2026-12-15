@@ -142,7 +142,6 @@ struct FrameTargets {
 struct FrameUniform {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
-    shadow_view_proj: [[f32; 4]; 4],
     eye_pos: [f32; 4],
     sun_dir: [f32; 4],
     ambient_color: [f32; 4],
@@ -2970,6 +2969,12 @@ impl Renderer {
         self.hud_state = hud;
     }
 
+    /// Returns the currently staged 2D rally HUD overlay state, if any.
+    #[must_use]
+    pub const fn hud_state(&self) -> Option<&HudState> {
+        self.hud_state.as_ref()
+    }
+
     /// Sets or clears the interactive native GPU Stage & Car Launcher menu overlay.
     pub fn set_menu(&mut self, menu: Option<MenuOverlayState>) {
         self.menu_state = menu;
@@ -4533,6 +4538,12 @@ impl Renderer {
         self.gauger_telemetry = input;
     }
 
+    /// Returns the most recently staged `GaugerPlugin` telemetry snapshot.
+    #[must_use]
+    pub const fn gauger_telemetry(&self) -> &GaugerTelemetryInput {
+        &self.gauger_telemetry
+    }
+
     #[must_use]
     pub const fn rbrhud_telemetry(&self) -> &RbrHudTelemetrySnapshot {
         &self.rbrhud_telemetry
@@ -4853,7 +4864,6 @@ impl Renderer {
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
-            shadow_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             eye_pos: v0_cam.eye.extend(1.0).to_array(),
             // `sun_dir.w = 1.0` enables software sRGB encoding on non-sRGB targets (`Audit C M9b`).
             sun_dir: sun_dir
@@ -6242,7 +6252,7 @@ impl Renderer {
             // 2c. Alpha-cutout depth prepass (`cutout_depth_pipeline`, `ColorWrites::empty()`,
             //     `Greater` + depth-write) followed by exact-depth color shading (`cutout_pipeline`,
             //     `Equal`, `depth_write = false`) so dense overlapping forest/bush cards only run
-            //     full lighting & 3-cascade shadow PCF ONCE per visible frontmost pixel!
+            //     full lighting & shading ONCE per visible frontmost pixel!
             self.cutout_vis_scratch.clear();
             for draw_idx in scene_gpu.cutout_alpha_range.clone() {
                 let d = &scene_gpu.draws[draw_idx];

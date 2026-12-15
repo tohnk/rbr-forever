@@ -22,6 +22,8 @@ struct PostProcessUniform {
     // Per-viewport UV clamp box `[uv_min_x, uv_min_y, uv_max_x, uv_max_y]` isolating VR SBS
     // eyes and openRBRTriples side monitors against cross-seam sampling / radial zoom bleed.
     uv_bounds: vec4<f32>,
+    // Secondary-texture UV clamp box (quarter-res `q_bounds` for `Glow` combine, `A5-O2-1`).
+    secondary_uv_bounds: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -161,7 +163,8 @@ fn fs_glow_blur(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_glow_combine(in: VsOut) -> @location(0) vec4<f32> {
     let scene = sample_scene_srgb(in.uv);
-    let glow = textureSample(tex_secondary, pp_sampler, in.uv).rgb;
+    let glow_uv = clamp(in.uv, pp.secondary_uv_bounds.xy, pp.secondary_uv_bounds.zw);
+    let glow = textureSample(tex_secondary, pp_sampler, glow_uv).rgb;
     let combined = clamp(scene + glow * 0.2, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(srgb_to_target(combined), 1.0);
 }
@@ -171,7 +174,8 @@ fn fs_glow_combine(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_trail_blend(in: VsOut) -> @location(0) vec4<f32> {
     let curr = sample_scene_srgb(in.uv);
-    let prev = textureSample(tex_secondary, pp_sampler, in.uv).rgb;
+    let prev_uv = clamp(in.uv, pp.secondary_uv_bounds.xy, pp.secondary_uv_bounds.zw);
+    let prev = textureSample(tex_secondary, pp_sampler, prev_uv).rgb;
     let fade = clamp(pp.params.y, 0.0, 0.5);
     let blended = mix(curr, prev, fade);
     return vec4<f32>(clamp(blended, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

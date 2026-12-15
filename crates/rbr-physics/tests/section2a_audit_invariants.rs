@@ -1412,3 +1412,763 @@ fn r2_zero_hs_bump_thermal_overflow_range_keys_asymmetric_rebound_and_handbrake(
     assert!(c3_zero_hs.wheels[0].hs_rebound_enabled && c3_zero_hs.wheels[0].damp_rebound_hs == 0.0);
     assert!((c3_zero_hs.wheels[0].evaluate_suspension(0.20, 1.0, 0.0).damper_force_n + 1_737.0).abs() < 1.0);
 }
+
+#[test]
+fn full_game_outer_r1_a2_tyre_thermal_conductance_wear_radius_and_wet_wear() {
+    use rbr_physics::surface::{TyreCompound, WheelTyreOverride};
+    use rbr_physics::tyre::{
+        TyreDynamicState, TyreStepInput, contact_conductance_with_knots, step_tyre_forces,
+        step_tyre_thermal_full,
+    };
+
+    let base = TyreCompound::ngp75_compound(0); // tarmac_dry: r_carc=0.305, tread_d=0.01, w_tread=0.20, w_carc=0.225
+
+    // A2-O1-2 + REG-A2-3: `NGP.dll!0x1005b060..0x1005b19e` scales conductance P_KNOTS by
+    // `(0x3d8779a6 [0.066149995] / (w_avg * r_out)) * mass_scale`.
+    let light = base.with_car_ngp_overrides(1_200.0, &WheelTyreOverride::default());
+    let expected_scale = (f32::from_bits(0x3d87_79a6) / (0.2125 * 0.315)) * (1_200.0 * 0.000_714);
+    assert!(
+        (light.conductance_pressure_knots_pa[0] - 50_000.0 * expected_scale).abs() < 0.05,
+        "REG-A2-3: expected exact 0x3d8779a6 scaled knot0 {}, got {}",
+        50_000.0 * expected_scale,
+        light.conductance_pressure_knots_pa[0]
+    );
+    let c_unscaled = rbr_physics::contact_conductance(60_000.0);
+    let c_scaled = contact_conductance_with_knots(60_000.0, &light.conductance_pressure_knots_pa);
+    assert!(
+        (c_scaled - c_unscaled).abs() > 0.05,
+        "scaled conductance knots must change conductance lookup at 60 kPa"
+    );
+
+    // A2-O1-3: `NGP!0x1004d480` sidewall cooling uses `carcass_radius` & per-axle cooling factor (`Front/RearTyreCoolingFtr_NGP`).
+    let cool_default = base.with_car_ngp_overrides(1_400.0, &WheelTyreOverride::default());
+    let cool_high = base.with_car_ngp_overrides(
+        1_400.0,
+        &WheelTyreOverride {
+            sidewall_cooling_ftr: Some(12.0),
+            ..WheelTyreOverride::default()
+        },
+    );
+    let mut st_def = TyreDynamicState::new(370.0);
+    let mut st_hi = TyreDynamicState::new(370.0);
+    for _ in 0..300 {
+        step_tyre_thermal_full(&cool_default, &mut st_def, 0, 0.315, 0.0, 0.0, 0.0, 0.0, 30.0, 95.0, 0.0, 0.0, 293.15, 1.0, 0.02);
+        step_tyre_thermal_full(&cool_high, &mut st_hi, 0, 0.315, 0.0, 0.0, 0.0, 0.0, 30.0, 95.0, 0.0, 0.0, 293.15, 1.0, 0.02);
+    }
+    assert!(
+        st_hi.carcass_temp_k < st_def.carcass_temp_k - 0.5,
+        "sidewall_cooling_ftr=12.0 must cool carcass faster than default 6.0 ({} vs {})",
+        st_hi.carcass_temp_k,
+        st_def.carcass_temp_k
+    );
+    // Exact geometry check: `area_sidewall = TAU * (r_carc^2 - r_rim^2)` uses `r_carc` (0.305), NOT `r_outer` (0.315).
+    // Verify analytical cooling rate on 1 step with equal tread/gas/carcass temp at 350 K -> only sidewall cooling cools carcass!
+    let mut st_geo = TyreDynamicState::new(350.0);
+    st_geo.gas_temp_k = 350.0;
+    st_geo.tread_temp_k = 350.0;
+    st_geo.carcass_temp_k = 350.0;
+    step_tyre_thermal_full(&cool_default, &mut st_geo, 0, 0.315, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 293.15, 1.0, 0.05);
+    let t_air_surf = 298.15 - 293.14 + 293.15;
+    let r_rim = 0.305f32 + 0.01 - 0.09;
+    let area_sw_retail = std::f32::consts::TAU * (0.305f32 * 0.305 - r_rim * r_rim);
+    let expected_dt = -((350.0 - t_air_surf) * 20.0 * area_sw_retail / (cool_default.mass_carcass_kg * 2000.0)) * 0.05;
+    let actual_dt = st_geo.carcass_temp_k - 350.0;
+    assert!(
+        (actual_dt - expected_dt).abs() < 2e-5,
+        "sidewall cooling delta must match carcass_radius geometry: expected {expected_dt}, got {actual_dt}"
+    );
+
+    // A2-O1-4: Worn tread sector shrinks `worn_r_outer` and contact patch `half_len` (shortening pneumatic trail).
+    let surf = rbr_physics::surface::SurfaceMaterial::synthetic_tarmac();
+    let mut st_fresh = TyreDynamicState::new(338.15);
+    let mut st_worn = TyreDynamicState::new(338.15);
+    st_worn.sector_wear[0] = 1.0;
+    let inp = TyreStepInput {
+        tyre: &base,
+        surface: &surf,
+        normal_load_n: 3_500.0,
+        v_long: 15.0,
+        v_lat: 2.0,
+        wheel_omega: 15.0 / 0.315,
+        spin_angle: 0.0,
+        spin_inertia: 1.1,
+        drive_torque_nm: 0.0,
+        brake_torque_max_nm: 0.0,
+        radius: 0.315,
+        pressure_pa: 200_000.0,
+        ambient_temp_k: 293.15,
+        weather_wetness: 0.0,
+        tyre_heat_scale: 1.0,
+        camber_sin_left: 0.0,
+        inclination_sin_outward: 0.0,
+        dt: 0.005,
+    };
+    let f_fresh = step_tyre_forces(&inp, &mut st_fresh);
+    let f_worn = step_tyre_forces(&inp, &mut st_worn);
+    assert!(
+        f_worn.pneumatic_trail_m < f_fresh.pneumatic_trail_m * 0.99,
+        "worn tread must shrink contact patch half-length & pneumatic trail ({} vs {})",
+        f_worn.pneumatic_trail_m,
+        f_fresh.pneumatic_trail_m
+    );
+
+    // A2-O1-5: `wet_wear_mult` (`RBR!0x0053655f`) is unclamped for modded `WetnessWearFtr` outside `[0.50, 1.10]`.
+    let mut hi_ww = base.clone();
+    hi_ww.wet_wear_factor = 1.40;
+    let mut lo_ww = base.clone();
+    lo_ww.wet_wear_factor = 1.10;
+    let mut st_hi_w = TyreDynamicState::new(338.15);
+    let mut st_lo_w = TyreDynamicState::new(338.15);
+    st_hi_w.sector_wear[0] = 1.0;
+    st_lo_w.sector_wear[0] = 1.0;
+    let wet_inp = TyreStepInput {
+        weather_wetness: 1.0,
+        v_lat: 4.0,
+        ..inp
+    };
+    let fh = step_tyre_forces(&TyreStepInput { tyre: &hi_ww, ..wet_inp }, &mut st_hi_w);
+    let fl = step_tyre_forces(&TyreStepInput { tyre: &lo_ww, ..wet_inp }, &mut st_lo_w);
+    assert!(
+        fh.force_lat.abs() > fl.force_lat.abs() * 1.05,
+        "unclamped wet_wear_factor=1.40 must exceed 1.10 ({} vs {})",
+        fh.force_lat,
+        fl.force_lat
+    );
+
+    // REG-A2-1: `CarPhysicsConfig::from_documents` parses `FrontTyreCoolingFtr_NGP`,
+    // `RearTyreCoolingFtr_NGP`, and `TyreHeatFlowFtr_NGP` from `DriveOptions` (`r_*.lsp`, `NGP!0x100498d8`).
+    let empty_doc = LspDocument::parse_str("((\"(null)\"))").expect("parse empty car doc");
+    let ranges_doc = LspDocument::parse_str(
+        "((\"(null)\"\n\
+           DriveOptions\n\
+           (\"(null)\"\n\
+             FrontTyreCoolingFtr_NGP 12\n\
+             RearTyreCoolingFtr_NGP 9.7\n\
+             TyreHeatFlowFtr_NGP 650\n\
+           )\n\
+         ))\n",
+    )
+    .expect("parse synthetic DriveOptions");
+    let cfg = CarPhysicsConfig::from_documents(
+        "TestCar".to_string(),
+        StageSurface::Tarmac,
+        &empty_doc,
+        &empty_doc,
+        Some(&ranges_doc),
+        None,
+    )
+    .expect("parse CarPhysicsConfig");
+    assert_eq!(cfg.wheels[0].tyre_override.sidewall_cooling_ftr, Some(12.0));
+    assert_eq!(cfg.wheels[1].tyre_override.sidewall_cooling_ftr, Some(12.0));
+    assert_eq!(cfg.wheels[2].tyre_override.sidewall_cooling_ftr, Some(9.0));
+    assert_eq!(cfg.wheels[3].tyre_override.sidewall_cooling_ftr, Some(9.0));
+    assert_eq!(cfg.wheels[0].tyre_override.heat_flow_ftr, Some(650.0));
+    assert_eq!(cfg.wheels[2].tyre_override.heat_flow_ftr, Some(650.0));
+
+    // REG-A2-3 + REG-A2-R2-1/2: Worn sector (`sector_wear = 1.0`, `eff_r < rolling_r_for_tyre`)
+    // in `VehicleSim::step_fixed` keeps `base_rx`, `m_tyre_world` (lat/normal/long), and `mud_delta`
+    // slip velocity anchored on unworn `rolling_r_for_tyre` (`RBR!0x00532e19..0x00532e48`, `0x00533922`).
+    let root = game_root();
+    if root.join("physics.rbz").is_file() {
+        let vfs = RbrVfs::open_game_root(root).unwrap();
+        let (_, src) = resolve_physics_for_car(root, None, Some("VW Polo GTI R5")).unwrap();
+        let mut cfg_sim =
+            CarPhysicsConfig::load(&vfs, "VW Polo GTI R5", &src, StageSurface::Tarmac).unwrap();
+        // Zero wear friction drop (`wear_factor = 1.0`) and clear `tread_depth = 0.020 m` (applied
+        // via `tyre_override.tread_depth` so `VehicleSim::new` preserves it) so
+        // `eff_r = rolling_r_for_tyre - 0.020` cleanly isolates the radius lever in `base_rx`,
+        // `m_tyre_world` (`F_lat`, camber `F_normal`, `F_long`), and `mud_delta`.
+        let mut tyre_eq = base.clone();
+        tyre_eq.wear_factor = [1.0; 6];
+        tyre_eq.wet_wear_factor = 1.0;
+        tyre_eq.tread_depth = 0.020;
+        for w in &mut cfg_sim.wheels {
+            w.tyre_override.tread_depth = Some(0.020);
+        }
+        let r_unworn = cfg_sim.wheels[0].radius;
+        let flat_stage = flat_test_stage(0);
+        let mut sim_fresh = VehicleSim::new(
+            cfg_sim.clone(),
+            tyre_eq.clone(),
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        let mut sim_worn = VehicleSim::new(
+            cfg_sim.clone(),
+            tyre_eq.clone(),
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        // Pre-apply wear BEFORE settling so both cars reach identical static equilibrium load `m*g`.
+        sim_worn.set_tyre_sector_wear([[1.0; 8]; 4]);
+        let settled = CarInputs {
+            brake: 1.0,
+            direct_gear: Some(1), // Neutral
+            ..CarInputs::default()
+        };
+        for _ in 0..400 {
+            sim_fresh.step_fixed(&flat_stage, settled, 0.005);
+            sim_worn.step_fixed(&flat_stage, settled, 0.005);
+        }
+        // 1) `base_rx` (`vehicle.rs:2932`) & longitudinal `m_tyre_world` (`:2710`):
+        //    Neutral gear + large longitudinal slip (`omega = 5 rad/s` at `v = 15 m/s` -> large
+        //    negative `F_long`), where `T_rr - F_long * rolling_r - I_w * alpha == 0`.
+        let mut sim_rx_f = sim_fresh.clone();
+        let mut sim_rx_w = sim_worn.clone();
+        sim_rx_f.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+        sim_rx_w.state.linear_vel_phys = Vec3::new(0.0, -15.0, 0.0);
+        for i in 0..4 {
+            sim_rx_f.state.wheels[i].angular_velocity = 5.0;
+            sim_rx_w.state.wheels[i].angular_velocity = 5.0;
+        }
+        let neutral_coast = CarInputs {
+            direct_gear: Some(1), // Neutral -> drive_torque = 0
+            ..CarInputs::default()
+        };
+        sim_rx_f.step_fixed(&flat_stage, neutral_coast, 0.005);
+        sim_rx_w.step_fixed(&flat_stage, neutral_coast, 0.005);
+        let rx_f = sim_rx_f.state.wheels[0].long_reaction_torque_nm;
+        let rx_w = sim_rx_w.state.wheels[0].long_reaction_torque_nm;
+        assert!(
+            sim_rx_w.state.wheels[0].slip_ratio.abs() > 0.25,
+            "REG-A2-R2-2: expected large longitudinal slip for base_rx test, got {}",
+            sim_rx_w.state.wheels[0].slip_ratio
+        );
+        assert!(
+            (rx_w - rx_f).abs() < 0.5,
+            "REG-A2-R2-2: neutral-gear worn base_rx must match fresh unworn rolling_r within 0.5 Nm (fresh={rx_f:.3}, worn={rx_w:.3})"
+        );
+        let pitch_f = sim_rx_f.state.angular_vel_phys.x;
+        let pitch_w = sim_rx_w.state.angular_vel_phys.x;
+        assert!(
+            pitch_f.abs() > 1e-3 && ((pitch_w - pitch_f) / pitch_f).abs() < 0.015,
+            "REG-A2-R2-2: worn longitudinal m_tyre_world must use unworn rolling_r (pitch_f={pitch_f:.6}, pitch_w={pitch_w:.6}, rel={:.4}%)",
+            ((pitch_w - pitch_f) / pitch_f).abs() * 100.0
+        );
+
+        // 2) `m_tyre_world` lateral term (`vehicle.rs:2708`): pure lateral slip at matched static
+        //    equilibrium produces `wheel_fwd * rolling_r_for_tyre * cos * F_lat` -> chassis roll
+        //    `angular_vel_phys.y`. Reverting `:2708` to `eff_r` shifts roll by ~4%.
+        let mut sim_lat_f = sim_fresh.clone();
+        let mut sim_lat_w = sim_worn.clone();
+        sim_lat_f.state.linear_vel_phys = Vec3::new(8.0, -15.0, 0.0);
+        sim_lat_w.state.linear_vel_phys = Vec3::new(8.0, -15.0, 0.0);
+        for i in 0..4 {
+            sim_lat_f.state.wheels[i].angular_velocity = 15.0 / r_unworn;
+            sim_lat_w.state.wheels[i].angular_velocity = 15.0 / r_unworn;
+        }
+        sim_lat_f.step_fixed(&flat_stage, neutral_coast, 0.005);
+        sim_lat_w.step_fixed(&flat_stage, neutral_coast, 0.005);
+        let roll_f = sim_lat_f.state.angular_vel_phys.y;
+        let roll_w = sim_lat_w.state.angular_vel_phys.y;
+        assert!(
+            roll_f.abs() > 1e-3 && ((roll_w - roll_f) / roll_f).abs() < 0.015,
+            "REG-A2-R2-1: worn lateral m_tyre_world must use unworn rolling_r (roll_f={roll_f:.6}, roll_w={roll_w:.6}, rel={:.4}%)",
+            ((roll_w - roll_f) / roll_f).abs() * 100.0
+        );
+
+        // 3) `m_tyre_world` camber normal-load term (`vehicle.rs:2709`): clone settled `sim_fresh`
+        //    and lower `sim_cam_w` by exact `tread_depth` along `Z` so `tyre_defl`, `normal_load`,
+        //    and `r_hub × f_chassis_vec` match to `< 0.01%`, isolating `:2709` cleanly.
+        let mut sim_cam_f = sim_fresh.clone();
+        let mut sim_cam_w = sim_fresh.clone();
+        sim_cam_w.set_tyre_sector_wear([[1.0; 8]; 4]);
+        sim_cam_w.state.car_origin_phys.z -= tyre_eq.tread_depth;
+        sim_cam_w.state.cog_pos_phys.z -= tyre_eq.tread_depth;
+        for (idx, sign) in [(0usize, 1.0f32), (1, -1.0), (2, 1.0), (3, -1.0)] {
+            sim_cam_f.config.wheels[idx].strut.wheel_axis_inclination += sign * 0.06;
+            sim_cam_w.config.wheels[idx].strut.wheel_axis_inclination += sign * 0.06;
+        }
+        sim_cam_f.state.angular_vel_phys = Vec3::ZERO;
+        sim_cam_w.state.angular_vel_phys = Vec3::ZERO;
+        sim_cam_f.step_fixed(&flat_stage, neutral_coast, 0.005);
+        sim_cam_w.step_fixed(&flat_stage, neutral_coast, 0.005);
+        let cam_roll_f = sim_cam_f.state.angular_vel_phys.y;
+        let cam_roll_w = sim_cam_w.state.angular_vel_phys.y;
+        assert!(
+            cam_roll_f.abs() > 1e-4 && ((cam_roll_w - cam_roll_f) / cam_roll_f).abs() < 0.002,
+            "REG-A2-R2-1: worn camber normal m_tyre_world must use unworn rolling_r (fresh={cam_roll_f:.6}, worn={cam_roll_w:.6}, rel={:.4}%)",
+            ((cam_roll_w - cam_roll_f) / cam_roll_f).abs() * 100.0
+        );
+
+        // 4) `mud_delta` (`vehicle.rs:2962`): on loose gravel (`flat_test_stage(17)`, `sink_depth_m > 0`)
+        //    at exact zero unworn slip (`omega = v_long / r_unworn`) with `sector_wear = 1.0`,
+        //    `v_slip_long` stays `< 0.5 m/s` -> `car_mud_amount == 0.0` (reverting `:2962` to worn
+        //    `eff_r` yields `|v_slip_long| > 1.5 m/s > 0.5` and accumulates non-zero mud!).
+        let gravel_stage = flat_test_stage(17);
+        let mut sim_mud = VehicleSim::new(
+            cfg_sim,
+            tyre_eq,
+            &gravel_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim_mud.set_tyre_sector_wear([[1.0; 8]; 4]);
+        for _ in 0..80 {
+            sim_mud.step_fixed(&gravel_stage, settled, 0.005);
+        }
+        sim_mud.state.car_mud_amount = 0.0;
+        sim_mud.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        for i in 0..4 {
+            sim_mud.state.wheels[i].angular_velocity = 25.0 / r_unworn;
+        }
+        sim_mud.step_fixed(&gravel_stage, neutral_coast, 0.005);
+        assert!(
+            sim_mud.state.wheels[0].sink_depth_m > 0.0,
+            "REG-A2-R2-2: gravel stage must produce positive sink_depth_m"
+        );
+        assert_eq!(
+            sim_mud.state.car_mud_amount, 0.0,
+            "REG-A2-R2-2: zero-slip worn wheel on loose gravel must not accumulate mud via worn eff_r"
+        );
+    }
+}
+
+#[test]
+fn full_game_outer_r2_a2_collision_scrape_zero_zone_and_tyre_temp() {
+    let root = game_root();
+    if !root.join("physics.rbz").is_file() {
+        return;
+    }
+    let vfs = RbrVfs::open_game_root(root).unwrap();
+    let (_, src) = resolve_physics_for_car(root, None, Some("VW Polo GTI R5")).unwrap();
+    let cfg = CarPhysicsConfig::load(&vfs, "VW Polo GTI R5", &src, StageSurface::Gravel).unwrap();
+    let flat_stage = flat_test_stage(0);
+
+    // A2-O2-3: `VehicleSim::apply_setup(..., Some(tyre))` re-seeds all 8 skin sectors, bulk tread,
+    // carcass, and `init_gas_temp_k` to the new compound's `optimal_temp_k` (`NGP.dll!0x1005b35d`).
+    let dry_gravel = TyreCompound::ngp75_compound(3); // ~343.15 K
+    let wet_gravel = TyreCompound::ngp75_compound(5); // ~323.15 K
+    assert!((dry_gravel.optimal_temp_k - wet_gravel.optimal_temp_k).abs() > 10.0);
+    let mut sim = VehicleSim::new(
+        cfg.clone(),
+        dry_gravel,
+        &flat_stage,
+        Vec3::ZERO,
+        Vec3::NEG_Y,
+    );
+    sim.set_tyre_sector_wear([[0.25; 8]; 4]);
+    let setup = CarSetupDoc::default();
+    sim.apply_setup(&setup, Some(wet_gravel.clone()));
+    let w0 = &sim.state.wheels[0];
+    assert!(
+        (w0.tyre_surface_temp_k - wet_gravel.optimal_temp_k).abs() < 0.5
+            && (w0.tyre_tread_temp_k - wet_gravel.optimal_temp_k).abs() < 0.5
+            && (w0.tyre_carcass_temp_k - wet_gravel.optimal_temp_k).abs() < 0.5,
+        "A2-O2-3: apply_setup compound swap must re-init tyre temps to wet optimal_temp_k ({}, got surf={}, tread={}, carc={})",
+        wet_gravel.optimal_temp_k,
+        w0.tyre_surface_temp_k,
+        w0.tyre_tread_temp_k,
+        w0.tyre_carcass_temp_k
+    );
+    assert!(
+        (w0.tyre_pressure_pa - sim.config.wheels[0].tyre_pressure_pa).abs() < 10.0,
+        "A2-O2-3: live_pressure_pa must equal nominal setup pressure right after compound swap"
+    );
+    assert!(
+        (w0.tyre_sector_wear[0] - 0.25).abs() < 1e-5,
+        "A2-O2-3: compound swap must preserve existing sector_wear"
+    );
+
+    // A2-O2-1 & A2-O2-2: Resting/scrape contact invokes `apply_scrape_impact_64zone` (`0.08 * |F_rest|`)
+    // when an `.sgc` hull is loaded, AND a `(0, 0)` UV-padding zone impact routes through retail
+    // `apply_impact_64zone(0, 0)` without fabricating synthetic 10-zone mechanical damage.
+    let sgc_path = root.join("Cars/impreza_2003_kazhol/impreza03.sgc");
+    if sgc_path.is_file() {
+        let sgc_bytes = std::fs::read(&sgc_path).expect("read impreza03.sgc");
+        let hull = ChassisHull::from_sgc_bytes(&sgc_bytes).expect("impreza03 hull");
+
+        // A2-O2-1: Inverted car resting/sliding on roof at `-0.2 m/s` (`> -1.0` so hard-impulse
+        // solver skips damage!) must still inflict scrape damage via `apply_scrape_impact_64zone`.
+        let mut cfg_scrape = cfg.clone();
+        cfg_scrape.chassis_hull = Some(std::sync::Arc::new(hull.clone()));
+        let mut sim_scrape = VehicleSim::new(
+            cfg_scrape,
+            wet_gravel.clone(),
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim_scrape.state.damage.damage_difficulty = 3; // Realistic
+        sim_scrape.state.orientation_phys = glam::Quat::from_rotation_y(std::f32::consts::PI);
+        sim_scrape.state.car_origin_phys = Vec3::new(0.0, 0.0, 0.72);
+        sim_scrape.state.cog_pos_phys = sim_scrape.state.car_origin_phys;
+        sim_scrape.state.linear_vel_phys = Vec3::new(0.0, -12.0, -0.2);
+        for _ in 0..4 {
+            sim_scrape.step_fixed(&flat_stage, CarInputs::default(), 0.005);
+        }
+        let any_deform = sim_scrape.state.damage.deform_zones.iter().any(|&v| v > 0.0);
+        assert!(
+            any_deform || sim_scrape.state.damage.windshield_damage > 0.0,
+            "A2-O2-1: resting/roof-slide contact must apply scrape damage via 0.08*|F_rest|"
+        );
+
+        // A2-O2-2: Hull whose `coll`/`coll2` damage maps return `(0, 0)` hit at moderate impulse
+        // (below catastrophic kill) must NOT fabricate synthetic 10-zone `radiator_damage`/`engine_health`.
+        let mut zero_hull = hull;
+        zero_hull.damage_map.fill(0);
+        zero_hull.deform_map.fill(0);
+        let mut cfg_zero = cfg;
+        cfg_zero.chassis_hull = Some(std::sync::Arc::new(zero_hull));
+        let mut sim_zero = VehicleSim::new(
+            cfg_zero,
+            wet_gravel,
+            &flat_stage,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+        );
+        sim_zero.state.damage.damage_difficulty = 3;
+        sim_zero.state.car_origin_phys = Vec3::new(0.0, 0.0, 0.10);
+        sim_zero.state.cog_pos_phys = sim_zero.state.car_origin_phys;
+        sim_zero.state.linear_vel_phys = Vec3::new(0.0, 0.0, -3.5);
+        sim_zero.step_fixed(&flat_stage, CarInputs::default(), 0.005);
+        assert_eq!(
+            sim_zero.state.damage.radiator_damage, 0.0,
+            "A2-O2-2: (0,0) UV-padding hull impact must not fall back to synthetic 10-zone radiator damage"
+        );
+        assert_eq!(
+            sim_zero.state.damage.engine_health, 1.0,
+            "A2-O2-2: (0,0) UV-padding moderate impact must not fabricate synthetic 10-zone engine damage"
+        );
+
+        // R1-A2-1: `apply_impact_64zone(0, 0)` still executes `catastrophic_engine_kill`
+        // (`zone[0].catastrophic_weight = 0.5`, `RBR!0x004f1390..0x004f13bc`) above
+        // `22_000 * mass_scale` N·s while `def_zone >= 64` remains OOB-guarded (`Clio_R3`).
+        let mut dmg_zero_cat = rbr_physics::VehicleDamageState {
+            damage_difficulty: 3, // Realistic
+            ..rbr_physics::VehicleDamageState::default()
+        };
+        let res_oob = rbr_physics::damage_graph::apply_impact_64zone(
+            &mut dmg_zero_cat,
+            0,
+            64,
+            25_000.0,
+            1_300.0,
+        );
+        assert!(
+            !res_oob.catastrophic_kill && dmg_zero_cat.engine_alive,
+            "R1-A2-1: def_zone >= 64 must remain OOB-guarded"
+        );
+        let res_zero_cat = rbr_physics::damage_graph::apply_impact_64zone(
+            &mut dmg_zero_cat,
+            0,
+            0,
+            25_000.0,
+            1_300.0,
+        );
+        assert!(
+            res_zero_cat.catastrophic_kill
+                && !dmg_zero_cat.engine_alive
+                && dmg_zero_cat.engine_health == 0.0
+                && !dmg_zero_cat.starter_intact
+                && !dmg_zero_cat.electrical_intact,
+            "R1-A2-1: (0,0) high-impulse impact must trigger catastrophic_engine_kill (weight=0.5)"
+        );
+
+        // R1-A2-2 + A2-O3-4: `+BENDABLE` prop contact (`CollisionObjectKind::BendableProp`) routes
+        // through `apply_scrape_impact_64zone` (`0x0052bb8a -> 0x0052be51`). Under NGP 7.5
+        // (`NGP!0x1004e3d0`, `0x10050480`, `0x10058975`), `Metal_Barrier` `id=64` has zeroed `eHigh`,
+        // falling through `RBR!0x0052bb88` (`eHigh <= 0`) to hard resting stiffness (`m*g / 0.03`),
+        // whereas `Tree_Stump` (`id=120`, `eHigh > 0`) exercises the `+BENDABLE` spring branch.
+        let surfaces = rbr_physics::SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+        assert_eq!(
+            surfaces.material(64).restitution_high,
+            0.0,
+            "A2-O3-4: NGP 7.5 rev 779 zeroes Metal_Barrier (id=64) eHigh"
+        );
+        assert!(
+            surfaces.material(120).restitution_high > 0.0,
+            "A2-O3-4: Tree_Stump (id=120) must have positive eHigh for +BENDABLE spring test"
+        );
+        let mut bend_stage = rbr_physics::flat_test_stage_with_surfaces(17, surfaces);
+        bend_stage.add_synthetic_prop_box(
+            Vec3::new(-2.0, -3.5, -0.2),
+            Vec3::new(2.0, -1.8, 2.0),
+            120, // Tree_Stump (+BENDABLE, non-zeroed NGP eHigh > 0)
+            rbr_physics::CollisionObjectKind::BendableProp,
+        );
+        let mut cfg_bend = sim_scrape.config.clone();
+        cfg_bend.chassis_hull = sim_scrape.config.chassis_hull.clone();
+        let mut sim_bend = VehicleSim::new(
+            cfg_bend,
+            TyreCompound::default_for(StageSurface::Gravel),
+            &bend_stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim_bend.state.damage.damage_difficulty = 3;
+        sim_bend.state.linear_vel_phys = Vec3::new(0.0, -18.0, 0.0);
+        let mut bend_peak_imp = 0.0f32;
+        for _ in 0..16 {
+            sim_bend.step_fixed(&bend_stage, CarInputs::default(), 0.005);
+            bend_peak_imp = bend_peak_imp.max(sim_bend.state.last_impact_impulse_ns);
+        }
+        let bend_any_deform = sim_bend.state.damage.deform_zones.iter().any(|&v| v > 0.0);
+        assert!(
+            bend_any_deform
+                || sim_bend.state.damage.windshield_damage > 0.0
+                || sim_bend.state.damage.radiator_damage > 0.0,
+            "R1-A2-2: BendableProp Tree_Stump contact must inflict scrape damage via 0.08*|F_bend|"
+        );
+        assert!(
+            bend_peak_imp > 0.0,
+            "A2-O3-2: BendableProp scrape signal must propagate non-zero last_impact_impulse_ns"
+        );
+    }
+}
+
+#[test]
+fn a2_o3_1_to_6_physics_parity_invariants() {
+    // A2-O3-5 & A2-O3-6: Wheel spin inertia = 1.0 (`RBR!0x0050562f`) & ShiftLatency_NGP default 0.05s / exact torque cut.
+    let empty_doc = LspDocument::parse_str("").expect("empty lsp");
+    let omitted_cfg = CarPhysicsConfig::from_documents(
+        "synthetic".to_string(),
+        StageSurface::Gravel,
+        &empty_doc,
+        &empty_doc,
+        None,
+        None,
+    )
+    .expect("synthetic car config");
+    assert!(
+        (omitted_cfg.drive.shift_latency_s - 0.05).abs() < 1e-6,
+        "A2-O3-6: omitted ShiftLatency_NGP must default to NGP 0.05 s, got {}",
+        omitted_cfg.drive.shift_latency_s
+    );
+    for (i, w) in omitted_cfg.wheels.iter().enumerate() {
+        assert!(
+            (w.spin_inertia - 1.0).abs() < 1e-6,
+            "A2-O3-5: wheel {i} spin_inertia must be 1.0, got {}",
+            w.spin_inertia
+        );
+    }
+    let root = game_root();
+    if root.is_dir() {
+        let vfs = RbrVfs::new(root);
+        let packs = list_physics_packs(root);
+        if let Some(p) = packs.iter().find(|p| p.name == "VW Polo GTI R5")
+            && let Ok(polo) = CarPhysicsConfig::load(&vfs, &p.name, &p.source, StageSurface::Gravel)
+        {
+            for (i, w) in polo.wheels.iter().enumerate() {
+                assert!(
+                    (w.spin_inertia - 1.0).abs() < 1e-6,
+                    "A2-O3-5: VW Polo GTI R5 wheel {i} spin_inertia must be 1.0 (not 3.13), got {}",
+                    w.spin_inertia
+                );
+            }
+            assert!(
+                (polo.drive.shift_latency_s - 0.110).abs() < 1e-4,
+                "A2-O3-6: VW Polo GTI R5 ShiftLatency_NGP must be 0.110 s, got {}",
+                polo.drive.shift_latency_s
+            );
+            let mut pt = PowertrainState::new(&polo);
+            pt.request_shift(3);
+            assert!(
+                (pt.torque_cut_timer_s - 0.110).abs() < 1e-4,
+                "A2-O3-6: request_shift must arm torque_cut_timer_s = ShiftLatency_NGP (0.110 s), got {}",
+                pt.torque_cut_timer_s
+            );
+        }
+    }
+    // Omitted ShiftLatency_NGP defaults to NGP's 0.05 s (`NGP!0x1005d13d`).
+    let mut pt_def = PowertrainState::new(&omitted_cfg);
+    pt_def.request_shift(3);
+    assert!((pt_def.torque_cut_timer_s - 0.05).abs() < 1e-6);
+
+    // A2-O3-3: 720 Hz scrape cadence accumulator yields 720 ticks across 300 steps of 1/300 s.
+    let mut dmg = VehicleDamageState::default();
+    let mut total_ticks = 0u32;
+    for _ in 0..300 {
+        let t = dmg.scrape_tick_accum + FIXED_DT * 720.0;
+        let n = (t.floor() as u32).min(32);
+        dmg.scrape_tick_accum = (t - n as f32).clamp(0.0, 1.0);
+        total_ticks += n;
+    }
+    assert_eq!(
+        total_ticks, 720,
+        "A2-O3-3: 1.0 s at 300 Hz must execute exactly 720 scrape ticks"
+    );
+}
+
+#[test]
+fn a2_o4_1_3_5_6_shift_latency_cancel_and_vcu_omega_signed_speed() {
+    use rbr_physics::car_config::{ActiveDiffMap, DiffType};
+    use rbr_physics::drivetrain::{
+        PowertrainState, PowertrainStepInput, VehicleDamageState, step_powertrain,
+    };
+
+    // A2-O4-1: ShiftLatency_NGP > 0.0 preserved unclamped (`0.002` and `1.5`), <= 0 falls back to `0.05`.
+    let empty_doc = LspDocument::parse_str("").expect("empty lsp");
+    let mk_cfg = |lat: &str, name: &str| {
+        let doc = LspDocument::parse_str(&format!(
+            "((\"PhysicsEngine\" DefManager (\n\
+               (\"Car\" (\"CAR_ROOT\"\n\
+                 Drive (\"Drive\"\n\
+                   ShiftLatency_NGP {lat}\n\
+                 )\n\
+               ))\n\
+             )))"
+        ))
+        .expect("parse lsp");
+        CarPhysicsConfig::from_documents(
+            name.to_string(),
+            StageSurface::Gravel,
+            &doc,
+            &empty_doc,
+            None,
+            None,
+        )
+        .expect("cfg")
+    };
+    let cfg_lo = mk_cfg("0.002", "lat_lo");
+    let cfg_hi = mk_cfg("1.5", "lat_hi");
+    let cfg_zero = mk_cfg("0.0", "lat_zero");
+    assert!((cfg_lo.drive.shift_latency_s - 0.002).abs() < 1e-6, "got {}", cfg_lo.drive.shift_latency_s);
+    assert!((cfg_hi.drive.shift_latency_s - 1.5).abs() < 1e-6, "got {}", cfg_hi.drive.shift_latency_s);
+    assert!((cfg_zero.drive.shift_latency_s - 0.05).abs() < 1e-6, "got {}", cfg_zero.drive.shift_latency_s);
+
+    // A2-O4-3: Mid-shift cancellation back to `current_gear` while disengaged (`!gear_engaged && !gear_popped_out`)
+    // MUST still arm `torque_cut_timer_s = shift_latency_s` (`RBR!0x00537a80..0x00537b5f`).
+    let mut pt = PowertrainState::new(&cfg_hi);
+    pt.current_gear = 2;
+    pt.target_gear = 3;
+    pt.gear_engaged = false;
+    pt.gear_popped_out = false;
+    pt.torque_cut_timer_s = 0.0;
+    pt.request_shift(2);
+    assert!(
+        (pt.torque_cut_timer_s - 1.5).abs() < 1e-5,
+        "A2-O4-3: cancelling disengaged shift back to current_gear must arm torque_cut_timer_s = 1.5 s, got {}",
+        pt.torque_cut_timer_s
+    );
+    // R1-A2-1: cancelling an in-flight shift BEFORE disengagement (`gear_engaged == true`,
+    // `target_gear != current_gear`) MUST ALSO arm `torque_cut_timer_s = shift_latency_s` (not zero it!).
+    pt.current_gear = 4;
+    pt.target_gear = 3;
+    pt.gear_engaged = true;
+    pt.gear_popped_out = false;
+    pt.torque_cut_timer_s = 0.0;
+    pt.request_shift(4);
+    assert!(
+        (pt.torque_cut_timer_s - 1.5).abs() < 1e-5,
+        "R1-A2-1: cancelling engaged in-flight shift back to current_gear must arm torque_cut_timer_s = 1.5 s, got {}",
+        pt.torque_cut_timer_s
+    );
+
+    // A2-O4-6: `ActiveDiffMap::evaluate` uses signed speed (NO `.abs()`): negative speed clamps to `speed_lock[0]`.
+    let map = ActiveDiffMap {
+        lock_min: 0.0,
+        lock_max: 1.0,
+        throttle_lock: [0.0; 11],
+        brake_lock: [0.0; 11],
+        speed_knots_mps: [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0],
+        speed_lock: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+    };
+    assert!(
+        map.evaluate(0.0, 0.0, -12.0).abs() < 1e-6,
+        "A2-O4-6: negative reverse speed -12 m/s must clamp to speed_lock[0] (0.0), got {}",
+        map.evaluate(0.0, 0.0, -12.0)
+    );
+    assert!((map.evaluate(0.0, 0.0, 12.0) - 0.6).abs() < 1e-5);
+
+    // A2-O4-5: VCU active diffs in `step_powertrain` use `omega_driven * 0.3`, NOT chassis `car_speed_mps`!
+    let mut cfg = CarPhysicsConfig::from_documents(
+        "vcu_test".to_string(),
+        StageSurface::Gravel,
+        &empty_doc,
+        &empty_doc,
+        None,
+        None,
+    )
+    .expect("vcu cfg");
+    cfg.drive.front_diff.kind = DiffType::Active;
+    cfg.drive.front_diff.preload_torque = 1000.0;
+    cfg.drive.front_diff.active_map = map;
+    cfg.drive.center_diff.kind = DiffType::Open;
+    cfg.drive.rear_diff.kind = DiffType::Open;
+    let mut dmg_spin = VehicleDamageState::default();
+    let mut pt_spin = PowertrainState::new(&cfg);
+    pt_spin.current_gear = 1; // Neutral so engine torque = 0, isolating front active diff lock!
+    pt_spin.target_gear = 1;
+    let out_spin = step_powertrain(
+        &cfg,
+        &mut pt_spin,
+        &mut dmg_spin,
+        PowertrainStepInput {
+            wheel_omega: [72.0, 68.0, 70.0, 70.0], // omega_driven = 70 -> vcu_speed = 21 m/s -> full 1000 Nm lock
+            car_speed_mps: 0.0,                    // chassis stationary!
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let mut dmg_lockup = VehicleDamageState::default();
+    let mut pt_lockup = PowertrainState::new(&cfg);
+    pt_lockup.current_gear = 1;
+    pt_lockup.target_gear = 1;
+    let out_lockup = step_powertrain(
+        &cfg,
+        &mut pt_lockup,
+        &mut dmg_lockup,
+        PowertrainStepInput {
+            wheel_omega: [2.0, -2.0, 0.0, 0.0], // same 4 rad/s front slip, but omega_driven = 0 -> vcu_speed = 0 -> 0 Nm lock!
+            car_speed_mps: 30.0,                // chassis at 30 m/s!
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let diff_spin = (out_spin.wheel_drive_torque[1] - out_spin.wheel_drive_torque[0]).abs();
+    let diff_lockup = (out_lockup.wheel_drive_torque[1] - out_lockup.wheel_drive_torque[0]).abs();
+    assert!(
+        diff_spin > 500.0 && diff_lockup < 50.0,
+        "A2-O4-5: VCU active diff must follow omega_driven*0.3 (spin={diff_spin:.1} Nm vs lockup={diff_lockup:.1} Nm)"
+    );
+
+    // R1-A2-2 (`NGP!0x100462ec..0x1004636d`, `RBR!0x00537b78..0x00537b95`):
+    // AWD `vcu_speed_mps` uses symmetric `0.5 * (omega_front + omega_rear) * 0.3` regardless of
+    // asymmetric `center_torque_split_rear` (`TorqueSplit_NGP = 60%`)!
+    let mut cfg_split50 = cfg.clone();
+    cfg_split50.drive.drivetrain = rbr_physics::DrivetrainType::Awd;
+    cfg_split50.drive.center_torque_split_rear = 0.50;
+    let mut cfg_split60 = cfg_split50.clone();
+    cfg_split60.drive.center_torque_split_rear = 0.60;
+    let mut d50 = VehicleDamageState::default();
+    let mut p50 = PowertrainState::new(&cfg_split50);
+    p50.current_gear = 1;
+    p50.target_gear = 1;
+    let o50 = step_powertrain(
+        &cfg_split50,
+        &mut p50,
+        &mut d50,
+        PowertrainStepInput {
+            // Front avg = 100 rad/s, rear avg = 20 rad/s -> symmetric avg = 60 -> vcu = 18.0 m/s
+            // (vs 60%-rear weighted 52 -> 15.6 m/s!).
+            wheel_omega: [102.0, 98.0, 20.0, 20.0],
+            car_speed_mps: 0.0,
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let mut d60 = VehicleDamageState::default();
+    let mut p60 = PowertrainState::new(&cfg_split60);
+    p60.current_gear = 1;
+    p60.target_gear = 1;
+    let o60 = step_powertrain(
+        &cfg_split60,
+        &mut p60,
+        &mut d60,
+        PowertrainStepInput {
+            wheel_omega: [102.0, 98.0, 20.0, 20.0],
+            car_speed_mps: 0.0,
+            dt: FIXED_DT,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let lock_50 = (o50.wheel_drive_torque[1] - o50.wheel_drive_torque[0]).abs();
+    let lock_60 = (o60.wheel_drive_torque[1] - o60.wheel_drive_torque[0]).abs();
+    assert!(
+        (lock_50 - lock_60).abs() < 1e-3 && lock_50 > 800.0,
+        "R1-A2-2: AWD VCU active diff lock must be invariant to TorqueSplit_NGP (50%={lock_50:.2} vs 60%={lock_60:.2})"
+    );
+}

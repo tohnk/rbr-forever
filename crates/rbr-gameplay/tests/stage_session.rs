@@ -305,7 +305,7 @@ fn real_rsf_campaign_service_park_school_setup_and_tv_cameras() {
     )
     .expect("England rally campaign");
     assert_eq!(camp.itinerary.len(), 7);
-    assert_eq!(camp.standings.len(), 15); // Player + 14 AI
+    assert_eq!(camp.standings.len(), 14); // Retail 14-entrant roster: Player + 13 AI (displacing Team 0 seat 0, A4-O4-1)
 
     let mut dmg = rbr_physics::VehicleDamageState {
         radiator_damage: 0.75,

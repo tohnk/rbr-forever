@@ -1449,8 +1449,8 @@ mod tests {
         fs::write(
             dir.join("objectlist.ini"),
             "[OBJECTS]\nCount=2\n\
-             [Object_0]\nFile=proxy\nXform=proxy\nCollisionModel=2\nVisible=0\ncolBox=2 2 2\n\
-             [Object_1]\nFile=cone\nXform=cone\nCollisionModel=1\nVisible=1\ncolBox=1 1 1\n",
+             [Object_0]\nFile=proxy\nXform=proxy\nCollisionModel=2\nVisible=0\nDrawInstanced=0\nShadowCaster=0\ncolBox=2 2 2\n\
+             [Object_1]\nFile=cone\nXform=cone\nCollisionModel=1\nVisible=1\nDrawInstanced=0\nShadowCaster=0\ncolBox=1 1 1\n",
         )
         .unwrap();
         fs::write(dir.join("Objects/cone.x"), minimal_x_mesh_bytes()).unwrap();

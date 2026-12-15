@@ -77,20 +77,24 @@ impl SgaFloatTrack {
     /// Provenance: locomotion_dll:0x10031e80, locomotion_dll:0x10031940, locomotion_dll:0x100319d0, locomotion_dll:0x10032360, locomotion_dll:0x10031fb0, locomotion_dll:0x1003b680, locomotion_dll:0x100160f0
     #[must_use]
     pub fn sample(&self, time: f32) -> f32 {
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
         let Some(first) = self.keys.first() else {
             return 0.0;
         };
         let n = self.keys.len();
         if n == 1 || !time.is_finite() {
-            return first.value;
+            return fin(first.value);
         }
         let last = &self.keys[n - 1];
         let t0 = first.time;
         let t1 = last.time;
+        if !t0.is_finite() || !t1.is_finite() || t1 < t0 {
+            return fin(first.value);
+        }
         let mut t = time;
         if t <= t0 {
             match self.pre_ort {
-                0 => return first.value,
+                0 => return fin(first.value),
                 1 | 2 => t = wrap_ort_time(t0, t1, t),
                 3 => {
                     let cycles = count_ort_cycles(t0, t1, t);
@@ -101,11 +105,11 @@ impl SgaFloatTrack {
                         wrapped
                     };
                 }
-                _ => return first.value,
+                _ => return fin(first.value),
             }
         } else if t >= t1 {
             match self.post_ort {
-                0 => return last.value,
+                0 => return fin(last.value),
                 1 | 2 => t = wrap_ort_time(t0, t1, t),
                 3 => {
                     let cycles = count_ort_cycles(t0, t1, t);
@@ -116,14 +120,14 @@ impl SgaFloatTrack {
                         wrapped
                     };
                 }
-                _ => return last.value,
+                _ => return fin(last.value),
             }
         }
         if t <= t0 {
-            return first.value;
+            return fin(first.value);
         }
         if t >= t1 {
-            return last.value;
+            return fin(last.value);
         }
         let idx = self
             .keys
@@ -133,32 +137,39 @@ impl SgaFloatTrack {
         let a = &self.keys[idx];
         let b = &self.keys[next];
         let span = b.time - a.time;
-        if span <= 1e-6 {
-            return a.value;
+        if !a.time.is_finite() || !b.time.is_finite() || !span.is_finite() || span <= 1e-6 {
+            return fin(a.value);
         }
-        let u = ((t - a.time) / span).clamp(0.0, 1.0);
-        match self.key_kind {
+        let u_raw = (t - a.time) / span;
+        if !u_raw.is_finite() {
+            return fin(a.value);
+        }
+        let u = u_raw.clamp(0.0, 1.0);
+        let a_val = fin(a.value);
+        let b_val = fin(b.value);
+        let val = match self.key_kind {
             // Kochanek-Bartels TCB (`LocoMotion.dll!0x10031e80`, `0x10031fb0`, `0x1003b680`)
             0x2a => {
-                let w = ease_tcb_u(u, a.out_y_or_ease_from, b.in_y_or_ease_to);
-                let d_out = tcb_outgoing_tangent(&self.keys, idx);
-                let d_in = tcb_incoming_tangent(&self.keys, next);
-                eval_cubic_hermite(a.value, b.value, d_out, d_in, w)
+                let w = ease_tcb_u(u, fin(a.out_y_or_ease_from), fin(b.in_y_or_ease_to));
+                let d_out = fin(tcb_outgoing_tangent(&self.keys, idx));
+                let d_in = fin(tcb_incoming_tangent(&self.keys, next));
+                eval_cubic_hermite(a_val, b_val, d_out, d_in, w)
             }
             // 2D Cubic Bezier (`LocoMotion.dll!0x10031940`, `0x100319d0`, `0x1003add0`, `0x1003a930`):
             // `P0 = (0, a.value)`, `P1 = (a.out_x, a.value + a.out_y)`,
             // `P2 = (1 + b.in_x, b.value + b.in_y)`, `P3 = (1, b.value)` over `u in [0, 1]`.
             0x26 => eval_bezier_float_2d(
-                a.value,
+                a_val,
                 a.continuity_or_out,
-                a.out_y_or_ease_from,
+                fin(a.out_y_or_ease_from),
                 b.tension_or_in,
-                b.in_y_or_ease_to,
-                b.value,
+                fin(b.in_y_or_ease_to),
+                b_val,
                 u,
             ),
-            _ => a.value + (b.value - a.value) * u,
-        }
+            _ => a_val + (b_val - a_val) * u,
+        };
+        fin(val)
     }
 }
 
@@ -189,15 +200,31 @@ pub fn eval_bezier_float_2d(
     y1: f32,
     u: f32,
 ) -> f32 {
-    let u = u.clamp(0.0, 1.0);
+    let y0 = if y0.is_finite() { y0 } else { 0.0 };
+    let y1 = if y1.is_finite() { y1 } else { 0.0 };
+    // Retail `LocoMotion.dll!0x1003a939..0x1003a982` (`A1-O3-3`, `R1-A1-1`): `comiss 0.0, u; jb`
+    // takes `jb` (`CF=1`) on both `u > 0.0` (including `+Inf`) AND `u == NaN` (x86 unordered sets
+    // `CF=1, PF=1, ZF=1`), exhausting `1..31` and returning `LUT[31].y == y1`. Only `u <= 0.0`
+    // (including `-Inf`, `CF=0`) returns `y0`.
     if u <= 0.0 {
         return y0;
     }
-    if u >= 1.0 {
+    if u.is_nan() || u >= 1.0 {
         return y1;
     }
-    let x1 = out_x.clamp(0.0, 1.0);
-    let x2 = (1.0 + in_x).clamp(0.0, 1.0);
+    let u = u.clamp(0.0, 1.0);
+    let x1 = if out_x.is_finite() {
+        out_x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let x2 = if in_x.is_finite() {
+        (1.0 + in_x).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let out_y = if out_y.is_finite() { out_y } else { 0.0 };
+    let in_y = if in_y.is_finite() { in_y } else { 0.0 };
     let cy1 = y0 + out_y;
     let cy2 = y1 + in_y;
     let bez_x = |s: f32| -> f32 {
@@ -427,19 +454,23 @@ impl SgaTrack {
             return None;
         }
         let n = times.len().min(matrices.len());
-        if n == 1 || time <= times[0] {
+        if n == 1 || !time.is_finite() || !times[0].is_finite() || time <= times[0] {
             return Some(matrices[0]);
         }
-        if time >= times[n - 1] {
+        if !times[n - 1].is_finite() || time >= times[n - 1] {
             return Some(matrices[n - 1]);
         }
         let idx = times[..n].partition_point(|&t| t <= time).saturating_sub(1);
         let next = (idx + 1).min(n - 1);
         let span = times[next] - times[idx];
-        if span <= 1e-6 {
+        if !times[idx].is_finite() || !times[next].is_finite() || !span.is_finite() || span <= 1e-6 {
             return Some(matrices[idx]);
         }
-        let alpha = ((time - times[idx]) / span).clamp(0.0, 1.0);
+        let alpha_raw = (time - times[idx]) / span;
+        if !alpha_raw.is_finite() {
+            return Some(matrices[idx]);
+        }
+        let alpha = alpha_raw.clamp(0.0, 1.0);
         Some(lerp_mat4(&matrices[idx], &matrices[next], alpha))
     }
 }
@@ -515,21 +546,41 @@ impl SgaAnimation {
     /// Returns clip duration in seconds (`(end_time - start_time).max(0.0)`).
     #[must_use]
     pub fn duration(&self) -> f32 {
-        (self.end_time - self.start_time).max(0.0)
+        if !self.start_time.is_finite() || !self.end_time.is_finite() {
+            return 0.0;
+        }
+        let d = self.end_time - self.start_time;
+        if d.is_finite() { d.max(0.0) } else { 0.0 }
     }
 
     /// Maps an arbitrary playback clock `time` into `[start_time, end_time]`, looping if requested.
     #[must_use]
     pub fn wrap_time(&self, time: f32, looping: bool) -> f32 {
-        let dur = self.duration();
-        if dur <= 1e-6 {
-            return self.start_time;
-        }
-        let rel = time - self.start_time;
-        if looping {
-            self.start_time + rel.rem_euclid(dur)
+        let start = if self.start_time.is_finite() {
+            self.start_time
         } else {
-            self.start_time + rel.clamp(0.0, dur)
+            0.0
+        };
+        if !time.is_finite() {
+            return start;
+        }
+        let dur = self.duration();
+        if !dur.is_finite() || dur <= 1e-6 {
+            return start;
+        }
+        let rel = time - start;
+        if !rel.is_finite() {
+            return start;
+        }
+        if looping {
+            let wrapped = rel.rem_euclid(dur);
+            if wrapped.is_finite() {
+                start + wrapped
+            } else {
+                start
+            }
+        } else {
+            start + rel.clamp(0.0, dur)
         }
     }
 
@@ -1152,5 +1203,53 @@ mod tests {
         assert!((osc.sample(12.0) - 80.0).abs() < 1e-4, "post_ort=3 ping-pong at 12.0 got {}", osc.sample(12.0));
         assert!((osc.sample(22.0) - 20.0).abs() < 1e-4, "post_ort=3 ping-pong at 22.0 got {}", osc.sample(22.0));
         assert!((osc.sample(-2.0) - 20.0).abs() < 1e-4, "pre_ort=3 ping-pong at -2.0 got {}", osc.sample(-2.0));
+    }
+
+    #[test]
+    fn a1_o3_3_bezier_pos_inf_and_non_finite_key_sanitization() {
+        // LocoMotion.dll!0x1003a939..0x1003a982 (`R1-A1-1`): +Inf and NaN (`CF=1` unordered) -> y1,
+        // -Inf and u <= 0.0 -> y0.
+        assert_eq!(
+            eval_bezier_float_2d(1.0, 0.2, 0.0, -0.2, 0.0, 2.0, f32::INFINITY),
+            2.0
+        );
+        assert_eq!(
+            eval_bezier_float_2d(1.0, 0.2, 0.0, -0.2, 0.0, 2.0, f32::NEG_INFINITY),
+            1.0
+        );
+        assert_eq!(
+            eval_bezier_float_2d(1.0, 0.2, 0.0, -0.2, 0.0, 2.0, f32::NAN),
+            2.0
+        );
+        // Non-finite key values / out_y / in_y must sanitize to finite floats across all paths.
+        let tr = SgaFloatTrack {
+            pre_ort: 0,
+            post_ort: 0,
+            key_kind: 0x26,
+            keys: vec![
+                SgaFloatKey {
+                    time: 0.0,
+                    value: f32::NAN,
+                    tension_or_in: 0.0,
+                    continuity_or_out: 0.3,
+                    bias: 0.0,
+                    in_y_or_ease_to: 0.0,
+                    out_y_or_ease_from: f32::INFINITY,
+                },
+                SgaFloatKey {
+                    time: 1.0,
+                    value: f32::INFINITY,
+                    tension_or_in: -0.3,
+                    continuity_or_out: 0.0,
+                    bias: 0.0,
+                    in_y_or_ease_to: f32::NEG_INFINITY,
+                    out_y_or_ease_from: 0.0,
+                },
+            ],
+        };
+        assert!(tr.sample(-1.0).is_finite());
+        assert!(tr.sample(0.5).is_finite());
+        assert!(tr.sample(2.0).is_finite());
+        assert!(tr.sample(f32::NAN).is_finite());
     }
 }

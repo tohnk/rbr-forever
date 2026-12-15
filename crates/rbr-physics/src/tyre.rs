@@ -444,12 +444,23 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let tors_vel_scale = ((v_total - 10.0) * 0.1).clamp(0.0, 1.0) * 0.9 + 0.1;
     let k_tors = (tyre.carcass_stiffness_torsional * press_stiff * tors_vel_scale).max(2_000.0);
 
-    // 2. Contact patch geometry (`0x005358f0`, `0x00535a65..0x00535a88`):
-    //    `contact_area = 2 * half_length * carcass_width`,
+    // 2. Contact patch geometry (`0x005358f0`, `0x0053594f..0x00535a88`, `A2-O1-4`):
+    //    `worn_tread_depth = (1 - sector_wear[active_sec]) * tread_depth`,
+    //    `worn_r_outer = radius - sector_wear[active_sec] * tread_depth`,
+    //    `half_len = sqrt((2 * worn_r_outer - pen) * pen)`,
+    //    `contact_area = 2 * half_len * carcass_width`,
     //    `tread_contact_area = contact_area * tread_coverage`,
     //    `contact_pressure = F_z / tread_contact_area`.
-    let pen = (fz_in / k_vert).clamp(0.002, radius * 0.28);
-    let half_len = ((2.0 * radius - pen) * pen).max(1e-5).sqrt();
+    //    (Rolling circumferential speed `omega * radius` keeps unworn `radius`, `RBR!0x00532ae0`.)
+    let tread_d = if tyre.tread_depth.is_finite() {
+        tyre.tread_depth.clamp(0.001, 0.25)
+    } else {
+        0.01
+    };
+    let sector_wear = state.sector_wear[active_sec].clamp(0.0, 1.0);
+    let worn_contact_r = (radius - sector_wear * tread_d).max(0.08);
+    let pen = (fz_in / k_vert).clamp(0.002, worn_contact_r * 0.28);
+    let half_len = ((2.0 * worn_contact_r - pen) * pen).max(1e-5).sqrt();
     let contact_len = 2.0 * half_len;
     let carcass_w = if tyre.carcass_width.is_finite() {
         tyre.carcass_width.clamp(0.10, 2.0)
@@ -505,8 +516,10 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
             let side_area = contact_len * sink;
             let raw_plow = -input.v_lat * input.v_lat.abs() * surface.soil_density * side_area;
             let lat_share = ((1.0 - deflect_ratio) * inclination_cos).clamp(0.0, 1.0);
-            let plow_l = (raw_plow * lat_share).clamp(-fz_in * 0.45, fz_in * 0.45);
-            let plow_v = (raw_plow.abs() * (1.0 - lat_share)).clamp(0.0, fz_in * 0.45);
+            // `A2-O5-5` (`RBR!0x005338a0..0x00533a70`, wrapped unmodified by `NGP!0x1005be00`):
+            // retail writes `plow_lat` and adds `plow_vert` directly to `Fz` with no `0.45 * Fz` clamp.
+            let plow_l = raw_plow * lat_share;
+            let plow_v = raw_plow.abs() * (1.0 - lat_share);
             (sink, mu_s, mu_k, plow_l, plow_v)
         } else {
             (
@@ -526,12 +539,15 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let eff_wetness = surface.wetness.max(input.weather_wetness.clamp(0.0, 1.0));
     let surf_mult = tyre.surface_multiplier_with_wetness(surface, input.weather_wetness);
     let surf_idx = (surface.surface_type as usize).min(5);
-    let sector_wear = state.sector_wear[active_sec].clamp(0.0, 1.0);
-    // Exact `rbr_sse:0x0053655d..0x0053659d` + `NGP!0x100b8820/0x100b88e0`:
+    // Exact `rbr_sse:0x0053655d..0x0053659d` + `NGP!0x100b8820/0x100b88e0` (`A2-O1-5`):
     // dry wear scales by `1 + (WearFtr[surface_type] - 1) * wear`;
-    // wet wear scales rubber temperature grip by `1 + (WetWearFactor - 1) * eff_wetness * wear`.
+    // wet wear scales rubber temperature grip by `1 + (WetWearFactor - 1) * eff_wetness * wear` (unclamped).
     let wear_mult = (1.0 + (tyre.wear_factor[surf_idx] - 1.0) * sector_wear).clamp(0.50, 1.20);
-    let wet_wear_mult = (1.0 + (tyre.wet_wear_factor - 1.0) * eff_wetness * sector_wear).clamp(0.50, 1.10);
+    let wet_wear_mult = if tyre.wet_wear_factor.is_finite() {
+        1.0 + (tyre.wet_wear_factor - 1.0) * eff_wetness * sector_wear
+    } else {
+        1.0
+    };
     let temp_mult = (0.6 * tyre.sample_temp_grip(state.sector_temps_k[active_sec])
         + 0.4 * tyre.sample_temp_grip(state.tread_temp_k))
         * wet_wear_mult;
@@ -586,13 +602,11 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let w_dyn = (v_total - 1.0).clamp(0.0, 1.0);
     let w_low = 1.0 - w_dyn;
 
-    // 6. Exact RBR rolling resistance torque (`0x00531ba0`):
-    // `T_rr = -0.5 * contact_len * mat.rolling_resistance * Fz * w_dyn * sign(spin)`.
+    // 6. Exact RBR rolling resistance torque (`0x00531ba0`, `A2-O5-4`):
+    // `T_rr = -0.5 * contact_len * mat.rolling_resistance * Fz * w_dyn * sign(spin)` (no wet mult).
     // Enters the wheel-spin torque balance ONCE (`0x005366d4–0x005366fb`); callers must NOT add
     // `rolling_resistance` a second time on top of `force_long`.
-    let wet_rr_mult = 1.0 + 0.25 * eff_wetness;
-    let rr_torque_mag =
-        0.5 * contact_len * surface.rolling_resistance * wet_rr_mult * fz * w_dyn;
+    let rr_torque_mag = 0.5 * contact_len * surface.rolling_resistance * fz * w_dyn;
     let roll_sign = if input.wheel_omega > 1e-4 {
         1.0
     } else if input.wheel_omega < -1e-4 {
@@ -934,21 +948,38 @@ pub fn step_tyre_wear(
     }
 }
 
-/// Piecewise-linear contact-pressure conductance table (`rbr_sse:0x00530c50` `0x154..0x180`).
+/// Piecewise-linear contact-pressure conductance table (`rbr_sse:0x00530c50` `0x154..0x180`,
+/// `NGP.dll!0x1005b060..0x1005b19e` scaled `P_KNOTS`, `A2-O1-2`).
 #[must_use]
-pub fn contact_conductance(contact_pressure_pa: f32) -> f32 {
-    const P_KNOTS: [f32; 6] = [50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0];
+pub fn contact_conductance_with_knots(contact_pressure_pa: f32, p_knots: &[f32; 6]) -> f32 {
     const C_KNOTS: [f32; 6] = [0.50, 0.80, 0.93, 1.05, 1.10, 1.20];
-    if !contact_pressure_pa.is_finite() || contact_pressure_pa <= P_KNOTS[0] {
+    if !contact_pressure_pa.is_finite()
+        || !p_knots[0].is_finite()
+        || contact_pressure_pa <= p_knots[0]
+    {
         return C_KNOTS[0];
     }
     for i in 0..5 {
-        if contact_pressure_pa <= P_KNOTS[i + 1] {
-            let t = (contact_pressure_pa - P_KNOTS[i]) / (P_KNOTS[i + 1] - P_KNOTS[i]);
+        let lo = p_knots[i];
+        let hi = p_knots[i + 1];
+        if contact_pressure_pa <= hi {
+            let span = hi - lo;
+            if !span.is_finite() || span <= 0.0 {
+                return C_KNOTS[i];
+            }
+            let t = (contact_pressure_pa - lo) / span;
             return C_KNOTS[i] + (C_KNOTS[i + 1] - C_KNOTS[i]) * t;
         }
     }
     C_KNOTS[5]
+}
+
+/// Piecewise-linear contact-pressure conductance table using unscaled retail knots
+/// (`rbr_sse:0x00530c50` `0x154..0x180`).
+#[must_use]
+pub fn contact_conductance(contact_pressure_pa: f32) -> f32 {
+    const P_KNOTS: [f32; 6] = [50_000.0, 80_000.0, 100_000.0, 130_000.0, 150_000.0, 200_000.0];
+    contact_conductance_with_knots(contact_pressure_pa, &P_KNOTS)
 }
 
 /// Advances the 8-sector tyre surface, bulk tread, carcass, and inner cavity gas thermal ODE
@@ -1050,8 +1081,11 @@ pub fn step_tyre_thermal_full(
     } else {
         0.11
     };
-    let r_rim = (r_outer - sw_h).clamp(0.14, r_outer - 0.01);
-    let r_sidewall_mid = 0.5 * (r_rim + r_outer);
+    let tread_d = if tyre.tread_depth.is_finite() {
+        tyre.tread_depth.clamp(0.001, 0.25)
+    } else {
+        0.01
+    };
     let carc_t = if tyre.carcass_thickness.is_finite() {
         tyre.carcass_thickness.clamp(0.001, 0.25)
     } else {
@@ -1060,8 +1094,14 @@ pub fn step_tyre_thermal_full(
     let r_carc = if tyre.carcass_radius.is_finite() {
         tyre.carcass_radius.clamp(0.10, 2.0)
     } else {
-        (r_outer - 0.01).max(0.10)
+        (r_outer - tread_d).max(0.10)
     };
+    // Exact `NGP!0x1004d49f..0x1004d4fc` (`A2-O1-3`):
+    // `r_rim = carcass_radius + tread_depth - sidewall_height`,
+    // `r_sidewall_mid = 0.5 * (r_rim + carcass_radius)`,
+    // `area_sidewall = TAU * (carcass_radius^2 - r_rim^2)`.
+    let r_rim = (r_carc + tread_d - sw_h).clamp(0.05, (r_carc - 0.005).max(0.05));
+    let r_sidewall_mid = 0.5 * (r_rim + r_carc);
     // Exact `rbr_sse:0x00530c50` inner cavity radius `carcass_radius - 2 * carcass_thickness`.
     let r_inner = (r_carc - 2.0 * carc_t).max(r_rim);
 
@@ -1078,10 +1118,11 @@ pub fn step_tyre_thermal_full(
         1.0
     };
 
-    // Circumferential tread, sidewall & inner cavity areas (`0x00530c50`, `0x1004d3b0`, `0x1004d480`, `0x1004d5c0`).
+    // Circumferential tread, sidewall & inner cavity areas (`0x00530c50`, `0x005345b8`, `0x1004d3b0`, `0x1004d480`, `0x1004d5c0`).
     let area_circum = TAU * r_outer * tread_w;
     let area_sec = area_circum * 0.125;
-    let area_sidewall = (r_outer * r_outer - r_rim * r_rim).max(0.02) * TAU;
+    let area_tread_to_carc = TAU * r_carc * tread_w;
+    let area_sidewall = (r_carc * r_carc - r_rim * r_rim).max(0.0) * TAU;
     let area_inner = (r_inner * r_inner - r_rim * r_rim).max(0.0) * TAU + r_inner * TAU * tread_w;
 
     // Exact RBR 1.02 + NGP 7.5 thermal conductivities & specific heats (`rbr_sse:0x00530c50`,
@@ -1097,8 +1138,13 @@ pub fn step_tyre_thermal_full(
     };
     let wet_boost = surface_wetness.clamp(0.0, 1.0) * 3.0;
     let wet_term = 2.0 + wet_boost;
+    let cooling_ftr = if tyre.sidewall_cooling_ftr.is_finite() && tyre.sidewall_cooling_ftr > 0.0 {
+        tyre.sidewall_cooling_ftr
+    } else {
+        6.0
+    };
     let h_sec_air = ((v_car.abs() * 0.1).clamp(0.0, 1.0) * 0.5 + 1.0) * 30.0;
-    let h_side_air = 20.0 + 6.0 * side_wet_mult * v_pow_side;
+    let h_side_air = 20.0 + cooling_ftr * side_wet_mult * v_pow_side;
     let c_sec = if tyre.mass_skin_kg.is_finite() {
         (tyre.mass_skin_kg * 2_000.0).clamp(20.0, 1.0e7)
     } else {
@@ -1171,7 +1217,8 @@ pub fn step_tyre_thermal_full(
     // `h_road = contact_conductance(contact_pressure_pa) * (1500 + 4500 * hot) * (1 + wet_boost)` W/(m²·K).
     let q_road_loss = if in_contact {
         let area_c = contact_area_m2.min(2.0);
-        let cond = contact_conductance(contact_pressure_pa);
+        let cond =
+            contact_conductance_with_knots(contact_pressure_pa, &tyre.conductance_pressure_knots_pa);
         let h_road = cond * (1_500.0 + 4_500.0 * hot) * (1.0 + wet_boost);
         let raw_q = (t_sec_active - t_road_contact) * h_road * area_c;
         let max_q_no_overshoot = (t_sec_active - t_road_contact).abs() * (c_sec / dt);
@@ -1203,7 +1250,7 @@ pub fn step_tyre_thermal_full(
 
     // 2. Bulk tread <-> carcass <-> cavity gas & sidewalls (`0x005345a0` + `0x100455c0` + `0x1004d480` + `0x1004d5c0`).
     let q_tread_to_carc =
-        (t_tread_old - state.carcass_temp_k) * heat_flow_ftr * K_CARCASS * area_circum;
+        (t_tread_old - state.carcass_temp_k) * heat_flow_ftr * K_CARCASS * area_tread_to_carc;
     let q_carc_to_gas = (state.carcass_temp_k - state.gas_temp_k) * 30.0 * area_inner;
     let q_carc_to_air = (state.carcass_temp_k - t_air_surf) * h_side_air * area_sidewall;
 
@@ -1666,5 +1713,83 @@ mod wave6_low_tests {
         );
         assert_eq!(mz_fast, 0.0);
         assert!((st.scrub_heading_world - rear_s).length() < 1e-5);
+    }
+
+    #[test]
+    fn full_game_outer_r5_a2_4_5_rolling_resistance_and_soil_plowing_parity() {
+        let tyre = TyreCompound::default_for(crate::surface::StageSurface::Tarmac);
+        let dry_surf = SurfaceMaterial::synthetic_tarmac();
+        let mut wet_surf = dry_surf.clone();
+        wet_surf.wetness = 1.0;
+
+        let r = tyre.carcass_radius;
+        let v = 20.0f32;
+        fn make_in<'a>(
+            tyre: &'a TyreCompound,
+            surface: &'a SurfaceMaterial,
+            r: f32,
+            normal_load_n: f32,
+            v_long: f32,
+            v_lat: f32,
+            weather_wetness: f32,
+        ) -> TyreStepInput<'a> {
+            TyreStepInput {
+                tyre,
+                surface,
+                normal_load_n,
+                v_long,
+                v_lat,
+                wheel_omega: v_long / r,
+                spin_angle: 0.0,
+                spin_inertia: 1.1,
+                drive_torque_nm: 0.0,
+                brake_torque_max_nm: 0.0,
+                radius: r,
+                pressure_pa: 200_000.0,
+                ambient_temp_k: 293.15,
+                weather_wetness,
+                tyre_heat_scale: 1.0,
+                camber_sin_left: 0.0,
+                inclination_sin_outward: 0.0,
+                dt: 1.0 / 300.0,
+            }
+        }
+
+        let mut st_dry = TyreDynamicState::new(293.15);
+        let mut st_wet = TyreDynamicState::new(293.15);
+        let out_dry = step_tyre_forces(&make_in(&tyre, &dry_surf, r, 3500.0, v, 0.0, 0.0), &mut st_dry);
+        let out_wet = step_tyre_forces(&make_in(&tyre, &wet_surf, r, 3500.0, v, 0.0, 1.0), &mut st_wet);
+        // `A2-O5-4` (`RBR!0x00531ba0`): wetness must NOT multiply rolling resistance torque by 1.25x.
+        assert!(
+            (out_dry.rolling_resistance_torque - out_wet.rolling_resistance_torque).abs() < 1e-3,
+            "A2-O5-4: rolling resistance torque must match dry vs wet (dry={:.4}, wet={:.4})",
+            out_dry.rolling_resistance_torque,
+            out_wet.rolling_resistance_torque
+        );
+
+        // `A2-O5-5` (`RBR!0x005338a0`): loose soil plowing must NOT clamp `plow_lat`/`plow_vert`
+        // at `0.45 * fz_in`. With `camber_sin_left = 0` and fresh `carcass_deflect_lat = 0`,
+        // `lat_share = 1.0` so `plow_vert = 0` and comparing `soil_density = 1800` vs `0` isolates
+        // `plow_lat` directly; at `fz_in = 800 N` and `v_lat = 25 m/s`, `|plow_lat| > 0.45 * 800 = 360 N`.
+        let mut loose = SurfaceMaterial::synthetic_gravel();
+        loose.soil_thickness = 0.08;
+        loose.sink_factor = 5e-6;
+        loose.soil_density = 1800.0;
+        let mut loose_no_density = loose.clone();
+        loose_no_density.soil_density = 0.0;
+
+        let mut st_loose = TyreDynamicState::new(293.15);
+        let mut st_no_density = TyreDynamicState::new(293.15);
+        let out_loose = step_tyre_forces(&make_in(&tyre, &loose, r, 800.0, 5.0, 25.0, 0.0), &mut st_loose);
+        let out_no_density = step_tyre_forces(
+            &make_in(&tyre, &loose_no_density, r, 800.0, 5.0, 25.0, 0.0),
+            &mut st_no_density,
+        );
+        let plow_lat_isolated = (out_loose.force_lat - out_no_density.force_lat).abs();
+        assert!(
+            plow_lat_isolated > 800.0 * 0.45,
+            "A2-O5-5: unclamped soil plowing lateral drag must exceed 0.45*fz_in (360 N), got {:.2}",
+            plow_lat_isolated
+        );
     }
 }

@@ -812,7 +812,7 @@ fn t2_btb_ksh_classification_3d_scale_tilt_and_classic_breakable_specs() {
     fs::write(dir_ksh.join("materials.ini"), "").unwrap();
     fs::write(
         dir_ksh.join("objectlist.ini"),
-        "[OBJECTS]\nCount=1\n[Object_0]\nFile=box\nXform=box\nCollisionModel=1\nVisible=0\ncolBox=1 2 3\n",
+        "[OBJECTS]\nCount=1\n[Object_0]\nFile=box\nXform=box\nCollisionModel=1\nVisible=0\nDrawInstanced=0\nShadowCaster=0\ncolBox=1 2 3\n",
     )
     .unwrap();
     let matrix = Mat4::from_scale_rotation_translation(
@@ -855,8 +855,8 @@ fn t2_btb_ksh_classification_3d_scale_tilt_and_classic_breakable_specs() {
     fs::write(
         dir_cls.join("objectlist.ini"),
         "[OBJECTS]\nCount=2\n\
-         [Object_0]\nFile=terrain\nXform=terrain\nCollisionModel=0\nVisible=0\n\
-         [Object_1]\nFile=box\nXform=box\nCollisionModel=2\nVisible=0\nMoveable=1\ncolBox=2 2 2\n",
+         [Object_0]\nFile=terrain\nXform=terrain\nCollisionModel=0\nVisible=0\nDrawInstanced=0\nShadowCaster=0\n\
+         [Object_1]\nFile=box\nXform=box\nCollisionModel=2\nVisible=0\nDrawInstanced=0\nShadowCaster=0\nMoveable=1\ncolBox=2 2 2\n",
     )
     .unwrap();
     fs::write(dir_cls.join("Objects/terrain.x"), minimal_x_mesh()).unwrap();

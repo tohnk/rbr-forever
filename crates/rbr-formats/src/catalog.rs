@@ -326,11 +326,26 @@ fn stage_length_from_dls(stem: &Path) -> f32 {
     let Some(dls_path) = crate::vfs::resolve_with_ext_ci(stem, "dls") else {
         return 0.0;
     };
-    fs::read(dls_path)
-        .ok()
-        .and_then(|b| DlsFile::parse(&b).ok())
-        .and_then(|d| d.stage_markers())
-        .map_or(0.0, |m| ((m.finish_m - m.start_m).max(0.0)) / 1000.0)
+    let Some(dls) = fs::read(dls_path).ok().and_then(|b| DlsFile::parse(&b).ok()) else {
+        return 0.0;
+    };
+    let markers = dls.stage_markers().or_else(|| {
+        // Retail `0x004761d0 -> 0x0050ad40`: when `Finish (22)` is absent from `.dls` (11/90
+        // shipped `.dls` files including `track-85_M`, `track-72_M`, `track-69_*`, `track-4_*`),
+        // fall back to the driveline spline's final point distance from `.trk` or `.lbs`.
+        let fallback_finish = crate::vfs::resolve_with_ext_ci(stem, "trk")
+            .and_then(|p| crate::trk::TrkFile::read_driveline_from_file(&p).ok())
+            .and_then(|pts| pts.last().map(|pt| pt.distance))
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .or_else(|| {
+                crate::vfs::resolve_with_ext_ci(stem, "lbs")
+                    .and_then(|p| crate::lbs::LbsFile::read_driveline_from_file(&p).ok())
+                    .and_then(|pts| pts.last().map(|pt| pt.distance))
+                    .filter(|d| d.is_finite() && *d > 0.0)
+            });
+        dls.stage_markers_with_fallback(fallback_finish)
+    });
+    markers.map_or(0.0, |m| ((m.finish_m - m.start_m).max(0.0)) / 1000.0)
 }
 
 fn clean_stage_folder_name(folder: &str) -> String {
@@ -660,7 +675,7 @@ fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSu
         if let Some(meta_file) = crate::vfs::resolve_path_ci(&p, &pack_name)
             && let Ok(bytes) = fs::read(&meta_file)
         {
-            let text = String::from_utf8_lossy(&bytes);
+            let text = crate::season::decode_utf8_or_cp1252(&bytes);
             for (idx, line) in text.lines().enumerate() {
                 let t = line.trim();
                 if t.is_empty() {
@@ -696,11 +711,11 @@ fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSu
         // forward gears (`NumberOfGears - 2`), peak torque (`MaxTorque_NGP`), and peak HP.
         let common_text = fs::read(&common_path)
             .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
+            .map(|b| crate::season::decode_utf8_or_cp1252(&b));
         let surf_text = ["r_gravel.lsp", "r_tarmac.lsp", "r_snow.lsp"]
             .into_iter()
             .find_map(|f| crate::vfs::resolve_path_ci(&p, f).and_then(|sp| fs::read(sp).ok()))
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
+            .map(|b| crate::season::decode_utf8_or_cp1252(&b));
         parse_quick_ngp_lsp_specs(common_text.as_deref(), surf_text.as_deref(), &mut meta);
         let norm = normalize_car_match_key(&pack_name);
         let search_haystack = format!(
@@ -1213,5 +1228,63 @@ mod tests {
             tracks_ini_overrides: HashMap::new(),
         };
         assert_eq!(cat.stage_surface_hint(&cat.stages[0]), "GRAVEL");
+    }
+
+    #[test]
+    fn a1_o3_1_and_4_physics_meta_cp1252_bom_and_dls_finish_fallback() {
+        // A1-O3-1: CP1252 Skoda (`\x8a`) and Citroen (`\xeb`) metadata + UTF-8 BOM stripping.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.is_dir() {
+            let packs = collect_physics_pack_meta(&root);
+            let skoda = packs
+                .iter()
+                .find(|(_, _, m)| m.physics_pack.as_deref() == Some("Skoda Favorit 136 L GrpA"))
+                .expect("Skoda Favorit physics pack");
+            assert!(
+                skoda
+                    .2
+                    .model_author
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Škoda") && !s.contains('\u{FFFD}')),
+                "A1-O3-1: CP1252 0x8a must decode as 'Š', got {:?}",
+                skoda.2.model_author
+            );
+            let citroen = packs
+                .iter()
+                .find(|(_, _, m)| m.physics_pack.as_deref() == Some("Citroen C2 GT S1600"))
+                .expect("Citroen C2 physics pack");
+            assert!(
+                citroen
+                    .2
+                    .model_author
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Citroën") && !s.contains('\u{FFFD}')),
+                "A1-O3-1: CP1252 0xeb must decode as 'ë', got {:?}",
+                citroen.2.model_author
+            );
+            // A1-O3-4: track-85_M (Start=100.846m, no Finish=22, driveline=385.316m) must report ~0.284 km (not 0.0).
+            let len_85 = stage_length_from_dls(&root.join("Maps/track-85_M"));
+            assert!(
+                len_85 > 0.25 && len_85 < 0.35,
+                "A1-O3-4: track-85_M stage_length_from_dls should use driveline fallback (~0.284 km), got {len_85}"
+            );
+        }
+        // Synthetic UTF-8 BOM metadata + line-0 common.lsp test.
+        let tmp = std::env::temp_dir().join(format!("rbr_a1_o3_1_bom_{}", std::process::id()));
+        let pack_dir = tmp.join("Physics/TestBomCar");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&pack_dir).unwrap();
+        let mut meta_bytes = vec![0xEF, 0xBB, 0xBF];
+        meta_bytes.extend_from_slice(b"Test BOM Car\n3D model \x8akoda & Citro\xebn\n");
+        fs::write(pack_dir.join("TestBomCar"), meta_bytes).unwrap();
+        let mut lsp_bytes = vec![0xEF, 0xBB, 0xBF];
+        lsp_bytes.extend_from_slice(b"InverseMass 0.0008\n");
+        fs::write(pack_dir.join("common.lsp"), lsp_bytes).unwrap();
+        let packs = collect_physics_pack_meta(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].2.model_title.as_deref(), Some("Test BOM Car"));
+        assert_eq!(packs[0].2.model_author.as_deref(), Some("Škoda & Citroën"));
+        assert_eq!(packs[0].2.mass_kg, Some(1250));
     }
 }

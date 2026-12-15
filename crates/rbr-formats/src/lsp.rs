@@ -199,8 +199,9 @@ impl LspDocument {
         Self::parse_str(&text)
     }
 
-    /// Parses an `.lsp` S-expression document.
+    /// Parses an `.lsp` S-expression document (stripping any leading UTF-8 BOM `\u{feff}`).
     pub fn parse_str(input: &str) -> Result<Self> {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut lex = Lexer::new(input);
         let mut roots = Vec::new();
         let mut trailing_extra_parens = 0usize;

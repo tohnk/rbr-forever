@@ -377,6 +377,7 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         distance_remaining_m: 3420.0,
         distance_driven_m: 2480.0,
         speed_kmh: 138.0,
+        speed_mps: None,
         engine_rpm: 6750.0,
         redline_rpm: 7800.0,
         shift_upshift_rpm: None,

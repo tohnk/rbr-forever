@@ -218,9 +218,11 @@ impl IniDoc {
         }
     }
 
-    /// Parses an INI string following RBR / Windows `GetPrivateProfileString` conventions.
+    /// Parses an INI string following RBR / Windows `GetPrivateProfileString` conventions
+    /// (stripping any leading UTF-8 BOM `\u{feff}`, matching `DirectorsCut.dll!0x1001f529`).
     #[must_use]
     pub fn parse_str(input: &str) -> Self {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut doc = Self::default();
         let mut current_key = String::new();
 
@@ -332,6 +334,9 @@ impl IniDoc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarSlotEntry {
     pub slot: u32,
+    /// Optional non-negative RSF `RSFCarID = <N>` stored inside `[Car00]`..`[Car07]`
+    /// (`RBRControls.dll!0x1001a539..0x1001a5cb`: signed `stoi`, default/negative `-1` -> `None`).
+    pub rsf_car_id: Option<u32>,
     pub section: String,
     pub model_file: String,
     pub ini_file: String,
@@ -356,8 +361,13 @@ pub fn parse_cars_ini(doc: &IniDoc) -> Vec<CarSlotEntry> {
             continue;
         };
         let ini_file = sec.get_unquoted("IniFile").unwrap_or("").to_string();
+        let rsf_car_id = sec
+            .get_unquoted("RSFCarID")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .and_then(|v| u32::try_from(v).ok());
         out.push(CarSlotEntry {
             slot,
+            rsf_car_id,
             section: sec.name.clone(),
             model_file: model_file.to_string(),
             ini_file,
@@ -503,6 +513,7 @@ impl RetailCarInfoSpec {
 ///
 /// Provenance: rbr_sse_non4gb:0x00545d00, rbr_sse_non4gb:0x00545f00
 pub fn parse_retail_carinfo_ini(text: &str) -> crate::Result<Vec<RetailCarInfoSpec>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = text.split('$').next().unwrap_or(text);
     let mut lines = Vec::new();
     for raw in body.lines() {
@@ -522,7 +533,8 @@ pub fn parse_retail_carinfo_ini(text: &str) -> crate::Result<Vec<RetailCarInfoSp
         line: 1,
         detail: format!("invalid car count '{}'", lines[0]),
     })?;
-    let mut out = Vec::with_capacity(count);
+    // `A1-O1-9`: Bound preallocation by remaining lines so a malformed count cannot OOM-panic.
+    let mut out = Vec::with_capacity(count.min(lines.len().saturating_sub(1)));
     let mut idx = 1usize;
     let parse_u16 = |s: &str, line: usize| -> crate::Result<u16> {
         s.parse::<u16>().map_err(|_| FormatError::Syntax {
@@ -809,7 +821,8 @@ impl WeatherPoolIndices {
 /// Provenance: rbr_sse_non4gb:0x004aa970, rbr_sse_non4gb:0x004aa8c0
 #[must_use]
 pub fn parse_weather_pool_ini(bytes: &[u8]) -> WeatherPoolIndices {
-    let text = decode_latin1(bytes);
+    let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = decode_latin1(raw);
     let body = text.split('$').next().unwrap_or(&text);
     let mut indices = Vec::new();
     for raw in body.lines() {
@@ -846,7 +859,8 @@ pub struct ParticleTextureTable {
 /// Provenance: rbr_sse_non4gb:0x005ef450
 #[must_use]
 pub fn parse_particle_textures_ini(bytes: &[u8]) -> ParticleTextureTable {
-    let text = decode_latin1(bytes);
+    let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = decode_latin1(raw);
     let body = text.split('$').next().unwrap_or(&text);
     let mut lines = Vec::new();
     for raw in body.lines() {
@@ -859,8 +873,9 @@ pub fn parse_particle_textures_ini(bytes: &[u8]) -> ParticleTextureTable {
         return ParticleTextureTable::default();
     }
     let expected = lines[0].parse::<usize>().unwrap_or(0);
-    let mut dds_names = Vec::with_capacity(expected);
-    for line in lines.iter().skip(1).take(expected) {
+    let count = expected.min(lines.len().saturating_sub(1));
+    let mut dds_names = Vec::with_capacity(count);
+    for line in lines.iter().skip(1).take(count) {
         let base = line
             .replace('\\', "/")
             .rsplit('/')
@@ -1510,7 +1525,8 @@ impl ParticleSystemIni {
 /// Provenance: rbr_sse_non4gb:0x005dffd0, rbr_sse_non4gb:0x005dfb50
 #[must_use]
 pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
-    let text = decode_latin1(bytes);
+    let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = decode_latin1(raw);
     let body = text.split('$').next().unwrap_or(&text);
     let all_lines: Vec<&str> = body.lines().collect();
 
@@ -1656,22 +1672,29 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                     }
                 }
                 3 => {
+                    // Exact `RBR!0x005e07a2..0x005e08f0` (`A1-O2-1`, `A1-O2-2`): read `token`,
+                    // then `speed`/`deviation`, THEN test `CAR_STRIP`/`CAR_ENGINE_STRIP` and
+                    // otherwise parse `n_pts` bounded by remaining lines (`else { break; }`).
                     let token = ec_lines.get(idx).cloned().unwrap_or_default();
+                    idx = idx.saturating_add(1);
+                    let sd = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
                     idx = idx.saturating_add(1);
                     let mut custom_points = Vec::new();
                     if !token.eq_ignore_ascii_case("CAR_STRIP")
                         && !token.eq_ignore_ascii_case("CAR_ENGINE_STRIP")
                         && let Ok(n_pts) = token.parse::<usize>()
                     {
-                        for _ in 0..n_pts {
-                            if let Some(pt_line) = ec_lines.get(idx) {
-                                custom_points.push(parse_f3(pt_line));
-                                idx += 1;
-                            }
+                        let avail = ec_lines.len().saturating_sub(idx);
+                        let count = n_pts.min(avail);
+                        custom_points.reserve(count.min(4096));
+                        for _ in 0..count {
+                            let Some(pt_line) = ec_lines.get(idx) else {
+                                break;
+                            };
+                            custom_points.push(parse_f3(pt_line));
+                            idx += 1;
                         }
                     }
-                    let sd = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
-                    idx = idx.saturating_add(1);
                     PsEmitterShape::Strip {
                         token,
                         speed: sd[0],
@@ -1697,7 +1720,9 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
             let emitter_force_variance = ec_lines[idx + 2].parse::<f32>().unwrap_or(0.0);
             let n_pc = ec_lines[idx + 3].parse::<usize>().unwrap_or(0);
             idx += 4;
-            let mut particle_class_names = Vec::with_capacity(n_pc);
+            // `A1-O1-9`: Bound preallocation by remaining lines so a malformed `n_pc` cannot OOM-panic.
+            let mut particle_class_names =
+                Vec::with_capacity(n_pc.min(ec_lines.len().saturating_sub(idx)));
             for _ in 0..n_pc {
                 if idx >= ec_lines.len() {
                     break;
@@ -3390,7 +3415,8 @@ pub struct TextureFilenameMap {
 impl TextureFilenameMap {
     #[must_use]
     pub fn parse_bytes(bytes: &[u8]) -> Self {
-        let text = decode_latin1(bytes);
+        let raw = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let text = decode_latin1(raw);
         Self::parse_str(&text)
     }
 
@@ -3441,6 +3467,7 @@ impl TextureFilenameMap {
 
     #[must_use]
     pub fn parse_str(input: &str) -> Self {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut mappings = BTreeMap::new();
         for raw_line in input.lines() {
             let line = raw_line.trim();
@@ -4262,9 +4289,6 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
     parse_ngp_shift_delta_rpm(&doc)
 }
 
-/// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`): skips leading
-/// whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits, stops at the first
-/// non-digit suffix, and returns `0` when empty or non-numeric.
 /// Exact C `sscanf(raw, "%d", &out)` decimal integer parse (`HedgeHog3D.dll!0x10092c70`):
 /// trims leading ASCII whitespace, reads optional `+`/`-` and one or more ASCII digits,
 /// returning `None` when no leading integer exists (so callers keep their retail default).
@@ -4298,36 +4322,11 @@ fn parse_c_sscanf_i32(raw: &str) -> Option<i32> {
     Some((sign.saturating_mul(acc)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
 }
 
+/// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`, `A1-O1-11`):
+/// skips leading whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits,
+/// stops at the first non-digit suffix, and returns `0` when empty or non-numeric.
 fn parse_c_atoi(raw: &str) -> i32 {
-    let s = raw.trim_start();
-    let mut chars = s.chars().peekable();
-    let sign = match chars.peek().copied() {
-        Some('-') => {
-            chars.next();
-            -1i64
-        }
-        Some('+') => {
-            chars.next();
-            1i64
-        }
-        _ => 1i64,
-    };
-    let mut acc: i64 = 0;
-    let mut has_digit = false;
-    while let Some(c) = chars.peek().copied() {
-        if let Some(d) = c.to_digit(10) {
-            has_digit = true;
-            acc = acc.saturating_mul(10).saturating_add(i64::from(d));
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    if !has_digit {
-        return 0;
-    }
-    sign.saturating_mul(acc)
-        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    parse_c_sscanf_i32(raw).unwrap_or(0)
 }
 
 /// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100735f0` `atoi`
@@ -6069,12 +6068,11 @@ impl PcFlaresConfig {
             v.filter(|x| x.is_finite())
                 .map_or(fallback, |x| x.round().clamp(0.0, 255.0) as u8)
         };
-        let mut flares = Vec::with_capacity(max_flares.min(128));
-        for idx in 0..max_flares {
-            let sec_name = format!("Flare{idx}");
-            let Some(sec) = doc.section(&sec_name) else {
-                continue;
-            };
+        // `A1-O2-4` (`Cat3a`): iterate `0..max_flares` directly for normal counts (`<= 1024`),
+        // and scan present `flare<N>` sections in index order for huge `Max Flares` (e.g. `1e30`)
+        // so malformed INIs never cause a `0..usize::MAX` CPU DoS while keeping 1:1 semantics.
+        let mut flares = Vec::with_capacity(max_flares.min(doc.sections.len()).min(128));
+        let mut push_flare = |sec: &IniSection| {
             let tex = sec
                 .get_unquoted("Texture")
                 .map(|s| s.trim().replace('\\', "/"))
@@ -6089,6 +6087,34 @@ impl PcFlaresConfig {
                 blue: to_u8(sec.get_f32("Blue"), 255),
                 alpha: to_u8(sec.get_f32("Alpha"), 255),
             });
+        };
+        if max_flares <= 1024 {
+            for idx in 0..max_flares {
+                let sec_name = format!("Flare{idx}");
+                if let Some(sec) = doc.section(&sec_name) {
+                    push_flare(sec);
+                }
+            }
+        } else {
+            let mut present: Vec<(usize, &IniSection)> = doc
+                .sections
+                .iter()
+                .filter_map(|(k, sec)| {
+                    let rest = k.strip_prefix("flare")?;
+                    if rest.is_empty()
+                        || !rest.bytes().all(|b| b.is_ascii_digit())
+                        || (rest.len() > 1 && rest.starts_with('0'))
+                    {
+                        return None;
+                    }
+                    let idx = rest.parse::<usize>().ok()?;
+                    (idx < max_flares).then_some((idx, sec))
+                })
+                .collect();
+            present.sort_by_key(|(idx, _)| *idx);
+            for (_, sec) in present {
+                push_flare(sec);
+            }
         }
         Self {
             max_angle_deg,

@@ -148,12 +148,19 @@ impl WaterVolume {
     /// this water quad (`RichardBurnsRally_SSE.exe!0x004fb110`).
     #[must_use]
     pub fn surface_z_if_inside(&self, x: f32, y: f32) -> Option<f32> {
+        // `A1-O5-3` (`RBR!0x004f56c0`): reject non-finite queries or quad vertices (`comiss` rejects `NaN`).
+        if !x.is_finite() || !y.is_finite() || !self.vertices[0][2].is_finite() {
+            return None;
+        }
         let mut pos = 0u32;
         let mut neg = 0u32;
         for i in 0..4 {
             let a = self.vertices[i];
             let b = self.vertices[(i + 1) & 3];
             let cross = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+            if !cross.is_finite() {
+                return None;
+            }
             if cross > 1e-5 {
                 pos += 1;
             } else if cross < -1e-5 {
@@ -174,6 +181,9 @@ impl WaterVolume {
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for v in &self.vertices {
+            if !v[0].is_finite() || !v[1].is_finite() {
+                return ([f32::NAN, f32::NAN], [f32::NAN, f32::NAN]);
+            }
             min_x = min_x.min(v[0]);
             min_y = min_y.min(v[1]);
             max_x = max_x.max(v[0]);
@@ -767,6 +777,15 @@ fn parse_water_volumes(
         let v1 = r.read_vec4()?;
         let v2 = r.read_vec4()?;
         let v3 = r.read_vec4()?;
+        if ![v0, v1, v2, v3]
+            .iter()
+            .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+        {
+            return Err(FormatError::InvalidData {
+                context: "col.water",
+                detail: "non-finite water volume quad vertex".to_string(),
+            });
+        }
         out.push(WaterVolume {
             vertices: [v0, v1, v2, v3],
         });
@@ -995,6 +1014,27 @@ mod tests {
         assert_eq!(wv.surface_z_if_inside(15.0, 25.0), Some(5.5));
         assert_eq!(wv.surface_z_if_inside(9.0, 25.0), None);
         assert_eq!(wv.surface_z_if_inside(15.0, 31.0), None);
+        // `A1-O5-3`: NaN query coords or non-finite quad vertices must return `None` / `Err`.
+        assert_eq!(wv.surface_z_if_inside(f32::NAN, 25.0), None);
+        assert_eq!(wv.surface_z_if_inside(15.0, f32::INFINITY), None);
+        let nan_wv = WaterVolume {
+            vertices: [
+                [f32::NAN, 20.0, 5.5, 1.0],
+                [20.0, 20.0, 5.5, 1.0],
+                [20.0, 30.0, 5.5, 1.0],
+                [10.0, 30.0, 5.5, 1.0],
+            ],
+        };
+        assert_eq!(nan_wv.surface_z_if_inside(15.0, 25.0), None);
+        assert!(nan_wv.xy_bounds().0[0].is_nan());
+        let mut raw_nan = Vec::with_capacity(64);
+        for v in &nan_wv.vertices {
+            for &c in v {
+                raw_nan.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut parsed_w = Vec::new();
+        assert!(parse_water_volumes(&raw_nan, 0, 1, &mut parsed_w).is_err());
     }
 
     #[test]

@@ -545,6 +545,17 @@ pub struct StageSession {
     /// True during Rally School lessons (`[CGameflow] == 7`, `RBR!0x005662c0`): `OnRetireCar`
     /// aborts immediately (`0x00566314`) instead of running Rescue Helicopter / `1.0 s` OffStage countdowns.
     pub is_rally_school: bool,
+    /// Tracks whether the Rally School `.dls` `Start (21)` driveline trigger (`RBR!0x004785d9..0x004785f7`)
+    /// has fired (`[CHUD+0x144] = 0`). While `is_rally_school && !rally_school_start_triggered`,
+    /// `CHUD::UpdateTimer` (`0x00573ea3`) leaves `race_time_s` / `hud_clock_s` paused (`R1-A4-1`).
+    pub rally_school_start_triggered: bool,
+    /// `true` when the stage has an authored `.dls` `Start (21)` trigger (or synthetic/BTB markers);
+    /// `false` on `.dls` files omitting `Start (21)` such as Rally School `B6` (`track-79_M.dls`,
+    /// `RBR!0x00478594` keeps `[CHUD+0x144]` paused at `0.0 s`; `A4-O3-1`).
+    pub has_authored_start_marker: bool,
+    /// Unpaused running-phase elapsed time (`CGameTimer` `[0x1659b70]+0x40`, `RBR!0x004a0290`),
+    /// independent of Rally School `[CHUD+0x144]` HUD timer pause (`0x004e9b1e` 5.0 s retirement guard).
+    stage_elapsed_s: f32,
     /// Prior jump-start count carried into this Championship stage (`0..=3`, `RBR!0x005d07a0`).
     pub rally_false_starts_prior: u32,
     /// Authored `.dls` Section-8 marshal StopControl sphere (`RBR!0x0047a419` / `0x00478b50`).
@@ -631,25 +642,34 @@ impl StageSession {
             .ok()
             .and_then(|b| DlsFile::parse(&b).ok());
 
-        let (markers, callout_notes, control_notes, stop_control_sphere) = if let Some(dls) = &dls_opt
-        {
-            let m = dls
-                .stage_markers()
-                .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
-            (
-                m,
-                dls.callout_notes_for_runtime(),
-                dls.callout_control_notes(),
-                dls.stop_control_sphere,
-            )
-        } else {
-            (
-                synth_markers(&driveline, initial_proj.distance_m),
-                Vec::new(),
-                Vec::new(),
-                None,
-            )
-        };
+        let (markers, has_authored_start, callout_notes, control_notes, stop_control_sphere) =
+            if let Some(dls) = &dls_opt {
+                // Retail `RBR!0x00476180`, `0x004761d0 -> 0x0050ad40`, `0x00476620` (`A1-O3-4`/`A4-O3-1`):
+                // resolve Start (21), Finish (22 -> driveline total length), and Split (23) independently
+                // instead of falling back to `synth_markers` when `Finish (22)` is omitted.
+                let fallback_fin = {
+                    let len = driveline.total_length_m();
+                    (len.is_finite() && len > 0.0).then_some(len)
+                };
+                let m = dls
+                    .stage_markers_with_fallback(fallback_fin)
+                    .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
+                (
+                    m,
+                    dls.start_marker_m().is_some(),
+                    dls.callout_notes_for_runtime(),
+                    dls.callout_control_notes(),
+                    dls.stop_control_sphere,
+                )
+            } else {
+                (
+                    synth_markers(&driveline, initial_proj.distance_m),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+            };
 
         let catalog = PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
         let mut pacenotes = PaceNoteScheduler::new(callout_notes, catalog);
@@ -665,6 +685,7 @@ impl StageSession {
             start_pos_phys,
             skip_countdown,
         );
+        sess.has_authored_start_marker = has_authored_start;
         sess.stop_control_sphere = stop_control_sphere;
         sess
     }
@@ -776,6 +797,9 @@ impl StageSession {
             last_car_forward_phys: Vec3::NEG_Y,
             is_championship_rally: false,
             is_rally_school: false,
+            rally_school_start_triggered: false,
+            has_authored_start_marker: true,
+            stage_elapsed_s: 0.0,
             rally_false_starts_prior: 0,
             stop_control_sphere: None,
             stop_control_enabled: false,
@@ -852,7 +876,12 @@ impl StageSession {
         self.wrong_way_active = false;
         self.clear_outside_assistance_and_cinematics();
 
-        if self.skip_countdown {
+        // Exact `RBR!0x00566240`, `0x00577357`, `0x00569866`, `0x00578e08..0x00578e16` (`A4-O2-3`,
+        // `R1-A4-1`): Rally School (`[ecx] == 7`) skips the READY countdown & false-start penalty,
+        // while keeping `[CHUD+0x144] = 1` (clock paused) until crossing the `.dls` `Start (21)` trigger.
+        self.rally_school_start_triggered = false;
+        self.stage_elapsed_s = 0.0;
+        if self.skip_countdown || self.is_rally_school {
             self.phase = StagePhase::Running;
             self.banner = None;
         } else {
@@ -943,10 +972,12 @@ impl StageSession {
         self.car_index = car_index;
     }
 
-    /// Configures the retail `RBR!0x00576710` outside-assistance penalty tier for Call-for-Help
-    /// and non-retirement spectator recovery. Preserved across [`Self::reset`].
+    /// Configures the retail `RBR!0x00576710`, `0x005665f0`, and `0x00566640` outside-assistance
+    /// tier for Call-for-Help, spectator recovery, and water-stuck recovery (`A4-O4-4`).
+    /// Preserved across [`Self::reset`].
     pub fn set_outside_assistance_rule(&mut self, rule: OutsideAssistanceRule) {
         self.assistance_rule = rule;
+        self.mode_allows_outside_assistance = rule.allows_spectator_recovery();
     }
 
     /// Captures a fresh stage-start RNG seed (`is_restart == false`) or returns the previously
@@ -1067,6 +1098,42 @@ impl StageSession {
             }
         }
         Ok(())
+    }
+
+    /// Checks retail passive CFH banner eligibility (`RBR!0x004e9af0..0x004e9c65` -> `0x004e7730`,
+    /// `A4-O3-2`): gated strictly on running state, `stage_elapsed_s >= 5.0` (`CGameTimer >= 5.0`),
+    /// non-retiring, and `0x004e7730` ground/speed/lock, WITHOUT manual CFH's `[CHUD+0x140] >= 2.0 s`
+    /// (`TooEarly`) or `8.5 s` cooldown (`0x0056a620..0x0056a669`).
+    #[must_use]
+    pub fn can_show_cfh_prompt_with_ground(
+        &self,
+        linear_vel_phys: Vec3,
+        ground: Option<CallForHelpGroundProbe>,
+    ) -> bool {
+        if !matches!(self.phase, StagePhase::Running)
+            || self.is_retire_armed()
+            || !self.stage_elapsed_s.is_finite()
+            || self.stage_elapsed_s < 5.0
+        {
+            return false;
+        }
+        if let Some(probe) = ground
+            && probe.is_resetting_or_locked
+        {
+            return false;
+        }
+        let speed_mps = linear_vel_phys.length();
+        if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
+            return false;
+        }
+        if let Some(probe) = ground
+            && !probe.allow_cfh_anywhere
+            && let Some((low_bit15, high_bit15)) = probe.hit_flags
+            && (low_bit15 || (probe.is_inverted && high_bit15))
+        {
+            return false;
+        }
+        true
     }
 
     /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
@@ -1471,6 +1538,12 @@ impl StageSession {
         }
 
         self.sync_clocks_before_write();
+        // `A4-O2-3` + `R1-A4-2`: Promote Rally School out of `Countdown` BEFORE capturing
+        // `was_running` so tick 1 runs all `StagePhase::Running` triggers/splits/rollover checks.
+        if self.is_rally_school && matches!(self.phase, StagePhase::Countdown { .. }) {
+            self.phase = StagePhase::Running;
+            self.banner = None;
+        }
         let was_running = matches!(self.phase, StagePhase::Running);
         let mut jump_started_this_tick = false;
         let mut jump_started_before_hud_tick = false;
@@ -1499,7 +1572,7 @@ impl StageSession {
                 .max(vehicle.forward_speed_mps.abs());
             let moved_too_fast = rem_before > 0.0 && rem_before < 4.0 && speed_mps > 1.0;
 
-            if !self.false_start && (moved_too_fast || crossed_start_beam) {
+            if !self.false_start && !self.is_rally_school && (moved_too_fast || crossed_start_beam) {
                 let fs_rem = if moved_too_fast { rem_before } else { rem };
                 let penalty_s = if self.is_championship_rally {
                     RALLY_FALSE_START_PENALTIES_S
@@ -1554,6 +1627,7 @@ impl StageSession {
                 self.phase = StagePhase::Running;
                 self.race_time_s += dt;
                 self.hud_clock_s += dt;
+                self.stage_elapsed_s += dt;
                 self.record_clock_sync();
                 self.last_beep_sent = Some(0);
                 events.push(StageEvent::CountdownBeep(0));
@@ -1642,13 +1716,29 @@ impl StageSession {
                     }
                 }
             }
+            // Exact `RBR!0x00482619 -> 0x00573d90..0x00573ec3` (`R1-A4-1`): in Rally School,
+            // `[CHUD+0x144]` stays `1` (paused) until the `.dls` `Start (21)` driveline trigger
+            // (`0x00482625 -> 0x00478594..0x004785f7`, `dist > markers.start_m`) clears it.
+            // Meanwhile `CGameTimer` (`0x004a0290`, `stage_elapsed_s`) always advances in `Running`.
             if was_running || jump_started_before_hud_tick {
-                self.race_time_s += dt;
-                self.hud_clock_s += dt;
-                self.record_clock_sync();
+                self.stage_elapsed_s += dt;
+                let rally_school_timer_paused =
+                    self.is_rally_school && !self.rally_school_start_triggered;
+                if !rally_school_timer_paused {
+                    self.race_time_s += dt;
+                    self.hud_clock_s += dt;
+                    self.record_clock_sync();
+                }
             }
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
             let dist = self.projection.distance_m;
+            if self.is_rally_school
+                && self.has_authored_start_marker
+                && !self.rally_school_start_triggered
+                && dist > self.markers.start_m
+            {
+                self.rally_school_start_triggered = true;
+            }
 
             // Check Split 1 & Split 2 crossings.
             if self.split1_s.is_none()
@@ -1883,7 +1973,7 @@ impl StageSession {
                         && vehicle.damage.is_engine_alive();
                     if sampled_this_tick
                         && self.stopped_ticks > 0
-                        && self.race_time_s >= STOPPED_MIN_STAGE_TIME_S
+                        && self.stage_elapsed_s.max(self.race_time_s) >= STOPPED_MIN_STAGE_TIME_S
                     {
                         if vehicle.fatal_acceleration_triggered {
                             // Retail `RBR!0x004e9b33..0x004e9bb9` -> `CGameflow::OnRetireCar` (`0x005662c0`):
@@ -1951,12 +2041,10 @@ impl StageSession {
                         } else if self.rollover_timer_s > FEW_WHEELS_CFH_PROMPT_S
                             || self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
                         {
-                            self.cfh_prompt_active = self
-                                .can_call_for_help_with_ground(
-                                    vehicle.linear_vel_phys,
-                                    self.last_cfh_ground_probe,
-                                )
-                                .is_ok();
+                            self.cfh_prompt_active = self.can_show_cfh_prompt_with_ground(
+                                vehicle.linear_vel_phys,
+                                self.last_cfh_ground_probe,
+                            );
                         } else {
                             self.cfh_prompt_active = false;
                         }
@@ -2019,12 +2107,16 @@ impl StageSession {
                 ^ (self.projection.distance_m.to_bits().wrapping_mul(0x85eb_ca6b));
             let u = ((seed ^ (seed >> 16)) & 0xFFFF) as f32 / 65535.0;
             self.rescue_heli_yaw_rad = u * std::f32::consts::TAU;
-            // Retail `0x0049bc90`: keep observer camera 30 m from car while staying > 200 m from stage ends.
+            // Exact `RBR!0x0049bc90..0x0049bd5b` (`A4-O4-2`): `+1.0` when `car_dist < 200 m`
+            // (heli approaches from `+100 m` ahead, observer cam at `-30 m`); `-1.0` when
+            // `car_dist + 200 m > stage_len` (heli approaches from `-100 m`, observer cam at `+30 m`).
             let dist = self.projection.distance_m;
             let len = self.driveline.total_length_m();
             self.rescue_heli_cam_dir = if dist < 200.0 {
+                1.0
+            } else if dist + 200.0 > len {
                 -1.0
-            } else if len - dist < 200.0 || (seed & 1) == 0 {
+            } else if (seed & 1) == 0 {
                 1.0
             } else {
                 -1.0
@@ -3959,5 +4051,198 @@ mod tests {
             sess.hud_clock_s,
             sess.race_time_s
         );
+
+        // A4-O2-3 + R1-A4-1 + R1-A4-2: Rally School (`is_rally_school == true`) skips countdown on
+        // `reset()`, never assesses false-start penalties, keeps the clock paused (`[CHUD+0x144]=1`)
+        // while `dist <= markers.start_m` (`0x00573ea3`), unlocks it upon crossing `dist > start_m`
+        // (`0x00478594..0x004785f7`), and executes tick-1 `Running` checks even if promoted from Countdown.
+        let mut school = sess.clone();
+        school.is_rally_school = true;
+        school.markers.start_m = 40.0;
+        school.reset();
+        assert_eq!(
+            school.phase,
+            StagePhase::Running,
+            "A4-O2-3: Rally School reset() must enter StagePhase::Running directly"
+        );
+        assert!(!school.rally_school_start_triggered);
+        // Tick 1 promoted from Countdown while car is airborne (0 wheels grounded) at dist=10 < start_m=40:
+        // R1-A4-2: rollover_timer_s MUST tick on tick 1 (`was_running == true`);
+        // R1-A4-1: race_time_s & hud_clock_s MUST stay 0.0 before crossing Start (21) at 40 m!
+        school.phase = StagePhase::Countdown { remaining_s: 3.0 };
+        let mut school_car = fast_car.clone();
+        school_car.cog_pos_phys = Vec3::new(0.0, -10.0, 0.5);
+        for w in &mut school_car.wheels {
+            w.grounded = false;
+        }
+        let school_evs = school.update(&school_car, &CarInputs::default(), dt);
+        assert!(
+            !school.false_start
+                && school.penalties_s == 0.0
+                && !school_evs
+                    .iter()
+                    .any(|e| matches!(e, StageEvent::FalseStart { .. })),
+            "A4-O2-3: Rally School must never trigger FalseStart penalty"
+        );
+        assert!(
+            school.rollover_timer_s > 0.0,
+            "R1-A4-2: tick 1 promoted from Countdown must execute Running updates (rollover_timer_s={})",
+            school.rollover_timer_s
+        );
+        assert_eq!(
+            school.race_time_s, 0.0,
+            "R1-A4-1: Rally School clock must stay paused before Start (21) marker (40 m)"
+        );
+        assert_eq!(school.hud_clock_s, 0.0);
+        // Crossing Start (21) (`dist = 42 m > 40 m` along `-Y`) clears pause on Driveline tick (after UpdateTimer),
+        // then subsequent ticks accrue `race_time_s` / `hud_clock_s`!
+        school_car.cog_pos_phys = Vec3::new(0.0, -42.0, 0.5);
+        let _ = school.update(&school_car, &CarInputs::default(), dt);
+        assert!(school.rally_school_start_triggered);
+        assert_eq!(
+            school.race_time_s, 0.0,
+            "R1-A4-1: crossing frame unlocks [CHUD+0x144] at 0x482625 AFTER 0x482619 UpdateTimer"
+        );
+        let _ = school.update(&school_car, &CarInputs::default(), dt);
+        assert!(
+            (school.race_time_s - dt).abs() < 1e-6 && (school.hud_clock_s - dt).abs() < 1e-6,
+            "R1-A4-1: clock must tick after crossing Start (21) (race={}, hud={})",
+            school.race_time_s,
+            school.hud_clock_s
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r3_a4_1_and_2_dls_finish_fallback_and_passive_cfh_prompt() {
+        use crate::driveline::DrivelineSample;
+        use rbr_formats::dls::DlsStageMarkers;
+
+        let samples: Vec<DrivelineSample> = (0..=100)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32 * 5.0), 0.0),
+                tangent: Vec3::new(0.0, -1.0, 0.0),
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let track = DrivelineTrack::from_samples(samples);
+        let mk_sess = |markers: DlsStageMarkers, has_authored_start: bool| {
+            let mut s = StageSession::from_parts(
+                "track-test".into(),
+                85,
+                track.clone(),
+                markers,
+                PaceNoteScheduler::new(Vec::new(), PaceNoteCatalog::load_from_game_root(Path::new(""))),
+                Vec3::new(0.0, 0.0, 0.5),
+                false,
+            );
+            s.has_authored_start_marker = has_authored_start;
+            s
+        };
+
+        // A4-O3-1a: Real `track-85_M` (Start=21 present, Finish=22 absent) & `track-79_M` (Start=21 absent, Finish=22 present).
+        let game_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let t85 = game_root.join("Maps/track-85_M");
+        if t85.with_extension("dls").is_file() {
+            let sess85 = StageSession::load_for_stage(&game_root, &t85, Vec3::ZERO, true);
+            assert!(
+                sess85.has_authored_start_marker
+                    && sess85.markers.start_m > 1.0
+                    && sess85.markers.finish_m > sess85.markers.start_m,
+                "A4-O3-1: track-85_M (Start-only DLS) must preserve authored start_m and fallback finish_m ({:?})",
+                sess85.markers
+            );
+        }
+        let t79 = game_root.join("Maps/track-79_M");
+        if t79.with_extension("dls").is_file() {
+            let sess79 = StageSession::load_for_stage(&game_root, &t79, Vec3::ZERO, true);
+            assert!(
+                !sess79.has_authored_start_marker,
+                "A4-O3-1: track-79_M (Finish-only DLS) must record has_authored_start_marker == false"
+            );
+        }
+
+        // A4-O3-1b: Finish-only Rally School stage (`has_authored_start_marker == false`) MUST
+        // keep `[CHUD+0x144]` paused at `0.0 s` even after crossing `dist > 0`!
+        let m_start = DlsStageMarkers {
+            start_m: 25.0,
+            split1_m: None,
+            split2_m: None,
+            finish_m: 500.0,
+            stop_control_m: None,
+        };
+        let mut sess_b6 = mk_sess(
+            DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: None,
+                split2_m: None,
+                finish_m: 400.0,
+                stop_control_m: None,
+            },
+            false,
+        );
+        sess_b6.is_rally_school = true;
+        sess_b6.reset();
+        let mut car = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -50.0, 0.5),
+            ..VehicleState::default()
+        };
+        for w in &mut car.wheels {
+            w.grounded = true;
+        }
+        for _ in 0..10 {
+            let _ = sess_b6.update(&car, &CarInputs::default(), 1.0 / 60.0);
+        }
+        assert!(
+            !sess_b6.has_authored_start_marker
+                && !sess_b6.rally_school_start_triggered
+                && sess_b6.race_time_s == 0.0,
+            "A4-O3-1: Rally School stage missing Start(21) must keep [CHUD+0x144] paused at 0.0 s (got {})",
+            sess_b6.race_time_s
+        );
+
+        // A4-O3-2 (`RBR!0x004966a0..0x00496809`): passive `cfh_prompt_active` banner MUST remain
+        // decoupled from manual `TooEarly` (`hud_clock < 2.0`) and `CooldownActive` (`age < 8.5 s`).
+        let mut cfh_sess = mk_sess(m_start, true);
+        cfh_sess.phase = StagePhase::Running;
+        cfh_sess.stage_elapsed_s = 6.0;
+        cfh_sess.hud_clock_s = 1.0; // manual CFH would be TooEarly
+        cfh_sess.outside_assistance_age_s = 3.0; // manual CFH would be CooldownActive
+        assert!(
+            cfh_sess.can_show_cfh_prompt_with_ground(Vec3::ZERO, None),
+            "A4-O3-2: passive CFH prompt must be eligible despite hud_clock<2s and cooldown<8.5s"
+        );
+        cfh_sess.stage_elapsed_s = 4.0;
+        assert!(
+            !cfh_sess.can_show_cfh_prompt_with_ground(Vec3::ZERO, None),
+            "A4-O3-2: passive CFH prompt must still respect stage_elapsed_s >= 5.0 s"
+        );
+
+        // A4-O4-2 (`RBR!0x0049bc90`): rescue helicopter `cam_dir` is `+1.0` near start (`< 200 m`)
+        // and `-1.0` near finish (`dist + 200 m > len`).
+        let mut heli_start = mk_sess(m_start, true);
+        heli_start.phase = StagePhase::Running;
+        heli_start.projection.distance_m = 25.0;
+        assert!(heli_start.arm_rescue_helicopter_retire_with_reason(
+            StageRetireReason::SpectatorIncident,
+            "TEST"
+        ));
+        assert_eq!(heli_start.rescue_heli_cam_dir, 1.0, "A4-O4-2: dist<200 must set cam_dir=+1.0");
+
+        let mut heli_end = mk_sess(m_start, true);
+        heli_end.phase = StagePhase::Running;
+        heli_end.projection.distance_m = heli_end.driveline.total_length_m() - 25.0;
+        assert!(heli_end.arm_rescue_helicopter_retire_with_reason(
+            StageRetireReason::SpectatorIncident,
+            "TEST"
+        ));
+        assert_eq!(heli_end.rescue_heli_cam_dir, -1.0, "A4-O4-2: dist+200>len must set cam_dir=-1.0");
+
+        // A4-O4-4 (`RBR!0x005665f0` & `0x00566640`): `set_outside_assistance_rule` must keep
+        // `mode_allows_outside_assistance` (water-stuck gate) synced with spectator recovery!
+        let mut oa_sess = mk_sess(m_start, true);
+        oa_sess.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        assert!(!oa_sess.mode_allows_outside_assistance, "A4-O4-4: Champion tier must disable water-stuck assistance");
+        oa_sess.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(2));
+        assert!(oa_sess.mode_allows_outside_assistance, "A4-O4-4: Pro tier must re-enable water-stuck assistance");
     }
 }

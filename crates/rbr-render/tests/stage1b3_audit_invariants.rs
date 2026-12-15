@@ -476,8 +476,8 @@ fn stage1b3_l1_btb_sky_emitted_and_terrain_preserves_lod() {
     std::fs::write(
         track_dir.join("objectlist.ini"),
         "[OBJECTS]\ncount=2\n\
-         [Object_0]\nfile=o_sky\nxform=o_sky\ncloneCount=1\nLODIn=0\nLODOut=10000\nVisible=1\n\
-         [Object_1]\nfile=t_far\nxform=t_far\ncloneCount=1\nLODIn=100\nLODOut=500\nVisible=1\n",
+         [Object_0]\nfile=o_sky\nxform=o_sky\ncloneCount=1\nLODIn=0\nLODOut=10000\nVisible=1\nDrawInstanced=0\nShadowCaster=0\nCollisionModel=-1\n\
+         [Object_1]\nfile=t_far\nxform=t_far\ncloneCount=1\nLODIn=100\nLODOut=500\nVisible=1\nDrawInstanced=0\nShadowCaster=0\nCollisionModel=-1\n",
     )
     .unwrap();
 

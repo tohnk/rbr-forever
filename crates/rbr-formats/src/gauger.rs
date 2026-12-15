@@ -367,7 +367,16 @@ impl GaugerConfig {
                 "visibleinraces" => self.visible_in_races = parse_gauger_bool(val, line)?,
                 "visibleinreplays" => self.visible_in_replays = parse_gauger_bool(val, line)?,
                 "fontname" => {
-                    self.font_name = val.trim_matches('"').trim_matches('\'').to_string();
+                    // Exact `GaugerPlugin.dll!0x1000214f..0x100021fb` (`A1-O1-6`, `REG-A1-2`):
+                    // trims whitespace, rejects empty string with `E_ABORT`, otherwise copies verbatim.
+                    if val.is_empty() {
+                        return Err(FormatError::Syntax {
+                            format: "GaugerPlugin.cfg",
+                            line,
+                            detail: "empty string value for FontName".to_string(),
+                        });
+                    }
+                    self.font_name = val.to_string();
                 }
                 "fontheight" => self.font_height = parse_gauger_i32(val, line)?,
                 _ => {}
@@ -609,28 +618,45 @@ fn parse_gauger_bool(val: &str, line: usize) -> Result<bool> {
     }
 }
 
+/// Exact `GaugerPlugin.dll!0x10002101..0x1000214a` (`A1-O1-6`): base-10 `strtol` that rejects
+/// `i32::MAX` (`0x7fffffff`) and `i32::MIN` (`0x80000000`) as overflow sentinels (`E_ABORT`).
 fn parse_gauger_i32(val: &str, line: usize) -> Result<i32> {
-    val.parse::<i32>().map_err(|_| FormatError::Syntax {
+    let v = val.parse::<i32>().map_err(|_| FormatError::Syntax {
         format: "GaugerPlugin.cfg",
         line,
         detail: format!("invalid integer '{val}'"),
-    })
+    })?;
+    if v == i32::MAX || v == i32::MIN {
+        return Err(FormatError::Syntax {
+            format: "GaugerPlugin.cfg",
+            line,
+            detail: format!("out-of-range integer '{val}'"),
+        });
+    }
+    Ok(v)
 }
 
+/// Exact `GaugerPlugin.dll!0x10002096..0x100020f9` (`A1-O1-6`, `REG-A1-1`): `strtod` requiring
+/// finite strict `|v| < FLT_MAX` (`fcom [FLT_MAX]`, `C0 == 1`) and (`v == 0.0 || |v| > FLT_MIN`,
+/// `fcomp [FLT_MIN]`, `C3|C0 == 0`), rejecting exact endpoints and non-zero `f32` subnormals with `E_ABORT`.
 fn parse_gauger_f32(val: &str, line: usize) -> Result<f32> {
-    let f = val.parse::<f32>().map_err(|_| FormatError::Syntax {
+    let d = val.parse::<f64>().map_err(|_| FormatError::Syntax {
         format: "GaugerPlugin.cfg",
         line,
         detail: format!("invalid float '{val}'"),
     })?;
-    if !f.is_finite() {
+    let abs_d = d.abs();
+    if !d.is_finite()
+        || abs_d >= f64::from(f32::MAX)
+        || (d != 0.0 && abs_d <= f64::from(f32::MIN_POSITIVE))
+    {
         return Err(FormatError::Syntax {
             format: "GaugerPlugin.cfg",
             line,
-            detail: format!("non-finite float '{val}'"),
+            detail: format!("out-of-range or subnormal float '{val}'"),
         });
     }
-    Ok(f)
+    Ok(d as f32)
 }
 
 fn parse_gauger_color(val: &str, line: usize) -> Result<u32> {

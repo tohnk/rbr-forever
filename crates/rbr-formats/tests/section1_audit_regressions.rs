@@ -1301,3 +1301,353 @@ fn heldout_rerbr_wave6_low_formats_rf11_rf13_rf15() {
         }
     }
 }
+
+#[test]
+fn full_game_outer_r1_a1_formats_parity_regressions() {
+    use rbr_formats::btb::BtbStage;
+    use rbr_formats::directorscut::DcConfig;
+    use rbr_formats::gauger::GaugerConfig;
+    use rbr_formats::generic_bnk::RetailMenuColors;
+    use rbr_formats::ini::{parse_particle_system_ini, parse_retail_carinfo_ini};
+    use rbr_formats::openrbrvr::OpenRbrVrConfig;
+    use rbr_formats::scripts::LuaScriptRuntime;
+    use rbr_formats::sim_rig::RbrControlsCarInfo;
+    use rbr_formats::triples::TriplesConfig;
+
+    // A1-O1-1: `openRBRVR.toml` root f32/f64 `toml++` range guards (exact 24-bit int & f32::MAX, 53-bit f64 int).
+    let vr_default = OpenRbrVrConfig::default();
+    let vr = OpenRbrVrConfig::parse_toml(
+        "menuSize = 1e40\n\
+         overlaySize = 20000000\n\
+         overlayTranslateX = 16777216\n\
+         horizonLockMultiplier = 9007199254740993\n",
+    )
+    .expect("openRBRVR parse");
+    assert!((vr.menu_size - vr_default.menu_size).abs() < 1e-6);
+    assert!((vr.overlay_size - vr_default.overlay_size).abs() < 1e-6);
+    assert!((vr.overlay_translate_x - 16_777_216.0).abs() < 1e-3);
+    assert!((vr.horizon_lock_multiplier - vr_default.horizon_lock_multiplier).abs() < 1e-9);
+
+    // A1-O1-2: `[gfx.<profile>].antiAliasing` presence sets `Some(0)` before integer check, blocking fallback.
+    let vr_aa = OpenRbrVrConfig::parse_toml(
+        "[gfx.default]\nantiAliasing = 4\n[gfx.stage]\nantiAliasing = \"invalid\"\n",
+    )
+    .expect("openRBRVR aa parse");
+    assert_eq!(vr_aa.gfx["stage"].anti_aliasing, Some(0));
+
+    // A1-O1-3: `openRBRTriples.toml` bool Int64 coercion, `cropx/cropy` exact i32 + Bool->1, `x/y/w/h` vcvttsd2si overflow.
+    let tri = TriplesConfig::parse_toml(
+        "side_monitors_half_hz = 0\n\
+         anti_alias_center_screen_only = 2\n\
+         [screen.center]\n\
+         x = 100\n\
+         y = 0\n\
+         w = 1e12\n\
+         h = 1080\n\
+         cropx = 10.5\n\
+         cropy = true\n\
+         angle = 9007199254740993\n",
+    )
+    .expect("openRBRTriples parse");
+    assert!(!tri.side_monitors_half_hz);
+    assert!(tri.anti_alias_center_screen_only);
+    assert_eq!(tri.center.w, i32::MIN);
+    assert_eq!(tri.center.cropx, 0);
+    assert_eq!(tri.center.cropy, 1);
+    assert_eq!(tri.center.angle, 0.0);
+
+    // A1-O1-4: `DirectorsCut.ini` C `atoi`/`atof` semantics on present keys (`"abc"` -> `0`/`0.0`, `"0.25px"` -> `0.25`).
+    let (dc, migrated) = DcConfig::parse_ini(
+        "[General]\nconfigVersion = 1.0.4\n\
+         [Style]\nmenuBackgroundOpacity = abc\n\
+         [FreecamXBOX]\ndeadzoneThumbs = 0.25px\n",
+    );
+    assert!(!migrated);
+    assert_eq!(dc.menu_background_opacity, 0);
+    assert!((dc.xbox_deadzone_thumbs - 0.25).abs() < 1e-5);
+    let (dc2, _) = DcConfig::parse_ini(
+        "[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = abc\n",
+    );
+    assert!((dc2.xbox_deadzone_thumbs - 0.0).abs() < 1e-6);
+    // REG-A1-3: UCRT `atof("inf"/"-inf"/"infinity"/"nan")` -> non-finite -> restores default `0.15`.
+    for tok in ["inf", "-inf", "INFINITY", "+Inf", "nan"] {
+        let (dc_inf, _) = DcConfig::parse_ini(&format!(
+            "[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = {tok}\n"
+        ));
+        assert!(
+            (dc_inf.xbox_deadzone_thumbs - 0.15).abs() < 1e-6,
+            "REG-A1-3: deadzoneThumbs={tok} must restore default 0.15, got {}",
+            dc_inf.xbox_deadzone_thumbs
+        );
+    }
+    // REG-A1-R2-1: Non-ASCII UTF-8 values whose byte offset 3 splits a multi-byte char must
+    // parse cleanly as `0.0` (matching C `atof`) instead of panicking on `&str` byte slicing.
+    for tok in ["😀", "-😀", "é中", "ab中", "äö"] {
+        let (dc_utf8, _) = DcConfig::parse_ini(&format!(
+            "[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = {tok}\n"
+        ));
+        assert!(
+            dc_utf8.xbox_deadzone_thumbs.abs() < 1e-6,
+            "REG-A1-R2-1: non-ASCII deadzoneThumbs={tok} must return 0.0 without panicking, got {}",
+            dc_utf8.xbox_deadzone_thumbs
+        );
+    }
+
+    // A1-O1-5: BTB `objectlist.ini` requires CollisionModel/Visible/DrawInstanced/ShadowCaster & parses ShadowCaster.
+    let tmp = std::env::temp_dir().join(format!("rbr_a1_o1_5_btb_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("materials.ini"), "[MATERIALS]\ncount=0\n").unwrap();
+    std::fs::write(
+        tmp.join("objectlist.ini"),
+        "[OBJECTS]\ncount=2\n\
+         [Object_0]\nfile=a\nxform=a\nCollisionModel=0\nVisible=1\nDrawInstanced=0\n\
+         [Object_1]\nfile=b\nxform=b\nCollisionModel=0\nVisible=1\nDrawInstanced=1\nShadowCaster=1\n",
+    )
+    .unwrap();
+    let stage = BtbStage::load_metadata(&tmp).expect("load synthetic BTB stage");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(stage.objects.len(), 1);
+    assert_eq!(stage.objects[0].file_stem, "b");
+    assert!(stage.objects[0].shadow_caster);
+    assert!(stage.objects[0].draw_instanced);
+
+    // A1-O1-6 + REG-A1-1/2: `GaugerPlugin.cfg` rejects subnormal/exact-endpoint floats (`|v| >= FLT_MAX`,
+    // `|v| <= FLT_MIN`), `i32::MAX`/`i32::MIN`, and empty `FontName`; preserves quotes on non-empty `FontName`.
+    assert!(GaugerConfig::parse_str("[Dimension]\nGaugerScale = 1e-40\n").is_err());
+    assert!(
+        GaugerConfig::parse_str(&format!("[Dimension]\nGaugerScale = {:e}\n", f64::from(f32::MAX)))
+            .is_err(),
+        "REG-A1-1: exact FLT_MAX must fail strict |v| < FLT_MAX"
+    );
+    assert!(
+        GaugerConfig::parse_str(&format!(
+            "[Dimension]\nGaugerScale = {:e}\n",
+            f64::from(f32::MIN_POSITIVE)
+        ))
+        .is_err(),
+        "REG-A1-1: exact FLT_MIN must fail strict |v| > FLT_MIN"
+    );
+    assert!(GaugerConfig::parse_str("[Misc]\nFontHeight = 2147483647\n").is_err());
+    assert!(GaugerConfig::parse_str("[Misc]\nFontHeight = -2147483648\n").is_err());
+    assert!(
+        GaugerConfig::parse_str("[Misc]\nFontName = \n").is_err(),
+        "REG-A1-2: empty FontName must return Err"
+    );
+    assert!(
+        GaugerConfig::parse_str("[Misc]\nFontName =    ; comment\n").is_err(),
+        "REG-A1-2: whitespace/comment-only FontName must return Err"
+    );
+    let g = GaugerConfig::parse_str("[Misc]\nFontName = \"Arial\"\n").expect("gauger font");
+    assert_eq!(g.font_name, "\"Arial\"");
+
+    // A1-O1-7: `Colors.ini` `sscanf("%f %f %f %f")` accepts attached suffix on 4th float.
+    let mut colors = RetailMenuColors::retail_default();
+    colors.apply_ini_bytes(b"[Color]\nMenuText = 0.1 0.2 0.3 0.4;comment\n");
+    assert!((colors.menu_text[0] - 0.1).abs() < 1e-5);
+    assert!((colors.menu_text[3] - 0.4).abs() < 1e-5);
+
+    // A1-O1-8: `RBRControls/CarInfo.ini` uses base-10 `stoi` (`"true"` -> default, `"2"` -> dogleg true).
+    let car_info = RbrControlsCarInfo::from_ini(&rbr_formats::ini::IniDoc::parse_str(
+        "[Car0]\ncar_name = TestCar\nh_pattern = true\ndogleg = 2\n",
+    ));
+    let entry = car_info
+        .lookup_slot_or_name(Some(0), "TestCar")
+        .expect("car entry");
+    assert_eq!(entry.h_pattern, None);
+    assert!(entry.dogleg);
+
+    // A1-O1-9: Unguarded `Vec::with_capacity` in `carinfo.ini` and particle `.ini` never OOM-panics.
+    assert!(parse_retail_carinfo_ini("9999999999999\n").is_err());
+    let ps = parse_particle_system_ini(
+        b"; Emittor Classes\n1\nmy_em\n0\n0\n0\n0\n9999999999999\ncls0\n",
+    );
+    assert_eq!(ps.emitter_classes.len(), 1);
+    assert_eq!(ps.emitter_classes[0].particle_class_names, vec!["cls0"]);
+
+    // A1-O1-10: Deeply nested Lua and TOML return `Err` instead of stack-overflowing.
+    let deep_lua = format!("local x = {}1{}", "(".repeat(300), ")".repeat(300));
+    let mut rt = LuaScriptRuntime::default();
+    assert!(rt.load_script(&deep_lua).is_err());
+    let deep_toml = format!("k = {}1{}", "[".repeat(300), "]".repeat(300));
+    assert!(OpenRbrVrConfig::parse_toml(&deep_toml).is_err());
+}
+
+#[test]
+fn full_game_outer_r2_a1_formats_parity_regressions() {
+    use rbr_formats::directorscut::{DcCarCameraData, DcConfig};
+    use rbr_formats::ini::{
+        IniDoc, PcFlaresConfig, PsEmitterShape, parse_particle_system_ini,
+        parse_particle_textures_ini,
+    };
+    use rbr_formats::lsp::LspDocument;
+    use rbr_formats::openrbrvr::{read_car_vr_seat_pos, write_car_vr_seat_pos};
+    use rbr_formats::pacenote::StagePaceNoteOverrides;
+    use rbr_formats::scripts::LuaScriptRuntime;
+    use rbr_formats::sga::{
+        SgaAnimation, SgaFloatKey, SgaFloatTrack, SgaTrack, SgaTrackData, eval_bezier_float_2d,
+    };
+    use rbr_formats::triples::{read_car_horizon_adjustment, write_car_horizon_adjustment};
+
+    // A1-O2-1 & A1-O2-2: `PsEmitterShape::Strip` reads `speed`/`deviation` BEFORE `custom_points`
+    // (`RBR!0x005e07a2..0x005e08f0`), and truncates safely on oversized `n_pts` without hanging.
+    let ps_valid = parse_particle_system_ini(
+        b"; Emittor Classes\n1\nstrip_em\n3\n2\n1.5 0.25\n1.0 2.0 3.0\n4.0 5.0 6.0\n0\n0\n0\n0\n",
+    );
+    assert_eq!(ps_valid.emitter_classes.len(), 1);
+    match &ps_valid.emitter_classes[0].shape {
+        PsEmitterShape::Strip {
+            token,
+            speed,
+            deviation,
+            custom_points,
+        } => {
+            assert_eq!(token, "2");
+            assert!((*speed - 1.5).abs() < 1e-5, "A1-O2-2: speed={speed}");
+            assert!((*deviation - 0.25).abs() < 1e-5, "A1-O2-2: deviation={deviation}");
+            assert_eq!(custom_points.len(), 2);
+            assert_eq!(custom_points[0], [1.0, 2.0, 3.0]);
+            assert_eq!(custom_points[1], [4.0, 5.0, 6.0]);
+        }
+        other => panic!("expected Strip shape, got {other:?}"),
+    }
+    let ps_trunc = parse_particle_system_ini(
+        b"; Emittor Classes\n1\nhang_em\n3\n18446744073709551615\n1.0 0.1\n7.0 8.0 9.0\n",
+    );
+    assert_eq!(ps_trunc.emitter_classes.len(), 0); // truncated tail exits cleanly without spinning
+
+    // A1-O2-3: `parse_particle_textures_ini` bounds `Vec::with_capacity` to remaining lines.
+    let ptex = parse_particle_textures_ini(b"99999999999999\nsmoke.tga\n");
+    assert_eq!(ptex.dds_names, vec!["smoke.dds"]);
+
+    // A1-O2-4 + R1-A1-1: `PcFlaresConfig::from_ini` handles huge `Max Flares = 1e30` in O(sections)
+    // without DoS AND rejects non-canonical `[Flare+2]` sections matching `Flare%d` (`<= 1024` path).
+    let flare_doc = IniDoc::parse_str(
+        "[Settings]\nMax Flares = 1e30\n[Flare+2]\nSize = 99\nTexture = bogus.dds\n[Flare2]\nSize = 32\nTexture = flare2.dds\n[Flare0]\nSize = 16\nTexture = flare0.dds\n",
+    );
+    let flares = PcFlaresConfig::from_ini(&flare_doc);
+    assert_eq!(flares.flares.len(), 2);
+    assert_eq!(flares.flares[0].texture, "flare0.dds");
+    assert_eq!(flares.flares[1].texture, "flare2.dds");
+
+    // A1-O2-5: `DcCarCameraData::load_for_car_path` never panics on non-ASCII strings when checking `.sgc`.
+    let cam = DcCarCameraData::load_for_car_path(std::path::Path::new("."), "éabc");
+    assert!(cam.cam_external_fov_deg.is_finite());
+
+    // A1-O2-6: UTF-8 BOM `\u{feff}` stripped cleanly in `IniDoc::parse_str`, `LspDocument::parse_str`,
+    // `DcConfig::parse_ini`, `StagePaceNoteOverrides::parse_ini_str`, `triples`, and `openrbrvr`.
+    let bom_dc = "\u{feff}[General]\nconfigVersion = 1.0.4\n[FreecamXBOX]\ndeadzoneThumbs = 0.42\n";
+    let (dc_parsed, _) = DcConfig::parse_ini(bom_dc);
+    assert!((dc_parsed.xbox_deadzone_thumbs - 0.42).abs() < 1e-5);
+    let bom_lsp = LspDocument::parse_str("\u{feff}((\"root\" Key 123))").expect("BOM lsp");
+    assert_eq!(bom_lsp.root_block().unwrap().field_i64("Key"), Some(123));
+    let bom_pn = "\u{feff}[META]\nstage_spec = 41\n[PACENOTES]\ncount = 0\n";
+    let pn = StagePaceNoteOverrides::parse_ini_str(bom_pn, "fallback").expect("BOM pacenotes");
+    assert_eq!(pn.stage_spec, "41");
+    let bom_trip = "\u{feff}[Cam_internal]\nopenRBRTriples_horizonAdjustment = 0.125\n";
+    assert_eq!(read_car_horizon_adjustment(bom_trip, 5), Some(0.125));
+    let updated_trip = write_car_horizon_adjustment(bom_trip, 5, 0.25);
+    assert_eq!(read_car_horizon_adjustment(&updated_trip, 5), Some(0.25));
+    assert!(
+        !updated_trip.contains("0.125"),
+        "A1-O2-6: write_car_horizon_adjustment must update BOM line 0 in place, not append a duplicate"
+    );
+    let bom_vr = "\u{feff}[openRBRVR]\nseatPosition = 0.1 0.2 0.3\n";
+    assert_eq!(read_car_vr_seat_pos(bom_vr), Some([0.1, 0.2, 0.3]));
+    let updated_vr = write_car_vr_seat_pos(bom_vr, [0.4, 0.5, 0.6]);
+    assert_eq!(read_car_vr_seat_pos(&updated_vr), Some([0.4, 0.5, 0.6]));
+    assert!(
+        !updated_vr.contains("0.1 0.2 0.3"),
+        "A1-O2-6: write_car_vr_seat_pos must update BOM line 0 in place, not append a duplicate"
+    );
+    // R1-A1-2: Sibling BOM-prefixed parsers in `openrbrvr.rs`, `ini.rs`, and `pacenote.rs`.
+    let dxvk = rbr_formats::openrbrvr::DxvkConfOverrides::parse(
+        "\u{feff}d3d9.forceSwapchainMSAA = 4\nd3d9.samplerAnisotropy = 16\n",
+    );
+    assert_eq!(dxvk.force_swapchain_msaa, Some(4));
+    assert_eq!(dxvk.sampler_anisotropy, Some(16));
+    let tfm_str = rbr_formats::ini::TextureFilenameMap::parse_str("\u{feff}a.dds\tb.dds\n");
+    assert_eq!(tfm_str.resolve("a.dds"), Some("b.dds"));
+    let tfm_bytes = rbr_formats::ini::TextureFilenameMap::parse_bytes(b"\xef\xbb\xbfa.dds\tb.dds\n");
+    assert_eq!(tfm_bytes.resolve("a.dds"), Some("b.dds"));
+    let carinfo = rbr_formats::ini::parse_retail_carinfo_ini(
+        "\u{feff}1\n1998\n300\n4\n4\n4\n6\n1230\n550\n4000\n5500\n0\nSTRUT\n",
+    );
+    assert_eq!(carinfo.expect("BOM carinfo").len(), 1);
+    let wpool = rbr_formats::ini::parse_weather_pool_ini(b"\xef\xbb\xbf1 2 123456\n");
+    assert_eq!(wpool.indices, vec![1, 2]);
+    let ptex_bom = parse_particle_textures_ini(b"\xef\xbb\xbf1\nsmoke.tga\n");
+    assert_eq!(ptex_bom.dds_names, vec!["smoke.dds"]);
+    let ps_bom = parse_particle_system_ini(
+        b"\xef\xbb\xbf; General Settings\n1 0 0 1\n0 1 0 1\n0 0 1 1\n1 1 1 1\n0.42\n",
+    );
+    assert!((ps_bom.air_friction - 0.42).abs() < 1e-5);
+    let tmp_pn = std::env::temp_dir().join(format!("rbr_r1_a1_2_bom_{}.ini", std::process::id()));
+    std::fs::write(&tmp_pn, b"\xef\xbb\xbf[META]\nstage_spec = caf\xe9\n[PACENOTES]\ncount = 0\n")
+        .expect("write BOM+Latin-1 pacenotes");
+    let loaded_pn = StagePaceNoteOverrides::load(&tmp_pn, "fallback").expect("load BOM+Latin-1");
+    let _ = std::fs::remove_file(&tmp_pn);
+    assert_eq!(loaded_pn.stage_spec, "caf\u{e9}");
+
+    // A1-O2-7: `SgaAnimation::wrap_time`, `SgaTrack::sample_matrix`, `SgaFloatTrack::sample`, and
+    // `eval_bezier_float_2d` guard non-finite playback clocks and malformed non-finite key times.
+    let id = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let anim = SgaAnimation {
+        start_time: 0.0,
+        end_time: 2.0,
+        tracks: vec![SgaTrack {
+            name: "root::PRS".into(),
+            bone_name_lower: "root".into(),
+            data: SgaTrackData::PrsSampled {
+                times: vec![0.0, 2.0],
+                matrices: vec![id, id],
+            },
+        }],
+    };
+    assert!(anim.wrap_time(f32::INFINITY, true).is_finite());
+    let m_inf = anim
+        .sample_bone_matrix("root", f32::INFINITY, true)
+        .expect("root bone");
+    assert!(m_inf.iter().flatten().all(|v| v.is_finite()));
+    let m_nan = anim.tracks[0].sample_matrix(f32::NAN).expect("nan sample");
+    assert!(m_nan.iter().flatten().all(|v| v.is_finite()));
+    let ft_bad = SgaFloatTrack {
+        key_kind: 0x26,
+        pre_ort: 0,
+        post_ort: 0,
+        keys: vec![
+            SgaFloatKey {
+                time: f32::NAN,
+                value: 1.0,
+                tension_or_in: 0.0,
+                continuity_or_out: 0.0,
+                bias: 0.0,
+                out_y_or_ease_from: 0.0,
+                in_y_or_ease_to: 0.0,
+            },
+            SgaFloatKey {
+                time: 1.0,
+                value: 2.0,
+                tension_or_in: 0.0,
+                continuity_or_out: 0.0,
+                bias: 0.0,
+                out_y_or_ease_from: 0.0,
+                in_y_or_ease_to: 0.0,
+            },
+        ],
+    };
+    assert!(ft_bad.sample(0.5).is_finite());
+    assert!(eval_bezier_float_2d(1.0, 0.2, 0.0, -0.2, 0.0, 2.0, f32::NAN).is_finite());
+
+    // A1-O2-8: Unbounded Lua recursion returns `Err` instead of stack-overflowing.
+    let mut lua_rt = LuaScriptRuntime::default();
+    assert!(
+        lua_rt.load_script("function f() return f() end\nf()\n").is_err(),
+        "A1-O2-8: unbounded Lua recursion must return Err instead of stack-overflowing"
+    );
+}

@@ -1373,6 +1373,14 @@ impl DriverProfile {
         if is_mull {
             unlocked_mask.fill(1);
             school_medals.fill(4);
+        } else {
+            // `A1-O5-5` (`RBR!0x0059a5e0` tail `0x0059a6be..0x0059a6ff`): retail initializes every
+            // new non-Mulligatawny profile with starter cars `{3, 5, 6}`, starter stages
+            // `{13, 20, 32, 41, 54, 62}`, and slots `73..=99` (`0x49..0x64`) unlocked.
+            for idx in [3usize, 5, 6, 13, 20, 32, 41, 54, 62] {
+                unlocked_mask[idx] = 1;
+            }
+            unlocked_mask[73..PROFILE_UNLOCK_SLOT_COUNT].fill(1);
         }
         Self {
             name: final_name,
@@ -1566,6 +1574,16 @@ impl DriverProfile {
         let mut prof = Self::new(entry.name.clone());
         prof.school_medals = entry.school_medals;
         prof.unlocked_mask = entry.unlocked_mask;
+        // `A1-O5-6` (`RBR!0x00588420` `ECAP`, `0x00567d40` `PMAC`): propagate parsed pacenote lead
+        // and player 0 default camera mode from binary `.rbr` profiles.
+        if let Some(pn) = parsed.pacenotes {
+            prof.pacenote_lead_s = pn.callout_lead_s;
+        }
+        if let Ok(mode) = u8::try_from(parsed.player_camera_modes[0])
+            && matches!(mode, 1 | 3 | 4 | 5)
+        {
+            prof.preferred_camera_mode = mode;
+        }
         prof.mulligatawny_unlocked = prof.name.eq_ignore_ascii_case("mulligatawny")
             || prof.unlocked_mask.iter().all(|&b| b != 0);
         Some(prof)
@@ -2242,7 +2260,16 @@ mod tests {
     #[test]
     fn residual_profile_unlock_item_rally_stages_and_season_cars() {
         let mut p = DriverProfile::new("CAREER");
-        assert!(p.unlocked_mask.iter().all(|&b| b == 0));
+        // `A1-O5-5` (`RBR!0x0059a5e0`): starter cars `{3,5,6}`, starter stages `{13,20,32,41,54,62}`,
+        // and slots `73..=99` start unlocked (`1`); all other slots start locked (`0`).
+        let starters = [3usize, 5, 6, 13, 20, 32, 41, 54, 62];
+        for i in 0..PROFILE_UNLOCK_SLOT_COUNT {
+            let expected = u8::from(starters.contains(&i) || i >= 73);
+            assert_eq!(
+                p.unlocked_mask[i], expected,
+                "A1-O5-5: starter unlock slot {i} mismatch"
+            );
+        }
 
         // `0x0059a250`: idempotent 0 -> 1 transition and pending queue.
         assert!(p.unlock_item(7));
@@ -2250,19 +2277,65 @@ mod tests {
         assert_eq!(p.unlocked_mask[7], 1);
         assert_eq!(p.pending_unlock_ids, vec![7]);
 
-        // `0x00599bf0`: all 6 rallies unlock their exact 6 retail stage IDs idempotently.
-        assert_eq!(p.unlock_rally_stages(0), vec![61, 62, 63, 64, 65, 66]);
+        // `0x00599bf0`: all 6 rallies unlock their 5 remaining locked stages (starter stage already unlocked).
+        assert_eq!(p.unlock_rally_stages(0), vec![61, 63, 64, 65, 66]);
         assert!(p.unlock_rally_stages(0).is_empty());
-        assert_eq!(p.unlock_rally_stages(1), vec![10, 11, 12, 13, 14, 15]);
-        assert_eq!(p.unlock_rally_stages(2), vec![20, 21, 22, 23, 24, 25]);
-        assert_eq!(p.unlock_rally_stages(3), vec![31, 32, 33, 34, 35, 36]);
-        assert_eq!(p.unlock_rally_stages(4), vec![51, 52, 53, 54, 55, 56]);
-        assert_eq!(p.unlock_rally_stages(5), vec![41, 42, 43, 44, 45, 46]);
+        assert_eq!(p.unlock_rally_stages(1), vec![10, 11, 12, 14, 15]);
+        assert_eq!(p.unlock_rally_stages(2), vec![21, 22, 23, 24, 25]);
+        assert_eq!(p.unlock_rally_stages(3), vec![31, 33, 34, 35, 36]);
+        assert_eq!(p.unlock_rally_stages(4), vec![51, 52, 53, 55, 56]);
+        assert_eq!(p.unlock_rally_stages(5), vec![42, 43, 44, 45, 46]);
         assert!(p.unlock_rally_stages(6).is_empty());
 
         // `0x00566540`: pts == 20 does NOT unlock slot 1; pts == 21 does.
         assert!(p.apply_season_car_unlocks(20, 2, false, 2).is_empty());
         assert_eq!(p.apply_season_car_unlocks(21, 2, false, 2), vec![1]);
+
+        // `A1-O5-6`: `DriverProfile::from_rbr_bytes` propagates `ECAP` `callout_lead_s` and
+        // `PMAC` `player_camera_modes[0]` from binary `.rbr` files.
+        let mut rbr_bin = BinaryRbrProfile {
+            version: 5,
+            game_mode: 0,
+            current_index: 0,
+            entries: vec![BinaryRbrProfileEntry {
+                name: "IMPORTED".to_string(),
+                school_medals: [0; RALLY_SCHOOL_LESSON_COUNT],
+                unlocked_mask: [0; PROFILE_UNLOCK_SLOT_COUNT],
+                record_count: 0,
+                raw_w468: 0,
+                raw_counters: [0; 15],
+                raw_records: vec![0u8; 37 * 20],
+            }],
+            has_season: false,
+            pacenotes: Some(RbrPacenoteSettings {
+                callout_lead_s: 2.5,
+                ..RbrPacenoteSettings::default()
+            }),
+            display: None,
+            camera: None,
+            sound: None,
+            gears: None,
+            ffb: None,
+            player_camera_modes: [5, 4, 4, 4],
+            header_raw: Vec::new(),
+            input_filters_raw: None,
+            season_tail_raw: Vec::new(),
+        };
+        let encoded = rbr_bin.encode();
+        let imported = DriverProfile::from_rbr_bytes(&encoded).expect("from_rbr_bytes");
+        assert!(
+            (imported.pacenote_lead_s - 2.5).abs() < 1e-4,
+            "A1-O5-6: expected callout_lead_s=2.5, got {}",
+            imported.pacenote_lead_s
+        );
+        assert_eq!(
+            imported.preferred_camera_mode, 5,
+            "A1-O5-6: expected preferred_camera_mode=5"
+        );
+        // Invalid camera mode (e.g. 99) must stay at default `4`.
+        rbr_bin.player_camera_modes[0] = 99;
+        let imported_bad_cam = DriverProfile::from_rbr_bytes(&rbr_bin.encode()).expect("from_rbr_bytes");
+        assert_eq!(imported_bad_cam.preferred_camera_mode, 4);
         assert!(p.apply_season_car_unlocks(25, 2, false, 2).is_empty());
         // Winning a rally unlocks slot 4; winning final rally championship unlocks slot 0.
         assert_eq!(p.apply_season_car_unlocks(30, 1, false, 1), vec![4]);

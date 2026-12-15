@@ -841,17 +841,19 @@ fn lex_lua(src: &str) -> std::result::Result<Vec<LuaTok>, String> {
             let mut s = String::new();
             while i < b.len() && b[i] != quote {
                 if b[i] == b'\\' && i + 1 < b.len() {
-                    let esc = match b[i + 1] {
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        other => other as char,
+                    let esc_ch = src[i + 1..].chars().next().unwrap_or('\0');
+                    let esc = match esc_ch {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        other => other,
                     };
                     s.push(esc);
-                    i += 2;
+                    i += 1 + esc_ch.len_utf8();
                 } else {
-                    s.push(b[i] as char);
-                    i += 1;
+                    let ch = src[i..].chars().next().unwrap_or('\0');
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             if i >= b.len() {
@@ -1005,12 +1007,27 @@ enum LuaStmt {
     Expr(LuaExpr),
 }
 
+/// Maximum nesting depth for Lua blocks, statements, and expressions (`A1-O1-10`).
+const MAX_LUA_PARSE_DEPTH: usize = 128;
+
 struct LuaParser {
     toks: Vec<LuaTok>,
     pos: usize,
+    depth: usize,
 }
 
 impl LuaParser {
+    fn enter_depth(&mut self) -> std::result::Result<(), String> {
+        if self.depth >= MAX_LUA_PARSE_DEPTH {
+            return Err("Lua nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> &LuaTok {
         self.toks.get(self.pos).unwrap_or(&LuaTok::Eof)
     }
@@ -1037,18 +1054,23 @@ impl LuaParser {
     }
 
     fn parse_block(&mut self) -> std::result::Result<Vec<LuaStmt>, String> {
-        let mut stmts = Vec::new();
-        while !matches!(
-            self.peek(),
-            LuaTok::Eof | LuaTok::End | LuaTok::Else | LuaTok::ElseIf
-        ) {
-            if matches!(self.peek(), LuaTok::Semi) {
-                self.bump();
-                continue;
+        self.enter_depth()?;
+        let res = (|| {
+            let mut stmts = Vec::new();
+            while !matches!(
+                self.peek(),
+                LuaTok::Eof | LuaTok::End | LuaTok::Else | LuaTok::ElseIf
+            ) {
+                if matches!(self.peek(), LuaTok::Semi) {
+                    self.bump();
+                    continue;
+                }
+                stmts.push(self.parse_stmt()?);
             }
-            stmts.push(self.parse_stmt()?);
-        }
-        Ok(stmts)
+            Ok(stmts)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_stmt(&mut self) -> std::result::Result<LuaStmt, String> {
@@ -1177,7 +1199,10 @@ impl LuaParser {
     }
 
     fn parse_expr(&mut self) -> std::result::Result<LuaExpr, String> {
-        self.parse_or()
+        self.enter_depth()?;
+        let res = self.parse_or();
+        self.leave_depth();
+        res
     }
 
     fn parse_or(&mut self) -> std::result::Result<LuaExpr, String> {
@@ -1260,7 +1285,8 @@ impl LuaParser {
     }
 
     fn parse_unary(&mut self) -> std::result::Result<LuaExpr, String> {
-        match self.peek() {
+        self.enter_depth()?;
+        let res = match self.peek() {
             LuaTok::Minus => {
                 self.bump();
                 Ok(LuaExpr::UnaryNeg(Box::new(self.parse_unary()?)))
@@ -1270,7 +1296,9 @@ impl LuaParser {
                 Ok(LuaExpr::UnaryNot(Box::new(self.parse_unary()?)))
             }
             _ => self.parse_primary(),
-        }
+        };
+        self.leave_depth();
+        res
     }
 
     fn parse_primary(&mut self) -> std::result::Result<LuaExpr, String> {
@@ -1372,7 +1400,11 @@ impl LuaScriptRuntime {
         host: &mut dyn RbrLuaHost,
     ) -> std::result::Result<(), String> {
         let toks = lex_lua(source)?;
-        let mut parser = LuaParser { toks, pos: 0 };
+        let mut parser = LuaParser {
+            toks,
+            pos: 0,
+            depth: 0,
+        };
         let stmts = parser.parse_block()?;
         if !matches!(parser.peek(), LuaTok::Eof) {
             return Err(format!("trailing Lua token {:?}", parser.peek()));
@@ -1693,16 +1725,22 @@ impl LuaScriptRuntime {
             return Ok(vec![LuaValue::Nil]);
         }
 
-        // User-defined Lua function in current script.
+        // User-defined Lua function in current script (`A1-O2-8`: cap dynamic call depth so
+        // unbounded recursion like `function f() return f() end; f()` returns `Err` instead of
+        // overflowing the Rust call stack before `MAX_LUA_STEPS` fires).
         if let Some(func) = self.functions.get(target).cloned() {
+            const MAX_LUA_CALL_DEPTH: usize = 64;
+            if locals.len() >= MAX_LUA_CALL_DEPTH {
+                return Err("Lua call depth exceeded".to_string());
+            }
             let mut scope = HashMap::new();
             for (i, p) in func.params.iter().enumerate() {
                 scope.insert(p.clone(), args.get(i).cloned().unwrap_or(LuaValue::Nil));
             }
             locals.push(scope);
-            let ret = self.exec_block(&func.body, locals, host, steps)?;
+            let ret = self.exec_block(&func.body, locals, host, steps);
             locals.pop();
-            return Ok(ret.unwrap_or_default());
+            return Ok(ret?.unwrap_or_default());
         }
 
         // Global C / stdlib bindings (`0x0043bf40`).
@@ -1755,25 +1793,26 @@ fn extract_quoted_strings(line: &str) -> Vec<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'"' {
-            let start = i + 1;
             i += 1;
             let mut s = String::new();
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    s.push(bytes[i + 1] as char);
-                    i += 2;
+                    let ch = line[i + 1..].chars().next().unwrap_or('\0');
+                    s.push(ch);
+                    i += 1 + ch.len_utf8();
                 } else {
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    let ch = line[i..].chars().next().unwrap_or('\0');
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             if i < bytes.len() {
-                let _ = start;
                 out.push(s);
                 i += 1;
             }
         } else {
-            i += 1;
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8().max(1);
         }
     }
     out
@@ -2047,5 +2086,29 @@ mod tests {
                 "collision probing must use local register without mutating persistent LCG seed"
             );
         }
+    }
+
+    #[test]
+    fn a1_o3_2_lua_string_literals_preserve_latin1_without_double_encoding() {
+        // Raw Latin-1 byte 0xE5 ('å') decoded by `decode_latin1` into UTF-8 `"\u{e5}"`
+        // must remain `"å"` (NOT double-encoded `"Ã¥"`) in both `lex_lua` and `extract_quoted_strings`.
+        let raw = b"msg = \"B\xe5t \\\"\\xe5\" -- comment \xe5\n";
+        let decoded = crate::reader::decode_latin1(raw);
+        let toks = lex_lua(&decoded).expect("lex_lua latin1 string");
+        let str_tok = toks
+            .iter()
+            .find_map(|t| match t {
+                LuaTok::Str(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .expect("string token");
+        assert!(
+            str_tok.starts_with("Båt "),
+            "A1-O3-2: lex_lua must preserve single-char Latin-1 'å', got {str_tok:?}"
+        );
+        let escaped_raw = b"say(\"\\x\xe5\")";
+        let escaped_dec = crate::reader::decode_latin1(escaped_raw);
+        let qs = extract_quoted_strings(&escaped_dec);
+        assert_eq!(qs, vec!["xå".to_string()]);
     }
 }
