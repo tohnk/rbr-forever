@@ -2731,8 +2731,11 @@ impl PowertrainState {
             radiator_leak_rate_kg_s: 0.0,
             clutch_slip_dir: 0,
             clutch_engagement: 1.0,
-            current_gear: 2,
-            target_gear: 2,
+            // Retail `CDriveState::ctor` (`RBR!0x005057f8` `[ebx+0xc] = 1`, `0x00505814` `[esi+0x570] = 1`):
+            // stage spawns and restarts initialize the gearbox in Neutral (`1`), allowing automatic
+            // transmission (`0x005373aa`) to rev to `engage_rpm` before engaging 1st with clutch assist.
+            current_gear: 1,
+            target_gear: 1,
             shift_timer_s: 0.0,
             gear_engaged: true,
             gear_popped_out: false,

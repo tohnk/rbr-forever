@@ -2265,13 +2265,23 @@ pub(crate) fn draw_retail_pause_overlay(
     b.rect(div_h[0], div_h[1], div_h[2], div_h[3], [heading_blue_rect[0], heading_blue_rect[1], heading_blue_rect[2], 0.65]);
 
     if let Some(opt) = &pause.options_panel {
-        // Active in-game Pause Options subpage (`GM[5..12, 55, 56]`).
+        // Active in-game Pause Options subpage (`GM[5..12, 28, 55, 56]`).
+        const MAX_VIS: usize = 13;
         let list_x = 55.0;
         let list_y = 120.0;
         let list_w = 528.0;
         let pitch = 21.0;
-        for (idx, item) in opt.items.iter().take(13).enumerate() {
-            let ry = list_y + idx as f32 * pitch;
+        let total = opt.items.len();
+        let scroll_start = if total <= MAX_VIS {
+            0
+        } else {
+            opt.selected_idx
+                .saturating_sub(MAX_VIS - 1)
+                .min(total - MAX_VIS)
+        };
+        let visible = opt.items.iter().enumerate().skip(scroll_start).take(MAX_VIS);
+        for (slot, (idx, item)) in visible.enumerate() {
+            let ry = list_y + slot as f32 * pitch;
             let sel = idx == opt.selected_idx;
             let hov = opt.hovered_idx == Some(idx);
             let rr = vp.rect(list_x - 4.0, ry - 2.0, list_w + 8.0, 20.0);
@@ -2301,6 +2311,25 @@ pub(crate) fn draw_retail_pause_overlay(
                 }
                 _ => {}
             }
+        }
+        if total > MAX_VIS {
+            let page_hint = format!(
+                "{}-{} / {}",
+                scroll_start + 1,
+                (scroll_start + MAX_VIS).min(total),
+                total
+            );
+            draw_vtext_right(
+                b,
+                &vp,
+                RetailBitmapFont::SmallFont0,
+                list_x + list_w - 2.0,
+                list_y + MAX_VIS as f32 * pitch + 4.0,
+                &page_hint,
+                f0_sm,
+                srgb_f(0.82, 0.86, 0.94, 0.92),
+                true,
+            );
         }
     } else {
         // Authentic `CGameMenuDaemon` Pause item list starting at `(55, 236)` (`0x0056ae00`), pitch `21.0`.
@@ -2348,18 +2377,28 @@ pub fn retail_pause_hit_test(
     );
     let (vx, vy) = vp.px_to_virtual(cursor_px.0, cursor_px.1)?;
     if let Some(opt) = &pause.options_panel {
+        const MAX_VIS: usize = 13;
         let list_x = 55.0;
         let list_y = 120.0;
         let list_w = 528.0;
         let pitch = 21.0;
-        for idx in 0..opt.items.len().min(13) {
-            let ry = list_y + idx as f32 * pitch;
+        let total = opt.items.len();
+        let scroll_start = if total <= MAX_VIS {
+            0
+        } else {
+            opt.selected_idx
+                .saturating_sub(MAX_VIS - 1)
+                .min(total - MAX_VIS)
+        };
+        let visible_len = total.saturating_sub(scroll_start).min(MAX_VIS);
+        for slot in 0..visible_len {
+            let ry = list_y + slot as f32 * pitch;
             if vx >= list_x - 4.0
                 && vx <= list_x + list_w + 4.0
                 && vy >= ry - 2.0
                 && vy < ry + pitch - 2.0
             {
-                return Some(idx);
+                return Some(scroll_start + slot);
             }
         }
         return None;

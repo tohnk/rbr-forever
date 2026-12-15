@@ -4456,6 +4456,9 @@ fn r4_closes_all_signoff_r3_findings() {
             glam::Vec3::new(0.0, 0.0, 5.0),
             glam::Vec3::NEG_Y,
         );
+        // Retail `CDriveState::ctor` spawns in Neutral (`1`); engage 1st gear (`2`) for in-gear spin test.
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
         let throttle_in = CarInputs {
             throttle: 1.0,
             ..CarInputs::default()

@@ -176,14 +176,18 @@ enum PauseAction {
     LegacyLauncherTab,
 }
 
-/// Active retail `CGameMenuDaemon` Pause Options subpage (`GM[5..12,55,56]`).
+/// Active retail `CGameMenuDaemon` Pause Options subpage (`GM[5..12, 28, 55, 56]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PauseOptionsPage {
     Hub,
     Screen,
     Audio,
     Pacenotes,
-    Controls,
+    ControllerHub,
+    ForceFeedback,
+    ControllerSetup,
+    ReplayCamera,
+    ReplayTelemetry,
 }
 
 #[derive(Clone)]
@@ -8712,11 +8716,9 @@ fn desired_backdrop_for_menu(
         ));
     }
 
-    let on_trophy_room = if menu.retail_fe.enabled {
-        menu.retail_fe.current_page() == crate::retail_frontend::RetailPageId::TrophyRoom
-    } else {
-        menu.active_tab == MenuTab::Rally && menu.rally_sub_page == RallySubPage::TrophyRoom
-    };
+    let on_trophy_room = !menu.retail_fe.enabled
+        && menu.active_tab == MenuTab::Rally
+        && menu.rally_sub_page == RallySubPage::TrophyRoom;
     if on_trophy_room {
         // Retail Trophy Room 3D showcase (`RBR!0x005b4e60`, `0x005b4260`): use `Maps/track-5`
         // when present on disk, otherwise reuse retail Podium `Maps/track-68_M` + `prize.arp`
@@ -10195,28 +10197,28 @@ impl ViewerApp {
         }
         match self.menu.active_run_mode {
             ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => vec![
-                // `GM[2]` Rally Season / Hotseat (`0x0056c360`): NO Restart Stage, NO Exit To Main Menu!
+                // `GM[2]` Rally Season / Hotseat (`RBR!0x0056ee00`): `RESUME`, `HELPCALL`, `OPTIONS`,
+                // and `CMenuItemRetire` (`0x0056ef5a -> 0x005b7be0` `RETIRE`). NO Restart Stage, NO Exit To Main Menu,
+                // NO non-retail Pacenote Editor entry (`[O]` hotkey remains active).
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME STAGE")),
                 (
                     PauseAction::CallForHelp,
                     format!("{} (+{cfh_penalty_s:.0}S)", self.menu.tr_ui("HELPCALL", "CALL FOR HELP")),
                 ),
                 (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
-                (
-                    PauseAction::PacenoteEditor,
-                    format!("{} [O]", self.menu.tr_ui("PACENOTES", "PACENOTE EDITOR")),
-                ),
                 (PauseAction::RetireFromStage, self.menu.tr_ui("RETIRE", "RETIRE FROM STAGE")),
             ],
             ActiveRunMode::RallySchool { .. } => vec![
-                // `GM[43/46]` Rally School (`0x0056c360`): NO Call For Help!
+                // `GM[43/46]` Rally School (`RBR!0x005a5850`): exact retail order `RESUME`,
+                // `TRYAGAIN`, `OPTIONS`, `QUITSCHOOL` (NO Call For Help).
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME LESSON")),
+                (PauseAction::RestartStage, self.menu.tr_ui("TRYAGAIN", "TRY AGAIN")),
                 (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
-                (PauseAction::RestartStage, self.menu.tr_ui("RESTART", "RESTART LESSON")),
-                (PauseAction::ExitToMainMenu, "EXIT TO RALLY SCHOOL".to_string()),
+                (PauseAction::ExitToMainMenu, self.menu.tr_ui("QUITSCHOOL", "QUIT RALLY SCHOOL")),
             ],
             ActiveRunMode::SingleStage | ActiveRunMode::RichardBurnsChallenge { .. } => vec![
-                // `GM[1]` Quick Rally / RBC (`0x0056eb40..0x0056edf0`, `T4A-V-4`): NO `QuitDesktop` row!
+                // `GM[1]` Quick Rally / RBC (`RBR!0x0056eb40..0x0056edf0`): exact 5 retail items
+                // `RESUME`, `HELPCALL`, `OPTIONS`, `RESTART`, `EXIT2MM` (NO non-retail Pacenote Editor / QuitDesktop).
                 (PauseAction::Resume, self.menu.tr_ui("RESUME", "RESUME STAGE")),
                 (
                     PauseAction::CallForHelp,
@@ -10224,18 +10226,22 @@ impl ViewerApp {
                 ),
                 (PauseAction::Options, self.menu.tr_ui("OPTIONS", "OPTIONS")),
                 (PauseAction::RestartStage, self.menu.tr_ui("RESTART", "RESTART STAGE")),
-                (
-                    PauseAction::PacenoteEditor,
-                    format!("{} [O]", self.menu.tr_ui("PACENOTES", "PACENOTE EDITOR")),
-                ),
                 (PauseAction::ExitToMainMenu, self.menu.tr_ui("EXIT2MM", "EXIT TO MAIN MENU")),
             ],
         }
     }
 
-    /// Builds the live in-game Pause Options subpage panel (`GM[5]` Hub -> `GM[6..9,56]`).
+    /// Builds the live in-game Pause Options subpage panel (`GM[5..11, 28]`).
     fn build_pause_options_panel(&self, page: PauseOptionsPage) -> RetailPauseOptionsPanel {
         use rbr_formats::generic_bnk::menu_sprites;
+        let on_txt = self.menu.tr_ui("ON", "ON");
+        let off_txt = self.menu.tr_ui("OFF", "OFF");
+        let make_toggle = |label: String, on: bool| {
+            let mut it = RetailMenuItem::button(label);
+            it.kind = RetailMenuItemKind::Toggle { on };
+            it.value_text = if on { on_txt.clone() } else { off_txt.clone() };
+            it
+        };
         let to_item = |r: &rbr_render::MenuPanelRow| -> RetailMenuItem {
             let kind = if let Some(fill) = r.bar_01 {
                 RetailMenuItemKind::Slider { fill_01: fill }
@@ -10252,36 +10258,62 @@ impl ViewerApp {
                 kind,
                 icon_sprite: None,
                 checked: r.checked,
-                badge: r.badge.clone().map(|b| (b, r.badge_tone)),
+                badge: None,
                 help_text: None,
             }
         };
         let (title, icon_sprite, items) = match page {
-            PauseOptionsPage::Hub => (
-                self.menu.tr_ui("OPTIONS", "OPTIONS"),
-                Some(menu_sprites::ICON_OPTIONS),
-                vec![
-                    RetailMenuItem::button(self.menu.tr_ui("SCREEN", "SCREEN & HUD")),
-                    RetailMenuItem::button(self.menu.tr_ui("AUDIO", "AUDIO MIXER")),
-                    RetailMenuItem::button(self.menu.tr_ui("PACENOTES", "PACENOTES")),
-                    RetailMenuItem::button(self.menu.tr_ui("INPUT", "CONTROLS & FFB")),
-                    RetailMenuItem::button(self.menu.tr_ui("BACK", "BACK")),
-                ],
-            ),
-            PauseOptionsPage::Screen => {
-                let p = self.menu.build_controls_audio_hud_panel();
+            PauseOptionsPage::Hub => {
+                // Retail `GM[5]` (`RBR!0x0056bba0`): exact 4 items (NO `BACK` row).
+                // In Replay mode, exposes Replay Camera (`GM[28]`) & Replay Telemetry (`GM[10]`).
+                let hub_items = if self.replay_rig.is_some() {
+                    vec![
+                        RetailMenuItem::button(self.menu.tr_ui("SCREEN", "SCREEN")),
+                        RetailMenuItem::button(self.menu.tr_ui("AUDIO", "AUDIO")),
+                        RetailMenuItem::button(self.menu.tr_ui("CAMERA", "CAMERA")),
+                        RetailMenuItem::button(self.menu.tr_ui("REPLAY", "REPLAY")),
+                    ]
+                } else {
+                    vec![
+                        RetailMenuItem::button(self.menu.tr_ui("SCREEN", "SCREEN")),
+                        RetailMenuItem::button(self.menu.tr_ui("AUDIO", "AUDIO")),
+                        RetailMenuItem::button(self.menu.tr_ui("PACENOTES", "PACENOTES")),
+                        RetailMenuItem::button(self.menu.tr_ui("CONTROLLER", "CONTROLLER")),
+                    ]
+                };
                 (
-                    self.menu.tr_ui("SCREEN", "SCREEN & HUD"),
+                    self.menu.tr_ui("OPTIONS", "OPTIONS"),
                     Some(menu_sprites::ICON_OPTIONS),
-                    p.left_rows.iter().skip(13).map(to_item).collect(),
+                    hub_items,
+                )
+            }
+            PauseOptionsPage::Screen => {
+                // Retail `GM[6]` (`RBR!0x0056bd70`): exact 2 items `DIGIDASH` & `DIGIDASH_SZ`.
+                let mut sz = RetailMenuItem::button(self.menu.tr_ui("DIGIDASH_SZ", "DIGIDASH SIZE"));
+                sz.kind = RetailMenuItemKind::ListCycle;
+                sz.value_text = if self.menu.hud_config.digidash_full {
+                    self.menu.tr_ui("FULL", "FULL")
+                } else {
+                    self.menu.tr_ui("MINIMAL", "MINIMAL")
+                };
+                (
+                    self.menu.tr_ui("SCREEN", "SCREEN"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    vec![
+                        make_toggle(
+                            self.menu.tr_ui("DIGIDASH", "DIGIDASH"),
+                            self.menu.hud_config.show_dash,
+                        ),
+                        sz,
+                    ],
                 )
             }
             PauseOptionsPage::Audio => {
-                // Retail `GM[7]` Pause Audio (`T4A-V-4`): excludes `AUDIO_HUD_ROW_MUS_VOL` (row 3)
+                // Retail `GM[7]` Pause Audio (`RBR!0x0056ce30`, `T4A-V-4`): excludes `AUDIO_HUD_ROW_MUS_VOL` (row 3)
                 // which is Main-Menu only in retail; exposes the exact 6 in-stage rows `[0,1,2,4,5,6]`.
                 let p = self.menu.build_controls_audio_hud_panel();
                 (
-                    self.menu.tr_ui("AUDIO", "AUDIO MIXER"),
+                    self.menu.tr_ui("AUDIO", "AUDIO"),
                     Some(menu_sprites::ICON_MUSIC),
                     p.left_rows
                         .iter()
@@ -10293,26 +10325,125 @@ impl ViewerApp {
                 )
             }
             PauseOptionsPage::Pacenotes => {
-                let gen_p = self.menu.build_controls_general_panel();
-                let aud_p = self.menu.build_controls_audio_hud_panel();
-                let mut rows: Vec<RetailMenuItem> =
-                    gen_p.left_rows.iter().skip(10).take(2).map(to_item).collect();
-                rows.extend(aud_p.left_rows.iter().skip(7).take(6).map(to_item));
+                // Retail `GM[9]` Pause Pacenotes (`RBR!0x0056d355`): exact 8 in-stage items
+                // (`PACENOTES`, `DISTANCE`, `DIST_CNTDWN`, `IG_CLOCK`, `CHKP_TIMES`,
+                // `AID_MARKER`, `PN_STACK`, `CALLOUTD`) — NO RSF Voice Pack / Style rows.
+                let h = &self.menu.hud_config;
+                let mut stack_it = RetailMenuItem::button(self.menu.tr_ui("PN_STACK", "PACENOTE STACK"));
+                stack_it.kind = RetailMenuItemKind::ListCycle;
+                stack_it.value_text = format!("{}", h.pacenote_stack_count);
+                let mut lead_it = RetailMenuItem::button(self.menu.tr_ui("CALLOUTD", "CALLOUT DISTANCE"));
+                lead_it.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((self.menu.pacenote_lead_s - 0.05) / 7.95).clamp(0.0, 1.0),
+                };
+                lead_it.value_text = format!("{:.2} S", self.menu.pacenote_lead_s);
                 (
                     self.menu.tr_ui("PACENOTES", "PACENOTES"),
                     Some(menu_sprites::ICON_MUSIC),
+                    vec![
+                        make_toggle(self.menu.tr_ui("PACENOTES", "PACENOTES"), h.show_pacenotes),
+                        make_toggle(self.menu.tr_ui("DISTANCE", "DISTANCE"), h.show_pacenote_distance),
+                        make_toggle(
+                            self.menu.tr_ui("DIST_CNTDWN", "DISTANCE COUNTDOWN"),
+                            h.show_pacenote_countdown,
+                        ),
+                        make_toggle(self.menu.tr_ui("IG_CLOCK", "IN-GAME CLOCK"), h.show_timer),
+                        make_toggle(
+                            self.menu.tr_ui("CHKP_TIMES", "CHECKPOINT TIMES"),
+                            h.show_checkpoint_times,
+                        ),
+                        make_toggle(
+                            self.menu.tr_ui("AID_MARKER", "3D PACENOTE MARKERS"),
+                            h.show_3d_pacenotes,
+                        ),
+                        stack_it,
+                        lead_it,
+                    ],
+                )
+            }
+            PauseOptionsPage::ControllerHub => (
+                // Retail `GM[8]` (`RBR!0x0056bfe0`): exact 2 items `FRCFEEDBK` & `CONT_CONFIG`.
+                self.menu.tr_ui("CONTROLLER", "CONTROLLER"),
+                Some(menu_sprites::ICON_OPTIONS),
+                vec![
+                    RetailMenuItem::button(self.menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK")),
+                    RetailMenuItem::button(self.menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP")),
+                ],
+            ),
+            PauseOptionsPage::ForceFeedback => {
+                // Retail `GM[11]` (`RBR!0x0056e2d0..0x0056e65c`): exact 4 in-stage FFB items
+                // (`FRCFEEDBK`, `STRENGTH`, `DIRECTION`, `FF_AUTOCENTER`) — ZERO Gears rows.
+                let p = self.menu.build_controls_camera_ffb_panel();
+                (
+                    self.menu.tr_ui("FRCFEEDBK", "FORCE FEEDBACK"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    p.left_rows.iter().skip(5).take(4).map(to_item).collect(),
+                )
+            }
+            PauseOptionsPage::ControllerSetup => {
+                // Retail `GM[8] -> CONT_CONFIG`: live mid-stage keybinding remapper (`BindAction::ALL`).
+                let rows = rbr_formats::profile::BindAction::ALL
+                    .iter()
+                    .map(|&action| {
+                        let mut it = RetailMenuItem::button(action.label().to_uppercase());
+                        it.value_text = if self.menu.awaiting_rebind == Some(action) {
+                            "PRESS KEY...".to_string()
+                        } else {
+                            self.menu.bindings.get(action).to_uppercase()
+                        };
+                        it
+                    })
+                    .collect();
+                (
+                    self.menu.tr_ui("CONT_CONFIG", "CONTROLLER SETUP"),
+                    Some(menu_sprites::ICON_OPTIONS),
                     rows,
                 )
             }
-            PauseOptionsPage::Controls => {
-                let p = self.menu.build_controls_camera_ffb_panel();
-                let mut rows: Vec<RetailMenuItem> =
-                    p.left_rows.iter().skip(5).take(4).map(to_item).collect();
-                rows.extend(p.left_rows.iter().skip(17).take(4).map(to_item));
+            PauseOptionsPage::ReplayCamera => {
+                // Retail `GM[28]` (`RBR!0x0056da50`): exact 4 items in exact push order:
+                // `CH_CAM`, `CAM_ANGLE`, `VW_ANGLE`, `CAM_RADIUS`.
+                let c = self.menu.camera_settings;
+                let cam_lbl = self
+                    .replay_rig
+                    .as_ref()
+                    .map_or("CHASE", |r| r.cam_mode.label())
+                    .to_string();
+                let mut ch = RetailMenuItem::button(self.menu.tr_ui("CH_CAM", "CHANGE CAMERA"));
+                ch.kind = RetailMenuItemKind::ListCycle;
+                ch.value_text = cam_lbl;
+                let mut ang = RetailMenuItem::button(self.menu.tr_ui("CAM_ANGLE", "CAMERA ANGLE"));
+                ang.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((c.angle_deg - 10.0) / 6.0).clamp(0.0, 1.0),
+                };
+                ang.value_text = format!("{:.0} DEG", c.angle_deg);
+                let mut vw = RetailMenuItem::button(self.menu.tr_ui("VW_ANGLE", "VIEW ANGLE"));
+                vw.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((c.view_angle_deg - 9.0) / 3.0).clamp(0.0, 1.0),
+                };
+                vw.value_text = format!("{:.1} DEG", c.view_angle_deg);
+                let mut rad = RetailMenuItem::button(self.menu.tr_ui("CAM_RADIUS", "CAMERA RADIUS"));
+                rad.kind = RetailMenuItemKind::Slider {
+                    fill_01: ((c.radius_m - 3.0) / 4.0).clamp(0.0, 1.0),
+                };
+                rad.value_text = format!("{:.1} M", c.radius_m);
                 (
-                    self.menu.tr_ui("INPUT", "CONTROLS & FFB"),
+                    self.menu.tr_ui("CAMERA", "CAMERA"),
                     Some(menu_sprites::ICON_OPTIONS),
-                    rows,
+                    vec![ch, ang, vw, rad],
+                )
+            }
+            PauseOptionsPage::ReplayTelemetry => {
+                // Retail `GM[10]` (`RBR!0x0056c130`): exact 2 items `TELEMETRY` & `C_TELEMETRY`.
+                let show_hud = self.replay_rig.as_ref().is_some_and(|r| r.show_hud);
+                let show_ctrl = self.menu.display_plugins.gauger_config.visible_in_replays;
+                (
+                    self.menu.tr_ui("REPLAY", "REPLAY"),
+                    Some(menu_sprites::ICON_OPTIONS),
+                    vec![
+                        make_toggle(self.menu.tr_ui("TELEMETRY", "TELEMETRY"), show_hud),
+                        make_toggle(self.menu.tr_ui("C_TELEMETRY", "CONTROLLER TELEMETRY"), show_ctrl),
+                    ],
                 )
             }
         };
@@ -10328,11 +10459,16 @@ impl ViewerApp {
         }
     }
 
-    /// Handles navigation & live in-stage setting edits inside `GM[5..12,55,56]` Pause Options.
+    /// Handles navigation & live in-stage setting edits inside `GM[5..11, 28]` Pause Options.
     fn handle_pause_options_key_headless(&mut self, code: KeyCode) -> bool {
         let Some(page) = self.pause_options_page else {
             return false;
         };
+        // Live mid-stage keybinding capture (`GM[8] -> CONT_CONFIG`) intercepts ALL keys first!
+        if self.menu.awaiting_rebind.is_some() {
+            let cmd = self.menu.handle_key_legacy_direct(code, true);
+            return self.execute_menu_command_headless(cmd);
+        }
         let panel = self.build_pause_options_panel(page);
         let len = panel.items.len().max(1);
         let cur = self.pause_options_selected.min(len - 1);
@@ -10341,6 +10477,9 @@ impl ViewerApp {
                 self.play_ui_sfx(UiSfxKind::Back);
                 self.pause_options_page = match page {
                     PauseOptionsPage::Hub => None,
+                    PauseOptionsPage::ForceFeedback | PauseOptionsPage::ControllerSetup => {
+                        Some(PauseOptionsPage::ControllerHub)
+                    }
                     _ => Some(PauseOptionsPage::Hub),
                 };
                 self.pause_options_selected = 0;
@@ -10367,57 +10506,189 @@ impl ViewerApp {
         if page == PauseOptionsPage::Hub {
             if matches!(code, KeyCode::Enter | KeyCode::Space) {
                 self.play_ui_sfx(UiSfxKind::Confirm);
-                match cur {
-                    0 => self.pause_options_page = Some(PauseOptionsPage::Screen),
-                    1 => self.pause_options_page = Some(PauseOptionsPage::Audio),
-                    2 => self.pause_options_page = Some(PauseOptionsPage::Pacenotes),
-                    3 => self.pause_options_page = Some(PauseOptionsPage::Controls),
-                    _ => self.pause_options_page = None,
-                }
+                self.pause_options_page = if self.replay_rig.is_some() {
+                    match cur {
+                        0 => Some(PauseOptionsPage::Screen),
+                        1 => Some(PauseOptionsPage::Audio),
+                        2 => Some(PauseOptionsPage::ReplayCamera),
+                        _ => Some(PauseOptionsPage::ReplayTelemetry),
+                    }
+                } else {
+                    match cur {
+                        0 => Some(PauseOptionsPage::Screen),
+                        1 => Some(PauseOptionsPage::Audio),
+                        2 => Some(PauseOptionsPage::Pacenotes),
+                        _ => Some(PauseOptionsPage::ControllerHub),
+                    }
+                };
                 self.pause_options_selected = 0;
                 self.pause_options_hovered = None;
             }
             return false;
         }
-        if matches!(
-            code,
-            KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::KeyA | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space
-        ) {
-            let prev_tab = self.menu.active_tab;
-            let prev_sub = self.menu.controls_sub_page;
-            self.menu.active_tab = MenuTab::Controls;
-            match page {
-                PauseOptionsPage::Screen => {
-                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
-                    self.menu.selected_audio_hud_row = 13 + cur;
+        if page == PauseOptionsPage::ControllerHub {
+            if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                self.pause_options_page = match cur {
+                    0 => Some(PauseOptionsPage::ForceFeedback),
+                    _ => Some(PauseOptionsPage::ControllerSetup),
+                };
+                self.pause_options_selected = 0;
+                self.pause_options_hovered = None;
+            }
+            return false;
+        }
+        if page == PauseOptionsPage::ControllerSetup {
+            if matches!(code, KeyCode::Enter | KeyCode::Space)
+                && let Some(&action) = rbr_formats::profile::BindAction::ALL.get(cur)
+            {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                self.menu.awaiting_rebind = Some(action);
+                self.menu.status_message = Some(format!(
+                    "PRESS KEY FOR {} (ESC TO CANCEL)",
+                    action.label().to_uppercase()
+                ));
+            }
+            return false;
+        }
+        let dir: i32 = match code {
+            KeyCode::ArrowLeft | KeyCode::KeyA => -1,
+            KeyCode::ArrowRight | KeyCode::KeyD | KeyCode::Enter | KeyCode::Space => 1,
+            _ => return false,
+        };
+        match page {
+            PauseOptionsPage::Screen => {
+                match cur {
+                    0 => self.menu.hud_config.show_dash = !self.menu.hud_config.show_dash,
+                    _ => self.menu.hud_config.digidash_full = !self.menu.hud_config.digidash_full,
                 }
-                PauseOptionsPage::Audio => {
-                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
-                    const PAUSE_AUDIO_ROWS: [usize; 6] = [0, 1, 2, 4, 5, 6];
-                    self.menu.selected_audio_hud_row = PAUSE_AUDIO_ROWS[cur.min(5)];
-                }
-                PauseOptionsPage::Pacenotes => {
-                    if cur < 2 {
-                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::GeneralAndKeys;
-                        self.menu.selected_control_row = 10 + cur;
-                    } else {
-                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
-                        self.menu.selected_audio_hud_row = 7 + (cur - 2);
+                let _ = self.menu.persist_controls_ini();
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+                let cmd = self.menu.apply_controls_cmd();
+                return self.execute_menu_command_headless(cmd);
+            }
+            PauseOptionsPage::Pacenotes => {
+                match cur {
+                    0 => self.menu.hud_config.show_pacenotes = !self.menu.hud_config.show_pacenotes,
+                    1 => {
+                        self.menu.hud_config.show_pacenote_distance =
+                            !self.menu.hud_config.show_pacenote_distance;
+                    }
+                    2 => {
+                        self.menu.hud_config.show_pacenote_countdown =
+                            !self.menu.hud_config.show_pacenote_countdown;
+                    }
+                    3 => self.menu.hud_config.show_timer = !self.menu.hud_config.show_timer,
+                    4 => {
+                        self.menu.hud_config.show_checkpoint_times =
+                            !self.menu.hud_config.show_checkpoint_times;
+                    }
+                    5 => {
+                        self.menu.hud_config.show_3d_pacenotes =
+                            !self.menu.hud_config.show_3d_pacenotes;
+                    }
+                    6 => {
+                        let cur_n = i32::from(self.menu.hud_config.pacenote_stack_count);
+                        self.menu.hud_config.pacenote_stack_count =
+                            (cur_n + dir).clamp(1, 4) as u8;
+                    }
+                    _ => {
+                        let next = (self.menu.pacenote_lead_s + dir as f32 * 0.25).clamp(0.05, 8.0);
+                        self.menu.pacenote_lead_s = (next * 20.0).round() / 20.0;
+                        self.menu.save_active_profile();
                     }
                 }
-                PauseOptionsPage::Controls => {
-                    self.menu.controls_sub_page = crate::menu::ControlsSubPage::CameraFfbFilters;
-                    self.menu.selected_camera_ffb_row = if cur < 4 { 5 + cur } else { 17 + (cur - 4) };
-                }
-                PauseOptionsPage::Hub => {}
-            }
-            let cmd = self.menu.handle_key_legacy_direct(code, true);
-            self.menu.active_tab = prev_tab;
-            self.menu.controls_sub_page = prev_sub;
-            if !matches!(cmd, MenuCommand::None) {
+                let _ = self.menu.persist_controls_ini();
                 self.play_ui_sfx(UiSfxKind::CursorDown);
+                let cmd = self.menu.apply_controls_cmd();
+                return self.execute_menu_command_headless(cmd);
             }
-            return self.execute_menu_command_headless(cmd);
+            PauseOptionsPage::ReplayCamera => {
+                match cur {
+                    0 => self.cycle_replay_camera(),
+                    1 => {
+                        self.menu.camera_settings.angle_deg =
+                            (self.menu.camera_settings.angle_deg.round() + dir as f32)
+                                .clamp(10.0, 16.0);
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                    2 => {
+                        self.menu.camera_settings.view_angle_deg =
+                            ((self.menu.camera_settings.view_angle_deg * 5.0).round()
+                                + dir as f32)
+                                .clamp(45.0, 60.0)
+                                / 5.0;
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                    _ => {
+                        self.menu.camera_settings.radius_m =
+                            ((self.menu.camera_settings.radius_m * 10.0).round() + dir as f32)
+                                .clamp(30.0, 70.0)
+                                / 10.0;
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                }
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+                self.evaluate_active_camera_snapshot();
+                return false;
+            }
+            PauseOptionsPage::ReplayTelemetry => {
+                match cur {
+                    0 => {
+                        if let Some(rrig) = self.replay_rig.as_mut() {
+                            rrig.show_hud = !rrig.show_hud;
+                            rrig.dash_mode = if rrig.show_hud {
+                                if self.menu.hud_config.digidash_full {
+                                    HudDashMode::Digidash
+                                } else {
+                                    HudDashMode::Minidash
+                                }
+                            } else {
+                                HudDashMode::Off
+                            };
+                        }
+                    }
+                    _ => {
+                        let gc = &mut self.menu.display_plugins.gauger_config;
+                        gc.visible_in_replays = !gc.visible_in_replays;
+                        if gc.visible_in_replays {
+                            gc.plugin_enable = true;
+                        }
+                        let _ = self.menu.persist_controls_ini();
+                    }
+                }
+                self.play_ui_sfx(UiSfxKind::CursorDown);
+                let cmd = self.menu.apply_controls_cmd();
+                return self.execute_menu_command_headless(cmd);
+            }
+            PauseOptionsPage::Audio | PauseOptionsPage::ForceFeedback => {
+                let prev_tab = self.menu.active_tab;
+                let prev_sub = self.menu.controls_sub_page;
+                self.menu.active_tab = MenuTab::Controls;
+                match page {
+                    PauseOptionsPage::Audio => {
+                        self.menu.controls_sub_page = crate::menu::ControlsSubPage::AudioAndHud;
+                        const PAUSE_AUDIO_ROWS: [usize; 6] = [0, 1, 2, 4, 5, 6];
+                        self.menu.selected_audio_hud_row = PAUSE_AUDIO_ROWS[cur.min(5)];
+                    }
+                    PauseOptionsPage::ForceFeedback => {
+                        self.menu.controls_sub_page =
+                            crate::menu::ControlsSubPage::CameraFfbFilters;
+                        self.menu.selected_camera_ffb_row = 5 + cur.min(3);
+                    }
+                    _ => {}
+                }
+                let cmd = self.menu.handle_key_legacy_direct(code, true);
+                self.menu.active_tab = prev_tab;
+                self.menu.controls_sub_page = prev_sub;
+                if !matches!(cmd, MenuCommand::None) {
+                    self.play_ui_sfx(UiSfxKind::CursorDown);
+                }
+                return self.execute_menu_command_headless(cmd);
+            }
+            PauseOptionsPage::Hub
+            | PauseOptionsPage::ControllerHub
+            | PauseOptionsPage::ControllerSetup => {}
         }
         false
     }
@@ -16118,8 +16389,9 @@ impl ViewerApp {
                 matches!(
                     self.menu.retail_fe.current_page(),
                     crate::retail_frontend::RetailPageId::OptionsKeyBindings
-                        | crate::retail_frontend::RetailPageId::OptionsSimRig
-                        | crate::retail_frontend::RetailPageId::OptionsCameraFfb
+                        | crate::retail_frontend::RetailPageId::OptionsFilterHub
+                        | crate::retail_frontend::RetailPageId::OptionsFilterEditor { .. }
+                        | crate::retail_frontend::RetailPageId::OptionsForceFeedback
                         | crate::retail_frontend::RetailPageId::PluginHost { plugin_idx: 1..=4 }
                 )
             } else {
@@ -19605,10 +19877,11 @@ impl ViewerApp {
                 // In-Stage Pause Menu / Clean Freeze modal keyboard navigation (`D1-5`).
                 if self.pause_menu_open {
                     if repeat
-                        && matches!(
-                            code,
-                            KeyCode::Enter | KeyCode::Space | KeyCode::Escape | KeyCode::Tab
-                        )
+                        && (self.menu.awaiting_rebind.is_some()
+                            || matches!(
+                                code,
+                                KeyCode::Enter | KeyCode::Space | KeyCode::Escape | KeyCode::Tab
+                            ))
                     {
                         return false;
                     }
@@ -20880,7 +21153,14 @@ impl ApplicationHandler for ViewerApp {
                             if let Some(idx) = hit_idx {
                                 if self.pause_options_page.is_some() {
                                     self.pause_options_selected = idx;
-                                    let key = if self.pause_options_page == Some(PauseOptionsPage::Hub) {
+                                    let key = if matches!(
+                                        self.pause_options_page,
+                                        Some(
+                                            PauseOptionsPage::Hub
+                                                | PauseOptionsPage::ControllerHub
+                                                | PauseOptionsPage::ControllerSetup
+                                        )
+                                    ) {
                                         KeyCode::Enter
                                     } else if let Some((_, frac)) =
                                         retail_pause_slider_fraction(ui_vp, (mx, my), &overlay)
@@ -28829,6 +29109,11 @@ mod tests {
                     RplControlFrame {
                         throttle: 1.0,
                         steer,
+                        flags: if i == 0 {
+                            rbr_formats::replay::RPL_FLAG_SHIFT_UP
+                        } else {
+                            0
+                        },
                         ..RplControlFrame::default()
                     },
                     [0.0; 3],
@@ -38769,18 +39054,20 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         app.menu.open = false;
         app.pause_menu_open = true;
 
-        // 1. `GM[1]` Quick Rally Pause (`0x0056eb40..0x0056edf0`, `T4A-V-4`): 6 items including
-        //    Restart Stage, Call For Help, Options, Exit To Main Menu — NO `QuitDesktop` row!
+        // 1. `GM[1]` Quick Rally Pause (`0x0056eb40..0x0056edf0`): exact 5 retail items
+        //    `RESUME`, `HELPCALL`, `OPTIONS`, `RESTART`, `EXIT2MM` — NO Pacenote Editor or QuitDesktop!
         app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
         let qr_actions = app.active_pause_actions();
-        assert_eq!(qr_actions.len(), 6);
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage));
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::CallForHelp));
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::Options));
-        assert!(qr_actions.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu));
-        assert!(
-            !qr_actions.iter().any(|(a, _)| *a == super::PauseAction::QuitDesktop),
-            "GM[1] Quick Rally Pause must not expose QuitDesktop"
+        assert_eq!(qr_actions.len(), 5);
+        assert_eq!(
+            qr_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+            vec![
+                super::PauseAction::Resume,
+                super::PauseAction::CallForHelp,
+                super::PauseAction::Options,
+                super::PauseAction::RestartStage,
+                super::PauseAction::ExitToMainMenu,
+            ]
         );
 
         let ov = app.build_pause_overlay().expect("retail pause overlay");
@@ -38794,31 +39081,41 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         );
         assert_eq!(hit_opt, Some(2));
 
-        // 2. `GM[2]` Rally Season Pause (`0x0056c360`): MUST hide Restart Stage and Exit To Main Menu!
+        // 2. `GM[2]` Rally Season Pause (`RBR!0x0056ee00`): exact 4 retail items
+        //    `RESUME`, `HELPCALL`, `OPTIONS`, `RETIRE` (`0x0056ef5a -> 0x005b7be0`).
+        //    MUST hide Restart Stage, Exit To Main Menu, and non-retail Pacenote Editor!
         app.menu.active_run_mode = super::ActiveRunMode::RallyCampaign;
         let camp_actions = app.active_pause_actions();
-        assert_eq!(camp_actions.len(), 5);
-        assert!(
-            !camp_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage),
-            "GM[2] Rally Season Pause must hide Restart Stage"
+        assert_eq!(camp_actions.len(), 4);
+        assert_eq!(
+            camp_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+            vec![
+                super::PauseAction::Resume,
+                super::PauseAction::CallForHelp,
+                super::PauseAction::Options,
+                super::PauseAction::RetireFromStage,
+            ]
         );
-        assert!(
-            !camp_actions.iter().any(|(a, _)| *a == super::PauseAction::ExitToMainMenu),
-            "GM[2] Rally Season Pause must hide Exit To Main Menu"
-        );
-        assert!(camp_actions.iter().any(|(a, _)| *a == super::PauseAction::RetireFromStage));
 
-        // 3. `GM[43/46]` Rally School Pause: MUST hide Call For Help!
+        // 3. `GM[43/46]` Rally School Pause (`RBR!0x005a5850`): exact retail order
+        //    `RESUME`, `TRYAGAIN` (`RestartStage`), `OPTIONS`, `QUITSCHOOL` (`ExitToMainMenu`).
         app.menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
         let school_actions = app.active_pause_actions();
         assert_eq!(school_actions.len(), 4);
-        assert!(
-            !school_actions.iter().any(|(a, _)| *a == super::PauseAction::CallForHelp),
-            "GM[43/46] Rally School Pause must hide Call For Help"
+        assert_eq!(
+            school_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+            vec![
+                super::PauseAction::Resume,
+                super::PauseAction::RestartStage,
+                super::PauseAction::Options,
+                super::PauseAction::ExitToMainMenu,
+            ]
         );
-        assert!(school_actions.iter().any(|(a, _)| *a == super::PauseAction::RestartStage));
 
-        // 4. In-game Pause Options (`GM[5]` Hub -> `GM[7]` Audio): mutates live `audio_mixer.engine` while staying paused!
+        // 4. In-game Pause Options (`GM[5]` exact 4 items without `BACK` -> `GM[6]` Screen exact 2 items,
+        //    `GM[7]` Audio exact 6 items without `MUS_VOL`, `GM[9]` Pacenotes exact 8 items without Voice Pack,
+        //    `GM[8]` ControllerHub exact 2 items -> `GM[11]` ForceFeedback exact 4 items with ZERO Gears,
+        //    and `CONT_CONFIG` live mid-stage keybinding remapping)!
         app.menu.active_run_mode = super::ActiveRunMode::SingleStage;
         let opt_idx = app
             .active_pause_actions()
@@ -38827,7 +39124,22 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             .expect("Options action");
         assert!(!app.activate_pause_menu_choice_headless(opt_idx));
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Hub));
-        // Select row 1 ("AUDIO MIXER") -> Enter -> pushes `GM[7]` Audio subpage (`6` rows, excluding `MUS_VOL`, `T4A-V-4`).
+        let ov_hub = app.build_pause_overlay().expect("pause options hub overlay");
+        let hub_items = &ov_hub.options_panel.as_ref().unwrap().items;
+        assert_eq!(hub_items.len(), 4, "GM[5] Pause Options Hub must have exact 4 retail items (no BACK)");
+
+        // `GM[6]` Screen: exact 2 items (`DIGIDASH`, `DIGIDASH_SZ`)
+        app.pause_options_page = Some(super::PauseOptionsPage::Screen);
+        let ov_scr = app.build_pause_overlay().expect("pause options screen overlay");
+        let scr_items = &ov_scr.options_panel.as_ref().unwrap().items;
+        assert_eq!(scr_items.len(), 2, "GM[6] Pause Screen must have exact 2 retail items (DIGIDASH, DIGIDASH_SZ)");
+        let dash_before = app.menu.hud_config.show_dash;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowRight));
+        assert_eq!(app.menu.hud_config.show_dash, !dash_before);
+        app.pause_options_page = Some(super::PauseOptionsPage::Hub);
+        app.pause_options_selected = 0;
+
+        // Select row 1 ("AUDIO") -> Enter -> pushes `GM[7]` Audio subpage (`6` rows, excluding `MUS_VOL`, `T4A-V-4`).
         assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowDown));
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
         assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::Audio));
@@ -38865,12 +39177,65 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(!app.handle_pause_options_key_headless(KeyCode::Escape));
         assert_eq!(app.pause_options_page, None);
 
-        // 5. `T4A-V-4`: Pause Options Pacenotes Enter cycles Voice Pack without closing pause/menu!
+        // 5. `GM[9]` Pause Pacenotes: exact 8 retail items (no Voice Pack/Style), Enter toggles without closing menu;
+        //    `GM[8]` ControllerHub -> `GM[11]` ForceFeedback (exact 4 items, zero Gears) + `CONT_CONFIG` live rebind!
         app.pause_options_page = Some(super::PauseOptionsPage::Pacenotes);
         app.pause_options_selected = 0;
+        let ov_pn = app.build_pause_overlay().expect("pause pacenotes overlay");
+        let pn_items = &ov_pn.options_panel.as_ref().unwrap().items;
+        assert_eq!(pn_items.len(), 8, "GM[9] Pause Pacenotes must have exact 8 retail items");
+        assert!(
+            !pn_items.iter().any(|it| it.label.contains("VOICE") || it.label.contains("STYLE")),
+            "GM[9] Pause Pacenotes must not include RSF Voice Pack or Callout Style"
+        );
         app.menu.open = true;
         assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
-        assert!(app.menu.open, "Enter on Pause Pacenotes Voice Pack must not close menu");
+        assert!(app.menu.open, "Enter on Pause Pacenotes must not close menu");
+
+        app.pause_options_page = Some(super::PauseOptionsPage::ControllerHub);
+        app.pause_options_selected = 0;
+        let ov_ch = app.build_pause_overlay().expect("pause controller hub");
+        assert_eq!(ov_ch.options_panel.as_ref().unwrap().items.len(), 2);
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ForceFeedback));
+        let ov_ffb = app.build_pause_overlay().expect("pause ffb overlay");
+        let ffb_items = &ov_ffb.options_panel.as_ref().unwrap().items;
+        assert_eq!(ffb_items.len(), 4, "GM[11] Pause FFB must have exact 4 retail rows (no Gears!)");
+        assert!(
+            !ffb_items.iter().any(|it| it.label.contains("TRANSMISSION") || it.label.contains("GEAR")),
+            "GM[11] Pause FFB must never leak Gears rows"
+        );
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Escape));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ControllerHub));
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowDown));
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.pause_options_page, Some(super::PauseOptionsPage::ControllerSetup));
+        let ov_cs = app.build_pause_overlay().expect("pause controller setup");
+        assert_eq!(
+            ov_cs.options_panel.as_ref().unwrap().items.len(),
+            rbr_formats::profile::BindAction::ALL.len()
+        );
+        // Live mid-stage rebind: Enter starts capture, KeyJ binds Throttle, Escape pops back to ControllerHub!
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.menu.awaiting_rebind, Some(rbr_formats::profile::BindAction::Throttle));
+        assert!(!app.handle_pause_options_key_headless(KeyCode::KeyJ));
+        assert_eq!(app.menu.awaiting_rebind, None);
+        assert_eq!(app.menu.bindings.get(rbr_formats::profile::BindAction::Throttle), "KeyJ");
+        // Replay Camera (`GM[28]` 4 items: CH_CAM, CAM_ANGLE, VW_ANGLE, CAM_RADIUS) & Replay Telemetry (`GM[10]` 2 items).
+        app.pause_options_page = Some(super::PauseOptionsPage::ReplayCamera);
+        app.pause_options_selected = 1; // CAM_ANGLE
+        let ov_rc = app.build_pause_overlay().expect("pause replay camera overlay");
+        assert_eq!(ov_rc.options_panel.as_ref().unwrap().items.len(), 4);
+        let ang_before = app.menu.camera_settings.angle_deg;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::ArrowRight));
+        assert!((app.menu.camera_settings.angle_deg - (ang_before + 1.0).min(16.0)).abs() < 1e-3);
+        app.pause_options_page = Some(super::PauseOptionsPage::ReplayTelemetry);
+        app.pause_options_selected = 1; // C_TELEMETRY
+        let ov_rt = app.build_pause_overlay().expect("pause replay telemetry overlay");
+        assert_eq!(ov_rt.options_panel.as_ref().unwrap().items.len(), 2);
+        let ctel_before = app.menu.display_plugins.gauger_config.visible_in_replays;
+        assert!(!app.handle_pause_options_key_headless(KeyCode::Enter));
+        assert_eq!(app.menu.display_plugins.gauger_config.visible_in_replays, !ctel_before);
         app.pause_options_page = None;
         app.menu.open = false;
 

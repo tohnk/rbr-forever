@@ -1336,11 +1336,10 @@ impl LauncherMenu {
         };
         let gear_settings: RbrGearSettings = if saved_extras.has_options_section {
             saved_extras.gear_settings
+        } else if let Some(g) = binary_prof.as_ref().and_then(|bp| bp.gears) {
+            g
         } else {
-            binary_prof
-                .as_ref()
-                .and_then(|bp| bp.gears)
-                .unwrap_or_default()
+            active_prof.gear_settings
         };
         if saved_extras.has_options_section {
             rbr_ini_settings.render_quality = saved_extras.render_quality;
@@ -3579,11 +3578,13 @@ impl LauncherMenu {
         let style = self.active_pacenote_style();
         let lead = self.pacenote_lead_s;
         let pref_cam = self.restore_player_camera_mode(0);
+        let gears = self.gear_settings;
         if let Some(p) = self.profiles.get_mut(self.selected_profile) {
             p.voice_pack = voice;
             p.pacenote_style = style;
             p.pacenote_lead_s = lead;
             p.preferred_camera_mode = pref_cam;
+            p.gear_settings = gears;
             let pro_path = self
                 .saves_dir
                 .join("profiles")
@@ -6605,6 +6606,7 @@ impl LauncherMenu {
                                     .position(|s| s.eq_ignore_ascii_case(&p.pacenote_style))
                                     .unwrap_or(0);
                                 self.pacenote_lead_s = p.pacenote_lead_s;
+                                self.gear_settings = p.gear_settings;
                                 self.player_preferred_cameras[0] =
                                     if matches!(p.preferred_camera_mode, 1 | 3 | 4 | 5) {
                                         p.preferred_camera_mode
@@ -7436,15 +7438,19 @@ impl LauncherMenu {
                     }
                     CAM_FFB_ROW_DEF_GEARS => {
                         self.gear_settings.auto_gears = !self.gear_settings.auto_gears;
+                        self.save_active_profile();
                     }
                     CAM_FFB_ROW_NEUTRAL_LOCK => {
                         self.gear_settings.neutral_lock = !self.gear_settings.neutral_lock;
+                        self.save_active_profile();
                     }
                     CAM_FFB_ROW_CLUTCH_HELP => {
                         self.gear_settings.clutch_help = !self.gear_settings.clutch_help;
+                        self.save_active_profile();
                     }
                     CAM_FFB_ROW_GEAR_PROT => {
                         self.gear_settings.gear_protection = !self.gear_settings.gear_protection;
+                        self.save_active_profile();
                     }
                     CAM_FFB_ROW_ENABLE_FILTERS => {
                         self.rbr_ini_settings.enable_filters = !self.rbr_ini_settings.enable_filters;
@@ -13582,6 +13588,34 @@ fn load_saved_controls(
         {
             filter.steer_axis.max_speed_fade_speed = v.clamp(0.0, 55.5556);
         }
+        for (prefix, ch) in [
+            ("throttle", &mut filter.throttle_axis),
+            ("footbrake", &mut filter.footbrake_axis),
+            ("handbrake", &mut filter.handbrake_axis),
+            ("clutch", &mut filter.clutch_axis),
+        ] {
+            if let Some(v) = sec.get_f32(&format!("{prefix}_curve_c2"))
+                && v.is_finite()
+            {
+                ch.set_curve_coeff(1, v.clamp(0.0, 1.0));
+            }
+            if let Some(v) = sec.get_f32(&format!("{prefix}_curve_c3"))
+                && v.is_finite()
+            {
+                ch.set_curve_coeff(2, v.clamp(0.0, 1.0));
+            }
+            ch.parabolic = ch.curve_c2 > 0.0 || ch.curve_c3 > 0.0;
+            if let Some(v) = sec.get_f32(&format!("{prefix}_rise_rate"))
+                && v.is_finite()
+            {
+                ch.rise_rate = v.clamp(0.0, 10.0);
+            }
+            if let Some(v) = sec.get_f32(&format!("{prefix}_fall_rate"))
+                && v.is_finite()
+            {
+                ch.fall_rate = v.clamp(0.0, 10.0);
+            }
+        }
     }
     let mut controls_ini_authored_dz = false;
     let mut controls_ini_authored_dz_threshold = false;
@@ -13759,8 +13793,30 @@ fn save_controls(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(String::new, |name| format!("[PROFILE]\nactive_profile = {name}\n\n"));
+    let pedal_filters_ini = format!(
+        "throttle_curve_c2 = {:.3}\nthrottle_curve_c3 = {:.3}\nthrottle_rise_rate = {:.3}\nthrottle_fall_rate = {:.3}\n\
+         footbrake_curve_c2 = {:.3}\nfootbrake_curve_c3 = {:.3}\nfootbrake_rise_rate = {:.3}\nfootbrake_fall_rate = {:.3}\n\
+         handbrake_curve_c2 = {:.3}\nhandbrake_curve_c3 = {:.3}\nhandbrake_rise_rate = {:.3}\nhandbrake_fall_rate = {:.3}\n\
+         clutch_curve_c2 = {:.3}\nclutch_curve_c3 = {:.3}\nclutch_rise_rate = {:.3}\nclutch_fall_rate = {:.3}",
+        f.throttle_axis.curve_c2,
+        f.throttle_axis.curve_c3,
+        f.throttle_axis.rise_rate,
+        f.throttle_axis.fall_rate,
+        f.footbrake_axis.curve_c2,
+        f.footbrake_axis.curve_c3,
+        f.footbrake_axis.rise_rate,
+        f.footbrake_axis.fall_rate,
+        f.handbrake_axis.curve_c2,
+        f.handbrake_axis.curve_c3,
+        f.handbrake_axis.rise_rate,
+        f.handbrake_axis.fall_rate,
+        f.clutch_axis.curve_c2,
+        f.clutch_axis.curve_c3,
+        f.clutch_axis.rise_rate,
+        f.clutch_axis.fall_rate,
+    );
     let text = format!(
-        "[UI]\nlanguage = {}\n\n{}[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n{}[AI]\ntheme = {}\ndifficulty = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n{}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
         locale.ext(),
         profile_section,
         safe_theme,
@@ -13777,6 +13833,7 @@ fn save_controls(
         u8::from(f.steer_axis.parabolic),
         f.steer_axis.max_speed_fade,
         f.steer_axis.max_speed_fade_speed,
+        pedal_filters_ini,
         u8::from(ffb.enabled),
         u8::from(ffb.autocenter),
         ffb.gain,

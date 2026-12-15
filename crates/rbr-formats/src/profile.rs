@@ -1335,6 +1335,8 @@ pub struct DriverProfile {
     /// Persisted retail onboard/chase preferred camera mode (`{1=Chase, 3=Bumper, 4=Bonnet, 5=Cockpit}`,
     /// `RBR!0x00566340`, default `4`).
     pub preferred_camera_mode: u8,
+    /// Per-profile gearbox & transmission settings (`RAEG` `'GEAR'` chunk, `RBR!0x00589080`).
+    pub gear_settings: RbrGearSettings,
     /// Car & stage unlock flags (`1` = unlocked).
     pub unlocked_mask: [u8; PROFILE_UNLOCK_SLOT_COUNT],
     /// Pending newly unlocked item IDs queued by `unlock_item` (`RBR!0x0059a250`, `[esi+0x11c0]`).
@@ -1393,6 +1395,7 @@ impl DriverProfile {
             total_distance_km: 0.0,
             school_medals,
             preferred_camera_mode: 4,
+            gear_settings: RbrGearSettings::default(),
             unlocked_mask,
             pending_unlock_ids: Vec::new(),
             source_path: None,
@@ -1541,6 +1544,10 @@ impl DriverProfile {
              UnlockedCount = {}\n\
              UnlockedItems = {}\n\
              PreferredCameraMode = {}\n\
+             GearAuto = {}\n\
+             GearNeutralLock = {}\n\
+             GearClutchHelp = {}\n\
+             GearProtection = {}\n\
              SchoolMedals = {}\n",
             self.name,
             u8::from(self.mulligatawny_unlocked),
@@ -1561,6 +1568,10 @@ impl DriverProfile {
             } else {
                 4
             },
+            u8::from(self.gear_settings.auto_gears),
+            u8::from(self.gear_settings.neutral_lock),
+            u8::from(self.gear_settings.clutch_help),
+            u8::from(self.gear_settings.gear_protection),
             medals_csv,
         );
         crate::ini::write_atomic_bytes(path, out.as_bytes())
@@ -1578,6 +1589,9 @@ impl DriverProfile {
         // and player 0 default camera mode from binary `.rbr` profiles.
         if let Some(pn) = parsed.pacenotes {
             prof.pacenote_lead_s = pn.callout_lead_s;
+        }
+        if let Some(gears) = parsed.gears {
+            prof.gear_settings = gears;
         }
         if let Ok(mode) = u8::try_from(parsed.player_camera_modes[0])
             && matches!(mode, 1 | 3 | 4 | 5)
@@ -1637,6 +1651,18 @@ impl DriverProfile {
             && matches!(mode, 1 | 3 | 4 | 5)
         {
             prof.preferred_camera_mode = mode;
+        }
+        if let Some(v) = sec.get_bool("GearAuto") {
+            prof.gear_settings.auto_gears = v;
+        }
+        if let Some(v) = sec.get_bool("GearNeutralLock") {
+            prof.gear_settings.neutral_lock = v;
+        }
+        if let Some(v) = sec.get_bool("GearClutchHelp") {
+            prof.gear_settings.clutch_help = v;
+        }
+        if let Some(v) = sec.get_bool("GearProtection") {
+            prof.gear_settings.gear_protection = v;
         }
         if let Some(csv) = sec.get_unquoted("UnlockedItems") {
             for tok in csv.split(',') {

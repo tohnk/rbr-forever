@@ -3217,6 +3217,29 @@ pub struct InputFilterConfig {
     pub steer_digital: InputFilterChannelConfig,
     pub steer_stick: InputFilterChannelConfig,
     pub steer_axis: InputFilterChannelConfig,
+    /// Per-pedal filter channels (`FE[116]` `RBR!0x0055d220` + NGP `EHANDBRAKE`/`CLUTCH`).
+    pub throttle_axis: InputFilterChannelConfig,
+    pub footbrake_axis: InputFilterChannelConfig,
+    pub handbrake_axis: InputFilterChannelConfig,
+    pub clutch_axis: InputFilterChannelConfig,
+}
+
+impl InputFilterConfig {
+    /// Retail linear neutral pedal channel (`RBR!0x0048bb70`: `c1 = 1.0, c2 = 0.0, c3 = 0.0`).
+    #[must_use]
+    pub const fn default_pedal_channel() -> InputFilterChannelConfig {
+        InputFilterChannelConfig {
+            active: true,
+            parabolic: false,
+            curve_c1: 1.0,
+            curve_c2: 0.0,
+            curve_c3: 0.0,
+            rise_rate: 0.0,
+            fall_rate: 0.0,
+            max_speed_fade: 0.0,
+            max_speed_fade_speed: 0.0,
+        }
+    }
 }
 
 impl Default for InputFilterConfig {
@@ -3265,6 +3288,10 @@ impl Default for InputFilterConfig {
                 max_speed_fade: 0.3,
                 max_speed_fade_speed: 35.0,
             },
+            throttle_axis: Self::default_pedal_channel(),
+            footbrake_axis: Self::default_pedal_channel(),
+            handbrake_axis: Self::default_pedal_channel(),
+            clutch_axis: Self::default_pedal_channel(),
         }
     }
 }
@@ -3330,6 +3357,26 @@ pub fn parse_input_filter_ini(doc: &IniDoc) -> InputFilterConfig {
             .get_f32("MaxSpeedFadeSpeed")
             .filter(|v| v.is_finite())
             .unwrap_or(cfg.steer_axis.max_speed_fade_speed);
+    }
+
+    for (sec_name, ch) in [
+        ("THROTTLE::AXIS", &mut cfg.throttle_axis),
+        ("FOOTBRAKE::AXIS", &mut cfg.footbrake_axis),
+        ("HANDBRAKE::AXIS", &mut cfg.handbrake_axis),
+        ("CLUTCH::AXIS", &mut cfg.clutch_axis),
+    ] {
+        if let Some(sec) = doc.section(sec_name) {
+            ch.active = sec.get_bool("Active").unwrap_or(ch.active);
+            ch.parabolic = sec.get_bool("Parabolic").unwrap_or(ch.parabolic);
+            ch.rise_rate = sec
+                .get_f32("RiseRate")
+                .filter(|v| v.is_finite())
+                .unwrap_or(ch.rise_rate);
+            ch.fall_rate = sec
+                .get_f32("FallRate")
+                .filter(|v| v.is_finite())
+                .unwrap_or(ch.fall_rate);
+        }
     }
 
     cfg

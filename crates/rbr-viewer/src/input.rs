@@ -2215,6 +2215,8 @@ pub struct InputManager {
     kb_steer_state: f32,
     /// Filtered analog gamepad stick steering state (`-1.0` right .. `+1.0` left).
     pad_steer_state: f32,
+    /// Per-pedal filter smoothing state (`[throttle, brake, handbrake, clutch]`, `FE[116]`).
+    pedal_filter_states: [f32; 4],
     /// Continuous USB H-shifter gate state tracker (auto-returns to Neutral on release).
     hshifter: HShifterGateTracker,
     /// Tracks whether the OS window currently has focus; when `false`, HID events are drained
@@ -2327,6 +2329,7 @@ impl InputManager {
                 bindings: ControlBindings::default(),
                 kb_steer_state: 0.0,
                 pad_steer_state: 0.0,
+                pedal_filter_states: [0.0; 4],
                 hshifter: HShifterGateTracker::default(),
                 window_focused: true,
                 constant_force: ConstantForceController::disconnected(),
@@ -2395,6 +2398,7 @@ impl InputManager {
                 bindings: ControlBindings::default(),
                 kb_steer_state: 0.0,
                 pad_steer_state: 0.0,
+                pedal_filter_states: [0.0; 4],
                 hshifter: HShifterGateTracker::default(),
                 window_focused: true,
                 constant_force,
@@ -2445,6 +2449,7 @@ impl InputManager {
                         bindings: ControlBindings::default(),
                         kb_steer_state: 0.0,
                         pad_steer_state: 0.0,
+                        pedal_filter_states: [0.0; 4],
                         hshifter: HShifterGateTracker::default(),
                         window_focused: true,
                         constant_force,
@@ -2481,6 +2486,7 @@ impl InputManager {
                         bindings: ControlBindings::default(),
                         kb_steer_state: 0.0,
                         pad_steer_state: 0.0,
+                        pedal_filter_states: [0.0; 4],
                         hshifter: HShifterGateTracker::default(),
                         window_focused: true,
                         constant_force,
@@ -2648,6 +2654,7 @@ impl InputManager {
     pub fn reset_steering_state(&mut self) {
         self.kb_steer_state = 0.0;
         self.pad_steer_state = 0.0;
+        self.pedal_filter_states = [0.0; 4];
     }
 
     #[cfg(test)]
@@ -4073,12 +4080,39 @@ impl InputManager {
         let kb_ignition =
             driving_keys_active && held(BindAction::IgnitionStarter, KeyCode::KeyX);
 
+        let raw_throttle = pad_throttle.max(kb_throttle);
+        let raw_brake = pad_brake.max(kb_brake);
+        let raw_handbrake = pad_handbrake.max(kb_handbrake);
+        let raw_clutch = pad_clutch.max(kb_clutch);
+        // Apply per-pedal retail/NGP `FE[116]` input filters (`CURVE1`, `CURVE2`, `I_RISERATE`,
+        // `I_FALLRATE`; exact 1:1 passthrough under linear default `c1=1, c2=0, c3=0, rise=0, fall=0`).
+        self.pedal_filter_states[0] = self
+            .filter
+            .throttle_axis
+            .step(raw_throttle, self.pedal_filter_states[0], 0.0, dt_clamped)
+            .clamp(0.0, 1.0);
+        self.pedal_filter_states[1] = self
+            .filter
+            .footbrake_axis
+            .step(raw_brake, self.pedal_filter_states[1], 0.0, dt_clamped)
+            .clamp(0.0, 1.0);
+        self.pedal_filter_states[2] = self
+            .filter
+            .handbrake_axis
+            .step(raw_handbrake, self.pedal_filter_states[2], 0.0, dt_clamped)
+            .clamp(0.0, 1.0);
+        self.pedal_filter_states[3] = self
+            .filter
+            .clutch_axis
+            .step(raw_clutch, self.pedal_filter_states[3], 0.0, dt_clamped)
+            .clamp(0.0, 1.0);
+
         let inputs = CarInputs {
-            throttle: pad_throttle.max(kb_throttle),
-            brake: pad_brake.max(kb_brake),
+            throttle: self.pedal_filter_states[0],
+            brake: self.pedal_filter_states[1],
             steer,
-            handbrake: pad_handbrake.max(kb_handbrake),
-            clutch: pad_clutch.max(kb_clutch),
+            handbrake: self.pedal_filter_states[2],
+            clutch: self.pedal_filter_states[3],
             auto_shift,
             manual_clutch,
             direct_gear,

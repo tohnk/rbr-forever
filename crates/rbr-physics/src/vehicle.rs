@@ -4391,7 +4391,9 @@ mod snapshot_tests {
             Vec3::new(0.0, 0.0, 0.2),
             Vec3::NEG_Y,
         );
-        // Accelerate to ~10 m/s in 1st gear.
+        // Accelerate to ~10 m/s in 1st gear (explicitly engaged from retail Neutral spawn).
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
         for _ in 0..300 {
             sim.step_fixed_once(
                 &stage,
@@ -4471,6 +4473,8 @@ mod snapshot_tests {
         for _ in 0..120 {
             sim_wot.step_fixed_once(&stage, CarInputs::default());
         }
+        sim_wot.powertrain.current_gear = 2;
+        sim_wot.powertrain.target_gear = 2;
         sim_wot.state.angular_vel_phys = Vec3::ZERO;
         for _ in 0..30 {
             sim_wot.step_fixed_once(
@@ -6736,8 +6740,12 @@ mod snapshot_tests {
             Vec3::NEG_Y,
         );
         assert_eq!(
-            sim.state.trans_gear_pinion_teeth, 12,
-            "R1-A2-2: VehicleSim::new must sync 1st-gear pinion teeth immediately (got {})",
+            sim.state.gear_idx, 1,
+            "CDriveState::ctor (0x005057f8) initializes gearbox in Neutral (1)"
+        );
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 0,
+            "R1-A2-2: Neutral spawn reports 0 gear pinion teeth (got {})",
             sim.state.trans_gear_pinion_teeth
         );
         assert_eq!(
@@ -6745,12 +6753,20 @@ mod snapshot_tests {
             "R1-A2-2: VehicleSim::new must sync final-drive pinion teeth immediately (got {})",
             sim.state.trans_final_drive_pinion_teeth
         );
+        // Engaging 1st gear immediately syncs 1st-gear pinion teeth (`12`), and reset restores Neutral (`0`).
+        sim.powertrain.current_gear = 2;
+        sim.powertrain.target_gear = 2;
+        sim.step_fixed_once(&stage, CarInputs::default());
+        assert_eq!(
+            sim.state.trans_gear_pinion_teeth, 12,
+            "R1-A2-2: 1st gear must sync 12 pinion teeth"
+        );
         sim.state.trans_gear_pinion_teeth = 99;
         sim.state.trans_final_drive_pinion_teeth = 99;
         sim.reset(&stage);
         assert_eq!(
-            sim.state.trans_gear_pinion_teeth, 12,
-            "R1-A2-2: VehicleSim::reset must re-sync 1st-gear pinion teeth"
+            sim.state.trans_gear_pinion_teeth, 0,
+            "R1-A2-2: VehicleSim::reset restores Neutral (0 gear pinion teeth)"
         );
         assert_eq!(
             sim.state.trans_final_drive_pinion_teeth, 63,
