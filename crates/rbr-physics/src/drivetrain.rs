@@ -2678,6 +2678,14 @@ pub struct PowertrainState {
     pub als_backfire_intensity: f32,
     /// Active 4-cylinder ignition mask from `RBR!0x00536ee0` (`NGP!DAT_10185abc = 25.0` RPM 2-stage cut).
     pub cyl_firing: [bool; 4],
+    /// Live per-cylinder effective firing state combining rev-limiter & stochastic/damage misfire
+    /// (`RBR!0x0051850b..0x00518609 -> 0x004b07e7..0x004b0825`, `A3a-O7-4`).
+    pub cyl_stroke_firing: [bool; 4],
+    /// Retail `CDriveState+0x578` gear/clutch topology-dirty flag (`RBR!0x00505834` init `0`,
+    /// set `1` on gear engage `0x00508648` / disengage `0x005085ee` / popout `0x00509196` /
+    /// clutch lock-slip transition `NGP!0x1004743c`, cleared `0` at end of drivetrain step
+    /// `RBR!0x0050a443`, `A2-O7-2`).
+    pub gear_sync_dirty: bool,
     /// Retail per-cylinder head-gasket survival probability (`g_cyl_surv[4]`, `RBR!0x0050d870`).
     pub cyl_gasket_survival: [f32; 4],
     /// Four-stroke cylinder firing stroke accumulator (`rpm / 120 * dt`; `RBR!0x005180d0` `0x5185fe`).
@@ -2730,6 +2738,7 @@ impl PowertrainState {
             combustion_heat_accum_j: 0.0,
             radiator_leak_rate_kg_s: 0.0,
             clutch_slip_dir: 0,
+            gear_sync_dirty: true,
             clutch_engagement: 1.0,
             // Retail `CDriveState::ctor` (`RBR!0x005057f8` `[ebx+0xc] = 1`, `0x00505814` `[esi+0x570] = 1`):
             // stage spawns and restarts initialize the gearbox in Neutral (`1`), allowing automatic
@@ -2795,6 +2804,7 @@ impl PowertrainState {
             als_backfire_active: false,
             als_backfire_intensity: 0.0,
             cyl_firing: [true; 4],
+            cyl_stroke_firing: [true; 4],
             cyl_gasket_survival: [1.0; 4],
             cyl_stroke_accum: 0.0,
             lcg_seed: 0x1234_5678,
@@ -2847,6 +2857,8 @@ impl PowertrainState {
         self.als_backfire_active = false;
         self.als_backfire_intensity = 0.0;
         self.cyl_backfire = [false; 4];
+        self.cyl_firing = [true; 4];
+        self.cyl_stroke_firing = [true; 4];
         self.als_exhaust_energy_j = 0.0;
         self.last_shift_crunched = false;
         self.last_crunch_amplitude = 0.0;
@@ -2902,52 +2914,14 @@ impl PowertrainState {
         self.torque_cut_timer_s = cut_s;
     }
 
-    /// Drops an unsafe shift into Reverse (while moving forward above `3.0 m/s`) cleanly to Neutral.
-    ///
-    /// Exact `RBR!0x005093f2..0x00509475` & `NGP.dll!0x1004740e..0x10047463` (`A2-O3-3`): forces
-    /// Neutral (`[+0x578] = 1`) and jumps past `0x00509210` (`apply_gear_crunch_wear`) without
-    /// subtracting `-0.08` from `gear_health[0]` (preserving `Off`/`Safe` damage immunity).
-    fn reject_reverse_shift(
-        &mut self,
-        _damage: &mut VehicleDamageState,
-        held_gate: bool,
-        pending_passive: bool,
-    ) {
-        let already_rejected = self.last_rejected_gear == Some(0)
-            || (pending_passive && self.pending_reverse_wear_charged);
-        if !already_rejected {
-            self.last_shift_crunched = true;
-            self.last_crunch_amplitude = 1.0;
-        }
-        // Always enforce Neutral if this is a fresh rejection OR another command (such as
-        // `shift_up()` / `select_gear(2)`) moved `current_gear`/`target_gear` away from Neutral
-        // while Reverse stayed held, without resetting `shift_timer_s` when Neutral is already settling.
-        if !already_rejected || self.current_gear != 1 || self.target_gear != 1 {
-            self.target_gear = 1;
-            self.current_gear = 1;
-            self.gear_engaged = false;
-            self.gear_popped_out = false;
-            self.gear_popout_rattle_rads = 0.0;
-            self.shift_timer_s = 0.0;
-            self.shift_crunch_charged = false;
-            self.last_committed_gear = None;
-        }
-        self.pending_reverse_wear_charged = false;
-        if held_gate || self.held_direct_gear == Some(0) {
-            self.last_rejected_gear = Some(0);
-        } else if !pending_passive {
-            self.queued_reverse_rejected_pending_tick = true;
-        }
-    }
-
     /// Unified gear-request admission check shared by held H-shifter (`direct_gear`) and queued
     /// sequential/direct APIs (`select_gear`, `shift_down`).
     ///
     /// Cancels an outgoing pre-disengagement shift back to the currently engaged gear without
-    /// crunch or Reverse lockout, rejects slamming Reverse while moving forward above `3.0 m/s`
-    /// (charging crunch at most once per unbroken physical hold or same-tick queued+held pair, and
-    /// once per standalone queued Reverse attempt), and applies unclutched H-shift mismatch crunch
-    /// at most once per shift.
+    /// crunch, and applies unclutched H-shift mismatch crunch at most once per shift.
+    /// Exact `RBR!0x00506840`/`0x00537ae3` (`A2-O7-6`): direct H-shifter and Neutral->Reverse
+    /// shifts have no fabricated `> 3.0 m/s` lockout (retail `RBR!0x005370a0..0x00537108` guards
+    /// only sequential `1st -> Neutral` at `2.777778 m/s` in `VehicleSim::shift_down`).
     #[allow(clippy::too_many_arguments)]
     pub fn admit_gear_request(
         &mut self,
@@ -2995,25 +2969,16 @@ impl PowertrainState {
             }
             return true;
         }
-        let speed = if car_speed_mps.is_finite() {
-            car_speed_mps
-        } else {
-            0.0
-        };
-        if req_gear == 0 && speed > 3.0 {
-            self.reject_reverse_shift(damage, held_gate, false);
-            return false;
-        }
-        // Only moving the physical gate off Reverse (handled above) or completing engagement into
-        // Reverse disarms `last_rejected_gear`. Admitting a pending shift into Reverse when speed
-        // briefly dips `<= 3.0 m/s` keeps the latch armed AND tags the pending Reverse shift with
-        // `pending_reverse_wear_charged` so releasing the gate at `<= 3.0` and passively crossing
-        // `> 3.0` later does not double-charge wear, while a fresh post-release request still pays.
+        // Exact `RBR!0x00506840` / `0x00537ae3` (`A2-O7-6`): direct H-shifter `direct_gear(0)` and
+        // Neutral->Reverse shifts have no fabricated `3.0 m/s` lockout or wear-exempt Neutral drop
+        // (`RBR!0x005370a0..0x00537108` guards ONLY sequential `1st -> Neutral` at `2.777778 m/s`
+        // when `neutral_lock` is enabled, enforced in `VehicleSim::shift_down`).
+        let _ = car_speed_mps;
         if req_gear != self.target_gear
             || (self.gear_popped_out && (!held_gate || prev_held != Some(req_gear)))
         {
             let mut crunched = false;
-            if held_gate && !auto_clutch && req_gear >= 2 && clutch < 0.45 {
+            if held_gate && !auto_clutch && (req_gear == 0 || req_gear >= 2) && clutch < 0.45 {
                 let target_shaft = omega_driven * cfg.drive.total_ratio(req_gear);
                 let mismatch = (self.engine_omega - target_shaft).abs();
                 if mismatch > 110.0 {
@@ -3033,15 +2998,7 @@ impl PowertrainState {
             self.request_shift(req_gear);
             self.shift_crunch_charged = crunched;
         }
-        if req_gear == 0 {
-            if self.last_rejected_gear == Some(0) {
-                self.pending_reverse_wear_charged = true;
-            } else if !held_gate || prev_held != Some(0) {
-                self.pending_reverse_wear_charged = false;
-            }
-        } else {
-            self.pending_reverse_wear_charged = false;
-        }
+        self.pending_reverse_wear_charged = false;
         true
     }
 
@@ -3066,6 +3023,9 @@ pub struct DrivetrainOutput {
     pub wheel_drive_torque: [f32; 4],
     /// Maximum resistive brake torque available at each wheel (N·m; always >= 0).
     pub wheel_brake_torque_max: [f32; 4],
+    /// Reflected locked engine+gearbox inertia `(I_eng + I_gb_in) * ratio^2 * share` per wheel (kg·m²),
+    /// nonzero only when the clutch is rigidly locked (`clutch_slip_dir == 0`, `A2-O7-2`).
+    pub wheel_reflected_inertia: [f32; 4],
 }
 
 /// Evaluates exact RBR 1.02 + NGP 7.5 temperature-dependent brake pad COF (`0x00504060`).
@@ -4144,6 +4104,7 @@ fn step_engine_intake_thermo(
                 && state.omega_smooth > firing_min_omega
                 && state.cyl_firing[c]
                 && cyl_ignited;
+            state.cyl_stroke_firing[c] = firing;
             if firing {
                 state.combustion_heat_accum_j += m_fuel * q_lhv;
                 if cfg.engine.als_enabled && als_fac > 1.0 {
@@ -4591,6 +4552,7 @@ pub fn step_powertrain(
             boost_bar: state.boost_bar,
             wheel_drive_torque: [0.0; 4],
             wheel_brake_torque_max: [0.0; 4],
+            wheel_reflected_inertia: [0.0; 4],
         };
     }
     let finite_or = |v: f32, def: f32| if v.is_finite() { v } else { def };
@@ -4695,17 +4657,7 @@ pub fn step_powertrain(
                 0.0
             };
             let engine_rpm = state.engine_omega.max(0.0) * RPM_PER_RAD_PER_SEC;
-            if req_raw == 0 && car_speed_mps > 3.0 {
-                state.sync_match_timer_s = 0.0;
-                state.grind_grace_timer_s = 0.0;
-                state.grind_target_gear = None;
-                state.last_committed_gear = None;
-                state.reject_reverse_shift(damage, true, false);
-                let diff_rpm = (signed_expected_rpm - engine_rpm).abs().max(600.0);
-                state.gear_grinding = true;
-                state.gear_grind_pitch = compute_gear_grind_pitch(diff_rpm);
-                state.gear_grind_intensity = ((diff_rpm - 200.0) / 1500.0).clamp(0.35, 1.0);
-            } else {
+            {
                 if state.grind_target_gear != Some(req_raw) {
                     state.sync_match_timer_s = 0.0;
                     state.grind_grace_timer_s = 0.0;
@@ -4829,25 +4781,11 @@ pub fn step_powertrain(
     if state.torque_cut_timer_s > 0.0 {
         state.torque_cut_timer_s = (state.torque_cut_timer_s - dt).max(0.0);
     }
-    // Enforce identical forward-speed Reverse lockout for pending queued shifts (`select_gear(0)` /
-    // `shift_down`) and held H-shifter gates (`direct_gear = Some(0)`) if forward speed exceeds
-    // `3.0 m/s` before Reverse engages, without ejecting an already-engaged Reverse gear — and
-    // skipped when `!damage.gear_actuator_intact` (`RBR!0x00508590 -> je 0x508686`, `A2-R4-3`).
-    if damage.gear_actuator_intact
-        && state.target_gear == 0
-        && (state.current_gear != 0 || !state.gear_engaged)
-        && car_speed_mps > 3.0
-    {
-        state.reject_reverse_shift(damage, cur_held_direct == Some(0), true);
-    }
-    // Update physical-hold tracking after enforcing any pending Reverse shift so releasing a
-    // previously charged held Reverse mid-shift above 3 m/s never double-charges, and clear the
-    // same-tick queued-rejection arbitration flag before the next tick.
     state.held_direct_gear = cur_held_direct;
-    if cur_held_direct != Some(0) {
-        state.last_rejected_gear = None;
-    }
+    state.last_rejected_gear = None;
     state.queued_reverse_rejected_pending_tick = false;
+    state.pending_reverse_wear_charged = false;
+    let mut shift_completed_exempt = false;
     if !damage.gear_actuator_intact {
         // Retail `RBR!0x00508590 -> je 0x00508686` (`A2-O4-2`): never force `gear_engaged = true`.
         state.target_gear = state.current_gear;
@@ -4875,11 +4813,12 @@ pub fn step_powertrain(
             (cfg.drive.gear_disengage_time_s + cfg.drive.gear_engage_time_s) * gb_wear_slow;
         state.shift_timer_s += dt;
         if state.shift_timer_s >= t_total {
-            // Unclutched manual sequential/H shift into gear under heavy mismatch can wear gearbox
-            // (skipped if admission already charged crunch for this shift).
+            shift_completed_exempt = state.shift_crunch_charged;
+            // Unclutched manual sequential/H shift into gear (including Reverse `0`, `R1-A2-4`) under
+            // heavy mismatch wears gearbox (skipped if admission already charged crunch for this shift).
             if !input.auto_clutch
                 && state.current_gear != state.target_gear
-                && state.target_gear >= 2
+                && (state.target_gear == 0 || state.target_gear >= 2)
                 && clutch_in < 0.35
                 && !state.shift_crunch_charged
             {
@@ -4896,10 +4835,12 @@ pub fn step_powertrain(
                     );
                     state.last_shift_crunched = true;
                     state.last_crunch_amplitude = amp;
+                    shift_completed_exempt = true;
                 }
             }
             state.current_gear = state.target_gear;
             state.gear_engaged = true;
+            state.gear_sync_dirty = true;
             state.shift_timer_s = 0.0;
             state.shift_crunch_charged = false;
             if state.current_gear == 0 {
@@ -4907,6 +4848,9 @@ pub fn step_powertrain(
                 state.pending_reverse_wear_charged = false;
             }
         } else if state.shift_timer_s >= t_dis {
+            if state.gear_engaged {
+                state.gear_sync_dirty = true;
+            }
             state.gear_engaged = false;
         }
     } else if !state.gear_popped_out {
@@ -5170,6 +5114,16 @@ pub fn step_powertrain(
     let engaged = in_gear_connected && clutch_engage > 0.0;
 
     let mut clutch_slip_power_w = 0.0f32;
+    let mut clutch_is_rigidly_locked = false;
+    let sign_i8 = |x: f32| -> i8 {
+        if x > 0.0 {
+            1
+        } else if x < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
     // Exact `NGP.dll!0x100473b0..0x100476fc` (`A2-O2-7`): clutch torque is capped strictly against
     // static `MaxClutchTorque * clutch_health * clutch_engage` with no thermal fade or slip wear.
     state.clutch_thermal_fade = 0.0;
@@ -5178,103 +5132,162 @@ pub fn step_powertrain(
         // Exact `NGP.dll!0x1004ac30` (`0x1004ad66..0x1004ade7`, `0x1004b25b..0x1004b28a`) ->
         // `RBR!0x0050a333`: `(1.0 - pedal) * clutch_health * (MaxTorque_NGP * 3.0)` when
         // `EngineType_NGP & 2 != 0`, otherwise vanilla stock `900.0 N·m`, with no `0.1` floor.
+        // `A2-O7-3` (Cat. 3a): sanitize non-finite `damage.clutch_health` before clamping.
+        let safe_clutch_health = if damage.clutch_health.is_finite() {
+            damage.clutch_health.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let base_clutch_cap = if cfg.engine.is_ngp_engine {
             cfg.engine.max_torque_nm.max(0.0) * 3.0
         } else {
             900.0
         };
-        let clutch_capacity = base_clutch_cap
-            * damage.clutch_health.clamp(0.0, 1.0)
-            * clutch_engage;
-        let omega_slip = state.engine_omega - shaft_omega;
-
-        let i_axle = match cfg.drive.drivetrain {
-            DrivetrainType::Fwd => cfg.wheels[0].spin_inertia + cfg.wheels[1].spin_inertia,
-            DrivetrainType::Rwd => cfg.wheels[2].spin_inertia + cfg.wheels[3].spin_inertia,
-            DrivetrainType::Awd => {
-                cfg.wheels[0].spin_inertia
-                    + cfg.wheels[1].spin_inertia
-                    + cfg.wheels[2].spin_inertia
-                    + cfg.wheels[3].spin_inertia
-            }
-        };
-        let g_sq = (ratio * ratio).max(1e-4);
+        let clutch_capacity = (base_clutch_cap * safe_clutch_health * clutch_engage).max(0.0);
         let eta = (1.0 - cfg.engine.drivetrain_loss).clamp(0.5, 1.0);
-        // Worst-case (sliding/airborne wheels) reflected inertia on the clutch input shaft.
-        let i_shaft_free = (cfg.drive.gearbox_inertia_out + i_axle) / g_sq;
-        let i_red_free = 1.0 / ((1.0 / i_eng_total) + (eta / i_shaft_free.max(1e-4)));
-        // Grounded vehicle-mass reflected inertia for exact locked steady-state feedforward torque.
-        let wheel_r = cfg.eff_wheel_radius.max(0.20);
-        let i_shaft_veh =
-            (cfg.drive.gearbox_inertia_out + i_axle + cfg.mass * wheel_r * wheel_r) / g_sq;
-        let feed_frac = i_shaft_veh / (i_shaft_veh + eta * i_eng_total);
 
-        let k_lock = 0.72 * i_red_free / dt;
-        let t_req = engine_torque_nm * feed_frac + k_lock * omega_slip;
-        let clutch_torque = t_req.clamp(-clutch_capacity, clutch_capacity);
-
-        // Exact `NGP.dll!0x10047425`, `0x100474f6` & `RBR!0x0050941d`, `0x00509516` (`R2-A2-1`):
-        // compare `|t_req| > clutch_capacity` strictly with zero `±1.0 Nm` deadband.
-        state.clutch_slip_dir = if t_req > clutch_capacity {
-            1
-        } else if t_req < -clutch_capacity {
-            -1
-        } else {
-            0
-        };
-        if omega_slip.abs() > 4.0 {
-            clutch_slip_power_w = (clutch_torque * omega_slip).abs();
+        // Exact `NGP.dll!0x100473b0..0x100476fc` & `RBR!0x005093e4..0x005096a0` (`A2-O7-2`):
+        // stateful `[gear_sync_dirty (+0x578), clutch_slip_dir (+0x368)]` latching clutch solver.
+        // If wheel-side dynamics already drove `shaft_omega` across `engine_omega` since the
+        // previous tick, recognize the zero-crossing before applying an opposing-sign slip torque.
+        let mut from_slip_crossing = false;
+        if state.clutch_slip_dir != 0
+            && sign_i8(state.engine_omega - shaft_omega) != state.clutch_slip_dir
+        {
+            state.clutch_slip_dir = 0;
+            state.gear_sync_dirty = true;
+            from_slip_crossing = true;
+        }
+        let mut clutch_torque = 0.0f32;
+        let mut popped_out = false;
+        if state.clutch_slip_dir == 0 {
+            let sync_dirty = state.gear_sync_dirty;
+            let sync_dw = (shaft_omega - state.engine_omega).abs();
+            let t_req = if sync_dirty {
+                // `NGP!0x100474ab..0x100474e3`: fresh gear-engagement synchro tick computes
+                // `engine_torque - (I_eng + I_gb_in) * (shaft_omega - engine_omega) / dt`.
+                engine_torque_nm - i_eng_total * (shaft_omega - state.engine_omega) / dt
+            } else {
+                // `NGP!0x1004741b..0x10047428`: steady locked tick compares raw `engine_torque_nm`
+                // (reflected `I_eng + I_gb_in` is already coupled into wheel spin inertia per `0x0050a3d5`).
+                engine_torque_nm
+            };
+            if t_req.abs() > clutch_capacity {
+                // `NGP!0x1004742a..0x10047455` / `0x100474fb..0x1004752e`: break lock and latch slip direction.
+                let dir = sign_i8(t_req);
+                state.clutch_slip_dir = dir;
+                state.gear_sync_dirty = true;
+                clutch_torque = f32::from(dir) * clutch_capacity;
+                if !sync_dirty {
+                    popped_out =
+                        check_gear_torque_overload_popout(cfg, state, damage, clutch_torque);
+                }
+            } else {
+                // `NGP!0x10047468..0x100474a2` / `0x10047534..0x1004753f` (`R1-A2-3`): stay locked
+                // & snap `engine_omega = shaft_omega` verbatim (no `.max(0.0)` clamp on lock).
+                clutch_torque = t_req;
+                if !sync_dirty {
+                    popped_out =
+                        check_gear_torque_overload_popout(cfg, state, damage, clutch_torque);
+                }
+                if !popped_out {
+                    state.engine_omega = shaft_omega;
+                }
+            }
+            // `NGP!0x10047543..0x10047549 -> 0x10047700 -> RBR!0x00509210` (`R1-A2-3`):
+            // both sync_dirty sub-branches charge synchro/dog-ring wear from
+            // `|(i_eng + i_gb_in) * (shaft_omega - engine_omega)|` unless this shift was already
+            // charged at admission/completion or cleanly committed through RBRControls clutch-bite.
+            if sync_dirty && !from_slip_crossing && sync_dw > 1e-4 && !shift_completed_exempt {
+                let amp = apply_gear_crunch_wear(
+                    cfg,
+                    damage,
+                    state.current_gear,
+                    sync_dw,
+                    0.85,
+                    &mut state.lcg_seed,
+                );
+                if !input.auto_clutch && clutch_in < 0.35 && sync_dw > 140.0 {
+                    state.last_shift_crunched = true;
+                    state.last_crunch_amplitude = amp;
+                }
+            }
         }
 
-        let popped_out = check_gear_torque_overload_popout(cfg, state, damage, clutch_torque);
-        let eff_clutch_torque = if popped_out {
-            // Exact `NGP.dll!0x100476cf` & `RBR!0x005095e0` (`R1-A2-1`): clear `clutch_slip_dir`
-            // whenever a gear pops out (`!gear_engaged`).
-            state.clutch_slip_dir = 0;
-            0.0
-        } else {
-            clutch_torque
-        };
-        transmitted_clutch_torque_nm = eff_clutch_torque;
-
-        // Exact `NGP.dll!0x100475be` vs `0x100476bf` & `RBR!0x0050961b` vs `0x005095ad` (`R1-A2-1`, `R2-A2-1`):
-        // while the clutch is slipping in an engaged gear (`!popped_out && (clutch_slip_dir != 0 || clutch_capacity <= 0.0)`),
-        // engine acceleration divides strictly by `EngineInertia` (`i_eng`, `+0x664`) — continuous
-        // with `clutch_engage == 0.0` and zero-capacity worn clutch (`clutch_health == 0.0`).
-        // Locked engagement and popout (`!gear_engaged`) couple `EngineInertia + GearBoxInertiaIn` (`i_eng_total`).
-        let eff_inertia = if !popped_out && (state.clutch_slip_dir != 0 || clutch_capacity <= 0.0) {
-            i_eng
-        } else {
-            i_eng_total
-        };
-        let alpha_eng = (engine_torque_nm - eff_clutch_torque) / eff_inertia;
-        // Exact `NGP.dll!0x100476bf..0x100476e9` & `RBR!0x005095ad..0x00509660` (`A2-O5-6`):
-        // direct `omega += alpha * dt` integration with zero artificial `[0.5/0.65*idle, 1.08/1.12*rev_limit]`
-        // clamps (flooring only at `0.0` so stalled/dead engines do not spin backwards).
-        state.engine_omega = (state.engine_omega + alpha_eng * dt).max(0.0);
-
-        let raw_out = eff_clutch_torque * ratio;
         if popped_out {
+            // Exact `NGP.dll!0x100476bf..0x100476f7` & `RBR!0x005095e0` (`R1-A2-1`, `R2-A2-1`): clear
+            // `clutch_slip_dir`, set `gear_sync_dirty`, and integrate raw `engine_omega + alpha * dt`
+            // against `i_eng_total` with no `.max(0.0)` clamp.
+            state.clutch_slip_dir = 0;
+            state.gear_sync_dirty = true;
+            let alpha_eng = engine_torque_nm / i_eng_total;
+            state.engine_omega += alpha_eng * dt;
+            transmitted_clutch_torque_nm = 0.0;
             gearbox_out_torque = 0.0;
+        } else if state.clutch_slip_dir != 0 {
+            // `NGP.dll!0x10047591..0x100476bc`: slipping phase integrates `engine_omega` with
+            // `EngineInertia` (`i_eng`, `+0x664`) alone, zeroes on sign reversal (`0x10047633`),
+            // snaps locked on `sign(omega_next - shaft_omega) != clutch_slip_dir` (`0x10047693`),
+            // and never invokes `0x10047900` pop-out check.
+            let t_slip = f32::from(state.clutch_slip_dir) * clutch_capacity;
+            clutch_torque = t_slip;
+            if (state.engine_omega - shaft_omega).abs() > 4.0 {
+                clutch_slip_power_w = (t_slip * (state.engine_omega - shaft_omega)).abs();
+            }
+            let omega_prev = state.engine_omega;
+            let alpha_eng = (engine_torque_nm - t_slip) / i_eng;
+            let mut omega_next = omega_prev + alpha_eng * dt;
+            if sign_i8(omega_prev) != sign_i8(omega_next) {
+                omega_next = 0.0;
+            }
+            let omega_slip_next = omega_next - shaft_omega;
+            if sign_i8(omega_slip_next) != state.clutch_slip_dir {
+                // `NGP!0x10047693..0x100476b0` + `RBR!0x0050a3c0` (`R1-A2-3`):
+                // locking on slip zero-crossing sets `clutch_slip_dir = 0`, stores raw `shaft_omega`,
+                // and immediately couples `i_eng_total` into reflected inertia on this tick.
+                state.gear_sync_dirty = true;
+                state.clutch_slip_dir = 0;
+                state.engine_omega = shaft_omega;
+                clutch_is_rigidly_locked = true;
+            } else {
+                // `NGP!0x10047633..0x10047641` (`R2-A2-1`): preserve continuous negative `omega_next`
+                // (sign-crossing clamp above already zeroes `0+ -> 0-` reversals).
+                state.engine_omega = omega_next;
+            }
+            transmitted_clutch_torque_nm = clutch_torque;
+            let raw_out = clutch_torque * ratio;
+            gearbox_out_torque = if raw_out > 0.0 { raw_out * eta } else { raw_out };
         } else {
+            // Rigidly locked branch (`clutch_slip_dir == 0`, `!popped_out`).
+            clutch_is_rigidly_locked = true;
+            transmitted_clutch_torque_nm = clutch_torque;
+            let raw_out = clutch_torque * ratio;
             // Exact `NGP.dll!0x10047350..0x100473a6` (`DriveTrainLoss_NGP`, `A2-O2-4`):
             // multiplies by `(1 - loss / 100)` ONLY when `gearbox_out_torque > 0.0` (`raw_out > 0.0`).
-            gearbox_out_torque = if raw_out > 0.0 {
-                raw_out * eta
-            } else {
-                raw_out
-            };
+            gearbox_out_torque = if raw_out > 0.0 { raw_out * eta } else { raw_out };
         }
     } else {
-        state.clutch_slip_dir = 0;
-        // Exact `NGP.dll!0x100475be` vs `0x100476bf..0x100476f7` & `RBR!0x005095ad..0x005095f1`
-        // (`A2-O6-2`): when in-gear with clutch fully open (`in_gear_connected`), engine accelerates
-        // against `EngineInertia` (`i_eng`, `+0x664`) alone; in Neutral (`ratio == 0`) or
-        // `!gear_engaged` (mid-shift/popout), gearbox input shaft spins freely with flywheel so
-        // engine accelerates against `EngineInertia + GearBoxInertiaIn` (`i_eng_total`).
+        if in_gear_connected {
+            // In-gear with clutch pedal fully depressed (`clutch_capacity == 0.0`): mark
+            // `gear_sync_dirty` so re-engaging the clutch computes the synchro impulse / slips
+            // instead of teleporting `engine_omega` (`NGP!0x1004742a..0x100475be`).
+            state.clutch_slip_dir = sign_i8(state.engine_omega - shaft_omega);
+            state.gear_sync_dirty = true;
+        } else {
+            state.clutch_slip_dir = 0;
+            state.gear_sync_dirty = true;
+        }
+        // Exact `NGP.dll!0x100475be..0x10047641` vs `0x100476bf..0x100476f7` & `RBR!0x005095ad..0x005095f1`
+        // (`A2-O6-2`, `R2-A2-1`): in-gear open clutch integrates against `i_eng` with sign-crossing
+        // zero clamp; Neutral / `!gear_engaged` integrates raw `omega + alpha*dt` against `i_eng_total`.
+        let omega_prev = state.engine_omega;
         let eff_inertia = if in_gear_connected { i_eng } else { i_eng_total };
         let alpha_eng = engine_torque_nm / eff_inertia;
-        state.engine_omega = (state.engine_omega + alpha_eng * dt).max(0.0);
+        let mut omega_next = omega_prev + alpha_eng * dt;
+        if in_gear_connected && sign_i8(omega_prev) != sign_i8(omega_next) {
+            omega_next = 0.0;
+        }
+        state.engine_omega = omega_next;
     }
     // Exact retail `RBR!0x00508686..0x00508750 -> 0x00505a10` (`[CDrive+0x1b4]`, `A4-R3-1` /
     // `A2-R3-3`): when popped out of an active gear (`!gear_engaged && current_gear == target_gear
@@ -5582,6 +5595,38 @@ pub fn step_powertrain(
         dt,
     );
 
+    // Exact `RBR!0x0050a3b6..0x0050a443`: compute reflected drivetrain inertia
+    // `(GearBoxInertiaOut + [I_eng + I_gb_in | I_gb_in | 0] * raw_gear^2) * (fd * dg)^2`
+    // and clear `[CDriveState+0x578]` (`gear_sync_dirty = false`) at the end of the drivetrain step.
+    let wheel_reflected_inertia = {
+        let fd_dg = cfg.drive.final_drive_ratio * cfg.drive.drop_gear_ratio;
+        let i_out = cfg.drive.gearbox_inertia_out.max(0.0);
+        let refl_in = if !in_gear_connected {
+            0.0
+        } else if clutch_is_rigidly_locked {
+            i_eng_total
+        } else {
+            i_in
+        };
+        let refl_total = i_out * fd_dg * fd_dg + refl_in * ratio * ratio;
+        let shares = match cfg.drive.drivetrain {
+            DrivetrainType::Fwd => [0.5, 0.5, 0.0, 0.0],
+            DrivetrainType::Rwd => [0.0, 0.0, 0.5, 0.5],
+            DrivetrainType::Awd => {
+                let r = cfg.drive.center_torque_split_rear.clamp(0.0, 1.0);
+                [0.5 * (1.0 - r), 0.5 * (1.0 - r), 0.5 * r, 0.5 * r]
+            }
+        };
+        std::array::from_fn(|i| {
+            if damage.driveshaft_intact[i] {
+                refl_total * shares[i]
+            } else {
+                0.0
+            }
+        })
+    };
+    state.gear_sync_dirty = false;
+
     DrivetrainOutput {
         engine_omega: state.engine_omega,
         engine_rpm: state.engine_omega * RPM_PER_RAD_PER_SEC,
@@ -5590,6 +5635,7 @@ pub fn step_powertrain(
         boost_bar: state.boost_bar,
         wheel_drive_torque,
         wheel_brake_torque_max,
+        wheel_reflected_inertia,
     }
 }
 
@@ -5609,8 +5655,8 @@ pub struct DrivetrainStepInput {
 /// Retail gearbox torque-overload pop-out check (`RBR!0x00509120`, live under NGP via
 /// `NGP!0x100473b0 -> 0x10047900 -> RBR!0x00509120`):
 /// under `DamageDifficulty::Realistic` (`0x80000`), scales `GearListXXTorque{Min,Max}` by
-/// `gearbox_oil_health * gear_health[g]` and pops the gearbox to Neutral (`1`) with crunch cue
-/// whenever `applied_torque_nm` breaches `[min_torque, max_torque]`.
+/// `gearbox_oil_health * gear_health[g]` and disengages the gear (`gear_engaged = false` without
+/// overwriting `current_gear`) with crunch cue whenever `applied_torque_nm` breaches `[min, max]`.
 ///
 /// Provenance: rbr_sse_non4gb:0x00509120, ngp_dll:0x10047900
 pub fn check_gear_torque_overload_popout(
@@ -5632,8 +5678,9 @@ pub fn check_gear_torque_overload_popout(
     let max_torque = gear_oil * t_max_base * gear_hp;
     if applied_torque_nm < min_torque || applied_torque_nm > max_torque {
         // Retail `0x00509120..0x00509207`: disengages `[edx+0x55c] = 0` without overwriting
-        // `[edx+0x54c]` (`current_gear`), and invokes `0x005079b0(0.0f)` crunch signal.
+        // `[edx+0x54c]` (`current_gear`), sets `[edx+0x578] = 1`, and invokes `0x005079b0(0.0f)`.
         state.gear_engaged = false;
+        state.gear_sync_dirty = true;
         state.gear_popped_out = true;
         state.last_shift_crunched = true;
         true
@@ -5963,6 +6010,7 @@ mod rpl_damage_snapshot_tests {
         st.current_gear = 3;
         st.target_gear = 3;
         st.gear_engaged = true;
+        st.gear_sync_dirty = false;
         st.engine_omega = (target_rpm_3rd * 1.30) * RAD_PER_SEC_PER_RPM;
 
         for _ in 0..3 {
@@ -6634,9 +6682,10 @@ mod rpl_damage_snapshot_tests {
             [false, false, false, false]
         );
 
-        // D2-9 + A2-O3-3: per-gear `gear_health` accounting:
-        // (a) `reject_reverse_shift` forces Neutral without subtracting `-0.08` from `gear_health[0]`
-        //     (`RBR!0x005093f2..0x00509475`, `NGP.dll!0x1004740e..0x10047463`),
+        // D2-9 + A2-O7-6: per-gear `gear_health` accounting and sequential 1st->Neutral speed guard:
+        // (a) retail `RBR!0x005370a0..0x00537108` guards ONLY sequential 1st->Neutral above
+        //     `2.7777779 m/s` (`[0x741378]`, `10 km/h`) when `neutral_lock` is active; direct
+        //     H-shifter Reverse (`0x00537ae3`) has NO fabricated `> 3.0 m/s` lockout,
         // (b) `apply_gear_crunch_wear` syncs `gearbox_health = min(gear_health)` without overwriting
         //     `.rpl` `gearbox_oil_health`,
         // (c) stripping Reverse must not slow healthy forward gear shifts (`gear_health[target_gear]`).
@@ -6644,17 +6693,22 @@ mod rpl_damage_snapshot_tests {
         dmg_d29.gear_health[4] = 0.50;
         dmg_d29.sync_gearbox_health_from_gears();
         let mut pt_d29 = PowertrainState::new(&cfg_light);
-        pt_d29.reject_reverse_shift(&mut dmg_d29, false, false);
+        pt_d29.current_gear = 2;
+        pt_d29.target_gear = 2;
+        pt_d29.neutral_lock = true;
+        assert!(
+            pt_d29.admit_gear_request(&cfg_light, &mut dmg_d29, 0, 15.0, 0.0, 1.0, false, true),
+            "A2-O7-6: direct H-shifter Reverse must NOT be blocked by fabricated >3.0 m/s lockout"
+        );
+        assert_eq!(pt_d29.target_gear, 0);
         assert!(
             (dmg_d29.gear_health[0] - 1.0).abs() < 1e-6,
-            "A2-O3-3: reject_reverse_shift must not subtract -0.08 from gear_health[0] (got {})",
+            "direct_gear with clutch pressed must not subtract unprompted wear on request (got {})",
             dmg_d29.gear_health[0]
         );
-        assert_eq!(pt_d29.current_gear, 1);
-        assert_eq!(pt_d29.target_gear, 1);
         assert!(
             (dmg_d29.gearbox_health - 0.50).abs() < 1e-6,
-            "reject_reverse_shift must keep gearbox_health=min(gear_health)=0.50 (got {})",
+            "direct_gear must keep gearbox_health=min(gear_health)=0.50 (got {})",
             dmg_d29.gearbox_health
         );
         let snap_d29 = dmg_d29.to_rpl_damage_snapshot();
@@ -7946,6 +8000,9 @@ mod rpl_damage_snapshot_tests {
             st.current_gear = gear;
             st.target_gear = gear;
             st.gear_engaged = engaged;
+            if gear_health_slot < 0.5 {
+                st.gear_sync_dirty = false;
+            }
             st.engine_omega = eng_omega;
             let mut dmg = VehicleDamageState::default();
             dmg.gear_health[gear] = gear_health_slot;
@@ -8035,6 +8092,7 @@ mod rpl_damage_snapshot_tests {
             st_p.current_gear = 2;
             st_p.target_gear = 2;
             st_p.gear_engaged = true;
+            st_p.gear_sync_dirty = false;
             st_p.engine_omega = 300.0;
             let mut dmg_p = VehicleDamageState::default();
             dmg_p.gear_health[2] = 0.001;
@@ -8088,14 +8146,17 @@ mod rpl_damage_snapshot_tests {
                     ..PowertrainStepInput::default()
                 },
             );
+            // Exact `NGP.dll!0x1004741b..0x100475be` (`A2-O7-2`): with `clutch_health == 0.0`
+            // (`clutch_capacity == 0.0`), positive `engine_torque_nm` exceeds `0.0`, latches
+            // `clutch_slip_dir = 1`, and integrates `engine_omega` against `i_eng` alone.
             assert_eq!(
-                st_w.clutch_slip_dir, 0,
-                "R3-A2-1 setup: feed_frac==0 & omega_slip==0 must produce t_req==0 (clutch_slip_dir==0)"
+                st_w.clutch_slip_dir, 1,
+                "A2-O7-2: zero-capacity worn clutch under positive torque must latch clutch_slip_dir==1"
             );
             let d_worn = st_w.engine_omega - 300.0;
             assert!(
                 (d_worn - d_clutch_open).abs() < 1e-5,
-                "R2-A2-1 / R3-A2-1: zero-capacity worn clutch with clutch_slip_dir==0 ({d_worn:.5}) must divide by i_eng matching clutch-open ({d_clutch_open:.5})"
+                "A2-O7-2 / R2-A2-1: zero-capacity worn clutch ({d_worn:.5}) must divide by i_eng matching clutch-open ({d_clutch_open:.5})"
             );
 
             // (c) Overrun slip (`t_req < -clutch_capacity`) uses `i_eng` with `clutch_slip_dir == -1`:
@@ -8371,5 +8432,368 @@ mod rpl_damage_snapshot_tests {
             st_van.low_rpm_steps, 0,
             "A2-O5-6: non-NGP engine at 50 rad/s (>= 40.0) must not count stall steps"
         );
+    }
+
+    #[test]
+    fn full_game_outer_r7_a2_2_3_6_clutch_latch_nan_and_reverse() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "R7ClutchTest".into(),
+            crate::surface::StageSurface::Tarmac,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.engine.is_ngp_engine = true;
+        cfg.engine.max_torque_nm = 300.0;
+        cfg.engine.inertia = 0.25;
+        cfg.drive.gearbox_inertia_in = 0.05;
+        let ratio = cfg.drive.total_ratio(2);
+        let dt = 1.0 / 300.0;
+
+        // 1. A2-O7-2: Stateful latching (`clutch_slip_dir`), slip integration with `i_eng` alone,
+        //    and exact `engine_omega = shaft_omega` snap when `omega_slip` crosses zero.
+        let mut st = PowertrainState::new(&cfg);
+        let mut dmg = VehicleDamageState::default();
+        st.current_gear = 2;
+        st.target_gear = 2;
+        st.gear_engaged = true;
+        st.gear_sync_dirty = true;
+        st.engine_omega = 350.0;
+        let wheel_w = 200.0 / ratio;
+        let out1 = step_powertrain(
+            &cfg,
+            &mut st,
+            &mut dmg,
+            PowertrainStepInput {
+                wheel_omega: [wheel_w; 4],
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(st.clutch_slip_dir, 1, "A2-O7-2: sync mismatch must latch clutch_slip_dir = +1");
+        assert!(
+            dmg.gear_health[2] < 1.0,
+            "R1-A2-3: sync_dirty clutch mismatch must charge RBR!0x00509210 gear wear (got {})",
+            dmg.gear_health[2]
+        );
+        assert!(
+            (out1.transmitted_clutch_torque_nm - 900.0).abs() < 1.0,
+            "A2-O7-2: latched slip must deliver exact +clutch_capacity (900 Nm), got {}",
+            out1.transmitted_clutch_torque_nm
+        );
+        let fd_dg = cfg.drive.final_drive_ratio * cfg.drive.drop_gear_ratio;
+        let expected_locked_refl = (cfg.drive.gearbox_inertia_out
+            + (cfg.engine.inertia + cfg.drive.gearbox_inertia_in) * (ratio / fd_dg).powi(2))
+            * fd_dg
+            * fd_dg;
+        let mut locked = false;
+        for _ in 0..40 {
+            let out_k = step_powertrain(
+                &cfg,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    wheel_omega: [wheel_w; 4],
+                    throttle: 0.0,
+                    clutch: 0.0,
+                    auto_clutch: false,
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            if st.clutch_slip_dir == 0 {
+                assert!(
+                    (st.engine_omega - 200.0).abs() < 1e-4,
+                    "A2-O7-2: zero-crossing re-lock must snap engine_omega == shaft_omega (got {})",
+                    st.engine_omega
+                );
+                let sum_refl: f32 = out_k.wheel_reflected_inertia.iter().sum();
+                assert!(
+                    (sum_refl - expected_locked_refl).abs() < 0.2,
+                    "R1-A2-3: slip-to-lock zero-crossing tick must immediately couple i_eng_total ({expected_locked_refl}), got {sum_refl}"
+                );
+                locked = true;
+                break;
+            }
+        }
+        assert!(locked, "A2-O7-2: clutch must re-lock on omega_slip zero crossing");
+
+        // `R1-A2-3` part 2: locked negative `shaft_omega` stores raw negative `shaft_omega` without `.max(0.0)`.
+        let mut st_neg = PowertrainState::new(&cfg);
+        let mut dmg_neg = VehicleDamageState::default();
+        st_neg.current_gear = 2;
+        st_neg.target_gear = 2;
+        st_neg.gear_engaged = true;
+        st_neg.clutch_slip_dir = 0;
+        st_neg.gear_sync_dirty = false;
+        st_neg.engine_omega = -15.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_neg,
+            &mut dmg_neg,
+            PowertrainStepInput {
+                wheel_omega: [-15.0 / ratio; 4],
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            (st_neg.engine_omega - (-15.0)).abs() < 1e-3,
+            "R1-A2-3: locked negative shaft_omega must not clamp engine_omega to 0.0 (got {})",
+            st_neg.engine_omega
+        );
+
+        // `R2-A2-1`: slipping negative `engine_omega` (`clutch_slip_dir = -1`, `engine_omega < shaft_omega < 0`)
+        // must preserve continuous negative `omega_next` (no `.max(0.0)` jump to `0.0` on `:5252`).
+        let mut st_neg_slip = PowertrainState::new(&cfg);
+        let mut dmg_neg_slip = VehicleDamageState::default();
+        st_neg_slip.current_gear = 2;
+        st_neg_slip.target_gear = 2;
+        st_neg_slip.gear_engaged = true;
+        st_neg_slip.clutch_slip_dir = -1;
+        st_neg_slip.gear_sync_dirty = false;
+        st_neg_slip.engine_omega = -40.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_neg_slip,
+            &mut dmg_neg_slip,
+            PowertrainStepInput {
+                wheel_omega: [-5.0 / ratio; 4], // shaft_omega = -5.0 > engine_omega = -40.0
+                throttle: 0.0,
+                clutch: 0.9, // low clutch torque -> stays slipping below -5.0
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_neg_slip.clutch_slip_dir == -1 && st_neg_slip.engine_omega < -20.0,
+            "R2-A2-1: negative-omega slip must remain negative without clamping to 0.0 (dir={}, omega={})",
+            st_neg_slip.clutch_slip_dir,
+            st_neg_slip.engine_omega
+        );
+
+        // `R3-A2-2`: Discriminate ALL remaining `R2-A2-1` branches (`:5224` popped_out, `:5283-5290`
+        // Neutral/open-clutch negative preservation + `:5287` in-gear open-clutch sign-crossing zero clamp).
+        // (a) `popped_out` (`:5224`) preserves negative `engine_omega` with no `.max(0.0)`.
+        let mut st_pop = PowertrainState::new(&cfg);
+        let mut dmg_pop = VehicleDamageState {
+            damage_difficulty: crate::damage_graph::DamageDifficulty::Realistic as u8,
+            ..VehicleDamageState::default()
+        };
+        dmg_pop.gear_health[2] = 0.001; // force torque-overload popout at low torque
+        st_pop.current_gear = 2;
+        st_pop.target_gear = 2;
+        st_pop.gear_engaged = true;
+        st_pop.clutch_slip_dir = 0;
+        st_pop.gear_sync_dirty = false;
+        st_pop.engine_omega = -15.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_pop,
+            &mut dmg_pop,
+            PowertrainStepInput {
+                wheel_omega: [-15.0 / ratio; 4],
+                throttle: 1.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_pop.gear_popped_out && st_pop.engine_omega < -10.0,
+            "R3-A2-2(a): popped_out (:5224) must preserve negative engine_omega (pop={}, omega={})",
+            st_pop.gear_popped_out,
+            st_pop.engine_omega
+        );
+        // (b) Neutral (`!in_gear_connected`, `:5286`) preserves negative `engine_omega` AND allows raw
+        //     `0+ -> 0-` crossing without zero-clamp (`NGP!0x100476bf..0x100476f7`).
+        let mut st_neu_neg = PowertrainState::new(&cfg);
+        st_neu_neg.current_gear = 1;
+        st_neu_neg.target_gear = 1;
+        st_neu_neg.engine_omega = -15.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_neu_neg,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_neu_neg.engine_omega < -10.0,
+            "R3-A2-2(b1): Neutral (:5286) must preserve negative engine_omega (got {})",
+            st_neu_neg.engine_omega
+        );
+        let mut st_neu_cross = PowertrainState::new(&cfg);
+        st_neu_cross.current_gear = 1;
+        st_neu_cross.target_gear = 1;
+        st_neu_cross.stalled = true;
+        st_neu_cross.engine_omega = 0.01;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_neu_cross,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_neu_cross.engine_omega < 0.0,
+            "R3-A2-2(b2): Neutral stalled drag (:5286) integrates raw omega+alpha*dt < 0 (got {})",
+            st_neu_cross.engine_omega
+        );
+        // (c) In-gear open clutch (`in_gear_connected && clutch = 1.0`, `:5287`) preserves negative
+        //     `engine_omega` while clamping `0+ -> 0-` reversal to exact `0.0` (`NGP!0x10047633`).
+        let mut st_open_neg = PowertrainState::new(&cfg);
+        st_open_neg.current_gear = 2;
+        st_open_neg.target_gear = 2;
+        st_open_neg.gear_engaged = true;
+        st_open_neg.engine_omega = -15.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_open_neg,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [0.0; 4],
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_open_neg.engine_omega < -10.0,
+            "R3-A2-2(c1): in-gear open clutch must preserve negative engine_omega (got {})",
+            st_open_neg.engine_omega
+        );
+        let mut st_open_cross = PowertrainState::new(&cfg);
+        st_open_cross.current_gear = 2;
+        st_open_cross.target_gear = 2;
+        st_open_cross.gear_engaged = true;
+        st_open_cross.stalled = true;
+        st_open_cross.engine_omega = 0.01;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_open_cross,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [0.0; 4],
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            st_open_cross.engine_omega, 0.0,
+            "R3-A2-2(c2): in-gear open clutch (:5287) must clamp 0+ -> 0- reversal to exact 0.0"
+        );
+
+        // `R2-A2-2`: slip-to-lock zero-crossing (`:5249`) on negative `shaft_omega` stores raw `-15.0`!
+        let mut st_neg_lock = PowertrainState::new(&cfg);
+        let mut dmg_neg_lock = VehicleDamageState::default();
+        st_neg_lock.current_gear = 2;
+        st_neg_lock.target_gear = 2;
+        st_neg_lock.gear_engaged = true;
+        st_neg_lock.clutch_slip_dir = 1;
+        st_neg_lock.gear_sync_dirty = false;
+        st_neg_lock.engine_omega = -14.5; // slightly above shaft_omega = -15.0 -> crosses on 1 tick
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_neg_lock,
+            &mut dmg_neg_lock,
+            PowertrainStepInput {
+                wheel_omega: [-15.0 / ratio; 4],
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(st_neg_lock.clutch_slip_dir, 0);
+        assert!(
+            (st_neg_lock.engine_omega - (-15.0)).abs() < 1e-3,
+            "R2-A2-2: slip-to-lock zero-crossing at negative shaft_omega must snap to -15.0 (got {})",
+            st_neg_lock.engine_omega
+        );
+
+        // `R1-A2-4` & `R2-A2-4`: unclutched high-speed `select_gear(0)` shift completion into Reverse
+        // crunches & wears `gear_health[0]` cleanly via `:4821` even when `clutch_slip_dir != 0`
+        // (isolating `:4821` from `:5201-5214`!).
+        let mut st_rev = PowertrainState::new(&cfg);
+        let mut dmg_rev = VehicleDamageState::default();
+        st_rev.current_gear = 1;
+        st_rev.target_gear = 0;
+        st_rev.gear_engaged = false;
+        st_rev.clutch_slip_dir = 1; // bypass `:5201-5214` so `:4821` is solely tested!
+        st_rev.shift_timer_s = 1.0; // complete shift on next step
+        st_rev.engine_omega = 300.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_rev,
+            &mut dmg_rev,
+            PowertrainStepInput {
+                wheel_omega: [50.0; 4], // forward speed -> negative reverse target_shaft -> huge mismatch
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(st_rev.current_gear, 0);
+        assert!(
+            st_rev.last_shift_crunched && dmg_rev.gear_health[0] < 1.0,
+            "R1-A2-4 / R2-A2-4: unclutched shift completion (:4821) into Reverse (0) must crunch & wear gear_health[0] (crunch={}, health={})",
+            st_rev.last_shift_crunched,
+            dmg_rev.gear_health[0]
+        );
+
+        // 2. A2-O7-3: NaN `clutch_health` must sanitize to `0.0` without panicking.
+        let mut st_nan = PowertrainState::new(&cfg);
+        let mut dmg_nan = VehicleDamageState {
+            clutch_health: f32::NAN,
+            ..VehicleDamageState::default()
+        };
+        st_nan.current_gear = 2;
+        st_nan.target_gear = 2;
+        st_nan.gear_engaged = true;
+        let out_nan = step_powertrain(
+            &cfg,
+            &mut st_nan,
+            &mut dmg_nan,
+            PowertrainStepInput {
+                wheel_omega: [10.0; 4],
+                throttle: 1.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(out_nan.engine_omega.is_finite());
+        assert_eq!(out_nan.transmitted_clutch_torque_nm, 0.0);
     }
 }

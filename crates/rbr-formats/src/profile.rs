@@ -1616,10 +1616,18 @@ impl DriverProfile {
     #[must_use]
     pub fn load_pro(path: &Path) -> Option<Self> {
         let bytes = fs::read(path).ok()?;
-        let ini = match std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))
+        let mut prof = Self::parse_pro_bytes(&bytes)?;
+        prof.source_path = Some(path.to_path_buf());
+        Some(prof)
+    }
+
+    /// Parses a `.pro` profile from raw bytes (UTF-8 with optional BOM or Latin-1 fallback).
+    #[must_use]
+    pub fn parse_pro_bytes(bytes: &[u8]) -> Option<Self> {
+        let ini = match std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
         {
             Ok(utf8) => IniDoc::parse_str(utf8),
-            Err(_) => IniDoc::parse_bytes(&bytes),
+            Err(_) => IniDoc::parse_bytes(bytes),
         };
         let sec = ini.section("PROFILE")?;
         let name = sec.get_unquoted("Name")?.to_string();
@@ -1687,7 +1695,6 @@ impl DriverProfile {
                 *m = (*m).max(4);
             }
         }
-        prof.source_path = Some(path.to_path_buf());
         Some(prof)
     }
 

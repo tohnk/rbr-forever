@@ -534,6 +534,11 @@ pub struct VehicleState {
     pub broken_props_count: u32,
     /// Current water immersion depth (m) inside a `.col` water volume (`RBR!0x004e7ad0`).
     pub water_depth_m: f32,
+    /// Per-wheel water splash flow in `[0.0, 1.0]` inside `.col` water volumes (`RBR!0x004d6560`
+    /// `[eax+0x98] m_WaterSplashFlow`, `A3a-O7-7`).
+    pub water_splash_flow: [f32; 4],
+    /// Live per-cylinder firing mask combining rev-limiter & stochastic/damage misfire (`A3a-O7-4`).
+    pub cyl_firing: [bool; 4],
     /// `true` while the `.col` stage boundary brake-wall restoring force is engaged.
     pub brake_wall_active: bool,
     /// `true` while overlapping a signal-only `0x4000` brake-wall segment (Rally School cone/obstacle).
@@ -638,6 +643,8 @@ impl Default for VehicleState {
             total_impact_impulse_ns: 0.0,
             broken_props_count: 0,
             water_depth_m: 0.0,
+            water_splash_flow: [0.0; 4],
+            cyl_firing: [true; 4],
             brake_wall_active: false,
             soft_brake_wall_hit: false,
             brake_wall_respawn_hit: false,
@@ -1574,8 +1581,14 @@ impl VehicleSim {
         self.powertrain.neutral_lock = live_neutral_lock;
         self.powertrain.gear_protection = live_gear_protection;
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
+        let prev_in_flight = self.powertrain.current_gear != self.powertrain.target_gear;
         self.powertrain.current_gear = self.powertrain.current_gear.min(max_gear);
         self.powertrain.target_gear = self.powertrain.target_gear.min(max_gear);
+        if prev_in_flight && self.powertrain.current_gear == self.powertrain.target_gear {
+            self.powertrain.shift_timer_s = 0.0;
+            self.powertrain.clutch_slip_dir = 0;
+            self.powertrain.gear_sync_dirty = true;
+        }
         self.powertrain.reset_clutch_bite_runtime();
         self.powertrain.last_shift_crunched = false;
         self.powertrain.last_crunch_amplitude = 0.0;
@@ -1587,6 +1600,11 @@ impl VehicleSim {
         // Exact retail `GearList[gear].Pinion` & `FinalDrive.Pinion` (`RBR!0x004ae640`, `A3a-O5-2`, `R1-A2-2`).
         self.sync_trans_pinion_teeth();
         self.state.target_gear = self.powertrain.target_gear;
+        self.state.gear_engaged = self.powertrain.gear_engaged;
+        if !self.powertrain.gear_engaged || self.powertrain.current_gear == 1 {
+            self.state.transmitted_clutch_torque_nm = 0.0;
+        }
+        self.state.cyl_firing = self.powertrain.cyl_stroke_firing;
         self.state.road_wetness = self.road_wetness;
         self.state.last_shift_crunched = false;
         self.state.last_crunch_amplitude = 0.0;
@@ -1783,7 +1801,7 @@ impl VehicleSim {
             self.powertrain.front_diff_lock_nm = 0.0;
             self.powertrain.rear_diff_lock_nm = 0.0;
             self.powertrain.reset_transient_exhaust_and_stroke_state();
-            self.powertrain.cyl_firing = [true; 4];
+            self.state.cyl_firing = [true; 4];
             self.powertrain.reset_clutch_bite_runtime();
             self.powertrain.last_rejected_gear = None;
             self.powertrain.held_direct_gear = None;
@@ -2398,7 +2416,6 @@ impl VehicleSim {
         let mut hits: [Option<crate::collision::SurfaceHit>; 4] = [None, None, None, None];
         let mut dist_from_hubs = [0.0f32; 4];
         let mut contact_radii = [0.315f32; 4];
-        let mut rim_drops = [0.0f32; 4];
         let mut center_min_rs = [0.20f32; 4];
         let mut rim_bottomed = [false; 4];
         let mut cur_compressions = [0.0f32; 4];
@@ -2446,10 +2463,12 @@ impl VehicleSim {
             };
             let rim_collapsed = (0.15 + (r_wheel - 0.315)).max(0.05);
             let rim_intact = (0.20 + (r_wheel - 0.315)).max(rim_collapsed);
-            let rim_drop = (rim_intact - center_min_r).max(0.0);
-            rim_drops[i] = rim_drop;
-            center_min_rs[i] = center_min_r;
-            let eff_r = (eff_radii[i] - rim_drop).max(center_min_r);
+            // Exact `RBR!0x0053d566..0x0053daae` & `NGP!0x100413c7` (`A2-O7-1`): outer tyre radius
+            // `eff_radii[i]` is unmodified by rim damage, and the center ray uses `rim_intact`
+            // (`DAT_10185448`), NOT `[esi+0xd70]` (`center_min_r`).
+            let _ = center_min_r;
+            center_min_rs[i] = rim_intact;
+            let eff_r = eff_radii[i];
             let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.05;
             let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.02;
             if !self.strut_travel[i].is_finite() {
@@ -2499,7 +2518,7 @@ impl VehicleSim {
                 body_up,
                 tyre_w,
                 eff_r,
-                center_min_r,
+                rim_intact,
                 shoulder_min_r,
             ) {
                 dist_from_hubs[i] = d_loose;
@@ -2604,13 +2623,13 @@ impl VehicleSim {
 
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
-            let eff_r = (eff_radii[i] - rim_drops[i]).max(center_min_rs[i]);
+            let eff_r = eff_radii[i];
             let rolling_r_for_tyre = if rim_bottomed[i] {
                 let hi = wcfg.radius.max(0.05);
                 let lo = center_min_rs[i].min(hi);
                 contact_radii[i].clamp(lo, hi)
             } else {
-                (wcfg.radius - rim_drops[i]).max(center_min_rs[i].min(wcfg.radius))
+                wcfg.radius.max(0.05)
             };
             let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.05;
             let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.02;
@@ -2689,27 +2708,6 @@ impl VehicleSim {
                     let c_tyre = 0.25 * (2.0 * (k_tyre * wcfg.unsprung_mass.max(10.0)).sqrt());
                     let f_tyre_normal =
                         (tyre_defl * k_tyre + v_tyre_comp * c_tyre).clamp(0.0, safe_mass * 45.0);
-                    let rim_wheel_scale = crate::damage_graph::DamageDifficulty::from_u8(
-                        self.state.damage.damage_difficulty,
-                    )
-                    .wheel_scale();
-                    let scaled_rim_normal = f_tyre_normal * rim_wheel_scale;
-                    if rim_bottomed[i]
-                        && rim_wheel_scale > 0.0
-                        && scaled_rim_normal > axle_dmg_low_n
-                    {
-                        let q = ((self.state.wheels[i]
-                            .spin_angle
-                            .rem_euclid(std::f32::consts::TAU)
-                            * (4.0 / std::f32::consts::TAU)) as usize)
-                            & 3;
-                        let dmg_step = ((scaled_rim_normal - axle_dmg_low_n) * axle_dmg_inv_span)
-                            .clamp(0.0, 1.0)
-                            * 0.15
-                            * dt;
-                        self.state.damage.rim_quadrant_damage[i][q] =
-                            (self.state.damage.rim_quadrant_damage[i][q] + dmg_step).clamp(0.0, 1.0);
-                    }
                     Some((hit, align_cos, r_arm, vel_body_patch, f_tyre_normal))
                 } else {
                     None
@@ -2757,7 +2755,8 @@ impl VehicleSim {
                         v_lat,
                         wheel_omega: self.state.wheels[i].angular_velocity,
                         spin_angle: self.state.wheels[i].spin_angle,
-                        spin_inertia: wcfg.spin_inertia,
+                        spin_inertia: (wcfg.spin_inertia + drv_out.wheel_reflected_inertia[i])
+                            .max(0.4),
                         drive_torque_nm: drv_out.wheel_drive_torque[i],
                         brake_torque_max_nm: drv_out.wheel_brake_torque_max[i],
                         radius: rolling_r_for_tyre,
@@ -2846,7 +2845,7 @@ impl VehicleSim {
             // the wheel's angular acceleration `(omega_new - omega_old) / dt` (`0x0050a143`),
             // giving exact Newton-Euler reaction `(-F_long * rolling_r_for_tyre - I_w * alpha_w) * axle`.
             let prev_omega_step = self.state.wheels[i].angular_velocity;
-            let i_w_step = wcfg.spin_inertia.max(0.4);
+            let i_w_step = (wcfg.spin_inertia + drv_out.wheel_reflected_inertia[i]).max(0.4);
             let next_omega_step =
                 if let Some((_, _, _, _, _, _, _, _, tf, _)) = &grounded_tyre_opt {
                 tf.next_wheel_omega
@@ -2966,7 +2965,9 @@ impl VehicleSim {
             )) = grounded_tyre_opt
             {
                 wstate.angular_velocity = next_omega_step;
-                let i_w = i_w_step;
+                // `R1-A2-1` (`RBR!0x00505b4c`, `NGP.dll!0x10049072..0x1004909a`): `base_rx` subtracts
+                // bare wheel `[CDriveWheel+0x6c]` (`wcfg.spin_inertia`), NOT drivetrain reflected inertia.
+                let i_w = wcfg.spin_inertia;
                 let alpha_w = alpha_w_step;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
@@ -3100,7 +3101,9 @@ impl VehicleSim {
                 self.tyre_states[i].puncture_state = TyrePunctureState::Intact;
                 self.tyre_states[i].pressure_loss_pa = 0.0;
                 wstate.angular_velocity = next_omega_step;
-                let i_w = i_w_step;
+                // `R1-A2-1` (`RBR!0x00505b4c`, `NGP.dll!0x10049072..0x1004909a`): `base_rx` subtracts
+                // bare wheel `[CDriveWheel+0x6c]` (`wcfg.spin_inertia`), NOT drivetrain reflected inertia.
+                let i_w = wcfg.spin_inertia;
                 let alpha_w = alpha_w_step;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
@@ -3157,10 +3160,17 @@ impl VehicleSim {
             wstate.tyre_pressure_pa = ts.live_pressure_pa(wcfg.tyre_pressure_pa);
             wstate.puncture_state = ts.puncture_state;
             wstate.inflation_ratio = ts.inflation_ratio(wcfg.tyre_pressure_pa);
-            wstate.effective_radius_m =
-                (ts.effective_radius(wcfg.radius, wcfg.tyre_pressure_pa) - rim_drops[i])
-                    .max(center_min_rs[i]);
+            wstate.effective_radius_m = ts.effective_radius(wcfg.radius, wcfg.tyre_pressure_pa);
             wstate.tyre_surface_temp_k = ts.surface_temp_k;
+            // Per-wheel `.col` water splash flow (`RBR!0x004d6560` `[eax+0x98] m_WaterSplashFlow`, `A3a-O7-7`).
+            let wheel_water_depth = stage.query_water_depth(hub_world - body_up * eff_r);
+            self.state.water_splash_flow[i] = if wheel_water_depth > 0.005 {
+                let w_speed_mps = (wstate.angular_velocity * rolling_r_for_tyre).abs().max(speed);
+                ((wheel_water_depth / 0.25).clamp(0.15, 1.0) * (w_speed_mps / 12.0).clamp(0.0, 1.0))
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             wstate.tyre_tread_temp_k = ts.tread_temp_k;
             wstate.tyre_carcass_temp_k = ts.carcass_temp_k;
             wstate.tyre_current_sector = ts.current_sector;
@@ -3474,6 +3484,7 @@ impl VehicleSim {
         self.state.engine_rpm = drv_out.engine_rpm;
         self.state.engine_torque_nm = drv_out.engine_torque_nm;
         self.state.transmitted_clutch_torque_nm = drv_out.transmitted_clutch_torque_nm;
+        self.state.cyl_firing = self.powertrain.cyl_stroke_firing;
         self.state.turbo_spool = self.powertrain.turbo_spool;
         self.state.turbo_rpm = self.powertrain.turbo_rpm;
         self.state.boost_bar = self.powertrain.boost_bar;
@@ -6321,6 +6332,7 @@ mod snapshot_tests {
         sim_auto.powertrain.current_gear = 2;
         sim_auto.powertrain.target_gear = 2;
         sim_auto.powertrain.gear_engaged = true;
+        sim_auto.powertrain.gear_sync_dirty = false;
         // Start just below `upshift_rpm[2] = 6000` so substep 0 pops gear 2 out under WOT,
         // and the unloaded engine then climbs past 6000 RPM on the next substep so retail
         // `update_auto_shift` commands `2 -> 3` within the same 60 Hz frame.
@@ -6861,7 +6873,9 @@ mod snapshot_tests {
             "A2-O6-3: shoulder_min=0.0 must stay below 0.025 (not clamp to 0.05): d={d_contact:.4} vs d05={d_clamped_05:.4}"
         );
 
-        // `A2-O6-3` (part 3): `DamageDifficulty::Off` prevents rim bottoming damage accumulation.
+        // `A2-O6-3` + `A2-O7-1` (part 3): heavy vertical drop damages strut/axle health under
+        // `DamageDifficulty::Realistic` (blocked by `Off`), and NEVER writes synthetic
+        // `rim_quadrant_damage` (`RBR!0x0053e939..0x0053ea5e`).
         let mut sim_off = VehicleSim::new(
             cfg.clone(),
             TyreCompound::default_for(StageSurface::Tarmac),
@@ -6884,7 +6898,7 @@ mod snapshot_tests {
             sim_off.step_fixed(&stage, CarInputs::default(), 1.0 / 300.0);
             sim_real.step_fixed(&stage, CarInputs::default(), 1.0 / 300.0);
         }
-        let max_off = sim_off
+        let max_rim_off = sim_off
             .state
             .damage
             .rim_quadrant_damage
@@ -6892,7 +6906,7 @@ mod snapshot_tests {
             .flatten()
             .copied()
             .fold(0.0f32, f32::max);
-        let max_real = sim_real
+        let max_rim_real = sim_real
             .state
             .damage
             .rim_quadrant_damage
@@ -6901,12 +6915,219 @@ mod snapshot_tests {
             .copied()
             .fold(0.0f32, f32::max);
         assert_eq!(
-            max_off, 0.0,
-            "A2-O6-3: DamageDifficulty::Off must prevent rim_quadrant_damage (got {max_off})"
+            max_rim_off, 0.0,
+            "A2-O7-1: rim_quadrant_damage must stay 0.0 under Off (got {max_rim_off})"
+        );
+        assert_eq!(
+            max_rim_real, 0.0,
+            "A2-O7-1: heavy vertical drop must NOT accumulate synthetic rim_quadrant_damage (got {max_rim_real})"
+        );
+        let max_top_off = sim_off
+            .state
+            .damage
+            .top_mount_damage
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let max_top_real = sim_real
+            .state
+            .damage
+            .top_mount_damage
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            max_top_off, 0.0,
+            "A2-O6-3: DamageDifficulty::Off must prevent top-mount/strut drop damage (got {max_top_off})"
         );
         assert!(
-            max_real > 0.0,
-            "A2-O6-3: discriminating heavy drop under Realistic must accumulate rim_quadrant_damage"
+            max_top_real > 0.0,
+            "A2-O6-3 / A2-O7-1: heavy drop under Realistic must accumulate top-mount/strut damage (got {max_top_real})"
+        );
+    }
+
+    #[test]
+    fn full_game_outer_r7_a2_1_4_6_rim_restore_and_neutral_lock() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "R7VehTest".into(),
+            StageSurface::Tarmac,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let stage = flat_test_stage(0);
+
+        // 1. A2-O7-1: `rim_quadrant_damage` must NOT shrink outer `effective_radius_m`.
+        let mut sim_ok = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+        );
+        let mut sim_bent = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+        );
+        sim_bent.state.damage.rim_quadrant_damage = [[1.0; 4]; 4];
+        sim_ok.step_fixed_once(&stage, CarInputs::default());
+        sim_bent.step_fixed_once(&stage, CarInputs::default());
+        assert!(
+            (sim_ok.state.wheels[0].effective_radius_m - sim_bent.state.wheels[0].effective_radius_m)
+                .abs()
+                < 1e-6,
+            "A2-O7-1: rim_quadrant_damage must not shrink outer effective_radius_m ({} vs {})",
+            sim_ok.state.wheels[0].effective_radius_m,
+            sim_bent.state.wheels[0].effective_radius_m
+        );
+
+        // 2. A2-O7-4: `restore_snapshot` syncs `gear_engaged`, zeroes `transmitted_clutch_torque_nm`
+        //    when Neutral / `!gear_engaged`, and clears shift state if clamping collapses an in-flight shift.
+        let mut sim_r = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+        );
+        sim_r.powertrain.current_gear = 1;
+        sim_r.powertrain.target_gear = 1;
+        sim_r.powertrain.gear_engaged = false;
+        sim_r.state.gear_engaged = true;
+        sim_r.state.transmitted_clutch_torque_nm = 345.0;
+        let snap = sim_r.capture_snapshot();
+        sim_r.restore_snapshot(&snap);
+        assert!(!sim_r.state.gear_engaged, "A2-O7-4: restore_snapshot must sync state.gear_engaged");
+        assert_eq!(
+            sim_r.state.transmitted_clutch_torque_nm, 0.0,
+            "A2-O7-4: restore_snapshot must zero transmitted_clutch_torque_nm in Neutral/disengaged"
+        );
+
+        // 3. A2-O7-6: retail `RBR!0x005370a0..0x00537108` guards sequential `1st -> Neutral` at
+        //    `2.777778 m/s` (`neutral_lock = true`), while direct H-shifter `select_gear(0)` at
+        //    `15.0 m/s` is admitted without a fabricated `3.0 m/s` lockout.
+        sim_r.powertrain.neutral_lock = true;
+        sim_r.powertrain.current_gear = 2;
+        sim_r.powertrain.target_gear = 2;
+        sim_r.powertrain.gear_engaged = true;
+        sim_r.state.forward_speed_mps = 3.0;
+        sim_r.shift_down();
+        assert_eq!(sim_r.powertrain.target_gear, 2, "sequential 1st->N blocked above 2.777778 m/s");
+        sim_r.state.forward_speed_mps = 2.5;
+        sim_r.shift_down();
+        assert_eq!(sim_r.powertrain.target_gear, 1, "sequential 1st->N allowed below 2.777778 m/s");
+        sim_r.state.forward_speed_mps = 15.0;
+        sim_r.select_gear(0);
+        assert_eq!(sim_r.powertrain.target_gear, 0, "A2-O7-6: direct Reverse admitted above 3.0 m/s");
+
+        // 4. `R1-A2-1`: `base_rx` (`long_reaction_torque_nm`) uses bare `wcfg.spin_inertia`, NOT
+        //    `(wcfg.spin_inertia + wheel_reflected_inertia)` (which inflated airborne/grounded `-I_w*alpha_w` 15-40x).
+        let mut sim_air = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 12.0), // airborne
+            Vec3::NEG_Y,
+        );
+        sim_air.powertrain.current_gear = 2; // 1st gear -> large reflected inertia (~20+ kg*m^2)
+        sim_air.powertrain.target_gear = 2;
+        sim_air.powertrain.gear_engaged = true;
+        sim_air.powertrain.clutch_slip_dir = 0;
+        sim_air.powertrain.gear_sync_dirty = false;
+        sim_air.powertrain.auto_clutch_pedal = 0.0;
+        sim_air.powertrain.engine_omega = 400.0;
+        let w_before = sim_air.state.wheels[0].angular_velocity;
+        sim_air.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                manual_clutch: true,
+                ..CarInputs::default()
+            },
+        );
+        let alpha0 = (sim_air.state.wheels[0].angular_velocity - w_before) / FIXED_DT;
+        let expected_rx = -cfg.wheels[0].spin_inertia * alpha0;
+        assert!(
+            alpha0.abs() > 0.5,
+            "R1-A2-1: airborne 1st-gear throttle test must produce non-zero alpha_w (got {alpha0})"
+        );
+        assert!(
+            (sim_air.state.wheels[0].long_reaction_torque_nm - expected_rx).abs() < 1e-2,
+            "R1-A2-1: airborne long_reaction_torque_nm must equal -bare_I_w*alpha_w ({expected_rx}), got {}",
+            sim_air.state.wheels[0].long_reaction_torque_nm
+        );
+
+        // 4b. `R2-A2-3` & `R3-A2-1`: Grounded `vehicle.rs:2970` `base_rx` also subtracts bare
+        //     `wcfg.spin_inertia`, NOT `(wcfg.spin_inertia + wheel_reflected_inertia)`. Using Fwd
+        //     in 1st gear makes `wheel_drive_torque[0] ≈ 2569 N*m` (`i_w_step ≈ 17.7 kg*m^2`), so
+        //     bare `I_w` keeps `|rx_gnd| < 650 N*m` while reverting `:2970` to `i_w_step` drives
+        //     `|rx_gnd| = wheel_drive_torque[0] > 2000 N*m`!
+        let mut cfg_fwd = cfg.clone();
+        cfg_fwd.drive.drivetrain = crate::car_config::DrivetrainType::Fwd;
+        let mut sim_gnd = VehicleSim::new(
+            cfg_fwd,
+            TyreCompound::default_for(StageSurface::Snow), // lower road grip -> strong wheelspin alpha_w
+            &stage,
+            Vec3::new(0.0, 0.0, 0.45),
+            Vec3::NEG_Y,
+        );
+        for _ in 0..40 {
+            sim_gnd.step_fixed_once(&stage, CarInputs::default());
+        }
+        assert!(sim_gnd.state.wheels[0].grounded, "R2-A2-3: car must settle grounded");
+        sim_gnd.powertrain.current_gear = 2; // 1st gear -> large reflected inertia
+        sim_gnd.powertrain.target_gear = 2;
+        sim_gnd.powertrain.gear_engaged = true;
+        sim_gnd.powertrain.clutch_slip_dir = 0;
+        sim_gnd.powertrain.gear_sync_dirty = false;
+        sim_gnd.powertrain.auto_clutch_pedal = 0.0;
+        sim_gnd.powertrain.engine_omega = 500.0;
+        let w0_before = sim_gnd.state.wheels[0].angular_velocity;
+        sim_gnd.step_fixed_once(
+            &stage,
+            CarInputs {
+                throttle: 1.0,
+                manual_clutch: true,
+                ..CarInputs::default()
+            },
+        );
+        assert!(sim_gnd.state.wheels[0].grounded);
+        let alpha_gnd = (sim_gnd.state.wheels[0].angular_velocity - w0_before) / FIXED_DT;
+        let rx_gnd = sim_gnd.state.wheels[0].long_reaction_torque_nm;
+        assert!(
+            alpha_gnd.abs() > 50.0,
+            "R3-A2-1: grounded Fwd snow wheelspin must produce strong alpha_w (got {alpha_gnd})"
+        );
+        // Under bare `wcfg.spin_inertia` (~1.0), `|rx_gnd| = |T_road + bare_I_w * alpha_gnd| < 650 N*m`.
+        // Reverting `:2970` to `i_w_step` makes `|rx_gnd| == wheel_drive_torque[0] > 2000 N*m`!
+        assert!(
+            rx_gnd.abs() < 650.0,
+            "R3-A2-1: grounded base_rx must use bare I_w (got |rx|={:.1}, alpha={:.1})",
+            rx_gnd.abs(),
+            alpha_gnd
+        );
+
+        // 5. `R1-A2-2`: Call-for-Help (`reset_to_pose(..., false)`) resets BOTH `cyl_firing` AND
+        //    `cyl_stroke_firing`, so post-CFH steps with `omega == 0` never leak stale false flags.
+        sim_air.powertrain.cyl_firing = [false, true, false, true];
+        sim_air.powertrain.cyl_stroke_firing = [false, true, false, true];
+        sim_air.state.cyl_firing = [false, true, false, true];
+        sim_air.reset_to_pose(&stage, Vec3::new(0.0, 0.0, 0.2), Vec3::NEG_Y, false);
+        assert_eq!(sim_air.powertrain.cyl_firing, [true; 4]);
+        assert_eq!(sim_air.powertrain.cyl_stroke_firing, [true; 4]);
+        assert_eq!(sim_air.state.cyl_firing, [true; 4]);
+        sim_air.powertrain.engine_omega = 0.0;
+        sim_air.step_fixed_once(&stage, CarInputs::default());
+        assert_eq!(
+            sim_air.state.cyl_firing,
+            [true; 4],
+            "R1-A2-2: post-CFH step must not re-leak stale pre-CFH cyl_stroke_firing flags"
         );
     }
 }

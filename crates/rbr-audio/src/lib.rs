@@ -160,6 +160,10 @@ pub struct ReplayAudioFrame {
     pub doppler_ratio: f32,
     pub source_pan: f32,
     pub wheel_pans: [f32; 4],
+    /// Full 360° listener-relative 3D car azimuth in degrees (`[-180, +180]`; `NaN` falls back to `source_pan.asin()`).
+    pub source_azimuth_deg: f32,
+    /// Full 360° listener-relative 3D wheel azimuths in degrees (`[-180, +180]`; `NaN` falls back to `wheel_pans.asin()`).
+    pub wheel_azimuths_deg: [f32; 4],
     /// Whether the replayed vehicle is turbocharged (`RA2-3`; naturally-aspirated cars emit zero boost).
     pub has_turbo: bool,
     /// `true` when all 4 wheels are grounded on off-road materials per `RBR!0x004d5fa0` (`E2-L3`).
@@ -196,6 +200,8 @@ impl Default for ReplayAudioFrame {
             doppler_ratio: 1.0,
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
+            source_azimuth_deg: f32::NAN,
+            wheel_azimuths_deg: [f32::NAN; 4],
             has_turbo: false,
             all_wheels_offroad: false,
             door_open_l: false,
@@ -299,6 +305,11 @@ struct AtomicVehicleParams {
     trans_torque_nm: AtomicU32,
     has_wheel_hub_speeds: AtomicBool,
     wheel_hub_speeds_mps: [AtomicU32; 4],
+    source_azimuth_deg: AtomicU32,
+    wheel_azimuths_deg: [AtomicU32; 4],
+    cyl_firing_mask: AtomicU8,
+    water_splash_flow: [AtomicU32; 4],
+    stage_elapsed_s: AtomicU32,
     mixer_engine: AtomicU32,
     mixer_codriver: AtomicU32,
     mixer_effects: AtomicU32,
@@ -400,6 +411,20 @@ impl AtomicVehicleParams {
             wheel_hub_speeds_mps: init
                 .wheel_hub_speeds_mps
                 .map(|v| AtomicU32::new(v.to_bits())),
+            source_azimuth_deg: AtomicU32::new(init.source_azimuth_deg.to_bits()),
+            wheel_azimuths_deg: init
+                .wheel_azimuths_deg
+                .map(|v| AtomicU32::new(v.to_bits())),
+            cyl_firing_mask: AtomicU8::new(
+                u8::from(init.cyl_firing[0])
+                    | (u8::from(init.cyl_firing[1]) << 1)
+                    | (u8::from(init.cyl_firing[2]) << 2)
+                    | (u8::from(init.cyl_firing[3]) << 3),
+            ),
+            water_splash_flow: init
+                .water_splash_flow
+                .map(|v| AtomicU32::new(v.to_bits())),
+            stage_elapsed_s: AtomicU32::new(init.stage_elapsed_s.to_bits()),
             mixer_engine: AtomicU32::new(1.0f32.to_bits()),
             mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
             mixer_effects: AtomicU32::new(1.0f32.to_bits()),
@@ -691,7 +716,24 @@ impl AtomicVehicleParams {
                 sanitize_f32(p.wheel_hub_speeds_mps[wi], 0.0).to_bits(),
                 Ordering::Relaxed,
             );
+            self.wheel_azimuths_deg[wi]
+                .store(p.wheel_azimuths_deg[wi].to_bits(), Ordering::Relaxed);
+            self.water_splash_flow[wi].store(
+                sanitize_f32(p.water_splash_flow[wi], 0.0).clamp(0.0, 1.0).to_bits(),
+                Ordering::Relaxed,
+            );
         }
+        self.source_azimuth_deg
+            .store(p.source_azimuth_deg.to_bits(), Ordering::Relaxed);
+        let cyl_mask = u8::from(p.cyl_firing[0])
+            | (u8::from(p.cyl_firing[1]) << 1)
+            | (u8::from(p.cyl_firing[2]) << 2)
+            | (u8::from(p.cyl_firing[3]) << 3);
+        self.cyl_firing_mask.store(cyl_mask, Ordering::Relaxed);
+        self.stage_elapsed_s.store(
+            sanitize_f32(p.stage_elapsed_s, 0.0).max(0.0).to_bits(),
+            Ordering::Relaxed,
+        );
         // `R1-A3a-1` / `R2-A3a-1`: Publish `gear_token` inside the seqlock right before closing
         // `params_seq` (`Release`) so RT readers observe a strictly tear-free snapshot.
         self.gear_token
@@ -723,6 +765,15 @@ impl AtomicVehicleParams {
     fn set_is_rally_school(&self, is_school: bool) {
         Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
             self.is_rally_school.store(is_school, Ordering::Relaxed);
+        });
+    }
+
+    fn set_stage_elapsed_s(&self, elapsed_s: f32) {
+        Self::write_seqlock(&self.params_write_lock, &self.params_seq, || {
+            self.stage_elapsed_s.store(
+                sanitize_f32(elapsed_s, 0.0).max(0.0).to_bits(),
+                Ordering::Relaxed,
+            );
         });
     }
 
@@ -973,6 +1024,23 @@ impl AtomicVehicleParams {
                 wheel_hub_speeds_mps: std::array::from_fn(|i| {
                     f32::from_bits(self.wheel_hub_speeds_mps[i].load(Ordering::Relaxed))
                 }),
+                source_azimuth_deg: f32::from_bits(self.source_azimuth_deg.load(Ordering::Relaxed)),
+                wheel_azimuths_deg: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_azimuths_deg[i].load(Ordering::Relaxed))
+                }),
+                cyl_firing: {
+                    let m = self.cyl_firing_mask.load(Ordering::Relaxed);
+                    [
+                        (m & 1) != 0,
+                        (m & 2) != 0,
+                        (m & 4) != 0,
+                        (m & 8) != 0,
+                    ]
+                },
+                water_splash_flow: std::array::from_fn(|i| {
+                    f32::from_bits(self.water_splash_flow[i].load(Ordering::Relaxed))
+                }),
+                stage_elapsed_s: f32::from_bits(self.stage_elapsed_s.load(Ordering::Relaxed)),
             },
             param_gen,
         )
@@ -1002,6 +1070,7 @@ enum AudioCommand {
         bus: VoiceBus,
         exterior_origin: bool,
         distance_bus: DistanceBus,
+        svf_cutoff_hz: f32,
     },
     EnqueueCodriverClip(Arc<AudioClip>),
     EnqueueSpeechClip {
@@ -1407,8 +1476,9 @@ pub(crate) fn sync_mixer_inputs(
                     bus,
                     exterior_origin,
                     distance_bus,
+                    svf_cutoff_hz,
                 } => {
-                    if let Err(returned) = mixer.try_play_one_shot_full(
+                    if let Err(returned) = mixer.try_play_one_shot_filtered(
                         clip,
                         gain,
                         pitch,
@@ -1416,6 +1486,7 @@ pub(crate) fn sync_mixer_inputs(
                         bus,
                         exterior_origin,
                         distance_bus,
+                        svf_cutoff_hz,
                     ) && inner.retired.len() < inner.retired.capacity()
                     {
                         inner.retired.push(returned);
@@ -1538,7 +1609,6 @@ struct SoundEffectBank {
     wiper_up: Option<Arc<AudioClip>>,
     wiper_down: Option<Arc<AudioClip>>,
     wiper_eng: Option<Arc<AudioClip>>,
-    water_splash: Option<Arc<AudioClip>>,
     ui_cursor_up: Option<Arc<AudioClip>>,
     ui_cursor_down: Option<Arc<AudioClip>>,
     ui_confirm: Option<Arc<AudioClip>>,
@@ -1670,6 +1740,7 @@ pub struct AudioEngine {
     engine_min_rpm: f32,
     engine_cam_scale: f32,
     is_rally_school: bool,
+    stage_elapsed_s: f32,
     speech_locale: &'static str,
     music_mode: MusicMode,
     vehicle_paused: bool,
@@ -1861,6 +1932,7 @@ impl AudioEngine {
             engine_min_rpm: 500.0,
             engine_cam_scale: 0.0,
             is_rally_school: false,
+            stage_elapsed_s: 0.0,
             speech_locale,
             music_mode: MusicMode::Off,
             vehicle_paused: false,
@@ -2207,6 +2279,13 @@ impl AudioEngine {
         self.shared_params.set_is_rally_school(is_school);
     }
 
+    /// Updates live stage elapsed clock `[CHUD+0x140]` in seconds (`RBR!0x004d2ea9`, `0x00573ea3`,
+    /// `A3a-O7-5`) to switch `CDXSpeech` inter-clip gap between `0.37151927 s` (`<= 0.0`) and `0.0 s` (`> 0.0`).
+    pub fn set_stage_elapsed_s(&mut self, elapsed_s: f32) {
+        self.stage_elapsed_s = sanitize_f32(elapsed_s, 0.0).max(0.0);
+        self.shared_params.set_stage_elapsed_s(self.stage_elapsed_s);
+    }
+
     /// Sets the active `DirectorsCut.dll` looping ambient WAV (`0x10086b30` / `0x10086ec0`):
     /// `None` = stopped, `Some(0)` = `heli1.wav`, `Some(1)` = `heli2.wav`, `Some(2)` = `crowd1.wav`.
     pub fn set_dc_ambient_sound(&mut self, slot: Option<u8>) {
@@ -2327,8 +2406,59 @@ impl AudioEngine {
         self.shared_params.set_service_ambience_level(svc_lvl);
     }
 
+    /// Computes full 360° listener-relative 3D azimuth in degrees (`[-180°, +180°]`: `0°`=ahead,
+    /// `+90°`=right, `-90°`=left, `±180°`=behind; `fmodstudio.dll!0x1800fa314`, `A3a-O7-1`/`A3b-O7-2`)
+    /// and unclipped `1.0x` lateral stereo pan (`[-1.0, 1.0]`, `RBR!0x004ce45c..0x004ce57f`).
+    #[must_use]
+    pub fn compute_3d_azimuth_and_pan(
+        source_pos: [f32; 3],
+        cam_eye: [f32; 3],
+        cam_right: [f32; 3],
+        cam_forward: [f32; 3],
+    ) -> (f32, f32) {
+        let dx = source_pos[0] - cam_eye[0];
+        let dy = source_pos[1] - cam_eye[1];
+        let dz = source_pos[2] - cam_eye[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !dist.is_finite() || dist <= 1e-4 {
+            return (0.0, 0.0);
+        }
+        let rel_x = dx * cam_right[0] + dy * cam_right[1] + dz * cam_right[2];
+        let rel_fwd = dx * cam_forward[0] + dy * cam_forward[1] + dz * cam_forward[2];
+        let az_deg = sanitize_f32(rel_x.atan2(rel_fwd).to_degrees(), 0.0).clamp(-180.0, 180.0);
+        let pan = sanitize_f32(rel_x / dist, 0.0).clamp(-1.0, 1.0);
+        (az_deg, pan)
+    }
+
+    /// Computes true 3D listener-relative `(wheel_pans, wheel_azimuths_deg)` for all 4 wheels
+    /// `[FL, FR, RL, RR]` from actual physics wheel world positions (`NGP.dll!0x100b4290..0x100b4523`,
+    /// `NgpFmodDaemon.exe!0x1400094b0`, `A3a-O7-1`/`A3b-O7-2`) in BOTH interior and exterior views.
+    #[must_use]
+    pub fn compute_wheel_3d_spatial(
+        wheel_world_positions: [[f32; 3]; 4],
+        cam_eye: [f32; 3],
+        cam_right: [f32; 3],
+        cam_forward: [f32; 3],
+    ) -> ([f32; 4], [f32; 4]) {
+        let mut pans = [0.0f32; 4];
+        let mut azs = [0.0f32; 4];
+        for i in 0..4 {
+            let (az, pan) = Self::compute_3d_azimuth_and_pan(
+                wheel_world_positions[i],
+                cam_eye,
+                cam_right,
+                cam_forward,
+            );
+            pans[i] = pan;
+            azs[i] = az;
+        }
+        (pans, azs)
+    }
+
     /// Computes listener-relative 3D stereo pan in `[-1.0, 1.0]` for all four wheels
-    /// `[FL, FR, RL, RR]` from car world pose and listener eye/right vectors (`0x1400094b0`).
+    /// `[FL, FR, RL, RR]` from car world pose and listener eye/right vectors (`0x1400094b0`,
+    /// `RBR!0x004ce45c..0x004ce57f`, `A3a-O7-1`/`A3b-O7-2`: unclipped `1.0x` lateral projection,
+    /// true geometry in both interior and exterior views).
     #[must_use]
     pub fn compute_wheel_pans(
         car_origin: [f32; 3],
@@ -2336,14 +2466,9 @@ impl AudioEngine {
         car_forward: [f32; 3],
         cam_eye: [f32; 3],
         cam_right: [f32; 3],
-        interior: bool,
+        _interior: bool,
     ) -> [f32; 4] {
-        const INTERIOR_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
-        if interior {
-            return INTERIOR_PAN;
-        }
-        // Standard rally car wheel half-track (0.80 m) and half-wheelbase (1.30 m):
-        // 0 = FL (-X, +Z), 1 = FR (+X, +Z), 2 = RL (-X, -Z), 3 = RR (+X, -Z).
+        const FALLBACK_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
         const WHEEL_OFFSETS: [(f32, f32); 4] = [
             (-0.80, 1.30),
             (0.80, 1.30),
@@ -2361,13 +2486,13 @@ impl AudioEngine {
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             if dist > 1e-3 && dist.is_finite() {
                 let raw_dot = (dx * cam_right[0] + dy * cam_right[1] + dz * cam_right[2]) / dist;
-                sanitize_f32(raw_dot * 2.5, INTERIOR_PAN[i]).clamp(-1.0, 1.0)
+                sanitize_f32(raw_dot, FALLBACK_PAN[i]).clamp(-1.0, 1.0)
             } else {
                 let side_dot = (car_right[0] * cam_right[0]
                     + car_right[1] * cam_right[1]
                     + car_right[2] * cam_right[2])
                     * lat.signum();
-                sanitize_f32(side_dot * 0.55, INTERIOR_PAN[i]).clamp(-1.0, 1.0)
+                sanitize_f32(side_dot, FALLBACK_PAN[i]).clamp(-1.0, 1.0)
             }
         })
     }
@@ -2468,10 +2593,11 @@ impl AudioEngine {
                 }
             }
         }
-        // Retail `0x004ae367..0x004ae388` -> `0x004d77c0`: for `val > 0.80`, play `[CAR::SUSPENSION]`
-        // at wheel 3D pan with unity `pitch = 1.0`.
+        // Retail `0x004ae367..0x004ae388` -> `0x004d77c0..0x004d7871` (`A3a-O7-9`): for `val > 0.80`,
+        // pushes `1.0f` (`0x4ae381`), playing `[CAR::SUSPENSION]` at `1.0 * SFX_VOL * AMP::Suspension`
+        // with unity `pitch = 1.0`.
         if inten > 0.80 && !self.sfx.suspension_hits.is_empty() {
-            let gain = (0.20 + inten * 0.45) * self.audio_ini.amp.suspension;
+            let gain = self.audio_ini.amp.suspension;
             if gain > 1e-4 {
                 let idx = self.next_idx(self.sfx.suspension_hits.len());
                 let clip = Arc::clone(&self.sfx.suspension_hits[idx]);
@@ -2592,24 +2718,10 @@ impl AudioEngine {
         !self.sfx.impacts_birdstrike.is_empty()
     }
 
-    /// Triggers a water-crossing splash transient when entering a `.col` water ford.
-    pub fn trigger_water_splash(&self, intensity: f32) {
-        if self.muted {
-            return;
-        }
-        let intensity = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
-        if let Some(clip) = &self.sfx.water_splash {
-            // `A3a-O2-3`: `Water` (`0x004d8190`) does not call `0x4d4870` (`1000 Hz` LP).
-            self.play_stage_one_shot_bus(
-                Arc::clone(clip),
-                (0.32 + intensity * 0.50).clamp(0.0, 0.90),
-                0.95,
-                0.0,
-                false,
-                DistanceBus::Tire,
-            );
-        }
-    }
+    /// Retail RBR (`RBR!0x004d6513..0x004d6560`, `A3a-O7-8`) has NO discrete water-entry
+    /// one-shot (only the continuous `[wheel+0xc4]` `SkidWater` loop driven by `m_WaterSplashFlow`);
+    /// kept as a no-op for API compatibility.
+    pub fn trigger_water_splash(&self, _intensity: f32) {}
 
     /// Retail RBR (`A3-O4-5`) has no discrete celebratory crowd-cheer stinger (`Audio/Ambient/crowd.wav`
     /// is exclusively the continuous trackside crowd loop); kept as a no-op for API compatibility.
@@ -2716,9 +2828,9 @@ impl AudioEngine {
         let default_pans = if interior_view {
             [-0.55, 0.55, -0.55, 0.55]
         } else {
-            [-0.55, 0.55, -0.55, 0.55].map(|w| (w * 0.65 + pan * 0.55).clamp(-1.0, 1.0))
+            [pan; 4]
         };
-        self.update_vehicle_spatial(
+        self.update_vehicle_spatial_3d(
             vehicle,
             inputs,
             wheel_surface_types,
@@ -2727,6 +2839,8 @@ impl AudioEngine {
             camera_cone_deg,
             pan,
             default_pans,
+            f32::NAN,
+            [f32::NAN; 4],
         );
     }
 
@@ -2745,6 +2859,36 @@ impl AudioEngine {
         camera_cone_deg: f32,
         source_pan: f32,
         wheel_pans: [f32; 4],
+    ) {
+        self.update_vehicle_spatial_3d(
+            vehicle,
+            inputs,
+            wheel_surface_types,
+            interior_view,
+            camera_distance_m,
+            camera_cone_deg,
+            source_pan,
+            wheel_pans,
+            f32::NAN,
+            [f32::NAN; 4],
+        );
+    }
+
+    /// Full-fidelity 3D spatial vehicle telemetry update carrying explicit `[-180°, +180°]`
+    /// listener-relative azimuths for car chassis and all 4 physics wheel positions (`A3a-O7-1`/`A3b-O7-2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_vehicle_spatial_3d(
+        &mut self,
+        vehicle: &VehicleState,
+        inputs: &CarInputs,
+        wheel_surface_types: [SurfaceType; 4],
+        interior_view: bool,
+        camera_distance_m: f32,
+        camera_cone_deg: f32,
+        source_pan: f32,
+        wheel_pans: [f32; 4],
+        source_azimuth_deg: f32,
+        wheel_azimuths_deg: [f32; 4],
     ) {
         self.mailbox.try_reclaim_off_thread();
         self.last_interior_view = interior_view;
@@ -2845,9 +2989,6 @@ impl AudioEngine {
         };
 
         let water_depth = (sanitize_f32(vehicle.water_depth_m, 0.0) / 0.45).clamp(0.0, 1.0);
-        if !self.muted && water_depth > 0.12 && self.prev_water_depth <= 0.08 && speed_mps > 3.5 {
-            self.trigger_water_splash((speed_mps / 18.0).clamp(0.3, 1.0));
-        }
         self.prev_water_depth = water_depth;
 
         if vehicle.broken_props_count > self.prev_broken_props {
@@ -3080,6 +3221,13 @@ impl AudioEngine {
                 trans_torque_nm: sanitize_f32(vehicle.transmitted_clutch_torque_nm, 0.0).abs(),
                 has_wheel_hub_speeds: true,
                 wheel_hub_speeds_mps,
+                source_azimuth_deg,
+                wheel_azimuths_deg,
+                cyl_firing: vehicle.cyl_firing,
+                water_splash_flow: vehicle
+                    .water_splash_flow
+                    .map(|f| sanitize_f32(f, 0.0).clamp(0.0, 1.0)),
+                stage_elapsed_s: self.stage_elapsed_s,
             },
             cur_gen,
         );
@@ -3258,6 +3406,11 @@ impl AudioEngine {
                 },
                 has_wheel_hub_speeds: true,
                 wheel_hub_speeds_mps,
+                source_azimuth_deg: frame.source_azimuth_deg,
+                wheel_azimuths_deg: frame.wheel_azimuths_deg,
+                cyl_firing: [true; 4],
+                water_splash_flow: [0.0; 4],
+                stage_elapsed_s: self.stage_elapsed_s,
             },
             cur_gen,
         );
@@ -3292,6 +3445,8 @@ impl AudioEngine {
             doppler_ratio: self.doppler_ratio,
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
+            source_azimuth_deg: f32::NAN,
+            wheel_azimuths_deg: [f32::NAN; 4],
             has_turbo: false,
             all_wheels_offroad: false,
             door_open_l: false,
@@ -3456,6 +3611,12 @@ impl AudioEngine {
                 StageEvent::TurboBlowOff { intensity } => {
                     let draw = self.next_draw_01();
                     let inten = sanitize_f32(*intensity, 0.0).clamp(0.0, 1.0);
+                    // Exact `RBR!0x004acad0..0x004acafc` (`[0x0072f440] = 0.01f`, `R1-A3a-1`):
+                    // suppress non-finite / sub-0.01 boost blowoff so `svf_cutoff_hz = 0.0`
+                    // never hits the `mixer.rs:1166` `svf_cutoff_hz > 0.0` bypass sentinel.
+                    if inten < 0.01 {
+                        continue;
+                    }
                     if self
                         .fmod_oneshots
                         .as_ref()
@@ -3469,14 +3630,19 @@ impl AudioEngine {
                     } else if !self.sfx.bov.is_empty() {
                         let idx = self.next_idx(self.sfx.bov.len());
                         let clip = Arc::clone(&self.sfx.bov[idx]);
-                        // `A3a-O2-3`: `BlowOffValve` (`0x004d3cb0`) does not call `0x4d4870` (`1000 Hz` LP).
-                        self.play_stage_one_shot_bus(
+                        // Exact `RBR!0x004d3a30..0x004d3d67` (`A3a-O7-3`): constant gain
+                        // `SoundDef[0x1062c] * SFX_VOL * AMP::BlowOffValve` (no `0.42 * inten`),
+                        // hardcoded `2.0..40.0 m`, and Chamberlin SVF LP with
+                        // `cutoff = min(inten, 0.95) * 10025.0 Hz`, `1/Q = 0.945`.
+                        let svf_cutoff_hz = inten.min(0.95) * 10_025.0;
+                        self.play_stage_one_shot_filtered(
                             clip,
-                            0.42 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.blow_off_valve,
+                            self.audio_ini.amp.blow_off_valve,
                             1.0,
                             0.0,
                             false,
                             DistanceBus::BlowOffValve,
+                            svf_cutoff_hz,
                         );
                     }
                 }
@@ -3593,6 +3759,8 @@ impl AudioEngine {
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
         self.shared_params.set_in_replay(false);
+        self.stage_elapsed_s = 0.0;
+        self.shared_params.set_stage_elapsed_s(0.0);
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
@@ -3626,6 +3794,8 @@ impl AudioEngine {
         self.crunch_pulse_amp = 0.0;
         self.last_in_replay = false;
         self.shared_params.set_in_replay(false);
+        self.stage_elapsed_s = 0.0;
+        self.shared_params.set_stage_elapsed_s(0.0);
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
     }
@@ -3885,6 +4055,28 @@ impl AudioEngine {
         exterior_origin: bool,
         distance_bus: DistanceBus,
     ) {
+        self.play_stage_one_shot_filtered(
+            clip,
+            gain,
+            pitch,
+            pan,
+            exterior_origin,
+            distance_bus,
+            0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_stage_one_shot_filtered(
+        &self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        exterior_origin: bool,
+        distance_bus: DistanceBus,
+        svf_cutoff_hz: f32,
+    ) {
         self.mailbox.push_bounded(AudioCommand::PlayOneShot {
             clip,
             gain,
@@ -3893,6 +4085,7 @@ impl AudioEngine {
             bus: VoiceBus::Stage,
             exterior_origin,
             distance_bus,
+            svf_cutoff_hz,
         });
     }
 
@@ -3912,6 +4105,7 @@ impl AudioEngine {
             bus,
             exterior_origin: false,
             distance_bus: DistanceBus::None,
+            svf_cutoff_hz: 0.0,
         });
     }
 
@@ -4834,8 +5028,6 @@ fn load_sound_effect_bank(
         .as_deref()
         .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
         .or_else(|| load_dat_clip(dat, "cars/effects/wipereng.wav"));
-    let water_splash = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
-        .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
 
     // Retail frontend UI navigation SFX (`Audio/Frontend/*.wav`).
     let ui_cursor_up = load_clip_opt(&game_root.join("Audio/Frontend/CrsrUp.wav"))
@@ -4882,7 +5074,6 @@ fn load_sound_effect_bank(
         wiper_up,
         wiper_down,
         wiper_eng,
-        water_splash,
         ui_cursor_up,
         ui_cursor_down,
         ui_confirm,
@@ -5462,6 +5653,7 @@ mod tests {
             bus: VoiceBus::Stage,
             exterior_origin: false,
             distance_bus: DistanceBus::None,
+            svf_cutoff_hz: 0.0,
         });
         mailbox.push_bounded(AudioCommand::PlayOneShot {
             clip: Arc::clone(&ui_click),
@@ -5471,6 +5663,7 @@ mod tests {
             bus: VoiceBus::Ui,
             exterior_origin: false,
             distance_bus: DistanceBus::None,
+            svf_cutoff_hz: 0.0,
         });
         mailbox.request_stage_reset_with_gear(1, &shared);
 
@@ -5488,6 +5681,7 @@ mod tests {
                     bus: VoiceBus::Stage,
                     exterior_origin: false,
                     distance_bus: DistanceBus::None,
+                    svf_cutoff_hz: 0.0,
                 },
             ));
         }
@@ -5591,7 +5785,6 @@ mod tests {
         });
         // Prime SFX slots + a pending co-driver clip so phantom triggers would enqueue real commands.
         engine.sfx.impacts_wood.push(Arc::clone(&dummy_clip));
-        engine.sfx.water_splash = Some(Arc::clone(&dummy_clip));
         engine
             .mailbox
             .push_bounded(AudioCommand::EnqueueCodriverClip(Arc::clone(&dummy_clip)));
@@ -6004,6 +6197,8 @@ mod tests {
             doppler_ratio: 1.0,
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
+            source_azimuth_deg: f32::NAN,
+            wheel_azimuths_deg: [f32::NAN; 4],
             has_turbo: false,
             all_wheels_offroad: false,
             door_open_l: false,
@@ -7723,6 +7918,8 @@ OutsideVolume = 0.0
             doppler_ratio: 1.0,
             source_pan: 0.0,
             wheel_pans: [0.0; 4],
+            source_azimuth_deg: f32::NAN,
+            wheel_azimuths_deg: [f32::NAN; 4],
             has_turbo: false,
             all_wheels_offroad: false,
             door_open_l: false,
@@ -7760,6 +7957,8 @@ OutsideVolume = 0.0
             doppler_ratio: 1.0,
             source_pan: 0.0,
             wheel_pans: [0.0; 4],
+            source_azimuth_deg: f32::NAN,
+            wheel_azimuths_deg: [f32::NAN; 4],
             has_turbo: false,
             all_wheels_offroad: false,
             door_open_l: false,

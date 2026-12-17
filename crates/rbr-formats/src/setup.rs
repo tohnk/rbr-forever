@@ -1344,7 +1344,8 @@ impl CarSetupDoc {
         }
 
         if let Some(v) = root.field_i64("TyreCompoundIdx") {
-            s.tyre_compound_idx = v.clamp(0, 4) as u8;
+            // Retail `RBR!0x739af4..0x739b3c` (`A1-O7-4`): 7 tyre compounds (`0..=6`, incl. Gravel Wet `5` & Snow `6`).
+            s.tyre_compound_idx = v.clamp(0, 6) as u8;
         }
 
         Ok(s)

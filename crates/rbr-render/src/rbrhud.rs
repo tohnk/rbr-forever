@@ -170,7 +170,9 @@ pub struct RbrHudTelemetrySnapshot {
     pub fuel_liters: f32,
     pub engine_off: bool,
     pub handbrake_on: bool,
-    pub wheel_lock: bool,
+    /// Continuous forward wheel lockup fraction in `[0.0, 1.0]`
+    /// (`RBRHUD.dll!0x10393380..0x103933eb`: `clamp((ground_fwd_kph - speed_kph) / ground_fwd_kph, 0.0, 1.0)`).
+    pub wheel_lock: f32,
     /// Peak longitudinal/combined tyre slip magnitude (`0.0..=1.0`, `RBRHUD.dll!0x10393b40`).
     pub wheel_slip: f32,
     /// Wall-clock local/UTC seconds since midnight (`0.0..86400.0`, `SystemTime*`).
@@ -259,7 +261,7 @@ impl Default for RbrHudTelemetrySnapshot {
             fuel_liters: 40.0,
             engine_off: false,
             handbrake_on: false,
-            wheel_lock: false,
+            wheel_lock: 0.0,
             wheel_slip: 0.0,
             system_time_s: 43_200.0,
             headlights_on: false,
@@ -361,12 +363,12 @@ impl RbrHudTelemetrySnapshot {
         let rpm_lim = self.rpm_limit.max(1.0);
 
         match key.trim().to_ascii_lowercase().as_str() {
-            "speedkph" | "speedkmh" => Some(self.speed_kph.abs()),
-            "groundspeedkph" | "groundspeedkmh" => Some(if self.ground_speed_kph > 0.0 {
-                self.ground_speed_kph.abs()
-            } else {
-                self.speed_kph.abs()
-            }),
+            // Retail `RBRHUD.dll!0x103a82d0..0x103a82ea` (`CTelemetrySpeedKPH`, `A5-O7-1`):
+            // executes `maxss xmm0, 0.0`, clamping negative wheel speeds to `0.0`.
+            "speedkph" | "speedkmh" => Some(self.speed_kph.max(0.0)),
+            // Retail `RBRHUD.dll!0x103a7ba0 -> 0x1041cc00..0x1041cc4c` (`CTelemetryGroundSpeedKPH`, `A5-O7-1`):
+            // `sqrt(vx^2+vy^2+vz^2) * 3.559_f64` with zero fallback to `speed_kph`.
+            "groundspeedkph" | "groundspeedkmh" => Some(self.ground_speed_kph.max(0.0)),
             // Retail `RBRHUD.dll!0x103a8a00..0x103a8a22` (`CTelemetrySpeedMPH`): clamps `[CHUD+0xc]`
             // via `maxss xmm0, 0.0` and multiplies by `[0x105562b0] = 0x3f1f122b`.
             "speedmph" => Some(self.speed_kph.max(0.0) * f32::from_bits(0x3f1f_122b)),
@@ -418,7 +420,11 @@ impl RbrHudTelemetrySnapshot {
             "engineoff" => Some(if self.engine_off { 1.0 } else { 0.0 }),
             "engineon" => Some(if self.engine_off { 0.0 } else { 1.0 }),
             "handbrakeon" => Some(if self.handbrake_on { 1.0 } else { 0.0 }),
-            "wheellock" => Some(if self.wheel_lock { 1.0 } else { 0.0 }),
+            "wheellock" => Some(if self.wheel_lock.is_finite() {
+                self.wheel_lock.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }),
             "wheelslip" => Some(if self.wheel_slip.is_finite() {
                 self.wheel_slip.clamp(0.0, 2.0)
             } else {
@@ -504,6 +510,9 @@ impl RbrHudTelemetrySnapshot {
             "rsf.rallystageno" => Some(self.rally_stage_no as f32),
             "rsf.rallystagenoinleg" => Some(self.rally_stage_no_in_leg as f32),
             "rsf.rallynumofstagesinleg" => Some(self.rally_num_stages_in_leg as f32),
+            // Retail `RBRHUD.dll!0x1038f170..0x1038f44b` / `0x1038ee40..0x1038f120` (`A5-O7-7`):
+            // `DEBUG_TRUE` and `DEBUG_FALSE` inherit `CTelemetryBool::Value -> 0.0`.
+            "debug_true" | "debug_false" => Some(0.0),
             _ => None,
         }
     }
@@ -524,19 +533,23 @@ impl RbrHudTelemetrySnapshot {
         }
     }
 
-    /// Evaluates a boolean truthy condition (`RBRHUD.dll!0x1039d4e0` for `UpShift` `>= 0`,
-    /// `0x103962e0` for `DownShift` `rpm <= downshift_rpm` with `downshift_rpm != 0`).
+    /// Evaluates a boolean truthy condition (`RBRHUD.dll!0x1039b6a0` `RPMLimit`, `0x1039d620`
+    /// `UpShift`, `0x103962e0` `DownShift`, `CTelemetryBool`, `CTelemetryString`; `A5-O7-3`/`A5-O7-6`:
+    /// plain float/int channels execute `xor eax, eax; ret` -> `false`).
     #[must_use]
     pub fn eval_bool(&self, key: &str) -> bool {
         let low = key.trim().to_ascii_lowercase();
+        if low == "rpmlimit" {
+            return self.rpm.max(0.0) >= self.rpm_limit.max(1.0);
+        }
         if low == "upshift" {
             return self.gear_upshift_rpm > 1.0 && self.rpm >= self.gear_upshift_rpm;
         }
         if low == "downshift" {
-            return self.gear_downshift_rpm > 1.0 && self.rpm.max(0.0) <= self.gear_downshift_rpm;
+            return self.rpm.max(0.0) <= self.gear_downshift_rpm;
         }
-        if let Some(v) = self.eval_numeric(&low) {
-            return v.abs() > 1e-4;
+        if let Some(b) = self.eval_bool_flag(&low) {
+            return b;
         }
         if let Some(s) = self.eval_string(&low) {
             return !s.is_empty();
@@ -545,8 +558,9 @@ impl RbrHudTelemetrySnapshot {
     }
 
     /// Evaluates retail `CTelemetryBool` keys directly (`RBRHUD.dll!0x10399180..0x103991b8`,
-    /// `0x1039e190..0x1039e1cb`: `Truthy`, `Limit`, and `Threshold` return `[ecx+0x68]` directly;
-    /// `EqualNum` compares `[ecx+0x68]` against `0`/`1`).
+    /// `0x1039e190..0x1039e1cb`, `0x1038f170..0x1038f44b`, `0x1038ee40..0x1038f120`: `Truthy`,
+    /// `Limit`, and `Threshold` return `[ecx+0x68]` directly; `EqualNum` compares `[ecx+0x68]`
+    /// against `0`/`1`).
     fn eval_bool_flag(&self, key_lower: &str) -> Option<bool> {
         match key_lower {
             "coolanttemperaturewarning" => Some(self.coolant_temp_c > 120.0),
@@ -561,6 +575,8 @@ impl RbrHudTelemetrySnapshot {
             "countdownended" => Some(self.countdown_ended),
             "finishlinepassed" => Some(self.finish_line_passed),
             "deltatimesloaded" => Some(self.delta_times_loaded),
+            "debug_true" => Some(true),
+            "debug_false" => Some(false),
             _ => None,
         }
     }
@@ -569,42 +585,50 @@ impl RbrHudTelemetrySnapshot {
     #[must_use]
     pub fn eval_predicate(&self, key: &str, pred: &RbrHudPredicate) -> bool {
         let low = key.trim().to_ascii_lowercase();
-        if low == "upshift" {
-            // Retail `RBRHUD.dll!CTelemetryUpShift` (`0x1039d620`/`0x1039d640`/`0x1039d670`):
-            // ALL predicates (`Truthy`, `Limit`, `Threshold`, `EqualNum`, `Range`) require
-            // `gear_upshift_rpm != 0.0` (returns false in Neutral/Reverse/top gear).
-            if self.gear_upshift_rpm <= 1.0 {
-                return false;
-            }
-            let diff = self.rpm - self.gear_upshift_rpm;
+        if low == "rpmlimit" {
+            // Retail `RBRHUD.dll!CTelemetryRPMLimit` (`0x1039b6a0..0x1039b72c`, `A5-O7-6`):
+            // inclusive `Truthy` (`rpm >= rpm_limit`), inclusive `Limit` (`rpm <= rpm_limit + lim`),
+            // inclusive `Threshold` (`rpm >= rpm_limit + th`), float `EqualNum`/`Range` on `rpm - rpm_limit`.
+            let rpm = self.rpm.max(0.0);
+            let rpm_lim = self.rpm_limit.max(1.0);
+            let diff = rpm - rpm_lim;
             return match pred {
-                RbrHudPredicate::Truthy => diff >= 0.0,
-                RbrHudPredicate::Threshold(th) => diff >= *th,
-                RbrHudPredicate::Limit(lim) => diff <= *lim,
+                RbrHudPredicate::Truthy => rpm >= rpm_lim,
+                RbrHudPredicate::Threshold(th) => rpm >= rpm_lim + *th,
+                RbrHudPredicate::Limit(lim) => rpm <= rpm_lim + *lim,
                 RbrHudPredicate::EqualNum(target) => (diff - *target).abs() < 1e-3,
                 RbrHudPredicate::Range { min, max } => diff >= *min && diff <= *max,
                 RbrHudPredicate::EqualStr(_) => false,
             };
         }
+        if low == "upshift" {
+            // Retail `RBRHUD.dll!CTelemetryUpShift` (`0x1039d4e0..0x1039d6ab`, `0x10378370`,
+            // `A5-O7-3`/`A5-O7-6`): `Truthy`/`Limit`/`Threshold` require `gear_upshift_rpm != 0.0`,
+            // `EqualNum` compares `[ecx+0x68] = (rpm - upshift_rpm != 0.0)`, and `Range` returns `false`.
+            let us = self.gear_upshift_rpm;
+            let diff = self.rpm - us;
+            let bool_byte = if diff != 0.0 { 1.0 } else { 0.0 };
+            return match pred {
+                RbrHudPredicate::Truthy => us > 1.0 && diff >= 0.0,
+                RbrHudPredicate::Threshold(th) => us > 1.0 && diff >= *th,
+                RbrHudPredicate::Limit(lim) => us > 1.0 && diff <= *lim,
+                RbrHudPredicate::EqualNum(target) => (bool_byte - *target).abs() < 1e-3,
+                RbrHudPredicate::Range { .. } | RbrHudPredicate::EqualStr(_) => false,
+            };
+        }
         if low == "downshift" {
-            // Retail `RBRHUD.dll!CTelemetryDownShift` (`0x10396280..0x10396322`, `Audit C R2`):
-            // guarded by `downshift_rpm != 0`:
-            // - `Truthy` (`0x103962e0`): `rpm <= downshift_rpm`
-            // - `Threshold(th)` (`0x10396310`): `rpm <= downshift_rpm + th` (e.g. Porsche GT3 RGT `-3900`)
-            // - `Limit(lim)` (`0x103962f0`): `rpm >= downshift_rpm + lim`
+            // Retail `RBRHUD.dll!CTelemetryDownShift` (`0x103961b0..0x1039633b`, `0x10378370`,
+            // `A5-O7-3`/`A5-O7-6`): `Truthy`/`Limit`/`Threshold` have NO `downshift_rpm != 0` guard,
+            // `EqualNum` compares `[ecx+0x68] = (downshift_rpm - rpm != 0.0)`, and `Range` returns `false`.
             let rpm = self.rpm.max(0.0);
             let ds = self.gear_downshift_rpm;
+            let bool_byte = if (ds - rpm) != 0.0 { 1.0 } else { 0.0 };
             return match pred {
-                RbrHudPredicate::Truthy => ds > 1.0 && rpm <= ds,
-                RbrHudPredicate::Threshold(th) => ds > 1.0 && rpm <= ds + *th,
-                RbrHudPredicate::Limit(lim) => ds > 1.0 && rpm >= ds + *lim,
-                RbrHudPredicate::EqualNum(target) => {
-                    ds > 1.0 && ((ds - rpm) - *target).abs() < 1e-3
-                }
-                RbrHudPredicate::Range { min, max } => {
-                    ds > 1.0 && rpm >= ds + *min && rpm <= ds + *max
-                }
-                RbrHudPredicate::EqualStr(_) => false,
+                RbrHudPredicate::Truthy => rpm <= ds,
+                RbrHudPredicate::Threshold(th) => rpm <= ds + *th,
+                RbrHudPredicate::Limit(lim) => rpm >= ds + *lim,
+                RbrHudPredicate::EqualNum(target) => (bool_byte - *target).abs() < 1e-3,
+                RbrHudPredicate::Range { .. } | RbrHudPredicate::EqualStr(_) => false,
             };
         }
         if let Some(b) = self.eval_bool_flag(&low) {
@@ -783,6 +807,9 @@ pub struct RbrHudEvalState {
     pub auto_hide_timer_s: f32,
     /// First-frame guard (`RBRHUD.dll!0x10352890`: never reveals on frame 0).
     pub first_frame: bool,
+    /// Per-`(drawable_idx, effect_idx)` linear triangle `Pulse` state `(accum_s, dir)`
+    /// (`RBRHUD.dll!0x10332750..0x103327cf`, `A5-O7-8`: full period `2 * pulsespeed`, resets on `!cond`).
+    pulse_state: BTreeMap<(usize, usize), (f32, u8)>,
 }
 
 impl RbrHudEvalState {
@@ -794,6 +821,7 @@ impl RbrHudEvalState {
             prev_damage_levels: vec![1; drawable_count],
             auto_hide_timer_s: 0.0,
             first_frame: true,
+            pulse_state: BTreeMap::new(),
         }
     }
 
@@ -812,6 +840,7 @@ impl RbrHudEvalState {
         self.prev_damage_levels.fill(1);
         self.auto_hide_timer_s = 0.0;
         self.first_frame = true;
+        self.pulse_state.clear();
     }
 }
 
@@ -904,6 +933,37 @@ pub fn eval_colour_stops(stops: &[(f32, [f32; 4])], val: f32, fallback: [f32; 4]
     stops[stops.len() - 1].1
 }
 
+/// Formats a rounded `f64` matching MSVC `snprintf("%.0f"/"%0N.0f"/" %N.0f")`, preserving `-0`
+/// when `rounded.is_sign_negative()` (`RBRHUD.dll!0x1038f99f..0x1038fab7`, `R1-A5-1`).
+fn format_msvc_rounded_zero_f64(
+    rounded: f64,
+    width: usize,
+    zero_pad: bool,
+    lead_space: bool,
+) -> String {
+    let neg = rounded.is_sign_negative();
+    let abs_i = rounded.abs() as u64;
+    if zero_pad {
+        if neg {
+            let digits = width.saturating_sub(1);
+            format!("-{abs_i:0digits$}")
+        } else {
+            format!("{abs_i:0width$}")
+        }
+    } else if lead_space {
+        let s = if neg {
+            format!("-{abs_i}")
+        } else {
+            format!("{abs_i}")
+        };
+        format!(" {s:>width$}")
+    } else if neg {
+        format!("-{abs_i}")
+    } else {
+        format!("{abs_i}")
+    }
+}
+
 /// Formats a numeric telemetry value according to `RbrHudNumberFormat` matching
 /// `RBRHUD.dll!0x1038f810`, `0x103b5d70`, and `0x1037ae50..0x1037b110`.
 ///
@@ -911,19 +971,32 @@ pub fn eval_colour_stops(stops: &[(f32, [f32; 4])], val: f32, fallback: [f32; 4]
 #[must_use]
 pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
     let v = if val.is_finite() { val } else { 0.0 };
+    // Exact `RBRHUD.dll!0x1038f837` vs `0x1038f99f..0x1038fab7` (`A5-O7-9`, `R1-A5-1`):
+    // - `RoundedWhole` calls `roundf` (round-half-away-from-zero) before `"%.0f"`.
+    // - `Whole` / `Padded1..4` / `PaddedSpace2..4` / `Percentage` use MSVC `snprintf` round-half-to-even.
+    // - All preserve `-0.0` sign for `v in (-0.5, -0.0)` and signed zero-padding without `.max(0.0)`.
+    let v_even = f64::from(v).round_ties_even();
     match fmt {
-        RbrHudNumberFormat::Whole
-        | RbrHudNumberFormat::Padded1
-        | RbrHudNumberFormat::RoundedWhole => format!("{}", v.round() as i64),
+        RbrHudNumberFormat::Whole | RbrHudNumberFormat::Padded1 => {
+            format_msvc_rounded_zero_f64(v_even, 0, false, false)
+        }
+        RbrHudNumberFormat::RoundedWhole => {
+            format_msvc_rounded_zero_f64(f64::from(v.round()), 0, false, false)
+        }
         RbrHudNumberFormat::Decimal1 => format!("{v:.1}"),
         RbrHudNumberFormat::Decimal2 => format!("{v:.2}"),
-        RbrHudNumberFormat::Percentage => format!("{}%", (v * 100.0).round() as i64),
-        RbrHudNumberFormat::Padded2 => format!("{:02}", v.round().max(0.0) as i64),
-        RbrHudNumberFormat::Padded3 => format!("{:03}", v.round().max(0.0) as i64),
-        RbrHudNumberFormat::Padded4 => format!("{:04}", v.round().max(0.0) as i64),
-        RbrHudNumberFormat::PaddedSpace2 => format!(" {:2}", v.round() as i64),
-        RbrHudNumberFormat::PaddedSpace3 => format!(" {:3}", v.round() as i64),
-        RbrHudNumberFormat::PaddedSpace4 => format!(" {:4}", v.round() as i64),
+        RbrHudNumberFormat::Percentage => {
+            // Exact `RBRHUD.dll!0x1038f921..0x1038f929` (`R2-A5-1`): `mulss xmm0, 100.0f` in `f32`
+            // BEFORE `cvtss2sd` -> `"%.0f%%"`, preserving `f32` half-to-even ties (`0.015f -> "2%"`).
+            let pct = f64::from(v * 100.0).round_ties_even();
+            format!("{}%", format_msvc_rounded_zero_f64(pct, 0, false, false))
+        }
+        RbrHudNumberFormat::Padded2 => format_msvc_rounded_zero_f64(v_even, 2, true, false),
+        RbrHudNumberFormat::Padded3 => format_msvc_rounded_zero_f64(v_even, 3, true, false),
+        RbrHudNumberFormat::Padded4 => format_msvc_rounded_zero_f64(v_even, 4, true, false),
+        RbrHudNumberFormat::PaddedSpace2 => format_msvc_rounded_zero_f64(v_even, 2, false, true),
+        RbrHudNumberFormat::PaddedSpace3 => format_msvc_rounded_zero_f64(v_even, 3, false, true),
+        RbrHudNumberFormat::PaddedSpace4 => format_msvc_rounded_zero_f64(v_even, 4, false, true),
         RbrHudNumberFormat::TimeMinSec => {
             let neg = v < 0.0;
             let total = v.abs().floor() as u64;
@@ -1102,6 +1175,38 @@ pub fn emit_drawables_triangles(
     let inv_ah = 1.0 / params.atlas_h.max(1.0);
 
     for (idx, d) in drawables.iter().enumerate() {
+        // `RBRHUD.dll!0x10337f50 -> 0x10338020..0x1033803c` & `0x10352960` (`R1-A5-2`): update ALL
+        // `Pulse` effect timers BEFORE `CMode::Update` (`0x10341839`) skips inactive-mode drawables
+        // so hidden-mode pulses keep advancing/resetting instead of freezing stale phase.
+        let mut pulse_alpha = 1.0f32;
+        if !d.common.effects.is_empty() {
+            for (eff_idx, eff_key) in d.common.effects.iter().enumerate() {
+                let Some(eff) = effects.get(eff_key) else {
+                    continue;
+                };
+                if eff.flags.has(RbrHudEffectFlags::PULSE) {
+                    let cond = telem.eval_predicate(&eff.data, &eff.predicate);
+                    // Exact `RBRHUD.dll!0x10332750..0x103327cf` (`A5-O7-8`): linear triangle wave
+                    // with half-period `pulsespeed / 1000` (full period `2 * pulsespeed`), resetting
+                    // to `(accum=0.0, dir=1)` (`1.0 -> 0.0` downward) whenever `!cond`.
+                    let entry = state.pulse_state.entry((idx, eff_idx)).or_insert((0.0, 1));
+                    if cond {
+                        let half = (eff.pulse_speed_ms * 0.001).max(1e-4);
+                        entry.0 += dt;
+                        if entry.0 > half {
+                            entry.0 = 0.0;
+                            entry.1 ^= 1;
+                        }
+                        let u = (entry.0 / half).clamp(0.0, 1.0);
+                        let p = if (entry.1 & 1) != 0 { 1.0 - u } else { u };
+                        pulse_alpha *= p;
+                    } else {
+                        *entry = (0.0, 1);
+                    }
+                }
+            }
+        }
+
         // Mode filter (`RBRHUD.dll!0x10341839`): `mode == 0` draws on all modes;
         // `mode >= 1` draws iff `active_mode == mode`.
         if d.common.mode != 0 && d.common.mode != params.active_mode {
@@ -1145,12 +1250,8 @@ pub fn emit_drawables_triangles(
                 if cond && eff.flags.has(RbrHudEffectFlags::COLOUR_CHANGE) {
                     color = eff.new_colour;
                 }
-                if cond && eff.flags.has(RbrHudEffectFlags::PULSE) {
-                    let period_s = (eff.pulse_speed_ms * 0.001).max(0.05);
-                    let p = 0.5 + 0.5 * (state.elapsed_s * std::f32::consts::TAU / period_s).cos();
-                    color[3] *= p;
-                }
             }
+            color[3] *= pulse_alpha;
             if vis_any_defined {
                 let visible = if d.common.effect_eval_or {
                     vis_or
@@ -1484,9 +1585,28 @@ pub fn emit_drawables_triangles(
                     text.push_str(p);
                 }
                 if let Some(var) = data {
-                    if let Some(s) = telem.eval_string(var) {
+                    let low = var.trim().to_ascii_lowercase();
+                    if let Some(s) = telem.eval_string(&low) {
                         text.push_str(s);
-                    } else if let Some(v) = telem.eval_numeric(var) {
+                    } else if low == "upshift" {
+                        // Retail `RBRHUD.dll!0x1039d570` (`A5-O7-6`): `[ecx+0x68]` -> `"true"`/`"false"`.
+                        text.push_str(if (telem.rpm - telem.gear_upshift_rpm) != 0.0 {
+                            "true"
+                        } else {
+                            "false"
+                        });
+                    } else if low == "downshift" {
+                        // Retail `RBRHUD.dll!0x10396230` (`A5-O7-6`): `[ecx+0x68]` -> `"true"`/`"false"`.
+                        text.push_str(if (telem.gear_downshift_rpm - telem.rpm.max(0.0)) != 0.0 {
+                            "true"
+                        } else {
+                            "false"
+                        });
+                    } else if low == "debug_true" {
+                        text.push_str("true");
+                    } else if low == "debug_false" {
+                        text.push_str("false");
+                    } else if let Some(v) = telem.eval_numeric(&low) {
                         text.push_str(&format_rbrhud_number(v, *format));
                     }
                 }
@@ -3407,10 +3527,12 @@ mod tests {
         assert!(!ds_high.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
         assert!(ds_mid.eval_predicate("DownShift", &RbrHudPredicate::Limit(-3500.0)));
         assert!(!ds_low.eval_predicate("DownShift", &RbrHudPredicate::Limit(-3500.0)));
-        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
+        // Exact `RBRHUD.dll!0x103962e0..0x10396322` (`A5-O7-6`): `DownShift` `Truthy`/`Limit`/
+        // `Threshold` do NOT guard on `downshift_rpm != 0` (`rpm=0, ds=0` -> `0 <= 0` true!).
+        assert!(ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
         assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Threshold(-3900.0)));
-        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Threshold(500.0)));
-        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Limit(-1000.0)));
+        assert!(ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Threshold(500.0)));
+        assert!(ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Limit(-1000.0)));
         assert_eq!(ds_zero.eval_numeric("DownShift"), Some(0.0));
         assert!((snap.eval_numeric("RaceTimeMinutes").unwrap() - (125.5 / 60.0)).abs() < 1e-4);
         assert!((snap.eval_numeric("RaceTimeSeconds").unwrap() - 5.5).abs() < 1e-4);
@@ -3688,15 +3810,15 @@ mod tests {
         assert!(active_warn.eval_predicate("OilTemperatureWarning", &RbrHudPredicate::Threshold(0.0)));
         assert!(active_warn.eval_predicate("BatteryLevelWarning", &RbrHudPredicate::Threshold(0.0)));
 
-        // `R1-A5-1`: `WheelLock` is `CTelemetryFloat` (`RBRHUD.dll!0x103934a0..0x10393502`), not
-        // `CTelemetryBool`: `Limit(0.5)` and `Threshold(1.0)` must obey strict float bounds.
+        // `R1-A5-1` + `A5-O7-2`: `WheelLock` is continuous `f32` (`RBRHUD.dll!0x10393380..0x10393502`),
+        // `Limit(0.5)` and `Threshold(1.0)` must obey strict float bounds across intermediate values.
         let locked = RbrHudTelemetrySnapshot {
-            wheel_lock: true,
+            wheel_lock: 1.0,
             handbrake_on: true,
             ..Default::default()
         };
         let unlocked = RbrHudTelemetrySnapshot {
-            wheel_lock: false,
+            wheel_lock: 0.0,
             handbrake_on: false,
             ..Default::default()
         };
@@ -3709,5 +3831,199 @@ mod tests {
         // `R1-A5-2`: `CTelemetryBool::Range` (`RBRHUD.dll!0x10378370`) unconditionally returns `false`.
         assert!(!locked.eval_predicate("HandbrakeOn", &RbrHudPredicate::Range { min: 0.0, max: 1.0 }));
         assert!(!unlocked.eval_predicate("HandbrakeOn", &RbrHudPredicate::Range { min: 0.0, max: 1.0 }));
+    }
+
+    #[test]
+    fn outer_round7_a5_rbrhud_telemetry_predicates_pulse_and_formatting_parity() {
+        // 1. `A5-O7-1`: `SpeedKPH` clamps negative to `0.0` (not `.abs()`); `GroundSpeedKPH` has zero fallback.
+        let rev_snap = RbrHudTelemetrySnapshot {
+            speed_kph: -35.0,
+            ground_speed_kph: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(rev_snap.eval_numeric("SpeedKPH"), Some(0.0));
+        assert_eq!(rev_snap.eval_numeric("GroundSpeedKPH"), Some(0.0));
+        let spin_snap = RbrHudTelemetrySnapshot {
+            speed_kph: 80.0,
+            ground_speed_kph: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(spin_snap.eval_numeric("GroundSpeedKPH"), Some(0.0));
+
+        // 2. `A5-O7-2`: Continuous `wheel_lock` distinguishes fractional thresholds (`0.1`, `0.3`, `0.5`).
+        let partial_lock = RbrHudTelemetrySnapshot {
+            wheel_lock: 0.35,
+            ..Default::default()
+        };
+        assert!(partial_lock.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(0.3)));
+        assert!(!partial_lock.eval_predicate("WheelLock", &RbrHudPredicate::Threshold(0.4)));
+        assert!(!partial_lock.eval_predicate("WheelLock", &RbrHudPredicate::Truthy)); // `A5-O7-3`
+
+        // 3. `A5-O7-3`: `Truthy` on float/int channels returns `false`; `UpShift`/`DownShift` `Range` -> `false`.
+        let active_f = RbrHudTelemetrySnapshot {
+            speed_kph: 100.0,
+            ground_speed_kph: 98.0,
+            rpm: 5000.0,
+            rpm_limit: 7000.0,
+            gear_rbrhud: 4,
+            gear_upshift_rpm: 6500.0,
+            gear_downshift_rpm: 3000.0,
+            countdown_timer_s: 3.0,
+            ..Default::default()
+        };
+        for ch in ["SpeedKPH", "GroundSpeedKPH", "RPM", "Gear", "CountdownTimer", "WheelLock"] {
+            assert!(
+                !active_f.eval_bool(ch) && !active_f.eval_predicate(ch, &RbrHudPredicate::Truthy),
+                "A5-O7-3: plain float/int channel `{ch}` Truthy must return false"
+            );
+        }
+        assert!(!active_f.eval_predicate("UpShift", &RbrHudPredicate::Range { min: -10_000.0, max: 10_000.0 }));
+        assert!(!active_f.eval_predicate("DownShift", &RbrHudPredicate::Range { min: -10_000.0, max: 10_000.0 }));
+
+        // 4. `A5-O7-6`: `RPMLimit` inclusive `Truthy`/`Limit`/`Threshold`; `UpShift`/`DownShift` `EqualNum`.
+        let at_lim = RbrHudTelemetrySnapshot {
+            rpm: 6800.0,
+            rpm_limit: 7000.0,
+            gear_upshift_rpm: 6800.0,
+            gear_downshift_rpm: 6800.0,
+            ..Default::default()
+        };
+        assert!(!at_lim.eval_predicate("RPMLimit", &RbrHudPredicate::Truthy));
+        assert!(at_lim.eval_predicate("RPMLimit", &RbrHudPredicate::Threshold(-200.0))); // inclusive `6800 >= 7000-200`!
+        assert!(at_lim.eval_predicate("RPMLimit", &RbrHudPredicate::Limit(-200.0))); // inclusive `6800 <= 7000-200`!
+        assert!(at_lim.eval_predicate("UpShift", &RbrHudPredicate::EqualNum(0.0))); // `diff == 0.0 -> [ecx+0x68]=0`
+        assert!(at_lim.eval_predicate("DownShift", &RbrHudPredicate::EqualNum(0.0)));
+        assert!(active_f.eval_predicate("UpShift", &RbrHudPredicate::EqualNum(1.0))); // `diff != 0.0 -> [ecx+0x68]=1`
+        assert!(active_f.eval_predicate("DownShift", &RbrHudPredicate::EqualNum(1.0)));
+
+        // 5. `A5-O7-7`: `DEBUG_TRUE` & `DEBUG_FALSE` `CTelemetryBool` parity.
+        assert!(active_f.eval_predicate("DEBUG_TRUE", &RbrHudPredicate::Truthy));
+        assert!(active_f.eval_predicate("DEBUG_TRUE", &RbrHudPredicate::EqualNum(1.0)));
+        assert!(!active_f.eval_predicate("DEBUG_TRUE", &RbrHudPredicate::Range { min: 0.0, max: 1.0 }));
+        assert_eq!(active_f.eval_numeric("DEBUG_TRUE"), Some(0.0));
+        assert!(!active_f.eval_predicate("DEBUG_FALSE", &RbrHudPredicate::Truthy));
+        assert!(active_f.eval_predicate("DEBUG_FALSE", &RbrHudPredicate::EqualNum(0.0)));
+        assert_eq!(active_f.eval_numeric("DEBUG_FALSE"), Some(0.0));
+
+        // 6. `A5-O7-8`: `Pulse` linear triangle wave (`2 * pulsespeed` full period, resets on `!cond`).
+        let atlas = dummy_atlas();
+        let drawables = vec![RbrHudDrawable {
+            common: rbr_formats::rbrhud::RbrHudDrawableCommon {
+                name: "pulse_lamp".to_string(),
+                xpos: 10.0,
+                ypos: 10.0,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                colour: [1.0, 1.0, 1.0, 1.0],
+                effects: vec!["pulse_eff".to_string()],
+                effect_eval_or: false,
+                mode: 0,
+            },
+            kind: RbrHudDrawableKind::Static {
+                texture: "needle".to_string(),
+            },
+        }];
+        let mut effects = BTreeMap::new();
+        effects.insert(
+            "pulse_eff".to_string(),
+            RbrHudEffect {
+                name: "pulse_eff".to_string(),
+                data: "HandbrakeOn".to_string(),
+                predicate: RbrHudPredicate::Truthy,
+                flags: RbrHudEffectFlags(RbrHudEffectFlags::PULSE),
+                new_colour: [1.0; 4],
+                blink_speed_ms: 500.0,
+                pulse_speed_ms: 400.0, // half-period = 0.4 s, full period = 0.8 s!
+            },
+        );
+        let params = base_params();
+        let mut st = RbrHudEvalState::new(1);
+        let mut verts = Vec::new();
+        let on = RbrHudTelemetrySnapshot { handbrake_on: true, ..Default::default() };
+        let off = RbrHudTelemetrySnapshot { handbrake_on: false, ..Default::default() };
+        // Step 0.2 s while OFF: elapsed_s advances, pulse must NOT advance.
+        emit_drawables_triangles(&drawables, &effects, &atlas, &off, &mut st, 0.2, params, &mut verts);
+        assert!((verts[0].color[3] - 1.0).abs() < 1e-4);
+        // Step 0.2 s while ON: halfway down the 0.4 s downward leg -> linear alpha = 0.5!
+        verts.clear();
+        emit_drawables_triangles(&drawables, &effects, &atlas, &on, &mut st, 0.2, params, &mut verts);
+        assert!(
+            (verts[0].color[3] - 0.5).abs() < 1e-3,
+            "A5-O7-8: after 0.2 s of 400 ms half-period pulse, linear alpha must be 0.5 (got {:.4})",
+            verts[0].color[3]
+        );
+        // Step 0.25 s while ON (accum = 0.45 > 0.40 -> flip dir to rising, accum resets to 0.0 -> alpha = 0.0, skipped!)
+        verts.clear();
+        emit_drawables_triangles(&drawables, &effects, &atlas, &on, &mut st, 0.25, params, &mut verts);
+        assert!(verts.is_empty(), "A5-O7-8: at triangle bottom flip, alpha=0.0 must emit no quad");
+        // Step 0.2 s while ON on rising leg -> alpha = 0.5!
+        verts.clear();
+        emit_drawables_triangles(&drawables, &effects, &atlas, &on, &mut st, 0.2, params, &mut verts);
+        assert!(
+            (verts[0].color[3] - 0.5).abs() < 1e-3,
+            "A5-O7-8: rising leg at 0.2 s must reach alpha=0.5 (got {:.4})",
+            verts[0].color[3]
+        );
+        // Turning OFF resets pulse back to downward 1.0 -> 0.75 on next 0.1 s ON!
+        verts.clear();
+        emit_drawables_triangles(&drawables, &effects, &atlas, &off, &mut st, 0.1, params, &mut verts);
+        verts.clear();
+        emit_drawables_triangles(&drawables, &effects, &atlas, &on, &mut st, 0.1, params, &mut verts);
+        assert!(
+            (verts[0].color[3] - 0.75).abs() < 1e-3,
+            "A5-O7-8: !cond reset must restart downward leg so +0.1 s gives 0.75 (got {:.4})",
+            verts[0].color[3]
+        );
+
+        // 7. `A5-O7-9` & `R1-A5-1`: `Whole`/`Padded*` round-half-to-even (`2.5 -> 2`, `3.5 -> 4`),
+        //    `RoundedWhole` calls `roundf` half-away-from-zero (`0.5 -> 1`, `2.5 -> 3`, `-2.5 -> -3`),
+        //    and `(-0.5, -0.0)` preserves negative `-0` sign matching MSVC `snprintf`!
+        assert_eq!(format_rbrhud_number(-5.0, RbrHudNumberFormat::Padded3), "-05");
+        assert_eq!(format_rbrhud_number(-5.0, RbrHudNumberFormat::Padded2), "-5");
+        assert_eq!(format_rbrhud_number(-5.0, RbrHudNumberFormat::Padded4), "-005");
+        assert_eq!(format_rbrhud_number(2.5, RbrHudNumberFormat::Whole), "2");
+        assert_eq!(format_rbrhud_number(3.5, RbrHudNumberFormat::Whole), "4");
+        assert_eq!(format_rbrhud_number(0.5, RbrHudNumberFormat::RoundedWhole), "1");
+        assert_eq!(format_rbrhud_number(2.5, RbrHudNumberFormat::RoundedWhole), "3");
+        assert_eq!(format_rbrhud_number(-2.5, RbrHudNumberFormat::RoundedWhole), "-3");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::Whole), "-0");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::Padded2), "-0");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::Padded3), "-00");
+        assert_eq!(format_rbrhud_number(-0.4, RbrHudNumberFormat::PaddedSpace2), " -0");
+        assert_eq!(format_rbrhud_number(2.5, RbrHudNumberFormat::Padded3), "002");
+        assert_eq!(format_rbrhud_number(3.5, RbrHudNumberFormat::Padded3), "004");
+        // `R2-A5-1` (`RBRHUD.dll!0x1038f921..0x1038f929`): `Percentage` multiplies by `100.0_f32`
+        // before widening to `f64` (`0.015_f32 -> "2%"`, `0.025_f32 -> "2%"`, `-0.004_f32 -> "-0%"`).
+        assert_eq!(format_rbrhud_number(0.015_f32, RbrHudNumberFormat::Percentage), "2%");
+        assert_eq!(format_rbrhud_number(0.025_f32, RbrHudNumberFormat::Percentage), "2%");
+        assert_eq!(format_rbrhud_number(-0.015_f32, RbrHudNumberFormat::Percentage), "-2%");
+        assert_eq!(format_rbrhud_number(0.045_f32, RbrHudNumberFormat::Percentage), "4%");
+        assert_eq!(format_rbrhud_number(0.055_f32, RbrHudNumberFormat::Percentage), "6%");
+        assert_eq!(format_rbrhud_number(-0.004_f32, RbrHudNumberFormat::Percentage), "-0%");
+
+        // 8. `R1-A5-2`: Hidden-mode (`mode != active_mode`) drawables still update/reset `Pulse`
+        //    state every frame so switching back to that mode never resumes a stale frozen phase.
+        let mut drawables_m = drawables.clone();
+        drawables_m[0].common.mode = 3;
+        let mut st_m = RbrHudEvalState::new(1);
+        let mut p_m3 = base_params();
+        p_m3.active_mode = 3;
+        let mut p_m1 = base_params();
+        p_m1.active_mode = 1;
+        verts.clear();
+        emit_drawables_triangles(&drawables_m, &effects, &atlas, &on, &mut st_m, 0.2, p_m3, &mut verts);
+        assert!((verts[0].color[3] - 0.5).abs() < 1e-3);
+        // Switch away to Mode 1 while `cond == false` -> must reset hidden Mode 3 pulse!
+        verts.clear();
+        emit_drawables_triangles(&drawables_m, &effects, &atlas, &off, &mut st_m, 0.1, p_m1, &mut verts);
+        assert!(verts.is_empty());
+        // Return to Mode 3 while `cond == true` for +0.1 s -> fresh downward leg -> alpha = 0.75!
+        verts.clear();
+        emit_drawables_triangles(&drawables_m, &effects, &atlas, &on, &mut st_m, 0.1, p_m3, &mut verts);
+        assert!(
+            (verts[0].color[3] - 0.75).abs() < 1e-3,
+            "R1-A5-2: hidden-mode pulse must reset while active_mode != mode so returning yields 0.75 (got {:.4})",
+            verts[0].color[3]
+        );
     }
 }

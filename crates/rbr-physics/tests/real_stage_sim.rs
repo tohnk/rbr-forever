@@ -2234,12 +2234,16 @@ fn playtest_auto_gear_launches_and_upshifts_all_110_packs_and_school_from_neutra
             cfg.drive.upshift_delay_s,
             cfg.drive.downshift_delay_s
         );
-        assert!(
-            cfg.engine.upshift_rpm[2] > 0.0,
-            "{}: Gear2Upshift must be non-zero (got {})",
-            pack.name,
-            cfg.engine.upshift_rpm[2]
-        );
+        let is_stock = matches!(pack.source, rbr_formats::vfs::CarPhysicsSource::Vfs { .. });
+        let has_authored_upshift = cfg.engine.upshift_rpm[2] > 0.0;
+        if !is_stock {
+            assert!(
+                has_authored_upshift,
+                "{}: all 102 NGP packs must author Gear2Upshift > 0 (got {})",
+                pack.name,
+                cfg.engine.upshift_rpm[2]
+            );
+        }
         let mut sim = VehicleSim::new(
             cfg,
             tyre.clone(),
@@ -2258,45 +2262,87 @@ fn playtest_auto_gear_launches_and_upshifts_all_110_packs_and_school_from_neutra
                 break;
             }
         }
-        assert!(
-            max_gear >= 3 && peak_kmh >= 45.0,
-            "{}: pure auto-gear launch failed to exit 1st gear (max_gear={max_gear}, peak_kmh={peak_kmh:.1}, rpm={:.0})",
-            pack.name,
-            sim.state.engine_rpm
-        );
+        if has_authored_upshift {
+            assert!(
+                max_gear >= 3 && peak_kmh >= 45.0,
+                "{}: pure auto-gear launch failed to exit 1st gear (max_gear={max_gear}, peak_kmh={peak_kmh:.1}, rpm={:.0})",
+                pack.name,
+                sim.state.engine_rpm
+            );
+        } else {
+            // `A2-O7-5`: under RSF's emptied `Physics/physics.lsp`, 6 stock packs omit `Gear*Upshift`
+            // (`0.0f` disables auto-upshift per `RBR!0x00537499`) while still launching out of Neutral into 1st.
+            assert!(
+                max_gear == 2 && peak_kmh >= 45.0,
+                "{}: stock RSF pack with Gear2Upshift==0 must launch into 1st and not fabricate 6200 upshift (max_gear={max_gear}, peak_kmh={peak_kmh:.1})",
+                pack.name
+            );
+        }
     }
 
-    // 3. Bug 3A (`s_i2003` stock pack + Rally School `Physics/school/gravel.lsp` + explicit `0.0` preservation):
-    //    (a) Explicit `Gear2Upshift 0.0` / `Gear3Downshift 0.0` in a car's `ControlUnit` must preserve `0.0`
-    //        rather than falling back to vanilla `6200.0` / `3000.0`, while omitted keys inherit vanilla defaults.
+    // 3. `A2-O7-5` (`Physics/physics.lsp` `ControlUnit` inheritance vs RSF emptied base + Rally School):
+    //    (a) Omitted `Gear*Upshift`/`Downshift` default to `0.0` when `base_physics` has an empty
+    //        `ControlUnit` (RSF+NGP `physics.rbz`), inherit base values when `base_physics` authors
+    //        them (vanilla `physics.rbz`), and preserve explicit car-level `0.0` overrides.
     let explicit_zero_common = rbr_formats::lsp::LspDocument::parse_str(
         "((\"PhysicsEngine\" DefManager ((\"Car\" (\"CAR_ROOT\" ControlUnit (\"ControlUnit\" Gear2Upshift 0.0 Gear3Downshift 0.0))))))",
     )
     .expect("parse explicit zero common.lsp");
+    let vanilla_base_lsp = rbr_formats::lsp::LspDocument::parse_str(
+        "((\"PhysicsEngine\" DefManager ((\"Car\" (\"CAR_ROOT\" ControlUnit (\"ControlUnit\" Gear2Upshift 6200.0 Gear3Upshift 6200.0 Gear3Downshift 3000.0))))))",
+    )
+    .expect("parse vanilla base physics.lsp");
     let empty_surf = rbr_formats::lsp::LspDocument::parse_str("((\"Car\"))").expect("empty surf");
-    let zero_cfg = CarPhysicsConfig::from_documents(
+    let zero_cfg = CarPhysicsConfig::from_documents_with_base_physics(
         "ExplicitZero".into(),
         StageSurface::Gravel,
         &explicit_zero_common,
         &empty_surf,
         None,
         None,
+        Some(&vanilla_base_lsp),
     )
     .expect("build ExplicitZero cfg");
-    assert_eq!(zero_cfg.engine.upshift_rpm[2], 0.0, "PT-R1-A2-3: explicit Gear2Upshift 0.0 must not fall back to 6200");
-    assert_eq!(zero_cfg.engine.downshift_rpm[3], 0.0, "PT-R1-A2-3: explicit Gear3Downshift 0.0 must not fall back to 3000");
-    assert!((zero_cfg.engine.upshift_rpm[3] - 6200.0).abs() < 1e-3, "omitted Gear3Upshift must inherit vanilla 6200");
+    assert_eq!(zero_cfg.engine.upshift_rpm[2], 0.0, "PT-R1-A2-3: explicit Gear2Upshift 0.0 must override base 6200");
+    assert_eq!(zero_cfg.engine.downshift_rpm[3], 0.0, "PT-R1-A2-3: explicit Gear3Downshift 0.0 must override base 3000");
+    assert!((zero_cfg.engine.upshift_rpm[3] - 6200.0).abs() < 1e-3, "A2-O7-5: omitted Gear3Upshift must inherit from vanilla base physics.lsp");
 
-    //    (b) Stock `s_i2003` + Rally School `Physics/school/gravel.lsp` inherits vanilla `6200` RPM upshifts
-    //        even under RSF's emptied `physics.rbz::Physics/physics.lsp`, stays in Neutral during idle, and
-    //        behaviorally enforces retail `0.7 s` upshift / `0.2 s` downshift hold delays (Bug 3D)!
+    let empty_base_cfg = CarPhysicsConfig::from_documents_with_base_physics(
+        "EmptyBase".into(),
+        StageSurface::Gravel,
+        &empty_surf,
+        &empty_surf,
+        None,
+        None,
+        None,
+    )
+    .expect("build EmptyBase cfg");
+    assert_eq!(empty_base_cfg.engine.upshift_rpm[2], 0.0, "A2-O7-5: omitted Gear2Upshift with empty base must default to retail 0.0");
+    assert_eq!(empty_base_cfg.engine.downshift_rpm[3], 0.0, "A2-O7-5: omitted Gear3Downshift with empty base must default to retail 0.0");
+
+    //    (b) Stock `s_i2003` under RSF's emptied `physics.rbz` faithfully keeps `0.0` (no fabricated
+    //        6200 fallback), while the resolved Rally School Impreza (`impreza03 -> NGP WRC2003`)
+    //        + `school/gravel.lsp` launches from Neutral, upshifts cleanly to 3rd, and enforces retail
+    //        `0.7 s` upshift / `0.2 s` downshift hold delays (Bug 3D)!
     let stock_subaru_src = rbr_formats::vfs::CarPhysicsSource::Vfs {
         folder: "s_i2003".to_string(),
     };
-    let mut school_cfg = CarPhysicsConfig::load(
+    let stock_rsf_cfg = CarPhysicsConfig::load(
         &vfs,
         "Subaru Impreza 2003 (stock)",
         &stock_subaru_src,
+        StageSurface::Gravel,
+    )
+    .unwrap();
+    assert_eq!(stock_rsf_cfg.engine.upshift_rpm[2], 0.0, "A2-O7-5: RSF stock s_i2003 must keep retail 0.0f");
+    assert_eq!(stock_rsf_cfg.engine.downshift_rpm[3], 0.0, "A2-O7-5: RSF stock s_i2003 must keep retail 0.0f");
+
+    let (sch_name, sch_src) =
+        resolve_physics_for_car(&root, Some("Cars/IMPREZA03/impreza03.sgc"), None).unwrap();
+    let mut school_cfg = CarPhysicsConfig::load(
+        &vfs,
+        &sch_name,
+        &sch_src,
         StageSurface::Gravel,
     )
     .unwrap();
@@ -2306,8 +2352,8 @@ fn playtest_auto_gear_launches_and_upshifts_all_110_packs_and_school_from_neutra
     {
         school_cfg.apply_setup(&sch_setup);
     }
-    assert!((school_cfg.engine.upshift_rpm[2] - 6200.0).abs() < 1e-3);
-    assert!((school_cfg.engine.downshift_rpm[3] - 3000.0).abs() < 1e-3);
+    assert!(school_cfg.engine.upshift_rpm[2] > 0.0);
+    assert!(school_cfg.engine.downshift_rpm[3] > 0.0);
     let mut sim_sch = VehicleSim::new(
         school_cfg,
         surfaces.tyre_for_surface(StageSurface::Gravel),
@@ -2932,16 +2978,16 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
             ..PowertrainStepInput::default()
         },
     );
-    // `A2-O3-3` (`RBR!0x005093f2..0x00509475`, `NGP.dll!0x1004740e..0x10047463`): slamming Reverse
-    // while moving forward > 3 m/s forces Neutral cleanly without subtracting `-0.08` from `gear_health[0]`.
+    // `A2-O7-6` (`RBR!0x00506840`/`0x00537ae3`): direct H-shifter Reverse at 19 m/s unclutched
+    // admits `target_gear == 0` with mismatch crunch & wear (no fabricated >3 m/s lockout).
     assert!(
         pt_gb.last_shift_crunched
-            && (dmg_gb.gearbox_health - 1.0).abs() < 1e-6
-            && pt_gb.current_gear == 1,
-        "high-speed forward Reverse slam must drop to Neutral without -0.08 wear (crunched={}, health={:.3}, gear={})",
+            && dmg_gb.gearbox_health < 1.0
+            && pt_gb.target_gear == 0,
+        "A2-O7-6: unclutched high-speed forward direct Reverse slam must admit target_gear=0 and crunch (crunched={}, health={:.3}, target={})",
         pt_gb.last_shift_crunched,
         dmg_gb.gearbox_health,
-        pt_gb.current_gear
+        pt_gb.target_gear
     );
 
     // 3. A2-O2-6: retail RBR 1.02 + NGP 7.5 has no water-intake sputter or engine hydrolock.
@@ -3364,7 +3410,8 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
     let mut pt_m = PowertrainState::new(&fwd);
     pt_m.current_gear = 2;
     pt_m.target_gear = 2;
-    pt_m.engine_omega = 400.0;
+    pt_m.gear_sync_dirty = false;
+    pt_m.engine_omega = 30.0 * fwd.drive.total_ratio(2);
     pt_m.last_wheel_reaction_torque_nm = None;
     let out_eq = step_powertrain(
         &fwd,

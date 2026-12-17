@@ -1651,3 +1651,150 @@ fn full_game_outer_r2_a1_formats_parity_regressions() {
         "A1-O2-8: unbounded Lua recursion must return Err instead of stack-overflowing"
     );
 }
+
+#[test]
+fn full_game_outer_r7_a1_formats_parity_regressions() {
+    use rbr_formats::eng::EngSound;
+    use rbr_formats::rbrhud::{RbrHudConfig, RbrHudDrawableKind, RbrHudElement, RbrHudGaugeConfig};
+    use rbr_formats::replay::{RplControlFrame, RplInputRecorder, RPL_FLAG_DIRECT_GEAR};
+    use rbr_formats::setup::CarSetupDoc;
+    use rbr_formats::sgc::{SgcDeformData, SgcDeformZoneWeight, SgcScene};
+    use std::path::Path;
+
+    // A1-O7-1: `parse_car_deform_tail` reads `zone_count = 256` on shipped `.sgc` car meshes
+    // (229 shipped meshes) and `evaluate` caps active zones at `64` (`HedgeHog3D.dll!0x10003c7e`).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    if root.join("Cars").is_dir() {
+        let mut meshes_256 = 0usize;
+        let mut stack = vec![root.join("Cars")];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sgc"))
+                        && let Ok(bytes) = std::fs::read(&p)
+                        && let Ok(sgc) = SgcScene::parse(&bytes)
+                    {
+                        for m in &sgc.meshes {
+                            if let Some(def) = &m.deform
+                                && def.zone_weights.len() == 256
+                            {
+                                meshes_256 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            meshes_256 >= 200,
+            "A1-O7-1: expected >= 200 shipped zone_count=256 .sgc meshes with parsed deform weights, got {meshes_256}"
+        );
+    }
+    let mut zone_weights = vec![Vec::new(); 70];
+    zone_weights[65].push(SgcDeformZoneWeight {
+        vertex_index: 0,
+        weight: 1.0,
+    });
+    let deform_cap = SgcDeformData {
+        displacements: vec![[1.0, 0.0, 0.0]],
+        zone_weights,
+    };
+    let mut out_pos = [[0.0f32; 3]];
+    let dmg = [1.0f32; 64];
+    let max_d = deform_cap.evaluate(&[[0.0; 3]], &dmg, &mut out_pos);
+    assert_eq!(max_d, 0.0, "A1-O7-1: HedgeHog3D 0x10003c7e caps active deform zones at 64");
+
+    // A1-O7-2: `RBRHUD.dll` 3 distinct bool contracts (`stoi != 0`, strict `"1"`, strict `"true"`).
+    let cfg_num = RbrHudConfig::parse("[GAUGES]\nenabled = 0\n[WINDSCREEN]\ntransparentRegionsOnly = 0\n");
+    assert!(!cfg_num.gauges_enabled && !cfg_num.windscreen_transparent_regions_only);
+    let cfg_nz = RbrHudConfig::parse("[GAUGES]\nenabled = 0\n[GAUGES]\nenabled = 2\n[WINDSCREEN]\ntransparentRegionsOnly = 0\n[WINDSCREEN]\ntransparentRegionsOnly = -1\n");
+    assert!(cfg_nz.gauges_enabled && cfg_nz.windscreen_transparent_regions_only, "A1-O7-2: nonzero ints must enable via stoi != 0");
+    let cfg_str = RbrHudConfig::parse("[GAUGES]\nenabled = false\n[WINDSCREEN]\ntransparentRegionsOnly = false\n");
+    assert!(cfg_str.gauges_enabled, "A1-O7-2: non-numeric enabled=\"false\" keeps default true");
+    assert!(cfg_str.windscreen_transparent_regions_only, "A1-O7-2: non-numeric transparentRegionsOnly=\"false\" keeps default true");
+    let g_hdr = "[main]\ntexture = t.dds\nremapped = r.dds\natlas = a.dds\n";
+    let g_true = RbrHudGaugeConfig::parse(&format!("{g_hdr}[Needle]\ntype = rotating\ntexture = a.dds\ndigital = true\n")).unwrap();
+    let g_one = RbrHudGaugeConfig::parse(&format!("{g_hdr}[Needle]\ntype = rotating\ntexture = a.dds\ndigital = 1\n")).unwrap();
+    let digital_of = |g: &RbrHudGaugeConfig| match &g.drawables[0].kind {
+        RbrHudDrawableKind::Rotating { digital, .. } => *digital,
+        _ => panic!("expected rotating"),
+    };
+    assert!(!digital_of(&g_true), "A1-O7-2: digital=\"true\" must be false");
+    assert!(digital_of(&g_one), "A1-O7-2: digital=\"1\" must be true");
+    let ov_one = RbrHudElement::parse("[MAIN]\natlas = a.dds\nautoHideWhenNoDamage = 1\n[Dmg]\ntype = damage\ntexture = d.dds\ndamageLevelDisp0 = ffffffff, 2\ndamageLevelDisp1 = ffffffff, true\n").unwrap();
+    let ov_true = RbrHudElement::parse("[MAIN]\natlas = a.dds\nautoHideWhenNoDamage = true\n").unwrap();
+    let ov_cap = RbrHudElement::parse("[MAIN]\natlas = a.dds\nautoHideWhenNoDamage = True\n").unwrap();
+    assert!(!ov_one.auto_hide_when_no_damage, "A1-O7-2: autoHideWhenNoDamage=\"1\" must be false");
+    assert!(ov_true.auto_hide_when_no_damage, "A1-O7-2: autoHideWhenNoDamage=\"true\" must be true");
+    assert!(!ov_cap.auto_hide_when_no_damage, "A1-O7-2: autoHideWhenNoDamage=\"True\" must be false");
+    if let RbrHudDrawableKind::Damage { levels, .. } = &ov_one.drawables[0].kind {
+        assert!(levels[0].blink, "A1-O7-2: blink=2 via stoi != 0 must be true");
+        assert!(!levels[1].blink, "A1-O7-2: blink=true non-numeric must be false");
+    } else {
+        panic!("expected damage drawable");
+    }
+
+    // A1-O7-3: `.eng` 1..=3 truncated trailing bytes must fail with `UnexpectedEof`.
+    let mut eng_buf = Vec::new();
+    eng_buf.extend_from_slice(b"ENGI");
+    eng_buf.extend_from_slice(&0x101u32.to_le_bytes());
+    eng_buf.extend_from_slice(&1u32.to_le_bytes());
+    eng_buf.extend_from_slice(&1u32.to_le_bytes());
+    eng_buf.extend_from_slice(b"PART");
+    eng_buf.extend_from_slice(&0x100u32.to_le_bytes());
+    eng_buf.extend_from_slice(&2000u32.to_le_bytes());
+    eng_buf.extend_from_slice(&100u32.to_le_bytes());
+    eng_buf.extend_from_slice(&0u32.to_le_bytes());
+    eng_buf.extend_from_slice(b"WAVE");
+    eng_buf.extend_from_slice(&0x100u32.to_le_bytes());
+    eng_buf.extend_from_slice(&44100u32.to_le_bytes());
+    eng_buf.extend_from_slice(&2u32.to_le_bytes());
+    eng_buf.extend_from_slice(&[0u8; 4]);
+    let mut trunc_grain = eng_buf.clone();
+    trunc_grain.extend_from_slice(&[1, 2]);
+    assert!(
+        EngSound::parse(&trunc_grain).is_err(),
+        "A1-O7-3: 2 truncated grain_count bytes must error"
+    );
+    eng_buf.extend_from_slice(&0u32.to_le_bytes()); // grain_count = 0
+    eng_buf.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // 3 truncated trailing_curve bytes
+    assert!(
+        EngSound::parse(&eng_buf).is_err(),
+        "A1-O7-3: 3 truncated trailing_curve bytes on ver=0x101 must error"
+    );
+
+    // A1-O7-4: `CarSetupDoc` preserves retail TyreCompoundIdx 5 (Gravel Wet) & 6 (Snow).
+    for idx in [5u8, 6u8] {
+        let s = CarSetupDoc {
+            tyre_compound_idx: idx,
+            ..CarSetupDoc::default()
+        };
+        let lsp = rbr_formats::lsp::LspDocument::parse_str(&s.to_lsp_string()).unwrap();
+        let rt = CarSetupDoc::from_lsp(&lsp, "test").unwrap();
+        assert_eq!(rt.tyre_compound_idx, idx, "A1-O7-4: TyreCompoundIdx {idx} must round-trip");
+    }
+
+    // A1-O7-5: `RplInputRecorder::push_frame` coalesces identical held `flags != 0` packets,
+    // and `expand_controls` preserves `ctrl.flags` across `rep > 0`.
+    let mut rec = RplInputRecorder::new();
+    let held = RplControlFrame {
+        flags: RPL_FLAG_DIRECT_GEAR,
+        throttle: 1.0,
+        ..RplControlFrame::default()
+    };
+    rec.push_frame(held, [0.0; 3]);
+    rec.push_frame(held, [0.0; 3]);
+    rec.push_frame(held, [0.0; 3]);
+    assert_eq!(rec.packet_count(), 1, "A1-O7-5: identical held flags!=0 packets must coalesce");
+    let rpl = rec.finish("test_flags", 41, 0, 0, 0, 100, None);
+    assert_eq!(rpl.packets[0].repeat_count, 3);
+    let expanded = rpl.expand_controls();
+    assert_eq!(expanded.len(), 3);
+    assert!(
+        expanded.iter().all(|f| f.flags == RPL_FLAG_DIRECT_GEAR),
+        "A1-O7-5: expand_controls must preserve ctrl.flags across repeated ticks"
+    );
+}

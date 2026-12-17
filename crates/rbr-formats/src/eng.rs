@@ -149,11 +149,12 @@ impl EngSound {
             });
         }
 
-        // Retail `CEngine::Load` (`0x004bc4a1..0x004bc4fb`): for `version != 0x100`, reads trailing
-        // `count: u32` followed by two `f32[count]` arrays (`[this+0x1050]` and `[this+0x1054]`).
+        // Retail `CEngine::Load` (`0x004bc4a1..0x004bc4fb`, `A1-O7-3`): for `version != 0x100`,
+        // reject truncated 1..=3 trailing bytes with `UnexpectedEof` (while allowing absent 0-byte
+        // trailer for synthetic fixtures).
         let mut trailing_curve_a = Vec::new();
         let mut trailing_curve_b = Vec::new();
-        if version != 0x100 && r.remaining() >= 4 {
+        if version != 0x100 && r.remaining() > 0 {
             let count = r.read_u32()? as usize;
             if count > 4096 {
                 return Err(FormatError::InvalidData {
@@ -216,7 +217,7 @@ fn parse_wave_block(r: &mut Reader<'_>) -> Result<EngWaveTrack> {
 
     let mut grain_offsets = Vec::new();
     let mut grain_cycles = Vec::new();
-    if r.remaining() >= 4 {
+    if r.remaining() > 0 {
         let grain_count = r.read_u32()? as usize;
         let grain_bytes = grain_count
             .checked_mul(8)

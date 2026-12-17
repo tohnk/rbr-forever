@@ -1784,7 +1784,9 @@ impl Renderer {
             fps_readout: None,
             replay_music_banner: None,
             stage_region: scene.stage_region.clone(),
-            stage_is_snow: scene.atmosphere.weather_kind.is_snow(),
+            // Exact `RBR!0x0049be1b..0x0049be68` (`A5-O7-5`/`A6-O7-6`): `CPC_RescueHelicopter`
+            // selects snow downwash (`ar_smoke_b_emitter`) solely on Arctic Finland (`track_id / 10 == 1`).
+            stage_is_snow: scene.stage_region.eq_ignore_ascii_case("arctic"),
             lm_driver_config,
             driver_anim: DriverAnimInput::default(),
             hide_driver_in_cockpit: false,
@@ -2001,7 +2003,7 @@ impl Renderer {
         self.screen_fade_alpha = 0.0;
         self.impact_fade_alpha = 0.0;
         self.stage_region = scene.stage_region.clone();
-        self.stage_is_snow = scene.atmosphere.weather_kind.is_snow();
+        self.stage_is_snow = scene.stage_region.eq_ignore_ascii_case("arctic");
         self.driver_anim = DriverAnimInput::default();
         self.hide_driver_in_cockpit = false;
         self.cockpit_interior_mode = false;

@@ -568,6 +568,20 @@ fn inspect_bytes(
                 mull
             ))
         }
+        "pro" => {
+            let prof = DriverProfile::parse_pro_bytes(bytes)
+                .ok_or_else(|| format!("failed to parse .pro profile {label}"))?;
+            Ok(format!(
+                "{label}: PRO profile '{}' (mulligatawny={}, voice='{}', style='{}', lead={:.1}s, pts={}, stages={})\n",
+                prof.name,
+                prof.mulligatawny_unlocked,
+                prof.voice_pack,
+                prof.pacenote_style,
+                prof.pacenote_lead_s,
+                prof.season_points,
+                prof.stages_completed
+            ))
+        }
         "" => Err(format!("unsupported file (no extension) for {label}").into()),
         other => Err(format!("unsupported extension '.{other}' for {label}").into()),
     }
@@ -700,7 +714,7 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
 
     // 1. Sweep loose structured binary assets across core subdirectories.
     let subdirs = [
-        ("Maps", &["lbs", "col", "dls", "fnc", "mat", "trk", "dat"][..]),
+        ("Maps", &["lbs", "lb2", "col", "dls", "fnc", "mat", "trk", "dat"][..]),
         ("Cars", &["sgc"][..]),
         ("SGS", &["sgs"][..]),
         ("SGA", &["sga"][..]),
@@ -725,7 +739,7 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
                 continue;
             }
             let cat: &'static str = match ext.as_str() {
-                "lbs" => "lbs",
+                "lbs" | "lb2" => "lbs",
                 "col" => "col",
                 "dls" => "dls",
                 "fnc" => "fnc",
@@ -1013,6 +1027,31 @@ mod tests {
             rse1_out.contains("ARP (v3, 1 entities, 14 blocks, 818 body frames")
                 && rse1_out.contains("trailing=0"),
             "unexpected rse1.arp output: {rse1_out}"
+        );
+    }
+
+    #[test]
+    fn outer_r7_a1_6_inspect_bytes_pro_and_sweep_lb2() {
+        // A1-O7-6: `inspect_bytes` supports `.pro` (e.g. archive::member.pro), and `sweep_game_root`
+        // includes `.lb2` under `Maps/`.
+        let pro_bytes = b"[PROFILE]\nName = TEST_PRO\nVoicePack = default\nPacenoteStyle = numeric\nPacenoteLeadSec = 2.0\nSeasonPoints = 10\nStagesCompleted = 3\n";
+        let out = inspect_bytes("archive.rbz::test.pro", "test.pro", pro_bytes)
+            .expect("A1-O7-6: inspect_bytes must parse .pro");
+        assert!(
+            out.contains("PRO profile 'TEST_PRO'") && out.contains("pts=10") && out.contains("stages=3"),
+            "unexpected .pro output: {out}"
+        );
+        let tmp = std::env::temp_dir().join(format!("rbr_inspect_lb2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Maps")).unwrap();
+        std::fs::write(tmp.join("Maps/bad.lb2"), b"NOT_LBS").unwrap();
+        let sweep_err = sweep_game_root(&tmp)
+            .expect_err("A1-O7-6: sweep_game_root must pick up invalid Maps/bad.lb2 and report failure")
+            .to_string();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            sweep_err.contains("bad.lb2") && sweep_err.contains("[lbs]"),
+            "A1-O7-6: sweep_game_root must report Maps/*.lb2 under [lbs], got:\n{sweep_err}"
         );
     }
 }
